@@ -43,6 +43,19 @@ enum LiveRoute {
     Preview,
     Stable,
 }
+#[derive(Clone, Copy, ValueEnum)]
+enum LoopCdRefArg {
+    Prev,
+    First,
+}
+impl From<LoopCdRefArg> for omni_lfm3::LoopCdRef {
+    fn from(value: LoopCdRefArg) -> Self {
+        match value {
+            LoopCdRefArg::Prev => Self::Prev,
+            LoopCdRefArg::First => Self::First,
+        }
+    }
+}
 #[derive(Parser)]
 #[command(version, about = "Local LFM3-Omni inference using Rust and Burn")]
 struct Args {
@@ -74,8 +87,26 @@ struct Args {
     #[arg(long)]
     audio_output: Option<PathBuf>,
     /// Select a speech adapter that passed the frozen development gate.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "loop_adapter")]
     speech_adapter: Option<PathBuf>,
+    /// Load a validated loop-lfm3-v1 recurrent-depth adapter directory (mutually exclusive with --speech-adapter).
+    #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
+    loop_adapter: Option<PathBuf>,
+    /// Override recurrent core pass count T (>= 1) for --loop-adapter or a bundled loop checkpoint.
+    #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
+    loop_depth: Option<usize>,
+    /// Override LoopCD-Hidden extrapolation strength omega (0 disables).
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["speech_adapter", "live_pcm"])]
+    loop_cd_omega: Option<f32>,
+    /// Reference pass for LoopCD-Hidden contrast (prev or first).
+    #[arg(long, value_enum, conflicts_with_all = ["speech_adapter", "live_pcm"])]
+    loop_cd_ref: Option<LoopCdRefArg>,
+    /// Zero cross-pass state reads while keeping adapter projections active (causal ablation).
+    #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
+    loop_anchor_only: bool,
+    /// Enable the checkpoint's `<think>` reasoning prefix when rendering prompts.
+    #[arg(long, conflicts_with = "live_pcm")]
+    enable_thinking: bool,
     #[arg(long, value_enum)]
     backend: Option<BackendChoice>,
     #[arg(long, default_value = "f32")]
@@ -325,6 +356,34 @@ fn run<B: Backend>(
             }
         }
     }
+    if let Some(directory) = &args.loop_adapter {
+        model.text.install_loop_adapter_from_dir(directory, None)?;
+    }
+    let has_loop_override = args.loop_depth.is_some()
+        || args.loop_cd_omega.is_some()
+        || args.loop_cd_ref.is_some()
+        || args.loop_anchor_only;
+    if has_loop_override {
+        let mut rt = model.text.loop_runtime().ok_or_else(|| {
+            omni_r2t2::Error::Config(
+                "--loop-depth/--loop-cd-* requires --loop-adapter or a bundled loop checkpoint"
+                    .into(),
+            )
+        })?;
+        if let Some(depth) = args.loop_depth {
+            rt.depth = depth;
+        }
+        if let Some(omega) = args.loop_cd_omega {
+            rt.cd_omega = omega;
+        }
+        if let Some(cd_ref) = args.loop_cd_ref {
+            rt.cd_ref = cd_ref.into();
+        }
+        if args.loop_anchor_only {
+            rt.anchor_only = true;
+        }
+        model.text.set_loop_runtime(rt)?;
+    }
     if args.live_pcm {
         return run_live(&model, args, stop);
     }
@@ -340,6 +399,7 @@ fn run<B: Backend>(
         seed: args.seed,
         audio_temperature: args.audio_temperature,
         audio_top_k: args.audio_top_k,
+        enable_thinking: args.enable_thinking,
         ..Default::default()
     };
     let mut cache = model.new_text_cache();

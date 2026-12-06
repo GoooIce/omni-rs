@@ -114,6 +114,8 @@ pub struct OmniOptions {
     pub audio_top_k: Option<usize>,
     pub audio_repetition_penalty: f32,
     pub audio_repetition_window: usize,
+    /// Enable the checkpoint's `<think>` reasoning prefix when rendering prompts.
+    pub enable_thinking: bool,
 }
 impl Default for OmniOptions {
     fn default() -> Self {
@@ -126,6 +128,7 @@ impl Default for OmniOptions {
             audio_top_k: None,
             audio_repetition_penalty: 1.2,
             audio_repetition_window: 64,
+            enable_thinking: false,
         }
     }
 }

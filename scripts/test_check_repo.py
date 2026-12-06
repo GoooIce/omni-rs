@@ -52,6 +52,34 @@ class RepositoryGateTests(unittest.TestCase):
                     self.assertIn("remote CI is disabled", result.stderr)
                     workflow.unlink()
 
+    def test_experiments_python_and_readme_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\n' + PROFILE_TEXT)
+            (root / "scripts/checks.json").write_text(json.dumps({
+                "manifests": [{"path": "Cargo.toml", "target": "target"}], "profiles": POLICIES,
+                "forbidden_runtime_packages": [],
+            }))
+            exp = root / "experiments/demo"
+            exp.mkdir(parents=True)
+            bad_py = exp / "broken.py"
+            bad_py.write_text("def broken(:\n    pass\n")
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("check_repo.py")), "--root", str(root)],
+                capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("invalid syntax", res.stderr)
+            self.assertIn("broken.py", res.stderr)
+            bad_py.write_text("x = 1\n")
+
+            (exp / "README.md").write_text("```sh\nCARGO_TARGET_DIR=target/unregistered cargo check\n```\n")
+            res2 = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("check_repo.py")), "--root", str(root)],
+                capture_output=True, text=True)
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("unregistered CARGO_TARGET_DIR", res2.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,6 +59,8 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertIn("portable-omni-kernel-wgpu", names)
         self.assertIn("portable-qwen-image-cpu", names)
         self.assertIn("portable-makepad-cpu", names)
+        self.assertIn("portable-lfm3-omni-cpu", names)
+        self.assertIn("experiments-python-tests", names)
         graph_step = next(step for step in steps if step["id"] == "portable-dependency-graphs")
         self.assertIn("--portable", graph_step["command"])
 

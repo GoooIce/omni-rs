@@ -10,6 +10,30 @@ The model configuration, tokenizer and named learned tensors that together descr
 **Checkpoint layout**:
 The expected names, dimensions and loading stages of the tensors in a checkpoint.
 
+**Loop adapter**:
+A zero-initialized set of external weights attached to a frozen language backbone to repeat a middle block of layers across multiple passes while preserving identical single-pass behavior to the unmodified checkpoint.
+_Avoid_: looped checkpoint, loop weights, LoRA checkpoint
+
+**Recurrent core**:
+The contiguous middle span of transformer or hybrid layers executed repeatedly across loop passes between a single-pass prelude and a single-pass coda.
+_Avoid_: inner loop, repeated middle
+
+**Loop pass**:
+One traversal of the recurrent core for the current input tokens, paired with its own isolated attention and convolution history so earlier passes are never overwritten.
+_Avoid_: iteration, loop step, recurrence tick
+
+**Workspace entry**:
+The anchor-grounded mixing boundary applied before each pass after the first, combining the prelude output with the previous pass output so zero gates reproduce single-pass behavior exactly.
+_Avoid_: loop projection, state reset
+
+**LoopCD-Hidden**:
+An inference-time hidden-state extrapolation applied between the final loop pass and the coda along the difference between the last pass and an earlier reference pass, rescaled to preserve hidden-state norm.
+_Avoid_: contrastive logits, hidden steering
+
+**Anchor-only ablation**:
+An evaluation mode that zeroes all state read from previous loop passes while keeping adapter projections active, separating true recurrent-depth gains from extra LoRA parameter capacity.
+_Avoid_: adapter ablation, zero-loop test
+
 **KV cache**:
 Attention keys and values retained for already processed positions in one decoding history. Reusing a prefix is valid only while the corresponding history remains unchanged.
 

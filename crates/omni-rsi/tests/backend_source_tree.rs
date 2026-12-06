@@ -70,9 +70,12 @@ fn independent_self_reading_implementation_identity_is_unchanged() {
     // features (`wgpu`/`cpu`) across `omni-lfm3`, `omni-rsi`, and root
     // workspace manifests (`Cargo.toml`, `Cargo.lock`, `omni-hub`); no
     // training, loss, or checkpoint algorithm changed.
+    // Repinned on 2026-12-06 after adding the `loop-lfm3-v1` recurrent-depth
+    // adapter runtime and bundled single-weight auto-load in `omni-lfm3`
+    // (ADR-0008); no `omni-rsi` training, loss, or checkpoint algorithm changed.
     assert_eq!(
         omni_rsi::speech_checkpoint::implementation_hash(),
-        "652398d9e879c8e11c8e9acb062be3ff4987b46cf53ca7c5cfc8b21cbbe61a6d"
+        "7295fc6f56aec86c32aef1c8e4821a938e3480b05ae6a02e609bcd1d022495c4"
     );
 }
 

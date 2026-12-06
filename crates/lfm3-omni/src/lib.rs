@@ -12,6 +12,7 @@ pub mod input_stream;
 pub mod interruptible;
 pub mod lease;
 pub mod live;
+pub mod loop_adapter;
 pub mod media;
 pub mod media_io;
 pub mod model;
@@ -23,6 +24,7 @@ pub mod stable;
 pub mod text;
 pub mod video;
 pub mod vision;
+pub use loop_adapter::{LoadedLoopAdapter, LoopAdapterConfig, LoopCdRef, LoopRuntimeOptions};
 pub use omni_r2t2::{Error, Precision, Result};
 pub use text::{TextCache, TextModel};
 

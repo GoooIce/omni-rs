@@ -71,7 +71,7 @@ vendored patch routing. Dev/test graphs deliberately retain numerical references
 ANE's existing CPU fallback and RSI's default training graph are documented
 exceptions.
 
-Patches under `[patch.crates-io]` apply per workspace: the root `Cargo.toml` and each detached model-crate manifest (`crates/*/Cargo.toml`, `prototypes/*/Cargo.toml`) resolve dependencies independently. After adding or changing a crate under `vendor/`, register it in the root manifest and in every detached manifest whose code consumes it — a root-only registration silently leaves model crates on the registry version. Each vendored crate documents its delta in a `LOCAL-CHANGES.md` next to its sources.
+Patches under `[patch.crates-io]` live once in the root workspace `Cargo.toml` (ADR-0006); member manifests must not declare `[patch.*]`. Each vendored crate under `vendor/` documents its delta in a `LOCAL-CHANGES.md` next to its sources.
 
 The text-condition backend migration has a full-checkpoint, cold-cache Metal
 gate. It exercises the public 1B loader at several prompt lengths against an

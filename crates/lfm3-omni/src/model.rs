@@ -318,7 +318,17 @@ impl<B: Backend> OmniModel<B> {
         let template = ChatTemplate::load(directory)?;
         let tokenizer = Tokenizer::load(directory)?;
         let weights = Weights::open(directory)?;
-        let text = TextModel::from_weights(&weights, text_config, precision, device)?;
+        let mut text = TextModel::from_weights(&weights, text_config.clone(), precision, device)?;
+        if directory.join("loop_config.json").is_file() {
+            let embedded = crate::loop_adapter::LoadedLoopAdapter::load_embedded(
+                directory,
+                &weights,
+                &text_config,
+                None,
+                device,
+            )?;
+            text.install_loop_adapter(embedded)?;
+        }
         let audio = AudioEncoder::from_weights(&weights, audio_config, precision, device)?;
         let vision = VisionEncoder::from_weights(&weights, vision_config, precision, device)?;
         let depth = DepthDecoder::from_weights(&weights, depth_config, precision, device)?;
@@ -511,9 +521,16 @@ impl<B: Backend> OmniModel<B> {
         tools: Option<&[serde_json::Value]>,
         media: &[PreparedMedia<B>],
     ) -> Result<PreparedPrompt<B>> {
-        let rendered = self
-            .template
-            .render(messages, tools, RenderOptions::default())?;
+        self.prepare_prompt_with_options(messages, tools, media, RenderOptions::default())
+    }
+    pub fn prepare_prompt_with_options(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        media: &[PreparedMedia<B>],
+        render: RenderOptions,
+    ) -> Result<PreparedPrompt<B>> {
+        let rendered = self.template.render(messages, tools, render)?;
         self.prepare_rendered(&rendered, messages, media)
     }
     fn prepare_suffix(
@@ -521,10 +538,9 @@ impl<B: Backend> OmniModel<B> {
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
         media: &[PreparedMedia<B>],
+        render: RenderOptions,
     ) -> Result<PreparedPrompt<B>> {
-        let suffix = self
-            .template
-            .render_suffix(messages, tools, RenderOptions::default())?;
+        let suffix = self.template.render_suffix(messages, tools, render)?;
         self.prepare_rendered(&format!("\n{suffix}"), messages, media)
     }
     fn prepare_rendered(
@@ -581,7 +597,7 @@ impl<B: Backend> OmniModel<B> {
         let prompt = if cache.is_empty() {
             self.prepare_prompt(messages, tools, media)?
         } else {
-            self.prepare_suffix(messages, tools, media)?
+            self.prepare_suffix(messages, tools, media, RenderOptions::default())?
         };
         let options = GenerationOptions {
             max_tokens,
@@ -828,10 +844,14 @@ impl<B: Backend> OmniModel<B> {
             result.reason = EndReason::Cancelled;
             return Ok(result);
         }
+        let render = RenderOptions {
+            enable_thinking: options.enable_thinking,
+            ..RenderOptions::default()
+        };
         let prompt = if cache.is_empty() {
-            self.prepare_prompt(messages, tools, media)?
+            self.prepare_prompt_with_options(messages, tools, media, render)?
         } else {
-            self.prepare_suffix(messages, tools, media)?
+            self.prepare_suffix(messages, tools, media, render)?
         };
         let last = *prompt
             .ids
