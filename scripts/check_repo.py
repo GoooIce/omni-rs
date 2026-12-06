@@ -75,6 +75,16 @@ def check(root):
                 failures += python_helper_failures(path.relative_to(root), tree)
             except SyntaxError as error:
                 failures.append(str(error))
+    experiments_dir = root / "experiments"
+    if experiments_dir.is_dir():
+        for path in sorted(experiments_dir.rglob("*.py")):
+            if any(part.startswith(".venv") or part == "__pycache__" for part in path.parts):
+                continue
+            try:
+                tree = ast.parse(path.read_text(), filename=str(path))
+                failures += python_helper_failures(path.relative_to(root), tree)
+            except SyntaxError as error:
+                failures.append(str(error))
     if failures:
         raise ValueError("\n".join(failures))
     return len(actual)

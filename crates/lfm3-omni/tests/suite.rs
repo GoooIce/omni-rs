@@ -11,6 +11,7 @@ mod depth_reference;
 mod generation_reference;
 mod image_reference;
 mod interruptible_session;
+mod loop_reference;
 mod lora_reference;
 mod lora_training;
 mod media_binding;

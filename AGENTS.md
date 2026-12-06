@@ -7,6 +7,7 @@
 - ConvRot int8 matmul: [crates/omni-kernel/src/int8_matmul.rs](crates/omni-kernel/src/int8_matmul.rs) and its Metal lowering in [vendor/cubecl-cpp/src/metal/dialect.rs](vendor/cubecl-cpp/src/metal/dialect.rs).
 - Before writing or debugging a `#[cube]` kernel, read [docs/cube-dsl-pitfalls.md](docs/cube-dsl-pitfalls.md) (macro breaks, dtype defaults, weight layouts, GPU readback landmines). Performance A/B protocol and per-kernel profiling knobs: [docs/agent-workflow.md](docs/agent-workflow.md).
 - Resin engine integration: runner/adapter architecture and gates in [crates/resin-metal/README.md](crates/resin-metal/README.md); vendored-core discipline in [vendor/resin-core/LOCAL-CHANGES.md](vendor/resin-core/LOCAL-CHANGES.md). Adding or optimizing a runner: `skills/add-resin-runner/` and `skills/optimize-resin-in-metal/`.
+- LoopLFM3 recurrent adapter (`loop-lfm3-v1` contract, LFM3-Omni non-reasoning/WAV/fixture caveats): [docs/adr/0008-looplfm3-recurrent-adapter.md](docs/adr/0008-looplfm3-recurrent-adapter.md), Rust runtime in [crates/lfm3-omni](crates/lfm3-omni), offline PyTorch/JEPA-OPF training in [experiments/looplfm3/README.md](experiments/looplfm3/README.md).
 - Continue within the user's approved scope. Preserve accepted recommendations and completed checks across turns; ask only when an unresolved choice changes that scope or observable behavior.
 
 ## Agent skills
@@ -33,5 +34,5 @@ Routine validation uses the local Apple Silicon GPU. Metal, the Makepad desktop 
 
 - Install or verify the forwarding commit hook with `./scripts/install-hooks.py` or `./scripts/install-hooks.py --check`.
 - Device-free checks: `./scripts/check quick`. GPU acceptance: `./scripts/check metal`; desktop changes also need the affected native harness. Remote CI is disabled. `cpu` is an optional local diagnostic.
-- Metal smoke test without weights: `cargo run --locked --release -- --backend metal --precision f32 doctor`. It must print `Backend OK` for an FP32 matmul. `metal` and `native` profiles refuse to run off Apple Silicon.
-- The HTTP API listens on `127.0.0.1:8848`: `cargo run --manifest-path crates/omni-api/Cargo.toml -- --port 8848`. `/health` and `/v1/models` do not load weights; inference requests need the directories in `README.md`.
+- Metal smoke test without weights: `./scripts/cargo run --locked --release -- --backend metal --precision f32 doctor`. It must print `Backend OK` for an FP32 matmul. `metal` and `native` profiles refuse to run off Apple Silicon.
+- The HTTP API listens on `127.0.0.1:8848`: `./scripts/cargo run --manifest-path crates/omni-api/Cargo.toml -- --port 8848`. `/health` and `/v1/models` do not load weights; inference requests need the directories in `README.md`.

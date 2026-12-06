@@ -1,5 +1,10 @@
 //! LFM3 hybrid convolution/attention language backbone.
-use crate::config::{Config, TextConfig};
+use crate::{
+    config::{Config, TextConfig},
+    loop_adapter::{
+        LayerLoopLoRA, LoadedLoopAdapter, LoopCdRef, LoopLoRA, LoopRuntimeOptions, loop_cd_hidden,
+    },
+};
 use burn::tensor::{
     FloatDType, Tensor, TensorData,
     activation::{sigmoid, silu},
@@ -20,16 +25,39 @@ use std::{
 static NEXT_MODEL: AtomicU64 = AtomicU64::new(1);
 const PREFIX: &str = "model.language_model";
 
+fn apply_linear_with_lora<B: Backend>(
+    linear: &Linear<B>,
+    lora: Option<&LoopLoRA<B>>,
+    x: Tensor<B, 3>,
+    pass_ctx: Option<(usize, usize)>,
+) -> Tensor<B, 3> {
+    if let Some(lora) = lora {
+        let base = linear.forward(x.clone());
+        lora.apply(x, base, pass_ctx)
+    } else {
+        linear.forward(x)
+    }
+}
+
 pub(crate) enum LayerState<B: Backend> {
     Conv(Option<Tensor<B, 3>>),
     Attention(KvCache<B>),
+}
+
+enum CacheStorage<B: Backend> {
+    Linear(Vec<LayerState<B>>),
+    Looped {
+        prelude: Vec<LayerState<B>>,
+        core_passes: Vec<Vec<LayerState<B>>>,
+        coda: Vec<LayerState<B>>,
+    },
 }
 
 /// Request-owned incremental state. Create a separate cache for each conversation.
 pub struct TextCache<B: Backend> {
     model_id: u64,
     length: usize,
-    layers: Vec<LayerState<B>>,
+    storage: CacheStorage<B>,
 }
 impl<B: Backend> TextCache<B> {
     pub fn len(&self) -> usize {
@@ -38,12 +66,28 @@ impl<B: Backend> TextCache<B> {
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
-    /// Discard all history so this cache can be used for a new conversation.
-    pub fn clear(&mut self) {
-        for layer in &mut self.layers {
+    fn clear_states(states: &mut [LayerState<B>]) {
+        for layer in states {
             match layer {
                 LayerState::Conv(history) => *history = None,
                 LayerState::Attention(history) => history.clear(),
+            }
+        }
+    }
+    /// Discard all history so this cache can be used for a new conversation.
+    pub fn clear(&mut self) {
+        match &mut self.storage {
+            CacheStorage::Linear(layers) => Self::clear_states(layers),
+            CacheStorage::Looped {
+                prelude,
+                core_passes,
+                coda,
+            } => {
+                Self::clear_states(prelude);
+                for pass in core_passes {
+                    Self::clear_states(pass);
+                }
+                Self::clear_states(coda);
             }
         }
         self.length = 0;
@@ -118,9 +162,23 @@ impl<B: Backend> ShortConv<B> {
         x: Tensor<B, 3>,
         state: &mut Option<Tensor<B, 3>>,
     ) -> Tensor<B, 3> {
+        self.forward_with_lora(x, state, None, None)
+    }
+    fn forward_with_lora(
+        &self,
+        x: Tensor<B, 3>,
+        state: &mut Option<Tensor<B, 3>>,
+        loop_lora: Option<&LayerLoopLoRA<B>>,
+        pass_ctx: Option<(usize, usize)>,
+    ) -> Tensor<B, 3> {
         let n = x.dims()[1];
         let h = self.width;
-        let projected = self.input.forward(x);
+        let projected = apply_linear_with_lora(
+            &self.input,
+            loop_lora.and_then(|l| l.conv_in.as_ref()),
+            x,
+            pass_ctx,
+        );
         let b = projected.clone().slice([0..1, 0..n, 0..h]);
         let c = projected.clone().slice([0..1, 0..n, h..2 * h]);
         let value = projected.slice([0..1, 0..n, 2 * h..3 * h]);
@@ -143,7 +201,12 @@ impl<B: Backend> ShortConv<B> {
             ConvOptions::new([1], [0], [1], h),
         );
         let input = c * convolved.swap_dims(1, 2);
-        let base = self.output.forward(input.clone());
+        let base = apply_linear_with_lora(
+            &self.output,
+            loop_lora.and_then(|l| l.conv_out.as_ref()),
+            input.clone(),
+            pass_ctx,
+        );
         if let Some(lora) = &self.lora {
             let dtype = tensor::dtype(&base);
             let delta = lora.b.forward(lora.a.forward(input.cast(FloatDType::F32)));
@@ -231,12 +294,14 @@ impl<B: Backend> Attention<B> {
             window: (kind == "sliding_attention").then_some(c.sliding_window),
         })
     }
-    fn forward(
+    fn forward_with_lora(
         &self,
         x: Tensor<B, 3>,
         cache: &mut KvCache<B>,
         position: usize,
         causal: bool,
+        loop_lora: Option<&LayerLoopLoRA<B>>,
+        pass_ctx: Option<(usize, usize)>,
     ) -> Tensor<B, 3> {
         let n = x.dims()[1];
         let (heads, kv, dim) = (self.heads, self.kv_heads, self.head_dim);
@@ -244,22 +309,37 @@ impl<B: Backend> Attention<B> {
         let q = self
             .q_norm
             .forward(
-                self.q.forward(x.clone()).reshape([1, n, heads, dim]),
+                apply_linear_with_lora(
+                    &self.q,
+                    loop_lora.and_then(|l| l.q_proj.as_ref()),
+                    x.clone(),
+                    pass_ctx,
+                )
+                .reshape([1, n, heads, dim]),
                 output_dtype,
             )
             .swap_dims(1, 2);
         let k = self
             .k_norm
             .forward(
-                self.k.forward(x.clone()).reshape([1, n, kv, dim]),
+                apply_linear_with_lora(
+                    &self.k,
+                    loop_lora.and_then(|l| l.k_proj.as_ref()),
+                    x.clone(),
+                    pass_ctx,
+                )
+                .reshape([1, n, kv, dim]),
                 output_dtype,
             )
             .swap_dims(1, 2);
-        let v = self
-            .v
-            .forward(x.clone())
-            .reshape([1, n, kv, dim])
-            .swap_dims(1, 2);
+        let v = apply_linear_with_lora(
+            &self.v,
+            loop_lora.and_then(|l| l.v_proj.as_ref()),
+            x.clone(),
+            pass_ctx,
+        )
+        .reshape([1, n, kv, dim])
+        .swap_dims(1, 2);
         let (cos, sin) =
             tensor::rope_tables(&self.frequencies, position, n, FloatDType::F32, &x.device());
         let rotate = |t: Tensor<B, 4>| {
@@ -289,7 +369,12 @@ impl<B: Backend> Attention<B> {
         }
         let gated =
             attended.swap_dims(1, 2) * sigmoid(self.gate.forward(x)).reshape([1, n, heads, 1]);
-        self.out.forward(gated.reshape([1, n, heads * dim]))
+        apply_linear_with_lora(
+            &self.out,
+            loop_lora.and_then(|l| l.o_proj.as_ref()),
+            gated.reshape([1, n, heads * dim]),
+            pass_ctx,
+        )
     }
 }
 
@@ -369,12 +454,25 @@ impl<B: Backend> Layer<B> {
         position: usize,
         causal: bool,
     ) -> Tensor<B, 3> {
+        self.forward_with_lora(x, state, position, causal, None, None)
+    }
+    fn forward_with_lora(
+        &self,
+        x: Tensor<B, 3>,
+        state: &mut LayerState<B>,
+        position: usize,
+        causal: bool,
+        loop_lora: Option<&LayerLoopLoRA<B>>,
+        pass_ctx: Option<(usize, usize)>,
+    ) -> Tensor<B, 3> {
         let dtype = tensor::dtype(&x);
         let normalized = self.operator_norm.forward(x.clone(), dtype);
         let y = match (&self.operator, state) {
-            (Operator::Conv(conv), LayerState::Conv(state)) => conv.forward(normalized, state),
+            (Operator::Conv(conv), LayerState::Conv(state)) => {
+                conv.forward_with_lora(normalized, state, loop_lora, pass_ctx)
+            }
             (Operator::Attention(attn), LayerState::Attention(state)) => {
-                attn.forward(normalized, state, position, causal)
+                attn.forward_with_lora(normalized, state, position, causal, loop_lora, pass_ctx)
             }
             _ => unreachable!("cache created for this model"),
         };
@@ -384,9 +482,24 @@ impl<B: Backend> Layer<B> {
             .map_or(y.clone(), |norm| norm.forward(y, dtype));
         let x = x + y;
         let normalized = self.ffn_norm.forward(x.clone(), dtype);
-        let y = self
-            .w2
-            .forward(silu(self.w1.forward(normalized.clone())) * self.w3.forward(normalized));
+        let gate = silu(apply_linear_with_lora(
+            &self.w1,
+            loop_lora.and_then(|l| l.w1.as_ref()),
+            normalized.clone(),
+            pass_ctx,
+        ));
+        let up = apply_linear_with_lora(
+            &self.w3,
+            loop_lora.and_then(|l| l.w3.as_ref()),
+            normalized,
+            pass_ctx,
+        );
+        let y = apply_linear_with_lora(
+            &self.w2,
+            loop_lora.and_then(|l| l.w2.as_ref()),
+            gate * up,
+            pass_ctx,
+        );
         let y = self
             .post_ffn_norm
             .as_ref()
@@ -402,12 +515,26 @@ pub struct TextModel<B: Backend> {
     embeddings: Embedding<B>,
     layers: Vec<Layer<B>>,
     final_norm: Norm<B>,
+    loop_adapter: Option<LoadedLoopAdapter<B>>,
+    device: B::Device,
 }
 impl<B: Backend> TextModel<B> {
     pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
         let config = Config::load(directory)?;
         let weights = Weights::open(directory)?;
-        Self::from_weights(&weights, config.text_config, precision, device)
+        let mut model =
+            Self::from_weights(&weights, config.text_config.clone(), precision, device)?;
+        if directory.join("loop_config.json").is_file() {
+            let embedded = LoadedLoopAdapter::load_embedded(
+                directory,
+                &weights,
+                &config.text_config,
+                None,
+                device,
+            )?;
+            model.install_loop_adapter(embedded)?;
+        }
+        Ok(model)
     }
     pub fn from_weights(
         w: &impl WeightSource<B>,
@@ -449,15 +576,93 @@ impl<B: Backend> TextModel<B> {
             embeddings,
             layers,
             final_norm,
+            loop_adapter: None,
+            device: device.clone(),
         })
     }
     pub fn new_cache(&self) -> TextCache<B> {
-        let layers = self.layers.iter().map(Layer::new_state).collect();
+        let storage = if let Some(adapter) = &self.loop_adapter {
+            let cs = adapter.config.core_start;
+            let ce = adapter.config.core_end;
+            let depth = adapter.runtime.depth;
+            let prelude = self.layers[..cs].iter().map(Layer::new_state).collect();
+            let core_passes = (0..depth)
+                .map(|_| self.layers[cs..ce].iter().map(Layer::new_state).collect())
+                .collect();
+            let coda = self.layers[ce..].iter().map(Layer::new_state).collect();
+            CacheStorage::Looped {
+                prelude,
+                core_passes,
+                coda,
+            }
+        } else {
+            CacheStorage::Linear(self.layers.iter().map(Layer::new_state).collect())
+        };
         TextCache {
             model_id: self.id,
             length: 0,
-            layers,
+            storage,
         }
+    }
+    pub fn text_config(&self) -> &TextConfig {
+        &self.config
+    }
+    fn has_any_conv_lora(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            matches!(
+                &layer.operator,
+                Operator::Conv(ShortConv { lora: Some(_), .. })
+            )
+        })
+    }
+    /// Load and attach a validated `loop-lfm3-v1` adapter directory.
+    /// Mutually exclusive with speech `ConvLoRA`; invalidates all existing caches.
+    pub fn install_loop_adapter_from_dir(
+        &mut self,
+        directory: &Path,
+        runtime_override: Option<LoopRuntimeOptions>,
+    ) -> Result<()> {
+        if self.has_any_conv_lora() {
+            return Err(Error::Config(
+                "cannot install loop adapter while a speech ConvLoRA is active".into(),
+            ));
+        }
+        let adapter =
+            LoadedLoopAdapter::load(directory, &self.config, runtime_override, &self.device)?;
+        self.install_loop_adapter(adapter)
+    }
+    /// Attach an already-validated `LoadedLoopAdapter` and invalidate prior caches.
+    pub fn install_loop_adapter(&mut self, adapter: LoadedLoopAdapter<B>) -> Result<()> {
+        if self.has_any_conv_lora() {
+            return Err(Error::Config(
+                "cannot install loop adapter while a speech ConvLoRA is active".into(),
+            ));
+        }
+        adapter.config.validate(&self.config)?;
+        adapter.runtime.validate()?;
+        self.loop_adapter = Some(adapter);
+        self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    /// Update loop inference controls (depth, LoopCD, anchor_only) and invalidate prior caches.
+    pub fn set_loop_runtime(&mut self, runtime: LoopRuntimeOptions) -> Result<()> {
+        runtime.validate()?;
+        let adapter = self
+            .loop_adapter
+            .as_mut()
+            .ok_or_else(|| Error::Config("no loop adapter is installed".into()))?;
+        adapter.runtime = runtime;
+        self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    /// Remove the installed loop adapter, restoring the stock 24-layer path and invalidating caches.
+    pub fn clear_loop_adapter(&mut self) {
+        if self.loop_adapter.take().is_some() {
+            self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub fn loop_runtime(&self) -> Option<LoopRuntimeOptions> {
+        self.loop_adapter.as_ref().map(|a| a.runtime)
     }
     /// Install explicitly supplied low-rank weights at a conversation boundary.
     /// Callers must verify provenance and their candidate gate before invoking this method.
@@ -506,6 +711,11 @@ impl<B: Backend> TextModel<B> {
         left: Tensor<B, 2>,
         right: Tensor<B, 2>,
     ) -> Result<()> {
+        if self.loop_adapter.is_some() {
+            return Err(Error::Config(
+                "cannot install speech ConvLoRA while a loop adapter is active".into(),
+            ));
+        }
         let [rank, width] = left.dims();
         if width != self.config.hidden_size
             || rank == 0
@@ -629,7 +839,124 @@ impl<B: Backend> TextModel<B> {
         {
             return Err(Error::Inference("LFM3 context limit exceeded".into()));
         }
-        for (layer, state) in self.layers.iter().zip(&mut cache.layers) {
+        if let Some(adapter) = &self.loop_adapter {
+            let CacheStorage::Looped {
+                prelude,
+                core_passes,
+                coda,
+            } = &mut cache.storage
+            else {
+                return Err(Error::Inference(
+                    "text cache layout does not match loop adapter".into(),
+                ));
+            };
+            let cs = adapter.config.core_start;
+            let ce = adapter.config.core_end;
+            let depth = adapter.runtime.depth;
+            if core_passes.len() < depth {
+                return Err(Error::Inference(
+                    "text cache has fewer pass slots than active loop depth".into(),
+                ));
+            }
+            let pos = cache.length;
+            let use_mixer = adapter.config.use_cross_pass_mixer;
+            let anchor_only = adapter.runtime.anchor_only;
+
+            // 1. Prelude (stock, frozen)
+            for (layer, state) in self.layers[..cs].iter().zip(prelude.iter_mut()) {
+                x = layer.forward(x, state, pos, true);
+            }
+            let anchor = x.clone();
+
+            // 2. Core pass 0 (stock, frozen; no LoRA or CrossPassMixer)
+            let mut prev_layer_outs =
+                Vec::with_capacity(if depth > 1 && use_mixer { ce - cs } else { 0 });
+            for (layer, state) in self.layers[cs..ce].iter().zip(core_passes[0].iter_mut()) {
+                x = layer.forward(x, state, pos, true);
+                if depth > 1 && use_mixer {
+                    prev_layer_outs.push(x.clone());
+                }
+            }
+            let s_first = x.clone();
+            let mut s_prev = x;
+            let mut s_prev_prev = s_prev.clone();
+
+            // 3. Core passes p = 1..depth
+            for p in 1..depth {
+                let p_idx = p - 1;
+                let rem_idx = depth - 1 - p;
+                let mut h =
+                    adapter
+                        .workspace_entry
+                        .forward(&anchor, &s_prev, p_idx, rem_idx, anchor_only);
+                let mut curr_layer_outs = Vec::with_capacity(if use_mixer { ce - cs } else { 0 });
+                for ((idx, layer), state) in self.layers[cs..ce]
+                    .iter()
+                    .enumerate()
+                    .zip(core_passes[p].iter_mut())
+                {
+                    if use_mixer {
+                        h = adapter.core_mixers[idx].forward(
+                            h,
+                            &prev_layer_outs[idx],
+                            p_idx,
+                            rem_idx,
+                            anchor_only,
+                        );
+                    }
+                    h = layer.forward_with_lora(
+                        h,
+                        state,
+                        pos,
+                        true,
+                        Some(&adapter.core_loras[idx]),
+                        Some((p_idx, rem_idx)),
+                    );
+                    if use_mixer {
+                        curr_layer_outs.push(h.clone());
+                    }
+                }
+                s_prev_prev = s_prev;
+                s_prev = h;
+                prev_layer_outs = curr_layer_outs;
+            }
+
+            // 4. LoopCD-Hidden right before Coda
+            let mut x = if depth >= 2 && adapter.runtime.cd_omega != 0.0 {
+                let ref_state = match adapter.runtime.cd_ref {
+                    LoopCdRef::First => s_first,
+                    LoopCdRef::Prev => s_prev_prev,
+                };
+                loop_cd_hidden(
+                    s_prev,
+                    ref_state,
+                    adapter.runtime.cd_omega,
+                    adapter.config.norm_eps,
+                )
+            } else {
+                s_prev
+            };
+
+            // 5. Coda (Coda LoRA enabled iff depth >= 2)
+            for ((idx, layer), state) in self.layers[ce..].iter().enumerate().zip(coda.iter_mut()) {
+                let lora = if depth >= 2 {
+                    adapter.coda_loras[idx].as_ref()
+                } else {
+                    None
+                };
+                x = layer.forward_with_lora(x, state, pos, true, lora, None);
+            }
+            cache.length += n;
+            let dtype = tensor::dtype(&x);
+            return Ok(self.final_norm.forward(x, dtype));
+        }
+
+        let CacheStorage::Linear(layers) = &mut cache.storage else {
+            return Err(Error::Inference(
+                "text cache layout does not match linear text model".into(),
+            ));
+        };
+        for (layer, state) in self.layers.iter().zip(layers.iter_mut()) {
             x = layer.forward(x, state, cache.length, true);
         }
         cache.length += n;

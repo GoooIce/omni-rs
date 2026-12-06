@@ -1,12 +1,14 @@
 use clap::{Parser, Subcommand};
 use omni_breeze_tts::{
     CODEBOOKS, MAX_NEW_TOKENS, Model, Precision, ReferenceAudio, Result, SAMPLE_RATE, Sampling,
-    ScriptBudget, ScriptEvent, ScriptOptions, SynthesisOptions,
+    ScriptBudget, ScriptEvent, ScriptOptions, SynthesisBatch, SynthesisOptions,
     codec::Codec,
     reference::{self, ReferenceEncoder},
     script::TEXT_TOKENS,
 };
+use serde::Deserialize;
 use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
@@ -87,6 +89,44 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Synthesize many lines from a JSONL manifest using one loaded model and continuous GPU batching.
+    Batch {
+        /// JSONL manifest; each line has {"id","text","output", optional "seed","instruction","reference_codes","reference_text","max_frames"}.
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value = "")]
+        instruction: String,
+        #[arg(long, default_value = "4")]
+        guidance: f32,
+        #[arg(long, default_value = "0.65")]
+        temperature: f32,
+        #[arg(long, default_value_t = 350)]
+        max_frames: usize,
+        #[arg(long, default_value = "4")]
+        batch_size: usize,
+        #[arg(long, default_value = "4")]
+        chunk_frames: usize,
+        #[arg(long)]
+        cpu_depth_sampling: bool,
+        #[arg(long)]
+        paged_attention: bool,
+        #[arg(long)]
+        skip_existing: bool,
+        #[command(flatten)]
+        reference: ReferenceArgs,
+    },
+}
+
+#[derive(Deserialize)]
+struct BatchItem {
+    id: String,
+    text: String,
+    output: PathBuf,
+    seed: Option<u64>,
+    instruction: Option<String>,
+    reference_codes: Option<PathBuf>,
+    reference_text: Option<String>,
+    max_frames: Option<usize>,
 }
 
 #[derive(clap::Args)]
@@ -331,6 +371,255 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
             println!(
                 "{}",
                 serde_json::json!({"audio_seconds":pcm.len() as f64/SAMPLE_RATE as f64,"speech_texts":report.speech_texts.len(),"first_audio_seconds":report.first_audio_seconds,"elapsed_seconds":report.elapsed_seconds,"rtf":report.elapsed_seconds/report.audio_seconds.max(0.001),"stopped":report.stopped,"reached_limit":report.reached_limit.is_some(),"reached_limit_speech_text":report.reached_limit,"anchor":report.anchor})
+            );
+        }
+        Command::Batch {
+            manifest,
+            instruction,
+            guidance,
+            temperature,
+            max_frames,
+            batch_size,
+            chunk_frames,
+            cpu_depth_sampling,
+            paged_attention,
+            skip_existing,
+            reference,
+        } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            ctrlc::set_handler(move || stop.store(true, std::sync::atomic::Ordering::Release))
+                .map_err(|e| omni_breeze_tts::Error::Inference(e.to_string()))?;
+            let default_ref = load_reference::<B>(&reference, &args.model, &device, &cancel)?;
+            let raw = std::fs::read_to_string(&manifest)?;
+            let mut queue: VecDeque<BatchItem> = VecDeque::new();
+            let mut skipped = 0usize;
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let item: BatchItem = serde_json::from_str(line)?;
+                if skip_existing && item.output.is_file() {
+                    skipped += 1;
+                    continue;
+                }
+                queue.push_back(item);
+            }
+            let total = queue.len();
+            eprintln!("[batch] queued={total}, skipped={skipped}, batch_size={batch_size}");
+            let mut ref_cache: HashMap<(PathBuf, String), ReferenceAudio> = HashMap::new();
+            let mut done = 0usize;
+            let mut failed = 0usize;
+            let mut total_audio_sec = 0.0f64;
+            let start = Instant::now();
+
+            if batch_size <= 1 {
+                for item in queue {
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let item_ref = match (&item.reference_codes, &item.reference_text) {
+                        (Some(codes_path), Some(ref_text)) => {
+                            let key = (codes_path.clone(), ref_text.clone());
+                            if !ref_cache.contains_key(&key) {
+                                let codes: Vec<[u32; CODEBOOKS]> =
+                                    serde_json::from_slice(&std::fs::read(codes_path)?)?;
+                                let r = ReferenceAudio {
+                                    text: ref_text.clone(),
+                                    codes,
+                                };
+                                r.validate()?;
+                                ref_cache.insert(key.clone(), r);
+                            }
+                            ref_cache.get(&key).cloned()
+                        }
+                        _ => default_ref.clone(),
+                    };
+                    let opts = SynthesisOptions {
+                        text: item.text.clone(),
+                        instruction: item
+                            .instruction
+                            .clone()
+                            .unwrap_or_else(|| instruction.clone()),
+                        guidance_scale: guidance,
+                        sampling: Sampling {
+                            temperature,
+                            seed: item.seed.unwrap_or(42),
+                            ..Default::default()
+                        },
+                        max_frames: item.max_frames.unwrap_or(max_frames),
+                        chunk_frames,
+                        cpu_depth_sampling,
+                        paged_attention,
+                        reference: item_ref,
+                    };
+                    let mut pcm = Vec::new();
+                    match model.synthesize(&opts, &cancel, |samples| {
+                        pcm.extend_from_slice(samples);
+                        Ok(())
+                    }) {
+                        Ok(report) => {
+                            if let Some(parent) = item.output.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            let tmp = item.output.with_extension("tmp.wav");
+                            write_wav(&tmp, &pcm)?;
+                            std::fs::rename(&tmp, &item.output)?;
+                            done += 1;
+                            let dur = pcm.len() as f64 / SAMPLE_RATE as f64;
+                            total_audio_sec += dur;
+                            if done.is_multiple_of(10) || done == total || done <= 6 {
+                                let dt = start.elapsed().as_secs_f64();
+                                eprintln!(
+                                    "[serial {done:4}/{total}] {} | frames={} dur={:.2}s | elapsed={:.1}s ({:.1} clips/min)",
+                                    item.id,
+                                    report.frames,
+                                    dur,
+                                    dt,
+                                    (done as f64) / (dt / 60.0).max(1e-6),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[serial ERR] {}: {err}", item.id);
+                            failed += 1;
+                        }
+                    }
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "done": done,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "total_audio_seconds": total_audio_sec,
+                        "elapsed_seconds": elapsed,
+                        "clips_per_min": (done as f64) / (elapsed / 60.0).max(1e-6),
+                        "mode": "serial",
+                    })
+                );
+                return Ok(());
+            }
+
+            let mut engine = SynthesisBatch::new(model, batch_size)?;
+            let mut active_items: BTreeMap<u64, (BatchItem, Vec<f32>)> = BTreeMap::new();
+
+            while (!queue.is_empty() || !engine.is_idle())
+                && !cancel.load(std::sync::atomic::Ordering::Acquire)
+            {
+                while !engine.is_full() {
+                    let Some(item) = queue.pop_front() else {
+                        break;
+                    };
+                    let item_ref = match (&item.reference_codes, &item.reference_text) {
+                        (Some(codes_path), Some(ref_text)) => {
+                            let key = (codes_path.clone(), ref_text.clone());
+                            if !ref_cache.contains_key(&key) {
+                                let codes: Vec<[u32; CODEBOOKS]> =
+                                    serde_json::from_slice(&std::fs::read(codes_path)?)?;
+                                let r = ReferenceAudio {
+                                    text: ref_text.clone(),
+                                    codes,
+                                };
+                                r.validate()?;
+                                ref_cache.insert(key.clone(), r);
+                            }
+                            ref_cache.get(&key).cloned()
+                        }
+                        _ => default_ref.clone(),
+                    };
+                    let opts = SynthesisOptions {
+                        text: item.text.clone(),
+                        instruction: item
+                            .instruction
+                            .clone()
+                            .unwrap_or_else(|| instruction.clone()),
+                        guidance_scale: guidance,
+                        sampling: Sampling {
+                            temperature,
+                            seed: item.seed.unwrap_or(42),
+                            ..Default::default()
+                        },
+                        max_frames: item.max_frames.unwrap_or(max_frames),
+                        chunk_frames,
+                        cpu_depth_sampling,
+                        paged_attention,
+                        reference: item_ref,
+                    };
+                    match engine.try_submit(&opts, cancel.clone()) {
+                        Ok(Some(req_id)) => {
+                            active_items.insert(req_id, (item, Vec::new()));
+                        }
+                        Ok(None) => {
+                            queue.push_front(item);
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!("[batch ERR submit] {}: {err}", item.id);
+                            failed += 1;
+                        }
+                    }
+                }
+                if engine.is_idle() {
+                    break;
+                }
+                for (req_id, outcome) in engine.step(|id, samples| {
+                    if let Some((_, buf)) = active_items.get_mut(&id) {
+                        buf.extend_from_slice(samples);
+                    }
+                    Ok(())
+                }) {
+                    let Some((item, pcm)) = active_items.remove(&req_id) else {
+                        continue;
+                    };
+                    match outcome {
+                        Ok(report) => {
+                            if let Some(parent) = item.output.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            let tmp = item.output.with_extension("tmp.wav");
+                            write_wav(&tmp, &pcm)?;
+                            std::fs::rename(&tmp, &item.output)?;
+                            done += 1;
+                            let dur = pcm.len() as f64 / SAMPLE_RATE as f64;
+                            total_audio_sec += dur;
+                            if done.is_multiple_of(10) || done == total || done <= 5 {
+                                let dt = start.elapsed().as_secs_f64();
+                                eprintln!(
+                                    "[batch {done:4}/{total}] {} | frames={} dur={:.2}s | elapsed={:.1}s ({:.1} clips/min)",
+                                    item.id,
+                                    report.frames,
+                                    dur,
+                                    dt,
+                                    (done as f64) / (dt / 60.0).max(1e-6),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[batch ERR run] {}: {err}", item.id);
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "done": done,
+                    "skipped": skipped,
+                    "failed": failed,
+                    "total_audio_seconds": total_audio_sec,
+                    "elapsed_seconds": elapsed,
+                    "clips_per_min": (done as f64) / (elapsed / 60.0).max(1e-6),
+                    "batch_stats": engine.stats(),
+                })
             );
         }
         Command::Codec { .. } | Command::Encode { .. } => unreachable!(),

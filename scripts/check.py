@@ -53,6 +53,19 @@ def environment():
     return value
 
 
+def experiment_tests(root):
+    experiments = root / "experiments"
+    if not experiments.is_dir():
+        return []
+    found = []
+    for directory, dirs, files in os.walk(experiments):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP and not d.startswith(".venv"))
+        for name in sorted(files):
+            if name.startswith("test_") and name.endswith(".py"):
+                found.append(str((Path(directory) / name).relative_to(root)))
+    return found
+
+
 def plan(root, profile, output):
     config = json.loads((root / "scripts/checks.json").read_text())
     steps = []
@@ -74,6 +87,9 @@ def plan(root, profile, output):
     if profile in ("quick", "cpu", "metal"):
         add("repository", [python, "scripts/check_repo.py"], 60)
         add("python-tests", [python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], 120)
+        exp_tests = experiment_tests(root)
+        if exp_tests:
+            add("experiments-python-tests", [python, "-m", "unittest", *exp_tests], 120)
         add("portable-dependency-graphs", [python, "scripts/check_dependency_graphs.py", "--portable",
                                            "--report", str(output / "portable-dependency-graphs.json")], 180)
         add("build-oracle-tests", ["rustc", "--edition", "2024", "--test",
@@ -103,6 +119,11 @@ def plan(root, profile, output):
                 "cargo", "test", "--offline", "--locked", "--manifest-path",
                 "prototypes/makepad/Cargo.toml", "--no-default-features", "--features", "cpu",
                 "--target-dir", output_dir("prototypes/makepad/Cargo.toml"), "--tests",
+            ], 600)
+            add("portable-lfm3-omni-cpu", [
+                "cargo", "test", "--offline", "--locked", "--manifest-path",
+                "crates/lfm3-omni/Cargo.toml", "--no-default-features", "--features", "native,cpu",
+                "--target-dir", output_dir("crates/lfm3-omni/Cargo.toml"), "--test", "suite",
             ], 600)
             failures = plan_failures(root, steps)
             if failures:

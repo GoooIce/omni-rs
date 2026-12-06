@@ -104,6 +104,8 @@ def document_failures(root, config):
     failures = []
     permitted = {normalize(value, root) for values in targets(config).values() for value in values}
     paths = [root / "README.md", *sorted((root / "docs").rglob("*.md"))]
+    if (root / "experiments").is_dir():
+        paths.extend(sorted((root / "experiments").rglob("*.md")))
     for path in paths:
         if not path.is_file():
             continue
