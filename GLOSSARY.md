@@ -187,3 +187,29 @@ _Avoid_: global provider, model mode
 **Capability provider**:
 Either the default local Burn model or an explicitly selected OpenAI-compatible external endpoint (such as a local Magpie gateway) bound to one capability slot.
 _Avoid_: cloud fallback, remote engine
+
+## 自改进与模型定制
+
+**Self-improvement loop**:
+An iterative cycle that diagnoses model failures, gathers verified examples, and promotes a candidate only after it passes independent quality and retention gates, regardless of how weights are updated.
+_Avoid_: unqualified RSI, online training
+
+**Teacher harness**:
+An inference-time condition—such as an explicit instruction, privileged context, or deterministic preprocessor—applied to the same base model to elicit reference behavior stronger than the unassisted student.
+_Avoid_: prompt hack, synthetic oracle
+
+**Harness internalization**:
+A training-free adaptation method (BaseRSI) that captures activation gaps between a validated teacher harness and the unassisted student and encodes them into model weights or side branches without gradient updates.
+_Avoid_: RSI, LoRA fine-tuning
+
+**In-place neuron rewrite**:
+A zero-overhead checkpoint edit produced by harness internalization that replaces dormant neurons directly inside standard model weights so inference runs unchanged.
+_Avoid_: weight patching, full fine-tuning
+
+**Residual key bank**:
+A switchable side-branch artifact (`ReKeyBank`) produced by harness internalization for backbone layers that cannot absorb the edit directly into base weights.
+_Avoid_: LoRA adapter, loop adapter
+
+**Speech adapter**:
+The legacy gradient-trained adapter for on-device Chinese speech adaptation, distinct from a loop adapter and frozen against new task work.
+_Avoid_: loop adapter, voice checkpoint
