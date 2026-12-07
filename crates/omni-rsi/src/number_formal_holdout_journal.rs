@@ -6,11 +6,11 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Write, path::Path};
 
 const MAX_JOURNAL_BYTES: usize = 128 * 1024 * 1024;
-pub(super) const MAX_RECORDED_TEXT_BYTES: usize = 4096;
+pub(crate) const MAX_RECORDED_TEXT_BYTES: usize = 4096;
 const MAX_STREAM_BYTES: usize = 64 * 1024;
 const MAX_STREAM_FRAGMENTS: usize = 256;
 
-pub(super) fn bounded_text(text: &str) -> (&str, bool) {
+pub(crate) fn bounded_text(text: &str) -> (&str, bool) {
     if text.len() <= MAX_RECORDED_TEXT_BYTES {
         return (text, true);
     }
@@ -21,7 +21,7 @@ pub(super) fn bounded_text(text: &str) -> (&str, bool) {
     (&text[..end], false)
 }
 
-pub(super) struct Journal {
+pub(crate) struct Journal {
     file: File,
     hash: Sha256,
     written: usize,
@@ -29,18 +29,18 @@ pub(super) struct Journal {
 
 /// This value can be created only after every returned fragment and its end
 /// marker have been synchronized by `ObservationStream`.
-pub(super) struct CommittedText {
+pub(crate) struct CommittedText {
     text: String,
     end: TextEnd,
 }
 
 impl CommittedText {
-    pub(super) fn into_parts(self) -> (String, TextEnd) {
+    pub(crate) fn into_parts(self) -> (String, TextEnd) {
         (self.text, self.end)
     }
 }
 
-pub(super) struct ObservationStream<'a> {
+pub(crate) struct ObservationStream<'a> {
     journal: &'a mut Journal,
     observation_id: usize,
     text: String,
@@ -48,7 +48,7 @@ pub(super) struct ObservationStream<'a> {
     failed: bool,
 }
 
-pub(super) fn end_value(end: &TextEnd) -> serde_json::Value {
+pub(crate) fn end_value(end: &TextEnd) -> serde_json::Value {
     match end {
         TextEnd::Stop(token) => serde_json::json!({"stop_token":token}),
         TextEnd::Limit => serde_json::json!({"kind":"limit"}),
@@ -56,11 +56,8 @@ pub(super) fn end_value(end: &TextEnd) -> serde_json::Value {
     }
 }
 
-// A future trusted executor must use this seam; today it is exercised only by
-// the synthetic executor and cannot be reached through a production permit.
-#[cfg_attr(not(test), allow(dead_code))]
 impl ObservationStream<'_> {
-    pub(super) fn push(&mut self, fragment: &str) -> Result<(), String> {
+    pub(crate) fn push(&mut self, fragment: &str) -> Result<(), String> {
         if self.failed {
             return Err("holdout stream is already incomplete".into());
         }
@@ -104,7 +101,7 @@ impl ObservationStream<'_> {
         Ok(())
     }
 
-    pub(super) fn finish(self, end: TextEnd) -> Result<CommittedText, String> {
+    pub(crate) fn finish(self, end: TextEnd) -> Result<CommittedText, String> {
         if self.failed {
             return Err("holdout stream is incomplete".into());
         }
@@ -121,7 +118,7 @@ impl ObservationStream<'_> {
 }
 
 impl Journal {
-    pub(super) fn stream(&mut self, observation_id: usize) -> ObservationStream<'_> {
+    pub(crate) fn stream(&mut self, observation_id: usize) -> ObservationStream<'_> {
         ObservationStream {
             journal: self,
             observation_id,
@@ -131,7 +128,7 @@ impl Journal {
         }
     }
     #[cfg(unix)]
-    pub(super) fn create(directory: &Path, binding: &serde_json::Value) -> Result<Self, String> {
+    pub(crate) fn create(directory: &Path, binding: &serde_json::Value) -> Result<Self, String> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         let dir = crate::private_acl::checked_directory(directory)?;
@@ -168,11 +165,11 @@ impl Journal {
     }
 
     #[cfg(not(unix))]
-    pub(super) fn create(_: &Path, _: &serde_json::Value) -> Result<Self, String> {
+    pub(crate) fn create(_: &Path, _: &serde_json::Value) -> Result<Self, String> {
         Err("private holdout ACL verification is unsupported on this platform".into())
     }
 
-    pub(super) fn append(&mut self, value: &serde_json::Value) -> Result<(), String> {
+    pub(crate) fn append(&mut self, value: &serde_json::Value) -> Result<(), String> {
         let mut line = serde_json::to_vec(value).map_err(|error| error.to_string())?;
         line.push(b'\n');
         let total = self
@@ -189,7 +186,7 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn failure(&mut self, error: &str) -> Result<(), String> {
+    pub(crate) fn failure(&mut self, error: &str) -> Result<(), String> {
         let (message, complete) = bounded_text(error);
         self.append(&serde_json::json!({
             "record":"failure", "error":message, "error_complete":complete,
@@ -197,7 +194,7 @@ impl Journal {
         }))
     }
 
-    pub(super) fn sha256(&self) -> String {
+    pub(crate) fn sha256(&self) -> String {
         format!("{:x}", self.hash.clone().finalize())
     }
 }

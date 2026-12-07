@@ -26,6 +26,7 @@ mod idle_policy;
 mod lease;
 mod model_metal;
 mod number_blind_format;
+mod number_candidate_gate;
 mod number_dataset;
 mod number_development;
 mod number_formal_holdout;

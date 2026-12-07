@@ -138,6 +138,9 @@ impl DevelopmentRecord {
     pub fn source(&self) -> &BlindSource {
         &self.record.source
     }
+    pub(crate) fn pcm_sha256(&self) -> &str {
+        &self.pcm_sha256
+    }
     pub fn declaration(&self) -> &serde_json::Map<String, serde_json::Value> {
         &self.record.declaration
     }
@@ -368,6 +371,9 @@ impl DevelopmentData {
         self.blind
             .fingerprint()
             .expect("validated public metadata serializes")
+    }
+    pub(crate) fn blind(&self) -> &PublicMetadata {
+        &self.blind
     }
 
     /// Identities of the already validated train/dev case and group manifests.
@@ -845,7 +851,7 @@ fn validate_target_wav(
     })
 }
 
-fn open_root(path: &Path) -> Result<File, String> {
+pub(crate) fn open_root(path: &Path) -> Result<File, String> {
     crate::safe_fs::AnchoredDir::open_selected(path)
         .map(crate::safe_fs::AnchoredDir::into_file)
         .map_err(|e| format!("v3 dataset root: {e}"))
@@ -873,7 +879,7 @@ fn read_child(
     read_open_file(open_child(directory, name, false)?, limit, stop)
 }
 
-fn read_single_link_child(
+pub(crate) fn read_single_link_child(
     directory: &File,
     name: &str,
     limit: usize,
@@ -1295,7 +1301,7 @@ fn source_provenance(declaration: &serde_json::Map<String, serde_json::Value>) -
     }
 }
 
-fn case_identities(records: &[DevelopmentRecord]) -> Result<Vec<CaseIdentity>, String> {
+pub(crate) fn case_identities(records: &[DevelopmentRecord]) -> Result<Vec<CaseIdentity>, String> {
     records
         .iter()
         .map(|row| {
@@ -1331,7 +1337,7 @@ fn case_identities(records: &[DevelopmentRecord]) -> Result<Vec<CaseIdentity>, S
         .collect()
 }
 
-fn swap_mapping(dev: &[DevelopmentRecord]) -> Result<Vec<FrozenSwap>, String> {
+pub(crate) fn swap_mapping(dev: &[DevelopmentRecord]) -> Result<Vec<FrozenSwap>, String> {
     if dev.len() < 2 {
         return Err("development requires at least two distinct answers".into());
     }
@@ -1382,7 +1388,7 @@ fn valid_json_file(name: &str) -> bool {
         && name.ends_with(".json")
 }
 
-fn regression_identities(
+pub(crate) fn regression_identities(
     root: &Path,
     stop: &AtomicBool,
 ) -> Result<(String, Vec<RegressionIdentity>), String> {
@@ -1431,7 +1437,7 @@ fn regression_identities(
     Ok((format!("{:x}", Sha256::digest(plan_bytes)), identities))
 }
 
-fn hash_regular_path(
+pub(crate) fn hash_regular_path(
     path: &Path,
     anchor: Option<&Path>,
     limit: u64,
@@ -1611,7 +1617,7 @@ pub(crate) fn check_artifact_tree(path: &Path, stop: &AtomicBool) -> Result<(), 
     Ok(())
 }
 
-fn check_tool_binary(path: &Path) -> Result<(), String> {
+pub(crate) fn check_tool_binary(path: &Path) -> Result<(), String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1631,7 +1637,7 @@ fn check_tool_binary(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn model_and_codec_fingerprints(
+pub(crate) fn model_and_codec_fingerprints(
     path: &Path,
     stop: &AtomicBool,
 ) -> Result<(String, String), String> {
@@ -2111,7 +2117,7 @@ pub(crate) fn verify_open_development_recheck(
 }
 
 #[cfg(unix)]
-fn create_registration_directory(destination: &Path) -> Result<(), String> {
+pub(crate) fn create_registration_directory(destination: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -2128,6 +2134,6 @@ fn create_registration_directory(destination: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn create_registration_directory(_: &Path) -> Result<(), String> {
+pub(crate) fn create_registration_directory(_: &Path) -> Result<(), String> {
     Err("preregistration is unsupported on this platform".into())
 }

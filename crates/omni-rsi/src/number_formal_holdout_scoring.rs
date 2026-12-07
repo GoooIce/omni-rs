@@ -140,11 +140,8 @@ pub(super) fn compare(
     let audio = load_audio(opened, stop)?;
     let mut observations = Vec::with_capacity(cases.len() * OBSERVATIONS_PER_CASE);
     let mut counts = [[0_usize; 6]; 2];
-    let mut pairs = Vec::with_capacity(cases.len());
-    let mut text_bytes = 0_usize;
-    for (case_index, case) in cases.iter().enumerate() {
-        let silence = vec![0.0; audio[case_index].len()];
-        let mut originals = [
+    let mut originals = vec![
+        [
             PairedOutcome {
                 correct: false,
                 normal_end: false,
@@ -154,7 +151,12 @@ pub(super) fn compare(
                 normal_end: false,
             },
         ];
-        for (arm_index, arm) in ["baseline", "candidate"].into_iter().enumerate() {
+        cases.len()
+    ];
+    let mut text_bytes = 0_usize;
+    for (arm_index, arm) in ["baseline", "candidate"].into_iter().enumerate() {
+        for (case_index, case) in cases.iter().enumerate() {
+            let silence = vec![0.0; audio[case_index].len()];
             for (condition_index, condition, input) in [
                 (0, "original", Some(case_index)),
                 (1, "swapped", Some(swaps[case_index])),
@@ -215,7 +217,7 @@ pub(super) fn compare(
                 }
                 counts[arm_index][3 + condition_index] += usize::from(normal_end);
                 if condition_index == 0 {
-                    originals[arm_index] = PairedOutcome {
+                    originals[case_index][arm_index] = PairedOutcome {
                         correct: correct == Some(true),
                         normal_end,
                     };
@@ -228,16 +230,20 @@ pub(super) fn compare(
                 observations.push(observation);
             }
         }
-        pairs.push(PairedCase {
+    }
+    let pairs: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(case_index, case)| PairedCase {
             case_id: case.case_id.clone(),
             original_id: case.recording_sha256.clone(),
             family_id: case.family_sha256.clone(),
             speaker_id: case.speaker_sha256.clone(),
             session_id: case.session_sha256.clone(),
-            baseline: originals[0].clone(),
-            candidate: originals[1].clone(),
-        });
-    }
+            baseline: originals[case_index][0].clone(),
+            candidate: originals[case_index][1].clone(),
+        })
+        .collect();
     let stats = paired_statistics(&pairs)?;
     let metrics = |values: [usize; 6]| {
         serde_json::json!({

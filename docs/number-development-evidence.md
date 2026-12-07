@@ -82,3 +82,36 @@ v3 语音包装已处理 `Limit` 且末帧为 EOS 的情况：有效 PCM 仍送�
 4. 只有实际执行路径及验证器完成上述检查后，才在模块内部创建绑定冻结协议、原始结果、候选和保留公开元数据指纹的不可伪造 `VerifiedDevelopment`；不能提供接收任意调用方布尔值或哈希的公开构造器。随后才使用同一本地账本原子占用，再读取并验证盲保留内容；中断仍视为消耗，不自动发布或启用候选。
 
 这些措施为遵守协议的本地进程提供可审计的顺序和防误用约束；具有同一账户文件或进程控制权的人仍可绕过或伪造本地工件，不能把它们宣称为远程硬件认证。
+
+## 候选格式解耦的原生开发门控（ADR-0009 / #90）
+
+`omni_rsi::number_candidate_gate` 与无训练依赖的示例入口 `number_candidate_gate` 将预注册、原生开发复算和复核从 Rust/Burn 训练检查点、训练源码哈希以及离线 Python 拟合脚本彻底解耦，仅依赖推理后端 `B: Backend`（不要求 `training` / `AutodiffBackend` 特性）。
+
+支持的候选产物（`CandidateArtifact`）：
+
+- `StockBase`：未修改的官方 `LFM3-Omni` 底座目录（对照臂）。
+- `StandaloneWeights`：独立 `LFM3-Omni` 权重目录（如 BaseRSI 原位改写单文件/分片 `model.safetensors`，或内置 `loop_config.json` 的打包权重）；检查解码与词表配置与底座一致并冻结完整权重与 codec 指纹。
+- `LoopAdapter`：官方底座 + 经 `LoopAdapterConfig::validate` 与 `weights_sha256` 校验的 `loop-lfm3-v1` 适配器目录及冻结的 `LoopRuntimeOptions`（`depth`、`cd_omega_bits`、`cd_ref`、`anchor_only`）。
+
+协议身份（`protocol.json`, `version = 2`）绑定任务规则、隔离 `layout.v3` 数据与分组、确定性不同答案一对一交换映射、公开盲保留元数据 v2 指纹、底座/codec/候选指纹、冻结解码参数（含 `f32`/`f16` 精度）、可选 R2T2/Breeze 指纹、五类回归输入以及**仅限评测与账本源码**的 `evaluation_code_sha256`；修改离线 Python 拟合脚本或遗留 Burn 训练源码不会破坏既有评测注册。
+
+真实原生开发评估（`evaluate_development_native`）按臂依次加载底座与候选（`StandaloneWeights` 切换前先释放底座显存），对每题的原音、冻结交换音和等长静音使用全新 cache 推理，逐 token 增量同步写入 `0600` 权限的 `raw-observations.jsonl`，执行前后双重重验注册，按实际输入 PCM 与停止词策略重算正确率、正常结束率及 95% Bonferroni–Clopper–Pearson 成对区间，并在发布前调用 `recheck_candidate_report` 核对 `report.json` 与 `raw-observations.jsonl` 摘要一致。mock/注入路径（`evaluate_development_with`）与任何缺少五类回归或未核验真人来源/授权的真实运行均固定返回 `status = "insufficient_evidence"`、`candidate_eligible = false`，永不签发盲保留读取资格或自动启用候选。
+
+示例命令（不依赖 `training` 特性，不读取盲保留秘密，不消耗真实盲保留账本）：
+
+```sh
+./scripts/cargo run --offline --locked --manifest-path crates/omni-rsi/Cargo.toml \
+  --no-default-features --features native,metal --example number_candidate_gate -- \
+  preregister --model "$MODEL" --data "$V3_DATA" --registration "$REG_DIR" \
+  --loop-adapter "$LOOP_DIR" --precision f16
+
+./scripts/cargo run --offline --locked --manifest-path crates/omni-rsi/Cargo.toml \
+  --no-default-features --features native,metal --example number_candidate_gate -- \
+  dev --model "$MODEL" --data "$V3_DATA" --registration "$REG_DIR" \
+  --report-dir "$REPORT_DIR" --loop-adapter "$LOOP_DIR" --precision f16
+
+./scripts/cargo run --offline --locked --manifest-path crates/omni-rsi/Cargo.toml \
+  --no-default-features --features native,metal --example number_candidate_gate -- \
+  recheck --model "$MODEL" --data "$V3_DATA" --registration "$REG_DIR" \
+  --report-dir "$REPORT_DIR" --loop-adapter "$LOOP_DIR" --precision f16
+```

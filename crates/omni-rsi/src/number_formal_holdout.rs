@@ -17,7 +17,7 @@ use std::{
 #[path = "number_formal_holdout_identity.rs"]
 mod identity;
 #[path = "number_formal_holdout_journal.rs"]
-mod journal;
+pub(crate) mod journal;
 #[path = "number_formal_holdout_scoring.rs"]
 mod scoring;
 
@@ -50,6 +50,29 @@ pub struct QualifiedSession {
 }
 
 impl QualifiedSession {
+    #[allow(dead_code)]
+    pub(crate) fn from_verified_native(
+        public: PublicMetadata,
+        verified: VerifiedDevelopment,
+        paths: &HoldoutPaths<'_>,
+        stop_tokens: Vec<u32>,
+        executor: Box<dyn HoldoutInference>,
+    ) -> Result<Self, String> {
+        let checked = verify_development_metadata(&public, &verified)?;
+        let formal = identity::compute(verified.identities().1, &stop_tokens)?;
+        Ok(Self {
+            public: checked,
+            verified,
+            ledger: paths.ledger.to_owned(),
+            ledger_target: paths.ledger.to_owned(),
+            private: paths.private.to_owned(),
+            report: paths.report.to_owned(),
+            executor: Executor::Native(executor),
+            stop_tokens: formal.stop_tokens,
+            formal_comparison_sha256: formal.comparison_sha256,
+        })
+    }
+
     /// Change only the output location of a still-unconsumed session. This
     /// performs the same path checks as execution without opening private data.
     pub fn rebind_report(&mut self, report: &Path) -> Result<(), HoldoutError> {
@@ -64,10 +87,24 @@ impl QualifiedSession {
     }
 }
 
+/// Internal inference seam for native `lfm3-omni` holdout evaluation.
+/// Callers outside this crate cannot construct or inject implementations.
+pub(crate) trait HoldoutInference {
+    fn infer(
+        &mut self,
+        arm: &str,
+        samples: &[f32],
+        stop: &AtomicBool,
+        stream: journal::ObservationStream<'_>,
+    ) -> Result<journal::CommittedText, String>;
+}
+
 #[cfg_attr(test, allow(dead_code))]
 enum Executor {
     #[allow(dead_code)]
     Unavailable,
+    #[allow(dead_code)]
+    Native(Box<dyn HoldoutInference>),
     #[cfg(test)]
     Synthetic,
     #[cfg(test)]
@@ -100,6 +137,7 @@ impl Executor {
     fn available(&self) -> bool {
         match self {
             Self::Unavailable => false,
+            Self::Native(_) => true,
             #[cfg(test)]
             Self::Synthetic
             | Self::SyntheticInvalidStop
@@ -120,6 +158,7 @@ impl Executor {
     fn execution(&self) -> &'static str {
         match self {
             Self::Unavailable => "unavailable",
+            Self::Native(_) => "local_rust_lfm3_omni",
             #[cfg(test)]
             Self::Synthetic
             | Self::SyntheticInvalidStop
@@ -147,6 +186,7 @@ impl Executor {
         let _ = (stop, &mut stream);
         match self {
             Self::Unavailable => Err("frozen holdout executor is not connected".into()),
+            Self::Native(runner) => runner.infer(_arm, _samples, stop, stream),
             #[cfg(test)]
             Self::Synthetic => {
                 stream.push("13")?;
