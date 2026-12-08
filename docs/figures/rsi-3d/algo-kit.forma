@@ -1,0 +1,122 @@
+# omni-rs Deep Algorithm 3D Animation — Forma Watertight Geometry Kit (Z-up, meters)
+# Every primitive is centered cleanly at local origin so Three.js can instantiate,
+# morph, orient, and choreograph real beveled Forma CAD solids across all 7 chapters.
+
+# 1. Precision 3D Vector Arrow Components (shaft along +Z from 0..1 -> Three.js +Y from 0..1)
+vec_shaft = cyl(0.038, 1.0, segs=20, z0=0.0)
+  | mat("kit_white", color=(0.94, 0.96, 0.99), metallic=0.22, roughness=0.30)
+  | group("kit/vec_shaft")
+
+vec_head = cone(0.105, 0.008, 0.30, segs=20, z0=0.0)
+  | mat("kit_white", color=(0.94, 0.96, 0.99), metallic=0.25, roughness=0.26)
+  | group("kit/vec_head")
+
+# 2. Precision Token / Activation Node Orb
+token_orb = sphere(0.115, segs=24)
+  | mat("kit_orb", color=(0.92, 0.95, 0.99), metallic=0.18, roughness=0.24)
+  | group("kit/token_orb")
+
+# 3. Beveled Data Bar / Probability Column (anchored z0=0 -> Three.js Y from 0..1)
+bar_unit = box(0.32, 0.32, 1.0, z0=0.0)
+  | bevel(vertical, 0.04, segs=2)
+  | bevel(top_rim, 0.025, segs=1)
+  | mat("kit_bar", color=(0.90, 0.94, 0.97), metallic=0.28, roughness=0.34)
+  | group("kit/bar_unit")
+
+# 4. Precision Weight Matrix Slab (centered at origin for W, W1, W2, W3, A, B)
+matrix_slab = box(1.0, 1.0, 0.14)
+  | bevel(vertical, 0.045, segs=2)
+  | bevel(top_rim, 0.02, segs=1)
+  | bevel(bottom_rim, 0.02, segs=1)
+  | mat("kit_slab", color=(0.86, 0.90, 0.95), metallic=0.45, roughness=0.34)
+  | group("kit/matrix_slab")
+
+# 5. SwiGLU Neuron Stripe Cartridge (beveled thin slice for W1/W3/W2 row & col surgery)
+neuron_stripe = box(1.04, 0.088, 0.18)
+  | bevel(all, 0.015, segs=1)
+  | mat("kit_stripe", color=(0.92, 0.96, 0.98), metallic=0.52, roughness=0.24)
+  | group("kit/neuron_stripe")
+
+# 6. Orthogonal Hyperplane / Subspace Disc with Machined Perimeter Rim (normal +Z -> Three.js +Y)
+plane_disc = cyl(1.0, 0.026, segs=48)
+  | mat("kit_plane", color=(0.88, 0.93, 0.98), metallic=0.15, roughness=0.18, alpha=0.45)
+  | group("kit/plane_disc")
+
+plane_ring = torus(1.0, 0.028, segs=48)
+  | mat("kit_ring", color=(0.92, 0.95, 0.99), metallic=0.72, roughness=0.24)
+  | group("kit/plane_ring")
+
+# 7. Sculpted Convex Loss-Landscape Bowl (revolved parabolic cup for logistic/AdamW GD)
+loss_bowl = revolve([
+    (0.0,  0.00),
+    (0.35, 0.05),
+    (0.70, 0.19),
+    (1.05, 0.44),
+    (1.40, 0.80),
+    (1.75, 1.26),
+    (2.05, 1.76),
+    (2.14, 1.76),
+    (2.14, 1.64),
+    (1.75, 1.12),
+    (1.30, 0.60),
+    (0.75, 0.14),
+    (0.0, -0.09)
+  ], segs=48)
+  | mat("kit_bowl", color=(0.78, 0.86, 0.92), metallic=0.25, roughness=0.38, alpha=0.72)
+  | group("kit/loss_bowl")
+
+# 8. RMSNorm Hypersphere Shell (for post_ffn_norm nonlinear projection distortion)
+norm_sphere = sphere(1.0, segs=36)
+  | mat("kit_sphere", color=(0.94, 0.35, 0.42), metallic=0.10, roughness=0.12, alpha=0.34, transmission=0.55)
+  | group("kit/norm_sphere")
+
+# 9. Closed-Form SVD Octahedral Prism
+svd_octa = cone(0.62, 0.06, 0.65, segs=6, z0=0.0)
+  | add(cone(0.06, 0.62, 0.65, segs=6, z0=-0.65))
+  | mat("kit_prism", color=(0.86, 0.92, 0.98), metallic=0.35, roughness=0.16, alpha=0.80)
+  | group("kit/svd_octa")
+
+# 10. Precision Threshold Gate Archway (Holm p<=0.05 & #90 Blind Holdout Gate)
+gate_arch = box(0.14, 0.16, 1.80, at=(-1.15, 0.0, 0.0), z0=0.0)
+  | bevel(top_rim, 0.02, segs=1)
+  | add(box(0.14, 0.16, 1.80, at=(1.15, 0.0, 0.0), z0=0.0) | bevel(top_rim, 0.02, segs=1))
+  | add(box(2.50, 0.20, 0.16, at=(0.0, 0.0, 0.0), z0=1.74) | bevel(all, 0.025, segs=1))
+  | mat("kit_gate", color=(0.88, 0.91, 0.95), metallic=0.68, roughness=0.28)
+  | group("kit/gate_arch")
+
+# 11. Origin Coordinate Hub
+origin_hub = cyl(0.14, 0.14, segs=8)
+  | bevel(all, 0.025, segs=1)
+  | mat("kit_hub", color=(0.88, 0.92, 0.96), metallic=0.75, roughness=0.25)
+  | group("kit/origin_hub")
+
+# 12. Counterfactual Chart Card Frame
+chart_frame = box(1.36, 0.10, 1.36)
+  | bevel(all, 0.025, segs=1)
+  | mat("kit_frame", color=(0.85, 0.89, 0.93), metallic=0.32, roughness=0.40)
+  | group("kit/chart_frame")
+
+# 13. Sculpted 3D SiLU Gate Transfer Ribbon (extruded exact SiLU activation profile!)
+silu_ramp = extrude2d([
+    (-2.0,  0.00), (-1.4, -0.02), (-0.8, -0.04), (-0.3, -0.02),
+    ( 0.0,  0.04), ( 0.3,  0.18), ( 0.6,  0.42), ( 0.9,  0.70),
+    ( 1.2,  0.94), ( 1.6,  1.22), ( 2.0,  1.46),
+    ( 2.0,  1.34), ( 1.6,  1.10), ( 1.2,  0.82), ( 0.9,  0.58),
+    ( 0.6,  0.30), ( 0.3,  0.06), ( 0.0, -0.08), (-0.3, -0.14),
+    (-0.8, -0.16), (-1.4, -0.14), (-2.0, -0.12)
+  ], -0.45, 0.45)
+  | rot(90, 0, 0)
+  | mat("kit_silu", color=(0.92, 0.96, 0.99), metallic=0.30, roughness=0.26, alpha=0.88)
+  | group("kit/silu_ramp")
+
+# 14. Sculpted 3D KL12 Line-Search U-Curve Ribbon (exact voice_style_report.json L0 curve!)
+# x in [-1.75..1.75] mapped to gamma 0.00..2.00; y mapped to KL 0.1617 -> 0.0946 (min @ 1.50) -> 0.1060
+kl_ribbon = extrude2d([
+    (-1.75, 1.62), (-1.31, 1.45), (-0.88, 1.26), (-0.44, 1.12),
+    ( 0.00, 1.02), ( 0.44, 0.96), ( 0.88, 0.95), ( 1.75, 1.06),
+    ( 1.75, 0.94), ( 0.88, 0.83), ( 0.44, 0.84), ( 0.00, 0.90),
+    (-0.44, 1.00), (-0.88, 1.14), (-1.31, 1.33), (-1.75, 1.50)
+  ], -0.18, 0.18)
+  | rot(90, 0, 0)
+  | mat("kit_kl", color=(0.90, 0.96, 0.98), metallic=0.35, roughness=0.25)
+  | group("kit/kl_ribbon")
