@@ -358,20 +358,6 @@ script_mod! {
                                         View{width: Fill height: Fit flow: Right spacing: 8 ckpt_yuevae_action := SpeechButton{text: "一键下载" height: 30} ckpt_yuevae_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_yuevae_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_yuevae_choose := QuietButton{text: "选择本地目录…" height: 30}}
                                     }
                                     CheckpointItem{
-                                        SpeechLabel{text: "MiniCPM-V-4.7-1B"}
-                                        ckpt_vlm1b_status := MutedLabel{text: ""}
-                                        ckpt_vlm1b_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_vlm1b_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
-                                        ckpt_vlm1b_hint := MutedLabel{text: ""}
-                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_vlm1b_action := SpeechButton{text: "一键下载" height: 30} ckpt_vlm1b_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_vlm1b_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_vlm1b_choose := QuietButton{text: "选择本地目录…" height: 30}}
-                                    }
-                                    CheckpointItem{
-                                        SpeechLabel{text: "MiniCPM-V-4.7-35B-A3B-int4"}
-                                        ckpt_vlm35b_status := MutedLabel{text: ""}
-                                        ckpt_vlm35b_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_vlm35b_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
-                                        ckpt_vlm35b_hint := MutedLabel{text: ""}
-                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_vlm35b_action := SpeechButton{text: "一键下载" height: 30} ckpt_vlm35b_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_vlm35b_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_vlm35b_choose := QuietButton{text: "选择本地目录…" height: 30}}
-                                    }
-                                    CheckpointItem{
                                         SpeechLabel{text: "LFM3-Omni-2B"}
                                         ckpt_omni_status := MutedLabel{text: ""}
                                         ckpt_omni_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_omni_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
@@ -1100,30 +1086,6 @@ script_mod! {
                                                     image_step_6 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
                                                     image_step_7 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
                                                     image_step_8 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                }
-                                                image_1b_caption := MutedLabel{text: "MiniCPM-V-4.7-1B 投影"}
-                                                image_1b_steps := View{
-                                                    width: Fill height: Fill flow: Right spacing: 4
-                                                    image_1b_step_1 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_1b_step_2 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_1b_step_3 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_1b_step_4 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_1b_step_5 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_1b_step_6 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_1b_step_7 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_1b_step_8 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                }
-                                                image_35b_caption := MutedLabel{text: "MiniCPM-V-4.7-35B-A3B-int4 投影"}
-                                                image_35b_steps := View{
-                                                    width: Fill height: Fill flow: Right spacing: 4
-                                                    image_35b_step_1 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_35b_step_2 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_35b_step_3 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_35b_step_4 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_35b_step_5 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_35b_step_6 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_35b_step_7 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_35b_step_8 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
                                                 }
                                             }
                                         }

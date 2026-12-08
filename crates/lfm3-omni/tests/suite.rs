@@ -18,6 +18,7 @@ mod media_binding;
 mod media_io;
 mod media_reference;
 mod metal_reference;
+mod rekey_reference;
 mod sampling_reference;
 mod speech_adapter;
 mod speech_foreground;

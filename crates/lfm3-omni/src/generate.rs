@@ -57,21 +57,35 @@ pub fn generate_greedy<B: Backend>(
             });
         }
         let [_, n, width] = hidden.dims();
-        let logits = model
+        let last_logits = model
             .logits(hidden.slice([0..1, n - 1..n, 0..width]))
+            .reshape([1, model.vocab_size()]);
+        let top_id = last_logits
+            .clone()
+            .argmax(1)
             .into_data()
-            .convert::<f32>()
-            .to_vec::<f32>()
-            .map_err(|e| Error::Inference(format!("read logits: {e}")))?;
-        let best = logits
-            .iter()
-            .enumerate()
-            .filter(|(id, value)| {
-                value.is_finite() && !options.suppress_tokens.contains(&(*id as u32))
-            })
-            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
-            .ok_or_else(|| Error::Inference("no finite unsuppressed text logits".into()))?
-            .0 as u32;
+            .convert::<i32>()
+            .to_vec::<i32>()
+            .map_err(|e| Error::Inference(format!("read argmax: {e}")))?[0]
+            as u32;
+        let best = if !options.suppress_tokens.contains(&top_id) {
+            top_id
+        } else {
+            let logits = last_logits
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .map_err(|e| Error::Inference(format!("read logits: {e}")))?;
+            logits
+                .iter()
+                .enumerate()
+                .filter(|(id, value)| {
+                    value.is_finite() && !options.suppress_tokens.contains(&(*id as u32))
+                })
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .ok_or_else(|| Error::Inference("no finite unsuppressed text logits".into()))?
+                .0 as u32
+        };
         hidden = model.forward(&[best], cache)?;
         tokens.push(best);
         if !on_token(best) || cancelled.load(Ordering::Relaxed) {
@@ -116,6 +130,9 @@ pub struct OmniOptions {
     pub audio_repetition_window: usize,
     /// Enable the checkpoint's `<think>` reasoning prefix when rendering prompts.
     pub enable_thinking: bool,
+    /// When true, decode generated speech frames in one batched `codec.decode` pass at the end
+    /// instead of running `codec.decode_stream` on every single audio frame (faster offline TTS).
+    pub batch_codec_decode: bool,
 }
 impl Default for OmniOptions {
     fn default() -> Self {
@@ -129,6 +146,7 @@ impl Default for OmniOptions {
             audio_repetition_penalty: 1.2,
             audio_repetition_window: 64,
             enable_thinking: false,
+            batch_codec_decode: false,
         }
     }
 }

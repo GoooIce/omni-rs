@@ -1,5 +1,5 @@
 //! LFM3's per-frame vision tower and multimodal projector.
-use crate::text::norm;
+use crate::text::{RmsNorm, norm};
 use burn::tensor::{
     FloatDType, Tensor, TensorData, activation::silu, backend::Backend, module, ops::ConvOptions,
 };
@@ -152,8 +152,8 @@ struct Attention<B: Backend> {
     k: Linear<B>,
     v: Linear<B>,
     out: Linear<B>,
-    q_norm: Norm<B>,
-    k_norm: Norm<B>,
+    q_norm: RmsNorm<B>,
+    k_norm: RmsNorm<B>,
     heads: usize,
     kv_heads: usize,
     dim: usize,
@@ -260,8 +260,8 @@ enum Operator<B: Backend> {
 }
 struct Layer<B: Backend> {
     op: Operator<B>,
-    op_norm: Norm<B>,
-    ffn_norm: Norm<B>,
+    op_norm: RmsNorm<B>,
+    ffn_norm: RmsNorm<B>,
     w1: Linear<B>,
     w2: Linear<B>,
     w3: Linear<B>,
@@ -310,7 +310,7 @@ pub struct VisionEncoder<B: Backend> {
     config: VisionEncoderConfig,
     precision: Precision,
     patchifier: Linear<B>,
-    initial_norm: Norm<B>,
+    initial_norm: RmsNorm<B>,
     layers: Vec<Layer<B>>,
     projector_norm: Norm<B>,
     projector_1: Linear<B>,

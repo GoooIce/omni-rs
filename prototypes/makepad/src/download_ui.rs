@@ -99,7 +99,7 @@ struct RowIds {
     choose: &'static [LiveId],
 }
 
-fn checkpoint_rows() -> [RowIds; 11] {
+fn checkpoint_rows() -> [RowIds; 9] {
     [
         RowIds {
             id: CheckpointId::Confucius4R2t2,
@@ -190,28 +190,6 @@ fn checkpoint_rows() -> [RowIds; 11] {
             choose: ids!(ckpt_yuevae_choose),
         },
         RowIds {
-            id: CheckpointId::MiniCpmV47_1b,
-            status: ids!(ckpt_vlm1b_status),
-            progress: ids!(ckpt_vlm1b_progress),
-            progress_fill: ids!(ckpt_vlm1b_progress_fill),
-            hint: ids!(ckpt_vlm1b_hint),
-            action: ids!(ckpt_vlm1b_action),
-            pause: ids!(ckpt_vlm1b_pause),
-            cancel: ids!(ckpt_vlm1b_cancel),
-            choose: ids!(ckpt_vlm1b_choose),
-        },
-        RowIds {
-            id: CheckpointId::MiniCpmV47_35bInt4,
-            status: ids!(ckpt_vlm35b_status),
-            progress: ids!(ckpt_vlm35b_progress),
-            progress_fill: ids!(ckpt_vlm35b_progress_fill),
-            hint: ids!(ckpt_vlm35b_hint),
-            action: ids!(ckpt_vlm35b_action),
-            pause: ids!(ckpt_vlm35b_pause),
-            cancel: ids!(ckpt_vlm35b_cancel),
-            choose: ids!(ckpt_vlm35b_choose),
-        },
-        RowIds {
             id: CheckpointId::Lfm3Omni2b,
             status: ids!(ckpt_omni_status),
             progress: ids!(ckpt_omni_progress),
@@ -279,10 +257,6 @@ impl App {
             state
                 .ctrl
                 .set_directory(CheckpointId::BreezeTts2, t.path().to_path_buf());
-            state.ctrl.set_directory(
-                CheckpointId::MiniCpmV47_35bInt4,
-                t.enhancement_checkpoint().to_path_buf(),
-            );
         }
         if let Some(tr) = &self.translation {
             state
@@ -525,7 +499,6 @@ impl App {
                 | CheckpointId::Yue2_3b
                 | CheckpointId::Yue2Vae => d.music_missing_checkpoint = Some(id),
                 CheckpointId::Lfm3Omni2b => d.omni_missing_shown = true,
-                _ => {}
             }
         }
         self.refresh_download_controls(cx);
@@ -549,7 +522,6 @@ impl App {
                         }
                     }
                     CheckpointId::Lfm3Omni2b => d.omni_missing_shown = false,
-                    _ => {}
                 }
             }
         }
@@ -659,11 +631,6 @@ impl App {
                     ),
                 );
             }
-            CheckpointId::MiniCpmV47_35bInt4 => {
-                if let Some(t) = self.tts.as_mut() {
-                    t.set_enhancement_checkpoint(dir.to_path_buf());
-                }
-            }
             CheckpointId::Lfm3Omni2b => {
                 self.ui
                     .text_input(cx, ids!(omni_model))
@@ -673,7 +640,6 @@ impl App {
                     .label(cx, ids!(omni_status))
                     .set_text(cx, "LFM3-Omni-2B 目录已就绪 · 点击「载入」即可使用");
             }
-            CheckpointId::MiniCpmV47_1b => {}
         }
     }
 
@@ -700,7 +666,6 @@ impl App {
                             }
                         }
                         CheckpointId::Lfm3Omni2b => d.omni_missing_shown = false,
-                        _ => {}
                     }
                     (id, d.ctrl.directory(id))
                 })

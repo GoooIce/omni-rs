@@ -5018,44 +5018,23 @@ dependencies = [
  "clap",
  "ctrlc",
  "cubecl",
+ "half",
  "hound",
  "image",
  "libc",
  "minijinja",
  "minijinja-contrib",
+ "omni-kernel",
  "omni-r2t2",
  "rand 0.9.5",
  "rustfft",
+ "safetensors 0.6.2",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokenizers",
  "unicode-normalization",
-]
-
-[[package]]
-name = "omni-minicpm-v"
-version = "0.1.0"
-dependencies = [
- "burn",
- "burn-cubecl",
- "burn-fusion",
- "burn-tensor",
- "clap",
- "ctrlc",
- "cubecl",
- "half",
- "image",
- "omni-r2t2",
- "pollster",
- "safetensors 0.6.2",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokenizers",
 ]
 
 [[package]]
@@ -5095,7 +5074,6 @@ dependencies = [
  "objc2-metal",
  "omni-hub",
  "omni-kernel",
- "omni-minicpm-v",
  "omni-r2t2",
  "serde",
  "serde_json",
@@ -5717,7 +5695,6 @@ dependencies = [
  "omni-hub",
  "omni-hy-mt",
  "omni-lfm3",
- "omni-minicpm-v",
  "omni-music",
  "omni-qwen-image",
  "omni-r2t2",
@@ -6084,7 +6061,6 @@ name = "resin-metal"
 version = "0.1.0"
 dependencies = [
  "burn",
- "omni-minicpm-v",
  "omni-r2t2",
  "resin-core",
  "serde",

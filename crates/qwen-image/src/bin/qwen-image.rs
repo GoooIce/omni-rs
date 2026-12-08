@@ -64,11 +64,6 @@ enum Command {
         /// model's canvas decision. Requires a local rewrite backend.
         #[arg(long)]
         rewrite: bool,
-        /// MiniCPM-V checkpoint directory for `--rewrite` (crate feature
-        /// `rewrite`; default models/MiniCPM-V-4.7-35B-A3B-int4).
-        #[cfg(feature = "rewrite")]
-        #[arg(long = "rewrite-model", default_value = omni_qwen_image::rewrite::minicpm::DEFAULT_MODEL_DIR)]
-        rewrite_model: PathBuf,
         #[arg(long, default_value_t = 42)]
         seed: u64,
         #[arg(long, default_value = "qwen-image.png")]
@@ -145,8 +140,6 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
             images,
             reference_resolution,
             rewrite,
-            #[cfg(feature = "rewrite")]
-            rewrite_model,
         } => {
             // Any explicit canvas flag fixes the canvas; the rewrite model's
             // ratio decision only applies when the user left sizing alone.
@@ -157,25 +150,6 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
             if rewrite {
                 use omni_qwen_image::rewrite::{self, RatioDecision};
                 let profile = rewrite::TaskProfile::select(!images.is_empty());
-                #[cfg(feature = "rewrite")]
-                let mut backend: Box<dyn rewrite::Rewriter> = {
-                    eprintln!(
-                        "rewrite：加载 MiniCPM-V 后端 {}（独立非 fusion 运行时）",
-                        rewrite_model.display()
-                    );
-                    // The rewriter runs on its own raw cubecl backend, not the
-                    // diffusion model's fusion wrapper — see
-                    // `rewrite::minicpm::Native`.
-                    let rewrite_device = Default::default();
-                    Box::new(
-                        rewrite::minicpm::MinicpmRewriter::<rewrite::minicpm::Native>::load(
-                            &rewrite_model,
-                            p,
-                            &rewrite_device,
-                        )?,
-                    )
-                };
-                #[cfg(not(feature = "rewrite"))]
                 let mut backend = rewrite::default_backend()?;
                 progress(Progress {
                     stage: "rewrite",

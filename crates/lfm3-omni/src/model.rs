@@ -736,6 +736,32 @@ impl<B: Backend> OmniModel<B> {
         media: &[PreparedMedia<B>],
         frames: &[Vec<u32>],
     ) -> Result<Tensor<B, 3>> {
+        let (full_embeds, prompt_len) =
+            self.prepare_speech_embeddings_with_media(messages, media, frames)?;
+        let hidden = self
+            .text
+            .forward_embeddings(full_embeds, &mut self.new_text_cache())?;
+        let width = hidden.dims()[2];
+        Ok(hidden.slice([0..1, prompt_len..prompt_len + frames.len(), 0..width]))
+    }
+
+    /// Build `[1, prompt_len + 1 + frames.len(), hidden]` speech teacher-forcing embeddings
+    /// alongside `prompt_len`, enabling exact `capture_regap_pair` / `capture_route_inputs`
+    /// on TTS backbone trajectories (`tts_norm`, `tts_prosody`, plain TTS protection).
+    pub fn prepare_speech_embeddings(
+        &self,
+        messages: &[serde_json::Value],
+        frames: &[Vec<u32>],
+    ) -> Result<(Tensor<B, 3>, usize)> {
+        self.prepare_speech_embeddings_with_media(messages, &[], frames)
+    }
+
+    pub fn prepare_speech_embeddings_with_media(
+        &self,
+        messages: &[serde_json::Value],
+        media: &[PreparedMedia<B>],
+        frames: &[Vec<u32>],
+    ) -> Result<(Tensor<B, 3>, usize)> {
         if frames.is_empty() {
             return Err(Error::Audio(
                 "speech training needs at least one frame".into(),
@@ -745,7 +771,7 @@ impl<B: Backend> OmniModel<B> {
         if prompt.ids.is_empty() {
             return Err(Error::Inference("speech training prompt is empty".into()));
         }
-        let first = prompt.ids.len();
+        let prompt_len = prompt.ids.len();
         let mut embeddings = Vec::with_capacity(frames.len() + 2);
         embeddings.push(prompt.embeddings);
         embeddings.push(
@@ -755,11 +781,7 @@ impl<B: Backend> OmniModel<B> {
         for frame in frames {
             embeddings.push(self.speech_frame_embedding(frame)?);
         }
-        let hidden = self
-            .text
-            .forward_embeddings(Tensor::cat(embeddings, 1), &mut self.new_text_cache())?;
-        let width = hidden.dims()[2];
-        Ok(hidden.slice([0..1, first..first + frames.len(), 0..width]))
+        Ok((Tensor::cat(embeddings, 1), prompt_len))
     }
 
     /// Predict answer tokens after a prompt assembled by the inference path.
@@ -928,13 +950,15 @@ impl<B: Backend> OmniModel<B> {
                     codes.fill(self.settings.audio_eos_code);
                     mode = OutputMode::Text;
                     events.push(OmniEvent::SpeechCodes(codes.clone()));
-                    if let Some(mut stream) = codec_stream.take() {
-                        let tail = self.codec.decode_stream(&[], &mut stream, true)?;
-                        if !tail.is_empty() {
-                            events.push(OmniEvent::Pcm {
-                                samples: tail,
-                                sample_rate: self.codec.sample_rate(),
-                            });
+                    if !options.batch_codec_decode {
+                        if let Some(mut stream) = codec_stream.take() {
+                            let tail = self.codec.decode_stream(&[], &mut stream, true)?;
+                            if !tail.is_empty() {
+                                events.push(OmniEvent::Pcm {
+                                    samples: tail,
+                                    sample_rate: self.codec.sample_rate(),
+                                });
+                            }
                         }
                     }
                 } else {
@@ -945,24 +969,19 @@ impl<B: Backend> OmniModel<B> {
                         }
                     }
                     events.push(OmniEvent::SpeechCodes(codes.clone()));
-                    let stream = codec_stream.get_or_insert_with(|| self.codec.new_stream());
-                    let chunk = self.codec.decode_stream(&[codes.clone()], stream, false)?;
-                    if !chunk.is_empty() {
-                        events.push(OmniEvent::Pcm {
-                            samples: chunk,
-                            sample_rate: self.codec.sample_rate(),
-                        });
+                    if !options.batch_codec_decode {
+                        let stream = codec_stream.get_or_insert_with(|| self.codec.new_stream());
+                        let chunk = self.codec.decode_stream(&[codes.clone()], stream, false)?;
+                        if !chunk.is_empty() {
+                            events.push(OmniEvent::Pcm {
+                                samples: chunk,
+                                sample_rate: self.codec.sample_rate(),
+                            });
+                        }
                     }
                 }
                 self.speech_frame_embedding(&codes)?
             } else {
-                let logits = self
-                    .text
-                    .logits(hidden.clone())
-                    .into_data()
-                    .convert::<f32>()
-                    .to_vec::<f32>()
-                    .map_err(|e| Error::Inference(format!("read logits: {e}")))?;
                 let mut suppress = vec![
                     self.media_ids.image,
                     self.media_ids.audio,
@@ -975,13 +994,38 @@ impl<B: Backend> OmniModel<B> {
                         self.settings.mixed_start_token_id,
                     ]);
                 }
-                let token = logits
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, v)| v.is_finite() && !suppress.contains(&(*i as u32)))
-                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
-                    .ok_or_else(|| Error::Inference("no finite unsuppressed text logits".into()))?
-                    .0 as u32;
+                // Fast GPU argmax (4-byte readback instead of 256 KB full-vocab download + CPU scan).
+                // Falls back to full-vocab scan only in the rare case the top token is suppressed.
+                let logits_t = self
+                    .text
+                    .logits(hidden.clone())
+                    .reshape([1, self.text.vocab_size()]);
+                let top_id = logits_t
+                    .clone()
+                    .argmax(1)
+                    .into_data()
+                    .convert::<i32>()
+                    .to_vec::<i32>()
+                    .map_err(|e| Error::Inference(format!("read argmax token: {e}")))?[0]
+                    as u32;
+                let token = if !suppress.contains(&top_id) {
+                    top_id
+                } else {
+                    let logits = logits_t
+                        .into_data()
+                        .convert::<f32>()
+                        .to_vec::<f32>()
+                        .map_err(|e| Error::Inference(format!("read logits: {e}")))?;
+                    logits
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, v)| v.is_finite() && !suppress.contains(&(*i as u32)))
+                        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                        .ok_or_else(|| {
+                            Error::Inference("no finite unsuppressed text logits".into())
+                        })?
+                        .0 as u32
+                };
                 events.push(OmniEvent::TextToken(token));
                 if token == self.settings.text_end_token_id {
                     if interleaving {
@@ -1031,7 +1075,30 @@ impl<B: Backend> OmniModel<B> {
                 break;
             }
         }
-        if let Some(mut stream) = codec_stream {
+        if options.batch_codec_decode && !result.audio_frames.is_empty() {
+            let valid_frames: Vec<Vec<u32>> = result
+                .audio_frames
+                .iter()
+                .filter(|f| !f.contains(&self.settings.audio_eos_code))
+                .cloned()
+                .collect();
+            if !valid_frames.is_empty() {
+                let pcm = self.codec.decode(&valid_frames)?;
+                if !pcm.is_empty()
+                    && !publish(
+                        OmniEvent::Pcm {
+                            samples: pcm,
+                            sample_rate: self.codec.sample_rate(),
+                        },
+                        &mut result,
+                        self.settings.audio_out_token_id,
+                        &mut on_event,
+                    )
+                {
+                    result.reason = EndReason::Cancelled;
+                }
+            }
+        } else if let Some(mut stream) = codec_stream {
             let tail = self.codec.decode_stream(&[], &mut stream, true)?;
             if !tail.is_empty()
                 && !publish(

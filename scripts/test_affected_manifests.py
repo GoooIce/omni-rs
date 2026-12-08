@@ -21,12 +21,12 @@ def closure(staged):
 
 class AffectedManifestsTest(unittest.TestCase):
     def test_staged_dependency_pulls_in_its_dependents(self):
-        # #56: a minicpm-v edit breaks the makepad build without staging any
-        # makepad file, so the closure must reach it.
-        manifests = closure(["crates/minicpm-v/src/model.rs"])
-        self.assertIn("crates/minicpm-v/Cargo.toml", manifests)
+        # #56: a library crate edit can break downstream builds without staging
+        # any downstream file, so the closure must reach them.
+        manifests = closure(["crates/lfm3-omni/src/lib.rs"])
+        self.assertIn("crates/lfm3-omni/Cargo.toml", manifests)
         self.assertIn("prototypes/makepad/Cargo.toml", manifests)
-        self.assertIn("crates/resin-metal/Cargo.toml", manifests)
+        self.assertIn("crates/omni-rsi/Cargo.toml", manifests)
 
     def test_leaf_manifest_stays_leaf(self):
         manifests = closure(["prototypes/makepad/src/main.rs"])

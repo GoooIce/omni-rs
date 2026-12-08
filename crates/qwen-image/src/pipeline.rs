@@ -228,11 +228,7 @@ impl<B: Backend> Model<B> {
         mut progress: impl FnMut(Progress),
     ) -> Result<GeneratedImage> {
         let kind = options.request_kind()?;
-        if kind.decodes_after_each_step()
-            || kind.loads_minicpm_v()
-            || kind.reads_projection_weights()
-            || kind.trajectories() != 1
-        {
+        if kind.decodes_after_each_step() || kind.trajectories() != 1 {
             return Err(Error::Config(
                 "普通生成只加载官方文本塔，只跑一条扩散轨迹，并只在结束时解码一次".into(),
             ));
@@ -250,9 +246,7 @@ impl<B: Backend> Model<B> {
         self.finish_generation(state, cancel, &mut progress)
     }
 
-    /// Denoise `ObservationRow::order()`, one trajectory at a time. Rows share the
-    /// prompt, seed, canvas and initial noise. Guidance stays off. Each MiniCPM
-    /// checkpoint is dropped after its last layer is read.
+    /// Denoise the official text-condition trajectory, decoding after each Turbo step.
     pub fn observe(
         &mut self,
         options: &Options,
@@ -261,19 +255,14 @@ impl<B: Backend> Model<B> {
         mut on_cell: impl FnMut(crate::ObservationRow, usize, &image::RgbaImage),
     ) -> Result<DenoisingObservation> {
         let kind = options.request_kind()?;
-        let refused = kind.negative_guidance()
-            || !kind.loads_minicpm_v()
-            || !kind.loads_minicpm_35b()
-            || !kind.reads_projection_weights()
-            || kind.trajectories() != 3
-            || !kind.decodes_after_each_step();
+        let refused =
+            kind.negative_guidance() || kind.trajectories() != 1 || !kind.decodes_after_each_step();
         let RequestKind::OfficialObservation(request) = kind else {
             return Err(Error::Config("去噪观察尚未开启".into()));
         };
         if refused {
             return Err(Error::Config(
-                "去噪观察要跑官方文本条件、MiniCPM-V-4.7-1B 投影和 MiniCPM-V-4.7-35B-A3B-int4 投影，一次一条，且没有负向引导"
-                    .into(),
+                "去噪观察只跑官方文本条件单轨迹，且不启用负向引导".into(),
             ));
         }
         if self.config.sigmas.len() != DEFAULT_TURBO_STEPS {
@@ -281,57 +270,20 @@ impl<B: Backend> Model<B> {
                 "去噪观察要求默认 Turbo 的 {DEFAULT_TURBO_STEPS} 步调度"
             )));
         }
-        let weights_1b = crate::projection::default_projection_weights_path();
-        let weights_35b = crate::projection::default_35b_projection_weights_path();
-        let mut observation = DenoisingObservation::open(
-            request,
-            self.config.sigmas.len(),
-            crate::projection::ProjectionSource::Weights(&weights_1b),
-            crate::projection::ProjectionSource::Weights(&weights_35b),
-        )?;
-        observation.require_fitted_projections()?;
+        let mut observation = DenoisingObservation::begin(request, self.config.sigmas.len())?;
         let noise = observation.trajectories()[0].initial_noise().to_vec();
-        let prompt = options.prompt.clone();
-        let mut canvas: Option<ObservedCanvas> = None;
-        for row in crate::ObservationRow::order() {
-            let official_length = canvas.as_ref().map(|canvas| canvas.length);
-            let condition = observation.row_condition(row, &prompt, official_length, &self.root)?;
-            let mut state = match condition {
-                observation::RowCondition::OfficialText => {
-                    let state = self.prepare_generation(
-                        options,
-                        cancel,
-                        &mut progress,
-                        Some(noise.clone()),
-                    )?;
-                    if state.negative.is_some() {
-                        return Err(Error::Config("去噪观察没有负向条件分支".into()));
-                    }
-                    let official_length = state.text.dims()[1];
-                    if state.text.dims()[2] != crate::projection::CONDITION_WIDTH {
-                        return Err(Error::Config(
-                            "官方文本条件的宽度不是 4096，无法对齐投影条件".into(),
-                        ));
-                    }
-                    canvas = Some(ObservedCanvas::from_generation(&state, official_length));
-                    state
-                }
-                observation::RowCondition::Projected { values, label } => {
-                    let canvas = canvas.as_ref().ok_or_else(|| {
-                        Error::Config("官方文本条件的宽度不是 4096，无法对齐投影条件".into())
-                    })?;
-                    self.trajectory_with_condition(canvas, &noise, &values, label)?
-                }
-            };
-            self.denoise_observed_row(
-                &mut state,
-                row,
-                &mut observation,
-                cancel,
-                &mut progress,
-                &mut on_cell,
-            )?;
+        let mut state = self.prepare_generation(options, cancel, &mut progress, Some(noise))?;
+        if state.negative.is_some() {
+            return Err(Error::Config("去噪观察没有负向条件分支".into()));
         }
+        self.denoise_observed_row(
+            &mut state,
+            crate::ObservationRow::Official,
+            &mut observation,
+            cancel,
+            &mut progress,
+            &mut on_cell,
+        )?;
         Ok(observation)
     }
 
@@ -363,53 +315,6 @@ impl<B: Backend> Model<B> {
             on_cell(row, cell.step, &cell.image);
         }
         Ok(())
-    }
-
-    fn trajectory_with_condition(
-        &self,
-        canvas: &ObservedCanvas,
-        noise: &[f32],
-        condition: &[f32],
-        label: &str,
-    ) -> Result<Generation<B>> {
-        if condition.len() != canvas.length * crate::projection::CONDITION_WIDTH {
-            return Err(Error::Config(format!(
-                "{label} 投影与官方文本条件长度不一致"
-            )));
-        }
-        let text = Tensor::<B, 3>::from_data(
-            TensorData::new(
-                condition.to_vec(),
-                [1, canvas.length, crate::projection::CONDITION_WIDTH],
-            ),
-            &self.device,
-        )
-        .cast(self.precision.dtype());
-        let latents = Tensor::<B, 3>::from_data(
-            TensorData::new(noise.to_vec(), [1, canvas.channels, canvas.h * canvas.w]),
-            &self.device,
-        )
-        .swap_dims(1, 2)
-        .cast(self.precision.dtype());
-        Ok(Generation {
-            options: canvas.options.clone(),
-            start: canvas.start,
-            reference_seconds: canvas.reference_seconds,
-            text_seconds: canvas.text_seconds,
-            denoise_start: canvas.denoise_start,
-            latents,
-            text,
-            references: Vec::new(),
-            spans: Vec::new(),
-            negative: None,
-            cache: Cache::new(self.config.dit.num_layers),
-            step: 0,
-            width: canvas.width,
-            height: canvas.height,
-            h: canvas.h,
-            w: canvas.w,
-            channels: canvas.channels,
-        })
     }
 
     fn prepare_generation(
@@ -814,40 +719,6 @@ pub fn gaussian_noise(count: usize, seed: u64) -> Vec<f32> {
     output
 }
 
-/// Canvas and timing copied from the official trajectory so later rows can start
-/// after that trajectory, and its attention cache, have been dropped.
-struct ObservedCanvas {
-    options: Options,
-    start: Instant,
-    reference_seconds: f64,
-    text_seconds: f64,
-    denoise_start: Instant,
-    width: usize,
-    height: usize,
-    h: usize,
-    w: usize,
-    channels: usize,
-    length: usize,
-}
-
-impl ObservedCanvas {
-    fn from_generation<B: Backend>(official: &Generation<B>, length: usize) -> Self {
-        Self {
-            options: official.options.clone(),
-            start: official.start,
-            reference_seconds: official.reference_seconds,
-            text_seconds: official.text_seconds,
-            denoise_start: official.denoise_start,
-            width: official.width,
-            height: official.height,
-            h: official.h,
-            w: official.w,
-            channels: official.channels,
-            length,
-        }
-    }
-}
-
 struct Generation<B: Backend> {
     options: Options,
     start: Instant,
@@ -1053,9 +924,6 @@ mod tests {
         assert_eq!(kind.trajectories(), 1);
         assert_eq!(kind.retained_decodes(), 1);
         assert!(kind.negative_guidance());
-        assert!(!kind.loads_minicpm_v());
-        assert!(!kind.loads_minicpm_35b());
-        assert!(!kind.reads_projection_weights());
         assert!(!kind.decodes_after_each_step());
 
         options.observation = true;
@@ -1067,52 +935,18 @@ mod tests {
         options.observation = false;
         let kind = options.request_kind().unwrap();
         assert_eq!(kind.trajectories(), 1);
-        assert!(!kind.loads_minicpm_v());
-        assert!(!kind.loads_minicpm_35b());
-        assert!(!kind.reads_projection_weights());
         assert!(!kind.decodes_after_each_step());
     }
 
     #[test]
-    fn observation_row_order_is_official_then_1b_then_35b_on_one_noise() {
-        let expected = [
-            ObservationRow::Official,
-            ObservationRow::MiniCpm1b,
-            ObservationRow::MiniCpm35b,
-        ];
-        assert_eq!(ObservationRow::order(), expected);
-
-        let observation = DenoisingObservation::begin(
-            ObservationRequest::accept(&plain_observation()).unwrap(),
-            DEFAULT_TURBO_STEPS,
-        )
-        .unwrap();
-        let trajectories = observation.trajectories();
-        assert_eq!(
-            trajectories.iter().map(Trajectory::row).collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            trajectories[1].initial_noise(),
-            trajectories[0].initial_noise()
-        );
-        assert_eq!(
-            trajectories[2].initial_noise(),
-            trajectories[0].initial_noise()
-        );
-    }
-
-    #[test]
-    fn observation_runs_official_1b_and_35b_on_one_noise() {
+    fn observation_runs_official_row_on_one_noise() {
         let options = plain_observation();
         let kind = options.request_kind().unwrap();
-        assert_eq!(kind.trajectories(), 3);
-        assert_eq!(kind.retained_decodes(), 24);
+        assert_eq!(kind.trajectories(), 1);
+        assert_eq!(kind.retained_decodes(), DEFAULT_TURBO_STEPS);
         assert!(!kind.negative_guidance());
-        assert!(kind.loads_minicpm_v());
-        assert!(kind.loads_minicpm_35b());
-        assert!(kind.reads_projection_weights());
         assert!(kind.decodes_after_each_step());
+        assert_eq!(ObservationRow::order(), [ObservationRow::Official]);
 
         let observation = DenoisingObservation::begin(
             ObservationRequest::accept(&options).unwrap(),
@@ -1120,35 +954,16 @@ mod tests {
         )
         .unwrap();
         let trajectories = observation.trajectories();
-        assert_eq!(trajectories.len(), 3);
+        assert_eq!(trajectories.len(), 1);
         let official = &trajectories[0];
-        let minicpm = &trajectories[1];
-        let large = &trajectories[2];
         assert!(official.is_official_text());
-        assert!(minicpm.is_minicpm_v_4_7_1b());
-        assert!(large.is_minicpm_v_4_7_35b());
-        assert!(!official.is_minicpm_v_4_7_35b());
-        assert!(!large.is_minicpm_v_4_7_1b());
         assert_eq!(official.prompt(), "一只茶壶");
-        assert_eq!(official.prompt(), minicpm.prompt());
-        assert_eq!(official.prompt(), large.prompt());
-        assert_eq!(official.seed(), minicpm.seed());
-        assert_eq!(official.seed(), large.seed());
         assert_eq!(official.seed(), 7);
-        assert_eq!(official.canvas(), minicpm.canvas());
-        assert_eq!(official.canvas(), large.canvas());
         assert_eq!(official.canvas(), (512, 512));
         assert!(!official.guidance_enabled());
-        assert!(!minicpm.guidance_enabled());
-        assert!(!large.guidance_enabled());
         assert!(!observation.uses_negative_guidance());
         let expected = gaussian_noise(64 * (512 / 16) * (512 / 16), 7);
         assert_eq!(official.initial_noise(), expected.as_slice());
-        assert_eq!(official.initial_noise(), minicpm.initial_noise());
-        assert_eq!(official.initial_noise(), large.initial_noise());
-        assert_ne!(official.attention_history(), minicpm.attention_history());
-        assert_ne!(official.attention_history(), large.attention_history());
-        assert_ne!(minicpm.attention_history(), large.attention_history());
 
         let other = DenoisingObservation::begin(
             ObservationRequest::accept(&Options {
@@ -1163,208 +978,5 @@ mod tests {
             observation.trajectories()[0].initial_noise(),
             other.trajectories()[0].initial_noise()
         );
-        assert_eq!(
-            other.trajectories()[0].initial_noise(),
-            other.trajectories()[1].initial_noise()
-        );
-        assert_eq!(
-            other.trajectories()[0].initial_noise(),
-            other.trajectories()[2].initial_noise()
-        );
-    }
-
-    #[test]
-    fn minicpm_1b_projection_matches_the_official_condition_shape() {
-        use crate::projection::{CONDITION_WIDTH, ConditionProjection, Sequence};
-
-        let mut weight = vec![0.0; CONDITION_WIDTH];
-        weight[0] = 2.0;
-        let mut bias = vec![0.0; CONDITION_WIDTH];
-        bias[0] = 1.0;
-        let projection = ConditionProjection::from_linear(&weight, &bias).unwrap();
-
-        let aligned = Sequence::last_layer(2, 1, vec![3.0, 4.0]).unwrap();
-        let same_length = projection.project_last_layer(&aligned, 2).unwrap();
-        assert_eq!(same_length.length(), 2);
-        assert_eq!(same_length.width(), CONDITION_WIDTH);
-        assert_eq!(same_length.get(0, 0), 7.0);
-        assert_eq!(same_length.get(1, 0), 9.0);
-        assert_eq!(same_length.get(0, 1), 0.0);
-
-        let stretched = Sequence::last_layer(2, 1, vec![0.0, 10.0]).unwrap();
-        let output = projection.project_last_layer(&stretched, 3).unwrap();
-        assert_eq!(output.length(), 3);
-        assert_eq!(output.width(), CONDITION_WIDTH);
-        assert_eq!(output.get(0, 0), 1.0);
-        assert_eq!(output.get(1, 0), 11.0);
-        assert_eq!(output.get(2, 0), 21.0);
-        assert_eq!(output.get(2, 4095), 0.0);
-
-        let image = projection
-            .project_image(&[9, 9, 9], 3)
-            .unwrap_err()
-            .to_string();
-        assert!(image.contains("图像"), "{image}");
-        let rewritten = projection
-            .project_json_rewrite("{\"rewritten_prompt\":\"一只茶壶\"}", 3)
-            .unwrap_err()
-            .to_string();
-        assert!(rewritten.contains("改写"), "{rewritten}");
-    }
-
-    #[test]
-    fn observation_fails_explicitly_without_either_fitted_projection() {
-        use crate::projection::{
-            ConditionProjection, MiniCpm35bProjection, ProjectionSource, Sequence,
-            text_to_image_split,
-        };
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let request = || ObservationRequest::accept(&plain_observation()).unwrap();
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let missing_1b = std::env::temp_dir().join(format!(
-            "omni-1b-missing-{}-{stamp}.bin",
-            std::process::id()
-        ));
-        let missing_35b = std::env::temp_dir().join(format!(
-            "omni-35b-missing-{}-{stamp}.bin",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&missing_1b);
-        let _ = std::fs::remove_file(&missing_35b);
-        let absent = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::Weights(&missing_1b),
-            ProjectionSource::Weights(&missing_35b),
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("missing weights must not open an observation"),
-        };
-        assert!(absent.contains("投影"), "{absent}");
-        assert!(absent.contains("未训练"), "{absent}");
-        assert!(absent.contains("改写"), "{absent}");
-        assert!(!missing_1b.exists());
-
-        let untrained = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::Untrained,
-            ProjectionSource::Weights(&missing_35b),
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("an untrained projection must not open an observation"),
-        };
-        assert!(untrained.contains("未训练"), "{untrained}");
-
-        let rewrite = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::JsonRewrite,
-            ProjectionSource::Weights(&missing_35b),
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("JSON rewrite must not open an observation"),
-        };
-        assert!(rewrite.contains("改写"), "{rewrite}");
-
-        let init = ConditionProjection::deterministic_init(4).unwrap();
-        let init_path = missing_1b.with_extension("init.bin");
-        assert!(init.save(&init_path).is_err());
-        let init_35b = MiniCpm35bProjection::deterministic_init().unwrap();
-        let init_35b_path = missing_35b.with_extension("init.bin");
-        assert!(init_35b.save(&init_35b_path).is_err());
-
-        let (train_prompts, _) = text_to_image_split();
-        let train: Vec<_> = (0..train_prompts.len())
-            .map(|index| {
-                let input = Sequence::last_layer(1, 4, vec![index as f32; 4]).unwrap();
-                let target = Sequence::last_layer(1, 4096, vec![0.2; 4096]).unwrap();
-                (input, target)
-            })
-            .collect();
-        let fitted = ConditionProjection::fit(&train).unwrap();
-        let fitted_path = missing_1b.with_extension("fitted.bin");
-        fitted.save(&fitted_path).unwrap();
-
-        let absent_35b = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::Weights(&fitted_path),
-            ProjectionSource::Weights(&missing_35b),
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("missing 35B weights must not open an observation"),
-        };
-        assert!(absent_35b.contains("35B"), "{absent_35b}");
-        assert!(absent_35b.contains("投影"), "{absent_35b}");
-        assert!(absent_35b.contains("未训练"), "{absent_35b}");
-        assert!(absent_35b.contains("改写"), "{absent_35b}");
-        assert!(!missing_35b.exists());
-
-        let untrained_35b = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::Weights(&fitted_path),
-            ProjectionSource::Untrained,
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("an untrained 35B projection must not open an observation"),
-        };
-        assert!(untrained_35b.contains("35B"), "{untrained_35b}");
-        assert!(untrained_35b.contains("未训练"), "{untrained_35b}");
-
-        let rewrite_35b = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::Weights(&fitted_path),
-            ProjectionSource::JsonRewrite,
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("JSON rewrite must not open an observation"),
-        };
-        assert!(rewrite_35b.contains("改写"), "{rewrite_35b}");
-
-        let mixed = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::Weights(&fitted_path),
-            ProjectionSource::Weights(&fitted_path),
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("1B weights must not stand in for the 35B projection"),
-        };
-        assert!(mixed.contains("35B"), "{mixed}");
-
-        let train_35b: Vec<_> = (0..train_prompts.len())
-            .map(|index| {
-                let input =
-                    Sequence::last_layer(1, MiniCpm35bProjection::HIDDEN, vec![index as f32; 2048])
-                        .unwrap();
-                let target = Sequence::last_layer(1, 4096, vec![0.2; 4096]).unwrap();
-                (input, target)
-            })
-            .collect();
-        let fitted_35b = MiniCpm35bProjection::fit(&train_35b).unwrap();
-        let fitted_35b_path = missing_35b.with_extension("fitted.bin");
-        fitted_35b.save(&fitted_35b_path).unwrap();
-        let opened = match DenoisingObservation::open(
-            request(),
-            DEFAULT_TURBO_STEPS,
-            ProjectionSource::Weights(&fitted_path),
-            ProjectionSource::Weights(&fitted_35b_path),
-        ) {
-            Ok(observation) => observation,
-            Err(error) => panic!("fitted weights should open, got {error}"),
-        };
-        assert!(opened.cells(ObservationRow::Official).is_empty());
-        assert!(opened.cells(ObservationRow::MiniCpm1b).is_empty());
-        assert!(opened.cells(ObservationRow::MiniCpm35b).is_empty());
-        assert_eq!(opened.trajectories().len(), 3);
-        let _ = std::fs::remove_file(&fitted_path);
-        let _ = std::fs::remove_file(&fitted_35b_path);
     }
 }

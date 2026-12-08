@@ -6,7 +6,6 @@ members = [
     "crates/burn-ane",
     "crates/hy-mt",
     "crates/lfm3-omni",
-    "crates/minicpm-v",
     "crates/mtl4",
     "crates/omni-api",
     "crates/omni-hub",

@@ -1163,17 +1163,7 @@ impl App {
             .button(cx, ids!(tts_prefill_latent))
             .clicked(actions)
         {
-            if t.session.prefill() != omni_breeze_tts::enhancement::Prefill::Latent {
-                if let Err(error) = crate::speech_enhancer::factors_available(&t.checkpoint) {
-                    self.tts_status(cx, &error);
-                    return;
-                }
-                t.session
-                    .set_prefill(omni_breeze_tts::enhancement::Prefill::Latent);
-                t.controls = None;
-                self.remember_enhancement();
-                self.tts_status(cx, "填充方式已改为隐向量。35B 增强会用拟合因子做预填充");
-            }
+            self.tts_status(cx, "本地 MiniCPM-V 隐向量增强已移除，请使用外部网关");
             return;
         }
         for (index, id) in [ids!(tts_hear_0), ids!(tts_hear_1), ids!(tts_hear_2)]

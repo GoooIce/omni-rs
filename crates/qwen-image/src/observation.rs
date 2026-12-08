@@ -1,7 +1,5 @@
 use super::{Options, gaussian_noise};
-use crate::projection::{ConditionProjection, MiniCpm35bProjection, ProjectionSource};
 use crate::{Error, Result};
-use std::path::Path;
 
 /// Default Qwen-Image-2.1-Turbo schedule length. The checkpoint sigmas stay as loaded.
 pub const DEFAULT_TURBO_STEPS: usize = 8;
@@ -81,35 +79,21 @@ impl OfficialObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservationRow {
     Official,
-    MiniCpm1b,
-    MiniCpm35b,
 }
 
 impl ObservationRow {
-    /// The only row sequence: official text, fitted 1B, then fitted 35B.
-    pub fn order() -> [Self; 3] {
-        [Self::Official, Self::MiniCpm1b, Self::MiniCpm35b]
+    pub fn order() -> [Self; 1] {
+        [Self::Official]
     }
 
     fn slot(self) -> usize {
-        Self::order()
-            .iter()
-            .position(|row| *row == self)
-            .expect("observation row is missing from order()")
+        match self {
+            Self::Official => 0,
+        }
     }
 }
 
-/// How one observation row gets its condition. The official row uses the text
-/// tower `Model` encodes; a fitted row is that row's projection of its last layer.
-pub(super) enum RowCondition {
-    OfficialText,
-    Projected {
-        values: Vec<f32>,
-        label: &'static str,
-    },
-}
-
-/// One trajectory inside a denoising observation. Histories are not shared.
+/// One trajectory inside a denoising observation.
 pub struct Trajectory {
     row: ObservationRow,
     prompt: String,
@@ -127,14 +111,6 @@ impl Trajectory {
 
     pub fn is_official_text(&self) -> bool {
         self.row == ObservationRow::Official
-    }
-
-    pub fn is_minicpm_v_4_7_1b(&self) -> bool {
-        self.row == ObservationRow::MiniCpm1b
-    }
-
-    pub fn is_minicpm_v_4_7_35b(&self) -> bool {
-        self.row == ObservationRow::MiniCpm35b
     }
 
     pub fn prompt(&self) -> &str {
@@ -162,12 +138,10 @@ impl Trajectory {
     }
 }
 
-/// Three trajectories in [`ObservationRow::order`], sharing one initial noise.
+/// Official trajectory denoising observation, decoding every Turbo step.
 pub struct DenoisingObservation {
-    trajectories: [Trajectory; 3],
-    cells: [Vec<ObservationCell>; 3],
-    projection: Option<ConditionProjection>,
-    projection_35b: Option<MiniCpm35bProjection>,
+    trajectories: [Trajectory; 1],
+    cells: [Vec<ObservationCell>; 1],
 }
 
 impl DenoisingObservation {
@@ -180,59 +154,18 @@ impl DenoisingObservation {
         let (width, height) = request.canvas();
         let noise = latent_noise(LATENT_CHANNELS, height, width, request.seed());
         let seed = request.seed();
-        let trajectories = std::array::from_fn(|index| {
-            let row = ObservationRow::order()[index];
-            Trajectory {
-                row,
+        Ok(Self {
+            trajectories: [Trajectory {
+                row: ObservationRow::Official,
                 prompt: request.prompt().to_string(),
                 seed,
                 width,
                 height,
-                initial_noise: noise.clone(),
-                attention_history: (index as u64) + 1,
-            }
-        });
-        Ok(Self {
-            trajectories,
-            cells: [Vec::new(), Vec::new(), Vec::new()],
-            projection: None,
-            projection_35b: None,
+                initial_noise: noise,
+                attention_history: 1,
+            }],
+            cells: [Vec::new()],
         })
-    }
-
-    /// Refuse a run that would draw with an untrained map or a JSON rewrite.
-    pub fn open(
-        request: ObservationRequest,
-        steps: usize,
-        minicpm_1b: ProjectionSource<'_>,
-        minicpm_35b: ProjectionSource<'_>,
-    ) -> Result<Self> {
-        let projection = match minicpm_1b {
-            ProjectionSource::Weights(path) => ConditionProjection::load(path)?,
-            ProjectionSource::Untrained => {
-                return Err(Error::Config(
-                    "去噪观察不能用未训练的 MiniCPM-V-4.7-1B 投影出图".into(),
-                ));
-            }
-            ProjectionSource::JsonRewrite => {
-                return Err(Error::Config("去噪观察不会退回 JSON 改写".into()));
-            }
-        };
-        let projection_35b = match minicpm_35b {
-            ProjectionSource::Weights(path) => MiniCpm35bProjection::load(path)?,
-            ProjectionSource::Untrained => {
-                return Err(Error::Config(
-                    "去噪观察不能用未训练的 MiniCPM-V-4.7-35B-A3B-int4 投影出图".into(),
-                ));
-            }
-            ProjectionSource::JsonRewrite => {
-                return Err(Error::Config("去噪观察不会退回 JSON 改写".into()));
-            }
-        };
-        let mut observation = Self::begin(request, steps)?;
-        observation.projection = Some(projection);
-        observation.projection_35b = Some(projection_35b);
-        Ok(observation)
     }
 
     pub fn trajectories(&self) -> &[Trajectory] {
@@ -265,99 +198,9 @@ impl DenoisingObservation {
         Ok(())
     }
 
-    pub fn projection(&self) -> Option<&ConditionProjection> {
-        self.projection.as_ref()
-    }
-
-    pub fn projection_35b(&self) -> Option<&MiniCpm35bProjection> {
-        self.projection_35b.as_ref()
-    }
-
-    /// Fail before denoising when either fitted map is missing.
-    pub(super) fn require_fitted_projections(&self) -> Result<()> {
-        self.fitted_1b()?;
-        self.fitted_35b()?;
-        Ok(())
-    }
-
-    /// Condition for `row`. A fitted row reads its last layer and drops that checkpoint.
-    pub(super) fn row_condition(
-        &self,
-        row: ObservationRow,
-        prompt: &str,
-        official_length: Option<usize>,
-        model_root: &Path,
-    ) -> Result<RowCondition> {
-        match row {
-            ObservationRow::Official => Ok(RowCondition::OfficialText),
-            ObservationRow::MiniCpm1b => Ok(RowCondition::Projected {
-                values: self.project_1b(prompt, aligned_length(official_length)?, model_root)?,
-                label: "MiniCPM-V-4.7-1B",
-            }),
-            ObservationRow::MiniCpm35b => Ok(RowCondition::Projected {
-                values: self.project_35b(prompt, aligned_length(official_length)?, model_root)?,
-                label: "MiniCPM-V-4.7-35B-A3B-int4",
-            }),
-        }
-    }
-
-    fn fitted_1b(&self) -> Result<&ConditionProjection> {
-        self.projection.as_ref().ok_or_else(|| {
-            Error::Config(
-                "去噪观察缺少 MiniCPM-V-4.7-1B 投影权重，不能用未训练投影出图，也不会退回 JSON 改写"
-                    .into(),
-            )
-        })
-    }
-
-    fn fitted_35b(&self) -> Result<&MiniCpm35bProjection> {
-        self.projection_35b.as_ref().ok_or_else(|| {
-            Error::Config(
-                "去噪观察缺少 MiniCPM-V-4.7-35B-A3B-int4 投影权重，不能用未训练投影出图，也不会退回 JSON 改写"
-                    .into(),
-            )
-        })
-    }
-
-    fn project_1b(
-        &self,
-        prompt: &str,
-        official_length: usize,
-        model_root: &Path,
-    ) -> Result<Vec<f32>> {
-        let dir = crate::minicpm_condition::default_minicpm_1b_dir(model_root);
-        let checkpoint = crate::minicpm_condition::MiniCpm1bText::load(&dir)?;
-        let layer = checkpoint.last_layer(prompt)?;
-        drop(checkpoint);
-        let projected = self
-            .fitted_1b()?
-            .project_last_layer(&layer, official_length)?;
-        Ok(projected.values().to_vec())
-    }
-
-    fn project_35b(
-        &self,
-        prompt: &str,
-        official_length: usize,
-        model_root: &Path,
-    ) -> Result<Vec<f32>> {
-        let dir = crate::minicpm_condition::default_minicpm_35b_dir(model_root);
-        let checkpoint = crate::minicpm_condition::MiniCpm35bText::load(&dir)?;
-        let layer = checkpoint.last_layer(prompt)?;
-        drop(checkpoint);
-        let projected = self
-            .fitted_35b()?
-            .project_last_layer(&layer, official_length)?;
-        Ok(projected.values().to_vec())
-    }
-
     pub fn uses_negative_guidance(&self) -> bool {
         false
     }
-}
-
-fn aligned_length(official_length: Option<usize>) -> Result<usize> {
-    official_length.ok_or_else(|| Error::Config("官方行还没有产生序列长度".into()))
 }
 
 #[derive(Debug)]
@@ -370,14 +213,14 @@ impl RequestKind {
     pub fn trajectories(&self) -> usize {
         match self {
             Self::Ordinary { .. } => 1,
-            Self::OfficialObservation(_) => 3,
+            Self::OfficialObservation(_) => 1,
         }
     }
 
     pub fn retained_decodes(&self) -> usize {
         match self {
             Self::Ordinary { .. } => 1,
-            Self::OfficialObservation(_) => DEFAULT_TURBO_STEPS * 3,
+            Self::OfficialObservation(_) => DEFAULT_TURBO_STEPS,
         }
     }
 
@@ -386,18 +229,6 @@ impl RequestKind {
             Self::Ordinary { negative_guidance } => *negative_guidance,
             Self::OfficialObservation(_) => false,
         }
-    }
-
-    pub fn loads_minicpm_v(&self) -> bool {
-        matches!(self, Self::OfficialObservation(_))
-    }
-
-    pub fn loads_minicpm_35b(&self) -> bool {
-        matches!(self, Self::OfficialObservation(_))
-    }
-
-    pub fn reads_projection_weights(&self) -> bool {
-        matches!(self, Self::OfficialObservation(_))
     }
 
     pub fn decodes_after_each_step(&self) -> bool {
@@ -478,46 +309,5 @@ impl ObservationRequest {
 
     pub fn guidance_enabled(&self) -> bool {
         false
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    fn observation() -> DenoisingObservation {
-        let options = Options {
-            prompt: "一只茶壶".into(),
-            width: 512,
-            height: 512,
-            seed: 7,
-            observation: true,
-            ..Options::default()
-        };
-        DenoisingObservation::begin(
-            ObservationRequest::accept(&options).unwrap(),
-            DEFAULT_TURBO_STEPS,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn fitted_rows_wait_until_the_official_row_has_a_sequence_length() {
-        let observation = observation();
-        assert!(
-            observation
-                .row_condition(ObservationRow::Official, "一只茶壶", None, Path::new("."))
-                .is_ok()
-        );
-        for row in [ObservationRow::MiniCpm1b, ObservationRow::MiniCpm35b] {
-            let Err(error) = observation.row_condition(row, "一只茶壶", None, Path::new("."))
-            else {
-                panic!("fitted row aligned before the official row had a sequence length");
-            };
-            let message = error.to_string();
-            assert!(message.contains("官方行还没有产生序列长度"), "{message}");
-            assert!(!message.contains("宽度不是 4096"), "{message}");
-        }
     }
 }

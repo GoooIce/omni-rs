@@ -89,16 +89,6 @@ python3 scripts/download_breeze.py
 python3 prototypes/makepad/build-native.py && ./target/release/r2t2-makepad
 ```
 
-### 图像理解 · MiniCPM-V-4.7
-
-单图加文字提示，流式出字。贪心输出与官方 transformers ≥5.18 逐 token 对齐，Metal FP16 约 26 ms/token。参数与限制见 [模块文档](crates/minicpm-v/README.md)。
-
-```sh
-python3 scripts/download_minicpm_v.py
-cargo run --release --manifest-path crates/minicpm-v/Cargo.toml -- generate \
-  --model models/MiniCPM-V-4.7-1B --image photo.jpg --prompt '描述这张图' --greedy
-```
-
 ### 多模态对话 · LFM3-Omni-2B
 
 使用本地官方模型目录（包含 `audio_tokenizer/`），按顺序组合文字、图片、音频和视频。语音输出为 24 kHz 单声道；视频和非 WAV 音频解码需要本地 `ffmpeg`。格式、会话与验证范围见 [LFM3-Omni 接入说明](docs/lfm3-omni.md)。
@@ -122,7 +112,7 @@ python3 scripts/download_qwen_image.py
   --aspect-ratio 16:9 --output valley.png
 ```
 
-透明背景不要只写在提示词里。本机 73 个 seed 里，纯提示词大约 1/20 全透明；加上 `--negative-prompt "opaque white background, solid background" --true-cfg-scale 2.5` 后 3/3 全透明。负向引导会增加去噪计算，默认仍是 8 步、CFG=1。`--rewrite` 会先用本仓库的 MiniCPM-V 扩写提示词（默认 35B，约 100–190 秒）。显式的宽高或比例优先于改写结果。停止不会把未完成的潜变量当成品。数值与实现见 [接入说明](docs/qwen-image-21.md)、[提示词改写](docs/qwen-image-rewrite.md)。
+透明背景不要只写在提示词里。本机 73 个 seed 里，纯提示词大约 1/20 全透明；加上 `--negative-prompt "opaque white background, solid background" --true-cfg-scale 2.5` 后 3/3 全透明。负向引导会增加去噪计算，默认仍是 8 步、CFG=1。显式的宽高或比例优先于改写结果。停止不会把未完成的潜变量当成品。数值与实现见 [接入说明](docs/qwen-image-21.md)、[提示词改写](docs/qwen-image-rewrite.md)。
 
 ### 音乐理解 · 转谱 · 歌曲生成
 

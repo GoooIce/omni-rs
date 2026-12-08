@@ -14,7 +14,6 @@ wgpu = [
     "omni-qwen-image/wgpu",
     "omni-hy-mt/wgpu",
     "omni-music/wgpu",
-    "omni-minicpm-v/wgpu",
     "omni-lfm3/wgpu",
     "dep:burn-cubecl",
     "dep:cubecl",
@@ -27,7 +26,6 @@ metal = [
     "omni-qwen-image/metal",
     "omni-hy-mt/metal",
     "omni-music/metal",
-    "omni-minicpm-v/metal",
     "omni-lfm3/metal",
 ]
 ane = [
@@ -44,7 +42,6 @@ cpu = [
     "omni-qwen-image/cpu",
     "omni-hy-mt/cpu",
     "omni-music/cpu",
-    "omni-minicpm-v/cpu",
     "omni-lfm3/cpu",
 ]
 
@@ -65,7 +62,6 @@ omni-breeze-tts = { path = "../../crates/breeze-tts", default-features = false }
 omni-qwen-image = { path = "../../crates/qwen-image", default-features = false, features = ["rewrite"] }
 omni-hy-mt = { path = "../../crates/hy-mt", default-features = false, features = ["native"] }
 omni-music = { path = "../../crates/omni-music", default-features = false }
-omni-minicpm-v = { path = "../../crates/minicpm-v", default-features = false }
 omni-lfm3 = { path = "../../crates/lfm3-omni", default-features = false }
 omni-hub = { path = "../../crates/omni-hub", default-features = false }
 burn-cubecl = { version = "=0.21.0", default-features = false, features = ["std"], optional = true }

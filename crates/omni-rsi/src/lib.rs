@@ -12,6 +12,7 @@ mod alimeeting_textgrid;
 pub mod audio_idle_state;
 pub mod chart;
 pub mod child;
+pub mod dual_loop;
 pub mod evolution;
 pub mod fingerprint;
 pub mod humming;

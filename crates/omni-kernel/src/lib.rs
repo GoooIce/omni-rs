@@ -4,7 +4,7 @@
 //! owns backend checks, device access, Fusion registration and the ANE handoff.
 //! No tensor is copied to CPU or synchronously read to cross this seam.
 #[cfg(feature = "wgpu")]
-use burn::tensor::{Shape, backend::Backend};
+use burn::tensor::{DType, Shape, backend::Backend};
 #[cfg(feature = "wgpu")]
 use burn_cubecl::{CubeBackend, tensor::CubeTensor};
 #[cfg(feature = "wgpu")]
@@ -88,10 +88,11 @@ where
 }
 
 #[cfg(feature = "wgpu")]
-fn register_fused<FB, const N: usize>(
+fn register_fused_dtype<FB, const N: usize>(
     name: &'static str,
     inputs: [FusionTensor<FB::FusionRuntime>; N],
     shape: Shape,
+    out_dtype: DType,
     run: impl Fn([RawTensor; N]) -> RawTensor + Send + Sync + 'static,
 ) -> FusionTensor<FB::FusionRuntime>
 where
@@ -106,7 +107,7 @@ where
         "custom kernel inputs must share a GPU device"
     );
     let streams = OperationStreams::with_inputs(inputs.iter());
-    let output = TensorIr::uninit(client.create_empty_handle(), shape, first.dtype);
+    let output = TensorIr::uninit(client.create_empty_handle(), shape, out_dtype);
     let desc = CustomOpIr::new(name, &inputs.map(FusionTensor::into_ir), &[output]);
     client
         .register(
@@ -121,7 +122,75 @@ where
         .output()
 }
 
-/// Register a single-output operation after the caller's shape/hardware guards.
+#[cfg(feature = "wgpu")]
+struct Kernel2<B, const N: usize, F> {
+    desc: CustomOpIr,
+    run: F,
+    _backend: std::marker::PhantomData<fn() -> B>,
+}
+#[cfg(feature = "wgpu")]
+impl<B, const N: usize, F> fmt::Debug for Kernel2<B, N, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.desc.fmt(f)
+    }
+}
+#[cfg(feature = "wgpu")]
+impl<B, const N: usize, F> Operation<B::FusionRuntime> for Kernel2<B, N, F>
+where
+    B: FusionBackend<FloatTensorPrimitive = RawTensor>,
+    F: Fn([RawTensor; N]) -> [RawTensor; 2] + Send + Sync,
+{
+    fn execute(
+        &self,
+        handles: &mut HandleContainer<<B::FusionRuntime as FusionRuntime>::FusionHandle>,
+    ) {
+        let (inputs, [out0, out1]) = self.desc.as_fixed::<N, 2>();
+        let inputs = std::array::from_fn(|i| handles.get_float_tensor::<B>(&inputs[i]));
+        let [t0, t1] = (self.run)(inputs);
+        handles.register_float_tensor::<B>(&out0.id, t0);
+        handles.register_float_tensor::<B>(&out1.id, t1);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn register_fused_2<FB, const N: usize>(
+    name: &'static str,
+    inputs: [FusionTensor<FB::FusionRuntime>; N],
+    shapes: [Shape; 2],
+    dtypes: [DType; 2],
+    run: impl Fn([RawTensor; N]) -> [RawTensor; 2] + Send + Sync + 'static,
+) -> [FusionTensor<FB::FusionRuntime>; 2]
+where
+    FB: FusionBackend<FloatTensorPrimitive = RawTensor> + 'static,
+{
+    let first = &inputs[0];
+    let client = first.client.clone();
+    assert!(
+        inputs
+            .iter()
+            .all(|input| input.client.device() == client.device()),
+        "custom kernel inputs must share a GPU device"
+    );
+    let streams = OperationStreams::with_inputs(inputs.iter());
+    let [s0, s1] = shapes;
+    let [d0, d1] = dtypes;
+    let out0 = TensorIr::uninit(client.create_empty_handle(), s0, d0);
+    let out1 = TensorIr::uninit(client.create_empty_handle(), s1, d1);
+    let desc = CustomOpIr::new(name, &inputs.map(FusionTensor::into_ir), &[out0, out1]);
+    client
+        .register(
+            streams,
+            OperationIr::Custom(desc.clone()),
+            Kernel2::<FB, N, _> {
+                desc,
+                run,
+                _backend: std::marker::PhantomData,
+            },
+        )
+        .outputs()
+}
+
+/// Register a single-output operation whose output dtype matches `inputs[0]`.
 /// Unsupported backends decline before touching their primitive representation.
 #[cfg(feature = "wgpu")]
 pub fn dispatch<B: Backend, const N: usize>(
@@ -140,7 +209,10 @@ pub fn dispatch<B: Backend, const N: usize>(
                 .downcast::<FusionTensor<<Raw as FusionBackend>::FusionRuntime>>()
                 .expect("checked Metal primitive")
         });
-        Box::new(register_fused::<Raw, N>(name, inputs, shape, run))
+        let dtype = inputs[0].dtype;
+        Box::new(register_fused_dtype::<Raw, N>(
+            name, inputs, shape, dtype, run,
+        ))
     } else if TypeId::of::<B>() == TypeId::of::<Wgpu>() {
         let inputs = inputs.map(|input| {
             let input: Box<dyn Any> = Box::new(input);
@@ -148,7 +220,10 @@ pub fn dispatch<B: Backend, const N: usize>(
                 .downcast::<FusionTensor<<RawWgpu as FusionBackend>::FusionRuntime>>()
                 .expect("checked Wgpu primitive")
         });
-        Box::new(register_fused::<RawWgpu, N>(name, inputs, shape, run))
+        let dtype = inputs[0].dtype;
+        Box::new(register_fused_dtype::<RawWgpu, N>(
+            name, inputs, shape, dtype, run,
+        ))
     } else {
         #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
         {
@@ -170,7 +245,8 @@ pub fn dispatch<B: Backend, const N: usize>(
             Box::new(
                 client
                     .fallback_float(name, inputs, move |inputs| {
-                        register_fused::<Raw, N>(name, inputs, shape, run)
+                        let dtype = inputs[0].dtype;
+                        register_fused_dtype::<Raw, N>(name, inputs, shape, dtype, run)
                     })
                     .expect("custom GPU kernel handoff failed"),
             )
@@ -180,6 +256,114 @@ pub fn dispatch<B: Backend, const N: usize>(
     };
     output
         .downcast::<B::FloatTensorPrimitive>()
+        .ok()
+        .map(|output| *output)
+}
+
+/// Register a single-output operation with an explicit output `DType` (e.g., F16 input -> F32 output).
+#[cfg(feature = "wgpu")]
+pub fn dispatch_dtype<B: Backend, const N: usize>(
+    name: &'static str,
+    inputs: [B::FloatTensorPrimitive; N],
+    shape: Shape,
+    out_dtype: DType,
+    run: impl Fn([RawTensor; N]) -> RawTensor + Send + Sync + 'static,
+) -> Option<B::FloatTensorPrimitive> {
+    if N == 0 {
+        return None;
+    }
+    let output: Box<dyn Any> = if TypeId::of::<B>() == TypeId::of::<Metal>() {
+        let inputs = inputs.map(|input| {
+            let input: Box<dyn Any> = Box::new(input);
+            *input
+                .downcast::<FusionTensor<<Raw as FusionBackend>::FusionRuntime>>()
+                .expect("checked Metal primitive")
+        });
+        Box::new(register_fused_dtype::<Raw, N>(
+            name, inputs, shape, out_dtype, run,
+        ))
+    } else if TypeId::of::<B>() == TypeId::of::<Wgpu>() {
+        let inputs = inputs.map(|input| {
+            let input: Box<dyn Any> = Box::new(input);
+            *input
+                .downcast::<FusionTensor<<RawWgpu as FusionBackend>::FusionRuntime>>()
+                .expect("checked Wgpu primitive")
+        });
+        Box::new(register_fused_dtype::<RawWgpu, N>(
+            name, inputs, shape, out_dtype, run,
+        ))
+    } else {
+        #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+        {
+            type Primitive =
+                <burn_ane::Ane<Metal> as burn::tensor::backend::BackendTypes>::FloatTensorPrimitive;
+            if TypeId::of::<B>() != TypeId::of::<burn_ane::Ane<Metal>>() {
+                return None;
+            }
+            let inputs = inputs.map(|input| {
+                let input: Box<dyn Any> = Box::new(input);
+                *input
+                    .downcast::<Primitive>()
+                    .expect("checked ANE primitive")
+            });
+            let client = inputs[0].client.clone();
+            if !client.prefers_fallback_kernels() {
+                return None;
+            }
+            Box::new(
+                client
+                    .fallback_float(name, inputs, move |inputs| {
+                        register_fused_dtype::<Raw, N>(name, inputs, shape, out_dtype, run)
+                    })
+                    .expect("custom GPU kernel handoff failed"),
+            )
+        }
+        #[cfg(not(all(feature = "ane", target_os = "macos", target_arch = "aarch64")))]
+        return None;
+    };
+    output
+        .downcast::<B::FloatTensorPrimitive>()
+        .ok()
+        .map(|output| *output)
+}
+
+/// Register a two-output operation on `Metal` / `Wgpu` fusion streams (e.g., fused stateful decode).
+#[cfg(feature = "wgpu")]
+pub fn dispatch2<B: Backend, const N: usize>(
+    name: &'static str,
+    inputs: [B::FloatTensorPrimitive; N],
+    shapes: [Shape; 2],
+    dtypes: [DType; 2],
+    run: impl Fn([RawTensor; N]) -> [RawTensor; 2] + Send + Sync + 'static,
+) -> Option<[B::FloatTensorPrimitive; 2]> {
+    if N == 0 {
+        return None;
+    }
+    let output: Box<dyn Any> = if TypeId::of::<B>() == TypeId::of::<Metal>() {
+        let inputs = inputs.map(|input| {
+            let input: Box<dyn Any> = Box::new(input);
+            *input
+                .downcast::<FusionTensor<<Raw as FusionBackend>::FusionRuntime>>()
+                .expect("checked Metal primitive")
+        });
+        Box::new(register_fused_2::<Raw, N>(
+            name, inputs, shapes, dtypes, run,
+        ))
+    } else if TypeId::of::<B>() == TypeId::of::<Wgpu>() {
+        let inputs = inputs.map(|input| {
+            let input: Box<dyn Any> = Box::new(input);
+            *input
+                .downcast::<FusionTensor<<RawWgpu as FusionBackend>::FusionRuntime>>()
+                .expect("checked Wgpu primitive")
+        });
+        Box::new(register_fused_2::<RawWgpu, N>(
+            name, inputs, shapes, dtypes, run,
+        ))
+    } else {
+        return None;
+    };
+    output
+        .downcast::<[B::FloatTensorPrimitive; 2]>()
         .ok()
         .map(|output| *output)
 }

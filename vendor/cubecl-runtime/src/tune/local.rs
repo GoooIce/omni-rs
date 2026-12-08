@@ -115,6 +115,30 @@ where
         super::check_autotune_outputs(checks_outputs);
     }
 
+    fn execute_with_fallback<'a, I: TuneInputs, Out: AutotuneOutput>(
+        operations: &TunableSet<AK, I, Out>,
+        fastest_index: usize,
+        inputs: <I as TuneInputs>::At<'a>,
+    ) -> Out
+    where
+        <I as TuneInputs>::At<'a>: Clone + Send,
+    {
+        match operations.fastest(fastest_index).execute(inputs.clone()) {
+            Ok(output) => output,
+            Err(first_err) => {
+                for i in 0..operations.len() {
+                    if i == fastest_index {
+                        continue;
+                    }
+                    if let Ok(output) = operations.fastest(i).execute(inputs.clone()) {
+                        return output;
+                    }
+                }
+                panic!("Should run when selected by autotune.: {first_err:?}");
+            }
+        }
+    }
+
     /// Execute the fastest operation in a [`TunableSet`], triggering a tuning pass on
     /// the first call for a given key.
     pub fn execute<'a, R: Runtime, I: TuneInputs, Out>(
@@ -146,10 +170,7 @@ where
         if let TuneCacheResult::Hit { fastest_index } = tuner.fastest(&key) {
             #[cfg(feature = "autotune-checks")]
             self.checks::<I, Out>(&operations, &inputs);
-            return operations
-                .fastest(fastest_index)
-                .execute(inputs)
-                .expect("Should run when selected by autotune.");
+            return Self::execute_with_fallback(&operations, fastest_index, inputs);
         }
 
         let fastest = tuner.check_tune::<R, I, Out>(
@@ -166,10 +187,7 @@ where
                 #[cfg(feature = "autotune-checks")]
                 self.checks::<I, Out>(&operations, &inputs);
 
-                operations
-                    .fastest(fastest_index)
-                    .execute(inputs)
-                    .expect("Should run when selected by autotune.")
+                Self::execute_with_fallback(&operations, fastest_index, inputs)
             }
             TuneCacheResult::Unchecked | TuneCacheResult::Miss => {
                 panic!(

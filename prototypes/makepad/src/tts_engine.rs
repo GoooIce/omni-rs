@@ -935,20 +935,6 @@ pub fn check_files(directory: &Path) -> Result<(), String> {
 
 pub type Engine = crate::engine_harness::Engine<Worker>;
 
-fn ensure_local_enhancer<'a>(
-    enhancer: &'a mut Option<crate::speech_enhancer::SpeechEnhancer>,
-    checkpoint: &Path,
-    sender: &crate::engine_harness::Publisher<Update>,
-) -> Result<&'a mut crate::speech_enhancer::SpeechEnhancer, Failure> {
-    enhancement::checkpoint_available(checkpoint)?;
-    if enhancer.is_none() {
-        sender.publish(Update::status("loading", "正在载入 35B 增强模型…"));
-        *enhancer =
-            Some(crate::speech_enhancer::SpeechEnhancer::load(checkpoint).map_err(Failure::from)?);
-    }
-    Ok(enhancer.as_mut().unwrap())
-}
-
 pub struct Worker {
     device: Option<gpu::Device>,
     model: Option<Model<Backend>>,
@@ -959,7 +945,6 @@ pub struct Worker {
     completed_design: Option<Design>,
     designed_reference: Option<ReferenceAudio>,
     duration_history: DurationHistory,
-    enhancer: Option<crate::speech_enhancer::SpeechEnhancer>,
 }
 
 impl crate::engine_harness::Adapter for Worker {
@@ -985,7 +970,6 @@ impl crate::engine_harness::Adapter for Worker {
             completed_design: None,
             designed_reference: None,
             duration_history: DurationHistory::default(),
-            enhancer: None,
         }
     }
     fn unload(&mut self) {
@@ -994,7 +978,6 @@ impl crate::engine_harness::Adapter for Worker {
         self.reference_cache = None;
         self.designed_reference = None;
         self.duration_history = DurationHistory::default();
-        self.enhancer = None;
     }
     fn load_path(command: &Command) -> Option<&Path> {
         if let Command::Load(path) = command {
@@ -1067,7 +1050,6 @@ impl crate::engine_harness::Adapter for Worker {
             completed_design,
             designed_reference,
             duration_history,
-            enhancer,
         } = self;
         let stop = &context.stop;
         let sender = &context.updates;
@@ -1081,14 +1063,11 @@ impl crate::engine_harness::Adapter for Worker {
             } => {
                 let model = model.as_ref().ok_or("语音合成模型尚未就绪")?;
                 let samples = match backend {
-                    EnhancementTarget::Local {
-                        checkpoint,
-                        prefill,
-                    } => {
-                        let local = ensure_local_enhancer(enhancer, &checkpoint, sender)?;
-                        crate::speech_enhancer::sample_three(
-                            local, &prompt, &source, seeds, prefill, stop,
-                        )?
+                    EnhancementTarget::Local { .. } => {
+                        return Err(Failure::Error(
+                            "本地 MiniCPM-V 增强模型已移除，请在设置里切换到外部 OpenAI 兼容网关"
+                                .into(),
+                        ));
                     }
                     EnhancementTarget::External(target) => {
                         sender.publish(Update::status(
@@ -1127,12 +1106,11 @@ impl crate::engine_harness::Adapter for Worker {
                 backend,
             } => {
                 let text = match backend {
-                    EnhancementTarget::Local {
-                        checkpoint,
-                        prefill,
-                    } => {
-                        let local = ensure_local_enhancer(enhancer, &checkpoint, sender)?;
-                        local.complete(&request.system, &request.user, seed, prefill, stop)?
+                    EnhancementTarget::Local { .. } => {
+                        return Err(Failure::Error(
+                            "本地 MiniCPM-V 增强模型已移除，请在设置里切换到外部 OpenAI 兼容网关"
+                                .into(),
+                        ));
                     }
                     EnhancementTarget::External(target) => {
                         sender.publish(Update::status(

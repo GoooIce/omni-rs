@@ -1,8 +1,7 @@
 use crate::gpu::{self, GpuBackend as Backend};
 use omni_hub::providers::ExternalProviderTarget;
 use omni_qwen_image::rewrite::{
-    minicpm::MinicpmRewriter, openai::OpenAiRewriter, resolve_canvas, RewriteOutcome, Rewriter,
-    TaskProfile,
+    openai::OpenAiRewriter, resolve_canvas, RewriteOutcome, Rewriter, TaskProfile,
 };
 use omni_qwen_image::{Config, Error, GeneratedImage, Model, ObservationRow, Options, Progress};
 use std::{
@@ -89,7 +88,6 @@ pub type Engine = crate::engine_harness::Engine<Worker>;
 pub struct Worker {
     device: Option<gpu::GpuDevice>,
     model: Option<Model<Backend>>,
-    local_rewriter: Option<(PathBuf, MinicpmRewriter<gpu::EagerBackend>)>,
 }
 
 impl crate::engine_harness::Adapter for Worker {
@@ -105,12 +103,10 @@ impl crate::engine_harness::Adapter for Worker {
         Self {
             device: None,
             model: None,
-            local_rewriter: None,
         }
     }
     fn unload(&mut self) {
         self.model = None;
-        self.local_rewriter = None;
     }
     fn load_path(command: &Command) -> Option<&Path> {
         if let Command::Load(path) = command {
@@ -268,32 +264,11 @@ impl crate::engine_harness::Adapter for Worker {
                             rewriter.rewrite_cancellable(profile, &prompt, &images, stop)?;
                         (outcome, label)
                     }
-                    RewriteTarget::Local { checkpoint } => {
-                        let needs_load = self
-                            .local_rewriter
-                            .as_ref()
-                            .is_none_or(|(dir, _)| dir != &checkpoint);
-                        if needs_load {
-                            context.updates.publish(Update::status(
-                                "progress",
-                                "正在载入本地 MiniCPM-V 改写模型…",
-                            ));
-                            let device = gpu::eager_device();
-                            let loaded = MinicpmRewriter::load(
-                                &checkpoint,
-                                gpu::default_precision(),
-                                &device,
-                            )?;
-                            self.local_rewriter = Some((checkpoint, loaded));
-                        }
-                        context.updates.publish(Update::status(
-                            "progress",
-                            "正在用本地 MiniCPM-V 改写提示词…",
+                    RewriteTarget::Local { .. } => {
+                        return Err(Error::Config(
+                            "本地 MiniCPM-V 提示词改写模型已移除，请在设置里切换到外部 OpenAI 兼容网关"
+                                .into(),
                         ));
-                        let (_, rewriter) = self.local_rewriter.as_mut().unwrap();
-                        let outcome =
-                            rewriter.rewrite_cancellable(profile, &prompt, &images, stop)?;
-                        (outcome, "本地模型".to_owned())
                     }
                 };
                 let canvas = resolve_canvas(&outcome, &images, false)?;
@@ -339,8 +314,6 @@ impl Worker {
             |row, step, image| {
                 let name = match row {
                     ObservationRow::Official => "官方文本条件",
-                    ObservationRow::MiniCpm1b => "MiniCPM-V-4.7-1B 投影",
-                    ObservationRow::MiniCpm35b => "MiniCPM-V-4.7-35B-A3B-int4 投影",
                 };
                 let mut update = Update::status(
                     "observation",
@@ -359,13 +332,9 @@ impl Worker {
         )?;
         let (width, height) = observation.trajectories()[0].canvas();
         let official = observation.cells(ObservationRow::Official).len();
-        let minicpm = observation.cells(ObservationRow::MiniCpm1b).len();
-        let large = observation.cells(ObservationRow::MiniCpm35b).len();
         let mut update = Update::status(
             "done",
-            format!(
-                "去噪观察完成 · 官方 {official} 格 · MiniCPM-V-4.7-1B {minicpm} 格 · MiniCPM-V-4.7-35B-A3B-int4 {large} 格 · {width} × {height}"
-            ),
+            format!("去噪观察完成 · 官方 {official} 格 · {width} × {height}"),
         );
         update.progress = 1.0;
         Ok(update)

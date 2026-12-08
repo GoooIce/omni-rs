@@ -100,8 +100,6 @@ fn arg_dir(index: usize, default: &str) -> PathBuf {
 fn file_name(index: usize, row: ObservationRow, step: usize) -> String {
     let row = match row {
         ObservationRow::Official => "official",
-        ObservationRow::MiniCpm1b => "1b",
-        ObservationRow::MiniCpm35b => "35b",
     };
     format!("p{index:02}-{row}-{step:02}.png")
 }
@@ -109,8 +107,6 @@ fn file_name(index: usize, row: ObservationRow, step: usize) -> String {
 fn row_label(row: ObservationRow) -> &'static str {
     match row {
         ObservationRow::Official => "官方文本条件",
-        ObservationRow::MiniCpm1b => "MiniCPM-V-4.7-1B",
-        ObservationRow::MiniCpm35b => "MiniCPM-V-4.7-35B-A3B-int4",
     }
 }
 

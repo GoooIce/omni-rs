@@ -19,8 +19,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 import download_breeze
 import download_common
 import download_hy_mt
-import download_minicpm_v
-import download_minicpm_v35b
 import download_model
 import download_music
 import download_qwen_image
@@ -77,18 +75,6 @@ class DownloadScriptsTest(unittest.TestCase):
         self.assertEqual(
             download_hy_mt.build_parser().parse_args(["--output", "/tmp/h"]).output,
             Path("/tmp/h"),
-        )
-        self.assertEqual(
-            download_minicpm_v.build_parser().parse_args(
-                ["--output", "/tmp/v", "--source", "modelscope", "--jobs", "2"]
-            ).jobs,
-            2,
-        )
-        self.assertEqual(
-            download_minicpm_v35b.build_parser().parse_args(
-                ["--output", "/tmp/v35", "--source", "huggingface", "--jobs", "2"]
-            ).jobs,
-            2,
         )
         self.assertEqual(
             download_qwen_image.build_parser().parse_args(

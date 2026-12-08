@@ -12,9 +12,9 @@ description = "Verified, idle-time chart reader adaptation for LFM3 Omni"
 default = ["native", "metal", "training"]
 native = ["dep:clap", "dep:ctrlc"]
 training = ["burn/autodiff"]
-wgpu = ["omni-lfm3/wgpu", "burn/wgpu", "burn/fusion"]
-metal = ["wgpu", "omni-lfm3/metal", "burn/metal"]
-cpu = ["omni-lfm3/cpu", "burn/ndarray"]
+wgpu = ["omni-lfm3/wgpu", "omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune"]
+metal = ["wgpu", "omni-lfm3/metal", "omni-r2t2/metal", "burn/metal"]
+cpu = ["omni-lfm3/cpu", "omni-r2t2/cpu", "burn/ndarray"]
 
 [dependencies]
 omni-lfm3 = { path = "../lfm3-omni", default-features = false }

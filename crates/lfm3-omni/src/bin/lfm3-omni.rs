@@ -104,6 +104,15 @@ struct Args {
     /// Zero cross-pass state reads while keeping adapter projections active (causal ablation).
     #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
     loop_anchor_only: bool,
+    /// Load a validated rekey-lfm3-v1 post-FFN residual key bank directory (composes with --loop-adapter).
+    #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
+    rekey: Option<PathBuf>,
+    /// Override scalar gamma for --rekey (0 disables side branch).
+    #[arg(long, allow_hyphen_values = true, requires = "rekey")]
+    rekey_gamma: Option<f32>,
+    /// Apply a validated depth-inplace-lfm3-v1 dormant-neuron patch to DepthDecoder at load time.
+    #[arg(long, conflicts_with = "live_pcm")]
+    depth_patch: Option<PathBuf>,
     /// Enable the checkpoint's `<think>` reasoning prefix when rendering prompts.
     #[arg(long, conflicts_with = "live_pcm")]
     enable_thinking: bool,
@@ -177,12 +186,10 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         BackendChoice::Metal => {
             #[cfg(feature = "metal")]
             {
-                run::<omni_lfm3::NativeGpu>(
-                    &args,
-                    precision,
-                    &burn::backend::wgpu::WgpuDevice::default(),
-                    &stop,
-                )
+                use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
+                let device = WgpuDevice::default();
+                let _setup = init_setup::<graphics::Metal>(&device, Default::default());
+                run::<omni_lfm3::NativeGpu>(&args, precision, &device, &stop)
             }
             #[cfg(not(feature = "metal"))]
             {
@@ -192,12 +199,10 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         BackendChoice::Wgpu => {
             #[cfg(any(feature = "wgpu", feature = "metal"))]
             {
-                run::<omni_lfm3::NativeGpu>(
-                    &args,
-                    precision,
-                    &burn::backend::wgpu::WgpuDevice::default(),
-                    &stop,
-                )
+                use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
+                let device = WgpuDevice::default();
+                let _setup = init_setup::<graphics::AutoGraphicsApi>(&device, Default::default());
+                run::<burn::backend::wgpu::Wgpu>(&args, precision, &device, &stop)
             }
             #[cfg(not(any(feature = "wgpu", feature = "metal")))]
             {
@@ -383,6 +388,16 @@ fn run<B: Backend>(
             rt.anchor_only = true;
         }
         model.text.set_loop_runtime(rt)?;
+    }
+    if let Some(directory) = &args.rekey {
+        model.text.install_rekey_bank_from_dir(directory)?;
+        if let Some(gamma) = args.rekey_gamma {
+            model.text.set_rekey_gamma(gamma)?;
+        }
+    }
+    if let Some(directory) = &args.depth_patch {
+        let patch = omni_lfm3::DepthInplacePatch::load(directory)?;
+        model.depth.apply_inplace_patch(&patch)?;
     }
     if args.live_pcm {
         return run_live(&model, args, stop);

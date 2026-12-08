@@ -220,6 +220,10 @@ fn rms_fp32<B: Backend>(x: &Tensor<B, 3>, eps: f64) -> Tensor<B, 3> {
 }
 
 fn rms_norm_fp32<B: Backend>(x: Tensor<B, 3>, weight: &Tensor<B, 1>, eps: f64) -> Tensor<B, 3> {
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
+    if let Some(out) = crate::metal_ops::try_rms_norm_f16(&x, weight, eps as f32, FloatDType::F32) {
+        return out;
+    }
     let xf = x.cast(FloatDType::F32);
     let inv = rms_fp32(&xf, eps).recip();
     (xf * inv) * weight.clone().unsqueeze::<3>()
@@ -290,6 +294,27 @@ impl<B: Backend> LoopLoRA<B> {
             rem_delta,
             max_extra,
         })
+    }
+
+    pub(crate) fn merged_delta_out_in(&self, pass_ctx: Option<(usize, usize)>) -> Tensor<B, 2> {
+        // Linear::weight() has shape [in_dim, out_dim]; transpose back to checkpoint [out_dim, in_dim].
+        let a_w = self.a.weight().clone().transpose().cast(FloatDType::F32); // [rank, in_dim]
+        let b_w = self.b.weight().clone().transpose().cast(FloatDType::F32); // [out_dim, rank]
+        let scaled_a = if let (Some(pd), Some(rd), Some((p_idx, rem_idx))) =
+            (&self.pass_delta, &self.rem_delta, pass_ctx)
+        {
+            let cap = self.max_extra - 1;
+            let pi = p_idx.min(cap);
+            let ri = rem_idx.min(cap);
+            let r = pd.dims()[1];
+            let p_row = pd.clone().slice([pi..pi + 1, 0..r]);
+            let r_row = rd.clone().slice([ri..ri + 1, 0..r]);
+            let gate = (p_row + r_row + 1.0).transpose(); // [rank, 1]
+            a_w * gate * self.scale
+        } else {
+            a_w * self.scale
+        };
+        b_w.matmul(scaled_a) // [out_dim, in_dim] FP32
     }
 
     pub(crate) fn apply(
@@ -465,12 +490,9 @@ pub(crate) struct WorkspaceEntry<B: Backend> {
     norm_a: Tensor<B, 1>,
     entry_a: Linear<B>,
     entry_b: Linear<B>,
-    g_state_base: Tensor<B, 1>,
-    g_mix_base: Tensor<B, 1>,
-    g_state_pass: Option<Tensor<B, 2>>,
-    g_state_rem: Option<Tensor<B, 2>>,
-    g_mix_pass: Option<Tensor<B, 2>>,
-    g_mix_rem: Option<Tensor<B, 2>>,
+    g_state_tanh_base: Tensor<B, 3>,
+    g_mix_base: Tensor<B, 3>,
+    precomputed: Vec<(Tensor<B, 3>, Tensor<B, 3>)>,
     max_extra: usize,
     eps: f64,
 }
@@ -491,47 +513,37 @@ impl<B: Backend> WorkspaceEntry<B> {
         );
         let g_state_base = load_finite_f32(w, "workspace_entry.g_state_base", [h], device)?;
         let g_mix_base = load_finite_f32(w, "workspace_entry.g_mix_base", [h], device)?;
-        let (g_state_pass, g_state_rem, g_mix_pass, g_mix_rem) = if max_extra > 0 {
-            (
-                Some(load_finite_f32(
-                    w,
-                    "workspace_entry.g_state_pass",
-                    [max_extra, h],
-                    device,
-                )?),
-                Some(load_finite_f32(
-                    w,
-                    "workspace_entry.g_state_rem",
-                    [max_extra, h],
-                    device,
-                )?),
-                Some(load_finite_f32(
-                    w,
-                    "workspace_entry.g_mix_pass",
-                    [max_extra, h],
-                    device,
-                )?),
-                Some(load_finite_f32(
-                    w,
-                    "workspace_entry.g_mix_rem",
-                    [max_extra, h],
-                    device,
-                )?),
-            )
-        } else {
-            (None, None, None, None)
-        };
+        let gs0 = g_state_base.unsqueeze::<3>();
+        let gm0 = g_mix_base.unsqueeze::<3>();
+        let mut precomputed = Vec::new();
+        if max_extra > 0 {
+            let gsp = load_finite_f32(w, "workspace_entry.g_state_pass", [max_extra, h], device)?;
+            let gsr = load_finite_f32(w, "workspace_entry.g_state_rem", [max_extra, h], device)?;
+            let gmp = load_finite_f32(w, "workspace_entry.g_mix_pass", [max_extra, h], device)?;
+            let gmr = load_finite_f32(w, "workspace_entry.g_mix_rem", [max_extra, h], device)?;
+            precomputed.reserve(max_extra * max_extra);
+            for pi in 0..max_extra {
+                let gsp_row = gsp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0);
+                let gmp_row = gmp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0);
+                for ri in 0..max_extra {
+                    let gs = gs0.clone()
+                        + gsp_row.clone()
+                        + gsr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
+                    let gm = gm0.clone()
+                        + gmp_row.clone()
+                        + gmr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
+                    precomputed.push((gs.tanh(), gm));
+                }
+            }
+        }
         Ok(Self {
             norm_s,
             norm_a,
             entry_a,
             entry_b,
-            g_state_base,
-            g_mix_base,
-            g_state_pass,
-            g_state_rem,
-            g_mix_pass,
-            g_mix_rem,
+            g_state_tanh_base: gs0.tanh(),
+            g_mix_base: gm0,
+            precomputed,
             max_extra,
             eps: cfg.norm_eps,
         })
@@ -547,9 +559,8 @@ impl<B: Backend> WorkspaceEntry<B> {
     ) -> Tensor<B, 3> {
         let out_dtype = tensor::dtype(anchor);
         let af = anchor.clone().cast(FloatDType::F32);
-        let sf = s_prev.clone().cast(FloatDType::F32);
-        let ns = rms_norm_fp32(sf, &self.norm_s, self.eps);
-        let na = rms_norm_fp32(af.clone(), &self.norm_a, self.eps);
+        let ns = rms_norm_fp32(s_prev.clone(), &self.norm_s, self.eps);
+        let na = rms_norm_fp32(anchor.clone(), &self.norm_a, self.eps);
         let s_hat = ns.clone() * (rms_fp32(&af, self.eps) / rms_fp32(&ns, self.eps));
 
         let pair = if anchor_only {
@@ -559,32 +570,20 @@ impl<B: Backend> WorkspaceEntry<B> {
         };
         let delta = self.entry_b.forward(self.entry_a.forward(pair));
 
-        let h = af.dims()[2];
-        let mut gs = self.g_state_base.clone().unsqueeze::<3>();
-        let mut gm = self.g_mix_base.clone().unsqueeze::<3>();
-        if self.max_extra > 0 {
+        let (gs_tanh, gm) = if self.max_extra > 0 {
             let cap = self.max_extra - 1;
             let pi = p_idx.min(cap);
             let ri = rem_idx.min(cap);
-            if let (Some(gsp), Some(gsr), Some(gmp), Some(gmr)) = (
-                &self.g_state_pass,
-                &self.g_state_rem,
-                &self.g_mix_pass,
-                &self.g_mix_rem,
-            ) {
-                gs = gs
-                    + gsp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0)
-                    + gsr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
-                gm = gm
-                    + gmp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0)
-                    + gmr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
-            }
-        }
+            let (gs, gm) = &self.precomputed[pi * self.max_extra + ri];
+            (gs.clone(), gm.clone())
+        } else {
+            (self.g_state_tanh_base.clone(), self.g_mix_base.clone())
+        };
 
         let out = if anchor_only {
             af + gm * delta
         } else {
-            af.clone() + gs.tanh() * (s_hat - af) + gm * delta
+            af.clone() + gs_tanh * (s_hat - af) + gm * delta
         };
         out.cast(out_dtype)
     }
@@ -594,12 +593,9 @@ pub(crate) struct CrossPassMixer<B: Backend> {
     norm: Tensor<B, 1>,
     mix_a: Linear<B>,
     mix_b: Linear<B>,
-    gamma: Tensor<B, 1>,
-    delta_kappa: Tensor<B, 1>,
-    gamma_pass: Option<Tensor<B, 2>>,
-    gamma_rem: Option<Tensor<B, 2>>,
-    dkappa_pass: Option<Tensor<B, 2>>,
-    dkappa_rem: Option<Tensor<B, 2>>,
+    gamma_base: Tensor<B, 3>,
+    delta_kappa_base: Tensor<B, 3>,
+    precomputed: Vec<(Tensor<B, 3>, Tensor<B, 3>)>,
     max_extra: usize,
     eps: f64,
 }
@@ -625,46 +621,36 @@ impl<B: Backend> CrossPassMixer<B> {
         );
         let gamma = load_finite_f32(w, &format!("{pfx}.gamma"), [h], device)?;
         let delta_kappa = load_finite_f32(w, &format!("{pfx}.delta_kappa"), [h], device)?;
-        let (gamma_pass, gamma_rem, dkappa_pass, dkappa_rem) = if max_extra > 0 {
-            (
-                Some(load_finite_f32(
-                    w,
-                    &format!("{pfx}.gamma_pass"),
-                    [max_extra, h],
-                    device,
-                )?),
-                Some(load_finite_f32(
-                    w,
-                    &format!("{pfx}.gamma_rem"),
-                    [max_extra, h],
-                    device,
-                )?),
-                Some(load_finite_f32(
-                    w,
-                    &format!("{pfx}.dkappa_pass"),
-                    [max_extra, h],
-                    device,
-                )?),
-                Some(load_finite_f32(
-                    w,
-                    &format!("{pfx}.dkappa_rem"),
-                    [max_extra, h],
-                    device,
-                )?),
-            )
-        } else {
-            (None, None, None, None)
-        };
+        let g0 = gamma.unsqueeze::<3>();
+        let dk0 = delta_kappa.unsqueeze::<3>();
+        let mut precomputed = Vec::new();
+        if max_extra > 0 {
+            let gp = load_finite_f32(w, &format!("{pfx}.gamma_pass"), [max_extra, h], device)?;
+            let gr = load_finite_f32(w, &format!("{pfx}.gamma_rem"), [max_extra, h], device)?;
+            let dp = load_finite_f32(w, &format!("{pfx}.dkappa_pass"), [max_extra, h], device)?;
+            let dr = load_finite_f32(w, &format!("{pfx}.dkappa_rem"), [max_extra, h], device)?;
+            precomputed.reserve(max_extra * max_extra);
+            for pi in 0..max_extra {
+                let gp_row = gp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0);
+                let dp_row = dp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0);
+                for ri in 0..max_extra {
+                    let g = g0.clone()
+                        + gp_row.clone()
+                        + gr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
+                    let dk = dk0.clone()
+                        + dp_row.clone()
+                        + dr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
+                    precomputed.push((g, dk));
+                }
+            }
+        }
         Ok(Self {
             norm,
             mix_a,
             mix_b,
-            gamma,
-            delta_kappa,
-            gamma_pass,
-            gamma_rem,
-            dkappa_pass,
-            dkappa_rem,
+            gamma_base: g0,
+            delta_kappa_base: dk0,
+            precomputed,
             max_extra,
             eps: cfg.norm_eps,
         })
@@ -680,27 +666,15 @@ impl<B: Backend> CrossPassMixer<B> {
     ) -> Tensor<B, 3> {
         let out_dtype = tensor::dtype(&x);
         let xf = x.cast(FloatDType::F32);
-        let h = xf.dims()[2];
-        let mut g = self.gamma.clone().unsqueeze::<3>();
-        let mut dk = self.delta_kappa.clone().unsqueeze::<3>();
-        if self.max_extra > 0 {
+        let (g, dk) = if self.max_extra > 0 {
             let cap = self.max_extra - 1;
             let pi = p_idx.min(cap);
             let ri = rem_idx.min(cap);
-            if let (Some(gp), Some(gr), Some(dp), Some(dr)) = (
-                &self.gamma_pass,
-                &self.gamma_rem,
-                &self.dkappa_pass,
-                &self.dkappa_rem,
-            ) {
-                g = g
-                    + gp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0)
-                    + gr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
-                dk = dk
-                    + dp.clone().slice([pi..pi + 1, 0..h]).unsqueeze_dim::<3>(0)
-                    + dr.clone().slice([ri..ri + 1, 0..h]).unsqueeze_dim::<3>(0);
-            }
-        }
+            let (g, dk) = &self.precomputed[pi * self.max_extra + ri];
+            (g.clone(), dk.clone())
+        } else {
+            (self.gamma_base.clone(), self.delta_kappa_base.clone())
+        };
 
         let out = if anchor_only {
             xf.clone() + dk * xf

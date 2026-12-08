@@ -1,14 +1,14 @@
 //! LiquidCodec speech synthesis: finite scalar codes, LFM3 decoder and overlap-add.
 use crate::{
     config::{Config, RopeConfig, TextConfig},
-    text::{Layer, LayerState, norm},
+    text::{Layer, LayerState, RmsNorm, norm},
 };
 use burn::tensor::{
     Tensor, TensorData, activation::silu, backend::Backend, module, ops::ConvOptions,
 };
 use omni_r2t2::{
     Error, Precision, Result,
-    tensor::{self, Linear, Norm},
+    tensor::{self, Linear},
     weights::{WeightSource, Weights},
 };
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
@@ -190,7 +190,7 @@ pub struct Codec<B: Backend> {
     project_out: Option<Linear<B>>,
     from_quantizer: Linear<B>,
     layers: Vec<Layer<B>>,
-    final_norm: Norm<B>,
+    final_norm: RmsNorm<B>,
     spectrogram: Linear<B>,
     window: Vec<f32>,
     inverse_fft: Arc<dyn Fft<f32>>,
@@ -242,7 +242,7 @@ pub struct CodecEncoder<B: Backend> {
     conv: EncoderConv<B>,
     out: EncoderConv<B>,
     layers: Vec<Layer<B>>,
-    final_norm: Norm<B>,
+    final_norm: RmsNorm<B>,
     to_quantizer: Linear<B>,
     project_in: Option<Linear<B>>,
     window: Vec<f32>,

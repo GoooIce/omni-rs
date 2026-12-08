@@ -10,17 +10,20 @@ description = "Local LFM3 Omni inference in Rust and Burn"
 [features]
 default = ["native", "metal"]
 native = ["dep:clap", "dep:ctrlc"]
-wgpu = ["burn/wgpu", "burn/fusion", "dep:burn-cubecl", "dep:cubecl"]
-metal = ["wgpu", "burn/metal"]
-cpu = ["burn/ndarray"]
+wgpu = ["omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "dep:burn-cubecl", "dep:cubecl", "omni-kernel/wgpu"]
+metal = ["wgpu", "omni-r2t2/metal", "burn/metal", "omni-kernel/metal"]
+cpu = ["omni-r2t2/cpu", "burn/ndarray"]
 
 [dependencies]
+omni-kernel = { path = "../omni-kernel", default-features = false, optional = true }
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
 burn = { version = "=0.21.0", default-features = false, features = ["std"] }
 burn-cubecl = { version = "=0.21.0", default-features = false, features = ["std"], optional = true }
 cubecl = { version = "=0.10.0", default-features = false, features = ["std", "wgpu"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+half = "2.7"
+safetensors = "0.6"
 sha2 = "0.10"
 libc = "0.2"
 unicode-normalization = "0.1"

@@ -20,13 +20,11 @@ pub enum CheckpointId {
     SheetSage2,
     Yue2_3b,
     Yue2Vae,
-    MiniCpmV47_1b,
-    MiniCpmV47_35bInt4,
     Lfm3Omni2b,
 }
 
 impl CheckpointId {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 9] = [
         Self::Confucius4R2t2,
         Self::BreezeTts2,
         Self::HyMt2_7b,
@@ -35,8 +33,6 @@ impl CheckpointId {
         Self::SheetSage2,
         Self::Yue2_3b,
         Self::Yue2Vae,
-        Self::MiniCpmV47_1b,
-        Self::MiniCpmV47_35bInt4,
         Self::Lfm3Omni2b,
     ];
 
@@ -182,7 +178,7 @@ const MERT_PINNED_SHA256: &[(&str, &str)] = &[(
     "e6dd2ab187d6dd62b6521cd7d8f932e237acf0c5757745a7232082e28391350d",
 )];
 
-static CATALOG: [CheckpointDescriptor; 11] = [
+static CATALOG: [CheckpointDescriptor; 9] = [
     CheckpointDescriptor {
         id: CheckpointId::Confucius4R2t2,
         slug: "confucius4-r2t2",
@@ -326,46 +322,6 @@ static CATALOG: [CheckpointDescriptor; 11] = [
         pinned_file_sha256: &[],
     },
     CheckpointDescriptor {
-        id: CheckpointId::MiniCpmV47_1b,
-        slug: "minicpm-v-4.7-1b",
-        display_name: "MiniCPM-V-4.7-1B",
-        panel_label: "视觉观察 (VLM)",
-        default_rel_dir: "models/MiniCPM-V-4.7-1B",
-        estimated_bytes: 2_900_000_000,
-        modelscope: Some(PinnedSource {
-            repository: "OpenBMB/MiniCPM-V-4.7-1B",
-            revision: "19a6e190f7056249ab058a89a2bb3e6ef88341cf",
-        }),
-        huggingface: Some(PinnedSource {
-            repository: "openbmb/MiniCPM-V-4.7-1B",
-            revision: "b0918c741c57aeec539bfa277db764088cfc18e3",
-        }),
-        manual_url: None,
-        file_filter: FileFilter::ExcludePrefix("minicpm_v4dot7_assets/"),
-        expected_model_type: Some("minicpmv4_7"),
-        pinned_file_sha256: &[],
-    },
-    CheckpointDescriptor {
-        id: CheckpointId::MiniCpmV47_35bInt4,
-        slug: "minicpm-v-4.7-35b-int4",
-        display_name: "MiniCPM-V-4.7-35B-A3B-int4",
-        panel_label: "提示词增强",
-        default_rel_dir: "models/MiniCPM-V-4.7-35B-A3B-int4",
-        estimated_bytes: 21_000_000_000,
-        modelscope: Some(PinnedSource {
-            repository: "OpenBMB/MiniCPM-V-4.7-35B-A3B-int4",
-            revision: "53ebb85146c2c693a27de284547aec38522657ed",
-        }),
-        huggingface: Some(PinnedSource {
-            repository: "openbmb/MiniCPM-V-4.7-35B-A3B-int4",
-            revision: "efabb002f29d275e190d2dae623a6cd5b0989a0e",
-        }),
-        manual_url: None,
-        file_filter: FileFilter::ExcludePrefix("assets/"),
-        expected_model_type: None,
-        pinned_file_sha256: &[],
-    },
-    CheckpointDescriptor {
         id: CheckpointId::Lfm3Omni2b,
         slug: "lfm3-omni-2b",
         display_name: "LFM3-Omni-2B",
@@ -441,10 +397,7 @@ pub fn inspect_readiness(id: CheckpointId, directory: &Path) -> ReadinessReport 
     let mut invalid = Vec::new();
 
     match id {
-        CheckpointId::Confucius4R2t2
-        | CheckpointId::HyMt2_7b
-        | CheckpointId::MiniCpmV47_1b
-        | CheckpointId::MiniCpmV47_35bInt4 => {
+        CheckpointId::Confucius4R2t2 | CheckpointId::HyMt2_7b => {
             check_required(
                 directory,
                 "",
@@ -635,12 +588,7 @@ mod tests {
         }
 
         // Dual-source checkpoints.
-        for id in [
-            CheckpointId::Confucius4R2t2,
-            CheckpointId::QwenImage21Turbo,
-            CheckpointId::MiniCpmV47_1b,
-            CheckpointId::MiniCpmV47_35bInt4,
-        ] {
+        for id in [CheckpointId::Confucius4R2t2, CheckpointId::QwenImage21Turbo] {
             let d = CheckpointCatalog::get(id);
             assert!(d.supports(DownloadSource::ModelScope));
             assert!(d.supports(DownloadSource::HuggingFace));

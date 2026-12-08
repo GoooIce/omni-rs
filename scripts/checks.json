@@ -20,15 +20,6 @@
       "metal": true
     },
     {
-      "path": "crates/minicpm-v/Cargo.toml",
-      "cpu_features": "native,cpu",
-      "target": "target",
-      "metal": true,
-      "cpu_only_tests": {
-        "cpu_parity": "Full 1B NdArray text and image generation; explicit optional CPU diagnostic, not routine Metal acceptance"
-      }
-    },
-    {
       "path": "crates/lfm3-omni/Cargo.toml",
       "cpu_features": "native,cpu",
       "target": "target",
@@ -177,10 +168,6 @@
         "wgpu": ["native", "wgpu"]
       },
       "crates/lfm3-omni/Cargo.toml": {
-        "cpu": ["native", "cpu"],
-        "wgpu": ["native", "wgpu"]
-      },
-      "crates/minicpm-v/Cargo.toml": {
         "cpu": ["native", "cpu"],
         "wgpu": ["native", "wgpu"]
       },

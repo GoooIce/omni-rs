@@ -83,6 +83,9 @@ impl<B: Backend> Embedding<B> {
     pub fn forward(&self, ids: &[u32]) -> Result<Tensor<B, 3>> {
         Ok(self.embed(ids)?.reshape([1, ids.len(), self.width]))
     }
+    pub fn shards(&self) -> &[Tensor<B, 2>] {
+        &self.shards
+    }
     pub fn logits(&self, hidden: Tensor<B, 2>) -> Tensor<B, 2> {
         assert_eq!(hidden.dims()[1], self.width);
         assert!(

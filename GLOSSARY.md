@@ -195,8 +195,28 @@ An iterative cycle that diagnoses model failures, gathers verified examples, and
 _Avoid_: unqualified RSI, online training
 
 **Teacher harness**:
-An inference-time condition—such as an explicit instruction, privileged context, or deterministic preprocessor—applied to the same base model to elicit reference behavior stronger than the unassisted student.
-_Avoid_: prompt hack, synthetic oracle
+An inference-time condition—such as an explicit instruction, deterministic execution record, or privileged context produced by an external auxiliary model—applied to the same frozen base model to elicit reference behavior stronger than the unassisted student without mixing hidden states across models.
+_Avoid_: prompt hack, synthetic oracle, cross-model distillation
+
+**Verified gap**:
+A diagnosed failure on which the unassisted student fails an independent verifier while the same base model with a teacher harness passes that verifier, forming the sole positive difference signal admitted to harness internalization.
+_Avoid_: raw weakness sample, unverified failure
+
+**Quarantined weakness**:
+A diagnosed weakness family on which even the base model with its teacher harness fails independent verification or statistical precheck, withheld from closed-form weight updates to prevent regression.
+_Avoid_: hard training sample, retry failure
+
+**Controlled self-replay**:
+Model-generated output (such as speech) that has passed an independent external verifier and deterministic checks before re-entering the opposite-modality understanding pool, kept strictly separate from external holdout evaluation.
+_Avoid_: self-scoring, pseudo-label loop
+
+**Script-mediated visual loop**:
+A self-improvement loop for a model without pixel image generation in which text output authors a deterministic scene script (such as Forma or Three.js), a trusted renderer produces images and exact scene truth, and visual input is evaluated against that truth.
+_Avoid_: image diffusion loop, chart hack
+
+**Modality counterfactual**:
+A deterministic minimal perturbation applied to a verified sample—such as audio silence substitution or content swap for speech, or single-attribute script perturbation and camera rotation for rendered scenes—whose ground-truth answer changes predictably to confirm genuine input grounding.
+_Avoid_: data augmentation, random noise perturbation
 
 **Harness internalization**:
 A training-free adaptation method (BaseRSI) that captures activation gaps between a validated teacher harness and the unassisted student and encodes them into model weights or side branches without gradient updates.
@@ -207,7 +227,7 @@ A zero-overhead checkpoint edit produced by harness internalization that replace
 _Avoid_: weight patching, full fine-tuning
 
 **Residual key bank**:
-A switchable side-branch artifact (`ReKeyBank`) produced by harness internalization for backbone layers that cannot absorb the edit directly into base weights.
+A switchable side-branch artifact (`ReKeyBank`, `rekey-lfm3-v1`) produced by harness internalization and attached per unrolled backbone step after post-FFN normalization when layers cannot absorb the edit directly into base weights; composes with a loop adapter and is mutually exclusive with a speech adapter.
 _Avoid_: LoRA adapter, loop adapter
 
 **Speech adapter**:

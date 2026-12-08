@@ -8,21 +8,16 @@ description = "Qwen-Image-2.1-Turbo local image inference in Rust and Burn"
 
 [features]
 default = ["metal"]
-wgpu = ["burn/wgpu", "burn/fusion", "burn/autotune", "omni-r2t2/wgpu", "omni-kernel/wgpu", "omni-minicpm-v/wgpu", "dep:burn-cubecl", "dep:cubecl"]
-metal = ["wgpu", "burn/metal", "omni-r2t2/metal", "omni-kernel/metal", "omni-minicpm-v/metal", "dep:cubek-attention", "dep:cubecl-cpp", "dep:cubecl-runtime", "dep:objc2-metal", "dep:wgpu"]
+wgpu = ["burn/wgpu", "burn/fusion", "burn/autotune", "omni-r2t2/wgpu", "omni-kernel/wgpu", "dep:burn-cubecl", "dep:cubecl"]
+metal = ["wgpu", "burn/metal", "omni-r2t2/metal", "omni-kernel/metal", "dep:cubek-attention", "dep:cubecl-cpp", "dep:cubecl-runtime", "dep:objc2-metal", "dep:wgpu"]
 ane = ["metal", "burn/ane", "omni-kernel/ane"]
-# burn-cubecl + cubecl also back the rewrite backend's raw (non-fusion)
-# runtime — see rewrite::minicpm::Native.
-cpu = ["burn/ndarray", "omni-r2t2/cpu", "omni-minicpm-v/cpu"]
-# Prompt-rewrite backend on local MiniCPM-V checkpoints (see
-# docs/qwen-image-rewrite.md). Without it, `--rewrite` reports a clear
-# "no backend" error. The 1B observation loader uses the same crate either way.
+cpu = ["burn/ndarray", "omni-r2t2/cpu"]
+# Prompt-rewrite support (prompt assets, parser, OpenAI-compatible backend).
 rewrite = ["dep:omni-hub", "dep:base64"]
 
 [dependencies]
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
 omni-kernel = { path = "../omni-kernel", default-features = false }
-omni-minicpm-v = { path = "../minicpm-v", default-features = false }
 omni-hub = { path = "../omni-hub", default-features = false, optional = true }
 base64 = { version = "0.22", optional = true }
 burn = { version = "=0.21.0", default-features = false, features = ["std"] }
@@ -61,6 +56,5 @@ required-features = ["metal"]
 
 [dev-dependencies]
 burn = { version = "=0.21.0", default-features = false, features = ["std", "ndarray"] }
-omni-minicpm-v = { path = "../minicpm-v", default-features = false, features = ["cpu"] }
 half = "=2.7.1"
 tempfile = "3"

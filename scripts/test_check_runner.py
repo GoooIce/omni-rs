@@ -86,15 +86,48 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertNotIn("verify-audio-cpu-context", names)
 
     def test_metal_plan_keeps_full_weight_ndarray_integrations_in_explicit_cpu_diagnostics(self):
-        root = Path(__file__).resolve().parents[1]
-        metal = next(step["command"] for step in plan(root, "metal", root / "artifacts/unused-plan")
-                     if step["id"] == "test-minicpm-v")
-        self.assertNotIn("--tests", metal)
-        self.assertIn("suite", metal)
-        self.assertNotIn("cpu_parity", metal)
-        cpu = next(step["command"] for step in plan(root, "cpu", root / "artifacts/unused-plan")
-                   if step["id"] == "test-minicpm-v")
-        self.assertIn("--tests", cpu)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "crates/demo/tests").mkdir(parents=True)
+            (root / "crates/demo/Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+            (root / "crates/demo/tests/suite.rs").write_text("")
+            (root / "crates/demo/tests/cpu_parity.rs").write_text("")
+            (root / "crates/omni-rsi").mkdir(parents=True)
+            (root / "crates/omni-rsi/Cargo.toml").write_text('[package]\nname = "omni-rsi"\nversion = "0.1.0"\n')
+            (root / "crates/qwen-image").mkdir(parents=True)
+            (root / "crates/qwen-image/Cargo.toml").write_text('[package]\nname = "qwen-image"\nversion = "0.1.0"\n')
+            (root / "scripts/checks.json").write_text(json.dumps({
+                "manifests": [
+                    {
+                        "path": "crates/demo/Cargo.toml",
+                        "cpu_features": "native,cpu",
+                        "target": "target",
+                        "metal": True,
+                        "cpu_only_tests": {"cpu_parity": "explicit CPU diagnostic"},
+                    },
+                    {
+                        "path": "crates/omni-rsi/Cargo.toml",
+                        "cpu_features": "native,cpu,training",
+                        "target": "target",
+                        "metal": True,
+                    },
+                    {
+                        "path": "crates/qwen-image/Cargo.toml",
+                        "cpu_features": "cpu",
+                        "target": "target",
+                        "metal": True,
+                    },
+                ]
+            }))
+            metal = next(step["command"] for step in plan(root, "metal", root / "artifacts/unused-plan")
+                         if step["id"] == "test-demo")
+            self.assertNotIn("--tests", metal)
+            self.assertIn("suite", metal)
+            self.assertNotIn("cpu_parity", metal)
+            cpu = next(step["command"] for step in plan(root, "cpu", root / "artifacts/unused-plan")
+                       if step["id"] == "test-demo")
+            self.assertIn("--tests", cpu)
 
     def test_cpu_resume_reruns_tests_when_unrecorded_backend_flags_change(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \

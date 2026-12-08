@@ -1,5 +1,5 @@
 //! LFM3 Omni's convolutional audio encoder and language-space projector.
-use crate::text::{ShortConv, norm};
+use crate::text::{RmsNorm, ShortConv, norm};
 use burn::tensor::{Tensor, activation::silu, backend::Backend, module, ops::ConvOptions};
 use omni_r2t2::{
     Error, Precision, Result,
@@ -198,8 +198,8 @@ struct Attention<B: Backend> {
     k: Linear<B>,
     v: Linear<B>,
     out: Linear<B>,
-    q_norm: Norm<B>,
-    k_norm: Norm<B>,
+    q_norm: RmsNorm<B>,
+    k_norm: RmsNorm<B>,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -298,8 +298,8 @@ enum LayerState<B: Backend> {
 }
 struct Layer<B: Backend> {
     op: Operator<B>,
-    op_norm: Norm<B>,
-    ffn_norm: Norm<B>,
+    op_norm: RmsNorm<B>,
+    ffn_norm: RmsNorm<B>,
     w1: Linear<B>,
     w2: Linear<B>,
     w3: Linear<B>,
@@ -369,7 +369,7 @@ pub struct AudioEncoder<B: Backend> {
     precision: Precision,
     downsample: Downsample<B>,
     layers: Vec<Layer<B>>,
-    final_norm: Norm<B>,
+    final_norm: RmsNorm<B>,
     projector_norm: Norm<B>,
     projector_1: Linear<B>,
     projector_2: Linear<B>,

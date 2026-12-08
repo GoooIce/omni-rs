@@ -14,8 +14,6 @@
 //! process-memory cap.
 
 use burn::tensor::{Tensor, backend::Backend};
-use omni_minicpm_v::dspark::DraftState;
-use omni_minicpm_v::model::DecodeState;
 
 /// Resident KV bytes plus the release-order counters of one session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,35 +56,6 @@ pub fn tensor_bytes<B: Backend, const D: usize>(tensor: &Tensor<B, D>) -> u64 {
         .iter()
         .fold(1u64, |total, &dim| total.saturating_mul(dim as u64));
     elements.saturating_mul(tensor.dtype().size() as u64)
-}
-
-/// Resident bytes of one target decode state: KV pairs of every full-attention
-/// layer with a written cache plus every linear layer's conv and recurrence
-/// tensors.
-pub fn state_bytes<B: Backend>(state: &DecodeState<B>) -> u64 {
-    let kv: u64 = state
-        .kv_caches()
-        .iter()
-        .filter_map(|cache| cache.snapshot())
-        .map(|(key, value)| tensor_bytes(key).saturating_add(tensor_bytes(value)))
-        .sum();
-    let linear: u64 = state
-        .linear_states()
-        .iter()
-        .map(|linear| tensor_bytes(&linear.conv).saturating_add(tensor_bytes(&linear.recurrent)))
-        .sum();
-    kv.saturating_add(linear)
-}
-
-/// Resident bytes of the DSpark draft context: the preallocated K/V buffers
-/// (all layers, full capacity) because the checkpoint clones them whole.
-pub fn draft_state_bytes<B: Backend>(draft: &DraftState<B>) -> u64 {
-    draft
-        .keys()
-        .iter()
-        .chain(draft.values().iter())
-        .map(tensor_bytes)
-        .sum()
 }
 
 /// Accumulated release-order counters (the live/checkpoint parts of

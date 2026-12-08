@@ -15,7 +15,6 @@ pub mod kernels {
     pub use crate::metal_attention::try_attention;
     pub use crate::metal_tensorops::try_linear;
 }
-mod minicpm_condition;
 mod ops;
 pub mod pipeline;
 pub mod projection;
@@ -25,7 +24,6 @@ pub mod text;
 pub mod vae;
 pub mod vision;
 pub use config::Config;
-pub use minicpm_condition::{MiniCpm1bText, MiniCpm35bText};
 pub use ops::apple_kernels_compiled;
 pub use pipeline::{
     BatchStats, DEFAULT_TURBO_STEPS, DenoisingObservation, GeneratedImage, ImageBatch, Model,
