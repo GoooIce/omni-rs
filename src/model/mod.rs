@@ -5,14 +5,14 @@ mod ops;
 #[cfg(feature = "native")]
 use crate::weights::Weights;
 use crate::{ModelConfig, Precision, Result, text::TextProcessor, weights::WeightSource};
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use decoder::Decoder;
 use encoder::Encoder;
 
-pub struct Model<B: Backend> {
+pub struct Model {
     config: ModelConfig,
-    encoder: Encoder<B>,
-    decoder: Decoder<B>,
+    encoder: Encoder,
+    decoder: Decoder,
     text: TextProcessor,
     precision: Precision,
 }
@@ -20,13 +20,13 @@ pub struct Model<B: Backend> {
 /// Read-only access for numerical comparisons and backend diagnostics.
 /// Production transcription should use [`crate::Session`], which owns cache
 /// validity, prompt construction and streaming state.
-pub struct ModelDiagnostics<'a, B: Backend> {
-    pub encoder: &'a Encoder<B>,
-    pub decoder: &'a Decoder<B>,
+pub struct ModelDiagnostics<'a> {
+    pub encoder: &'a Encoder,
+    pub decoder: &'a Decoder,
     pub text: &'a TextProcessor,
 }
 
-impl<B: Backend> Model<B> {
+impl Model {
     pub fn config(&self) -> &ModelConfig {
         &self.config
     }
@@ -35,7 +35,7 @@ impl<B: Backend> Model<B> {
         self.precision
     }
 
-    pub fn diagnostics(&self) -> ModelDiagnostics<'_, B> {
+    pub fn diagnostics(&self) -> ModelDiagnostics<'_> {
         ModelDiagnostics {
             encoder: &self.encoder,
             decoder: &self.decoder,
@@ -43,11 +43,11 @@ impl<B: Backend> Model<B> {
         }
     }
 
-    pub(crate) fn encoder(&self) -> &Encoder<B> {
+    pub(crate) fn encoder(&self) -> &Encoder {
         &self.encoder
     }
 
-    pub(crate) fn decoder(&self) -> &Decoder<B> {
+    pub(crate) fn decoder(&self) -> &Decoder {
         &self.decoder
     }
 
@@ -58,9 +58,9 @@ impl<B: Backend> Model<B> {
     pub fn load(
         config: ModelConfig,
         tokenizer: &[u8],
-        weights: &impl WeightSource<B>,
+        weights: &impl WeightSource,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         Self::load_cancellable(
             config,
@@ -76,9 +76,9 @@ impl<B: Backend> Model<B> {
     pub fn load_cancellable(
         config: ModelConfig,
         tokenizer: &[u8],
-        weights: &impl WeightSource<B>,
+        weights: &impl WeightSource,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(f64, &str),
     ) -> Result<Self> {
@@ -117,7 +117,7 @@ impl<B: Backend> Model<B> {
         });
         let weights = &controlled;
         config.validate()?;
-        precision.validate_device::<B>(device)?;
+        precision.validate_device(device)?;
         let text = TextProcessor::new(tokenizer, &config)?;
         let encoder = Encoder::load(
             weights,
@@ -147,7 +147,7 @@ impl<B: Backend> Model<B> {
     pub fn from_directory(
         path: impl AsRef<std::path::Path>,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         Self::from_directory_cancellable(
             path,
@@ -162,7 +162,7 @@ impl<B: Backend> Model<B> {
     pub fn from_directory_cancellable(
         path: impl AsRef<std::path::Path>,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(f64, &str),
     ) -> Result<Self> {
@@ -179,30 +179,30 @@ impl<B: Backend> Model<B> {
         )
     }
 
-    /// Compatibility alias. Backend selection is controlled by B and its device.
+    /// Compatibility alias. Backend selection is controlled by the runtime device.
     #[cfg(feature = "native")]
     pub fn from_directory_auto(
         path: impl AsRef<std::path::Path>,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         Self::from_directory(path, precision, device)
     }
 
     /// Legacy model-specific experiment, separate from the generic burn-ane backend.
-    /// Load the audio transformer onto ANE; the frontend and decoder use B.
+    /// Load the audio transformer onto ANE; the frontend and decoder use `device`.
     /// Requires a compiled export paired with this exact checkpoint.
     #[cfg(all(feature = "coreml", target_os = "macos"))]
     pub fn from_directory_coreml(
         path: impl AsRef<std::path::Path>,
         coreml: impl AsRef<std::path::Path>,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         let path = path.as_ref();
         let config = ModelConfig::from_json(&std::fs::read(path.join("config.json"))?)?;
         config.validate()?;
-        precision.validate_device::<B>(device)?;
+        precision.validate_device(device)?;
         let audio = &config.thinker_config.audio_config;
         let ane = crate::coreml::CoreMlEncoder::open(
             coreml.as_ref(),

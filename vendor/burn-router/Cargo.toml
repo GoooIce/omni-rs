@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-router"
-version = "0.21.0"
+version = "0.22.1"
 authors = [
     "laggui <lagrange.guillaume.1@gmail.com>",
     "nathanielsimard <nathaniel.simard.42@gmail.com>",
@@ -34,7 +34,6 @@ keywords = [
 categories = ["science"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tracel-ai/burn/tree/main/crates/burn-router"
-resolver = "2"
 
 [package.metadata.docs.rs]
 features = ["doc"]
@@ -45,8 +44,15 @@ rustdoc-args = [
 
 [features]
 default = ["std"]
-distributed = ["burn-ir/distributed"]
-doc = ["default"]
+doc = [
+    "default",
+    "fusion",
+]
+fusion = [
+    "std",
+    "dep:burn-fusion",
+    "dep:serde",
+]
 std = [
     "burn-backend/std",
     "burn-std/std",
@@ -63,47 +69,49 @@ name = "burn_router"
 path = "src/lib.rs"
 
 [dependencies.burn-backend]
-version = "0.21.0"
+version = "0.22.1"
+default-features = false
+
+[dependencies.burn-fusion]
+version = "0.22.1"
+optional = true
 default-features = false
 
 [dependencies.burn-ir]
-version = "0.21.0"
+version = "0.22.1"
 default-features = false
 
 [dependencies.burn-std]
-version = "0.21.0"
+version = "0.22.1"
 default-features = false
 
 [dependencies.hashbrown]
 version = "0.16"
 
-[dependencies.log]
-version = "0.4.29"
+[dependencies.portable-atomic]
+version = "1.15.0"
+
+[dependencies.serde]
+version = "1.0.229"
+features = [
+    "derive",
+    "alloc",
+]
+optional = true
 default-features = false
 
 [dependencies.spin]
-version = "0.10.0"
+version = "0.12.3"
 features = [
     "mutex",
     "spin_mutex",
     "portable-atomic",
 ]
 
-[dev-dependencies.burn-flex]
-version = "0.21.0"
-features = ["default"]
-default-features = false
-
-[dev-dependencies.burn-tensor]
-version = "0.21.0"
-default-features = false
-
-[dev-dependencies.burn-wgpu]
-version = "0.21.0"
-features = ["std"]
-default-features = false
+[dev-dependencies]
 
 [lints.clippy]
+redundant_field_names = "allow"
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"

@@ -4,7 +4,7 @@ use alloc::{
     vec::Vec,
 };
 use core::fmt::Display;
-use hashbrown::HashMap;
+use cubecl_environment::collections::HashMap;
 
 #[derive(Debug, Default)]
 pub(crate) struct Profiled {
@@ -114,7 +114,7 @@ impl Display for Profiled {
         write_line("⎼", f)?;
 
         for (name, num_computed, duration, num) in items {
-            let ratio = (100 * num.as_micros()) / total_duration.as_micros();
+            let ratio = (100 * num.as_micros()) / total_duration.as_micros().max(1);
 
             writeln!(
                 f,

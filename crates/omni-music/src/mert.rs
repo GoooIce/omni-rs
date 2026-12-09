@@ -3,7 +3,7 @@ use crate::{
     Precision, Progress, Result, check_cancel, invalid,
     ops::{self, Conv, Load},
 };
-use burn::tensor::{FloatDType, Tensor, activation::sigmoid, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor, activation::sigmoid};
 use omni_r2t2::{
     tensor::{self, Linear, Norm},
     weights::Weights,
@@ -50,16 +50,16 @@ impl Config {
         Ok(c)
     }
 }
-struct ConvNext<B: Backend> {
-    depthwise: Conv<B>,
-    norm: Norm<B>,
-    up: Linear<B>,
-    down: Linear<B>,
-    grn_weight: Tensor<B, 3>,
-    grn_bias: Tensor<B, 3>,
+struct ConvNext {
+    depthwise: Conv,
+    norm: Norm,
+    up: Linear,
+    down: Linear,
+    grn_weight: Tensor<3>,
+    grn_bias: Tensor<3>,
 }
-impl<B: Backend> ConvNext<B> {
-    fn load(l: &Load<B>, base: &str, width: usize, eps: f64) -> Result<Self> {
+impl ConvNext {
+    fn load(l: &Load, base: &str, width: usize, eps: f64) -> Result<Self> {
         Ok(Self {
             depthwise: Conv::load(
                 l,
@@ -82,7 +82,7 @@ impl<B: Backend> ConvNext<B> {
             grn_bias: l.fp32(&format!("{base}.pointwise_block.3.bias"), [1, 1, 4 * width])?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         let dt = tensor::dtype(&x);
         let y = self.depthwise.sequence(x.clone());
         let y = ops::gelu(self.up.forward(self.norm.forward(y, dt))).cast(FloatDType::F32);
@@ -92,12 +92,12 @@ impl<B: Backend> ConvNext<B> {
         tensor::residual(x, self.down.forward(y.cast(dt)), dt)
     }
 }
-struct Subsample<B: Backend> {
-    resample: Option<(Norm<B>, Conv<B>)>,
-    layers: Vec<ConvNext<B>>,
+struct Subsample {
+    resample: Option<(Norm, Conv)>,
+    layers: Vec<ConvNext>,
 }
-impl<B: Backend> Subsample<B> {
-    fn load(l: &Load<B>, i: usize, input: usize, c: &Config) -> Result<Self> {
+impl Subsample {
+    fn load(l: &Load, i: usize, input: usize, c: &Config) -> Result<Self> {
         let width = c.subsampling_channels[i];
         let base = format!("subsampling_module.{i}");
         let stride = if i == 0 { 1 } else { 2 };
@@ -125,7 +125,7 @@ impl<B: Backend> Subsample<B> {
             .collect::<Result<_>>()?;
         Ok(Self { resample, layers })
     }
-    fn forward(&self, mut x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, mut x: Tensor<3>) -> Tensor<3> {
         if let Some((norm, conv)) = &self.resample {
             let dt = tensor::dtype(&x);
             x = conv.sequence(norm.forward(x, dt));
@@ -136,13 +136,13 @@ impl<B: Backend> Subsample<B> {
         x
     }
 }
-struct FeedForward<B: Backend> {
-    norm: Norm<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct FeedForward {
+    norm: Norm,
+    up: Linear,
+    down: Linear,
 }
-impl<B: Backend> FeedForward<B> {
-    fn load(l: &Load<B>, base: &str, c: &Config) -> Result<Self> {
+impl FeedForward {
+    fn load(l: &Load, base: &str, c: &Config) -> Result<Self> {
         Ok(Self {
             norm: l.norm(
                 &format!("{base}_layer_norm"),
@@ -163,7 +163,7 @@ impl<B: Backend> FeedForward<B> {
             )?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         let dt = tensor::dtype(&x);
         let y = self
             .down
@@ -171,25 +171,25 @@ impl<B: Backend> FeedForward<B> {
         tensor::residual(x, y * 0.5, dt)
     }
 }
-struct Layer<B: Backend> {
-    first: FeedForward<B>,
-    last: FeedForward<B>,
-    attn_norm: Norm<B>,
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    conv_norm: Norm<B>,
-    conv_in: Conv<B>,
-    conv_depth: Conv<B>,
-    conv_middle: Norm<B>,
-    conv_out: Conv<B>,
-    final_norm: Norm<B>,
+struct Layer {
+    first: FeedForward,
+    last: FeedForward,
+    attn_norm: Norm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    conv_norm: Norm,
+    conv_in: Conv,
+    conv_depth: Conv,
+    conv_middle: Norm,
+    conv_out: Conv,
+    final_norm: Norm,
     heads: usize,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        l: &Load<B>,
+        l: &Load,
         i: usize,
         c: &Config,
         adapter: Option<(&Weights, usize, f64)>,
@@ -197,17 +197,17 @@ impl<B: Backend> Layer<B> {
         let base = format!("layers.{i}");
         let width = c.hidden_size;
         let eps = c.layer_norm_eps;
-        let linear = |name: &str| -> Result<Linear<B>> {
+        let linear = |name: &str| -> Result<Linear> {
             let name = format!("{base}.attn.{name}");
             if let Some((w, rank, scale)) = adapter {
                 // Merge in FP32 before the executable projection is cast.
-                let a: Tensor<B, 2> = w.tensor(
+                let a: Tensor<2> = w.tensor(
                     &format!("adapter.{name}.lora_A.weight"),
                     [rank, width],
                     Precision::F32,
                     l.d,
                 )?;
-                let b: Tensor<B, 2> = w.tensor(
+                let b: Tensor<2> = w.tensor(
                     &format!("adapter.{name}.lora_B.weight"),
                     [width, rank],
                     Precision::F32,
@@ -270,7 +270,7 @@ impl<B: Backend> Layer<B> {
             heads: c.num_attention_heads,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, r: &(Tensor<B, 4>, Tensor<B, 4>)) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, r: &(Tensor<4>, Tensor<4>)) -> Tensor<3> {
         let [b, n, w] = x.dims();
         let dt = tensor::dtype(&x);
         let x = self.first.forward(x);
@@ -316,7 +316,7 @@ struct Mel {
     std: Vec<f32>,
 }
 impl Mel {
-    fn load<B: Backend>(l: &Load<B>) -> Result<Self> {
+    fn load(l: &Load) -> Result<Self> {
         let fb = ops::values(l.fp32("feature_extractor.mel_scale.fb", [1025, 128])?)?;
         Ok(Self {
             window: ops::values(l.fp32("feature_extractor.spectrogram.window", [2048])?)?,
@@ -396,13 +396,13 @@ impl Mel {
     }
 }
 
-pub struct Model<B: Backend> {
+pub struct Model {
     config: Config,
     mel: Mel,
-    subsample: Vec<Subsample<B>>,
-    layers: Vec<Layer<B>>,
+    subsample: Vec<Subsample>,
+    layers: Vec<Layer>,
     precision: Precision,
-    device: B::Device,
+    device: Device,
     adapted: bool,
 }
 #[derive(Serialize)]
@@ -414,11 +414,11 @@ pub struct Analysis {
     pub audio_seconds: f64,
     pub embedding: Vec<f32>,
 }
-impl<B: Backend> Model<B> {
+impl Model {
     pub fn load(
         directory: &Path,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         stop: &AtomicBool,
         progress: impl Fn(Progress),
     ) -> Result<Self> {
@@ -427,7 +427,7 @@ impl<B: Backend> Model<B> {
     pub(crate) fn load_with_adapter(
         directory: &Path,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         stop: &AtomicBool,
         progress: impl Fn(Progress),
         adapter: Option<(&Weights, usize, f64)>,
@@ -435,7 +435,7 @@ impl<B: Backend> Model<B> {
         check_cancel(stop)?;
         let config = Config::load(directory)?;
         let w = Weights::open(directory)?;
-        let l = Load::<B> { w: &w, p, d };
+        let l = Load { w: &w, p, d };
         let mel = Mel::load(&l)?;
         let mut subsample = Vec::new();
         let mut input = 128;
@@ -469,7 +469,7 @@ impl<B: Backend> Model<B> {
         pcm: &[f32],
         stop: &AtomicBool,
         progress: impl Fn(Progress),
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         self.encode(pcm, stop, &progress, None)
     }
     pub(crate) fn encode(
@@ -478,7 +478,7 @@ impl<B: Backend> Model<B> {
         stop: &AtomicBool,
         progress: &impl Fn(Progress),
         mix: Option<&[f32]>,
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         if pcm.len() < self.config.minimum_input_samples
             || pcm.len() > (self.config.context_seconds * 24000.0) as usize
             || pcm.iter().any(|v| !v.is_finite())
@@ -512,7 +512,9 @@ impl<B: Backend> Model<B> {
                 mixed = Some(accum + x.clone() * weights[i + 1]);
             }
             // Bound the lazy graph to one layer and make cancellation observable.
-            B::sync(&self.device).map_err(|e| invalid(format!("MERT device: {e}")))?;
+            self.device
+                .sync()
+                .map_err(|e| invalid(format!("MERT device: {e}")))?;
             progress(Progress {
                 stage: "mert",
                 current: i + 1,

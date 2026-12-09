@@ -1,38 +1,51 @@
+use alloc::boxed::Box;
+#[cfg(persistence)]
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cubecl_common::profile::ProfileDuration;
+use derive_more::Display;
 
 use core::time::Duration;
+
+use cubecl_environment::sync::Mutex;
 
 use alloc::string::{String, ToString};
 use cubecl_common::benchmark::{BenchmarkComputations, BenchmarkDurations};
 
-use crate::config::{Logger, autotune::AutotuneLogLevel};
+use crate::client::Client;
+use crate::config::Logger;
+#[cfg(persistence)]
+use crate::config::autotune::AutotuneLogLevel;
 use crate::server::LaunchError;
-use crate::tune::{AutotuneResult, TuneCache, tune_benchmark};
-use crate::{client::ComputeClient, runtime::Runtime};
+use crate::tune::{AutotuneLoggerExt, AutotuneResult, TimeBound, TuneCache, tune_benchmark};
+use cubecl_environment::config::RuntimeConfig;
 
-use super::{AutotuneKey, AutotuneOutput, TunableSet, TuneCacheResult, TuneInputs};
+use super::{
+    AutotuneKey, AutotuneOutput, TunableSet, TuneCacheResult, TuneFn, TuneInputs, TunePlan,
+};
 
 #[derive(Debug)]
 /// Runs autotune benchmarks for a single device and caches the results.
 ///
-/// On wasm, [`tune`](Self::tune) spawns its work on the browser event loop; elsewhere
+/// On wasm, [`check_tune`](Self::check_tune) spawns its work on the browser event loop; elsewhere
 /// it blocks inline. Either way the benchmarking itself is synchronous; only the
 /// per-sample profile resolution is awaited.
 pub struct Tuner<K: AutotuneKey> {
-    cache: Arc<spin::Mutex<TuneCache<K>>>,
-    logger: Arc<spin::Mutex<Logger>>,
+    cache: Arc<Mutex<TuneCache<K>>>,
+    logger: Arc<Mutex<Logger>>,
 }
 
 /// The measured outcome for a given autotune invocation.
-#[cfg_attr(std_io, derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
 #[derive(new, Debug, Clone, PartialEq, Eq)]
 pub struct AutotuneOutcome {
-    name: String,
-    index: usize,
-    computation: BenchmarkComputations,
+    /// The name of the tunable.
+    pub name: String,
+    /// The index of the tunable.
+    pub index: usize,
+    /// The computation benchmark results.
+    pub computation: BenchmarkComputations,
 }
 
 impl core::fmt::Display for AutotuneOutcome {
@@ -46,10 +59,11 @@ impl core::fmt::Display for AutotuneOutcome {
 }
 
 /// Error from running autotune.
-#[derive(Debug, Clone)]
-#[cfg_attr(std_io, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Display)]
+#[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
 pub enum AutotuneError {
     /// An unknown error happened.
+    #[display("{name}: An unknown error happened.\n{err}")]
     Unknown {
         /// The name of the tunable.
         name: String,
@@ -57,6 +71,7 @@ pub enum AutotuneError {
         err: String,
     },
     /// All samples are invalid.
+    #[display("{name}: All samples are invalid.")]
     InvalidSamples {
         /// The name of the tunable.
         name: String,
@@ -66,11 +81,23 @@ pub enum AutotuneError {
     /// # Warning
     ///
     /// This is an unrecoverable error and will cause a panic.
+    #[display("No autotune was flagged as valid for the problem.\n{context}")]
     NoValidKernelFound {
         /// The formatted context on why no valid kernel was found.
         context: String,
     },
+    /// A sample's profiled window carried no measurement.
+    ///
+    /// Disqualifying, and deliberately not folded into a zero: zero is the
+    /// fastest duration there is, so a candidate carrying one wins every
+    /// comparison it enters and gets cached as the best row in the table.
+    #[display("{name}: A profiled sample carried no measurement.")]
+    NotMeasured {
+        /// The name of the tunable.
+        name: String,
+    },
     /// The autotune is skipped manually.
+    #[display("{name}: The autotune is skipped manually.")]
     Skip {
         /// The name of the skipped kernel.
         name: String,
@@ -78,6 +105,12 @@ pub enum AutotuneError {
 
     /// An error happened when launching a kernel.
     Launch(LaunchError),
+}
+
+impl core::fmt::Debug for AutotuneError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self}")
+    }
 }
 
 impl From<LaunchError> for AutotuneError {
@@ -91,6 +124,52 @@ struct PendingBench {
     index: usize,
     name: String,
     profiles: Vec<ProfileDuration>,
+    /// Time spent launching, when steps are being logged. The samples are still unresolved at
+    /// that point, so the resolution wait is added in [`process_request`] before it is reported.
+    launch: Option<Duration>,
+}
+
+/// Everything a benchmarking strategy needs, prepared once by [`Tuner::check_tune`] and handed to
+/// whichever strategy runs. `'t` borrows the tunable set, `'i` the benchmark inputs.
+struct TuneJob<'t, 'i, K: AutotuneKey, F: TuneInputs, Out> {
+    key: K,
+    autotunables: Vec<&'t TuneFn<F, Out>>,
+    test_inputs: <F as TuneInputs>::At<'i>,
+    /// What runs before every measured sample, bound to the key and the reference inputs.
+    evictor: Option<Box<crate::tune::Evictor<'i>>>,
+    plan: TunePlan,
+    results: Vec<AutotuneResult>,
+    #[cfg(any(not(target_family = "wasm"), persistence))]
+    limit: Option<Duration>,
+    #[cfg(persistence)]
+    bounds: Option<crate::tune::Bounds>,
+    #[cfg(not(target_family = "wasm"))]
+    short_circuit: bool,
+    #[cfg(persistence)]
+    checksum: String,
+    log_context: Option<crate::tune::AutotuneLogContext>,
+    #[cfg(persistence)]
+    recording: crate::tune::record::TuneRecording<K>,
+}
+
+impl<K: AutotuneKey, F: TuneInputs, Out> TuneJob<'_, '_, K, F, Out> {
+    fn into_request(self, pending: Vec<PendingBench>, decided: Option<usize>) -> TuneRequest<K> {
+        TuneRequest {
+            key: self.key,
+            results: self.results,
+            #[cfg(persistence)]
+            checksum: self.checksum,
+            log_context: self.log_context,
+            pending,
+            decided,
+            #[cfg(persistence)]
+            limit: self.limit,
+            #[cfg(persistence)]
+            bounds: self.bounds,
+            #[cfg(persistence)]
+            recording: self.recording,
+        }
+    }
 }
 
 /// A queued tuning job: all data needed to resolve samples and commit the result.
@@ -98,46 +177,94 @@ struct PendingBench {
 struct TuneRequest<K: AutotuneKey> {
     key: K,
     results: Vec<AutotuneResult>,
-    #[cfg(std_io)]
+    #[cfg(persistence)]
     checksum: String,
-    context_logs: Option<String>,
+    log_context: Option<crate::tune::AutotuneLogContext>,
     pending: Vec<PendingBench>,
+    /// The winner, when the strategy already picked one. `None` means the results are all
+    /// comparable and the fastest is whichever scores best.
+    decided: Option<usize>,
+    #[cfg(persistence)]
+    limit: Option<Duration>,
+    #[cfg(persistence)]
+    bounds: Option<crate::tune::Bounds>,
+    #[cfg(persistence)]
+    recording: crate::tune::record::TuneRecording<K>,
 }
 
 #[allow(clippy::new_without_default)]
 impl<K: AutotuneKey> Tuner<K> {
-    /// Create a tuner. Its cache is seeded from the persistent on-disk cache when
-    /// `std_io` is enabled.
+    /// Create a tuner. Its cache is seeded from the persistent cache when
+    /// persistence is available (feature `persistence`: a file natively,
+    /// OPFS in the browser).
     pub fn new(name: &str, device_id: &str) -> Self {
         Self {
-            cache: Arc::new(spin::Mutex::new(TuneCache::new(name, device_id))),
-            logger: Arc::new(spin::Mutex::new(Logger::new())),
+            cache: Arc::new(Mutex::new(TuneCache::new(name, device_id))),
+            logger: Arc::new(Mutex::new(Logger::new())),
         }
     }
 
     /// Fetch the fastest autotune operation index for an autotune key.
+    ///
+    /// This resets the cache when the environment switched but does not
+    /// re-hydrate it from persistence, so right after a switch it reports a
+    /// [`Miss`](TuneCacheResult::Miss) even for keys the new environment has
+    /// cached. It is a fast-path probe: a miss here is expected to fall through
+    /// to [`check_tune`](Self::check_tune), which hydrates and resolves the
+    /// real state. Don't rely on it as a standalone "is this cached?" query.
     pub fn fastest(&self, key: &K) -> TuneCacheResult {
-        self.cache.lock().fastest(key)
+        #[cfg_attr(not(persistence), allow(unused_mut))]
+        let mut cache = self.cache.lock();
+        #[cfg(persistence)]
+        cache.reset_if_environment_switched();
+
+        cache.fastest(key)
+    }
+
+    /// The index settled for `key`, reading only: never starts a round, never waits on one, never
+    /// validates a persisted result, and never resets the cache after an environment switch — it
+    /// reports nothing settled there instead, until the next [`check_tune`](Self::check_tune).
+    pub(crate) fn settled(&self, key: &K) -> Option<usize> {
+        self.cache.lock().settled(key)
+    }
+
+    /// Fetch the logger instance.
+    pub fn logger(&self) -> Arc<Mutex<Logger>> {
+        self.logger.clone()
     }
 
     /// Check the cache, validate checksums if needed, and kick off a tuning job if the
     /// key is a miss. Returns the resolved cache state.
-    pub fn check_tune<'a, R: Runtime, F: TuneInputs, Out: AutotuneOutput>(
+    pub fn check_tune<'a, F: TuneInputs, Out: AutotuneOutput, Id>(
         &self,
         key: &K,
         inputs: &F::At<'a>,
-        tunables: &TunableSet<K, F, Out>,
-        #[cfg_attr(not(std_io), allow(unused))] checksum: impl FnOnce() -> String + Send + Sync,
-        client: &ComputeClient<R>,
+        tunables: &TunableSet<K, F, Out, Id>,
+        #[cfg_attr(not(persistence), allow(unused))] checksum: impl FnOnce() -> String + Send + Sync,
+        client: &Client,
+        mut log_context: Option<crate::tune::AutotuneLogContext>,
     ) -> TuneCacheResult
     where
         <F as TuneInputs>::At<'a>: Clone + Send,
     {
         {
             let mut cache = self.cache.lock();
+            #[cfg(persistence)]
+            cache.reset_if_environment_switched();
             let cur = cache.fastest(key);
 
-            #[cfg(std_io)]
+            // Browser hydration is asynchronous, so persistent entries may
+            // have arrived after construction. Ingest them before starting a
+            // redundant tune.
+            #[cfg(persistence)]
+            let cur = if matches!(cur, TuneCacheResult::Miss) {
+                cache.sync_persistent();
+                cache.fastest(key)
+            } else {
+                cur
+            };
+
+            #[cfg(persistence)]
             let cur = if matches!(cur, TuneCacheResult::Unchecked) {
                 let mut log = self.logger.lock();
                 let checksum = checksum();
@@ -156,13 +283,13 @@ impl<K: AutotuneKey> Tuner<K> {
                 }
             }
             // Scope the guard: the rest of this function re-locks `self.cache` (fast
-            // path insert, `process_request`), and `spin::Mutex` is non-reentrant.
+            // path insert, `process_request`), and the mutex is non-reentrant.
         }
 
         log::info!("Tuning {key}");
 
         let autotunables = tunables.autotunables().collect::<Vec<_>>();
-        let mut results: Vec<AutotuneResult> = autotunables
+        let results: Vec<AutotuneResult> = autotunables
             .iter()
             .map(|a| {
                 AutotuneResult::error(AutotuneError::Skip {
@@ -171,7 +298,7 @@ impl<K: AutotuneKey> Tuner<K> {
             })
             .collect();
 
-        #[cfg(std_io)]
+        #[cfg(persistence)]
         let checksum = tunables.compute_checksum();
 
         // Fast path: single tunable, no benchmarking needed.
@@ -180,12 +307,132 @@ impl<K: AutotuneKey> Tuner<K> {
             return TuneCacheResult::Hit { fastest_index: 0 };
         }
 
+        // After the fast path: a key with one candidate is answered, not
+        // tuned, and leaves nothing to record.
+        #[cfg(persistence)]
+        let mut recording =
+            crate::tune::record::TuneRecording::new(&self.cache.lock(), key, &checksum);
+        // A recorded tune tracks its steps whether or not anything logs them:
+        // the log context is what collects the record's trials.
+        #[cfg(persistence)]
+        if recording.is_open() {
+            log_context.get_or_insert_with(Default::default);
+        }
+
         let test_inputs = tunables.generate_inputs(key, inputs);
-        let mut plan = tunables.plan(key);
-        let mut context_logs = match self.logger.lock().log_level_autotune() {
-            AutotuneLogLevel::Full => Some(String::new()),
-            _ => None,
+        let plan = tunables.plan(key);
+        #[cfg(persistence)]
+        if recording.is_open() {
+            let names: Vec<&str> = autotunables.iter().map(|tune| tune.name.as_str()).collect();
+            recording.plan(&plan, &names);
+        }
+        let bounds = tunables.bounds(key, inputs);
+        let limit = bounds.as_ref().and_then(|bounds| bounds.time_limit());
+
+        log_context.set_bounds(bounds.clone());
+        log_context.set_limit(limit);
+
+        // The slowest median duration still considered close enough to peak throughput.
+        // Only used on native, where a benchmark can be resolved inline to exit early.
+        #[cfg(not(target_family = "wasm"))]
+        let short_circuit = limit.is_some()
+            && tunables.is_short_circuit_enabled()
+            && !crate::config::CubeClRuntimeConfig::get()
+                .autotune
+                .disable_short_circuit;
+
+        let job = TuneJob {
+            key: key.clone(),
+            autotunables,
+            test_inputs,
+            evictor: tunables.evictor(key, inputs),
+            plan,
+            results,
+            #[cfg(any(not(target_family = "wasm"), persistence))]
+            limit,
+            #[cfg(persistence)]
+            bounds,
+            #[cfg(not(target_family = "wasm"))]
+            short_circuit,
+            #[cfg(persistence)]
+            checksum,
+            log_context,
+            #[cfg(persistence)]
+            recording,
         };
+
+        #[cfg(not(target_family = "wasm"))]
+        if crate::config::CubeClRuntimeConfig::get()
+            .autotune
+            .bench
+            .adaptive
+        {
+            return self.tune_adaptive(job, client);
+        }
+
+        self.tune_fixed_samples(job, client)
+    }
+
+    /// Round robin the candidates, eliminating them as the evidence allows. Native only: the
+    /// driver has to resolve samples between rounds, which it cannot do on the browser event loop.
+    #[cfg(not(target_family = "wasm"))]
+    fn tune_adaptive<'i, F: TuneInputs, Out: AutotuneOutput>(
+        &self,
+        mut job: TuneJob<'_, 'i, K, F, Out>,
+        client: &Client,
+    ) -> TuneCacheResult
+    where
+        <F as TuneInputs>::At<'i>: Clone + Send,
+    {
+        let mut schedule = crate::tune::schedule::Schedule {
+            config: crate::config::CubeClRuntimeConfig::get()
+                .autotune
+                .bench
+                .clone(),
+            limit: job.limit,
+            short_circuit: job.short_circuit,
+            track_steps: job.log_context.is_some(),
+            evictor: job.evictor.take(),
+        };
+
+        let outcome = schedule.run_plan(
+            &job.key,
+            &mut job.plan,
+            &job.autotunables,
+            &job.test_inputs,
+            client,
+            &mut job.results,
+        );
+
+        for (name, duration) in outcome.steps {
+            job.log_context.push_tuning_step(name, duration);
+        }
+        if let Some(name) = outcome.short_circuit {
+            job.log_context.push_short_circuit(name);
+        }
+
+        let request = job.into_request(Vec::new(), outcome.decided);
+
+        cubecl_environment::future::block_on(process_request(request, &self.cache, &self.logger))
+    }
+
+    /// Benchmark every candidate with a fixed sample count, resolving the samples afterwards.
+    /// This is the only strategy available on wasm, where nothing can be awaited inline.
+    fn tune_fixed_samples<'i, F: TuneInputs, Out: AutotuneOutput>(
+        &self,
+        mut job: TuneJob<'_, 'i, K, F, Out>,
+        client: &Client,
+    ) -> TuneCacheResult
+    where
+        <F as TuneInputs>::At<'i>: Clone + Send,
+    {
+        // The batch-retry check below reads this through `cfg!`, which keeps
+        // the name alive on wasm too; the assignment is native-only, so it
+        // simply stays false there.
+        #[cfg(not(target_family = "wasm"))]
+        let mut batch_success = false;
+        #[cfg(target_family = "wasm")]
+        let batch_success = false;
 
         // Walk the plan batch by batch, launching each benchmark synchronously. A
         // successful launch queues a `PendingBench` for the async resolver below;
@@ -193,42 +440,92 @@ impl<K: AutotuneKey> Tuner<K> {
         // batch failed to queue anything.
         let mut pending = Vec::<PendingBench>::new();
         loop {
-            let tunable_indices = plan.next(context_logs.as_mut());
+            let batch = job.plan.next();
 
-            if tunable_indices.is_empty() {
+            if batch.is_empty() {
+                let key = &job.key;
                 panic!(
-                    "Can't execute the autotune plan for key: {key:?}\n - plan: {plan:?}\n - results: {results:?}"
+                    "Can't execute the autotune plan for key: {key:?}\n - plan: {:?}\n - results: {:?}",
+                    job.plan, job.results
                 );
             }
 
-            for index in tunable_indices {
-                let op = autotunables[index];
+            // Every candidate is measured: a group's patience is the adaptive scheduler's alone.
+            for index in batch.indices() {
+                let op = job.autotunables[index];
 
-                match tune_benchmark(op, test_inputs.clone(), client.clone()) {
-                    Ok(profiles) => pending.push(PendingBench {
-                        index,
-                        name: op.name.clone(),
-                        profiles,
-                    }),
+                let start_time = job
+                    .log_context
+                    .is_some()
+                    .then(cubecl_common::profile::Instant::now);
+
+                match tune_benchmark(
+                    op,
+                    job.test_inputs.clone(),
+                    client.clone(),
+                    job.evictor.as_deref_mut(),
+                ) {
+                    Ok(profiles) => {
+                        let bench = PendingBench {
+                            index,
+                            name: op.name.clone(),
+                            profiles,
+                            launch: start_time.map(|start| start.elapsed()),
+                        };
+
+                        #[cfg(not(target_family = "wasm"))]
+                        if job.short_circuit {
+                            let result = cubecl_environment::future::block_on(resolve_bench(bench));
+
+                            // short_circuit is only true when limit.is_some() => unwrap is fine.
+                            let close_enough = result
+                                .outcome
+                                .as_ref()
+                                .is_ok_and(|out| out.computation.median <= job.limit.unwrap());
+
+                            batch_success |= result.outcome.is_ok();
+                            job.results[index] = result;
+
+                            if let Some(start) = start_time {
+                                job.log_context
+                                    .push_tuning_step(op.name.to_string(), start.elapsed());
+                            }
+
+                            if close_enough {
+                                job.log_context.push_short_circuit(op.name.to_string());
+                                break;
+                            }
+
+                            continue;
+                        }
+
+                        // The step is reported once `process_request` has resolved the samples,
+                        // so the logged duration covers benchmarking and not just the launch.
+                        pending.push(bench);
+                    }
                     Err(err) => {
-                        results[index] = AutotuneResult::error(err);
+                        job.results[index] = AutotuneResult::error(err);
+                        if let Some(start) = start_time {
+                            job.log_context
+                                .push_tuning_step(op.name.to_string(), start.elapsed());
+                        }
                     }
                 }
             }
 
+            #[cfg(not(target_family = "wasm"))]
+            if !pending.is_empty() || batch_success {
+                break;
+            }
+            #[cfg(target_family = "wasm")]
             if !pending.is_empty() {
                 break;
             }
         }
 
-        let request = TuneRequest {
-            key: key.clone(),
-            results,
-            #[cfg(std_io)]
-            checksum,
-            context_logs,
-            pending,
-        };
+        // Every candidate here carries the same sample count, so scoring them against each other
+        // is a fair comparison and `process_request` can make the call.
+        let request = job.into_request(pending, None);
 
         // Resolve samples and commit the result. On wasm this runs on the browser
         // event loop; elsewhere it blocks inline.
@@ -244,55 +541,110 @@ impl<K: AutotuneKey> Tuner<K> {
         }
 
         #[cfg(not(target_family = "wasm"))]
-        cubecl_common::future::block_on(process_request(request, &self.cache, &self.logger))
+        cubecl_environment::future::block_on(process_request(request, &self.cache, &self.logger))
     }
+}
+
+/// Await every sample of a single benchmark and fold them into one result.
+///
+/// The samples are resolved concurrently: a profile only submits its readback when
+/// first polled, so awaiting them one by one would serialize a device round-trip per
+/// sample.
+async fn resolve_bench(bench: PendingBench) -> AutotuneResult {
+    let PendingBench {
+        index,
+        name,
+        profiles,
+        launch: _,
+    } = bench;
+
+    let Some(first) = profiles.first() else {
+        return AutotuneResult::error(AutotuneError::Unknown {
+            name: name.to_string(),
+            err: "No profiling available".to_string(),
+        });
+    };
+    let timing_method = first.timing_method();
+
+    // One unmeasured sample disqualifies the candidate, the way one failed
+    // sample does. Dropping it and averaging the rest would let a candidate
+    // whose window went untimed be judged on its remaining runs.
+    let Some(durations) =
+        futures_util::future::join_all(profiles.into_iter().map(ProfileDuration::resolve))
+            .await
+            .into_iter()
+            .map(|ticks| ticks.map(|ticks| ticks.duration()))
+            .collect::<Option<Vec<Duration>>>()
+    else {
+        return AutotuneResult::error(AutotuneError::NotMeasured {
+            name: name.to_string(),
+        });
+    };
+
+    AutotuneResult::success(AutotuneOutcome::new(
+        name,
+        index,
+        BenchmarkComputations::new(&BenchmarkDurations::from_durations(
+            timing_method,
+            durations,
+        )),
+    ))
 }
 
 /// Await every profile sample, pick the fastest tunable, commit to the cache.
 async fn process_request<K: AutotuneKey>(
     request: TuneRequest<K>,
-    cache: &spin::Mutex<TuneCache<K>>,
-    logger: &spin::Mutex<Logger>,
+    cache: &Mutex<TuneCache<K>>,
+    logger: &Mutex<Logger>,
 ) -> TuneCacheResult {
     let TuneRequest {
         key,
         mut results,
-        #[cfg(std_io)]
+        #[cfg(persistence)]
         checksum,
-        context_logs,
+        mut log_context,
         pending,
+        decided,
+        #[cfg(persistence)]
+        limit,
+        #[cfg(persistence)]
+        bounds,
+        #[cfg(persistence)]
+        recording,
     } = request;
 
-    for bench in pending {
-        let PendingBench {
-            index,
-            name,
-            profiles,
-        } = bench;
+    // Resolved concurrently, and each benchmark timed individually rather than timing the loop:
+    // the profiles were all queued before any of them was polled, so awaiting them in turn would
+    // charge the first benchmark for draining the whole device queue and report the rest as
+    // free.
+    let resolved = futures_util::future::join_all(pending.into_iter().map(|bench| {
+        let index = bench.index;
+        let name = bench.name.clone();
+        let launch = bench.launch;
 
-        if profiles.is_empty() {
-            results[index] = AutotuneResult::error(AutotuneError::Unknown {
-                name: name.to_string(),
-                err: "No profiling available".to_string(),
-            });
-            continue;
+        async move {
+            let started = cubecl_common::profile::Instant::now();
+            let result = resolve_bench(bench).await;
+            let step = launch.map(|launch| (name, launch + started.elapsed()));
+
+            (index, step, result)
+        }
+    }))
+    .await;
+
+    for (index, step, result) in resolved {
+        if let Some((name, duration)) = step {
+            log_context.push_tuning_step(name, duration);
         }
 
-        let timing_method = profiles.first().unwrap().timing_method();
-        let mut durations = Vec::with_capacity(profiles.len());
-        for profile in profiles {
-            durations.push(profile.resolve().await.duration());
-        }
-
-        results[index] = AutotuneResult::success(AutotuneOutcome::new(
-            name.to_string(),
-            index,
-            BenchmarkComputations::new(&BenchmarkDurations::from_durations(
-                timing_method,
-                durations,
-            )),
-        ));
+        results[index] = result;
     }
+
+    // Read before the sort, which reorders `results` out of tunable order. A
+    // decided candidate whose own outcome is an error is one `Schedule::run_plan`
+    // picked with nothing measured — the tune executed but could not be timed.
+    #[cfg(persistence)]
+    let unmeasured = decided.is_some_and(|index| results[index].outcome.is_err());
 
     results.sort_by(|a, b| {
         let a = a
@@ -308,99 +660,159 @@ async fn process_request<K: AutotuneKey>(
         a.cmp(&b)
     });
 
-    let fastest_index = results
-        .first()
-        .expect("At least one kernel needed.")
-        .outcome
-        .as_ref()
-        .expect("At least one kernel has to succeed.")
-        .index;
+    // The sort above orders what gets logged and persisted. It does not pick the winner when the
+    // strategy already did: a scheduler that eliminates candidates leaves results built from
+    // different sample counts behind, and `score` reads a short sample set as a stable one.
+    let fastest_index = match decided {
+        Some(index) => index,
+        None => {
+            results
+                .first()
+                .expect("At least one kernel needed.")
+                .outcome
+                .as_ref()
+                .expect("At least one kernel has to succeed.")
+                .index
+        }
+    };
 
     {
-        log_result(&mut logger.lock(), &key, &results, context_logs.as_deref());
+        log_context.log_result(&mut logger.lock(), &key, &results);
+        // In-memory regardless: without it this key re-tunes on every call, and
+        // a tune that measured nothing would keep failing the same way.
         cache.lock().cache_insert(key.clone(), fastest_index);
-        #[cfg(std_io)]
-        cache
-            .lock()
-            .persistent_cache_insert(key, checksum, fastest_index, results);
+
+        // Not on disk, though. An unmeasured decision is a guess made to keep
+        // the device thread alive, and the failures that produce one — a
+        // profiling hiccup, timestamp query sets on a busy stream — are
+        // transient. Persisting it would freeze the guess into every later
+        // process and never measure the key again; letting it expire with this
+        // one costs a re-tune and buys a real measurement.
+        #[cfg(persistence)]
+        let stored = !unmeasured
+            && cache.lock().persistent_cache_insert(
+                key,
+                checksum,
+                crate::tune::PersistentCacheValue {
+                    fastest_index,
+                    results,
+                    bounds,
+                    limit,
+                },
+            );
+
+        #[cfg(persistence)]
+        recording.finish(
+            crate::tune::record::Answer {
+                winner: fastest_index,
+                stored,
+            },
+            log_context.as_ref(),
+        );
     }
 
     TuneCacheResult::Hit { fastest_index }
 }
 
-/// Emit the autotune result through the logger at the currently configured level.
-fn log_result<K: AutotuneKey>(
-    logger: &mut Logger,
-    key: &K,
-    results: &[AutotuneResult],
-    context_logs: Option<&str>,
-) {
-    match logger.log_level_autotune() {
-        AutotuneLogLevel::Minimal => {
-            let top_times = results
-                .iter()
-                .map(|r| {
-                    let time = r
-                        .outcome
-                        .as_ref()
-                        .map(|r| r.computation.median)
-                        .unwrap_or(Duration::MAX);
+#[cfg(feature = "autotune-checks")]
+pub(crate) fn check_autotune_outputs<O: AutotuneOutput>(
+    mut checks_outputs: Vec<(String, Result<O, AutotuneError>)>,
+) -> Vec<crate::tune::log::CheckResult> {
+    if checks_outputs.is_empty() {
+        return Vec::new();
+    }
 
-                    let index = r.outcome.as_ref().map(|r| r.index).unwrap_or_default();
-                    (index, time)
-                })
-                .take(3)
-                .collect::<Vec<_>>();
+    let reference_idx = checks_outputs
+        .iter()
+        .position(|(_, res)| res.is_ok())
+        .unwrap_or(checks_outputs.len() - 1);
+    let reference = checks_outputs.remove(reference_idx);
+    let reference_result = reference.1;
+    #[cfg(std_io)]
+    let reference_name = reference.0;
 
-            let result = results
-                .first()
-                .expect("At least one kernel needed.")
-                .outcome
-                .as_ref()
-                .expect("At least one kernel has to succeed.");
+    let decisions_enabled = is_decisions_enabled();
 
-            let context = context_logs.unwrap_or("");
-            logger.log_autotune(&format!(
-                "Fastest result {}-{key}. \n Top 3 times: {top_times:?}, context: {context}",
-                result.name,
-            ));
-        }
-        AutotuneLogLevel::Full => {
-            let result = results
-                .first()
-                .expect("At least one kernel needed.")
-                .outcome
-                .as_ref()
-                .expect("At least one kernel has to succeed.");
+    #[cfg(std_io)]
+    {
+        let reference_passed = reference_result.is_ok();
+        let mut check_results = execute_checks(checks_outputs, reference_result, decisions_enabled);
+        check_results.push(crate::tune::log::CheckResult {
+            name: reference_name,
+            passed: reference_passed,
+        });
 
-            let context = context_logs.unwrap_or("");
-            logger.log_autotune(&format!(
-                "Fastest result {}-{key}. Context: {context}",
-                result.name,
-            ));
+        check_results
+    }
 
-            for result in results.iter() {
-                match &result.outcome {
-                    Ok(val) => {
-                        logger.log_autotune(&format!("{val}"));
-                    }
-                    Err(err) => logger.log_autotune(&format!("{err:?}")),
-                }
-            }
-        }
-        AutotuneLogLevel::Disabled => {}
+    #[cfg(not(std_io))]
+    {
+        execute_checks(checks_outputs, reference_result, decisions_enabled)
     }
 }
 
+/// Whether a mismatch should be collected rather than fatal: it can only be reported if decisions
+/// are written somewhere, so without a sink a failed check panics on the spot instead of passing
+/// silently.
 #[cfg(feature = "autotune-checks")]
-pub(crate) fn check_autotune_outputs<O: AutotuneOutput>(
-    mut checks_outputs: Vec<Result<O, AutotuneError>>,
-) {
-    let reference = checks_outputs.remove(checks_outputs.len() - 1);
+fn is_decisions_enabled() -> bool {
+    crate::config::CubeClRuntimeConfig::get()
+        .autotune
+        .decisions_enabled()
+}
 
-    if let Ok(reference) = reference {
-        for other in checks_outputs.into_iter().flatten() {
-            reference.check_equivalence(other);
+#[cfg(feature = "autotune-checks")]
+fn execute_checks<O: AutotuneOutput>(
+    checks_outputs: Vec<(String, Result<O, AutotuneError>)>,
+    reference_result: Result<O, AutotuneError>,
+    decisions_enabled: bool,
+) -> Vec<crate::tune::log::CheckResult> {
+    let mut check_results = Vec::new();
+
+    let Ok(reference) = reference_result else {
+        for (name, _) in checks_outputs.into_iter() {
+            check_results.push(crate::tune::log::CheckResult {
+                name,
+                passed: false,
+            });
         }
+        return check_results;
+    };
+
+    for (name, other_result) in checks_outputs.into_iter() {
+        if let Ok(other) = other_result {
+            let passed = check_equivalence(&reference, other, decisions_enabled);
+            check_results.push(crate::tune::log::CheckResult { name, passed });
+        } else {
+            check_results.push(crate::tune::log::CheckResult {
+                name,
+                passed: false,
+            });
+        }
+    }
+
+    check_results
+}
+
+#[cfg(feature = "autotune-checks")]
+fn check_equivalence<O: AutotuneOutput>(reference: &O, other: O, decisions_enabled: bool) -> bool {
+    // When decisions are written somewhere, we catch the panic so we can collect and report every
+    // check failure. Without a sink, we let it panic immediately rather than pass silently.
+    if decisions_enabled {
+        #[cfg(std_io)]
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reference.check_equivalence(other);
+            }))
+            .is_ok()
+        }
+        #[cfg(not(std_io))]
+        {
+            reference.check_equivalence(other);
+            true
+        }
+    } else {
+        reference.check_equivalence(other);
+        true
     }
 }

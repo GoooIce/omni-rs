@@ -6,7 +6,6 @@ use crate::{
     speech_ingest::write_pcm,
     speech_training::SpeechOptimizer,
 };
-use burn::tensor::backend::{AutodiffBackend, Backend};
 use omni_lfm3::{
     generate::{OmniEvent, OmniOptions, OutputMode},
     model::OmniModel,
@@ -24,9 +23,9 @@ pub struct GenerationContext<'a> {
     pub stop: &'a AtomicBool,
 }
 
-pub fn development<B: AutodiffBackend>(
-    model: &mut OmniModel<B>,
-    optimizer: &SpeechOptimizer<B>,
+pub fn development(
+    model: &mut OmniModel,
+    optimizer: &SpeechOptimizer,
     evaluation: &SpeechEvaluation,
     epoch: usize,
     context: &GenerationContext<'_>,
@@ -41,8 +40,8 @@ pub fn development<B: AutodiffBackend>(
     )
 }
 
-pub fn compare<B: Backend>(
-    model: &mut OmniModel<B>,
+pub fn compare(
+    model: &mut OmniModel,
     adapter: (&[f32], &[f32]),
     cases: &[SpeechCase],
     label: &str,

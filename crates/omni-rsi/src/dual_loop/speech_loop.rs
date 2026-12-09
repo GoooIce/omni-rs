@@ -5,7 +5,7 @@
 use crate::{
     dual_loop::visual_loop::Split, speech_asr, speech_number_evaluation::character_error_rate,
 };
-use burn::tensor::{DType, backend::Backend};
+use burn::tensor::{DType, Device};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -932,28 +932,28 @@ pub fn r2t2_transcribe_zh(
 
 /// In-process persistent `Confucius4-R2T2` verifier with per-file `(len, mtime)` transcript cache.
 ///
-/// Loading `omni_r2t2::Model<B>` once eliminates 4+ seconds of cold weight reloading on every
+/// Loading `omni_r2t2::Model` once eliminates 4+ seconds of cold weight reloading on every
 /// TTS/ASR verification call (15-20x faster per utterance), while falling back cleanly to the
 /// external `r2t2` binary if in-process loading is unavailable.
-pub struct R2T2Verifier<B: Backend> {
-    model: Option<Arc<omni_r2t2::Model<B>>>,
+pub struct R2T2Verifier {
+    model: Option<Arc<omni_r2t2::Model>>,
     r2t2_bin: PathBuf,
     r2t2_model: PathBuf,
     cache: RefCell<HashMap<(PathBuf, u64, Option<SystemTime>), String>>,
 }
 
-impl<B: Backend> R2T2Verifier<B> {
-    pub fn load_or_fallback(r2t2_bin: PathBuf, r2t2_model: PathBuf, device: &B::Device) -> Self {
+impl R2T2Verifier {
+    pub fn load_or_fallback(r2t2_bin: PathBuf, r2t2_model: PathBuf, device: &Device) -> Self {
         let model = if r2t2_model.is_dir() {
-            let prec = if B::supports_dtype(device, DType::F16) {
+            let prec = if device.supports_dtype(DType::F16) {
                 omni_r2t2::Precision::F16
             } else {
                 omni_r2t2::Precision::F32
             };
             let t0 = std::time::Instant::now();
-            match omni_r2t2::Model::<B>::from_directory(&r2t2_model, prec, device) {
+            match omni_r2t2::Model::from_directory(&r2t2_model, prec, device) {
                 Ok(m) => {
-                    let _ = B::sync(device);
+                    let _ = device.sync();
                     eprintln!(
                         "[dual-loop] Loaded in-process Confucius4-R2T2 ({prec:?}) in {:.1}s (reused across all rounds)",
                         t0.elapsed().as_secs_f64()

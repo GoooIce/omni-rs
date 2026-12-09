@@ -40,11 +40,24 @@ use std::{
     time::Duration,
 };
 
-#[cfg(any(feature = "wgpu", feature = "metal"))]
-type ModelBackend = omni_lfm3::NativeGpu;
-#[cfg(all(not(any(feature = "wgpu", feature = "metal")), feature = "cpu"))]
-type ModelBackend = burn::backend::NdArray<f32>;
-type TrainingBackend = burn::backend::Autodiff<ModelBackend>;
+fn model_device() -> burn::tensor::Device {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        burn::tensor::Device::metal(Default::default())
+    }
+    #[cfg(all(feature = "wgpu", not(all(feature = "metal", target_os = "macos"))))]
+    {
+        burn::tensor::Device::wgpu(Default::default())
+    }
+    #[cfg(all(not(any(feature = "wgpu", feature = "metal")), feature = "cpu"))]
+    {
+        burn::tensor::Device::flex()
+    }
+}
+
+fn training_device() -> burn::tensor::Device {
+    model_device().autodiff()
+}
 
 #[derive(Parser)]
 #[command(about = "Idle-time verified local LFM3 evolution experiments")]
@@ -340,7 +353,7 @@ fn run_one(
     if stop.load(Ordering::Acquire) {
         return Err("interrupted".into());
     }
-    let reader = FrozenReader::<ModelBackend>::load(model, precision(), &Default::default())?;
+    let reader = FrozenReader::load(model, precision(), &model_device())?;
     if stop.load(Ordering::Acquire) {
         return Err("interrupted".into());
     }
@@ -366,12 +379,12 @@ fn native_speech_job(
                 root,
                 &job.data,
                 || {
-                    LocalVerifier::<ModelBackend>::new(
+                    LocalVerifier::new(
                         model,
                         &job.asr,
                         &job.asr_binary,
                         Precision::F32,
-                        &Default::default(),
+                        &model_device(),
                     )
                 },
                 stop,
@@ -399,9 +412,9 @@ fn native_speech_job(
         epochs: job.epochs,
         max_updates: job.updates_per_round,
     };
-    let round = train_round::<TrainingBackend, _>(
+    let round = train_round(
         &options,
-        &Default::default(),
+        &training_device(),
         stop,
         |model, optimizer, evaluation, epoch, stop| {
             speech_generate::development(
@@ -618,8 +631,7 @@ fn execute() -> Result<(), String> {
                 asr_binary: &asr_binary,
                 output: &output,
             };
-            let report =
-                speech_holdout::evaluate::<ModelBackend>(&options, &Default::default(), &shutdown)?;
+            let report = speech_holdout::evaluate(&options, &model_device(), &shutdown)?;
             println!("{}", json!({"report":report,"selection_eligible":false}));
             Ok(())
         }
@@ -646,8 +658,7 @@ fn execute() -> Result<(), String> {
                 asr: &asr,
                 asr_binary: &asr_binary,
             };
-            let results =
-                speech_seed::prepare::<ModelBackend>(&options, &Default::default(), &shutdown)?;
+            let results = speech_seed::prepare(&options, &model_device(), &shutdown)?;
             println!(
                 "{}",
                 serde_json::to_string(&results).map_err(|error| error.to_string())?
@@ -779,8 +790,7 @@ fn execute() -> Result<(), String> {
             let fingerprint = model_fingerprint(&model, &shutdown)?;
             let active = Store::new(&args.state).load_active(&fingerprint)?;
             let image = image::open(image).map_err(|e| e.to_string())?.to_rgb8();
-            let reader =
-                FrozenReader::<ModelBackend>::load(&model, precision(), &Default::default())?;
+            let reader = FrozenReader::load(&model, precision(), &model_device())?;
             let example = reader.features(&image, question.into(), false, &shutdown)?;
             let adapted = active.is_some();
             let head = match active {
@@ -827,21 +837,9 @@ fn execute() -> Result<(), String> {
             cfg.dd_rank = dd_rank;
             cfg.lm_rank = lm_rank;
             cfg.seed = seed;
-            #[cfg(feature = "metal")]
-            let device = {
-                use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
-                let d = WgpuDevice::default();
-                let _setup = init_setup::<graphics::Metal>(&d, Default::default());
-                d
-            };
-            #[cfg(not(feature = "metal"))]
-            let device = Default::default();
-            let ledger = omni_rsi::dual_loop::engine::run_dual_loop::<ModelBackend>(
-                &cfg,
-                precision(),
-                &device,
-                &shutdown,
-            )?;
+            let device = model_device();
+            let ledger =
+                omni_rsi::dual_loop::engine::run_dual_loop(&cfg, precision(), &device, &shutdown)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?

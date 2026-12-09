@@ -22,7 +22,6 @@ fn native_teacher_fingerprint_binds_weights_and_executable() {
 #[test]
 #[ignore = "requires local LFM3 codec weights and an existing Breeze audio fixture"]
 fn native_seed_uses_codec_and_resumes_without_overwriting() {
-    use burn::backend::NdArray;
     use omni_rsi::speech_seed::{SeedOptions, prepare};
     use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::atomic::AtomicBool};
 
@@ -66,19 +65,19 @@ fn native_seed_uses_codec_and_resumes_without_overwriting() {
         asr_binary: &asr_binary,
     };
     let stop = AtomicBool::new(false);
-    let result = prepare::<NdArray<f32>>(&options, &Default::default(), &stop).unwrap();
+    let result = prepare(&options, &burn::tensor::Device::flex(), &stop).unwrap();
     assert_eq!(result[0].state, "verified");
     let record_path = data.join("samples/greeting/record.json");
     let bytes = fs::read(&record_path).unwrap();
     let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(record["verified"], true);
     assert_eq!(
-        prepare::<NdArray<f32>>(&options, &Default::default(), &stop).unwrap()[0].state,
+        prepare(&options, &burn::tensor::Device::flex(), &stop).unwrap()[0].state,
         "existing"
     );
     assert_eq!(bytes, fs::read(&record_path).unwrap());
     let mut altered = record;
     altered["frames"][0][0] = serde_json::json!(9999);
     fs::write(&record_path, serde_json::to_vec(&altered).unwrap()).unwrap();
-    assert!(prepare::<NdArray<f32>>(&options, &Default::default(), &stop).is_err());
+    assert!(prepare(&options, &burn::tensor::Device::flex(), &stop).is_err());
 }

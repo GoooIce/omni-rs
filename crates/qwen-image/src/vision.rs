@@ -1,32 +1,32 @@
 //! Qwen3-VL image tower, including the three DeepStack mergers.
 use crate::{Error, Precision, Progress, Result, check_cancel, config::VisionConfig, ops::*};
-use burn::tensor::{FloatDType, Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 use omni_r2t2::weights::Weights;
 use omni_r2t2::{loading::CancellableWeights, weights::WeightSource};
 use std::{path::Path, sync::atomic::AtomicBool};
 
-pub struct Features<B: Backend> {
-    pub embedding: Tensor<B, 3>,
-    pub deepstack: Vec<Tensor<B, 3>>,
+pub struct Features {
+    pub embedding: Tensor<3>,
+    pub deepstack: Vec<Tensor<3>>,
     pub height: usize,
     pub width: usize,
 }
 
-struct Block<B: Backend> {
-    norm1: Norm<B>,
-    norm2: Norm<B>,
-    qkv: Linear<B>,
-    out: Linear<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct Block {
+    norm1: Norm,
+    norm2: Norm,
+    qkv: Linear,
+    out: Linear,
+    up: Linear,
+    down: Linear,
 }
-impl<B: Backend> Block<B> {
+impl Block {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         c: &VisionConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let h = c.hidden_size;
         let linear = |s: &str, i, o| Linear::load(w, &format!("{name}.{s}"), i, o, true, p, d);
@@ -40,13 +40,7 @@ impl<B: Backend> Block<B> {
             down: linear("mlp.linear_fc2", c.intermediate_size, h)?,
         })
     }
-    fn forward(
-        &self,
-        x: Tensor<B, 3>,
-        rope: &Rotary<B>,
-        heads: usize,
-        p: Precision,
-    ) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, rope: &Rotary, heads: usize, p: Precision) -> Tensor<3> {
         let [b, n, h] = x.dims();
         let qkv = self.qkv.forward(self.norm1.forward(x.clone(), p));
         let part = |i| {
@@ -69,20 +63,20 @@ impl<B: Backend> Block<B> {
     }
 }
 
-struct Merger<B: Backend> {
-    norm: Norm<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct Merger {
+    norm: Norm,
+    up: Linear,
+    down: Linear,
     postshuffle: bool,
 }
-impl<B: Backend> Merger<B> {
+impl Merger {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         c: &VisionConfig,
         postshuffle: bool,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let h = c.hidden_size * 4;
         Ok(Self {
@@ -108,7 +102,7 @@ impl<B: Backend> Merger<B> {
             postshuffle,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, p: Precision) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, p: Precision) -> Tensor<3> {
         let [b, n, h] = x.dims();
         let x = if self.postshuffle {
             self.norm.forward(x.reshape([b, n / 4, h * 4]), p)
@@ -122,22 +116,22 @@ impl<B: Backend> Merger<B> {
     }
 }
 
-pub struct Vision<B: Backend> {
-    patch: Linear<B>,
-    positions: Tensor<B, 2>,
-    blocks: Vec<Block<B>>,
-    merger: Merger<B>,
-    deepstack: Vec<Merger<B>>,
+pub struct Vision {
+    patch: Linear,
+    positions: Tensor<2>,
+    blocks: Vec<Block>,
+    merger: Merger,
+    deepstack: Vec<Merger>,
     config: VisionConfig,
     p: Precision,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Vision<B> {
+impl Vision {
     pub fn load(
         root: &Path,
         c: VisionConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
     ) -> Result<Self> {
@@ -179,7 +173,7 @@ impl<B: Backend> Vision<B> {
         for i in 0..c.depth {
             check_cancel(cancel)?;
             blocks.push(Block::load(&w, &format!("{base}.blocks.{i}"), &c, p, d)?);
-            B::sync(d).map_err(|e| Error::Config(e.to_string()))?;
+            d.sync().map_err(|e| Error::Config(e.to_string()))?;
             progress(Progress {
                 stage: "load_vision",
                 current: i + 1,
@@ -199,7 +193,7 @@ impl<B: Backend> Vision<B> {
                 )
             })
             .collect::<Result<_>>()?;
-        B::sync(d).map_err(|e| Error::Config(e.to_string()))?;
+        d.sync().map_err(|e| Error::Config(e.to_string()))?;
         progress(Progress {
             stage: "load_vision",
             current: c.depth + 1,
@@ -218,13 +212,13 @@ impl<B: Backend> Vision<B> {
     }
     pub fn encode(
         &self,
-        patches: Tensor<B, 3>,
+        patches: Tensor<3>,
         height: usize,
         width: usize,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-        trace: &mut impl FnMut(&str, Tensor<B, 3>) -> Result<()>,
-    ) -> Result<Features<B>> {
+        trace: &mut impl FnMut(&str, Tensor<3>) -> Result<()>,
+    ) -> Result<Features> {
         let c = &self.config;
         if height == 0
             || width == 0
@@ -263,8 +257,8 @@ impl<B: Backend> Vision<B> {
                 }
             }
         }
-        let ids = Tensor::<B, 1, Int>::from_data(TensorData::new(indices, [n * 4]), &self.device);
-        let weights = Tensor::<B, 3>::from_data(TensorData::new(weights, [n, 4, 1]), &self.device);
+        let ids = Tensor::<1, Int>::from_data(TensorData::new(indices, [n * 4]), &self.device);
+        let weights = Tensor::<3>::from_data(TensorData::new(weights, [n, 4, 1]), &self.device);
         let pos = (self
             .positions
             .clone()
@@ -279,7 +273,9 @@ impl<B: Backend> Vision<B> {
         let mut x = residual(patch, pos, self.p);
         trace("position", x.clone())?;
         // Prevent a gather/reduction from fusing across the transformer boundary.
-        B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+        self.device
+            .sync()
+            .map_err(|e| Error::Config(e.to_string()))?;
         let head = c.hidden_size / c.num_heads;
         let rope = Rotary::new(
             &coords,
@@ -302,7 +298,9 @@ impl<B: Backend> Vision<B> {
                 trace(&format!("vision_layer_{i}"), x.clone())?;
             }
             if (i + 1) % 3 == 0 || i + 1 == self.blocks.len() {
-                B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+                self.device
+                    .sync()
+                    .map_err(|e| Error::Config(e.to_string()))?;
                 progress(Progress {
                     stage: "vision",
                     current: i + 1,

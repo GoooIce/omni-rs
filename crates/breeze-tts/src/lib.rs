@@ -21,7 +21,7 @@ pub use script_batch::{
     ScriptBatchStep, ScriptEngine,
 };
 
-use burn::tensor::{Bool, FloatDType, Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Bool, Device, FloatDType, Int, Tensor, TensorData};
 pub use config::{CODEBOOKS, MAX_NEW_TOKENS, MAX_SEQ_LEN, SAMPLE_RATE, SAMPLES_PER_FRAME};
 use omni_r2t2::weights::Weights;
 pub use omni_r2t2::{Error, Precision, Result};
@@ -52,25 +52,29 @@ pub enum DepthKernelMode {
     GemvNorm,
 }
 
-pub struct Model<B: Backend> {
+pub struct Model {
     pub config: config::ModelConfig,
     tokenizer: tokenizers::Tokenizer,
-    text_embeddings: Embedding<B>,
-    eoi: Tensor<B, 1>,
-    text_encoder: Transformer<B>,
-    text_projection: Linear<B>,
-    audio_embeddings: Vec<Tensor<B, 2>>,
-    backbone: Transformer<B>,
-    head: Linear<B>,
-    depth: Transformer<B>,
-    depth_projection: Linear<B>,
-    depth_head: Tensor<B, 3>,
-    pub codec: codec::Codec<B>,
+    text_embeddings: Embedding,
+    eoi: Tensor<1>,
+    text_encoder: Transformer,
+    text_projection: Linear,
+    audio_embeddings: Vec<Tensor<2>>,
+    backbone: Transformer,
+    head: Linear,
+    depth: Transformer,
+    depth_projection: Linear,
+    depth_head: Tensor<3>,
+    pub codec: codec::Codec,
     precision: Precision,
-    device: B::Device,
+    device: Device,
 }
 
-impl<B: Backend> Model<B> {
+impl Model {
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
     /// Change only the depth kernels, allowing same-model interleaved measurements.
     pub fn set_depth_kernel_mode(&mut self, mode: DepthKernelMode) {
         self.depth.set_kernel_mode(mode);
@@ -168,11 +172,11 @@ struct Prompt {
     reference_text: Option<Vec<u32>>,
 }
 
-impl<B: Backend> Model<B> {
+impl Model {
     pub fn load(
         directory: &Path,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
         progress: impl FnMut(f64, &str),
     ) -> Result<Self> {
         Self::load_cancellable(
@@ -186,7 +190,7 @@ impl<B: Backend> Model<B> {
     pub fn load_cancellable(
         directory: &Path,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
         cancel: &AtomicBool,
         mut progress: impl FnMut(f64, &str),
     ) -> Result<Self> {
@@ -364,13 +368,13 @@ impl<B: Backend> Model<B> {
         script::Splitter::new(&self.tokenizer)?.split(script, budget)
     }
 
-    fn text_input(&self, ids: &[u32]) -> Result<Tensor<B, 3>> {
+    fn text_input(&self, ids: &[u32]) -> Result<Tensor<3>> {
         let c = &self.config.text_encoder_config;
-        let scale = Tensor::<B, 1>::from_data([(c.hidden_size as f32).sqrt()], &self.device)
+        let scale = Tensor::<1>::from_data([(c.hidden_size as f32).sqrt()], &self.device)
             .cast(self.precision.dtype());
         let mut x = self.text_embeddings.forward(ids)? * scale.unsqueeze::<3>();
         if ids.contains(&256000) {
-            let mask = Tensor::<B, 3, Bool>::from_data(
+            let mask = Tensor::<3, Bool>::from_data(
                 TensorData::new(
                     ids.iter().map(|&id| id == 256000).collect::<Vec<_>>(),
                     [1, ids.len(), 1],
@@ -381,8 +385,8 @@ impl<B: Backend> Model<B> {
         }
         Ok(x)
     }
-    pub fn encode_text(&self, ids: &[u32]) -> Result<Tensor<B, 3>> {
-        let _routing = crate::routing::metal_phase::<B>(&self.device);
+    pub fn encode_text(&self, ids: &[u32]) -> Result<Tensor<3>> {
+        let _routing = crate::routing::metal_phase(&self.device);
         Ok(self.text_projection.forward(
             self.text_encoder
                 .forward(self.text_input(ids)?, &mut self.text_encoder.cache()),
@@ -421,9 +425,9 @@ impl<B: Backend> Model<B> {
         prompt: &Prompt,
         reference: Option<&ReferenceAudio>,
         cancel: &AtomicBool,
-    ) -> Result<Option<Tensor<B, 3>>> {
-        let _routing = crate::routing::metal_phase::<B>(&self.device);
-        let encode = |ids: &[u32]| -> Result<Option<Tensor<B, 3>>> {
+    ) -> Result<Option<Tensor<3>>> {
+        let _routing = crate::routing::metal_phase(&self.device);
+        let encode = |ids: &[u32]| -> Result<Option<Tensor<3>>> {
             Ok(self
                 .text_encoder
                 .forward_cancellable(
@@ -477,10 +481,10 @@ impl<B: Backend> Model<B> {
         &self,
         prompt: &Prompt,
         reference: Option<&ReferenceAudio>,
-        cache: &mut TransformerCache<B>,
+        cache: &mut TransformerCache,
         cancel: &AtomicBool,
-    ) -> Result<Option<Tensor<B, 3>>> {
-        let _routing = crate::routing::metal_phase::<B>(&self.device);
+    ) -> Result<Option<Tensor<3>>> {
+        let _routing = crate::routing::metal_phase(&self.device);
         let Some(input) = self.conditioning_input(prompt, reference, cancel)? else {
             return Ok(None);
         };
@@ -489,20 +493,20 @@ impl<B: Backend> Model<B> {
             .forward_cancellable(input, cache, cancel)
             .map(Self::last))
     }
-    fn token(&self, id: u32) -> Tensor<B, 1, Int> {
+    fn token(&self, id: u32) -> Tensor<1, Int> {
         Tensor::from_data(TensorData::new(vec![id as i32], [1]), &self.device)
     }
-    fn codebook_embedding(&self, codebook: usize, token: Tensor<B, 1, Int>) -> Tensor<B, 3> {
+    fn codebook_embedding(&self, codebook: usize, token: Tensor<1, Int>) -> Tensor<3> {
         self.audio_embeddings[codebook]
             .clone()
             .select(0, token)
             .reshape([1, 1, self.config.audio_embed_size])
     }
-    fn last(x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn last(x: Tensor<3>) -> Tensor<3> {
         let [b, n, d] = x.dims();
         x.slice([0..b, n - 1..n, 0..d])
     }
-    fn guided_logits(x: Tensor<B, 3>, guidance: f32) -> Tensor<B, 3> {
+    fn guided_logits(x: Tensor<3>, guidance: f32) -> Tensor<3> {
         let [b, n, d] = x.dims();
         debug_assert_eq!(n, 1);
         let x = x.cast(FloatDType::F32);
@@ -514,11 +518,11 @@ impl<B: Backend> Model<B> {
             x
         }
     }
-    fn logits(x: Tensor<B, 3>, guidance: f32) -> Result<Vec<f32>> {
+    fn logits(x: Tensor<3>, guidance: f32) -> Result<Vec<f32>> {
         let x = Self::guided_logits(x, guidance);
         pollster::block_on(x.into_data_async())
             .map_err(|e| Error::Inference(e.to_string()))?
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(e.to_string()))
     }
 
@@ -569,7 +573,7 @@ impl<B: Backend> Model<B> {
                 let shape = x.dims().to_vec();
                 let data = pollster::block_on(x.cast(FloatDType::F32).into_data_async())
                     .map_err(|e| Error::Inference(e.to_string()))?
-                    .to_vec::<f32>()
+                    .try_to_vec::<f32>()
                     .map_err(|e| Error::Inference(e.to_string()))?;
                 Ok((format!("text_stage_{i}"), shape, data))
             })
@@ -578,7 +582,7 @@ impl<B: Backend> Model<B> {
     }
     fn trace_embeddings(
         &self,
-        text: Tensor<B, 3>,
+        text: Tensor<3>,
         first_codebook: u32,
         paged_attention: bool,
     ) -> Result<Vec<TraceTensor>> {
@@ -646,7 +650,7 @@ impl<B: Backend> Model<B> {
             let shape = x.dims().to_vec();
             let data = pollster::block_on(x.cast(FloatDType::F32).into_data_async())
                 .map_err(|e| Error::Inference(e.to_string()))?
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(e.to_string()))?;
             Ok((name.into(), shape, data))
         })

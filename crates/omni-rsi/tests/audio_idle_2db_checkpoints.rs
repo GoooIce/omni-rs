@@ -4,10 +4,6 @@
 #[path = "support/number_v3_fixture.rs"]
 mod number_v3_fixture;
 
-use burn::{
-    backend::{Autodiff, NdArray},
-    tensor::backend::Backend,
-};
 use omni_rsi::{
     number_audio_v3::NumberAudioV3,
     speech_audio_checkpoint::{
@@ -18,8 +14,6 @@ use omni_rsi::{
 };
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, sync::atomic::AtomicBool};
-
-type Cpu = Autodiff<NdArray<f32>>;
 
 fn install(root: &Path, bytes: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
     let id = format!("{:x}", Sha256::digest(bytes));
@@ -61,9 +55,9 @@ fn fixed_baseline_speech_is_rejected_before_model_or_data_access() {
         epochs: 1,
         max_updates: 1,
     };
-    let error = train_round::<Cpu, _>(
+    let error = train_round(
         &options,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &AtomicBool::new(false),
         |_, _, _, _, _| panic!("old state must not run inference"),
     )
@@ -100,12 +94,15 @@ fn fixed_baseline_legacy_and_v3_cannot_be_inspected_or_restored() {
         let mut expected: AudioProtocol =
             serde_json::from_value(value["protocol"].clone()).unwrap();
         let old = expected.implementation_hash.clone();
+        let current_backend =
+            omni_rsi::speech_training::backend_name(&burn::tensor::Device::flex().autodiff());
+        expected.backend = current_backend.clone();
         expected.implementation_hash = if v3 {
             let data_root = number_v3_fixture::fixture();
             let model = data_root.path().join("model");
             let stop = AtomicBool::new(false);
             let data = NumberAudioV3::load(data_root.path(), &model, &stop).unwrap();
-            AudioProtocol::for_v3(&model, &data, Cpu::name(&Default::default()), &stop)
+            AudioProtocol::for_v3(&model, &data, current_backend, &stop)
                 .unwrap()
                 .implementation_hash
         } else {

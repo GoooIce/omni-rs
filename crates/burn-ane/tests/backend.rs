@@ -1,11 +1,47 @@
-use burn_ane::{Ane, AneDevice, AneOptions, FallbackPolicy};
-use burn_backend::Backend;
+use burn_ane::{AneOptions, FallbackPolicy};
 use burn_core::module::Param;
-use burn_ndarray::NdArray;
 use burn_nn::Linear;
-use burn_tensor::{Tensor, TensorData, activation};
+use burn_tensor::{Device, Tensor, TensorData, activation};
 
-fn input<B: Backend>(rows: usize, phase: f32, device: &B::Device) -> Tensor<B, 3> {
+struct TestAne {
+    raw: burn_dispatch::devices::AneDevice,
+    device: Device,
+}
+
+impl TestAne {
+    fn new(_fallback: (), options: AneOptions) -> Self {
+        let raw = burn_dispatch::devices::AneDevice::new(Default::default(), options);
+        let device = Device::new(raw.clone());
+        Self { raw, device }
+    }
+
+    fn default() -> Self {
+        Self::new((), AneOptions::default())
+    }
+
+    fn stats(&self) -> burn_ane::AneStats {
+        self.raw.stats()
+    }
+
+    fn clear_cache(&self) {
+        self.raw.clear_cache();
+    }
+}
+
+impl From<&TestAne> for burn_tensor::TensorCreationOptions {
+    fn from(ane: &TestAne) -> Self {
+        (&ane.device).into()
+    }
+}
+
+impl std::ops::Deref for TestAne {
+    type Target = Device;
+    fn deref(&self) -> &Device {
+        &self.device
+    }
+}
+
+fn input(rows: usize, phase: f32, device: &Device) -> Tensor<3> {
     Tensor::from_data(
         TensorData::new(
             (0..rows * 512)
@@ -16,7 +52,7 @@ fn input<B: Backend>(rows: usize, phase: f32, device: &B::Device) -> Tensor<B, 3
         device,
     )
 }
-fn weight<B: Backend>(phase: f32, device: &B::Device) -> Tensor<B, 2> {
+fn weight(phase: f32, device: &Device) -> Tensor<2> {
     Tensor::from_data(
         TensorData::new(
             (0..512 * 512)
@@ -39,26 +75,26 @@ fn assert_close(actual: &[f32], expected: &[f32]) {
         "max absolute error {max}"
     );
 }
-fn values<B: Backend, const D: usize>(x: Tensor<B, D>) -> Vec<f32> {
-    x.into_data().convert::<f32>().to_vec().unwrap()
+fn values<const D: usize>(x: Tensor<D>) -> Vec<f32> {
+    x.into_data().convert::<f32>().try_to_vec().unwrap()
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn fused_attention_matches_masks_bias_softcap_and_rectangular_causality() {
     use burn_tensor::{Bool, module, ops::AttentionModuleOptions};
-    fn run<B: Backend>(d: &B::Device, mode: usize) -> Vec<f32> {
+    fn run(d: &Device, mode: usize) -> Vec<f32> {
         let n = if mode == 2 { 64 } else { 32 };
         let k = if mode == 2 { 32 } else { 48 };
-        let q = input::<B>(n, 0., d)
+        let q = input(n, 0., d)
             .reshape([n, 512])
-            .matmul(weight::<B>(0., d))
+            .matmul(weight(0., d))
             .reshape([1, n, 8, 64])
             .swap_dims(1, 2);
-        let key = input::<B>(k, 0.5, d).reshape([1, k, 8, 64]).swap_dims(1, 2);
-        let value = input::<B>(k, 1., d).reshape([1, k, 8, 64]).swap_dims(1, 2);
+        let key = input(k, 0.5, d).reshape([1, k, 8, 64]).swap_dims(1, 2);
+        let value = input(k, 1., d).reshape([1, k, 8, 64]).swap_dims(1, 2);
         let mask = (mode == 1).then(|| {
-            Tensor::<B, 4, Bool>::from_data(
+            Tensor::<4, Bool>::from_data(
                 TensorData::new(
                     (0..n)
                         .flat_map(|q| (0..k).map(move |k| q == 0 || k % 3 == 0))
@@ -94,15 +130,15 @@ fn fused_attention_matches_masks_bias_softcap_and_rectangular_causality() {
     }
     for mode in 0..3 {
         eprintln!("attention parity mode {mode}");
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 fallback: FallbackPolicy::Error,
                 ..Default::default()
             },
         );
-        let expected = run::<NdArray>(&Default::default(), mode);
-        assert_close(&run::<Ane>(&d, mode), &expected);
+        let expected = run(&Device::flex(), mode);
+        assert_close(&run(&d, mode), &expected);
         let stats = d.stats();
         assert_eq!(stats.ane_graph_executions, 1, "{stats:?}");
         assert_eq!(stats.fallback_operations, 0);
@@ -115,11 +151,11 @@ fn fused_attention_matches_masks_bias_softcap_and_rectangular_causality() {
 #[test]
 fn fused_ffn_with_norm_polynomial_gelu_and_dtype_boundaries() {
     use burn_tensor::FloatDType;
-    fn run<B: Backend>(d: &B::Device, casts: bool) -> Vec<f32> {
-        let residual = input::<B>(32, 0., d).reshape([32, 512]);
+    fn run(d: &Device, casts: bool) -> Vec<f32> {
+        let residual = input(32, 0., d).reshape([32, 512]);
         let h = residual.clone() - residual.clone().mean_dim(1);
         let h = h.clone() / (h.square().mean_dim(1) + 1e-5).sqrt();
-        let h = h.matmul(weight::<B>(0., d));
+        let h = h.matmul(weight(0., d));
         let h = if casts {
             h.cast(FloatDType::F16).cast(FloatDType::F32)
         } else {
@@ -138,24 +174,21 @@ fn fused_ffn_with_norm_polynomial_gelu_and_dtype_boundaries() {
         let erf = (polynomial * (-magnitude.square()).exp()).neg() + 1.;
         let erf = erf.clone().mask_where(negative, -erf);
         let activated = h * 0.5 * (erf + 1.);
-        let out = (activated.matmul(weight::<B>(0.3, d)) + residual).clamp(-2., 2.);
+        let out = (activated.matmul(weight(0.3, d)) + residual).clamp(-2., 2.);
         values(if casts {
             out.cast(FloatDType::F16)
         } else {
             out
         })
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    assert_close(
-        &run::<Ane>(&d, true),
-        &run::<NdArray>(&Default::default(), false),
-    );
+    assert_close(&run(&d, true), &run(&Device::flex(), false));
     let stats = d.stats();
     assert_eq!(stats.ane_graph_executions, 1, "{stats:?}");
     assert_eq!(stats.fallback_operations, 0);
@@ -168,24 +201,24 @@ fn fused_ffn_with_norm_polynomial_gelu_and_dtype_boundaries() {
 fn disk_cache_reuses_content_across_devices_and_rejects_replaced_weights() {
     let cache = tempfile::tempdir().unwrap();
     for (phase, expected_hit) in [(0., 0), (0., 1), (0.5, 0)] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 cache_dir: Some(cache.path().into()),
                 fallback: FallbackPolicy::Error,
                 ..Default::default()
             },
         );
-        let out = input::<Ane>(128, 0.2, &d)
+        let out = input(128, 0.2, &d)
             .reshape([128, 512])
-            .matmul(weight::<Ane>(phase, &d));
-        let cpu = Default::default();
+            .matmul(weight(phase, &d));
+        let cpu = Device::flex();
         assert_close(
             &values(out),
             &values(
-                input::<NdArray>(128, 0.2, &cpu)
+                input(128, 0.2, &cpu)
                     .reshape([128, 512])
-                    .matmul(weight::<NdArray>(phase, &cpu)),
+                    .matmul(weight(phase, &cpu)),
             ),
         );
         assert_eq!(d.stats().disk_cache_hits, expected_hit, "{:?}", d.stats());
@@ -219,8 +252,8 @@ fn disk_lru_keeps_live_bundles_until_their_model_is_released() {
     }
     let cache = tempfile::tempdir().unwrap();
     let create = |phase, budget| {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 fallback: FallbackPolicy::Error,
                 cache_dir: Some(cache.path().into()),
@@ -228,12 +261,8 @@ fn disk_lru_keeps_live_bundles_until_their_model_is_released() {
                 ..Default::default()
             },
         );
-        let w = weight::<Ane>(phase, &d);
-        let result = values(
-            input::<Ane>(32, 0., &d)
-                .reshape([32, 512])
-                .matmul(w.clone()),
-        );
+        let w = weight(phase, &d);
+        let result = values(input(32, 0., &d).reshape([32, 512]).matmul(w.clone()));
         assert!(result.iter().all(|v| v.is_finite()));
         (d, w, result)
     };
@@ -248,7 +277,7 @@ fn disk_lru_keeps_live_bundles_until_their_model_is_released() {
     );
     assert!(original.exists());
     assert_close(
-        &values(input::<Ane>(32, 0., &first).reshape([32, 512]).matmul(w)),
+        &values(input(32, 0., &first).reshape([32, 512]).matmul(w)),
         &expected,
     );
     first.clear_cache();
@@ -265,27 +294,25 @@ fn disk_lru_keeps_live_bundles_until_their_model_is_released() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn adjacent_graphs_reuse_host_outputs_and_fallback_materializes_on_demand() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             max_graph_operations: 1,
             ..Default::default()
         },
     );
-    let w = weight::<Ane>(0., &d);
-    let h = input::<Ane>(128, 0., &d)
-        .reshape([128, 512])
-        .matmul(w.clone());
+    let w = weight(0., &d);
+    let h = input(128, 0., &d).reshape([128, 512]).matmul(w.clone());
     let saved = h.clone();
     let uploads_before = d.stats().fallback_upload_bytes;
     let output = h.matmul(w).sin(); // unsupported Sin needs exactly one host -> fallback upload
-    let cpu = Default::default();
-    let reference = input::<NdArray>(128, 0., &cpu)
+    let cpu = Device::flex();
+    let reference = input(128, 0., &cpu)
         .reshape([128, 512])
-        .matmul(weight::<NdArray>(0., &cpu));
+        .matmul(weight(0., &cpu));
     assert_close(
         &values(output),
-        &values(reference.clone().matmul(weight::<NdArray>(0., &cpu)).sin()),
+        &values(reference.clone().matmul(weight(0., &cpu)).sin()),
     );
     assert_close(&values(saved), &values(reference));
     let stats = d.stats();
@@ -300,8 +327,8 @@ fn adjacent_graphs_reuse_host_outputs_and_fallback_materializes_on_demand() {
 #[test]
 fn bucketed_self_attention_reuses_shapes_and_masks_padded_keys() {
     use burn_tensor::module;
-    fn run<B: Backend>(n: usize, w: Tensor<B, 2>, d: &B::Device, causal: bool) -> Vec<f32> {
-        let x = input::<B>(n, 0.2, d).reshape([n, 512]);
+    fn run(n: usize, w: Tensor<2>, d: &Device, causal: bool) -> Vec<f32> {
+        let x = input(n, 0.2, d).reshape([n, 512]);
         let h = x.clone().matmul(w).reshape([1, n, 8, 64]).swap_dims(1, 2);
         let h = module::attention(
             h.clone(),
@@ -317,21 +344,21 @@ fn bucketed_self_attention_reuses_shapes_and_masks_padded_keys() {
         values(x + h.swap_dims(1, 2).reshape([n, 512]))
     }
     for causal in [false, true] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 fallback: FallbackPolicy::Error,
                 row_bucket: 64,
                 ..Default::default()
             },
         );
-        let cpu = Default::default();
-        let w = weight::<Ane>(0., &d);
-        let expected_w = weight::<NdArray>(0., &cpu);
+        let cpu = Device::flex();
+        let w = weight(0., &d);
+        let expected_w = weight(0., &cpu);
         for n in [17, 31, 64, 65] {
             assert_close(
-                &run::<Ane>(n, w.clone(), &d, causal),
-                &run::<NdArray>(n, expected_w.clone(), &cpu, causal),
+                &run(n, w.clone(), &d, causal),
+                &run(n, expected_w.clone(), &cpu, causal),
             );
         }
         let stats = d.stats();
@@ -345,16 +372,16 @@ fn bucketed_self_attention_reuses_shapes_and_masks_padded_keys() {
 
 #[test]
 fn bucketing_does_not_change_sequence_reductions() {
-    let d = AneDevice::default();
-    let cpu = Default::default();
-    let actual = input::<Ane>(17, 0., &d)
+    let d = TestAne::default();
+    let cpu = Device::flex();
+    let actual = input(17, 0., &d)
         .mean_dim(1)
         .reshape([1, 512])
-        .matmul(weight::<Ane>(0., &d));
-    let expected = input::<NdArray>(17, 0., &cpu)
+        .matmul(weight(0., &d));
+    let expected = input(17, 0., &cpu)
         .mean_dim(1)
         .reshape([1, 512])
-        .matmul(weight::<NdArray>(0., &cpu));
+        .matmul(weight(0., &cpu));
     assert_close(&values(actual), &values(expected));
     assert_eq!(d.stats().bucketed_graph_executions, 0);
     d.clear_cache();
@@ -363,32 +390,28 @@ fn bucketing_does_not_change_sequence_reductions() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn rejected_graph_cannot_evict_a_working_model() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             max_cached_graphs: 1,
             max_constant_bytes: 512 * 512 * 4,
             ..Default::default()
         },
     );
-    let w = weight::<Ane>(0., &d);
-    let first = values(
-        input::<Ane>(128, 0., &d)
-            .reshape([128, 512])
-            .matmul(w.clone()),
-    );
-    let oversized = Tensor::<Ane, 2>::from_data(
+    let w = weight(0., &d);
+    let first = values(input(128, 0., &d).reshape([128, 512]).matmul(w.clone()));
+    let oversized = Tensor::<2>::from_data(
         TensorData::new(vec![0.001f32; 1024 * 1024], [1024, 1024]),
         &d,
     );
-    let x = Tensor::<Ane, 2>::from_data(TensorData::new(vec![1f32; 1024], [1, 1024]), &d);
+    let x = Tensor::<2>::from_data(TensorData::new(vec![1f32; 1024], [1, 1024]), &d);
     assert!(
         values(x.matmul(oversized))
             .iter()
             .all(|v| (*v - 1.024).abs() < 0.0001)
     );
     assert_close(
-        &values(input::<Ane>(128, 0., &d).reshape([128, 512]).matmul(w)),
+        &values(input(128, 0., &d).reshape([128, 512]).matmul(w)),
         &first,
     );
     let stats = d.stats();
@@ -404,8 +427,8 @@ fn rejected_graph_cannot_evict_a_working_model() {
 fn corrupt_disk_bundle_is_recompiled_without_changing_results() {
     let cache = tempfile::tempdir().unwrap();
     let run = || {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 cache_dir: Some(cache.path().into()),
                 fallback: FallbackPolicy::Error,
@@ -413,9 +436,9 @@ fn corrupt_disk_bundle_is_recompiled_without_changing_results() {
             },
         );
         let values = values(
-            input::<Ane>(128, 0., &d)
+            input(128, 0., &d)
                 .reshape([128, 512])
-                .matmul(weight::<Ane>(0., &d)),
+                .matmul(weight(0., &d)),
         );
         assert_eq!(d.stats().disk_cache_hits, 0);
         d.clear_cache();
@@ -441,16 +464,16 @@ fn corrupt_disk_bundle_is_recompiled_without_changing_results() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn repeated_weight_transposes_are_embedded_and_single_rows_share_a_bucket() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    let cpu = Default::default();
-    let w = weight::<Ane>(0., &d);
-    let wc = weight::<NdArray>(0., &cpu);
+    let cpu = Device::flex();
+    let w = weight(0., &d);
+    let wc = weight(0., &cpu);
     for n in [1, 17, 31, 32] {
         let data = TensorData::new(
             (0..n * 512)
@@ -458,8 +481,8 @@ fn repeated_weight_transposes_are_embedded_and_single_rows_share_a_bucket() {
                 .collect::<Vec<_>>(),
             [n, 512],
         );
-        let x = Tensor::<Ane, 2>::from_data(data.clone(), &d);
-        let xc = Tensor::<NdArray, 2>::from_data(data, &cpu);
+        let x = Tensor::<2>::from_data(data.clone(), &d);
+        let xc = Tensor::<2>::from_data(data, &cpu);
         assert_close(
             &values(x.matmul(w.clone().transpose())),
             &values(xc.matmul(wc.clone().transpose())),
@@ -477,15 +500,15 @@ fn repeated_weight_transposes_are_embedded_and_single_rows_share_a_bucket() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn layer_norm_small_and_large_variance_remain_finite_and_accurate() {
-    fn run<B: Backend>(d: &B::Device, scale: f32, centered: bool) -> Vec<f32> {
-        let x = input::<B>(64, 0., d).reshape([64, 512]) * scale;
+    fn run(d: &Device, scale: f32, centered: bool) -> Vec<f32> {
+        let x = input(64, 0., d).reshape([64, 512]) * scale;
         let x = if centered {
             x.clone() - x.mean_dim(1)
         } else {
             x
         };
         let y = x.clone() / (x.square().mean_dim(1) + 1e-6).sqrt();
-        let identity = Tensor::<B, 2>::from_data(
+        let identity = Tensor::<2>::from_data(
             TensorData::new(
                 (0..512 * 512)
                     .map(|i| f32::from(i / 512 == i % 512))
@@ -496,8 +519,8 @@ fn layer_norm_small_and_large_variance_remain_finite_and_accurate() {
         );
         values(y.matmul(identity))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
@@ -506,8 +529,8 @@ fn layer_norm_small_and_large_variance_remain_finite_and_accurate() {
     for centered in [true, false] {
         for scale in [0.001, 1., 1000.] {
             assert_close(
-                &run::<Ane>(&d, scale, centered),
-                &run::<NdArray>(&Default::default(), scale, centered),
+                &run(&d, scale, centered),
+                &run(&Device::flex(), scale, centered),
             );
         }
     }
@@ -517,8 +540,8 @@ fn layer_norm_small_and_large_variance_remain_finite_and_accurate() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn silu_preserves_saturation_across_large_inputs() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
@@ -528,7 +551,7 @@ fn silu_preserves_saturation_across_large_inputs() {
         .map(|i| (i % 513) as f32 / 512. * 40. - 20.)
         .collect();
     let expected: Vec<f32> = input.iter().map(|v| *v / (1. + (-v).exp())).collect();
-    let identity = Tensor::<Ane, 2>::from_data(
+    let identity = Tensor::<2>::from_data(
         TensorData::new(
             (0..512 * 512)
                 .map(|i| f32::from(i / 512 == i % 512))
@@ -537,7 +560,7 @@ fn silu_preserves_saturation_across_large_inputs() {
         ),
         &d,
     );
-    let x = Tensor::<Ane, 2>::from_data(TensorData::new(input, [64, 512]), &d);
+    let x = Tensor::<2>::from_data(TensorData::new(input, [64, 512]), &d);
     let actual = values(activation::silu(x).matmul(identity));
     let max_error = actual
         .iter()
@@ -554,18 +577,18 @@ fn silu_preserves_saturation_across_large_inputs() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn constant_budget_keeps_weight_views_with_their_consumers() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             max_constant_bytes: 2 * 512 * 512 * 4,
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    let cpu = Default::default();
-    let weights: Vec<_> = (0..3).map(|i| weight::<Ane>(i as f32, &d)).collect();
+    let cpu = Device::flex();
+    let weights: Vec<_> = (0..3).map(|i| weight(i as f32, &d)).collect();
     for phase in [0., 0.4] {
-        let x = input::<Ane>(32, phase, &d).reshape([32, 512]);
+        let x = input(32, phase, &d).reshape([32, 512]);
         let actual = values(Tensor::cat(
             weights
                 .iter()
@@ -573,13 +596,10 @@ fn constant_budget_keeps_weight_views_with_their_consumers() {
                 .collect(),
             1,
         ));
-        let x = input::<NdArray>(32, phase, &cpu).reshape([32, 512]);
+        let x = input(32, phase, &cpu).reshape([32, 512]);
         let expected = values(Tensor::cat(
             (0..3)
-                .map(|i| {
-                    x.clone()
-                        .matmul(weight::<NdArray>(i as f32, &cpu).transpose())
-                })
+                .map(|i| x.clone().matmul(weight(i as f32, &cpu).transpose()))
                 .collect(),
             1,
         ));
@@ -600,35 +620,32 @@ fn constant_budget_keeps_weight_views_with_their_consumers() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn single_token_head_projections_share_a_padded_graph() {
-    fn run<B: Backend>(d: &B::Device, w: Tensor<B, 2>, rows: usize) -> Vec<f32> {
-        let x = input::<B>(rows, 0.4, d).reshape([rows, 512]) * 0.001;
+    fn run(d: &Device, w: Tensor<2>, rows: usize) -> Vec<f32> {
+        let x = input(rows, 0.4, d).reshape([rows, 512]) * 0.001;
         let h = x.clone() / (x.square().mean_dim(1) + 1e-6).sqrt();
         let q = h.matmul(w).reshape([1, rows, 8, 64]);
         let q = q.clone() / (q.square().mean_dim(3) + 1e-6).sqrt();
         values(q.swap_dims(1, 2))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             row_bucket: 64,
             ..Default::default()
         },
     );
-    let cpu = Default::default();
+    let cpu = Device::flex();
     let data = TensorData::new(
         (0..512 * 512)
             .map(|i| f32::from(i / 512 == i % 512))
             .collect::<Vec<_>>(),
         [512, 512],
     );
-    let w = Tensor::<Ane, 2>::from_data(data.clone(), &d);
-    let wc = Tensor::<NdArray, 2>::from_data(data, &cpu);
+    let w = Tensor::<2>::from_data(data.clone(), &d);
+    let wc = Tensor::<2>::from_data(data, &cpu);
     for rows in [1, 7, 1] {
-        assert_close(
-            &run::<Ane>(&d, w.clone(), rows),
-            &run::<NdArray>(&cpu, wc.clone(), rows),
-        );
+        assert_close(&run(&d, w.clone(), rows), &run(&cpu, wc.clone(), rows));
     }
     let stats = d.stats();
     assert_eq!(stats.compiled_graphs, 1, "{stats:?}");
@@ -639,9 +656,9 @@ fn single_token_head_projections_share_a_padded_graph() {
 
 #[test]
 fn fallback_and_device_transfer_preserve_values() {
-    let a = AneDevice::default();
-    let b = AneDevice::default();
-    let t = Tensor::<Ane, 2>::from_data([[1., 4.], [-2., 3.]], &a);
+    let a = TestAne::default();
+    let b = TestAne::default();
+    let t = Tensor::<2>::from_data([[1., 4.], [-2., 3.]], &a);
     let x = t.clone().sin().to_device(&b);
     assert_close(
         &values(x),
@@ -654,40 +671,40 @@ fn fallback_and_device_transfer_preserve_values() {
 
 #[test]
 fn strict_mode_returns_execution_error_without_silent_fallback() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    let t = Tensor::<Ane, 1>::from_data([1., 2.], &d).sin();
+    let t = Tensor::<1>::from_data([1., 2.], &d).sin();
     assert!(pollster::block_on(t.into_data_async()).is_err());
-    assert!(Ane::sync(&d).is_err());
+    assert!(d.sync().is_err());
     assert_eq!(d.stats().fallback_operations, 0);
 }
 
 #[test]
 fn dropped_graph_never_compiles() {
-    let d = AneDevice::default();
-    drop(input::<Ane>(128, 0., &d).matmul(weight::<Ane>(0., &d).unsqueeze()));
-    Ane::sync(&d).unwrap();
+    let d = TestAne::default();
+    drop(input(128, 0., &d).matmul(weight(0., &d).unsqueeze()));
+    d.sync().unwrap();
     assert_eq!(d.stats().compiled_graphs, 0);
     assert_eq!(d.stats().fallback_operations, 0);
 }
 
 #[test]
 fn compilation_limit_is_cached_and_fallback_can_replay_inputs() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             max_constant_bytes: 8,
             ..Default::default()
         },
     );
-    let w = Tensor::<Ane, 2>::from_data([[1., 2.], [3., 4.]], &d);
+    let w = Tensor::<2>::from_data([[1., 2.], [3., 4.]], &d);
     for _ in 0..2 {
-        let x = Tensor::<Ane, 2>::from_data([[2., 3.]], &d);
+        let x = Tensor::<2>::from_data([[2., 3.]], &d);
         assert_eq!(values(x.matmul(w.clone())), vec![11., 16.]);
     }
     assert_eq!(values(w), vec![1., 2., 3., 4.]);
@@ -700,9 +717,9 @@ fn compilation_limit_is_cached_and_fallback_can_replay_inputs() {
 
 #[test]
 fn small_graph_compilation_preserves_borrowed_inputs() {
-    let d = AneDevice::default();
-    let x = Tensor::<Ane, 2>::from_data([[2., 3.]], &d);
-    let w = Tensor::<Ane, 2>::from_data([[1., 2.], [3., 4.]], &d);
+    let d = TestAne::default();
+    let x = Tensor::<2>::from_data([[2., 3.]], &d);
+    let w = Tensor::<2>::from_data([[1., 2.], [3., 4.]], &d);
     assert_eq!(values(x.clone().matmul(w.clone())), vec![11., 16.]);
     assert_eq!(values(x), vec![2., 3.]);
     assert_eq!(values(w), vec![1., 2., 3., 4.]);
@@ -714,9 +731,9 @@ fn small_graph_compilation_preserves_borrowed_inputs() {
 
 #[test]
 fn non_finite_scalars_preserve_sign_on_the_fallback_path() {
-    let d = AneDevice::default();
+    let d = TestAne::default();
     for scalar in [f32::INFINITY, f32::NEG_INFINITY] {
-        let result = values(Tensor::<Ane, 1>::from_data([1.], &d) + scalar);
+        let result = values(Tensor::<1>::from_data([1.], &d) + scalar);
         assert_eq!(result[0], scalar);
     }
     assert_eq!(d.stats().compiled_graphs, 0);
@@ -726,19 +743,19 @@ fn non_finite_scalars_preserve_sign_on_the_fallback_path() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn embedded_weight_can_also_be_used_in_a_residual() {
-    fn run<B: Backend>(device: &B::Device) -> Vec<f32> {
-        let w = weight::<B>(0., device);
-        let x = input::<B>(512, 0., device).reshape([512, 512]);
+    fn run(device: &Device) -> Vec<f32> {
+        let w = weight(0., device);
+        let x = input(512, 0., device).reshape([512, 512]);
         values(x.matmul(w.clone()) + w)
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    assert_close(&run::<Ane>(&d), &run::<NdArray>(&Default::default()));
+    assert_close(&run(&d), &run(&Device::flex()));
     assert_eq!(d.stats().ane_compute_operations_planned, 1);
 }
 
@@ -746,8 +763,8 @@ fn embedded_weight_can_also_be_used_in_a_residual() {
 #[test]
 fn ane_convolution_padding_stride_and_bias() {
     use burn_tensor::{module, ops::ConvOptions};
-    fn run<B: Backend>(device: &B::Device) -> Vec<f32> {
-        let x = Tensor::<B, 4>::from_data(
+    fn run(device: &Device) -> Vec<f32> {
+        let x = Tensor::<4>::from_data(
             TensorData::new(
                 (0..64 * 64 * 64)
                     .map(|i| (i as f32 * 0.04).sin())
@@ -756,7 +773,7 @@ fn ane_convolution_padding_stride_and_bias() {
             ),
             device,
         );
-        let w = Tensor::<B, 4>::from_data(
+        let w = Tensor::<4>::from_data(
             TensorData::new(
                 (0..128 * 64 * 3 * 3)
                     .map(|i| (i as f32 * 0.019).cos() * 0.02)
@@ -765,7 +782,7 @@ fn ane_convolution_padding_stride_and_bias() {
             ),
             device,
         );
-        let bias = Tensor::<B, 1>::from_data(TensorData::new(vec![0.03; 128], [128]), device);
+        let bias = Tensor::<1>::from_data(TensorData::new(vec![0.03; 128], [128]), device);
         values(activation::relu(module::conv2d(
             x,
             w,
@@ -773,14 +790,14 @@ fn ane_convolution_padding_stride_and_bias() {
             ConvOptions::new([2, 2], [1, 1], [1, 1], 1),
         )))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    assert_close(&run::<Ane>(&d), &run::<NdArray>(&Default::default()));
+    assert_close(&run(&d), &run(&Device::flex()));
     assert_eq!(d.stats().ane_graph_executions, 1);
     assert_eq!(d.stats().fallback_operations, 0);
 }
@@ -788,23 +805,23 @@ fn ane_convolution_padding_stride_and_bias() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ane_gelu_reductions_broadcast_and_permute() {
-    fn run<B: Backend>(device: &B::Device) -> Vec<f32> {
-        let h = input::<B>(128, 0., device)
+    fn run(device: &Device) -> Vec<f32> {
+        let h = input(128, 0., device)
             .reshape([128, 512])
-            .matmul(weight::<B>(0., device));
+            .matmul(weight(0., device));
         let h = activation::gelu(h);
         let h = h.clone() - h.mean_dim(1);
         let denominator = (h.clone() * h.clone()).mean_dim(1).add_scalar(0.01).sqrt();
         values((h / denominator).reshape([1, 128, 512]).permute([0, 2, 1]))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    assert_close(&run::<Ane>(&d), &run::<NdArray>(&Default::default()));
+    assert_close(&run(&d), &run(&Device::flex()));
     assert_eq!(d.stats().ane_graph_executions, 1);
     assert_eq!(d.stats().fallback_operations, 0);
 }
@@ -812,18 +829,16 @@ fn ane_gelu_reductions_broadcast_and_permute() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn cache_eviction_releases_models_and_recompiles() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             max_cached_graphs: 1,
             ..Default::default()
         },
     );
-    let w = weight::<Ane>(0., &d);
+    let w = weight(0., &d);
     for rows in [128, 96, 128] {
-        let y = input::<Ane>(rows, 0., &d)
-            .reshape([rows, 512])
-            .matmul(w.clone());
+        let y = input(rows, 0., &d).reshape([rows, 512]).matmul(w.clone());
         assert!(values(y).iter().all(|v| v.is_finite()));
         assert_eq!(d.stats().cached_graphs, 1);
     }
@@ -834,13 +849,12 @@ fn cache_eviction_releases_models_and_recompiles() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ane_matmul_with_reshaped_weights() {
-    let d = AneDevice::default();
-    let cpu = Default::default();
-    let w = weight::<Ane>(0., &d);
+    let d = TestAne::default();
+    let cpu = Device::flex();
+    let w = weight(0., &d);
     for phase in [0., 0.5] {
-        let out = input::<Ane>(128, phase, &d).matmul(w.clone().unsqueeze());
-        let expected =
-            input::<NdArray>(128, phase, &cpu).matmul(weight::<NdArray>(0., &cpu).unsqueeze());
+        let out = input(128, phase, &d).matmul(w.clone().unsqueeze());
+        let expected = input(128, phase, &cpu).matmul(weight(0., &cpu).unsqueeze());
         assert_close(&values(out), &values(expected));
     }
     println!("reshaped weights: {:?}", d.stats());
@@ -852,15 +866,15 @@ fn ane_matmul_with_reshaped_weights() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ane_linear_relu_cache_new_inputs_and_replaced_weights() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             fallback: FallbackPolicy::Error,
             ..Default::default()
         },
     );
-    let cpu = Default::default();
-    let make = |phase| Linear::<Ane> {
+    let cpu = Device::flex();
+    let make = |phase| Linear {
         weight: Param::from_tensor(weight(phase, &d)),
         bias: Some(Param::from_tensor(Tensor::from_data(
             TensorData::new(vec![0.01; 512], [512]),
@@ -868,7 +882,7 @@ fn ane_linear_relu_cache_new_inputs_and_replaced_weights() {
         ))),
     };
     let layer = make(0.);
-    let reference = Linear::<NdArray> {
+    let reference = Linear {
         weight: Param::from_tensor(weight(0., &cpu)),
         bias: Some(Param::from_tensor(Tensor::from_data(
             TensorData::new(vec![0.01; 512], [512]),
@@ -876,12 +890,8 @@ fn ane_linear_relu_cache_new_inputs_and_replaced_weights() {
         ))),
     };
     for phase in [0., 0.7] {
-        let actual = values(activation::relu(
-            layer.forward(input::<Ane>(128, phase, &d)),
-        ));
-        let expected = values(activation::relu(
-            reference.forward(input::<NdArray>(128, phase, &cpu)),
-        ));
+        let actual = values(activation::relu(layer.forward(input(128, phase, &d))));
+        let expected = values(activation::relu(reference.forward(input(128, phase, &cpu))));
         assert_close(&actual, &expected);
     }
     let stats = d.stats();
@@ -892,11 +902,9 @@ fn ane_linear_relu_cache_new_inputs_and_replaced_weights() {
     assert!(stats.ane_operations_planned > 0);
     assert_eq!(stats.fallback_operations, 0);
     let replacement = make(0.5);
-    let changed = values(activation::relu(
-        replacement.forward(input::<Ane>(128, 0., &d)),
-    ));
+    let changed = values(activation::relu(replacement.forward(input(128, 0., &d))));
     let expected = values(activation::relu(
-        input::<NdArray>(128, 0., &cpu).matmul(weight::<NdArray>(0.5, &cpu).unsqueeze()) + 0.01,
+        input(128, 0., &cpu).matmul(weight(0.5, &cpu).unsqueeze()) + 0.01,
     ));
     assert_close(&changed, &expected);
     assert_eq!(d.stats().compiled_graphs, 2);
@@ -907,17 +915,17 @@ fn ane_linear_relu_cache_new_inputs_and_replaced_weights() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ane_keeps_branched_outputs_and_supports_shape_changes() {
-    let d = AneDevice::default();
-    let cpu = Default::default();
-    let w = weight::<Ane>(0., &d);
-    let wc = weight::<NdArray>(0., &cpu);
+    let d = TestAne::default();
+    let cpu = Device::flex();
+    let w = weight(0., &d);
+    let wc = weight(0., &cpu);
     // Rank-2 weights go directly to matmul, avoiding weight-view compilation.
     for rows in [128, 96] {
-        let x = input::<Ane>(rows, 0., &d).reshape([rows, 512]);
+        let x = input(rows, 0., &d).reshape([rows, 512]);
         let h = x.matmul(w.clone());
         let saved = h.clone();
         let y = (h.clone() + h.tanh()).mul_scalar(0.5);
-        let expected = input::<NdArray>(rows, 0., &cpu)
+        let expected = input(rows, 0., &cpu)
             .reshape([rows, 512])
             .matmul(wc.clone());
         assert_close(

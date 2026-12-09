@@ -4,7 +4,7 @@ use crate::{
     pages::{History, PAGE_SIZE, Pages},
     sampling::Sampler,
 };
-use burn::tensor::{FloatDType, Tensor, backend::Backend};
+use burn::tensor::{FloatDType, Tensor};
 use omni_r2t2::tensor::RadixStats;
 use std::{
     sync::{
@@ -77,22 +77,22 @@ struct Active {
     prefill_ms: f64,
     cancel: Arc<AtomicBool>,
 }
-pub struct Translator<B: Backend> {
-    model: Model<B>,
+pub struct Translator {
+    model: Model,
     pages: Pages,
-    atlas: Vec<Option<Tensor<B, 5>>>,
+    atlas: Vec<Option<Tensor<5>>>,
     config: BatchConfig,
     active: Vec<Active>,
     reserved: usize,
     next: RequestId,
     stats: BatchStats,
 }
-impl<B: Backend> Translator<B> {
-    pub fn new(model: Model<B>, cache_tokens: usize) -> Self {
+impl Translator {
+    pub fn new(model: Model, cache_tokens: usize) -> Self {
         Self::with_config(model, cache_tokens, BatchConfig::default())
             .expect("valid default batch configuration")
     }
-    pub fn with_config(model: Model<B>, cache_tokens: usize, config: BatchConfig) -> Result<Self> {
+    pub fn with_config(model: Model, cache_tokens: usize, config: BatchConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
             atlas: (0..model.config().num_hidden_layers)
@@ -110,7 +110,7 @@ impl<B: Backend> Translator<B> {
             stats: BatchStats::default(),
         })
     }
-    pub fn model(&self) -> &Model<B> {
+    pub fn model(&self) -> &Model {
         &self.model
     }
     pub fn cache_stats(&self) -> RadixStats {
@@ -309,7 +309,7 @@ impl<B: Backend> Translator<B> {
                 .await
                 .map_err(|e| Error::Inference(format!("translation readback: {e:?}")))?;
             let scores = data
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("translation logits: {e:?}")))?;
             Ok::<_, Error>((batch, ids, scores))
         }
@@ -318,7 +318,7 @@ impl<B: Backend> Translator<B> {
             Ok(value) => value,
             Err(error) => {
                 // Flush deferred operations before physical page IDs can be reused.
-                let _ = B::sync(self.model.device());
+                let _ = self.model.device().sync();
                 for a in self.active.drain(..) {
                     completed.push((a.id, Err(Error::Inference(error.to_string()))));
                 }

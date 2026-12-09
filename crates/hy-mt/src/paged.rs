@@ -1,7 +1,7 @@
 //! Backend-neutral paging interface. Metal uses direct block-table reads;
 //! other backends retain a Burn gather/attention reference implementation.
 use crate::pages::{CopyPage, PAGE_SIZE};
-use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use omni_r2t2::tensor::{AttentionOptions, attention};
 
 pub(crate) struct Segment {
@@ -51,7 +51,7 @@ impl Batch {
             table,
         });
     }
-    pub fn last_rows<B: Backend>(&self, device: &B::Device) -> Tensor<B, 1, Int> {
+    pub fn last_rows(&self, device: &Device) -> Tensor<1, Int> {
         Tensor::from_data(
             TensorData::new(
                 self.segments
@@ -65,24 +65,14 @@ impl Batch {
     }
 }
 
-pub(crate) fn write<B: Backend>(
-    atlas: Tensor<B, 5>,
-    k: Tensor<B, 3>,
-    v: Tensor<B, 3>,
-    batch: &Batch,
-) -> Tensor<B, 5> {
+pub(crate) fn write(atlas: Tensor<5>, k: Tensor<3>, v: Tensor<3>, batch: &Batch) -> Tensor<5> {
     #[cfg(any(feature = "wgpu", feature = "metal"))]
-    if crate::paged_kernel::supported::<B>(&atlas.device(), atlas.dtype()) {
+    if crate::paged_kernel::supported(&atlas.device(), atlas.dtype()) {
         return crate::paged_kernel::write(atlas, k, v, batch);
     }
     write_reference(atlas, k, v, batch)
 }
-fn write_reference<B: Backend>(
-    mut atlas: Tensor<B, 5>,
-    k: Tensor<B, 3>,
-    v: Tensor<B, 3>,
-    batch: &Batch,
-) -> Tensor<B, 5> {
+fn write_reference(mut atlas: Tensor<5>, k: Tensor<3>, v: Tensor<3>, batch: &Batch) -> Tensor<5> {
     let shape = atlas.dims();
     let heads = shape[3];
     for copy in &batch.copies {
@@ -123,22 +113,14 @@ fn write_reference<B: Backend>(
     }
     flat.reshape(shape)
 }
-pub(crate) fn attend<B: Backend>(
-    q: Tensor<B, 3>,
-    atlas: &Tensor<B, 5>,
-    batch: &Batch,
-) -> Tensor<B, 3> {
+pub(crate) fn attend(q: Tensor<3>, atlas: &Tensor<5>, batch: &Batch) -> Tensor<3> {
     #[cfg(any(feature = "wgpu", feature = "metal"))]
-    if crate::paged_kernel::supported::<B>(&q.device(), q.dtype()) {
+    if crate::paged_kernel::supported(&q.device(), q.dtype()) {
         return crate::paged_kernel::attend(q, atlas, batch);
     }
     attend_reference(q, atlas, batch)
 }
-fn attend_reference<B: Backend>(
-    q: Tensor<B, 3>,
-    atlas: &Tensor<B, 5>,
-    batch: &Batch,
-) -> Tensor<B, 3> {
+fn attend_reference(q: Tensor<3>, atlas: &Tensor<5>, batch: &Batch) -> Tensor<3> {
     let [_, heads, dim] = q.dims();
     let kv_heads = atlas.dims()[3];
     let device = q.device();
@@ -146,7 +128,7 @@ fn attend_reference<B: Backend>(
     for s in &batch.segments {
         let len = s.offset + s.count;
         let pages = len.div_ceil(PAGE_SIZE);
-        let indices = Tensor::<B, 1, Int>::from_data(
+        let indices = Tensor::<1, Int>::from_data(
             TensorData::new(
                 batch.table[s.table..s.table + pages]
                     .iter()

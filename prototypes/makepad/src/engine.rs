@@ -1,7 +1,7 @@
 use crate::asr::read_wav;
 use crate::engine_harness::Failure;
 use crate::engine_harness::{Adapter, Context, Event, Lifecycle};
-use crate::gpu::{self, Backend};
+use crate::gpu;
 use crate::protocol::Update;
 use crate::resampler::NativeResampler;
 use crate::transcription_start::stream_config;
@@ -49,7 +49,7 @@ pub enum Command {
 pub type Engine = crate::engine_harness::Engine<Worker>;
 
 pub struct Worker {
-    model: Option<Arc<Model<Backend>>>,
+    model: Option<Arc<Model>>,
     device: Option<gpu::Device>,
 }
 
@@ -431,18 +431,14 @@ fn map_provider_error(err: ProviderError) -> Failure {
     }
 }
 
-fn feed(
-    runner: &mut Transcription<Backend>,
-    pcm: &[f32],
-    job: &Context<Update>,
-) -> omni_r2t2::Result<()> {
+fn feed(runner: &mut Transcription, pcm: &[f32], job: &Context<Update>) -> omni_r2t2::Result<()> {
     for event in pollster::block_on(runner.push(pcm))? {
         job.updates.publish(update(event, "event"));
     }
     Ok(())
 }
 
-fn finish(runner: &mut Transcription<Backend>, job: &Context<Update>) -> Result<Update, Failure> {
+fn finish(runner: &mut Transcription, job: &Context<Update>) -> Result<Update, Failure> {
     let mut events = pollster::block_on(runner.finish()).map_err(Failure::from)?;
     let terminal = events.pop().ok_or("转写任务缺少最终事件")?;
     for event in events {

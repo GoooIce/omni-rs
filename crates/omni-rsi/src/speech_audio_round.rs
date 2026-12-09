@@ -5,9 +5,9 @@ use crate::{
     speech_audio::{AudioAnswer, train_step},
     speech_audio_checkpoint::{AudioCheckpoint, AudioProgress, AudioProtocol},
     speech_audio_data::AudioDataset,
-    speech_training::{SpeechOptimizer, validate_speech_frames},
+    speech_training::{SpeechOptimizer, backend_name, validate_speech_frames},
 };
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::Device;
 use omni_lfm3::{Precision, model::OmniModel};
 use serde::Serialize;
 use std::{
@@ -40,12 +40,12 @@ fn cancelled(stop: &AtomicBool) -> Result<(), String> {
     }
 }
 
-pub fn train_audio_round<B: AutodiffBackend>(
+pub fn train_audio_round(
     options: &AudioRoundOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<AudioRoundResult, String> {
-    train_round::<B, _>(options, device, stop, false, || {
+    train_round(options, device, stop, false, || {
         if options.resume {
             Ok(())
         } else {
@@ -55,12 +55,12 @@ pub fn train_audio_round<B: AutodiffBackend>(
 }
 
 /// Explicit isolated v3 number training. It never reads holdout contents.
-pub fn train_v3_audio_round<B: AutodiffBackend>(
+pub fn train_v3_audio_round(
     options: &AudioRoundOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<AudioRoundResult, String> {
-    train_round::<B, _>(options, device, stop, true, || {
+    train_round(options, device, stop, true, || {
         if options.resume {
             Ok(())
         } else {
@@ -71,16 +71,16 @@ pub fn train_v3_audio_round<B: AutodiffBackend>(
 
 /// Train or resume an idle round only after cooperative supervision was verified.
 #[cfg(unix)]
-pub fn train_supervised_audio_round<B: AutodiffBackend>(
+pub fn train_supervised_audio_round(
     options: &AudioRoundOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     v3: bool,
     supervision: &crate::audio_idle_state::AudioSupervision,
 ) -> Result<AudioRoundResult, String> {
     supervision.check_scope(options.state)?;
     supervision.while_connected(stop, || {
-        train_round::<B, _>(options, device, stop, v3, || {
+        train_round(options, device, stop, v3, || {
             if options.resume {
                 supervision.check_scope(options.state)
             } else {
@@ -121,9 +121,9 @@ impl TrainingData {
     }
 }
 
-fn train_round<B: AutodiffBackend, F: FnOnce() -> Result<(), String>>(
+fn train_round<F: FnOnce() -> Result<(), String>>(
     options: &AudioRoundOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     v3: bool,
     validate_reservation: F,
@@ -172,12 +172,12 @@ fn train_round<B: AutodiffBackend, F: FnOnce() -> Result<(), String>>(
     } else {
         TrainingData::Legacy(AudioDataset::load(options.data, stop)?)
     };
-    let protocol = dataset.protocol(options.model, B::name(device), stop)?;
+    let protocol = dataset.protocol(options.model, backend_name(device), stop)?;
     for index in 0..dataset.len() {
         dataset.example(index)?;
     }
     let verified_codec = match &dataset {
-        TrainingData::NumberV3(data) => crate::number_v3_target::verify::<B>(
+        TrainingData::NumberV3(data) => crate::number_v3_target::verify(
             data,
             options.data,
             options.model,
@@ -198,14 +198,14 @@ fn train_round<B: AutodiffBackend, F: FnOnce() -> Result<(), String>>(
     };
     cancelled(stop)?;
     let mut model = match verified_codec {
-        Some(codec) => OmniModel::<B>::load_with_codec_weights(
+        Some(codec) => OmniModel::load_with_codec_weights(
             options.model,
             Precision::F32,
             device,
             &codec.weights,
             codec.config,
         ),
-        None => OmniModel::<B>::load(options.model, Precision::F32, device),
+        None => OmniModel::load(options.model, Precision::F32, device),
     }
     .map_err(|error| error.to_string())?;
     cancelled(stop)?;
@@ -223,8 +223,8 @@ fn train_round<B: AutodiffBackend, F: FnOnce() -> Result<(), String>>(
         .map(|checkpoint| checkpoint.progress().clone())
         .unwrap_or_default();
     let mut optimizer = match saved {
-        Some(checkpoint) => checkpoint.restore::<B>(device)?,
-        None => SpeechOptimizer::<B>::new(protocol.width, 4, 761, device)?,
+        Some(checkpoint) => checkpoint.restore(device)?,
+        None => SpeechOptimizer::new(protocol.width, 4, 761, device)?,
     };
     cancelled(stop)?;
     let mut latest =

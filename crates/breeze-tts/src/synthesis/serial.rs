@@ -1,14 +1,14 @@
 use super::*;
 
-pub(super) fn advance<B: Backend>(
-    model: &Model<B>,
-    request: &mut Synthesis<B>,
-    cache: &mut TransformerCache<B>,
+pub(super) fn advance(
+    model: &Model,
+    request: &mut Synthesis,
+    cache: &mut TransformerCache,
     cancel: &AtomicBool,
     emit: &mut impl FnMut(&[f32]) -> Result<()>,
 ) -> Result<Option<End>> {
     let hidden = request.hidden();
-    let scores = Model::<B>::logits(
+    let scores = Model::logits(
         model.head.forward(hidden.clone()),
         request.options.guidance_scale,
     )?;

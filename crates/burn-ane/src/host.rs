@@ -9,7 +9,7 @@ fn select_typed<E: Element>(
     axis: usize,
 ) -> Option<TensorData> {
     let source = data.as_slice::<E>().ok()?;
-    let mut shape = data.shape.clone();
+    let mut shape = data.shape().to_vec();
     let extent = *shape.get(axis)?;
     if indices.iter().any(|&index| index >= extent) {
         return None;
@@ -28,10 +28,10 @@ fn select_typed<E: Element>(
 }
 
 pub(crate) fn select(data: &TensorData, indices: &TensorData, axis: usize) -> Option<TensorData> {
-    if indices.shape.len() != 1 {
+    if indices.shape().len() != 1 {
         return None;
     }
-    let indices = match indices.dtype {
+    let indices = match indices.dtype() {
         DType::I64 => indices
             .as_slice::<i64>()
             .ok()?
@@ -46,7 +46,7 @@ pub(crate) fn select(data: &TensorData, indices: &TensorData, axis: usize) -> Op
             .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
-    match data.dtype {
+    match data.dtype() {
         DType::F16 => select_typed::<half::f16>(data, &indices, axis),
         DType::F32 => select_typed::<f32>(data, &indices, axis),
         _ => None,
@@ -54,13 +54,13 @@ pub(crate) fn select(data: &TensorData, indices: &TensorData, axis: usize) -> Op
 }
 
 fn cat_typed<E: Element>(inputs: &[&TensorData], axis: usize) -> Option<TensorData> {
-    let mut shape = inputs.first()?.shape.clone();
+    let mut shape = inputs.first()?.shape().to_vec();
     *shape.get_mut(axis)? = 0;
     let mut sources = Vec::with_capacity(inputs.len());
     for data in inputs {
-        if data.shape.len() != shape.len()
+        if data.shape().len() != shape.len()
             || data
-                .shape
+                .shape()
                 .iter()
                 .zip(shape.iter())
                 .enumerate()
@@ -68,7 +68,7 @@ fn cat_typed<E: Element>(inputs: &[&TensorData], axis: usize) -> Option<TensorDa
         {
             return None;
         }
-        shape[axis] = shape[axis].checked_add(data.shape[axis])?;
+        shape[axis] = shape[axis].checked_add(data.shape()[axis])?;
         sources.push(data.as_slice::<E>().ok()?);
     }
     let outer: usize = shape[..axis].iter().product();
@@ -76,7 +76,7 @@ fn cat_typed<E: Element>(inputs: &[&TensorData], axis: usize) -> Option<TensorDa
     let mut values = Vec::with_capacity(shape.iter().product());
     for before in 0..outer {
         for (data, source) in inputs.iter().zip(sources.iter()) {
-            let count = data.shape[axis] * inner;
+            let count = data.shape()[axis] * inner;
             values.extend_from_slice(&source[before * count..(before + 1) * count]);
         }
     }
@@ -84,7 +84,7 @@ fn cat_typed<E: Element>(inputs: &[&TensorData], axis: usize) -> Option<TensorDa
 }
 
 pub(crate) fn cat(inputs: &[&TensorData], axis: usize) -> Option<TensorData> {
-    match inputs.first()?.dtype {
+    match inputs.first()?.dtype() {
         DType::F16 => cat_typed::<half::f16>(inputs, axis),
         DType::F32 => cat_typed::<f32>(inputs, axis),
         _ => None,
@@ -96,7 +96,7 @@ fn slice_typed<E: Element>(data: &TensorData, ranges: &[Range<usize>]) -> Option
     let shape: Vec<_> = ranges.iter().map(Range::len).collect();
     let Some(axis) = ranges
         .iter()
-        .zip(data.shape.iter())
+        .zip(data.shape().iter())
         .rposition(|(r, &dim)| r.start != 0 || r.end != dim)
     else {
         return Some(TensorData::new(source.to_vec(), shape));
@@ -108,11 +108,11 @@ fn slice_typed<E: Element>(data: &TensorData, ranges: &[Range<usize>]) -> Option
     for row in 0..outer {
         let mut position = row;
         let mut offset = ranges[axis].start * inner;
-        let mut stride = data.shape[axis] * inner;
+        let mut stride = data.shape()[axis] * inner;
         for d in (0..axis).rev() {
             offset += (ranges[d].start + position % shape[d]) * stride;
             position /= shape[d];
-            stride *= data.shape[d];
+            stride *= data.shape()[d];
         }
         values.extend_from_slice(&source[offset..offset + count]);
     }
@@ -120,18 +120,18 @@ fn slice_typed<E: Element>(data: &TensorData, ranges: &[Range<usize>]) -> Option
 }
 
 pub(crate) fn slice(data: &TensorData, slices: &[Slice]) -> Option<TensorData> {
-    if slices.len() > data.shape.len() || slices.iter().any(|s| s.step != 1) {
+    if slices.len() > data.shape().len() || slices.iter().any(|s| s.step != 1) {
         return None;
     }
-    let mut ranges: Vec<_> = data.shape.iter().map(|&d| 0..d).collect();
+    let mut ranges: Vec<_> = data.shape().iter().map(|&d| 0..d).collect();
     for (axis, slice) in slices.iter().enumerate() {
-        let range = slice.to_range(data.shape[axis]);
-        if range.start > range.end || range.end > data.shape[axis] {
+        let range = slice.to_range(data.shape()[axis]);
+        if range.start > range.end || range.end > data.shape()[axis] {
             return None;
         }
         ranges[axis] = range;
     }
-    match data.dtype {
+    match data.dtype() {
         DType::F16 => slice_typed::<half::f16>(data, &ranges),
         DType::F32 => slice_typed::<f32>(data, &ranges),
         _ => None,
@@ -168,9 +168,9 @@ mod tests {
     }
 
     #[test]
-    fn concat_matches_independent_ndarray_for_each_axis() {
-        use burn_ndarray::NdArray;
-        use burn_tensor::Tensor;
+    fn concat_matches_independent_flex_for_each_axis() {
+        use burn_tensor::{Device, Tensor};
+        let cpu = Device::flex();
         for axis in 0..3 {
             let mut left_shape = [2, 3, 4];
             let mut right_shape = [2, 3, 4];
@@ -189,15 +189,15 @@ mod tests {
                 right_shape,
             );
             let actual = cat(&[&left, &right], axis).unwrap();
-            let expected = Tensor::<NdArray, 3>::cat(
+            let expected = Tensor::<3>::cat(
                 vec![
-                    Tensor::from_data(left, &Default::default()),
-                    Tensor::from_data(right, &Default::default()),
+                    Tensor::from_data(left, &cpu),
+                    Tensor::from_data(right, &cpu),
                 ],
                 axis,
             )
             .into_data();
-            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.shape(), expected.shape());
             assert_eq!(
                 actual.as_slice::<f32>().unwrap(),
                 expected.as_slice::<f32>().unwrap()
@@ -225,9 +225,9 @@ mod tests {
     }
 
     #[test]
-    fn multidimensional_slice_matches_ndarray_with_partial_and_negative_bounds() {
-        use burn_ndarray::NdArray;
-        use burn_tensor::Tensor;
+    fn multidimensional_slice_matches_flex_with_partial_and_negative_bounds() {
+        use burn_tensor::{Device, Tensor};
+        let cpu = Device::flex();
         let data = TensorData::new(
             (0..40).map(|i| i as f32 - 5.).collect::<Vec<_>>(),
             [2, 4, 5],
@@ -238,10 +238,10 @@ mod tests {
             vec![Slice::from(0..2), Slice::from(-3..-1)],
         ] {
             let actual = slice(&data, &ranges).unwrap();
-            let expected = Tensor::<NdArray, 3>::from_data(data.clone(), &Default::default())
+            let expected = Tensor::<3>::from_data(data.clone(), &cpu)
                 .slice(&ranges)
                 .into_data();
-            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.shape(), expected.shape());
             assert_eq!(
                 actual.as_slice::<f32>().unwrap(),
                 expected.as_slice::<f32>().unwrap()

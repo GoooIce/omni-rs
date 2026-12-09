@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) fn advance<B: Backend>(
-    model: &Model<B>,
-    members: &mut [Member<'_, B>],
+pub(super) fn advance(
+    model: &Model,
+    members: &mut [Member<'_>],
     ready: &[usize],
     emit: &mut impl FnMut(usize, &[f32]) -> Result<()>,
     completed: &mut BTreeMap<usize, Result<SynthesisReport>>,
@@ -42,7 +42,7 @@ pub(super) fn advance<B: Backend>(
     );
     let scores = pollster::block_on(scores.into_data_async())
         .map_err(|e| Error::Inference(e.to_string()))?
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|e| Error::Inference(e.to_string()))?;
     let mut frames = Vec::new();
     let mut ended = Vec::new();

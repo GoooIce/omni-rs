@@ -11,24 +11,14 @@ struct Case {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "metal")]
-    type B = burn::backend::wgpu::Metal;
-    #[cfg(all(not(feature = "metal"), feature = "cpu"))]
-    type B = burn::backend::NdArray;
-    #[cfg(feature = "metal")]
-    {
-        burn::backend::wgpu::init_setup::<burn::backend::wgpu::graphics::Metal>(
-            &Default::default(),
-            Default::default(),
-        );
-        if std::env::var_os("HY_MT_UNFUSED").is_some() {
-            type Raw =
-                burn::backend::wgpu::CubeBackend<burn::backend::wgpu::WgpuRuntime, f32, i32, u8>;
-            return verify::<Raw>();
-        }
-    }
-    verify::<B>()
+    let device = burn::tensor::Device::metal(Default::default());
+    #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
+    let device = burn::tensor::Device::wgpu(Default::default());
+    #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
+    let device = burn::tensor::Device::flex();
+    verify(&device)
 }
-fn verify<B: burn::tensor::backend::Backend>() -> Result<(), Box<dyn std::error::Error>> {
+fn verify(device: &burn::tensor::Device) -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(
         std::env::args()
             .nth(1)
@@ -39,9 +29,8 @@ fn verify<B: burn::tensor::backend::Backend>() -> Result<(), Box<dyn std::error:
     } else {
         Precision::F32
     };
-    let device = Default::default();
     let cancel = AtomicBool::new(false);
-    let model = Model::<B>::from_directory(&path, precision, &device, &cancel, |_, _| {})?;
+    let model = Model::from_directory(&path, precision, device, &cancel, |_, _| {})?;
     let reference = Weights::open_named(&path, "reference")?;
     let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(path.join("references.json"))?)?;
     for case in cases {
@@ -51,17 +40,17 @@ fn verify<B: burn::tensor::backend::Backend>() -> Result<(), Box<dyn std::error:
                 .forward_tokens(ids, &mut history, &cancel)?
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .unwrap();
             let expected = reference
-                .tensor::<B, 2>(
+                .tensor::<2>(
                     &format!("{}.{step}", case.name),
                     [1, model.config().vocab_size],
                     Precision::F32,
-                    &device,
+                    device,
                 )?
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .unwrap();
             let max_error = actual
                 .iter()

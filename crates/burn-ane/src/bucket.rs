@@ -2,8 +2,9 @@
 //! infer it from coincidentally equal dimensions after an operation. Reject graphs
 //! that mix/reduce that axis, or use cross-attention / externally supplied masks.
 use burn_ir::{
-    BaseOperationIr as Base, FloatOperationIr as Float, ModuleOperationIr as Module,
-    NumericOperationIr as Numeric, OperationIr as Op, TensorId, TensorIr,
+    ActivationOperationIr as Activation, BaseOperationIr as Base, FloatOperationIr as Float,
+    ModuleOperationIr as Module, NumericOperationIr as Numeric, OperationIr as Op, TensorId,
+    TensorIr,
 };
 use std::collections::HashMap;
 
@@ -196,6 +197,7 @@ pub(crate) fn specialize(
                 | Numeric::MulScalar(_)
                 | Numeric::DivScalar(_)
                 | Numeric::Abs(_)
+                | Numeric::Neg(_)
                 | Numeric::LowerElem(_)
                 | Numeric::LowerEqualElem(_)
                 | Numeric::Clamp(_),
@@ -209,7 +211,8 @@ pub(crate) fn specialize(
                 | Float::Tanh(_)
                 | Float::Erf(_)
                 | Float::PowfScalar(_),
-            ) => {
+            )
+            | Op::Activation(Activation::Relu(_) | Activation::Gelu(_) | Activation::Sigmoid(_)) => {
                 let rank = output.shape.num_dims();
                 let mut result = None;
                 for (t, axis) in &marked {

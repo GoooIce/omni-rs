@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 
 use crate::{
     audio_encoder::AudioEncoder,
@@ -112,21 +112,20 @@ impl Drop for PoisonOnDrop {
 /// The caller cannot change that boundary or construct a snapshot from media.
 ///
 /// ```compile_fail
-/// use burn::tensor::backend::Backend;
 /// use omni_lfm3::causal_audio::AudioSnapshot;
-/// fn relabel<B: Backend>(mut snapshot: AudioSnapshot<B>) {
+/// fn relabel(mut snapshot: AudioSnapshot) {
 ///     snapshot.input_end = 1;
 /// }
 /// ```
-pub struct AudioSnapshot<B: Backend> {
+pub struct AudioSnapshot {
     session: SessionId,
     input_end: u64,
-    media: PreparedMedia<B>,
+    media: PreparedMedia,
     scope: Arc<Scope>,
     _lease: Arc<()>,
 }
 
-impl<B: Backend> AudioSnapshot<B> {
+impl AudioSnapshot {
     pub fn session(&self) -> SessionId {
         self.session
     }
@@ -137,22 +136,22 @@ impl<B: Backend> AudioSnapshot<B> {
 }
 
 /// A rejected start and the unchanged snapshot the caller may retry.
-pub struct StartError<B: Backend> {
+pub struct StartError {
     error: Error,
-    snapshot: Box<AudioSnapshot<B>>,
+    snapshot: Box<AudioSnapshot>,
 }
 
-impl<B: Backend> StartError<B> {
+impl StartError {
     pub fn error(&self) -> &Error {
         &self.error
     }
 
-    pub fn into_parts(self) -> (Error, AudioSnapshot<B>) {
+    pub fn into_parts(self) -> (Error, AudioSnapshot) {
         (self.error, *self.snapshot)
     }
 }
 
-impl<B: Backend> fmt::Debug for StartError<B> {
+impl fmt::Debug for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StartError")
             .field("error", &self.error)
@@ -162,28 +161,28 @@ impl<B: Backend> fmt::Debug for StartError<B> {
     }
 }
 
-impl<B: Backend> fmt::Display for StartError<B> {
+impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.error.fmt(f)
     }
 }
 
-impl<B: Backend> std::error::Error for StartError<B> {}
+impl std::error::Error for StartError {}
 
-impl<B: Backend> From<StartError<B>> for Error {
-    fn from(error: StartError<B>) -> Self {
+impl From<StartError> for Error {
+    fn from(error: StartError) -> Self {
         error.error
     }
 }
 
 /// A reducer turn paired with the exact encoded snapshot that started it.
-pub struct AudioTurn<B: Backend> {
+pub struct AudioTurn {
     turn: TurnId,
-    snapshot: AudioSnapshot<B>,
+    snapshot: AudioSnapshot,
     live: Arc<AtomicBool>,
 }
 
-impl<B: Backend> AudioTurn<B> {
+impl AudioTurn {
     pub fn turn(&self) -> TurnId {
         self.turn
     }
@@ -195,7 +194,7 @@ impl<B: Backend> AudioTurn<B> {
     /// Borrow its original media while both stream and turn remain live.
     /// This cannot revoke tensors already borrowed or cloned by a producer;
     /// the adapter must cancel and quiesce that producer at its stop barrier.
-    pub fn media(&self) -> Result<&PreparedMedia<B>, Error> {
+    pub fn media(&self) -> Result<&PreparedMedia, Error> {
         if !self.snapshot.scope.available() || !self.live.load(Ordering::Acquire) {
             return Err(Error::StreamUnavailable);
         }
@@ -257,10 +256,10 @@ impl Default for AudioLimits {
 /// Only this interface advances input, starts generation, or changes session;
 /// `conversation()` is read-only. A later adapter must serialize its own
 /// producer and playback operations with these transitions.
-pub struct AudioSession<'a, B: Backend> {
-    encoder: &'a AudioEncoder<B>,
-    device: B::Device,
-    stream: AudioInputStream<B>,
+pub struct AudioSession<'a> {
+    encoder: &'a AudioEncoder,
+    device: Device,
+    stream: AudioInputStream,
     conversation: Conversation,
     session: SessionId,
     scope: Arc<Scope>,
@@ -269,11 +268,11 @@ pub struct AudioSession<'a, B: Backend> {
     snapshots: Mutex<Vec<Weak<()>>>,
 }
 
-impl<'a, B: Backend> AudioSession<'a, B> {
+impl<'a> AudioSession<'a> {
     pub fn new(
         session: SessionId,
-        encoder: &'a AudioEncoder<B>,
-        device: &B::Device,
+        encoder: &'a AudioEncoder,
+        device: &Device,
         at: Duration,
     ) -> Result<Self, Error> {
         Self::with_limits(session, encoder, device, at, AudioLimits::default())
@@ -281,8 +280,8 @@ impl<'a, B: Backend> AudioSession<'a, B> {
 
     pub fn with_limits(
         session: SessionId,
-        encoder: &'a AudioEncoder<B>,
-        device: &B::Device,
+        encoder: &'a AudioEncoder,
+        device: &Device,
         at: Duration,
         limits: AudioLimits,
     ) -> Result<Self, Error> {
@@ -357,7 +356,7 @@ impl<'a, B: Backend> AudioSession<'a, B> {
     pub fn apply_turn(
         &mut self,
         at: Duration,
-        turn: &AudioTurn<B>,
+        turn: &AudioTurn,
         event: TurnEvent,
     ) -> Result<Outcome, Error> {
         let control = AudioTurnControl {
@@ -575,7 +574,7 @@ impl<'a, B: Backend> AudioSession<'a, B> {
 
     /// Capture the completed encoding at the current ingested prefix, without
     /// flushing the tail. `None` means that no complete token is available.
-    pub fn snapshot(&self) -> Result<Option<AudioSnapshot<B>>, Error> {
+    pub fn snapshot(&self) -> Result<Option<AudioSnapshot>, Error> {
         if !self.scope.available() {
             return Err(Error::StreamUnavailable);
         }
@@ -620,19 +619,18 @@ impl<'a, B: Backend> AudioSession<'a, B> {
     /// input arrives as long as the stream is still live.
     ///
     /// ```compile_fail
-    /// use burn::tensor::backend::Backend;
     /// use omni_lfm3::causal_audio::{AudioSession, AudioSnapshot};
     /// use std::time::Duration;
-    /// fn relabel<B: Backend>(session: &mut AudioSession<'_, B>, snapshot: AudioSnapshot<B>) {
+    /// fn relabel(session: &mut AudioSession<'_>, snapshot: AudioSnapshot) {
     ///     let _ = session.start_generation(Duration::ZERO, snapshot, 1, 24_000);
     /// }
     /// ```
     pub fn start_generation(
         &mut self,
         at: Duration,
-        snapshot: AudioSnapshot<B>,
+        snapshot: AudioSnapshot,
         output_rate: u32,
-    ) -> Result<AudioTurn<B>, StartError<B>> {
+    ) -> Result<AudioTurn, StartError> {
         if !Arc::ptr_eq(&self.scope, &snapshot.scope) {
             return Err(StartError {
                 error: Error::WrongStream,
@@ -675,7 +673,7 @@ impl<'a, B: Backend> AudioSession<'a, B> {
     }
 }
 
-impl<B: Backend> Drop for AudioSession<'_, B> {
+impl Drop for AudioSession<'_> {
     fn drop(&mut self) {
         self.scope.live.store(false, Ordering::Release);
     }

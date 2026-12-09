@@ -5,7 +5,7 @@ use crate::{
         SpeechOptimizer, speech_loss_with_media, text_loss_with_media, validate_speech_frames,
     },
 };
-use burn::tensor::{Tensor, backend::AutodiffBackend};
+use burn::tensor::Tensor;
 use omni_lfm3::model::OmniModel;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,11 +131,11 @@ pub struct AudioTrainingStep {
     pub gradient_norm: f64,
 }
 
-fn scalar<B: AutodiffBackend>(value: Tensor<B, 1>) -> Result<f64, String> {
+fn scalar(value: Tensor<1>) -> Result<f64, String> {
     let values = value
         .into_data()
         .convert::<f32>()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|error| error.to_string())?;
     let value = *values.first().ok_or("empty audio training loss")?;
     if !value.is_finite() {
@@ -147,9 +147,9 @@ fn scalar<B: AutodiffBackend>(value: Tensor<B, 1>) -> Result<f64, String> {
 /// Apply one bounded Burn update. No checkpoint or candidate is published here.
 /// Callers must provide independently admitted data and persist protocol-bound
 /// optimizer state before this primitive is used by the idle scheduler.
-pub fn train_step<B: AutodiffBackend>(
-    model: &mut OmniModel<B>,
-    optimizer: &mut SpeechOptimizer<B>,
+pub fn train_step(
+    model: &mut OmniModel,
+    optimizer: &mut SpeechOptimizer,
     example: &AudioAnswer<'_>,
     seed: u64,
     stop: &AtomicBool,

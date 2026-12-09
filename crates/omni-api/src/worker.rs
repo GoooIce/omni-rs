@@ -4,17 +4,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[cfg(feature = "metal")]
-type Backend = burn::backend::wgpu::Metal;
-#[cfg(all(not(feature = "metal"), feature = "wgpu"))]
-type Backend = burn::backend::wgpu::Wgpu;
-#[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
-type Backend = burn::backend::NdArray;
-
-#[cfg(any(feature = "wgpu", feature = "metal"))]
-type OmniBackend = omni_lfm3::NativeGpu;
-#[cfg(all(not(any(feature = "wgpu", feature = "metal")), feature = "cpu"))]
-type OmniBackend = burn::backend::NdArray;
+pub(super) fn device() -> burn::tensor::Device {
+    #[cfg(feature = "metal")]
+    {
+        burn::tensor::Device::metal(Default::default())
+    }
+    #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
+    {
+        burn::tensor::Device::wgpu(Default::default())
+    }
+    #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
+    {
+        burn::tensor::Device::flex()
+    }
+}
 
 #[derive(Clone)]
 pub struct ModelPaths {

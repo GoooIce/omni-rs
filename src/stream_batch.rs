@@ -16,20 +16,20 @@ pub struct BatchReport {
     pub cancelled: bool,
     pub statistics: RunStatistics,
 }
-struct Active<B: Backend> {
+struct Active {
     id: u64,
-    runner: Transcription<B>,
+    runner: Transcription,
     source: Box<dyn AudioSource + Send>,
 }
-pub struct TranscriptionBatch<B: Backend> {
-    model: Arc<Model<B>>,
-    active: Vec<Active<B>>,
+pub struct TranscriptionBatch {
+    model: Arc<Model>,
+    active: Vec<Active>,
     capacity: usize,
     next: u64,
     stats: BatchStats,
 }
-impl<B: Backend> TranscriptionBatch<B> {
-    pub fn new(model: Arc<Model<B>>, capacity: usize) -> Result<Self> {
+impl TranscriptionBatch {
+    pub fn new(model: Arc<Model>, capacity: usize) -> Result<Self> {
         if !(1..=16).contains(&capacity) {
             return Err(Error::Config(
                 "transcription batch size must be 1..16".into(),
@@ -78,12 +78,12 @@ impl<B: Backend> TranscriptionBatch<B> {
         });
         Ok(Some(id))
     }
-    fn interrupt(state: &mut Active<B>) -> Result<TranscriptionEvent> {
+    fn interrupt(state: &mut Active) -> Result<TranscriptionEvent> {
         // A capture failure concurrent with stop remains a failure.
         state.source.next_packet(&state.runner.stop_handle())?;
         state.runner.interrupt()
     }
-    fn feed(state: &mut Active<B>) -> Result<()> {
+    fn feed(state: &mut Active) -> Result<()> {
         let stop = state.runner.stop_handle();
         if stop.load(Ordering::Acquire) {
             return Err(Error::Interrupted);

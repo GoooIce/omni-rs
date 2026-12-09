@@ -9,9 +9,9 @@ use crate::{
     speech_data::{CheckedRecord, SpeechDataset, file_hash, online_plan},
     speech_evaluation::SpeechEvaluation,
     speech_publish,
-    speech_training::{SpeechOptimizer, speech_loss},
+    speech_training::{SpeechOptimizer, backend_name, speech_loss},
 };
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     model::OmniModel,
@@ -50,11 +50,11 @@ fn cancelled(stop: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn scalar<B: AutodiffBackend>(value: burn::tensor::Tensor<B, 1>) -> Result<f64, String> {
+fn scalar(value: burn::tensor::Tensor<1>) -> Result<f64, String> {
     let data = value
         .into_data()
         .convert::<f32>()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|error| error.to_string())?;
     let value = *data.first().ok_or("empty speech loss")?;
     if !value.is_finite() {
@@ -63,9 +63,9 @@ fn scalar<B: AutodiffBackend>(value: burn::tensor::Tensor<B, 1>) -> Result<f64, 
     Ok(f64::from(value))
 }
 
-fn evaluate<B: AutodiffBackend>(
-    model: &mut OmniModel<B>,
-    optimizer: &SpeechOptimizer<B>,
+fn evaluate(
+    model: &mut OmniModel,
+    optimizer: &SpeechOptimizer,
     data: &[CheckedRecord],
     stop: &AtomicBool,
 ) -> Result<(serde_json::Value, f64), String> {
@@ -108,11 +108,11 @@ fn check_models(data: &SpeechDataset, model_hash: &str, codec_hash: &str) -> Res
     Ok(())
 }
 
-fn save<B: AutodiffBackend>(
+fn save(
     state: &Path,
     protocol: &SpeechProtocol,
     progress: &SpeechProgress,
-    optimizer: &SpeechOptimizer<B>,
+    optimizer: &SpeechOptimizer,
 ) -> Result<String, String> {
     SpeechCheckpoint {
         protocol: protocol.clone(),
@@ -124,17 +124,16 @@ fn save<B: AutodiffBackend>(
 
 /// The generation callback must return actual baseline/candidate observations;
 /// publication always rechecks them against the fixed native loader gate.
-pub fn train_round<B, F>(
+pub fn train_round<F>(
     options: &SpeechRoundOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     mut generate: F,
 ) -> Result<SpeechRoundResult, String>
 where
-    B: AutodiffBackend,
     F: FnMut(
-        &mut OmniModel<B>,
-        &SpeechOptimizer<B>,
+        &mut OmniModel,
+        &SpeechOptimizer,
         &SpeechEvaluation,
         usize,
         &AtomicBool,
@@ -191,7 +190,7 @@ where
         native_asr_hash: ids.native.clone(),
         evaluation_hash: evaluation.fingerprint(),
         implementation_hash: implementation_hash(),
-        backend: B::name(device),
+        backend: backend_name(device),
         dataset: plan.clone(),
         target_layer: 23,
         rank: 4,
@@ -206,12 +205,12 @@ where
         }
     }
     cancelled(stop)?;
-    let mut model = OmniModel::<B>::load(options.model, Precision::F32, device)
+    let mut model = OmniModel::load(options.model, Precision::F32, device)
         .map_err(|error| error.to_string())?;
     let mut optimizer = if let Some(checkpoint) = saved {
-        SpeechOptimizer::<B>::restore(checkpoint.optimizer, device)?
+        SpeechOptimizer::restore(checkpoint.optimizer, device)?
     } else {
-        SpeechOptimizer::<B>::new(model.text.hidden_size(), protocol.rank, 761, device)?
+        SpeechOptimizer::new(model.text.hidden_size(), protocol.rank, 761, device)?
     };
     if progress.baseline_dev.is_none() {
         let (baseline, mean) = evaluate(&mut model, &optimizer, &base.dev, stop)?;

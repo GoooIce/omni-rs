@@ -1,12 +1,10 @@
-//! Fused CubeCL GPU kernels for LFM3-Omni on Burn `Fusion<WgpuRuntime>` (`Metal` / `Wgpu`).
+//! Fused CubeCL GPU kernels for LFM3-Omni on Burn `Fusion<CubeRuntime>` (`Metal` / `Wgpu`).
 //!
 //! Every entry point validates backend, dtype, layout, and hardware capabilities up front and
 //! returns `None` to fall back cleanly to standard Burn ops on unsupported backends or shapes.
-use burn::tensor::{
-    DType, FloatDType, Shape, Tensor as BurnTensor, TensorPrimitive, backend::Backend, f16,
-};
+use burn::tensor::{DType, FloatDType, Shape, Tensor as BurnTensor, f16};
 use burn_cubecl::tensor::CubeTensor;
-use cubecl::{prelude::*, wgpu::WgpuRuntime};
+use cubecl::prelude::*;
 use omni_kernel::Raw;
 
 // ---------------------------------------------------------------------------
@@ -46,7 +44,7 @@ fn rms_norm_plane4_f16(
     eps: f32,
     #[comptime] k: usize,
 ) {
-    let mut partials = SharedMemory::<f32>::new(4usize);
+    let mut partials = Shared::<[f32]>::new_slice(4usize);
     let tid = UNIT_POS as usize;
     let lane = (UNIT_POS % PLANE_DIM) as usize;
     let plane_id = (UNIT_POS / PLANE_DIM) as usize;
@@ -79,7 +77,7 @@ fn rms_norm_plane4_f16_to_f32(
     eps: f32,
     #[comptime] k: usize,
 ) {
-    let mut partials = SharedMemory::<f32>::new(4usize);
+    let mut partials = Shared::<[f32]>::new_slice(4usize);
     let tid = UNIT_POS as usize;
     let lane = (UNIT_POS % PLANE_DIM) as usize;
     let plane_id = (UNIT_POS / PLANE_DIM) as usize;
@@ -104,13 +102,8 @@ fn rms_norm_plane4_f16_to_f32(
     }
 }
 
-fn raw_rms_fallback(
-    x: CubeTensor<WgpuRuntime>,
-    w: CubeTensor<WgpuRuntime>,
-    eps: f32,
-    out_dtype: FloatDType,
-) -> CubeTensor<WgpuRuntime> {
-    use burn::tensor::ops::FloatTensorOps;
+fn raw_rms_fallback(x: CubeTensor, w: CubeTensor, eps: f32, out_dtype: FloatDType) -> CubeTensor {
+    use burn::backend::ops::FloatTensorOps;
     let rank = x.meta.shape().num_dims();
     let mut weight_shape = vec![1; rank];
     weight_shape[rank - 1] = w.meta.shape()[0];
@@ -132,12 +125,7 @@ fn raw_rms_fallback(
     }
 }
 
-fn raw_rms_f16(
-    x: CubeTensor<WgpuRuntime>,
-    w: CubeTensor<WgpuRuntime>,
-    eps: f32,
-    out_dtype: FloatDType,
-) -> CubeTensor<WgpuRuntime> {
+fn raw_rms_f16(x: CubeTensor, w: CubeTensor, eps: f32, out_dtype: FloatDType) -> CubeTensor {
     let x = burn_cubecl::kernel::into_contiguous(x);
     let w = burn_cubecl::kernel::into_contiguous(w);
     let hardware = &x.client.properties().hardware;
@@ -161,7 +149,7 @@ fn raw_rms_f16(
             // SAFETY: caller validated F16 x, F32 w, k % 32 == 0, rows <= 65535, and 32-lane SIMD.
             unsafe {
                 if k >= 256 && k.is_multiple_of(128) {
-                    rms_norm_plane4_f16::launch_unchecked::<WgpuRuntime>(
+                    rms_norm_plane4_f16::launch_unchecked(
                         &x.client,
                         CubeCount::Static(rows as u32, 1, 1),
                         CubeDim::new_1d(128),
@@ -172,7 +160,7 @@ fn raw_rms_f16(
                         k,
                     );
                 } else {
-                    rms_norm_plane1_f16::launch_unchecked::<WgpuRuntime>(
+                    rms_norm_plane1_f16::launch_unchecked(
                         &x.client,
                         CubeCount::Static(rows as u32, 1, 1),
                         CubeDim::new_1d(32),
@@ -196,7 +184,7 @@ fn raw_rms_f16(
             );
             // SAFETY: caller validated F16 x, F32 w, k % 128 == 0, rows <= 65535, and 32-lane SIMD.
             unsafe {
-                rms_norm_plane4_f16_to_f32::launch_unchecked::<WgpuRuntime>(
+                rms_norm_plane4_f16_to_f32::launch_unchecked(
                     &x.client,
                     CubeCount::Static(rows as u32, 1, 1),
                     CubeDim::new_1d(128),
@@ -213,13 +201,13 @@ fn raw_rms_f16(
     }
 }
 
-pub(crate) fn try_rms_norm_f16<B: Backend, const D: usize>(
-    x: &BurnTensor<B, D>,
-    w: &BurnTensor<B, 1>,
+pub(crate) fn try_rms_norm_f16<const D: usize>(
+    x: &BurnTensor<D>,
+    w: &BurnTensor<1>,
     eps: f32,
     out_dtype: FloatDType,
-) -> Option<BurnTensor<B, D>> {
-    if x.device() != w.device() || omni_kernel::device::<B>(&x.device()).is_none() {
+) -> Option<BurnTensor<D>> {
+    if x.device() != w.device() || omni_kernel::device(&x.device()).is_none() {
         return None;
     }
     let last = D.checked_sub(1)?;
@@ -243,18 +231,16 @@ pub(crate) fn try_rms_norm_f16<B: Backend, const D: usize>(
         FloatDType::F32 if k >= 256 && k.is_multiple_of(128) => DType::F32,
         _ => return None,
     };
-    let xp = x.clone().into_primitive().tensor();
-    let wp = w.clone().into_primitive().tensor();
-    let output = omni_kernel::dispatch_dtype::<B, 2>(
+    let xp = x.clone().into_dispatch();
+    let wp = w.clone().into_dispatch();
+    let output = omni_kernel::dispatch_dtype(
         "lfm3_rms_norm_f16",
         [xp, wp],
         Shape::from(shape),
         target_dtype,
         move |[x, w]| raw_rms_f16(x, w, eps, out_dtype),
     )?;
-    Some(BurnTensor::<B, D>::from_primitive(TensorPrimitive::Float(
-        output,
-    )))
+    Some(BurnTensor::<D>::from_dispatch(output))
 }
 
 // ---------------------------------------------------------------------------
@@ -319,10 +305,7 @@ fn gemv_f16_x1_kernel(
     }
 }
 
-fn raw_linear_f16_gemv(
-    x: CubeTensor<WgpuRuntime>,
-    w: CubeTensor<WgpuRuntime>,
-) -> CubeTensor<WgpuRuntime> {
+fn raw_linear_f16_gemv(x: CubeTensor, w: CubeTensor) -> CubeTensor {
     let x = burn_cubecl::kernel::into_contiguous(x);
     let rank = x.meta.shape().num_dims();
     let k = x.meta.shape()[rank - 1];
@@ -334,7 +317,7 @@ fn raw_linear_f16_gemv(
         || w.meta.strides()[0] != 1
         || w.meta.strides()[1] != k
     {
-        use burn::tensor::ops::ModuleOps;
+        use burn::backend::ops::ModuleOps;
         return Raw::linear(x, w, None);
     }
     let m = x.meta.shape().iter().take(rank - 1).product::<usize>();
@@ -350,7 +333,7 @@ fn raw_linear_f16_gemv(
     // SAFETY: validated F16 x/w, contiguous output-major w, k % 32 == 0, n.div_ceil(4) <= 65535, 32-lane SIMD.
     unsafe {
         if k.is_multiple_of(128) {
-            gemv_f16_x4_kernel::launch_unchecked::<WgpuRuntime>(
+            gemv_f16_x4_kernel::launch_unchecked(
                 &x.client,
                 CubeCount::Static(n.div_ceil(4) as u32, m as u32, 1),
                 CubeDim::new_1d(128),
@@ -361,7 +344,7 @@ fn raw_linear_f16_gemv(
                 n,
             );
         } else {
-            gemv_f16_x1_kernel::launch_unchecked::<WgpuRuntime>(
+            gemv_f16_x1_kernel::launch_unchecked(
                 &x.client,
                 CubeCount::Static(n.div_ceil(4) as u32, m as u32, 1),
                 CubeDim::new_1d(128),
@@ -376,11 +359,11 @@ fn raw_linear_f16_gemv(
     out
 }
 
-pub(crate) fn try_linear_f16_gemv<B: Backend, const D: usize>(
-    x: &BurnTensor<B, D>,
-    w: &BurnTensor<B, 2>,
-) -> Option<BurnTensor<B, D>> {
-    if x.device() != w.device() || omni_kernel::device::<B>(&x.device()).is_none() {
+pub(crate) fn try_linear_f16_gemv<const D: usize>(
+    x: &BurnTensor<D>,
+    w: &BurnTensor<2>,
+) -> Option<BurnTensor<D>> {
+    if x.device() != w.device() || omni_kernel::device(&x.device()).is_none() {
         return None;
     }
     let last = D.checked_sub(1)?;
@@ -398,19 +381,17 @@ pub(crate) fn try_linear_f16_gemv<B: Backend, const D: usize>(
     {
         return None;
     }
-    let xp = x.clone().into_primitive().tensor();
-    let wp = w.clone().into_primitive().tensor();
+    let xp = x.clone().into_dispatch();
+    let wp = w.clone().into_dispatch();
     let mut output_shape = shape.to_vec();
     output_shape[last] = n;
-    let output = omni_kernel::dispatch::<B, 2>(
+    let output = omni_kernel::dispatch(
         "lfm3_linear_f16_gemv",
         [xp, wp],
         Shape::from(output_shape),
         |[x, w]| raw_linear_f16_gemv(x, w),
     )?;
-    Some(BurnTensor::<B, D>::from_primitive(TensorPrimitive::Float(
-        output,
-    )))
+    Some(BurnTensor::<D>::from_dispatch(output))
 }
 
 // ---------------------------------------------------------------------------
@@ -437,7 +418,7 @@ fn swiglu_split_f16_kernel(
     }
 }
 
-fn raw_swiglu_split_f16(x: CubeTensor<WgpuRuntime>) -> CubeTensor<WgpuRuntime> {
+fn raw_swiglu_split_f16(x: CubeTensor) -> CubeTensor {
     let x = burn_cubecl::kernel::into_contiguous(x);
     let rank = x.meta.shape().num_dims();
     let two_m = x.meta.shape()[rank - 1];
@@ -455,7 +436,7 @@ fn raw_swiglu_split_f16(x: CubeTensor<WgpuRuntime>) -> CubeTensor<WgpuRuntime> {
     );
     // SAFETY: contiguous F16 input with even last dim, bounds checked by `idx < total`.
     unsafe {
-        swiglu_split_f16_kernel::launch_unchecked::<WgpuRuntime>(
+        swiglu_split_f16_kernel::launch_unchecked(
             &x.client,
             CubeCount::Static(total.div_ceil(256) as u32, 1, 1),
             CubeDim::new_1d(256),
@@ -468,10 +449,8 @@ fn raw_swiglu_split_f16(x: CubeTensor<WgpuRuntime>) -> CubeTensor<WgpuRuntime> {
     out
 }
 
-pub(crate) fn try_swiglu_split_f16<B: Backend, const D: usize>(
-    x: &BurnTensor<B, D>,
-) -> Option<BurnTensor<B, D>> {
-    if omni_kernel::device::<B>(&x.device()).is_none() || x.dtype() != DType::F16 {
+pub(crate) fn try_swiglu_split_f16<const D: usize>(x: &BurnTensor<D>) -> Option<BurnTensor<D>> {
+    if omni_kernel::device(&x.device()).is_none() || x.dtype() != DType::F16 {
         return None;
     }
     let last = D.checked_sub(1)?;
@@ -488,15 +467,13 @@ pub(crate) fn try_swiglu_split_f16<B: Backend, const D: usize>(
     }
     let mut out_shape = shape.to_vec();
     out_shape[last] = m;
-    let output = omni_kernel::dispatch::<B, 1>(
+    let output = omni_kernel::dispatch(
         "lfm3_swiglu_split_f16",
-        [x.clone().into_primitive().tensor()],
+        [x.clone().into_dispatch()],
         Shape::from(out_shape),
         |[x]| raw_swiglu_split_f16(x),
     )?;
-    Some(BurnTensor::<B, D>::from_primitive(TensorPrimitive::Float(
-        output,
-    )))
+    Some(BurnTensor::<D>::from_dispatch(output))
 }
 
 // ---------------------------------------------------------------------------
@@ -537,11 +514,7 @@ fn rope_bnhd_f16_kernel(
     }
 }
 
-fn raw_rope_bnhd_f16(
-    x: CubeTensor<WgpuRuntime>,
-    cos: CubeTensor<WgpuRuntime>,
-    sin: CubeTensor<WgpuRuntime>,
-) -> CubeTensor<WgpuRuntime> {
+fn raw_rope_bnhd_f16(x: CubeTensor, cos: CubeTensor, sin: CubeTensor) -> CubeTensor {
     let x = burn_cubecl::kernel::into_contiguous(x);
     let cos = burn_cubecl::kernel::into_contiguous(cos);
     let sin = burn_cubecl::kernel::into_contiguous(sin);
@@ -560,7 +533,7 @@ fn raw_rope_bnhd_f16(
     );
     // SAFETY: contiguous F16 x [b, n, heads, dim], F32 cos/sin [n, dim], dim even, bounds checked.
     unsafe {
-        rope_bnhd_f16_kernel::launch_unchecked::<WgpuRuntime>(
+        rope_bnhd_f16_kernel::launch_unchecked(
             &x.client,
             CubeCount::Static(total_pairs.div_ceil(256) as u32, 1, 1),
             CubeDim::new_1d(256),
@@ -577,12 +550,12 @@ fn raw_rope_bnhd_f16(
     out
 }
 
-pub(crate) fn try_rope_bnhd_f16<B: Backend>(
-    x: &BurnTensor<B, 4>,
-    cos: &BurnTensor<B, 2>,
-    sin: &BurnTensor<B, 2>,
-) -> Option<BurnTensor<B, 4>> {
-    if omni_kernel::device::<B>(&x.device()).is_none()
+pub(crate) fn try_rope_bnhd_f16(
+    x: &BurnTensor<4>,
+    cos: &BurnTensor<2>,
+    sin: &BurnTensor<2>,
+) -> Option<BurnTensor<4>> {
+    if omni_kernel::device(&x.device()).is_none()
         || x.dtype() != DType::F16
         || cos.dtype() != DType::F32
         || sin.dtype() != DType::F32
@@ -597,19 +570,17 @@ pub(crate) fn try_rope_bnhd_f16<B: Backend>(
     if total_pairs == 0 || total_pairs.div_ceil(256) > 65_535 {
         return None;
     }
-    let output = omni_kernel::dispatch::<B, 3>(
+    let output = omni_kernel::dispatch(
         "lfm3_rope_bnhd_f16",
         [
-            x.clone().into_primitive().tensor(),
-            cos.clone().into_primitive().tensor(),
-            sin.clone().into_primitive().tensor(),
+            x.clone().into_dispatch(),
+            cos.clone().into_dispatch(),
+            sin.clone().into_dispatch(),
         ],
         Shape::new([b, n, heads, dim]),
         |[x, cos, sin]| raw_rope_bnhd_f16(x, cos, sin),
     )?;
-    Some(BurnTensor::<B, 4>::from_primitive(TensorPrimitive::Float(
-        output,
-    )))
+    Some(BurnTensor::<4>::from_dispatch(output))
 }
 
 // ---------------------------------------------------------------------------
@@ -653,10 +624,10 @@ fn short_conv_decode_f16_kernel(
 }
 
 fn raw_short_conv_decode_f16(
-    projected: CubeTensor<WgpuRuntime>,
-    state: CubeTensor<WgpuRuntime>,
-    weight: CubeTensor<WgpuRuntime>,
-) -> [CubeTensor<WgpuRuntime>; 2] {
+    projected: CubeTensor,
+    state: CubeTensor,
+    weight: CubeTensor,
+) -> [CubeTensor; 2] {
     let projected = burn_cubecl::kernel::into_contiguous(projected);
     let state = burn_cubecl::kernel::into_contiguous(state);
     let weight = burn_cubecl::kernel::into_contiguous(weight);
@@ -678,7 +649,7 @@ fn raw_short_conv_decode_f16(
     );
     // SAFETY: validated F16 projected [1, 1, 3*h], state [1, h, ctx], weight [h, 1, ctx+1], ctx >= 1.
     unsafe {
-        short_conv_decode_f16_kernel::launch_unchecked::<WgpuRuntime>(
+        short_conv_decode_f16_kernel::launch_unchecked(
             &projected.client,
             CubeCount::Static(h.div_ceil(256) as u32, 1, 1),
             CubeDim::new_1d(256),
@@ -694,12 +665,12 @@ fn raw_short_conv_decode_f16(
     [out, next_state]
 }
 
-pub(crate) fn try_short_conv_decode_f16<B: Backend>(
-    projected: &BurnTensor<B, 3>,
-    state: &BurnTensor<B, 3>,
-    weight: &BurnTensor<B, 3>,
-) -> Option<(BurnTensor<B, 3>, BurnTensor<B, 3>)> {
-    if omni_kernel::device::<B>(&projected.device()).is_none()
+pub(crate) fn try_short_conv_decode_f16(
+    projected: &BurnTensor<3>,
+    state: &BurnTensor<3>,
+    weight: &BurnTensor<3>,
+) -> Option<(BurnTensor<3>, BurnTensor<3>)> {
+    if omni_kernel::device(&projected.device()).is_none()
         || projected.dtype() != DType::F16
         || state.dtype() != DType::F16
         || weight.dtype() != DType::F16
@@ -722,19 +693,19 @@ pub(crate) fn try_short_conv_decode_f16<B: Backend>(
     {
         return None;
     }
-    let [out, next_state] = omni_kernel::dispatch2::<B, 3>(
+    let [out, next_state] = omni_kernel::dispatch2(
         "lfm3_short_conv_decode_f16",
         [
-            projected.clone().into_primitive().tensor(),
-            state.clone().into_primitive().tensor(),
-            weight.clone().into_primitive().tensor(),
+            projected.clone().into_dispatch(),
+            state.clone().into_dispatch(),
+            weight.clone().into_dispatch(),
         ],
         [Shape::new([1, 1, h]), Shape::new([1, h, ctx])],
         [DType::F16, DType::F16],
         |[p, s, w]| raw_short_conv_decode_f16(p, s, w),
     )?;
     Some((
-        BurnTensor::<B, 3>::from_primitive(TensorPrimitive::Float(out)),
-        BurnTensor::<B, 3>::from_primitive(TensorPrimitive::Float(next_state)),
+        BurnTensor::<3>::from_dispatch(out),
+        BurnTensor::<3>::from_dispatch(next_state),
     ))
 }

@@ -4,7 +4,7 @@ use crate::{
     model::{decoder::DecoderCache, encoder::EncoderCache},
     text::TranscriptCommitter,
 };
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::Tensor;
 use serde::Serialize;
 use std::time::Instant;
 use std::{
@@ -35,15 +35,15 @@ const UNKNOWN_LANGUAGE_PATIENCE_MS: usize = 8000;
 
 /// A single streaming session. Model parameters are shared; caches are never shared
 /// between streams. Call push sequentially and finish exactly once at end of input.
-pub struct Session<B: Backend> {
-    model: Arc<Model<B>>,
+pub struct Session {
+    model: Arc<Model>,
     config: StreamConfig,
     frontend: MelFrontend,
-    encoder_cache: EncoderCache<B>,
-    decoder_cache: DecoderCache<B>,
+    encoder_cache: EncoderCache,
+    decoder_cache: DecoderCache,
     pending: VecDeque<f32>,
     input_ended: bool,
-    turn: Option<DecodeTurn<B>>,
+    turn: Option<DecodeTurn>,
     first: bool,
     finished: bool,
     consumed: usize,
@@ -52,8 +52,8 @@ pub struct Session<B: Backend> {
     stop: Arc<AtomicBool>,
 }
 
-impl<B: Backend> Session<B> {
-    pub fn new(model: Arc<Model<B>>, config: StreamConfig) -> Result<Self> {
+impl Session {
+    pub fn new(model: Arc<Model>, config: StreamConfig) -> Result<Self> {
         config.validate(model.config())?;
         let layers = model.config().thinker_config.text_config.num_hidden_layers;
         let decoder_cache = DecoderCache::with_paging(layers, config.paged_attention);
@@ -158,7 +158,7 @@ impl<B: Backend> Session<B> {
         Ok(())
     }
 
-    fn begin_decode(&mut self, final_chunk: bool) -> Result<DecodeTurn<B>> {
+    fn begin_decode(&mut self, final_chunk: bool) -> Result<DecodeTurn> {
         self.check_stop()?;
         let timer = Instant::now();
         // Final acoustic context is bounded separately from the rolling input
@@ -226,7 +226,7 @@ impl<B: Backend> Session<B> {
             stopped: false,
         })
     }
-    fn accept_token(&self, turn: &mut DecodeTurn<B>, token: u32) -> Result<bool> {
+    fn accept_token(&self, turn: &mut DecodeTurn, token: u32) -> Result<bool> {
         if self.model.text().is_eos(token) {
             turn.stopped = true;
             return Ok(true);
@@ -238,7 +238,7 @@ impl<B: Backend> Session<B> {
         }
         Ok(turn.generated.len() == turn.budget)
     }
-    fn commit_decode(&mut self, turn: DecodeTurn<B>) -> Result<StreamEvent> {
+    fn commit_decode(&mut self, turn: DecodeTurn) -> Result<StreamEvent> {
         let DecodeTurn {
             timer,
             final_chunk,
@@ -273,8 +273,8 @@ impl<B: Backend> Session<B> {
     }
 }
 
-struct DecodeTurn<B: Backend> {
-    input: Tensor<B, 2>,
+struct DecodeTurn {
+    input: Tensor<2>,
     cursor: usize,
     timer: Instant,
     final_chunk: bool,
@@ -283,12 +283,12 @@ struct DecodeTurn<B: Backend> {
     generated: Vec<u32>,
     stopped: bool,
 }
-impl<B: Backend> DecodeTurn<B> {
+impl DecodeTurn {
     fn next_input(
         &mut self,
-        decoder: &crate::model::decoder::Decoder<B>,
+        decoder: &crate::model::decoder::Decoder,
         chunk: usize,
-    ) -> Result<(Tensor<B, 2>, bool)> {
+    ) -> Result<(Tensor<2>, bool)> {
         let [n, width] = self.input.dims();
         if self.cursor < n {
             let end = (self.cursor + chunk).min(n);

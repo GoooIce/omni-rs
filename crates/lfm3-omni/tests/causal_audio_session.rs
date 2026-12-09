@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
-use burn::backend::NdArray;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     audio_encoder::{AudioEncoder, AudioEncoderConfig},
@@ -10,14 +10,12 @@ use omni_lfm3::{
 };
 use omni_r2t2::weights::Weights;
 
-type Cpu = NdArray<f32>;
-
-fn synthetic_encoder() -> AudioEncoder<Cpu> {
+fn synthetic_encoder() -> AudioEncoder {
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio_encoder_128");
     let config = AudioEncoderConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    AudioEncoder::from_weights(&weights, config, Precision::F32, &Default::default()).unwrap()
+    AudioEncoder::from_weights(&weights, config, Precision::F32, &Device::flex()).unwrap()
 }
 
 fn synthetic_pcm(length: usize) -> Vec<f32> {
@@ -26,11 +24,11 @@ fn synthetic_pcm(length: usize) -> Vec<f32> {
         .collect()
 }
 
-fn encoded_values(turn: &AudioTurn<Cpu>) -> Vec<f32> {
+fn encoded_values(turn: &AudioTurn) -> Vec<f32> {
     let PreparedMedia::Audio(embeddings) = turn.media().unwrap() else {
         panic!("expected encoded audio")
     };
-    embeddings.clone().into_data().to_vec::<f32>().unwrap()
+    embeddings.clone().into_data().try_to_vec::<f32>().unwrap()
 }
 
 #[test]
@@ -38,7 +36,7 @@ fn generation_uses_the_snapshot_actual_ingested_prefix() {
     let encoder = synthetic_encoder();
     let session_id = SessionId(7);
     let mut session =
-        AudioSession::new(session_id, &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(session_id, &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -67,7 +65,7 @@ fn generation_uses_the_snapshot_actual_ingested_prefix() {
 #[test]
 fn same_prefix_and_different_future_leave_started_snapshots_unchanged() {
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let mut first = AudioSession::new(SessionId(10), &encoder, &device, Duration::ZERO).unwrap();
     let mut second = AudioSession::new(SessionId(11), &encoder, &device, Duration::ZERO).unwrap();
     let pcm = synthetic_pcm(6503);
@@ -118,7 +116,7 @@ fn session_pcm_matches_fixed_official_features_and_rejects_a_perturbed_prefix() 
     let reference: Reference =
         serde_json::from_slice(include_bytes!("fixtures/audio_features.json")).unwrap();
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let frames = reference.features[0].len();
     assert_eq!(reference.features.len(), 128);
     assert!(reference.features.iter().all(|row| row.len() == frames));
@@ -130,7 +128,7 @@ fn session_pcm_matches_fixed_official_features_and_rejects_a_perturbed_prefix() 
         ))
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let run = |id, samples: &[f32]| {
         let mut session =
@@ -169,7 +167,7 @@ fn session_pcm_matches_fixed_official_features_and_rejects_a_perturbed_prefix() 
 fn oversized_input_chunk_is_rejected_without_advancing_or_poisoning_the_session() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(53), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(53), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     assert!(
         session
             .push(
@@ -196,7 +194,7 @@ fn oversized_input_chunk_is_rejected_without_advancing_or_poisoning_the_session(
 fn outstanding_snapshots_have_a_recoverable_per_session_limit() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(54), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(54), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -228,7 +226,7 @@ fn tighter_limits_bound_total_input_and_snapshots_across_session_changes() {
     let mut session = AudioSession::with_limits(
         SessionId(55),
         &encoder,
-        &Default::default(),
+        &Device::flex(),
         Duration::ZERO,
         limits,
     )
@@ -272,7 +270,7 @@ fn tighter_limits_bound_total_input_and_snapshots_across_session_changes() {
 #[test]
 fn snapshot_from_another_stream_with_the_same_session_id_is_rejected() {
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let id = SessionId(42);
     let mut original = AudioSession::new(id, &encoder, &device, Duration::ZERO).unwrap();
     let mut other = AudioSession::new(id, &encoder, &device, Duration::ZERO).unwrap();
@@ -313,7 +311,7 @@ fn snapshot_from_another_stream_with_the_same_session_id_is_rejected() {
 fn session_change_discards_the_old_stream_and_rejects_its_snapshot() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(1), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(1), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -362,7 +360,7 @@ fn session_change_discards_the_old_stream_and_rejects_its_snapshot() {
 fn session_switch_waits_for_the_turn_and_invalidates_started_audio() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(1), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(1), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -400,7 +398,7 @@ fn session_switch_waits_for_the_turn_and_invalidates_started_audio() {
 fn input_failure_poisons_the_stream_and_previously_created_snapshots() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(1), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(1), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -439,7 +437,7 @@ fn input_failure_poisons_the_stream_and_previously_created_snapshots() {
 fn accepted_stop_revokes_only_that_turn_and_input_can_continue() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(1), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(1), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -515,7 +513,7 @@ fn losing_the_media_turn_keeps_explicit_stop_and_barrier_control() {
     use omni_lfm3::interruptible::{Outcome, State};
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(31), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(31), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -533,7 +531,7 @@ fn losing_the_media_turn_keeps_explicit_stop_and_barrier_control() {
         .unwrap();
     let saved = session.current_control().unwrap();
     let mut other =
-        AudioSession::new(SessionId(31), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(31), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     other
         .push(
             Duration::from_millis(1),
@@ -623,13 +621,8 @@ fn cancelled_start_observation_prevents_an_earlier_session_change() {
     use omni_lfm3::causal_audio::Error;
 
     let encoder = synthetic_encoder();
-    let mut session = AudioSession::new(
-        SessionId(135),
-        &encoder,
-        &Default::default(),
-        Duration::ZERO,
-    )
-    .unwrap();
+    let mut session =
+        AudioSession::new(SessionId(135), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -660,7 +653,7 @@ fn foreign_and_backwards_starts_do_not_record_a_cancellation_observation() {
     use omni_lfm3::causal_audio::Error;
 
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let mut first = AudioSession::new(SessionId(137), &encoder, &device, Duration::ZERO).unwrap();
     let mut second = AudioSession::new(SessionId(137), &encoder, &device, Duration::ZERO).unwrap();
     for session in [&mut first, &mut second] {
@@ -700,7 +693,7 @@ fn foreign_and_stale_turns_do_not_record_cancellation_for_the_current_turn() {
     use omni_lfm3::interruptible::Error as ProtocolError;
 
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let mut first = AudioSession::new(SessionId(140), &encoder, &device, Duration::ZERO).unwrap();
     let mut second = AudioSession::new(SessionId(140), &encoder, &device, Duration::ZERO).unwrap();
     for session in [&mut first, &mut second] {
@@ -801,13 +794,8 @@ fn all_generation_events_observing_cancellation_preserve_the_stop_barrier() {
 
     let encoder = synthetic_encoder();
     for event in [TurnEvent::Queued { end: 1 }, TurnEvent::GenerationFinished] {
-        let mut session = AudioSession::new(
-            SessionId(139),
-            &encoder,
-            &Default::default(),
-            Duration::ZERO,
-        )
-        .unwrap();
+        let mut session =
+            AudioSession::new(SessionId(139), &encoder, &Device::flex(), Duration::ZERO).unwrap();
         session
             .push(
                 Duration::from_millis(1),
@@ -870,13 +858,8 @@ fn generation_event_observing_cancellation_prevents_an_earlier_stop() {
     use omni_lfm3::causal_audio::{ControlEvent, Error};
 
     let encoder = synthetic_encoder();
-    let mut session = AudioSession::new(
-        SessionId(134),
-        &encoder,
-        &Default::default(),
-        Duration::ZERO,
-    )
-    .unwrap();
+    let mut session =
+        AudioSession::new(SessionId(134), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -948,13 +931,8 @@ fn observed_async_cancellation_prevents_backdated_stop() {
     use omni_lfm3::interruptible::State;
 
     let encoder = synthetic_encoder();
-    let mut session = AudioSession::new(
-        SessionId(133),
-        &encoder,
-        &Default::default(),
-        Duration::ZERO,
-    )
-    .unwrap();
+    let mut session =
+        AudioSession::new(SessionId(133), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -1040,13 +1018,8 @@ fn failed_input_cannot_be_stopped_before_the_failure_time() {
     use omni_lfm3::causal_audio::ControlEvent;
     use omni_lfm3::interruptible::State;
     let encoder = synthetic_encoder();
-    let mut session = AudioSession::new(
-        SessionId(131),
-        &encoder,
-        &Default::default(),
-        Duration::ZERO,
-    )
-    .unwrap();
+    let mut session =
+        AudioSession::new(SessionId(131), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -1122,13 +1095,8 @@ fn failed_input_cannot_be_stopped_before_the_failure_time() {
 fn recoverable_input_limit_rejection_does_not_advance_the_time() {
     use omni_lfm3::causal_audio::ControlEvent;
     let encoder = synthetic_encoder();
-    let mut session = AudioSession::new(
-        SessionId(132),
-        &encoder,
-        &Default::default(),
-        Duration::ZERO,
-    )
-    .unwrap();
+    let mut session =
+        AudioSession::new(SessionId(132), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -1181,7 +1149,7 @@ fn empty_new_session_returns_none_even_with_old_snapshot_quota_full() {
     let mut session = AudioSession::with_limits(
         SessionId(133),
         &encoder,
-        &Default::default(),
+        &Device::flex(),
         Duration::ZERO,
         limits,
     )
@@ -1223,7 +1191,7 @@ fn empty_new_session_returns_none_even_with_old_snapshot_quota_full() {
 fn cancelling_input_revokes_unconsumed_and_started_snapshots() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(1), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(1), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     let cancel = session.cancellation();
     session
         .push(
@@ -1297,7 +1265,7 @@ fn cancelling_input_revokes_unconsumed_and_started_snapshots() {
 #[test]
 fn dropping_a_session_revokes_unconsumed_and_started_snapshots() {
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let (turn, unused) = {
         let mut session =
             AudioSession::new(SessionId(9), &encoder, &device, Duration::ZERO).unwrap();
@@ -1339,7 +1307,7 @@ fn dropping_a_session_revokes_unconsumed_and_started_snapshots() {
 fn input_failure_revokes_active_turn_but_still_allows_stop_barrier() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(9), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(9), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(1),
@@ -1403,7 +1371,7 @@ fn input_failure_revokes_active_turn_but_still_allows_stop_barrier() {
 #[test]
 fn matching_turn_ids_from_different_streams_cannot_cross_sessions() {
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let mut first = AudioSession::new(SessionId(9), &encoder, &device, Duration::ZERO).unwrap();
     let mut second = AudioSession::new(SessionId(9), &encoder, &device, Duration::ZERO).unwrap();
     first
@@ -1461,7 +1429,7 @@ fn matching_turn_ids_from_different_streams_cannot_cross_sessions() {
 #[test]
 fn snapshot_requires_completed_tokens_and_final_padding_keeps_the_true_boundary() {
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let mut session = AudioSession::new(SessionId(1), &encoder, &device, Duration::ZERO).unwrap();
     assert!(session.snapshot().unwrap().is_none());
     assert_eq!(
@@ -1505,7 +1473,7 @@ fn snapshot_requires_completed_tokens_and_final_padding_keeps_the_true_boundary(
 #[test]
 fn empty_final_flush_advances_the_causal_time_before_generation() {
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let mut session = AudioSession::new(SessionId(91), &encoder, &device, Duration::ZERO).unwrap();
     session
         .push(Duration::from_millis(1), &synthetic_pcm(40), 16_000, false)
@@ -1551,7 +1519,7 @@ fn empty_final_flush_advances_the_causal_time_before_generation() {
 fn snapshots_taken_before_and_after_more_pcm_keep_their_own_boundaries() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(3), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(3), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     let pcm = synthetic_pcm(6503);
     session
         .push(Duration::from_millis(1), &pcm[..3200], 16_000, false)
@@ -1598,7 +1566,7 @@ fn snapshots_taken_before_and_after_more_pcm_keep_their_own_boundaries() {
 #[test]
 fn rejected_start_returns_the_same_snapshot_for_retry_after_input_advances() {
     let encoder = synthetic_encoder();
-    let device = Default::default();
+    let device = Device::flex();
     let mut session = AudioSession::new(SessionId(41), &encoder, &device, Duration::ZERO).unwrap();
     let pcm = synthetic_pcm(6503);
     session
@@ -1658,7 +1626,7 @@ fn rejected_start_returns_the_same_snapshot_for_retry_after_input_advances() {
 fn backwards_input_time_is_rejected_before_pcm_is_ingested() {
     let encoder = synthetic_encoder();
     let mut session =
-        AudioSession::new(SessionId(1), &encoder, &Default::default(), Duration::ZERO).unwrap();
+        AudioSession::new(SessionId(1), &encoder, &Device::flex(), Duration::ZERO).unwrap();
     session
         .push(
             Duration::from_millis(2),

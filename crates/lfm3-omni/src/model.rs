@@ -17,7 +17,7 @@ use crate::{
     video::{self, RgbFrame, VideoConfig},
     vision::{VisionEncoder, VisionEncoderConfig},
 };
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_r2t2::{Error, Precision, Result, tensor::Embedding, weights::Weights};
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde::Deserialize;
@@ -73,9 +73,9 @@ struct FeatureSettings {
 }
 
 /// Text and encoded-media embeddings ready for the language backbone.
-pub struct PreparedPrompt<B: Backend> {
+pub struct PreparedPrompt {
     pub ids: Vec<u32>,
-    pub embeddings: Tensor<B, 3>,
+    pub embeddings: Tensor<3>,
 }
 
 /// A user turn may contain any ordered mixture of these byte-backed parts.
@@ -88,12 +88,12 @@ pub enum InputPart {
 }
 
 /// One loaded model. Request state is created separately for each conversation.
-pub struct OmniModel<B: Backend> {
-    pub text: TextModel<B>,
-    pub audio: AudioEncoder<B>,
-    pub vision: VisionEncoder<B>,
-    pub depth: DepthDecoder<B>,
-    pub codec: Codec<B>,
+pub struct OmniModel {
+    pub text: TextModel,
+    pub audio: AudioEncoder,
+    pub vision: VisionEncoder,
+    pub depth: DepthDecoder,
+    pub codec: Codec,
     pub tokenizer: Tokenizer,
     template: ChatTemplate,
     image_config: ImageConfig,
@@ -103,15 +103,15 @@ pub struct OmniModel<B: Backend> {
     settings: ModelSettings,
     audio_sampling_defaults: crate::sampling::AudioSampling,
     eos_ids: Vec<u32>,
-    codebook_embedding: Embedding<B>,
-    device: B::Device,
+    codebook_embedding: Embedding,
+    device: Device,
 }
 
 /// Conversation-owned language and speech history. An interrupted or
 /// length-limited answer is retained for display, but cannot be followed by a
 /// new turn: clear it first, since it has no complete assistant end marker.
-pub struct Conversation<B: Backend> {
-    cache: TextCache<B>,
+pub struct Conversation {
+    cache: TextCache,
     state: ConversationState,
     tools: Option<Vec<u8>>,
 }
@@ -123,8 +123,8 @@ enum ConversationState {
     Incomplete,
 }
 
-impl<B: Backend> Conversation<B> {
-    pub fn new(model: &OmniModel<B>) -> Self {
+impl Conversation {
+    pub fn new(model: &OmniModel) -> Self {
         Self {
             cache: model.new_text_cache(),
             state: ConversationState::Fresh,
@@ -144,10 +144,10 @@ impl<B: Backend> Conversation<B> {
     /// Generated speech codes and special tokens remain in the model cache.
     pub fn generate(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
-        media: &[PreparedMedia<B>],
+        media: &[PreparedMedia],
         options: &OmniOptions,
         cancelled: &AtomicBool,
         on_event: impl FnMut(&OmniEvent) -> bool,
@@ -195,7 +195,7 @@ impl<B: Backend> Conversation<B> {
         Ok(result)
     }
 }
-impl<B: Backend> OmniModel<B> {
+impl OmniModel {
     fn validate_omni_options(
         &self,
         options: &OmniOptions,
@@ -218,7 +218,7 @@ impl<B: Backend> OmniModel<B> {
         }
         Ok(sampling)
     }
-    pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self> {
         Self::load_inner(directory, precision, device, None)
     }
 
@@ -226,7 +226,7 @@ impl<B: Backend> OmniModel<B> {
     pub fn load_with_codec_weights(
         directory: &Path,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
         weights: &Weights,
         config: CodecConfig,
     ) -> Result<Self> {
@@ -236,10 +236,10 @@ impl<B: Backend> OmniModel<B> {
     fn load_inner(
         directory: &Path,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
         codec_snapshot: Option<(&Weights, CodecConfig)>,
     ) -> Result<Self> {
-        precision.validate_device::<B>(device)?;
+        precision.validate_device(device)?;
         let settings: ModelSettings =
             serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?;
         if settings.num_codebooks == 0
@@ -372,7 +372,7 @@ impl<B: Backend> OmniModel<B> {
             device: device.clone(),
         })
     }
-    pub fn new_text_cache(&self) -> TextCache<B> {
+    pub fn new_text_cache(&self) -> TextCache {
         self.text.new_cache()
     }
     pub fn audio_sampling_defaults(&self) -> crate::sampling::AudioSampling {
@@ -386,7 +386,7 @@ impl<B: Backend> OmniModel<B> {
             .decode(&[self.settings.mixed_start_token_id], false)?;
         self.tokenizer.encode(&format!("{header}{marker}"))
     }
-    pub(crate) fn live_parameters(&self) -> ([u32; 4], [u32; 2], u32, &[u32], &B::Device) {
+    pub(crate) fn live_parameters(&self) -> ([u32; 4], [u32; 2], u32, &[u32], &Device) {
         (
             [
                 self.media_ids.audio,
@@ -403,7 +403,7 @@ impl<B: Backend> OmniModel<B> {
             &self.device,
         )
     }
-    pub fn new_audio_stream(&self) -> crate::input_stream::AudioInputStream<B> {
+    pub fn new_audio_stream(&self) -> crate::input_stream::AudioInputStream {
         crate::input_stream::AudioInputStream::new(&self.audio, &self.device)
     }
     /// Decode and encode a user turn, preserving the supplied part order.
@@ -411,7 +411,7 @@ impl<B: Backend> OmniModel<B> {
         &self,
         parts: &[InputPart],
         cancelled: &AtomicBool,
-    ) -> Result<(serde_json::Value, Vec<PreparedMedia<B>>)> {
+    ) -> Result<(serde_json::Value, Vec<PreparedMedia>)> {
         if parts.is_empty() {
             return Err(Error::Inference("user turn is empty".into()));
         }
@@ -450,7 +450,7 @@ impl<B: Backend> OmniModel<B> {
         }
         Ok((serde_json::json!({"role":"user","content":content}), media))
     }
-    pub fn prepare_image(&self, bytes: &[u8]) -> Result<PreparedMedia<B>> {
+    pub fn prepare_image(&self, bytes: &[u8]) -> Result<PreparedMedia> {
         let image = image::preprocess_encoded(bytes, &self.image_config)?;
         let count = image.grid_h * image.grid_w;
         let width = image.patches.len() / count;
@@ -462,7 +462,7 @@ impl<B: Backend> OmniModel<B> {
             image.grid_w,
         )?))
     }
-    pub fn prepare_audio(&self, samples: &[f32], sample_rate: u32) -> Result<PreparedMedia<B>> {
+    pub fn prepare_audio(&self, samples: &[f32], sample_rate: u32) -> Result<PreparedMedia> {
         if samples.is_empty() {
             return Err(Error::Audio("audio input is empty".into()));
         }
@@ -482,7 +482,7 @@ impl<B: Backend> OmniModel<B> {
         frame_indices: Vec<usize>,
         fps: f64,
         soundtrack: Option<(&[f32], u32)>,
-    ) -> Result<PreparedMedia<B>> {
+    ) -> Result<PreparedMedia> {
         if frame_indices.len() != frames.len() {
             return Err(Error::Inference(
                 "video frames and indices do not match".into(),
@@ -519,17 +519,17 @@ impl<B: Backend> OmniModel<B> {
         &self,
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
-        media: &[PreparedMedia<B>],
-    ) -> Result<PreparedPrompt<B>> {
+        media: &[PreparedMedia],
+    ) -> Result<PreparedPrompt> {
         self.prepare_prompt_with_options(messages, tools, media, RenderOptions::default())
     }
     pub fn prepare_prompt_with_options(
         &self,
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
-        media: &[PreparedMedia<B>],
+        media: &[PreparedMedia],
         render: RenderOptions,
-    ) -> Result<PreparedPrompt<B>> {
+    ) -> Result<PreparedPrompt> {
         let rendered = self.template.render(messages, tools, render)?;
         self.prepare_rendered(&rendered, messages, media)
     }
@@ -537,9 +537,9 @@ impl<B: Backend> OmniModel<B> {
         &self,
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
-        media: &[PreparedMedia<B>],
+        media: &[PreparedMedia],
         render: RenderOptions,
-    ) -> Result<PreparedPrompt<B>> {
+    ) -> Result<PreparedPrompt> {
         let suffix = self.template.render_suffix(messages, tools, render)?;
         self.prepare_rendered(&format!("\n{suffix}"), messages, media)
     }
@@ -547,8 +547,8 @@ impl<B: Backend> OmniModel<B> {
         &self,
         rendered: &str,
         messages: &[serde_json::Value],
-        media: &[PreparedMedia<B>],
-    ) -> Result<PreparedPrompt<B>> {
+        media: &[PreparedMedia],
+    ) -> Result<PreparedPrompt> {
         let specs = media
             .iter()
             .map(PreparedMedia::spec)
@@ -588,8 +588,8 @@ impl<B: Backend> OmniModel<B> {
         &self,
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
-        media: &[PreparedMedia<B>],
-        cache: &mut TextCache<B>,
+        media: &[PreparedMedia],
+        cache: &mut TextCache,
         max_tokens: usize,
         cancelled: &AtomicBool,
         on_token: impl FnMut(u32) -> bool,
@@ -623,7 +623,7 @@ impl<B: Backend> OmniModel<B> {
     /// Run the checkpoint's full-context ASR prompt on an encoded recording.
     pub fn transcribe_audio(
         &self,
-        audio: PreparedMedia<B>,
+        audio: PreparedMedia,
         language: &str,
         max_tokens: usize,
         cancelled: &AtomicBool,
@@ -662,7 +662,7 @@ impl<B: Backend> OmniModel<B> {
     /// The callback receives only newly generated suffix tokens.
     pub fn transcribe_audio_after_prefix(
         &self,
-        audio: PreparedMedia<B>,
+        audio: PreparedMedia,
         language: &str,
         prefix: &str,
         max_tokens: usize,
@@ -725,7 +725,7 @@ impl<B: Backend> OmniModel<B> {
         &self,
         messages: &[serde_json::Value],
         frames: &[Vec<u32>],
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         self.teacher_forced_speech_states_with_media(messages, &[], frames)
     }
 
@@ -733,9 +733,9 @@ impl<B: Backend> OmniModel<B> {
     pub fn teacher_forced_speech_states_with_media(
         &self,
         messages: &[serde_json::Value],
-        media: &[PreparedMedia<B>],
+        media: &[PreparedMedia],
         frames: &[Vec<u32>],
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         let (full_embeds, prompt_len) =
             self.prepare_speech_embeddings_with_media(messages, media, frames)?;
         let hidden = self
@@ -752,16 +752,16 @@ impl<B: Backend> OmniModel<B> {
         &self,
         messages: &[serde_json::Value],
         frames: &[Vec<u32>],
-    ) -> Result<(Tensor<B, 3>, usize)> {
+    ) -> Result<(Tensor<3>, usize)> {
         self.prepare_speech_embeddings_with_media(messages, &[], frames)
     }
 
     pub fn prepare_speech_embeddings_with_media(
         &self,
         messages: &[serde_json::Value],
-        media: &[PreparedMedia<B>],
+        media: &[PreparedMedia],
         frames: &[Vec<u32>],
-    ) -> Result<(Tensor<B, 3>, usize)> {
+    ) -> Result<(Tensor<3>, usize)> {
         if frames.is_empty() {
             return Err(Error::Audio(
                 "speech training needs at least one frame".into(),
@@ -788,9 +788,9 @@ impl<B: Backend> OmniModel<B> {
     pub fn teacher_forced_text_logits(
         &self,
         messages: &[serde_json::Value],
-        media: &[PreparedMedia<B>],
+        media: &[PreparedMedia],
         targets: &[u32],
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         let prompt = self.prepare_prompt(messages, None, media)?;
         self.text.teacher_forced_logits(prompt.embeddings, targets)
     }
@@ -804,7 +804,7 @@ impl<B: Backend> OmniModel<B> {
         )
     }
 
-    pub fn speech_frame_embedding(&self, codes: &[u32]) -> Result<Tensor<B, 3>> {
+    pub fn speech_frame_embedding(&self, codes: &[u32]) -> Result<Tensor<3>> {
         if codes.len() != self.settings.num_codebooks
             || codes
                 .iter()
@@ -842,15 +842,15 @@ fn publish(
     on_event(&event)
 }
 
-impl<B: Backend> OmniModel<B> {
+impl OmniModel {
     /// Generate ordered text, speech codes and 24 kHz audio chunks. `cache` and
     /// codec state are request-owned; returning false from `on_event` cancels.
     pub fn generate_omni(
         &self,
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
-        media: &[PreparedMedia<B>],
-        cache: &mut TextCache<B>,
+        media: &[PreparedMedia],
+        cache: &mut TextCache,
         options: &OmniOptions,
         cancelled: &AtomicBool,
         mut on_event: impl FnMut(&OmniEvent) -> bool,
@@ -1005,7 +1005,7 @@ impl<B: Backend> OmniModel<B> {
                     .argmax(1)
                     .into_data()
                     .convert::<i32>()
-                    .to_vec::<i32>()
+                    .try_to_vec::<i32>()
                     .map_err(|e| Error::Inference(format!("read argmax token: {e}")))?[0]
                     as u32;
                 let token = if !suppress.contains(&top_id) {
@@ -1014,7 +1014,7 @@ impl<B: Backend> OmniModel<B> {
                     let logits = logits_t
                         .into_data()
                         .convert::<f32>()
-                        .to_vec::<f32>()
+                        .try_to_vec::<f32>()
                         .map_err(|e| Error::Inference(format!("read logits: {e}")))?;
                     logits
                         .iter()

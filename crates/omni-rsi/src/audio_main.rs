@@ -13,11 +13,20 @@ use std::{
     time::Duration,
 };
 
-#[cfg(any(feature = "wgpu", feature = "metal"))]
-type ModelBackend = omni_lfm3::NativeGpu;
-#[cfg(all(not(any(feature = "wgpu", feature = "metal")), feature = "cpu"))]
-type ModelBackend = burn::backend::NdArray<f32>;
-type TrainingBackend = burn::backend::Autodiff<ModelBackend>;
+fn training_device() -> burn::tensor::Device {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        burn::tensor::Device::metal(Default::default()).autodiff()
+    }
+    #[cfg(all(feature = "wgpu", not(all(feature = "metal", target_os = "macos"))))]
+    {
+        burn::tensor::Device::wgpu(Default::default()).autodiff()
+    }
+    #[cfg(all(not(any(feature = "wgpu", feature = "metal")), feature = "cpu"))]
+    {
+        burn::tensor::Device::flex().autodiff()
+    }
+}
 
 #[derive(Parser)]
 #[command(about = "Train an isolated audio-conditioned LoRA from authorized local data")]
@@ -67,10 +76,11 @@ fn execute() -> Result<(), String> {
         max_updates: args.max_updates,
         resume: args.resume,
     };
+    let device = training_device();
     let result = if args.number_v3 {
-        train_v3_audio_round::<TrainingBackend>(&options, &Default::default(), &stop)?
+        train_v3_audio_round(&options, &device, &stop)?
     } else {
-        train_audio_round::<TrainingBackend>(&options, &Default::default(), &stop)?
+        train_audio_round(&options, &device, &stop)?
     };
     println!(
         "{}",

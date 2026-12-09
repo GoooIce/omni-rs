@@ -150,10 +150,10 @@ struct ReferenceArgs {
     reference_text: Option<String>,
 }
 
-fn load_reference<B: burn::tensor::backend::Backend>(
+fn load_reference(
     args: &ReferenceArgs,
     model: &std::path::Path,
-    device: &B::Device,
+    device: &burn::tensor::Device,
     cancel: &AtomicBool,
 ) -> Result<Option<ReferenceAudio>> {
     let Some(text) = &args.reference_text else {
@@ -162,7 +162,7 @@ fn load_reference<B: burn::tensor::backend::Backend>(
     let codes = if let Some(path) = &args.reference_audio {
         let pcm = reference::read_wav(path)?;
         eprintln!("[reference] 加载参考音频编码器");
-        let encoder = ReferenceEncoder::<B>::load(&model.join("audio_tokenizer"), device)?;
+        let encoder = ReferenceEncoder::load(&model.join("audio_tokenizer"), device)?;
         let Some(encoded) =
             encoder.encode(&pcm, cancel, |p| eprintln!("[reference] {:.0}%", p * 100.0))?
         else {
@@ -203,10 +203,10 @@ fn write_wav(path: &std::path::Path, samples: &[f32]) -> Result<()> {
         .map_err(|e| omni_breeze_tts::Error::Audio(e.to_string()))
 }
 
-fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Result<()> {
+fn run(args: Args, device: burn::tensor::Device) -> Result<()> {
     if let Command::Encode { audio, output } = &args.command {
         let pcm = reference::read_wav(audio)?;
-        let encoder = ReferenceEncoder::<B>::load(&args.model.join("audio_tokenizer"), &device)?;
+        let encoder = ReferenceEncoder::load(&args.model.join("audio_tokenizer"), &device)?;
         let start = Instant::now();
         let encoded = encoder.trace(&pcm)?;
         std::fs::write(
@@ -229,7 +229,7 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
             ));
         }
         let codes: Vec<[u32; CODEBOOKS]> = serde_json::from_slice(&std::fs::read(codes)?)?;
-        let codec = Codec::<B>::load(&args.model.join("audio_tokenizer"), &device)?;
+        let codec = Codec::load(&args.model.join("audio_tokenizer"), &device)?;
         let mut state = codec.state();
         let mut pcm = Vec::new();
         let start = Instant::now();
@@ -252,7 +252,7 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
     } else {
         Precision::F16
     };
-    let mut model = Model::<B>::load(&args.model, precision, &device, |p, message| {
+    let mut model = Model::load(&args.model, precision, &device, |p, message| {
         eprintln!("[{:.0}%] {message}", p * 100.0)
     })?;
     if let Some(mode) = args.depth_kernels.as_deref() {
@@ -273,7 +273,7 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
             output,
         } => {
             let reference =
-                load_reference::<B>(&reference, &args.model, &device, &AtomicBool::new(false))?;
+                load_reference(&reference, &args.model, &device, &AtomicBool::new(false))?;
             let (ids, trace) =
                 model.trace_conditioned(&text, &instruction, reference.as_ref(), first_codebook)?;
             std::fs::write(
@@ -309,7 +309,7 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
             let stop = cancel.clone();
             ctrlc::set_handler(move || stop.store(true, std::sync::atomic::Ordering::Release))
                 .map_err(|e| omni_breeze_tts::Error::Inference(e.to_string()))?;
-            let reference = load_reference::<B>(&reference, &args.model, &device, &cancel)?;
+            let reference = load_reference(&reference, &args.model, &device, &cancel)?;
             let options = ScriptOptions {
                 synthesis: SynthesisOptions {
                     text: script,
@@ -334,7 +334,7 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
             let prepared = model.prepare_script(&options)?;
             let encoder = if prepared.needs_voice_anchor {
                 eprintln!("[anchor] 加载参考音频编码器");
-                Some(ReferenceEncoder::<B>::load(
+                Some(ReferenceEncoder::load(
                     &args.model.join("audio_tokenizer"),
                     &device,
                 )?)
@@ -390,7 +390,7 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
             let stop = cancel.clone();
             ctrlc::set_handler(move || stop.store(true, std::sync::atomic::Ordering::Release))
                 .map_err(|e| omni_breeze_tts::Error::Inference(e.to_string()))?;
-            let default_ref = load_reference::<B>(&reference, &args.model, &device, &cancel)?;
+            let default_ref = load_reference(&reference, &args.model, &device, &cancel)?;
             let raw = std::fs::read_to_string(&manifest)?;
             let mut queue: VecDeque<BatchItem> = VecDeque::new();
             let mut skipped = 0usize;
@@ -630,23 +630,11 @@ fn run<B: burn::tensor::backend::Backend>(args: Args, device: B::Device) -> Resu
 fn main() -> Result<()> {
     let args = Args::parse();
     #[cfg(feature = "metal")]
-    {
-        use burn::backend::wgpu::{Metal, WgpuDevice, graphics, init_setup};
-        let device = WgpuDevice::default();
-        let setup = init_setup::<graphics::Metal>(&device, Default::default());
-        eprintln!("{:?}", setup.adapter.get_info());
-        run::<Metal>(args, device)
-    }
+    let device = burn::tensor::Device::metal(Default::default());
     #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
-    {
-        use burn::backend::wgpu::{Wgpu, WgpuDevice, graphics, init_setup};
-        let device = WgpuDevice::default();
-        let setup = init_setup::<graphics::AutoGraphicsApi>(&device, Default::default());
-        eprintln!("{:?}", setup.adapter.get_info());
-        run::<Wgpu>(args, device)
-    }
+    let device = burn::tensor::Device::wgpu(Default::default());
     #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
-    {
-        run::<burn::backend::NdArray>(args, Default::default())
-    }
+    let device = burn::tensor::Device::flex();
+    eprintln!("{device:?}");
+    run(args, device)
 }

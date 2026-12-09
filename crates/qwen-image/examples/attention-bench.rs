@@ -10,12 +10,8 @@ fn main() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
-    use burn::{
-        backend::wgpu::{Metal, WgpuDevice},
-        tensor::{Bool, FloatDType, Tensor, TensorData, backend::Backend, f16, module},
-    };
+    use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData, f16, module};
     use std::time::Instant;
-    type B = Metal;
     // A shader/worker panic must fail the benchmark immediately; otherwise an
     // allocator can expose a previous output and produce a false parity pass.
     let panic_hook = std::panic::take_hook();
@@ -23,7 +19,7 @@ fn main() {
         panic_hook(info);
         std::process::exit(1);
     }));
-    let device = WgpuDevice::default();
+    let device = Device::metal(Default::default());
     fn sample(i: usize, salt: u32) -> f32 {
         let mut x = (i as u32).wrapping_add(salt);
         x = (x ^ (x >> 16)).wrapping_mul(0x7feb352d);
@@ -49,7 +45,7 @@ fn main() {
         let make = |heads, len, salt| {
             let stored_len = if layout == 1 { len + 2 } else { len };
             let stored_d = if layout == 3 { 130 } else { 128 };
-            let mut x = Tensor::<B, 4>::from_data(
+            let mut x = Tensor::<4>::from_data(
                 TensorData::new(
                     (0..b * heads * stored_len * stored_d)
                         .map(|i| amplitude * sample(i, salt))
@@ -73,11 +69,11 @@ fn main() {
         let q = make(h, ql, 42);
         let k = make(kh, kl, 1234);
         let v = make(kh, kl, 321);
-        let data = |x: Tensor<B, 4>| x.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+        let data = |x: Tensor<4>| x.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
         let qv = data(q.clone());
         let kv = data(k.clone());
         let vv = data(v.clone());
-        let repeat = |x: Tensor<B, 4>| {
+        let repeat = |x: Tensor<4>| {
             if h == kh {
                 x
             } else {
@@ -87,7 +83,7 @@ fn main() {
             }
         };
         let mask = if causal && (ql > 1 || offset + 1 < kl) {
-            Some(Tensor::<B, 4, Bool>::from_data(
+            Some(Tensor::<4, Bool>::from_data(
                 TensorData::new(
                     (0..ql)
                         .flat_map(|r| (0..kl).map(move |c| c > r + offset))
@@ -104,7 +100,7 @@ fn main() {
         for fast in [false, true] {
             let mut elapsed = vec![];
             for run in 0..7 {
-                B::sync(&device).unwrap();
+                device.sync().unwrap();
                 let start = Instant::now();
                 let out = if fast {
                     omni_qwen_image::kernels::try_attention(&q, &k, &v, causal, offset)
@@ -128,7 +124,7 @@ fn main() {
                         Default::default(),
                     )
                 };
-                B::sync(&device).unwrap();
+                device.sync().unwrap();
                 if run >= 2 {
                     elapsed.push(start.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -205,9 +201,9 @@ fn main() {
             "{name}: inaccurate Rust attention"
         );
     }
-    let fp32 = Tensor::<B, 4>::zeros([1, 4, 64, 128], &device);
+    let fp32 = Tensor::<4>::zeros([1, 4, 64, 128], &device);
     assert!(omni_qwen_image::kernels::try_attention(&fp32, &fp32, &fp32, false, 0).is_none());
-    let vision = Tensor::<B, 4>::zeros([1, 4, 64, 72], &device).cast(FloatDType::F16);
+    let vision = Tensor::<4>::zeros([1, 4, 64, 72], &device).cast(FloatDType::F16);
     assert!(omni_qwen_image::kernels::try_attention(&vision, &vision, &vision, false, 0).is_none());
     println!(
         "{}",

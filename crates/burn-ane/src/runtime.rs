@@ -759,34 +759,40 @@ mod resource_error_tests {
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod surface_pressure_tests {
     use crate::{Ane, AneDevice, AneOptions, AneRuntime, FallbackPolicy};
-    use burn_backend::DType;
-    use burn_tensor::{Tensor, TensorData, module};
+    use burn_backend::{
+        Backend, DType, TensorData,
+        ops::{FloatTensorOps, ModuleOps},
+        tensor::FloatTensor,
+    };
+    use burn_flex::Flex;
 
-    fn input(device: &AneDevice, value: f32) -> Tensor<Ane, 2> {
-        Tensor::from_data(
+    type TestAne = Ane<Flex>;
+    type TestDevice = AneDevice<Flex>;
+
+    fn input(device: &TestDevice, value: f32) -> FloatTensor<TestAne> {
+        TestAne::float_from_data(
             TensorData::new(vec![half::f16::from_f32(value); 64], [2, 32]),
-            (device, DType::F16),
+            device,
         )
     }
 
-    fn weight(device: &AneDevice, scale: f32) -> Tensor<Ane, 2> {
-        Tensor::from_data(
+    fn weight(device: &TestDevice, scale: f32) -> FloatTensor<TestAne> {
+        TestAne::float_from_data(
             TensorData::new(
                 (0..32 * 32)
                     .map(|i| half::f16::from_f32(if i / 32 == i % 32 { scale } else { 0. }))
                     .collect::<Vec<_>>(),
                 [32, 32],
             ),
-            (device, DType::F16),
+            device,
         )
     }
 
-    fn check(tensor: &Tensor<Ane, 2>, expected: f32) {
-        let values = tensor
-            .clone()
-            .into_data()
+    fn check(tensor: &FloatTensor<TestAne>, expected: f32) {
+        let values = pollster::block_on(TestAne::float_into_data(tensor.clone()))
+            .unwrap()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         assert!(values.iter().all(|&v| v == expected));
     }
@@ -800,7 +806,7 @@ mod surface_pressure_tests {
     }
 
     fn surface_pressure_retains_outputs(slots: usize) {
-        let device = AneDevice::new(
+        let device = TestDevice::new(
             Default::default(),
             AneOptions {
                 runtime: AneRuntime::Direct,
@@ -812,10 +818,10 @@ mod surface_pressure_tests {
         );
         let first_weight = weight(&device, 2.);
         let second_weight = weight(&device, 3.);
-        let first = module::linear(input(&device, 1.), first_weight, None);
-        <Ane as burn_backend::Backend>::sync(&device).unwrap();
-        let second = module::linear(input(&device, 2.), second_weight.clone(), None);
-        <Ane as burn_backend::Backend>::sync(&device).unwrap();
+        let first = TestAne::linear(input(&device, 1.), first_weight, None);
+        TestAne::sync(&device).unwrap();
+        let second = TestAne::linear(input(&device, 2.), second_weight.clone(), None);
+        TestAne::sync(&device).unwrap();
         let before = device.stats();
         assert_eq!(before.cached_graphs, 2);
         assert_eq!(before.loaded_direct_graphs, slots);
@@ -824,7 +830,7 @@ mod surface_pressure_tests {
         // Retaining the previous result forces a fresh output surface. The
         // other graph still owns buffers that can be released.
         super::FAIL_SURFACE_DUPLICATES.with(|n| n.set(1));
-        let third = module::linear(input(&device, 4.), second_weight.clone(), None);
+        let third = TestAne::linear(input(&device, 4.), second_weight.clone(), None);
         check(&third, 12.);
         super::FAIL_SURFACE_DUPLICATES.with(|n| assert_eq!(n.get(), 0));
         let after = device.stats();
@@ -842,7 +848,7 @@ mod surface_pressure_tests {
         assert_eq!(after.fallback_operations, 0);
         assert_eq!(after.direct_ane_graph_executions, 3);
 
-        let fourth = module::linear(input(&device, 5.), second_weight, None);
+        let fourth = TestAne::linear(input(&device, 5.), second_weight, None);
         check(&fourth, 15.);
         assert_eq!(device.stats().failure_cache_hits, 0);
         device.clear_cache();
@@ -854,7 +860,7 @@ mod surface_pressure_tests {
     #[test]
     fn persistent_surface_pressure_is_bounded_and_not_memoized() {
         for (other_graphs, retries) in [(0, 0), (10, 8)] {
-            let device = AneDevice::new(
+            let device = TestDevice::new(
                 Default::default(),
                 AneOptions {
                     runtime: AneRuntime::Direct,
@@ -867,21 +873,21 @@ mod surface_pressure_tests {
             let mut retained = Vec::new();
             for i in 0..other_graphs {
                 let scale = (10 + i) as f32;
-                let output = module::linear(input(&device, 1.), weight(&device, scale), None);
-                <Ane as burn_backend::Backend>::sync(&device).unwrap();
+                let output = TestAne::linear(input(&device, 1.), weight(&device, scale), None);
+                TestAne::sync(&device).unwrap();
                 retained.push((output, scale));
             }
             let weights = weight(&device, 3.);
-            let old = module::linear(input(&device, 2.), weights.clone(), None);
-            <Ane as burn_backend::Backend>::sync(&device).unwrap();
+            let old = TestAne::linear(input(&device, 2.), weights.clone(), None);
+            TestAne::sync(&device).unwrap();
             retained.push((old, 6.));
             let before = device.stats();
             assert_eq!(before.cached_graphs, other_graphs + 1);
             assert_eq!(before.resident_native_tensors, other_graphs + 1);
 
             super::FAIL_SURFACE_DUPLICATES.with(|n| n.set(100));
-            let _failed = module::linear(input(&device, 4.), weights, None);
-            let error = <Ane as burn_backend::Backend>::sync(&device).unwrap_err();
+            let _failed = TestAne::linear(input(&device, 4.), weights, None);
+            let error = TestAne::sync(&device).unwrap_err();
             let remaining = super::FAIL_SURFACE_DUPLICATES.with(|n| n.replace(0));
             assert!(error.to_string().contains("IOSurface allocation failed"));
             assert_eq!(100 - remaining, 1 + retries);
@@ -921,12 +927,10 @@ mod surface_pressure_tests {
 
     #[test]
     fn surface_pressure_during_compile_recovers_or_allows_a_later_ane_retry() {
-        // NdArray's fallback supports F32. Prediction lease tests above use
-        // strict FP16 so they don't require FP16 support from that backend.
         for (other_graphs, failures, retries, recovered) in
             [(0, 1, 0, false), (2, 1, 1, true), (10, 100, 8, false)]
         {
-            let device = AneDevice::new(
+            let device = TestDevice::new(
                 Default::default(),
                 AneOptions {
                     runtime: AneRuntime::Direct,
@@ -937,19 +941,18 @@ mod surface_pressure_tests {
                 },
             );
             let weights = |scale| {
-                Tensor::<Ane, 2>::from_data(
-                    TensorData::new(
-                        (0..32 * 32)
-                            .map(|i| if i / 32 == i % 32 { scale } else { 0. })
-                            .collect::<Vec<f32>>(),
-                        [32, 32],
-                    ),
-                    &device,
-                )
+                let data = TensorData::new(
+                    (0..32 * 32)
+                        .map(|i| if i / 32 == i % 32 { scale } else { 0. })
+                        .collect::<Vec<f32>>(),
+                    [32, 32],
+                );
+                assert_eq!(data.dtype(), DType::F32);
+                TestAne::float_from_data(data, &device)
             };
-            let compute = |value, weights| {
-                module::linear(
-                    Tensor::from_data(TensorData::new(vec![value; 64], [2, 32]), &device),
+            let compute = |value: f32, weights| {
+                TestAne::linear(
+                    TestAne::float_from_data(TensorData::new(vec![value; 64], [2, 32]), &device),
                     weights,
                     None,
                 )

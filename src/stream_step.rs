@@ -11,7 +11,7 @@ pub(crate) struct Advance<T> {
     pub computed: usize,
     pub results: Vec<Result<Option<T>>>,
 }
-impl<B: Backend> Session<B> {
+impl Session {
     pub(crate) fn phase(&self) -> Phase {
         if self.finished {
             Phase::Complete
@@ -96,7 +96,7 @@ impl<B: Backend> Session<B> {
         self.encoder_cache.clear();
         self.decoder_cache.clear();
     }
-    fn commit_turn(&mut self, turn: DecodeTurn<B>) -> Result<StreamEvent> {
+    fn commit_turn(&mut self, turn: DecodeTurn) -> Result<StreamEvent> {
         let final_chunk = turn.final_chunk;
         let event = self.commit_decode(turn)?;
         self.first = false;
@@ -185,7 +185,7 @@ impl<B: Backend> Session<B> {
                 .await
                 .map_err(|e| Error::Inference(format!("GPU readback: {e:?}")))?
                 .convert::<i32>()
-                .to_vec::<i32>()
+                .try_to_vec::<i32>()
                 .map_err(|e| Error::Inference(format!("invalid token readback: {e:?}")))
         }
         .await;

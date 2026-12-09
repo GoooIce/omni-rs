@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use burn::tensor::{FloatDType, Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 
 #[derive(Clone, Debug)]
 pub struct Sampling {
@@ -27,18 +27,14 @@ impl Sampler {
     /// weights match temperature/top-k categorical sampling; the random stream
     /// deliberately differs from CPU inverse-CDF sampling and PyTorch multinomial.
     #[cfg(test)]
-    pub(crate) fn sample_device<B: Backend>(&mut self, logits: Tensor<B, 3>) -> Tensor<B, 1, Int> {
-        let noise = self.prepare_noise::<B>(1, &logits.device());
+    pub(crate) fn sample_device(&mut self, logits: Tensor<3>) -> Tensor<1, Int> {
+        let noise = self.prepare_noise(1, &logits.device());
         self.sample_device_with_noise(logits, noise)
     }
 
     /// Batch the 15 uploads without changing the SplitMix64 stream or Gumbel
     /// rounding. Call after the semantic sample, once per complete depth frame.
-    pub(crate) fn prepare_noise<B: Backend>(
-        &mut self,
-        count: usize,
-        device: &B::Device,
-    ) -> Option<Tensor<B, 3>> {
+    pub(crate) fn prepare_noise(&mut self, count: usize, device: &Device) -> Option<Tensor<3>> {
         if self.options.temperature == 0.0 {
             return None;
         }
@@ -54,11 +50,11 @@ impl Sampler {
         ))
     }
 
-    pub(crate) fn sample_device_with_noise<B: Backend>(
+    pub(crate) fn sample_device_with_noise(
         &self,
-        logits: Tensor<B, 3>,
-        noise: Option<Tensor<B, 3>>,
-    ) -> Tensor<B, 1, Int> {
+        logits: Tensor<3>,
+        noise: Option<Tensor<3>>,
+    ) -> Tensor<1, Int> {
         let mut scores = logits.slice([0..1, 0..1, 0..2048]).cast(FloatDType::F32);
         if self.options.temperature == 0.0 {
             return scores.argmax(2).reshape([1]);
@@ -151,7 +147,7 @@ mod tests {
     use super::*;
     #[test]
     fn batched_noise_preserves_tokens_and_next_frame_rng() {
-        type B = burn::backend::NdArray;
+        let device = Device::flex();
         for temperature in [0.0, 0.9] {
             let options = Sampling {
                 temperature,
@@ -159,19 +155,19 @@ mod tests {
             };
             let mut single = Sampler::new(options.clone()).unwrap();
             let mut batched = Sampler::new(options).unwrap();
-            let logits = Tensor::<B, 3>::from_data(
+            let logits = Tensor::<3>::from_data(
                 TensorData::new(
                     (0..2051)
                         .map(|i| (i as f32 * 0.3).sin())
                         .collect::<Vec<_>>(),
                     [1, 1, 2051],
                 ),
-                &Default::default(),
+                &device,
             );
             for _ in 0..2 {
-                let noise = batched.prepare_noise::<B>(15, &Default::default());
+                let noise = batched.prepare_noise(15, &device);
                 for step in 0..15 {
-                    let a = single.sample_device(logits.clone()).into_scalar();
+                    let a = single.sample_device(logits.clone()).into_scalar::<i64>();
                     let b = batched
                         .sample_device_with_noise(
                             logits.clone(),
@@ -179,7 +175,7 @@ mod tests {
                                 .as_ref()
                                 .map(|x| x.clone().slice([step..step + 1, 0..1, 0..2048])),
                         )
-                        .into_scalar();
+                        .into_scalar::<i64>();
                     assert_eq!(a, b);
                 }
                 assert_eq!(single.state, batched.state);
@@ -214,26 +210,28 @@ mod tests {
     }
     #[test]
     fn device_sampling_masks_reserved_codes_and_obeys_top_k() {
-        type B = burn::backend::NdArray;
+        let device = Device::flex();
         let mut logits = vec![-50.0; 2051];
         logits[17] = 2.0;
         logits[39] = 1.0;
         logits[2048] = 100.0;
-        let tensor =
-            Tensor::<B, 3>::from_data(TensorData::new(logits, [1, 1, 2051]), &Default::default());
+        let tensor = Tensor::<3>::from_data(TensorData::new(logits, [1, 1, 2051]), &device);
         let mut sampler = Sampler::new(Sampling {
             temperature: 0.0,
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(sampler.sample_device(tensor.clone()).into_scalar(), 17);
+        assert_eq!(
+            sampler.sample_device(tensor.clone()).into_scalar::<i64>(),
+            17
+        );
         let mut sampler = Sampler::new(Sampling {
             top_k: 2,
             ..Default::default()
         })
         .unwrap();
         for _ in 0..32 {
-            let token = sampler.sample_device(tensor.clone()).into_scalar();
+            let token = sampler.sample_device(tensor.clone()).into_scalar::<i64>();
             assert!(token == 17 || token == 39);
         }
     }

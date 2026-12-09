@@ -1,6 +1,6 @@
 //! LFM3 conversation worker; the desktop harness owns admission and stopping.
 use crate::engine_harness::{Adapter, Context, Event, Lifecycle};
-use crate::gpu::{self, EagerBackend as Backend};
+use crate::gpu;
 use omni_lfm3::{
     generate::{EndReason, OmniEvent, OmniOptions, OutputMode},
     model::{Conversation, InputPart, OmniModel},
@@ -62,8 +62,8 @@ impl Event for Update {
 }
 pub type Engine = crate::engine_harness::Engine<Worker>;
 pub struct Worker {
-    model: Option<OmniModel<Backend>>,
-    conversation: Option<Conversation<Backend>>,
+    model: Option<OmniModel>,
+    conversation: Option<Conversation>,
 }
 impl Adapter for Worker {
     type Command = Command;
@@ -111,8 +111,7 @@ impl Adapter for Worker {
     }
     fn load(&mut self, path: &Path, context: &Context<Update>) -> Result<Update> {
         context.loading(0.0, "正在载入 LFM3-Omni-2B…");
-        let model =
-            OmniModel::<Backend>::load(path, gpu::default_precision(), &gpu::eager_device())?;
+        let model = OmniModel::load(path, gpu::default_precision(), &gpu::gpu_device())?;
         self.conversation = Some(Conversation::new(&model));
         self.model = Some(model);
         Ok(Update::status("ready", "LFM3-Omni-2B 已就绪"))
@@ -237,11 +236,7 @@ impl Adapter for Worker {
     }
 }
 
-fn listen(
-    model: &OmniModel<Backend>,
-    finish: Arc<AtomicBool>,
-    context: &Context<Update>,
-) -> Result<Update> {
+fn listen(model: &OmniModel, finish: Arc<AtomicBool>, context: &Context<Update>) -> Result<Update> {
     use omni_lfm3::live::LiveTranscription;
     let capture_stop = Arc::new(AtomicBool::new(false));
     let updates = crate::engine_harness::Publisher::<crate::protocol::Update>::discarding(
@@ -364,7 +359,7 @@ fn listen(
     })
 }
 fn listen_stable(
-    model: &OmniModel<Backend>,
+    model: &OmniModel,
     finish: Arc<AtomicBool>,
     context: &Context<Update>,
 ) -> Result<Update> {
@@ -473,8 +468,8 @@ fn listen_stable(
 }
 
 fn feed_live(
-    model: &OmniModel<Backend>,
-    live: &mut omni_lfm3::live::LiveTranscription<Backend>,
+    model: &OmniModel,
+    live: &mut omni_lfm3::live::LiveTranscription,
     samples: &[f32],
     is_final: bool,
     context: &Context<Update>,

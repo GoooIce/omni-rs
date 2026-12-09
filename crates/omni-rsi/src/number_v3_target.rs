@@ -7,7 +7,7 @@ use crate::{
     speech_audio_target::target_pcm,
     speech_target_format::{TARGET_SAMPLE_RATE, TargetCodeFormat},
 };
-use burn::tensor::backend::{AutodiffBackend, Backend};
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     codec::{CodecConfig, CodecEncoder},
@@ -44,8 +44,8 @@ fn check_encoding_claim(target: &SpeechTarget) -> Result<(), String> {
     Ok(())
 }
 
-fn compare_frames<B: Backend>(
-    encoder: &CodecEncoder<B>,
+fn compare_frames(
+    encoder: &CodecEncoder,
     samples: &[f32],
     expected: &[Vec<u32>],
     eos: u32,
@@ -67,11 +67,11 @@ fn compare_frames<B: Backend>(
     Ok(())
 }
 
-fn verify_target<B: Backend>(
+fn verify_target(
     root: &Path,
     partition: &str,
     target: &SpeechTarget,
-    encoder: &CodecEncoder<B>,
+    encoder: &CodecEncoder,
     format: (u32, usize),
     budget: &mut MediaBudget,
     stop: &AtomicBool,
@@ -113,12 +113,12 @@ fn test_mock_reencoding_samples(remaining: Option<usize>) -> usize {
 }
 
 /// Only real local encoding can return the codec snapshot used by training.
-pub(crate) fn verify<B: AutodiffBackend>(
+pub(crate) fn verify(
     data: &NumberAudioV3,
     root: &Path,
     model: &Path,
     protocol: &AudioProtocol,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<Option<VerifiedCodec>, String> {
     let development = data.development();
@@ -210,13 +210,10 @@ pub(crate) fn verify<B: AutodiffBackend>(
 
     cancelled(stop)?;
     let weights = Weights::from_bytes(shards).map_err(|e| e.to_string())?;
-    let encoder = CodecEncoder::<B::InnerBackend>::from_weights(
-        &weights,
-        config.clone(),
-        Precision::F32,
-        device,
-    )
-    .map_err(|e| e.to_string())?;
+    let inner_device = device.clone().without_autodiff();
+    let encoder =
+        CodecEncoder::from_weights(&weights, config.clone(), Precision::F32, &inner_device)
+            .map_err(|e| e.to_string())?;
     if encoder.sample_rate() != TARGET_SAMPLE_RATE {
         return Err("invalid codec sample rate".into());
     }
@@ -240,7 +237,6 @@ pub(crate) fn verify<B: AutodiffBackend>(
 #[cfg(all(test, unix, feature = "cpu"))]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
     use omni_lfm3::config::TextConfig;
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -262,8 +258,7 @@ mod tests {
             number_v3_fixture::repeated_target_budget_fixture,
             speech_audio_round::{AudioRoundOptions, train_v3_audio_round},
         };
-        use burn::backend::{Autodiff, NdArray};
-        type Cpu = Autodiff<NdArray<f32>>;
+        let device = Device::flex().autodiff();
         let root = repeated_target_budget_fixture(113, None, 2);
         let model = root.path().join("model");
         let wav_size = fs::metadata(root.path().join("train-target-media/answer.wav"))
@@ -288,10 +283,9 @@ mod tests {
                 resume,
             };
             test_mock_reencoding_budget(Some(wav_size * 3));
-            let error =
-                train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                    .err()
-                    .unwrap();
+            let error = train_v3_audio_round(&options, &device, &AtomicBool::new(false))
+                .err()
+                .unwrap();
             let encoded = test_mock_reencoding_budget(None);
             assert!(error.contains("media byte limit"), "{error}");
             assert_eq!(
@@ -315,10 +309,9 @@ mod tests {
             resume: false,
         };
         test_mock_reencoding_budget(Some(wav_size * 4));
-        let error =
-            train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                .err()
-                .unwrap();
+        let error = train_v3_audio_round(&options, &device, &AtomicBool::new(false))
+            .err()
+            .unwrap();
         assert_eq!(test_mock_reencoding_budget(None), 2);
         assert!(error.contains("mock cannot authorize"), "{error}");
         assert!(!state.join("number-audio-v3/audio-conditioned-v1").exists());
@@ -330,8 +323,7 @@ mod tests {
             number_v3_fixture::repeated_target_budget_fixture,
             speech_audio_round::{AudioRoundOptions, train_v3_audio_round},
         };
-        use burn::backend::{Autodiff, NdArray};
-        type Cpu = Autodiff<NdArray<f32>>;
+        let device = Device::flex().autodiff();
         let root = repeated_target_budget_fixture(113, None, 2);
         let model = root.path().join("model");
         // 113 samples at 24 kHz cost 76 at the 16 kHz budget rate. Two
@@ -357,10 +349,9 @@ mod tests {
                 resume,
             };
             test_mock_reencoding_samples(Some(76 * 3));
-            let error =
-                train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                    .err()
-                    .unwrap();
+            let error = train_v3_audio_round(&options, &device, &AtomicBool::new(false))
+                .err()
+                .unwrap();
             assert_eq!(test_mock_reencoding_samples(None), 1);
             assert!(error.contains("decoded sample limit"), "{error}");
             if resume {
@@ -387,13 +378,9 @@ mod tests {
             .unwrap();
         let weights =
             Weights::from_bytes(vec![fs::read(fixture.join("synthetic.bin")).unwrap()]).unwrap();
-        let encoder = CodecEncoder::<NdArray<f32>>::from_weights(
-            &weights,
-            config.clone(),
-            Precision::F32,
-            &Default::default(),
-        )
-        .unwrap();
+        let encoder =
+            CodecEncoder::from_weights(&weights, config.clone(), Precision::F32, &Device::flex())
+                .unwrap();
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("train-target-media")).unwrap();
         let wav = root.path().join("train-target-media/answer.wav");

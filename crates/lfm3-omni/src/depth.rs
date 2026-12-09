@@ -5,9 +5,7 @@ use crate::{
     sampling::AudioSampling,
     text::{Layer, RmsNorm, SwiGluBackup, SwiGluHostBase, norm},
 };
-use burn::tensor::{
-    FloatDType, Int, Tensor, TensorData, activation::log_softmax, backend::Backend,
-};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation::log_softmax};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{self, Embedding, Linear},
@@ -57,19 +55,19 @@ impl DepthConfig {
         Ok(())
     }
 }
-struct Codebook<B: Backend> {
-    embedding: Embedding<B>,
-    norm: RmsNorm<B>,
+struct Codebook {
+    embedding: Embedding,
+    norm: RmsNorm,
 }
 /// Scores codebooks for one speech frame, given its preceding language state.
-pub struct DepthDecoder<B: Backend> {
+pub struct DepthDecoder {
     config: DepthConfig,
     precision: Precision,
-    input: Linear<B>,
-    mask: Tensor<B, 1>,
-    layers: Vec<Layer<B>>,
-    final_norm: RmsNorm<B>,
-    codebooks: Vec<Codebook<B>>,
+    input: Linear,
+    mask: Tensor<1>,
+    layers: Vec<Layer>,
+    final_norm: RmsNorm,
+    codebooks: Vec<Codebook>,
 }
 /// Captured layer trace for `DepthDecoder` BaseRSI fitting & neuron activity counting.
 #[derive(Clone, Debug)]
@@ -84,7 +82,7 @@ pub struct DepthTraceResult {
     pub neuron_abs_sums: Vec<Vec<f64>>,
 }
 
-impl<B: Backend> DepthDecoder<B> {
+impl DepthDecoder {
     pub fn config(&self) -> &DepthConfig {
         &self.config
     }
@@ -103,10 +101,10 @@ impl<B: Backend> DepthDecoder<B> {
     pub fn codebook_size(&self) -> usize {
         self.config.codebook_size
     }
-    pub fn snapshot_weights(&self) -> Vec<SwiGluBackup<B>> {
+    pub fn snapshot_weights(&self) -> Vec<SwiGluBackup> {
         self.layers.iter().map(Layer::snapshot_swiglu).collect()
     }
-    pub fn restore_weights(&mut self, backups: &[SwiGluBackup<B>]) -> Result<()> {
+    pub fn restore_weights(&mut self, backups: &[SwiGluBackup]) -> Result<()> {
         if backups.len() != self.layers.len() {
             return Err(Error::Config(
                 "depth weight backup layer count mismatch".into(),
@@ -172,12 +170,12 @@ impl<B: Backend> DepthDecoder<B> {
     /// and/or counting SwiGLU neuron activity across all layers.
     pub fn logits_with_trace(
         &self,
-        hidden: Tensor<B, 2>,
+        hidden: Tensor<2>,
         codes: &[u32],
         masked: &[bool],
         capture_layer: Option<usize>,
         count_neurons: bool,
-        patch_layer0_delta: Option<Tensor<B, 3>>,
+        patch_layer0_delta: Option<Tensor<3>>,
     ) -> Result<DepthTraceResult> {
         let c = &self.config.depth_config;
         let n = self.config.num_codebooks;
@@ -227,19 +225,19 @@ impl<B: Backend> DepthDecoder<B> {
                     if let Some(m_t) = cap.mlpin {
                         mlpin = m_t
                             .into_data()
-                            .to_vec::<f32>()
+                            .try_to_vec::<f32>()
                             .map_err(|e| Error::Inference(format!("read depth mlpin: {e}")))?;
                     }
                     if let Some(o_t) = cap.output {
                         layer_out = o_t
                             .into_data()
-                            .to_vec::<f32>()
+                            .try_to_vec::<f32>()
                             .map_err(|e| Error::Inference(format!("read depth out: {e}")))?;
                     }
                 }
                 if count_neurons {
                     if let Some(s_t) = cap.neuron_abs_sum {
-                        let raw = s_t.into_data().to_vec::<f32>().map_err(|e| {
+                        let raw = s_t.into_data().try_to_vec::<f32>().map_err(|e| {
                             Error::Inference(format!("read depth neuron sums: {e}"))
                         })?;
                         neuron_abs_sums.push(raw.into_iter().map(f64::from).collect());
@@ -256,7 +254,7 @@ impl<B: Backend> DepthDecoder<B> {
         let logits_f32 = Tensor::cat(logits, 0)
             .cast(FloatDType::F32)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read depth trace logits: {e}")))?;
         Ok(DepthTraceResult {
             logits_f32,
@@ -271,17 +269,17 @@ impl<B: Backend> DepthDecoder<B> {
     /// returning GPU-resident layer I/O and neuron activity reductions (zero per-frame syncs).
     pub fn forward_batch_pass(
         &self,
-        hidden: &Tensor<B, 2>,
+        hidden: &Tensor<2>,
         codes: &[Vec<u32>],
         masked: &[bool],
         book_start: usize,
         capture_layer: Option<usize>,
         count_neurons: bool,
     ) -> Result<(
-        Option<Tensor<B, 2>>,
-        Option<Tensor<B, 3>>,
-        Option<Tensor<B, 3>>,
-        Vec<Tensor<B, 1>>,
+        Option<Tensor<2>>,
+        Option<Tensor<3>>,
+        Option<Tensor<3>>,
+        Vec<Tensor<1>>,
     )> {
         let c = &self.config.depth_config;
         let n = self.config.num_codebooks;
@@ -356,11 +354,7 @@ impl<B: Backend> DepthDecoder<B> {
 
     /// Run exact 3-pass MaskGIT `DepthDecoder` over a full batch of `F` frames (`[F, 2048]`) in
     /// only 3 GPU forward passes, returning stacked GPU FP32 log-probs `[F * 24, codebook_size]`.
-    pub fn eval_3pass_logp_gpu(
-        &self,
-        hidden: &Tensor<B, 2>,
-        codes: &[Vec<u32>],
-    ) -> Result<Tensor<B, 2>> {
+    pub fn eval_3pass_logp_gpu(&self, hidden: &Tensor<2>, codes: &[Vec<u32>]) -> Result<Tensor<2>> {
         let n = self.config.num_codebooks;
         let masks: [Vec<bool>; 3] = [
             vec![true; n],
@@ -381,7 +375,7 @@ impl<B: Backend> DepthDecoder<B> {
     /// `(mlpin, layer_out)` for `layer_idx` in ONE batched GPU-to-CPU copy (skipping logit heads!).
     pub fn capture_3pass_layer_io(
         &self,
-        hidden: &Tensor<B, 2>,
+        hidden: &Tensor<2>,
         codes: &[Vec<u32>],
         layer_idx: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -402,11 +396,11 @@ impl<B: Backend> DepthDecoder<B> {
         }
         let all_x = Tensor::cat(xs, 0)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read batched depth mlpin: {e}")))?;
         let all_o = Tensor::cat(os, 0)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read batched depth out: {e}")))?;
         Ok((all_x, all_o))
     }
@@ -415,7 +409,7 @@ impl<B: Backend> DepthDecoder<B> {
     /// (skipping logit heads) and return `(per_layer_sums, token_count)`.
     pub fn count_3pass_neurons_gpu(
         &self,
-        hidden: &Tensor<B, 2>,
+        hidden: &Tensor<2>,
         codes: &[Vec<u32>],
     ) -> Result<(Vec<Vec<f64>>, usize)> {
         let n = self.config.num_codebooks;
@@ -425,7 +419,7 @@ impl<B: Backend> DepthDecoder<B> {
             (0..n).map(|i| i >= n / 3).collect(),
             (0..n).map(|i| i >= (2 * n) / 3).collect(),
         ];
-        let mut accum: Vec<Option<Tensor<B, 1>>> = vec![None; self.layers.len()];
+        let mut accum: Vec<Option<Tensor<1>>> = vec![None; self.layers.len()];
         for p in 0..3 {
             let (_, _, _, neu) =
                 self.forward_batch_pass(hidden, codes, &masks[p], n, None, true)?;
@@ -441,23 +435,23 @@ impl<B: Backend> DepthDecoder<B> {
             let raw = opt
                 .expect("neuron sum tensor")
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("read batched neuron sums: {e}")))?;
             out.push(raw.into_iter().map(f64::from).collect());
         }
         Ok((out, f * n * 3))
     }
 
-    pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self> {
         let config = DepthConfig::load(directory)?;
         let weights = Weights::open(directory)?;
         Self::from_weights(&weights, config, precision, device)
     }
     pub fn from_weights(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         config: DepthConfig,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         config.validate()?;
         let c = &config.depth_config;
@@ -510,12 +504,7 @@ impl<B: Backend> DepthDecoder<B> {
         })
     }
     /// Logits `[num_codebooks, codebook_size]`. Masked slots use the learned mask embedding.
-    pub fn logits(
-        &self,
-        hidden: Tensor<B, 2>,
-        codes: &[u32],
-        masked: &[bool],
-    ) -> Result<Tensor<B, 2>> {
+    pub fn logits(&self, hidden: Tensor<2>, codes: &[u32], masked: &[bool]) -> Result<Tensor<2>> {
         let c = &self.config.depth_config;
         let n = self.config.num_codebooks;
         let h = c.hidden_size;
@@ -560,10 +549,10 @@ impl<B: Backend> DepthDecoder<B> {
     /// matching the official loss when frames mask different numbers of books.
     pub fn masked_loss(
         &self,
-        hidden: Tensor<B, 2>,
+        hidden: Tensor<2>,
         codes: &[u32],
         masked: &[bool],
-    ) -> Result<(Tensor<B, 1>, usize)> {
+    ) -> Result<(Tensor<1>, usize)> {
         let count = masked.iter().filter(|value| **value).count();
         if count == 0 {
             return Err(Error::Inference(
@@ -573,11 +562,11 @@ impl<B: Backend> DepthDecoder<B> {
         let logits = self.logits(hidden, codes, masked)?;
         let device = logits.device();
         let n = codes.len();
-        let targets = Tensor::<B, 2, Int>::from_data(
+        let targets = Tensor::<2, Int>::from_data(
             TensorData::new(codes.iter().map(|code| i64::from(*code)).collect(), [n, 1]),
             &device,
         );
-        let mask = Tensor::<B, 1>::from_data(
+        let mask = Tensor::<1>::from_data(
             TensorData::new(
                 masked
                     .iter()
@@ -594,7 +583,7 @@ impl<B: Backend> DepthDecoder<B> {
     /// Reveal codebooks in the supplied order, using greedy selection on each pass.
     pub fn greedy_frame(
         &self,
-        hidden: Tensor<B, 2>,
+        hidden: Tensor<2>,
         order: &[usize],
         schedule: &[usize],
     ) -> Result<Vec<u32>> {
@@ -604,7 +593,7 @@ impl<B: Backend> DepthDecoder<B> {
     /// As above, applying the generation repetition penalty to prior frames.
     pub fn greedy_frame_with_history(
         &self,
-        hidden: Tensor<B, 2>,
+        hidden: Tensor<2>,
         order: &[usize],
         schedule: &[usize],
         history: &[Vec<u32>],
@@ -628,7 +617,7 @@ impl<B: Backend> DepthDecoder<B> {
     /// requested for each selected codebook only when sampling is enabled.
     pub fn sample_frame_with_history(
         &self,
-        hidden: Tensor<B, 2>,
+        hidden: Tensor<2>,
         order: &[usize],
         schedule: &[usize],
         history: &[Vec<u32>],
@@ -663,7 +652,7 @@ impl<B: Backend> DepthDecoder<B> {
                 .logits(hidden.clone(), &codes, &masked)?
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("speech code logits: {e}")))?;
             for &book in &order[offset..offset + take] {
                 let row = &logits

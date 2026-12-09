@@ -1,8 +1,9 @@
 use crate::proto::{self, Message};
 use burn_backend::DType;
 use burn_ir::{
-    BaseOperationIr as Base, FloatOperationIr as Float, ModuleOperationIr as Module,
-    NumericOperationIr as Numeric, OperationIr as Op, TensorId, TensorIr, TensorStatus,
+    ActivationOperationIr as Activation, BaseOperationIr as Base, FloatOperationIr as Float,
+    ModuleOperationIr as Module, NumericOperationIr as Numeric, OperationIr as Op, TensorId,
+    TensorIr, TensorStatus,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -129,6 +130,7 @@ pub(crate) fn supported(op: &Op, direct: bool) -> bool {
                     | Numeric::MulScalar(_)
                     | Numeric::DivScalar(_)
                     | Numeric::Abs(_)
+                    | Numeric::Neg(_)
                     | Numeric::MeanDim(_)
                     | Numeric::SumDim(_)
                     | Numeric::MaxDim(_)
@@ -146,6 +148,9 @@ pub(crate) fn supported(op: &Op, direct: bool) -> bool {
                         | Float::Recip(_),
                 )
                 | Op::Float(_, Float::PowfScalar(_))
+                | Op::Activation(
+                    Activation::Relu(_) | Activation::Gelu(_) | Activation::Sigmoid(_),
+                )
                 | Op::Module(Module::Linear(_) | Module::Conv2d(_) | Module::Attention(_))
         ) || (direct && matches!(op, Op::BaseFloat(Base::Slice(_) | Base::RepeatDim(_)))))
 }
@@ -685,6 +690,42 @@ impl Plan {
                     p.message(5, linear);
                     130
                 }
+                Op::NumericFloat(_, Numeric::Neg(_)) => {
+                    let mut linear = Message::default();
+                    linear.float(1, -1.);
+                    linear.float(2, 0.);
+                    p.message(5, linear);
+                    130
+                }
+                Op::Activation(Activation::Relu(_)) => {
+                    p.message(10, Message::default());
+                    130
+                }
+                Op::Activation(Activation::Sigmoid(_)) => {
+                    p.message(40, Message::default());
+                    130
+                }
+                Op::Activation(Activation::Gelu(t)) => {
+                    let input = self.names[&t.input.id].clone();
+                    let scaled = format!("{out}_gelu_s");
+                    let erf = format!("{out}_gelu_e");
+                    let half_erf = format!("{out}_gelu_h");
+                    let mut scale_p = Message::default();
+                    let mut scale_lin = Message::default();
+                    scale_lin.float(1, std::f32::consts::FRAC_1_SQRT_2);
+                    scale_lin.float(2, 0.);
+                    scale_p.message(5, scale_lin);
+                    layer(vec![input.clone()], scaled.clone(), 130, scale_p);
+                    layer(vec![scaled], erf.clone(), 790, Message::default());
+                    let mut shift_p = Message::default();
+                    let mut shift_lin = Message::default();
+                    shift_lin.float(1, 0.5);
+                    shift_lin.float(2, 0.5);
+                    shift_p.message(5, shift_lin);
+                    layer(vec![erf], half_erf.clone(), 130, shift_p);
+                    layer(vec![input, half_erf], out, 900, Message::default());
+                    continue;
+                }
                 Op::NumericFloat(_, Numeric::LowerEqualElem(t) | Numeric::LowerElem(t)) => {
                     p.float(2, t.rhs.elem());
                     if matches!(op, Op::NumericFloat(_, Numeric::LowerElem(_))) {
@@ -814,10 +855,10 @@ impl Plan {
                     p.shape(30, &t.options.stride);
                     p.shape(40, &t.options.dilation);
                     let mut border = Message::default();
-                    for pad in t.options.padding {
+                    for (before, after) in t.options.padding {
                         let mut edge = Message::default();
-                        edge.uint(1, pad as u64);
-                        edge.uint(2, pad as u64);
+                        edge.uint(1, before as u64);
+                        edge.uint(2, after as u64);
                         border.message(10, edge);
                     }
                     let mut valid = Message::default();

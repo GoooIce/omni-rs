@@ -1,9 +1,7 @@
 //! Reference voice conditioning: Qwen3-TTS 12.5 Hz Mimi encoder and split RVQ.
 //! Loaded only for voice cloning; generation and audio playback remain streaming.
 use crate::{Error, Precision, Result, TraceTensor, config::*, transformer::*};
-use burn::tensor::{
-    Int, Tensor, TensorData, activation::elu, backend::Backend, module, ops::ConvOptions,
-};
+use burn::tensor::{Device, Int, Tensor, TensorData, activation::elu, module, ops::ConvOptions};
 use omni_r2t2::weights::{WeightSource, Weights};
 use std::{
     path::Path,
@@ -94,18 +92,18 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
         .map_err(|e| Error::Audio(e.into()))
 }
 
-struct Conv<B: Backend> {
-    weight: Tensor<B, 3>,
-    linear: Tensor<B, 2>,
-    bias: Option<Tensor<B, 1>>,
+struct Conv {
+    weight: Tensor<3>,
+    linear: Tensor<2>,
+    bias: Option<Tensor<1>>,
     stride: usize,
     replicate: bool,
     index: usize,
 }
-impl<B: Backend> Conv<B> {
+impl Conv {
     #[allow(clippy::too_many_arguments)]
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
@@ -113,9 +111,9 @@ impl<B: Backend> Conv<B> {
         stride: usize,
         replicate: bool,
         index: &mut usize,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
-        let weight: Tensor<B, 3> = w.tensor(
+        let weight: Tensor<3> = w.tensor(
             &format!("{name}.weight"),
             [output, input, kernel],
             Precision::F32,
@@ -140,7 +138,7 @@ impl<B: Backend> Conv<B> {
         *index += 1;
         Ok(result)
     }
-    fn forward(&self, x: Tensor<B, 3>, state: &mut [Option<Tensor<B, 3>>]) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, state: &mut [Option<Tensor<3>>]) -> Tensor<3> {
         let [b, c, n] = x.dims();
         let kernel = self.weight.dims()[2];
         let context = kernel - self.stride;
@@ -175,7 +173,7 @@ impl<B: Backend> Conv<B> {
         if out <= 32 || kernel == 1 {
             // Same small-convolution workaround as the decoder, including stride.
             let positions =
-                Tensor::<B, 1, Int>::arange(0..out as i64, &x.device()) * self.stride as i32;
+                Tensor::<1, Int>::arange(0..out as i64, &x.device()) * self.stride as i32;
             let columns = (0..kernel)
                 .map(|k| x.clone().select(2, positions.clone() + k as i32))
                 .collect();
@@ -195,19 +193,19 @@ impl<B: Backend> Conv<B> {
         }
     }
 }
-struct Block<B: Backend> {
-    a: Conv<B>,
-    b: Conv<B>,
-    down: Conv<B>,
+struct Block {
+    a: Conv,
+    b: Conv,
+    down: Conv,
 }
 
-struct Quantizer<B: Backend> {
-    projection: Tensor<B, 2>,
-    books: Vec<Tensor<B, 2>>,
-    norms: Vec<Tensor<B, 2>>,
+struct Quantizer {
+    projection: Tensor<2>,
+    books: Vec<Tensor<2>>,
+    norms: Vec<Tensor<2>>,
 }
-impl<B: Backend> Quantizer<B> {
-    fn load(w: &impl WeightSource<B>, name: &str, count: usize, d: &B::Device) -> Result<Self> {
+impl Quantizer {
+    fn load(w: &impl WeightSource, name: &str, count: usize, d: &Device) -> Result<Self> {
         let projection = w
             .tensor(
                 &format!("{name}.input_proj.weight"),
@@ -221,13 +219,13 @@ impl<B: Backend> Quantizer<B> {
         let mut norms = Vec::new();
         for i in 0..count {
             let base = format!("{name}.layers.{i}.codebook");
-            let sum: Tensor<B, 2> = w.tensor(
+            let sum: Tensor<2> = w.tensor(
                 &format!("{base}.embed_sum"),
                 [CODEBOOK_SIZE, 256],
                 Precision::F32,
                 d,
             )?;
-            let usage: Tensor<B, 1> = w.tensor(
+            let usage: Tensor<1> = w.tensor(
                 &format!("{base}.cluster_usage"),
                 [CODEBOOK_SIZE],
                 Precision::F32,
@@ -243,7 +241,7 @@ impl<B: Backend> Quantizer<B> {
             norms,
         })
     }
-    fn encode(&self, x: Tensor<B, 2>, cancel: &AtomicBool) -> Option<Vec<Tensor<B, 2, Int>>> {
+    fn encode(&self, x: Tensor<2>, cancel: &AtomicBool) -> Option<Vec<Tensor<2, Int>>> {
         let mut residual = module::linear(x, self.projection.clone(), None);
         let mut codes = Vec::new();
         for (book, norm) in self.books.iter().zip(&self.norms) {
@@ -265,19 +263,19 @@ pub struct ReferenceEncoding {
     pub tensors: Vec<TraceTensor>,
 }
 
-pub struct ReferenceEncoder<B: Backend> {
-    first: Conv<B>,
-    blocks: Vec<Block<B>>,
-    last: Conv<B>,
-    transformer: Transformer<B>,
-    downsample: Conv<B>,
-    semantic: Quantizer<B>,
-    acoustic: Quantizer<B>,
+pub struct ReferenceEncoder {
+    first: Conv,
+    blocks: Vec<Block>,
+    last: Conv,
+    transformer: Transformer,
+    downsample: Conv,
+    semantic: Quantizer,
+    acoustic: Quantizer,
     conv_count: usize,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> ReferenceEncoder<B> {
-    pub fn load(directory: &Path, device: &B::Device) -> Result<Self> {
+impl ReferenceEncoder {
+    pub fn load(directory: &Path, device: &Device) -> Result<Self> {
         Self::load_cancellable(
             directory,
             device,
@@ -286,7 +284,7 @@ impl<B: Backend> ReferenceEncoder<B> {
     }
     pub fn load_cancellable(
         directory: &Path,
-        device: &B::Device,
+        device: &Device,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Self> {
         use omni_r2t2::loading::{CancellableWeights, check};
@@ -415,7 +413,7 @@ impl<B: Backend> ReferenceEncoder<B> {
         let mut state = (0..self.conv_count).map(|_| None).collect::<Vec<_>>();
         let mut cache = self.transformer.cache();
         let mut codes = Vec::new();
-        let mut stages: [Vec<Tensor<B, 3>>; 3] = std::array::from_fn(|_| Vec::new());
+        let mut stages: [Vec<Tensor<3>>; 3] = std::array::from_fn(|_| Vec::new());
         for (i, chunk) in pcm.chunks(CHUNK_SAMPLES).enumerate() {
             if cancel.load(Ordering::Acquire) {
                 return Ok(None);
@@ -465,7 +463,7 @@ impl<B: Backend> ReferenceEncoder<B> {
             let values = pollster::block_on(Tensor::cat(quantized, 1).into_data_async())
                 .map_err(|e| Error::Inference(e.to_string()))?
                 .convert::<i32>()
-                .to_vec::<i32>()
+                .try_to_vec::<i32>()
                 .map_err(|e| Error::Inference(e.to_string()))?;
             codes.extend(
                 values
@@ -489,7 +487,7 @@ impl<B: Backend> ReferenceEncoder<B> {
                 let shape = x.dims().to_vec();
                 let data = pollster::block_on(x.into_data_async())
                     .map_err(|e| Error::Inference(e.to_string()))?
-                    .to_vec::<f32>()
+                    .try_to_vec::<f32>()
                     .map_err(|e| Error::Inference(e.to_string()))?;
                 tensors.push((name.into(), shape, data));
             }
@@ -502,7 +500,6 @@ impl<B: Backend> ReferenceEncoder<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    type Cpu = burn::backend::NdArray;
 
     #[test]
     fn causal_strides_and_final_padding_match_direct_convolution() {
@@ -519,9 +516,9 @@ mod tests {
             let weights: Vec<f32> = (0..kernel)
                 .map(|i| (i as f32 - 2.0) / kernel as f32)
                 .collect();
-            let d = Default::default();
+            let d = Device::flex();
             let weight =
-                Tensor::<Cpu, 3>::from_data(TensorData::new(weights.clone(), [1, 1, kernel]), &d);
+                Tensor::<3>::from_data(TensorData::new(weights.clone(), [1, 1, kernel]), &d);
             let conv = Conv {
                 linear: weight.clone().reshape([1, kernel]).transpose(),
                 weight,
@@ -559,7 +556,7 @@ mod tests {
                     actual.extend(
                         conv.forward(x, &mut state)
                             .into_data()
-                            .to_vec::<f32>()
+                            .try_to_vec::<f32>()
                             .unwrap(),
                     );
                 }

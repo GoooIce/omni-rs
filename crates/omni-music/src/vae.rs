@@ -4,9 +4,7 @@ use crate::{
     ops::{self, Load},
 };
 use burn::tensor::{
-    Tensor,
-    backend::Backend,
-    module,
+    Device, Tensor, module,
     ops::{ConvOptions, ConvTransposeOptions},
 };
 use omni_r2t2::weights::Weights;
@@ -33,18 +31,18 @@ struct Config {
     decode_core_frames: usize,
     decode_halo_frames: usize,
 }
-struct Conv<B: Backend> {
-    w: Tensor<B, 3>,
-    b: Option<Tensor<B, 1>>,
+struct Conv {
+    w: Tensor<3>,
+    b: Option<Tensor<1>>,
     stride: usize,
     padding: usize,
     dilation: usize,
     transpose: bool,
 }
-impl<B: Backend> Conv<B> {
+impl Conv {
     #[allow(clippy::too_many_arguments)]
     fn load(
-        l: &Load<B>,
+        l: &Load,
         name: &str,
         input: usize,
         output: usize,
@@ -76,7 +74,7 @@ impl<B: Backend> Conv<B> {
             transpose,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         if self.transpose {
             module::conv_transpose1d(
                 x,
@@ -101,12 +99,12 @@ impl<B: Backend> Conv<B> {
         }
     }
 }
-struct Snake<B: Backend> {
-    alpha: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
+struct Snake {
+    alpha: Tensor<3>,
+    beta: Tensor<3>,
 }
-impl<B: Backend> Snake<B> {
-    fn load(l: &Load<B>, name: &str, width: usize) -> Result<Self> {
+impl Snake {
+    fn load(l: &Load, name: &str, width: usize) -> Result<Self> {
         Ok(Self {
             alpha: l
                 .fp32(&format!("{name}.alpha"), [width])?
@@ -118,18 +116,18 @@ impl<B: Backend> Snake<B> {
                 .reshape([1, width, 1]),
         })
     }
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         x.clone() + (x * self.alpha.clone()).sin().square() / (self.beta.clone() + 1e-9)
     }
 }
-struct Residual<B: Backend> {
-    first: Snake<B>,
-    conv: Conv<B>,
-    second: Snake<B>,
-    out: Conv<B>,
+struct Residual {
+    first: Snake,
+    conv: Conv,
+    second: Snake,
+    out: Conv,
 }
-impl<B: Backend> Residual<B> {
-    fn load(l: &Load<B>, base: &str, width: usize, dilation: usize) -> Result<Self> {
+impl Residual {
+    fn load(l: &Load, base: &str, width: usize, dilation: usize) -> Result<Self> {
         Ok(Self {
             first: Snake::load(l, &format!("{base}.layers.0"), width)?,
             conv: Conv::load(
@@ -159,7 +157,7 @@ impl<B: Backend> Residual<B> {
             )?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         x.clone()
             + self.out.forward(
                 self.second
@@ -167,23 +165,23 @@ impl<B: Backend> Residual<B> {
             )
     }
 }
-struct Block<B: Backend> {
-    snake: Snake<B>,
-    up: Conv<B>,
-    residual: Vec<Residual<B>>,
+struct Block {
+    snake: Snake,
+    up: Conv,
+    residual: Vec<Residual>,
 }
-pub struct Decoder<B: Backend> {
-    input: Conv<B>,
-    blocks: Vec<Block<B>>,
-    snake: Snake<B>,
-    output: Conv<B>,
+pub struct Decoder {
+    input: Conv,
+    blocks: Vec<Block>,
+    snake: Snake,
+    output: Conv,
     config: Config,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Decoder<B> {
+impl Decoder {
     pub fn load(
         path: &Path,
-        d: &B::Device,
+        d: &Device,
         stop: &AtomicBool,
         progress: impl Fn(Progress),
     ) -> Result<Self> {
@@ -205,7 +203,7 @@ impl<B: Backend> Decoder<B> {
             return Err(invalid("unsupported YuE2 listening VAE configuration"));
         }
         let w = Weights::open(path)?;
-        let l = Load::<B> {
+        let l = Load {
             w: &w,
             p: Precision::F32,
             d,
@@ -282,7 +280,7 @@ impl<B: Backend> Decoder<B> {
             device: d.clone(),
         })
     }
-    fn decode(&self, z: Tensor<B, 3>, stop: &AtomicBool) -> Result<Tensor<B, 3>> {
+    fn decode(&self, z: Tensor<3>, stop: &AtomicBool) -> Result<Tensor<3>> {
         let mut x = self.input.forward(z);
         for block in &self.blocks {
             check_cancel(stop)?;
@@ -290,7 +288,7 @@ impl<B: Backend> Decoder<B> {
             for residual in &block.residual {
                 x = residual.forward(x);
             }
-            B::sync(&self.device).map_err(|e| invalid(e.to_string()))?;
+            self.device.sync().map_err(|e| invalid(e.to_string()))?;
         }
         let x = self.output.forward(self.snake.forward(x));
         Ok(if self.config.decoder_config.final_tanh {

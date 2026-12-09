@@ -1,7 +1,4 @@
-use burn::{
-    backend::NdArray,
-    tensor::{Tensor, TensorData},
-};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{
     DepthInplacePatch, DepthLayerPatch, LoopCdRef, LoopRuntimeOptions, Precision, ReKeyBankHost,
     ReKeyConfig, ReKeyStepHost, TextModel,
@@ -12,8 +9,6 @@ use omni_lfm3::{
 use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::{fs, path::PathBuf};
-
-type Cpu = NdArray<f32>;
 
 fn text_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text")
@@ -27,14 +22,14 @@ fn depth_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/depth_decoder")
 }
 
-fn load_looped_text() -> TextModel<Cpu> {
+fn load_looped_text() -> TextModel {
     let config = Config::load(&text_fixture()).unwrap();
     let weights = Weights::open_file(&text_fixture().join("synthetic.bin")).unwrap();
     let mut model = TextModel::from_weights(
         &weights,
         config.text_config,
         Precision::F32,
-        &Default::default(),
+        &Device::flex(),
     )
     .unwrap();
     model
@@ -51,7 +46,7 @@ fn load_looped_text() -> TextModel<Cpu> {
     model
 }
 
-fn make_synthetic_rekey(model: &TextModel<Cpu>, gamma: f32) -> ReKeyBankHost {
+fn make_synthetic_rekey(model: &TextModel, gamma: f32) -> ReKeyBankHost {
     let steps = model.unrolled_steps();
     let cfg = model.text_config();
     let lc = model.loop_adapter_config().unwrap();
@@ -117,7 +112,7 @@ fn rekey_roundtrip_sha_tamper_zero_gamma_and_chunk_parity() {
     let base_logits = {
         let mut cache = model.new_cache();
         let h = model.forward(&ids, &mut cache).unwrap();
-        model.logits(h).into_data().to_vec::<f32>().unwrap()
+        model.logits(h).into_data().try_to_vec::<f32>().unwrap()
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -143,7 +138,7 @@ fn rekey_roundtrip_sha_tamper_zero_gamma_and_chunk_parity() {
     let zero_logits = {
         let mut cache = model.new_cache();
         let h = model.forward(&ids, &mut cache).unwrap();
-        model.logits(h).into_data().to_vec::<f32>().unwrap()
+        model.logits(h).into_data().try_to_vec::<f32>().unwrap()
     };
     let zero_diff = base_logits
         .iter()
@@ -157,7 +152,7 @@ fn rekey_roundtrip_sha_tamper_zero_gamma_and_chunk_parity() {
     let full_logits = {
         let mut cache = model.new_cache();
         let h = model.forward(&ids, &mut cache).unwrap();
-        model.logits(h).into_data().to_vec::<f32>().unwrap()
+        model.logits(h).into_data().try_to_vec::<f32>().unwrap()
     };
     let delta_vs_base = base_logits
         .iter()
@@ -170,7 +165,7 @@ fn rekey_roundtrip_sha_tamper_zero_gamma_and_chunk_parity() {
     let mut chunk_logits = Vec::new();
     for seg in [&ids[0..2], &ids[2..4], &ids[4..6]] {
         let h = model.forward(seg, &mut chunk_cache).unwrap();
-        chunk_logits.extend(model.logits(h).into_data().to_vec::<f32>().unwrap());
+        chunk_logits.extend(model.logits(h).into_data().try_to_vec::<f32>().unwrap());
     }
     let chunk_diff = full_logits
         .iter()
@@ -253,12 +248,12 @@ fn depth_inplace_patch_roundtrip_apply_and_restore() {
         serde_json::from_slice(&fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let config = DepthConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
+    let device = Device::flex();
     let mut decoder =
-        DepthDecoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+        DepthDecoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let hidden = Tensor::from_data(
         TensorData::new(reference.hidden.clone(), [1, reference.hidden.len()]),
-        &Default::default(),
+        &device,
     );
 
     let base_trace = decoder
@@ -318,7 +313,7 @@ fn depth_inplace_patch_roundtrip_apply_and_restore() {
         .logits(hidden.clone(), &reference.codes, &reference.masked)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let diff_patched = base_trace
         .logits_f32
@@ -336,7 +331,7 @@ fn depth_inplace_patch_roundtrip_apply_and_restore() {
         .logits(hidden, &reference.codes, &reference.masked)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let diff_restored = base_trace
         .logits_f32

@@ -1,6 +1,5 @@
 #![cfg(feature = "cpu")]
 
-use burn::backend::NdArray;
 use omni_lfm3::{Precision, speech_inbox::SpeechInbox};
 use omni_rsi::{
     idle::IdlePolicy,
@@ -57,12 +56,12 @@ fn real_recording_passes_native_admission() {
         temporary.path(),
         &data,
         || {
-            LocalVerifier::<NdArray<f32>>::new(
+            LocalVerifier::new(
                 &model,
                 &asr,
                 &binary,
                 Precision::F32,
-                &Default::default(),
+                &burn::tensor::Device::flex(),
             )
         },
         &stop,

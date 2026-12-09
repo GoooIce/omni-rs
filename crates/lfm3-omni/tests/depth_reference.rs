@@ -1,7 +1,4 @@
-use burn::{
-    backend::NdArray,
-    tensor::{Tensor, TensorData},
-};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{
     Precision,
     depth::{DepthConfig, DepthDecoder},
@@ -11,7 +8,6 @@ use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::path::PathBuf;
 
-type Cpu = NdArray<f32>;
 #[derive(Deserialize)]
 struct Reference {
     hidden: Vec<f32>,
@@ -31,14 +27,10 @@ fn maskgit_sampling_uses_official_warpers_in_reveal_order() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let config = DepthConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let decoder =
-        DepthDecoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+    let device = Device::flex();
+    let decoder = DepthDecoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let width = reference.hidden.len();
-    let hidden = Tensor::from_data(
-        TensorData::new(reference.hidden, [1, width]),
-        &Default::default(),
-    );
+    let hidden = Tensor::from_data(TensorData::new(reference.hidden, [1, width]), &device);
     let mut draws = reference.sample_draws.into_iter();
     let actual = decoder
         .sample_frame_with_history(
@@ -80,19 +72,15 @@ fn speech_codebook_logits_match_official_bidirectional_depth_decoder() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let config = DepthConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let decoder =
-        DepthDecoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+    let device = Device::flex();
+    let decoder = DepthDecoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let width = reference.hidden.len();
-    let hidden = Tensor::from_data(
-        TensorData::new(reference.hidden, [1, width]),
-        &Default::default(),
-    );
+    let hidden = Tensor::from_data(TensorData::new(reference.hidden, [1, width]), &device);
     let actual = decoder
         .logits(hidden, &reference.codes, &reference.masked)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let expected: Vec<_> = reference.logits.into_iter().flatten().collect();
     assert_eq!(actual.len(), expected.len());
@@ -114,14 +102,10 @@ fn maskgit_codebook_reveal_matches_official_greedy_frame() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let config = DepthConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let decoder =
-        DepthDecoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+    let device = Device::flex();
+    let decoder = DepthDecoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let width = reference.hidden.len();
-    let hidden = Tensor::from_data(
-        TensorData::new(reference.hidden, [1, width]),
-        &Default::default(),
-    );
+    let hidden = Tensor::from_data(TensorData::new(reference.hidden, [1, width]), &device);
     let actual = decoder
         .greedy_frame(hidden, &[2, 0, 3, 1], &[2, 2])
         .unwrap();

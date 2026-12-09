@@ -2,23 +2,21 @@
 //! Causal convolution history and the 72-frame attention window are bounded.
 use crate::{Error, Precision, Result, config::*, ops::*, transformer::*};
 use burn::tensor::{
-    FloatDType, Int, Tensor, TensorData,
-    backend::Backend,
-    module,
+    Device, FloatDType, Int, Tensor, TensorData, module,
     ops::{ConvOptions, ConvTransposeOptions},
 };
 use omni_r2t2::weights::{WeightSource, Weights};
 use std::path::Path;
 
-pub struct CodecState<B: Backend> {
-    conv: Vec<Option<Tensor<B, 3>>>,
-    transformer: TransformerCache<B>,
+pub struct CodecState {
+    conv: Vec<Option<Tensor<3>>>,
+    transformer: TransformerCache,
 }
 
-struct Conv<B: Backend> {
-    weight: Tensor<B, 3>,
-    linear_weight: Option<Tensor<B, 2>>,
-    bias: Option<Tensor<B, 1>>,
+struct Conv {
+    weight: Tensor<3>,
+    linear_weight: Option<Tensor<2>>,
+    bias: Option<Tensor<1>>,
     kernel: usize,
     dilation: usize,
     groups: usize,
@@ -26,10 +24,10 @@ struct Conv<B: Backend> {
     transpose: bool,
     index: usize,
 }
-impl<B: Backend> Conv<B> {
+impl Conv {
     #[allow(clippy::too_many_arguments)]
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
@@ -40,7 +38,7 @@ impl<B: Backend> Conv<B> {
         transpose: bool,
         bias: bool,
         next: &mut usize,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let shape = if transpose {
             [input, output / groups, kernel]
@@ -49,7 +47,7 @@ impl<B: Backend> Conv<B> {
         };
         let index = *next;
         *next += 1;
-        let weight: Tensor<B, 3> = w.tensor(&format!("{name}.weight"), shape, Precision::F32, d)?;
+        let weight: Tensor<3> = w.tensor(&format!("{name}.weight"), shape, Precision::F32, d)?;
         let linear_weight = if !transpose && groups == 1 {
             Some(
                 weight
@@ -77,7 +75,7 @@ impl<B: Backend> Conv<B> {
             index,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, state: &mut CodecState<B>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, state: &mut CodecState) -> Tensor<3> {
         let [b, c, n] = x.dims();
         let context = if self.transpose {
             (self.kernel - 1) / self.stride
@@ -135,12 +133,12 @@ impl<B: Backend> Conv<B> {
     }
 }
 
-struct Snake<B: Backend> {
-    alpha: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
+struct Snake {
+    alpha: Tensor<3>,
+    beta: Tensor<3>,
 }
-impl<B: Backend> Snake<B> {
-    fn load(w: &impl WeightSource<B>, name: &str, c: usize, d: &B::Device) -> Result<Self> {
+impl Snake {
+    fn load(w: &impl WeightSource, name: &str, c: usize, d: &Device) -> Result<Self> {
         Ok(Self {
             alpha: w
                 .tensor(&format!("{name}.alpha"), [c], Precision::F32, d)?
@@ -154,25 +152,25 @@ impl<B: Backend> Snake<B> {
                 .reshape([1, c, 1]),
         })
     }
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         x.clone() + (x * self.alpha.clone()).sin().square() * self.beta.clone()
     }
 }
 
-struct ConvNext<B: Backend> {
-    dw: Conv<B>,
-    norm: Norm<B>,
-    up: Linear<B>,
-    down: Linear<B>,
-    gamma: Tensor<B, 1>,
+struct ConvNext {
+    dw: Conv,
+    norm: Norm,
+    up: Linear,
+    down: Linear,
+    gamma: Tensor<1>,
 }
-impl<B: Backend> ConvNext<B> {
+impl ConvNext {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         base: &str,
         c: usize,
         next: &mut usize,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             dw: Conv::load(
@@ -211,7 +209,7 @@ impl<B: Backend> ConvNext<B> {
             gamma: w.tensor(&format!("{base}.gamma"), [c], Precision::F32, d)?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, state: &mut CodecState<B>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, state: &mut CodecState) -> Tensor<3> {
         let y = self.dw.forward(x.clone(), state).swap_dims(1, 2);
         let y = self.norm.forward(y);
         let y = self.down.forward(gelu(self.up.forward(y), false))
@@ -220,20 +218,20 @@ impl<B: Backend> ConvNext<B> {
     }
 }
 
-struct ResidualUnit<B: Backend> {
-    act1: Snake<B>,
-    conv1: Conv<B>,
-    act2: Snake<B>,
-    conv2: Conv<B>,
+struct ResidualUnit {
+    act1: Snake,
+    conv1: Conv,
+    act2: Snake,
+    conv2: Conv,
 }
-impl<B: Backend> ResidualUnit<B> {
+impl ResidualUnit {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         base: &str,
         c: usize,
         dilation: usize,
         next: &mut usize,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             act1: Snake::load(w, &format!("{base}.act1"), c, d)?,
@@ -268,25 +266,25 @@ impl<B: Backend> ResidualUnit<B> {
             )?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, s: &mut CodecState<B>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, s: &mut CodecState) -> Tensor<3> {
         let y = self.conv1.forward(self.act1.forward(x.clone()), s);
         residual(x, self.conv2.forward(self.act2.forward(y), s))
     }
 }
 
-struct DecoderBlock<B: Backend> {
-    act: Snake<B>,
-    up: Conv<B>,
-    residuals: Vec<ResidualUnit<B>>,
+struct DecoderBlock {
+    act: Snake,
+    up: Conv,
+    residuals: Vec<ResidualUnit>,
 }
-impl<B: Backend> DecoderBlock<B> {
+impl DecoderBlock {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         base: &str,
         input: usize,
         stride: usize,
         next: &mut usize,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let mut residuals = Vec::new();
         for (i, dilation) in [1, 3, 9].into_iter().enumerate() {
@@ -318,7 +316,7 @@ impl<B: Backend> DecoderBlock<B> {
             residuals,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, s: &mut CodecState<B>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, s: &mut CodecState) -> Tensor<3> {
         let mut x = self.up.forward(self.act.forward(x), s);
         for r in &self.residuals {
             x = r.forward(x, s);
@@ -327,29 +325,29 @@ impl<B: Backend> DecoderBlock<B> {
     }
 }
 
-pub struct Codec<B: Backend> {
-    codebooks: Vec<Tensor<B, 2>>,
-    semantic_projection: Tensor<B, 2>,
-    acoustic_projection: Tensor<B, 2>,
-    pre_conv: Conv<B>,
-    input: Linear<B>,
-    transformer: Transformer<B>,
-    output: Linear<B>,
-    upsample: Vec<(Conv<B>, ConvNext<B>)>,
-    initial: Conv<B>,
-    decoder: Vec<DecoderBlock<B>>,
-    act: Snake<B>,
-    last: Conv<B>,
+pub struct Codec {
+    codebooks: Vec<Tensor<2>>,
+    semantic_projection: Tensor<2>,
+    acoustic_projection: Tensor<2>,
+    pre_conv: Conv,
+    input: Linear,
+    transformer: Transformer,
+    output: Linear,
+    upsample: Vec<(Conv, ConvNext)>,
+    initial: Conv,
+    decoder: Vec<DecoderBlock>,
+    act: Snake,
+    last: Conv,
     conv_count: usize,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Codec<B> {
-    pub fn load(directory: &Path, d: &B::Device) -> Result<Self> {
+impl Codec {
+    pub fn load(directory: &Path, d: &Device) -> Result<Self> {
         Self::load_cancellable(directory, d, &std::sync::atomic::AtomicBool::new(false))
     }
     pub fn load_cancellable(
         directory: &Path,
-        d: &B::Device,
+        d: &Device,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Self> {
         use omni_r2t2::loading::{CancellableWeights, check};
@@ -391,7 +389,7 @@ impl<B: Backend> Codec<B> {
                 .reshape([CODEBOOK_SIZE, 1]);
             codebooks.push(sum / usage);
         }
-        let projection = |part: &str| -> Result<Tensor<B, 2>> {
+        let projection = |part: &str| -> Result<Tensor<2>> {
             Ok(w.tensor(
                 &format!("decoder.quantizer.rvq_{part}.output_proj.weight"),
                 [512, 256, 1],
@@ -520,13 +518,13 @@ impl<B: Backend> Codec<B> {
             device: d.clone(),
         })
     }
-    pub fn state(&self) -> CodecState<B> {
+    pub fn state(&self) -> CodecState {
         CodecState {
             conv: (0..self.conv_count).map(|_| None).collect(),
             transformer: self.transformer.cache(),
         }
     }
-    pub fn quantize(&self, codes: &[[u32; CODEBOOKS]]) -> Result<Tensor<B, 3>> {
+    pub fn quantize(&self, codes: &[[u32; CODEBOOKS]]) -> Result<Tensor<3>> {
         if codes.is_empty() || codes.iter().flatten().any(|&x| x as usize >= CODEBOOK_SIZE) {
             return Err(Error::Inference(
                 "codec requires nonempty frames with IDs in 0..2048".into(),
@@ -539,7 +537,7 @@ impl<B: Backend> Codec<B> {
         )))
     }
     // IDs come from the validated sampler: reserved tokens/EOS never enter RVQ.
-    fn lookup_tokens(&self, codes: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+    fn lookup_tokens(&self, codes: Tensor<2, Int>) -> Tensor<3> {
         let [frames, books] = codes.dims();
         assert!(frames > 0 && books == CODEBOOKS);
         let embed = |i: usize| {
@@ -560,16 +558,16 @@ impl<B: Backend> Codec<B> {
     pub fn decode_tensor(
         &self,
         codes: &[[u32; CODEBOOKS]],
-        state: &mut CodecState<B>,
-    ) -> Result<Tensor<B, 3>> {
+        state: &mut CodecState,
+    ) -> Result<Tensor<3>> {
         let x = self.quantize(codes)?;
         Ok(self.decode_embeddings(x, state))
     }
-    fn decode_embeddings(&self, x: Tensor<B, 3>, state: &mut CodecState<B>) -> Tensor<B, 3> {
+    fn decode_embeddings(&self, x: Tensor<3>, state: &mut CodecState) -> Tensor<3> {
         // Streaming decoder chunks repeatedly alternate convolution, Snake and
         // transposed convolution. Measured boundary costs exceed ANE compute
         // savings; keep this whole dependent phase on the existing Metal path.
-        let _routing = crate::routing::metal_phase::<B>(&self.device);
+        let _routing = crate::routing::metal_phase(&self.device);
         let x = self
             .input
             .forward(self.pre_conv.forward(x, state).swap_dims(1, 2));
@@ -591,24 +589,20 @@ impl<B: Backend> Codec<B> {
     }
     pub(crate) fn decode_device(
         &self,
-        codes: Tensor<B, 2, Int>,
-        state: &mut CodecState<B>,
+        codes: Tensor<2, Int>,
+        state: &mut CodecState,
     ) -> Result<Vec<f32>> {
         let output = self.decode_embeddings(self.lookup_tokens(codes), state);
         Self::read_audio(output)
     }
-    pub fn decode(
-        &self,
-        codes: &[[u32; CODEBOOKS]],
-        state: &mut CodecState<B>,
-    ) -> Result<Vec<f32>> {
+    pub fn decode(&self, codes: &[[u32; CODEBOOKS]], state: &mut CodecState) -> Result<Vec<f32>> {
         Self::read_audio(self.decode_tensor(codes, state)?)
     }
-    fn read_audio(output: Tensor<B, 3>) -> Result<Vec<f32>> {
+    fn read_audio(output: Tensor<3>) -> Result<Vec<f32>> {
         let output = output.cast(FloatDType::F32);
         let data = pollster::block_on(output.into_data_async())
             .map_err(|e| Error::Inference(e.to_string()))?;
-        data.to_vec::<f32>()
+        data.try_to_vec::<f32>()
             .map_err(|e| Error::Inference(e.to_string()))
     }
 }
@@ -616,15 +610,14 @@ impl<B: Backend> Codec<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    type B = burn::backend::NdArray;
 
     #[test]
     fn causal_convolutions_match_whole_sequence_at_uneven_boundaries() {
-        let device = Default::default();
+        let device = Device::flex();
         for (transpose, kernel, dilation, stride) in
             [(false, 7, 3, 1), (true, 8, 1, 4), (true, 2, 1, 2)]
         {
-            let weight: Tensor<B, 3> = Tensor::from_data(
+            let weight: Tensor<3> = Tensor::from_data(
                 TensorData::new(
                     (0..2 * 3 * kernel)
                         .map(|i| (i as f32 * 0.31).sin() * 0.1)
@@ -637,8 +630,8 @@ mod tests {
                 ),
                 &device,
             );
-            let bias = Tensor::<B, 1>::from_data([0.1, -0.2, 0.3], &device);
-            let x = Tensor::<B, 3>::from_data(
+            let bias = Tensor::<1>::from_data([0.1, -0.2, 0.3], &device);
+            let x = Tensor::<3>::from_data(
                 TensorData::new(
                     (0..2 * 17)
                         .map(|i| (i as f32 * 0.14).cos())
@@ -705,8 +698,8 @@ mod tests {
                 offset += len;
             }
             let stream = Tensor::cat(chunks, 2);
-            let a = full.into_data().to_vec::<f32>().unwrap();
-            let b = stream.into_data().to_vec::<f32>().unwrap();
+            let a = full.into_data().try_to_vec::<f32>().unwrap();
+            let b = stream.into_data().try_to_vec::<f32>().unwrap();
             assert_eq!(a.len(), b.len());
             assert!(
                 a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5),

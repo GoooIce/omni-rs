@@ -1,4 +1,4 @@
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData};
 use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(feature = "microphone")]
 use omni_r2t2::input::AudioSource;
@@ -220,22 +220,21 @@ fn main() -> AnyResult<()> {
         DeviceKind::Ane => {
             #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "ane"))]
             {
-                use burn::backend::{Ane, AneDevice, AneOptions, FallbackPolicy};
-                #[cfg(feature = "metal")]
-                type Fallback = burn::backend::Metal;
-                #[cfg(not(feature = "metal"))]
-                type Fallback = burn::backend::NdArray;
+                use burn::backend::{
+                    AneDevice, AneOptions, AneRuntime, CubeDevice, FallbackPolicy, WgpuBackend,
+                    WgpuDevice,
+                };
                 let cache_dir = args.ane_cache_dir.clone().or_else(|| {
                     std::env::var_os("HOME")
                         .map(|p| PathBuf::from(p).join("Library/Caches/burn-ane"))
                 });
-                let device = AneDevice::<Fallback>::new(
-                    Default::default(),
+                let ane_device = AneDevice::new(
+                    CubeDevice::Wgpu(WgpuDevice::default().on(WgpuBackend::Metal)),
                     AneOptions {
                         runtime: if args.ane_runtime == "direct" {
-                            burn::backend::AneRuntime::Direct
+                            AneRuntime::Direct
                         } else {
-                            burn::backend::AneRuntime::CoreMl
+                            AneRuntime::CoreMl
                         },
                         cache_dir,
                         max_cached_bytes: args.ane_graph_cache_mib.saturating_mul(1024 * 1024),
@@ -262,36 +261,22 @@ fn main() -> AnyResult<()> {
                         ..Default::default()
                     },
                 );
-                #[cfg(feature = "metal")]
-                {
-                    use burn::backend::wgpu::{graphics, init_setup};
-                    init_setup::<graphics::Metal>(device.fallback_device(), Default::default());
-                }
-                #[cfg(not(feature = "metal"))]
-                let precision = {
-                    if precision != Precision::F32 {
-                        eprintln!(
-                            "ANE with NdArray fallback stores tensors in FP32; ANE computation uses FP16."
-                        );
-                    }
-                    Precision::F32
-                };
+                let device = Device::new(ane_device.clone());
                 eprintln!(
                     "Burn ANE backend (experimental; unsupported subgraphs use the configured Burn fallback)"
                 );
                 let observe = |phase: &str| {
                     eprintln!(
                         "ANE phase {phase}: {}",
-                        serde_json::to_string(&device.stats()).unwrap()
+                        serde_json::to_string(&ane_device.stats()).unwrap()
                     );
                 };
-                let result =
-                    run::<Ane<Fallback>>(&args.command, precision, &device, Some(&observe));
+                let result = run(&args.command, precision, &device, Some(&observe));
                 eprintln!(
                     "ANE statistics: {}",
-                    serde_json::to_string(&device.stats())?
+                    serde_json::to_string(&ane_device.stats())?
                 );
-                device.clear_cache();
+                ane_device.clear_cache();
                 result
             }
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "ane")))]
@@ -300,11 +285,8 @@ fn main() -> AnyResult<()> {
         DeviceKind::Metal => {
             #[cfg(all(target_os = "macos", feature = "metal"))]
             {
-                use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
-                let device = WgpuDevice::default();
-                let setup = init_setup::<graphics::Metal>(&device, Default::default());
-                eprintln!("Metal: {:?}", setup.adapter.get_info());
-                run::<burn::backend::wgpu::Metal>(&args.command, precision, &device, None)
+                let device = Device::metal(Default::default());
+                run(&args.command, precision, &device, None)
             }
             #[cfg(not(all(target_os = "macos", feature = "metal")))]
             Err("Metal needs macOS and the metal feature".into())
@@ -312,11 +294,8 @@ fn main() -> AnyResult<()> {
         DeviceKind::Wgpu => {
             #[cfg(any(feature = "wgpu", feature = "metal"))]
             {
-                use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
-                let device = WgpuDevice::default();
-                let setup = init_setup::<graphics::AutoGraphicsApi>(&device, Default::default());
-                eprintln!("WGPU: {:?}", setup.adapter.get_info());
-                run::<burn::backend::wgpu::Wgpu>(&args.command, precision, &device, None)
+                let device = Device::wgpu(Default::default());
+                run(&args.command, precision, &device, None)
             }
             #[cfg(not(any(feature = "wgpu", feature = "metal")))]
             Err("WGPU needs the wgpu feature".into())
@@ -327,12 +306,7 @@ fn main() -> AnyResult<()> {
                 if precision != Precision::F32 {
                     eprintln!("CPU reference backend uses FP32 precision.");
                 }
-                run::<burn::backend::NdArray>(
-                    &args.command,
-                    Precision::F32,
-                    &Default::default(),
-                    None,
-                )
+                run(&args.command, Precision::F32, &Device::flex(), None)
             }
             #[cfg(not(feature = "cpu"))]
             Err("Build with --no-default-features --features native,cpu".into())
@@ -341,21 +315,21 @@ fn main() -> AnyResult<()> {
     }
 }
 
-fn run<B: Backend>(
+fn run(
     command: &Command,
     precision: Precision,
-    device: &B::Device,
+    device: &Device,
     observer: Option<&dyn Fn(&str)>,
 ) -> AnyResult<()> {
-    precision.validate_device::<B>(device)?;
+    precision.validate_device(device)?;
     match command {
         Command::Doctor => {
-            let a = Tensor::<B, 2>::from_data(
+            let a = Tensor::<2>::from_data(
                 TensorData::new(vec![0.125_f32; 128 * 512], [128, 512]),
                 device,
             )
             .cast(precision.dtype());
-            let b = Tensor::<B, 2>::from_data(
+            let b = Tensor::<2>::from_data(
                 TensorData::new(vec![0.25_f32; 512 * 512], [512, 512]),
                 device,
             )
@@ -386,12 +360,14 @@ fn run<B: Backend>(
             }
             let load_start = Instant::now();
             eprintln!("Loading {} ({precision:?})", options.model.display());
-            let loaded = Model::<B>::from_directory(&options.model, precision, device)?;
-            B::sync(device).map_err(|e| format!("weight initialization failed: {e:?}"))?;
+            let loaded = Model::from_directory(&options.model, precision, device)?;
+            device
+                .sync()
+                .map_err(|e| format!("weight initialization failed: {e:?}"))?;
             if let Some(observe) = observer {
                 observe("initialized");
             }
-            eprintln!("Burn backend: {}", B::name(device));
+            eprintln!("Burn backend: {device:?}");
             let model = Arc::new(loaded);
             eprintln!(
                 "Weights loaded in {:.2}s",

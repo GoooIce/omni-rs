@@ -1,4 +1,4 @@
-use burn::tensor::{FloatDType, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor, TensorData};
 use clap::{Parser, Subcommand};
 use omni_qwen_image::{
     Config, Error, Model, Options, Precision, Progress, Result, dimensions, dit, text, vae,
@@ -90,12 +90,12 @@ fn progress(p: Progress) {
     eprintln!("{}", serde_json::to_string(&p).unwrap());
 }
 
-fn read_tensor<B: Backend, const D: usize>(
+fn read_tensor<const D: usize>(
     v: &Value,
     name: &str,
     p: Precision,
-    d: &B::Device,
-) -> Result<Tensor<B, D>> {
+    d: &Device,
+) -> Result<Tensor<D>> {
     let data: Vec<f32> = serde_json::from_value(v[name]["data"].clone())?;
     let shape: Vec<usize> = serde_json::from_value(v[name]["shape"].clone())?;
     let shape: [usize; D] = shape
@@ -104,15 +104,15 @@ fn read_tensor<B: Backend, const D: usize>(
     if shape.iter().product::<usize>() != data.len() {
         return Err(Error::Config(format!("invalid tensor length: {name}")));
     }
-    Ok(Tensor::<B, D>::from_data(TensorData::new(data, shape), d).cast(p.dtype()))
+    Ok(Tensor::<D>::from_data(TensorData::new(data, shape), d).cast(p.dtype()))
 }
 
-fn array<B: Backend, const D: usize>(x: Tensor<B, D>) -> Result<Value> {
+fn array<const D: usize>(x: Tensor<D>) -> Result<Value> {
     let shape = x.dims().to_vec();
     let data = x
         .cast(FloatDType::F32)
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|e| Error::Config(format!("{e:?}")))?;
     if data.iter().any(|v| !v.is_finite()) {
         return Err(Error::Config("non-finite trace tensor".into()));
@@ -120,7 +120,7 @@ fn array<B: Backend, const D: usize>(x: Tensor<B, D>) -> Result<Value> {
     Ok(json!({"shape":shape,"data":data}))
 }
 
-fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Result<()> {
+fn run(args: Args, device: Device, cancel: Arc<AtomicBool>) -> Result<()> {
     let p = if args.f32 {
         Precision::F32
     } else {
@@ -240,7 +240,7 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                 eprintln!("提示：未提供 --negative-prompt，CFG 未启用；无条件引导可传入空字符串。");
             }
             omni_qwen_image::pipeline::validate_output_path(&output, &options.images)?;
-            let mut model = Model::<B>::load(&args.model, p, &device, &cancel, progress)?;
+            let mut model = Model::load(&args.model, p, &device, &cancel, progress)?;
             let load_seconds = start.elapsed().as_secs_f64();
             let result = model.generate(&options, &cancel, progress)?;
             result.save_png(&output)?;
@@ -266,7 +266,7 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                     let model = if component == "multimodal_text" {
                         None
                     } else {
-                        Some(vision::Vision::<B>::load(
+                        Some(vision::Vision::load(
                             &args.model,
                             c.encoder.vision_config.clone(),
                             p,
@@ -282,7 +282,7 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                             reference::prepare(&reference::open(&path)?, resolution, &cancel)?;
                         let h = image.grid_height;
                         let w = image.grid_width;
-                        let patches = Tensor::<B, 3>::from_data(
+                        let patches = Tensor::<3>::from_data(
                             TensorData::new(image.patches, [1, h * w, 1536]),
                             &device,
                         )
@@ -292,7 +292,7 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                             tensors.insert(
                                 "rgba".into(),
                                 array(
-                                    Tensor::<B, 4>::from_data(
+                                    Tensor::<4>::from_data(
                                         TensorData::new(image.vae_pixels, [1, 4, h * 16, w * 16]),
                                         &device,
                                     )
@@ -329,7 +329,7 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                         features.push(feature);
                     }
                     if component.starts_with("multimodal") {
-                        let model = text::TextEncoder::<B>::load(
+                        let model = text::TextEncoder::load(
                             &args.model,
                             c.encoder.text_config,
                             p,
@@ -368,7 +368,7 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                     }
                 }
                 "text" => {
-                    let model = text::TextEncoder::<B>::load(
+                    let model = text::TextEncoder::load(
                         &args.model,
                         c.encoder.text_config,
                         p,
@@ -392,7 +392,7 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                     tensors.insert("text".into(), array(text)?);
                 }
                 "dit" | "dit_edit" => {
-                    let model = dit::Dit::<B>::load(
+                    let model = dit::Dit::load(
                         &args.model,
                         c.dit.clone(),
                         p,
@@ -474,14 +474,8 @@ fn run<B: Backend>(args: Args, device: B::Device, cancel: Arc<AtomicBool>) -> Re
                     );
                 }
                 "vae" => {
-                    let model = vae::Vae::<B>::load(
-                        &args.model,
-                        &c.vae,
-                        p,
-                        &device,
-                        &cancel,
-                        &mut progress,
-                    )?;
+                    let model =
+                        vae::Vae::load(&args.model, &c.vae, p, &device, &cancel, &mut progress)?;
                     tensors.insert(
                         "decoded".into(),
                         array(model.decode(
@@ -527,11 +521,11 @@ fn main() -> Result<()> {
         .map_err(|e| Error::Config(e.to_string()))?;
     match args.backend.as_str() {
         #[cfg(feature = "metal")]
-        "metal" => run::<burn::backend::wgpu::Metal>(args, Default::default(), cancel),
+        "metal" => run(args, Device::metal(Default::default()), cancel),
         #[cfg(any(feature = "wgpu", feature = "metal"))]
-        "wgpu" => run::<burn::backend::wgpu::Wgpu>(args, Default::default(), cancel),
+        "wgpu" => run(args, Device::wgpu(Default::default()), cancel),
         #[cfg(feature = "cpu")]
-        "cpu" => run::<burn::backend::NdArray>(args, Default::default(), cancel),
+        "cpu" => run(args, Device::flex(), cancel),
         _ => Err(Error::Config("所选后端未编译到此程序中".into())),
     }
 }

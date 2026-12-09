@@ -1,5 +1,5 @@
 use crate::{Config, Error, Precision, Result, check_cancel};
-use burn::tensor::{Tensor, TensorData, activation::silu, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData, activation::silu};
 use omni_r2t2::{
     tensor::{
         self, AttentionOptions, Embedding, KvCache, Linear, Norm, NormKind, NormReduction,
@@ -9,46 +9,47 @@ use omni_r2t2::{
 };
 use std::sync::atomic::AtomicBool;
 
-/// Burn 0.21 Metal can fuse the attention projection, FP16 residual and
+/// Burn Metal can fuse the attention projection, FP16 residual and
 /// following RMSNorm incorrectly for short unaligned rows (the 3-token
 /// official reference reproduces it). An identity CustomOp separates those
 /// graphs without a device fence, CPU readback or changing FP16 rounding.
-fn attention_residual<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+fn attention_residual(x: Tensor<2>) -> Tensor<2> {
     #[cfg(any(feature = "wgpu", feature = "metal"))]
     if x.dtype() == burn::tensor::DType::F16 {
-        use burn::tensor::{Shape, TensorPrimitive};
-        if let Some(value) = omni_kernel::dispatch::<B, 1>(
+        use burn::tensor::Shape;
+        let shape = Shape::new(x.dims());
+        if let Some(value) = omni_kernel::dispatch(
             "hy_mt_attention_residual",
-            [x.clone().into_primitive().tensor()],
-            Shape::new(x.dims()),
+            [x.clone().into_dispatch()],
+            shape,
             |[x]| x,
         ) {
-            return Tensor::from_primitive(TensorPrimitive::Float(value));
+            return Tensor::from_dispatch(value);
         }
     }
     x
 }
 
-struct Layer<B: Backend> {
-    input_norm: Norm<B>,
-    post_norm: Norm<B>,
-    q_norm: Norm<B>,
-    k_norm: Norm<B>,
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    gate: Linear<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct Layer {
+    input_norm: Norm,
+    post_norm: Norm,
+    q_norm: Norm,
+    k_norm: Norm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         index: usize,
         c: &Config,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let base = format!("model.layers.{index}");
         let norm = |name: &str, width| {
@@ -83,12 +84,12 @@ impl<B: Backend> Layer<B> {
     }
     fn forward(
         &self,
-        x: Tensor<B, 2>,
-        kv: &mut KvCache<B>,
+        x: Tensor<2>,
+        kv: &mut KvCache,
         c: &Config,
-        cos: &Tensor<B, 4>,
-        sin: &Tensor<B, 4>,
-    ) -> Tensor<B, 2> {
+        cos: &Tensor<4>,
+        sin: &Tensor<4>,
+    ) -> Tensor<2> {
         let n = x.dims()[0];
         let dtype = tensor::dtype(&x);
         let y = self.input_norm.forward(x.clone(), dtype);
@@ -136,13 +137,13 @@ impl<B: Backend> Layer<B> {
 
     fn forward_paged(
         &self,
-        x: Tensor<B, 2>,
-        atlas: &mut Option<Tensor<B, 5>>,
+        x: Tensor<2>,
+        atlas: &mut Option<Tensor<5>>,
         c: &Config,
-        rotary: (&Tensor<B, 4>, &Tensor<B, 4>),
+        rotary: (&Tensor<4>, &Tensor<4>),
         batch: &crate::paged::Batch,
         capacity: usize,
-    ) -> Tensor<B, 2> {
+    ) -> Tensor<2> {
         let (cos, sin) = rotary;
         let n = x.dims()[0];
         let dtype = tensor::dtype(&x);
@@ -193,26 +194,26 @@ impl<B: Backend> Layer<B> {
     }
 }
 
-pub struct Model<B: Backend> {
+pub struct Model {
     config: Config,
-    embedding: Embedding<B>,
-    head: Embedding<B>,
-    layers: Vec<Layer<B>>,
-    norm: Norm<B>,
+    embedding: Embedding,
+    head: Embedding,
+    layers: Vec<Layer>,
+    norm: Norm,
     pub(crate) tokenizer: tokenizers::Tokenizer,
     pub(crate) eos: Vec<u32>,
     frequencies: Vec<f64>,
     precision: Precision,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Model<B> {
+impl Model {
     pub fn config(&self) -> &Config {
         &self.config
     }
     pub fn precision(&self) -> Precision {
         self.precision
     }
-    pub(crate) fn device(&self) -> &B::Device {
+    pub(crate) fn device(&self) -> &Device {
         &self.device
     }
 
@@ -221,9 +222,9 @@ impl<B: Backend> Model<B> {
     pub(crate) fn forward_batch(
         &self,
         batch: &crate::paged::Batch,
-        atlas: &mut [Option<Tensor<B, 5>>],
+        atlas: &mut [Option<Tensor<5>>],
         capacity: usize,
-    ) -> Result<Tensor<B, 2>> {
+    ) -> Result<Tensor<2>> {
         let mut x = self.embedding.embed(&batch.ids)?;
         let dtype = tensor::dtype(&x);
         let width = self.config.head_dim;
@@ -237,21 +238,20 @@ impl<B: Backend> Model<B> {
             }
         }
         let shape = [1, 1, batch.ids.len(), width];
-        let cos =
-            Tensor::<B, 4>::from_data(TensorData::new(cosine, shape), &self.device).cast(dtype);
-        let sin = Tensor::<B, 4>::from_data(TensorData::new(sine, shape), &self.device).cast(dtype);
+        let cos = Tensor::<4>::from_data(TensorData::new(cosine, shape), &self.device).cast(dtype);
+        let sin = Tensor::<4>::from_data(TensorData::new(sine, shape), &self.device).cast(dtype);
         for (layer, storage) in self.layers.iter().zip(atlas) {
             x = layer.forward_paged(x, storage, &self.config, (&cos, &sin), batch, capacity);
         }
-        let last = x.select(0, batch.last_rows::<B>(&self.device));
+        let last = x.select(0, batch.last_rows(&self.device));
         Ok(self.head.logits(self.norm.forward(last, dtype)))
     }
     pub fn load(
         c: Config,
         tokenizer: &[u8],
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         cancel: &AtomicBool,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<Self> {
@@ -259,7 +259,7 @@ impl<B: Backend> Model<B> {
         let controlled = omni_r2t2::loading::CancellableWeights::new(w, cancel, |_: &str| {});
         let w = &controlled;
         c.validate()?;
-        p.validate_device::<B>(d)?;
+        p.validate_device(d)?;
         let tokenizer = tokenizers::Tokenizer::from_bytes(tokenizer)
             .map_err(|e| Error::Tokenizer(e.to_string()))?;
         for (token, expected) in [
@@ -302,7 +302,8 @@ impl<B: Backend> Model<B> {
         for index in 0..c.num_hidden_layers {
             check_cancel(cancel)?;
             layers.push(Layer::load(w, index, &c, p, d)?);
-            B::sync(d).map_err(|e| Error::Inference(format!("weight upload: {e:?}")))?;
+            d.sync()
+                .map_err(|e| Error::Inference(format!("weight upload: {e:?}")))?;
             progress(index + 2, c.num_hidden_layers + 2);
         }
         let norm = Norm::load(
@@ -344,7 +345,7 @@ impl<B: Backend> Model<B> {
     pub fn from_directory(
         path: impl AsRef<std::path::Path>,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         cancel: &AtomicBool,
         progress: impl FnMut(usize, usize),
     ) -> Result<Self> {
@@ -388,7 +389,7 @@ impl<B: Backend> Model<B> {
         check_cancel(cancel)?;
         Ok(model)
     }
-    pub fn empty_history(&self) -> Vec<KvCache<B>> {
+    pub fn empty_history(&self) -> Vec<KvCache> {
         (0..self.layers.len()).map(|_| KvCache::default()).collect()
     }
     /// Diagnostic and prefill interface. The caller publishes KV only after all
@@ -396,9 +397,9 @@ impl<B: Backend> Model<B> {
     pub fn forward_tokens(
         &self,
         ids: &[u32],
-        history: &mut [KvCache<B>],
+        history: &mut [KvCache],
         cancel: &AtomicBool,
-    ) -> Result<Tensor<B, 2>> {
+    ) -> Result<Tensor<2>> {
         check_cancel(cancel)?;
         if history.len() != self.layers.len() {
             return Err(Error::Inference("incorrect layer count".into()));

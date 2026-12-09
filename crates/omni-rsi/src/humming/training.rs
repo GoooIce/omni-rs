@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use burn::tensor::{Tensor, backend::AutodiffBackend};
+use burn::tensor::{Device, Tensor};
 use omni_lfm3::model::OmniModel;
 use serde::Serialize;
 
@@ -31,49 +31,49 @@ pub struct Step {
 }
 
 /// Owns a task-specific optimizer. This primitive has no persistence API.
-pub struct Trainer<B: AutodiffBackend> {
-    optimizer: SpeechOptimizer<B>,
+pub struct Trainer {
+    optimizer: SpeechOptimizer,
     layer: usize,
 }
 
 /// An exclusive in-memory trainer and model. Binding explicitly replaces the
 /// target layer's adapter and invalidates caches from before binding.
-pub struct TrainingSession<B: AutodiffBackend> {
-    trainer: Trainer<B>,
-    model: OmniModel<B>,
+pub struct TrainingSession {
+    trainer: Trainer,
+    model: OmniModel,
     poisoned: bool,
 }
 
 /// A failed bind returns the trainer and the unchanged model to the caller.
-pub struct BindError<B: AutodiffBackend>(Box<(String, Trainer<B>, OmniModel<B>)>);
+pub struct BindError(Box<(String, Trainer, OmniModel)>);
 
-impl<B: AutodiffBackend> fmt::Debug for BindError<B> {
+impl fmt::Debug for BindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("BindError").field(&self.0.0).finish()
     }
 }
 
-impl<B: AutodiffBackend> fmt::Display for BindError<B> {
+impl fmt::Display for BindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "failed to bind training model: {}", self.0.0)
     }
 }
 
-impl<B: AutodiffBackend> std::error::Error for BindError<B> {}
+impl std::error::Error for BindError {}
 
-impl<B: AutodiffBackend> BindError<B> {
-    pub fn into_parts(self) -> (String, Trainer<B>, OmniModel<B>) {
+impl BindError {
+    pub fn into_parts(self) -> (String, Trainer, OmniModel) {
         *self.0
     }
 }
 
-impl<B: AutodiffBackend> Trainer<B> {
+impl Trainer {
     pub fn new(
         width: usize,
         rank: usize,
         layer: usize,
         seed: u64,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self, String> {
         Ok(Self {
             optimizer: SpeechOptimizer::new(width, rank, seed, device)?,
@@ -88,7 +88,7 @@ impl<B: AutodiffBackend> Trainer<B> {
     /// Take exclusive ownership of a model and install this trainer's adapter.
     /// This replaces any previous adapter and invalidates its inference caches,
     /// even if no training step is subsequently performed.
-    pub fn bind(self, mut model: OmniModel<B>) -> Result<TrainingSession<B>, BindError<B>> {
+    pub fn bind(self, mut model: OmniModel) -> Result<TrainingSession, BindError> {
         if let Err(error) = self
             .optimizer
             .adapter()
@@ -104,7 +104,7 @@ impl<B: AutodiffBackend> Trainer<B> {
     }
 }
 
-impl<B: AutodiffBackend> TrainingSession<B> {
+impl TrainingSession {
     fn ensure_usable(&self) -> Result<(), String> {
         if self.poisoned {
             Err("training session is unusable after rollback failure".into())
@@ -118,7 +118,7 @@ impl<B: AutodiffBackend> TrainingSession<B> {
     /// do not call `backward` on inference outputs while reusing this trainer.
     /// External backward is not supported and may cause the next step to fail.
     /// Successful steps and any rollback invalidate earlier inference caches.
-    pub fn model(&self) -> Result<&OmniModel<B>, String> {
+    pub fn model(&self) -> Result<&OmniModel, String> {
         self.ensure_usable()?;
         Ok(&self.model)
     }
@@ -130,12 +130,12 @@ impl<B: AutodiffBackend> TrainingSession<B> {
 
     /// Release both objects only if model and optimizer are still consistent.
     /// This does not detach the returned autodiff model from the trainer's graph.
-    pub fn into_parts(self) -> Result<(Trainer<B>, OmniModel<B>), String> {
+    pub fn into_parts(self) -> Result<(Trainer, OmniModel), String> {
         self.ensure_usable()?;
         Ok((self.trainer, self.model))
     }
 
-    fn rollback(&mut self, previous: SpeechOptimizer<B>) -> Result<(), String> {
+    fn rollback(&mut self, previous: SpeechOptimizer) -> Result<(), String> {
         self.trainer.optimizer = previous;
         if let Err(error) = self
             .trainer
@@ -184,7 +184,7 @@ impl<B: AutodiffBackend> TrainingSession<B> {
         })
     }
 
-    fn update_loss(&mut self, loss: Tensor<B, 1>, stop: &AtomicBool) -> Result<f64, String> {
+    fn update_loss(&mut self, loss: Tensor<1>, stop: &AtomicBool) -> Result<f64, String> {
         self.ensure_usable()?;
         interrupted(stop)?;
         let device = self.trainer.optimizer.adapter().weights().0.device();
@@ -231,11 +231,11 @@ fn interrupted(stop: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn scalar<B: AutodiffBackend>(tensor: Tensor<B, 1>) -> Result<f64, String> {
+fn scalar(tensor: Tensor<1>) -> Result<f64, String> {
     let values = tensor
         .into_data()
         .convert::<f32>()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|e| e.to_string())?;
     let value = *values.first().ok_or("empty speech loss")?;
     if !value.is_finite() {
@@ -296,8 +296,7 @@ mod tests {
     fn failed_backward_update_rebinds_and_can_continue() {
         for mode in ["missing", "zero", "nonfinite"] {
             let (_fixture, model) = test_model::model();
-            let trainer =
-                Trainer::<test_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+            let trainer = Trainer::new(16, 2, 0, 77, &test_model::cpu_device()).unwrap();
             let mut session = trainer.bind(model).unwrap();
             let samples: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
             let mut frames = vec![vec![1; 4]; 4];
@@ -355,8 +354,7 @@ mod tests {
             session.step(&sample, 19, &AtomicBool::new(false)).unwrap();
 
             let (_control_fixture, control_model) = test_model::model();
-            let control =
-                Trainer::<test_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+            let control = Trainer::new(16, 2, 0, 77, &test_model::cpu_device()).unwrap();
             let mut control = control.bind(control_model).unwrap();
             for _ in 0..2 {
                 control.step(&sample, 19, &AtomicBool::new(false)).unwrap();

@@ -1,15 +1,14 @@
 #![cfg(feature = "cpu")]
 
-use burn::{
-    backend::{Autodiff, NdArray},
-    tensor::{Tensor, TensorData},
-};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{Precision, TextModel};
 use omni_rsi::speech_training::{SpeechOptimizer, SpeechOptimizerSnapshot};
 use serde::Deserialize;
 use std::path::PathBuf;
 
-type CpuTraining = Autodiff<NdArray<f32>>;
+fn cpu_device() -> Device {
+    Device::flex().autodiff()
+}
 
 #[derive(Deserialize)]
 struct AdamReference {
@@ -37,7 +36,7 @@ struct Reference {
     b: Vec<f32>,
 }
 
-fn fixture() -> (tempfile::TempDir, TextModel<CpuTraining>, Reference) {
+fn fixture() -> (tempfile::TempDir, TextModel, Reference) {
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lfm3-omni/tests/fixtures/text");
     let reference =
         serde_json::from_slice(&std::fs::read(source.join("expected-lora.json")).unwrap()).unwrap();
@@ -52,17 +51,15 @@ fn fixture() -> (tempfile::TempDir, TextModel<CpuTraining>, Reference) {
         temporary.path().join("model.safetensors"),
     )
     .unwrap();
-    let model =
-        TextModel::<CpuTraining>::load(temporary.path(), Precision::F32, &Default::default())
-            .unwrap();
+    let model = TextModel::load(temporary.path(), Precision::F32, &cpu_device()).unwrap();
     (temporary, model, reference)
 }
 
 fn objective(
-    model: &mut TextModel<CpuTraining>,
-    optimizer: &SpeechOptimizer<CpuTraining>,
+    model: &mut TextModel,
+    optimizer: &SpeechOptimizer,
     reference: &Reference,
-) -> Tensor<CpuTraining, 1> {
+) -> Tensor<1> {
     optimizer.adapter().install(model, reference.layer).unwrap();
     let hidden = model
         .forward(&reference.input_ids, &mut model.new_cache())
@@ -70,11 +67,11 @@ fn objective(
     model.logits(hidden).square().mean() * 1000.0
 }
 
-fn weights(optimizer: &SpeechOptimizer<CpuTraining>) -> (Vec<f32>, Vec<f32>) {
+fn weights(optimizer: &SpeechOptimizer) -> (Vec<f32>, Vec<f32>) {
     let (a, b) = optimizer.adapter().weights();
     (
-        a.into_data().to_vec().unwrap(),
-        b.into_data().to_vec().unwrap(),
+        a.into_data().try_to_vec().unwrap(),
+        b.into_data().try_to_vec().unwrap(),
     )
 }
 
@@ -82,8 +79,8 @@ fn weights(optimizer: &SpeechOptimizer<CpuTraining>) -> (Vec<f32>, Vec<f32>) {
 fn adamw_and_global_gradient_clipping_match_independent_reference() {
     let expected: AdamReference =
         serde_json::from_str(include_str!("fixtures/speech-optimizer-reference.json")).unwrap();
-    let device = Default::default();
-    let mut optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let device = cpu_device();
+    let mut optimizer = SpeechOptimizer::from_values(
         expected.width,
         expected.rank,
         expected.initial_a,
@@ -93,11 +90,11 @@ fn adamw_and_global_gradient_clipping_match_independent_reference() {
     .unwrap();
     for step in expected.steps {
         let (a, b) = optimizer.adapter().weights();
-        let grad_a = Tensor::<CpuTraining, 2>::from_data(
+        let grad_a = Tensor::<2>::from_data(
             TensorData::new(step.gradient_a, [expected.rank, expected.width]),
             &device,
         );
-        let grad_b = Tensor::<CpuTraining, 2>::from_data(
+        let grad_b = Tensor::<2>::from_data(
             TensorData::new(step.gradient_b, [expected.width, expected.rank]),
             &device,
         );
@@ -114,44 +111,49 @@ fn adamw_and_global_gradient_clipping_match_independent_reference() {
 #[test]
 fn burn_adamw_updates_the_production_lfm_backbone_adapter() {
     let (_temporary, mut model, reference) = fixture();
-    let mut optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let mut optimizer = SpeechOptimizer::from_values(
         model.hidden_size(),
         reference.rank,
         reference.a.clone(),
         reference.b.clone(),
-        &Default::default(),
+        &cpu_device(),
     )
     .unwrap();
     let before_weights = weights(&optimizer);
     let loss = objective(&mut model, &optimizer, &reference);
-    let before = loss.clone().into_scalar();
+    let before = loss.clone().into_scalar::<f32>();
     let norm = optimizer.update(loss, 0.01).unwrap();
     assert!(norm.is_finite() && norm > 0.0);
     assert_ne!(weights(&optimizer), before_weights);
-    let after = objective(&mut model, &optimizer, &reference).into_scalar();
+    let after = objective(&mut model, &optimizer, &reference).into_scalar::<f32>();
     assert!(after < before, "loss did not decrease: {before} -> {after}");
 }
 
 #[test]
 fn independent_backward_passes_keep_lora_gradients_available() {
     let (_temporary, mut model, reference) = fixture();
-    let optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let optimizer = SpeechOptimizer::from_values(
         model.hidden_size(),
         reference.rank,
         reference.a.clone(),
         reference.b.clone(),
-        &Default::default(),
+        &cpu_device(),
     )
     .unwrap();
     let first = objective(&mut model, &optimizer, &reference).backward();
     let (_, b) = optimizer.adapter().weights();
-    let first_gradient = b.grad(&first).unwrap().into_data().to_vec::<f32>().unwrap();
-    let independent = SpeechOptimizer::<CpuTraining>::from_values(
+    let first_gradient = b
+        .grad(&first)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let independent = SpeechOptimizer::from_values(
         model.hidden_size(),
         reference.rank,
         reference.a.clone(),
         reference.b.clone(),
-        &Default::default(),
+        &cpu_device(),
     )
     .unwrap();
     let second = objective(&mut model, &independent, &reference).backward();
@@ -160,7 +162,7 @@ fn independent_backward_passes_keep_lora_gradients_available() {
         .grad(&second)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert!(first_gradient.iter().any(|value| value.abs() > 1e-10));
     assert_eq!(first_gradient, second_gradient);
@@ -169,12 +171,12 @@ fn independent_backward_passes_keep_lora_gradients_available() {
 #[test]
 fn invalid_loss_or_zero_gradient_does_not_change_adapter() {
     let (_temporary, mut model, reference) = fixture();
-    let mut optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let mut optimizer = SpeechOptimizer::from_values(
         model.hidden_size(),
         reference.rank,
         reference.a.clone(),
         reference.b.clone(),
-        &Default::default(),
+        &cpu_device(),
     )
     .unwrap();
     let before = weights(&optimizer);
@@ -191,20 +193,20 @@ fn invalid_loss_or_zero_gradient_does_not_change_adapter() {
 fn burn_optimizer_snapshot_resumes_with_the_same_momentum() {
     let (_first_temp, mut first_model, reference) = fixture();
     let (_second_temp, mut second_model, _) = fixture();
-    let mut uninterrupted = SpeechOptimizer::<CpuTraining>::from_values(
+    let device = cpu_device();
+    let mut uninterrupted = SpeechOptimizer::from_values(
         first_model.hidden_size(),
         reference.rank,
         reference.a.clone(),
         reference.b.clone(),
-        &Default::default(),
+        &device,
     )
     .unwrap();
     let first = objective(&mut first_model, &uninterrupted, &reference);
     uninterrupted.update(first, 0.01).unwrap();
     let bytes = serde_json::to_vec(&uninterrupted.snapshot().unwrap()).unwrap();
     let snapshot: SpeechOptimizerSnapshot = serde_json::from_slice(&bytes).unwrap();
-    let mut resumed =
-        SpeechOptimizer::<CpuTraining>::restore(snapshot, &Default::default()).unwrap();
+    let mut resumed = SpeechOptimizer::restore(snapshot, &device).unwrap();
     let next = objective(&mut first_model, &uninterrupted, &reference);
     let resumed_next = objective(&mut second_model, &resumed, &reference);
     uninterrupted.update(next, 0.01).unwrap();
@@ -214,5 +216,10 @@ fn burn_optimizer_snapshot_resumes_with_the_same_momentum() {
     let mut corrupt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     corrupt["optimizer"] = serde_json::json!([0, 1, 2]);
     let corrupt: SpeechOptimizerSnapshot = serde_json::from_value(corrupt).unwrap();
-    assert!(SpeechOptimizer::<CpuTraining>::restore(corrupt, &Default::default()).is_err());
+    assert!(SpeechOptimizer::restore(corrupt, &device).is_err());
+
+    let mut legacy_v1: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    legacy_v1["version"] = serde_json::json!(1);
+    let legacy_v1: SpeechOptimizerSnapshot = serde_json::from_value(legacy_v1).unwrap();
+    assert!(SpeechOptimizer::restore(legacy_v1, &device).is_err());
 }

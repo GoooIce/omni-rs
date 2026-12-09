@@ -5,7 +5,6 @@ use crate::{
     reader::{Example, ReaderHead},
     storage::{Evaluation, Metrics, Package, Store, atomic_write, digest},
 };
-use burn::tensor::backend::Backend;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
@@ -31,7 +30,7 @@ pub trait Oracle {
         Ok(())
     }
 }
-impl<B: Backend> Oracle for FrozenReader<B> {
+impl Oracle for FrozenReader {
     fn write_program(
         &self,
         spec: ChartSpec,

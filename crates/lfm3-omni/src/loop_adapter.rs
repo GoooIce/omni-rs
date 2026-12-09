@@ -5,7 +5,7 @@
 //! - FP32 internal math for `WorkspaceEntry`, `CrossPassMixer`, pass-conditioned `LoopLoRA`,
 //!   and `LoopCD-Hidden`, rounded once to the activation dtype at module boundaries.
 use crate::config::TextConfig;
-use burn::tensor::{FloatDType, Tensor, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{self, Linear},
@@ -195,17 +195,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn load_finite_f32<B: Backend, const D: usize>(
-    w: &impl WeightSource<B>,
+fn load_finite_f32<const D: usize>(
+    w: &impl WeightSource,
     name: &str,
     shape: [usize; D],
-    device: &B::Device,
-) -> Result<Tensor<B, D>> {
+    device: &Device,
+) -> Result<Tensor<D>> {
     let tensor = w.tensor(name, shape, Precision::F32, device)?;
     let values = tensor
         .clone()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|e| Error::Checkpoint(format!("loop adapter tensor readback {name}: {e}")))?;
     if values.iter().any(|v| !v.is_finite()) {
         return Err(Error::Checkpoint(format!(
@@ -215,11 +215,11 @@ fn load_finite_f32<B: Backend, const D: usize>(
     Ok(tensor)
 }
 
-fn rms_fp32<B: Backend>(x: &Tensor<B, 3>, eps: f64) -> Tensor<B, 3> {
+fn rms_fp32(x: &Tensor<3>, eps: f64) -> Tensor<3> {
     (x.clone().square().mean_dim(2) + eps).sqrt()
 }
 
-fn rms_norm_fp32<B: Backend>(x: Tensor<B, 3>, weight: &Tensor<B, 1>, eps: f64) -> Tensor<B, 3> {
+fn rms_norm_fp32(x: Tensor<3>, weight: &Tensor<1>, eps: f64) -> Tensor<3> {
     #[cfg(any(feature = "wgpu", feature = "metal"))]
     if let Some(out) = crate::metal_ops::try_rms_norm_f16(&x, weight, eps as f32, FloatDType::F32) {
         return out;
@@ -230,12 +230,12 @@ fn rms_norm_fp32<B: Backend>(x: Tensor<B, 3>, weight: &Tensor<B, 1>, eps: f64) -
 }
 
 /// LoopCD-Hidden: extrapolate `final_state` away from `ref_state` and match per-token RMS in FP32.
-pub(crate) fn loop_cd_hidden<B: Backend>(
-    final_state: Tensor<B, 3>,
-    ref_state: Tensor<B, 3>,
+pub(crate) fn loop_cd_hidden(
+    final_state: Tensor<3>,
+    ref_state: Tensor<3>,
     omega: f32,
     eps: f64,
-) -> Tensor<B, 3> {
+) -> Tensor<3> {
     if omega == 0.0 {
         return final_state;
     }
@@ -247,24 +247,24 @@ pub(crate) fn loop_cd_hidden<B: Backend>(
     (pushed * scale).cast(out_dtype)
 }
 
-pub(crate) struct LoopLoRA<B: Backend> {
-    a: Linear<B>,
-    b: Linear<B>,
+pub(crate) struct LoopLoRA {
+    a: Linear,
+    b: Linear,
     scale: f32,
-    pass_delta: Option<Tensor<B, 2>>,
-    rem_delta: Option<Tensor<B, 2>>,
+    pass_delta: Option<Tensor<2>>,
+    rem_delta: Option<Tensor<2>>,
     max_extra: usize,
 }
-impl<B: Backend> LoopLoRA<B> {
+impl LoopLoRA {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         prefix: &str,
         in_dim: usize,
         out_dim: usize,
         rank: usize,
         alpha: f32,
         max_extra: usize,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         let a_w = load_finite_f32(w, &format!("{prefix}.lora_a"), [rank, in_dim], device)?;
         let b_w = load_finite_f32(w, &format!("{prefix}.lora_b"), [out_dim, rank], device)?;
@@ -296,7 +296,7 @@ impl<B: Backend> LoopLoRA<B> {
         })
     }
 
-    pub(crate) fn merged_delta_out_in(&self, pass_ctx: Option<(usize, usize)>) -> Tensor<B, 2> {
+    pub(crate) fn merged_delta_out_in(&self, pass_ctx: Option<(usize, usize)>) -> Tensor<2> {
         // Linear::weight() has shape [in_dim, out_dim]; transpose back to checkpoint [out_dim, in_dim].
         let a_w = self.a.weight().clone().transpose().cast(FloatDType::F32); // [rank, in_dim]
         let b_w = self.b.weight().clone().transpose().cast(FloatDType::F32); // [out_dim, rank]
@@ -319,10 +319,10 @@ impl<B: Backend> LoopLoRA<B> {
 
     pub(crate) fn apply(
         &self,
-        input: Tensor<B, 3>,
-        base: Tensor<B, 3>,
+        input: Tensor<3>,
+        base: Tensor<3>,
         pass_ctx: Option<(usize, usize)>,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let out_dtype = tensor::dtype(&base);
         let mut h = self.a.forward(input.cast(FloatDType::F32));
         if let (Some(pd), Some(rd), Some((p_idx, rem_idx))) =
@@ -342,18 +342,18 @@ impl<B: Backend> LoopLoRA<B> {
     }
 }
 
-pub(crate) struct LayerLoopLoRA<B: Backend> {
-    pub(crate) conv_in: Option<LoopLoRA<B>>,
-    pub(crate) conv_out: Option<LoopLoRA<B>>,
-    pub(crate) q_proj: Option<LoopLoRA<B>>,
-    pub(crate) k_proj: Option<LoopLoRA<B>>,
-    pub(crate) v_proj: Option<LoopLoRA<B>>,
-    pub(crate) o_proj: Option<LoopLoRA<B>>,
-    pub(crate) w1: Option<LoopLoRA<B>>,
-    pub(crate) w2: Option<LoopLoRA<B>>,
-    pub(crate) w3: Option<LoopLoRA<B>>,
+pub(crate) struct LayerLoopLoRA {
+    pub(crate) conv_in: Option<LoopLoRA>,
+    pub(crate) conv_out: Option<LoopLoRA>,
+    pub(crate) q_proj: Option<LoopLoRA>,
+    pub(crate) k_proj: Option<LoopLoRA>,
+    pub(crate) v_proj: Option<LoopLoRA>,
+    pub(crate) o_proj: Option<LoopLoRA>,
+    pub(crate) w1: Option<LoopLoRA>,
+    pub(crate) w2: Option<LoopLoRA>,
+    pub(crate) w3: Option<LoopLoRA>,
 }
-impl<B: Backend> LayerLoopLoRA<B> {
+impl LayerLoopLoRA {
     fn empty() -> Self {
         Self {
             conv_in: None,
@@ -369,14 +369,14 @@ impl<B: Backend> LayerLoopLoRA<B> {
     }
 
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         prefix: &str,
         text: &TextConfig,
         layer_idx: usize,
         rank: usize,
         alpha: f32,
         max_extra: usize,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         if rank == 0 {
             return Ok(Self::empty());
@@ -485,19 +485,19 @@ impl<B: Backend> LayerLoopLoRA<B> {
     }
 }
 
-pub(crate) struct WorkspaceEntry<B: Backend> {
-    norm_s: Tensor<B, 1>,
-    norm_a: Tensor<B, 1>,
-    entry_a: Linear<B>,
-    entry_b: Linear<B>,
-    g_state_tanh_base: Tensor<B, 3>,
-    g_mix_base: Tensor<B, 3>,
-    precomputed: Vec<(Tensor<B, 3>, Tensor<B, 3>)>,
+pub(crate) struct WorkspaceEntry {
+    norm_s: Tensor<1>,
+    norm_a: Tensor<1>,
+    entry_a: Linear,
+    entry_b: Linear,
+    g_state_tanh_base: Tensor<3>,
+    g_mix_base: Tensor<3>,
+    precomputed: Vec<(Tensor<3>, Tensor<3>)>,
     max_extra: usize,
     eps: f64,
 }
-impl<B: Backend> WorkspaceEntry<B> {
-    fn load(w: &impl WeightSource<B>, cfg: &LoopAdapterConfig, device: &B::Device) -> Result<Self> {
+impl WorkspaceEntry {
+    fn load(w: &impl WeightSource, cfg: &LoopAdapterConfig, device: &Device) -> Result<Self> {
         let h = cfg.hidden_size;
         let r = cfg.entry_rank;
         let max_extra = cfg.max_extra_passes();
@@ -551,12 +551,12 @@ impl<B: Backend> WorkspaceEntry<B> {
 
     pub(crate) fn forward(
         &self,
-        anchor: &Tensor<B, 3>,
-        s_prev: &Tensor<B, 3>,
+        anchor: &Tensor<3>,
+        s_prev: &Tensor<3>,
         p_idx: usize,
         rem_idx: usize,
         anchor_only: bool,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let out_dtype = tensor::dtype(anchor);
         let af = anchor.clone().cast(FloatDType::F32);
         let ns = rms_norm_fp32(s_prev.clone(), &self.norm_s, self.eps);
@@ -589,22 +589,22 @@ impl<B: Backend> WorkspaceEntry<B> {
     }
 }
 
-pub(crate) struct CrossPassMixer<B: Backend> {
-    norm: Tensor<B, 1>,
-    mix_a: Linear<B>,
-    mix_b: Linear<B>,
-    gamma_base: Tensor<B, 3>,
-    delta_kappa_base: Tensor<B, 3>,
-    precomputed: Vec<(Tensor<B, 3>, Tensor<B, 3>)>,
+pub(crate) struct CrossPassMixer {
+    norm: Tensor<1>,
+    mix_a: Linear,
+    mix_b: Linear,
+    gamma_base: Tensor<3>,
+    delta_kappa_base: Tensor<3>,
+    precomputed: Vec<(Tensor<3>, Tensor<3>)>,
     max_extra: usize,
     eps: f64,
 }
-impl<B: Backend> CrossPassMixer<B> {
+impl CrossPassMixer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         layer_idx: usize,
         cfg: &LoopAdapterConfig,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         let h = cfg.hidden_size;
         let r = cfg.mixer_rank;
@@ -658,12 +658,12 @@ impl<B: Backend> CrossPassMixer<B> {
 
     pub(crate) fn forward(
         &self,
-        x: Tensor<B, 3>,
-        m_prev: &Tensor<B, 3>,
+        x: Tensor<3>,
+        m_prev: &Tensor<3>,
         p_idx: usize,
         rem_idx: usize,
         anchor_only: bool,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let out_dtype = tensor::dtype(&x);
         let xf = x.cast(FloatDType::F32);
         let (g, dk) = if self.max_extra > 0 {
@@ -688,20 +688,20 @@ impl<B: Backend> CrossPassMixer<B> {
 }
 
 /// Device-resident validated Loop adapter ready to attach to `TextModel`.
-pub struct LoadedLoopAdapter<B: Backend> {
+pub struct LoadedLoopAdapter {
     pub(crate) config: LoopAdapterConfig,
     pub(crate) runtime: LoopRuntimeOptions,
-    pub(crate) workspace_entry: WorkspaceEntry<B>,
-    pub(crate) core_mixers: Vec<CrossPassMixer<B>>,
-    pub(crate) core_loras: Vec<LayerLoopLoRA<B>>,
-    pub(crate) coda_loras: Vec<Option<LayerLoopLoRA<B>>>,
+    pub(crate) workspace_entry: WorkspaceEntry,
+    pub(crate) core_mixers: Vec<CrossPassMixer>,
+    pub(crate) core_loras: Vec<LayerLoopLoRA>,
+    pub(crate) coda_loras: Vec<Option<LayerLoopLoRA>>,
 }
-impl<B: Backend> LoadedLoopAdapter<B> {
+impl LoadedLoopAdapter {
     pub fn load(
         directory: &Path,
         text_config: &TextConfig,
         runtime_override: Option<LoopRuntimeOptions>,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         let cfg_bytes =
             read_bounded_regular(&directory.join("loop_config.json"), MAX_CONFIG_BYTES)?;
@@ -728,10 +728,10 @@ impl<B: Backend> LoadedLoopAdapter<B> {
     /// otherwise loads and SHA-256-verifies the separate adapter file in `directory`.
     pub fn load_embedded(
         directory: &Path,
-        weights: &impl WeightSource<B>,
+        weights: &impl WeightSource,
         text_config: &TextConfig,
         runtime_override: Option<LoopRuntimeOptions>,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         let cfg_bytes =
             read_bounded_regular(&directory.join("loop_config.json"), MAX_CONFIG_BYTES)?;
@@ -749,11 +749,11 @@ impl<B: Backend> LoadedLoopAdapter<B> {
     }
 
     pub fn from_weights(
-        weights: &impl WeightSource<B>,
+        weights: &impl WeightSource,
         config: LoopAdapterConfig,
         text_config: &TextConfig,
         runtime: LoopRuntimeOptions,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         config.validate(text_config)?;
         runtime.validate()?;

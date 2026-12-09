@@ -295,7 +295,6 @@ fn target_encoder_enforces_codec_index_limit_at_the_public_boundary() {
 #[cfg(feature = "cpu")]
 #[test]
 fn native_target_rejects_oversized_index_before_reading_shards() {
-    use burn::backend::NdArray;
     use omni_rsi::speech_audio_target::encode_target;
 
     let (_root, model, wav) = fixture();
@@ -305,9 +304,13 @@ fn native_target_rejects_oversized_index_before_reading_shards() {
         padded_index("missing.safetensors", 8 * 1024 * 1024 + 1),
     )
     .unwrap();
-    let error =
-        encode_target::<NdArray<f32>>(&model, &wav, &Default::default(), &AtomicBool::new(false))
-            .unwrap_err();
+    let error = encode_target(
+        &model,
+        &wav,
+        &burn::tensor::Device::flex(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(error.contains("oversized"), "{error}");
 }
 
@@ -508,7 +511,7 @@ fn target_fields_fit_rule_plans_and_the_training_codec_binding() {
         assert_eq!(manifest["records"][0]["frames"][4], json!(vec![2016; 12]));
         let dataset = AudioDataset::load(&data, &stop).unwrap();
         let protocol =
-            AudioProtocol::for_dataset(&model, &dataset, "autodiff<ndarray>".into(), &stop)
+            AudioProtocol::for_dataset(&model, &dataset, "dispatch<autodiff<flex>>".into(), &stop)
                 .unwrap();
         assert_eq!(protocol.codec_hash, expected_codec, "sharded={sharded}");
 
@@ -519,8 +522,9 @@ fn target_fields_fit_rule_plans_and_the_training_codec_binding() {
             br#"{"n_q":12,"fsq_levels":[8,7,6,6],"sampling_rate":24000,"stft_hop_length":320}"#,
         )
         .unwrap();
-        let error = AudioProtocol::for_dataset(&model, &dataset, "autodiff<ndarray>".into(), &stop)
-            .unwrap_err();
+        let error =
+            AudioProtocol::for_dataset(&model, &dataset, "dispatch<autodiff<flex>>".into(), &stop)
+                .unwrap_err();
         assert!(error.contains("codec"), "sharded={sharded}: {error}");
 
         // Older unsharded data without the optional full fingerprint retains
@@ -537,7 +541,7 @@ fn target_fields_fit_rule_plans_and_the_training_codec_binding() {
             )
             .unwrap();
             let dataset = AudioDataset::load(&data, &stop).unwrap();
-            AudioProtocol::for_dataset(&model, &dataset, "autodiff<ndarray>".into(), &stop)
+            AudioProtocol::for_dataset(&model, &dataset, "dispatch<autodiff<flex>>".into(), &stop)
                 .unwrap();
         }
     }
@@ -546,11 +550,14 @@ fn target_fields_fit_rule_plans_and_the_training_codec_binding() {
 #[cfg(feature = "cpu")]
 #[test]
 fn official_entry_does_not_accept_a_hash_as_a_loaded_codec() {
-    use burn::backend::NdArray;
     use omni_rsi::speech_audio_target::encode_target;
     let (_root, model, wav) = fixture();
-    let result =
-        encode_target::<NdArray<f32>>(&model, &wav, &Default::default(), &AtomicBool::new(false));
+    let result = encode_target(
+        &model,
+        &wav,
+        &burn::tensor::Device::flex(),
+        &AtomicBool::new(false),
+    );
     assert!(
         result.is_err(),
         "a fake checkpoint was reported as an executed codec"
@@ -560,7 +567,6 @@ fn official_entry_does_not_accept_a_hash_as_a_loaded_codec() {
 #[cfg(feature = "cpu")]
 #[test]
 fn float_wav_reaches_the_independently_referenced_fixture_codec() {
-    use burn::backend::NdArray;
     use omni_lfm3::{
         Precision,
         codec::{CodecConfig, CodecEncoder},
@@ -588,11 +594,11 @@ fn float_wav_reaches_the_independently_referenced_fixture_codec() {
         .with_backbone(backbone)
         .unwrap();
     let weights = Weights::open_file(&source.join("synthetic.bin")).unwrap();
-    let encoder = CodecEncoder::<NdArray<f32>>::from_weights(
+    let encoder = CodecEncoder::from_weights(
         &weights,
         config,
         Precision::F32,
-        &Default::default(),
+        &burn::tensor::Device::flex(),
     )
     .unwrap();
     let (_root, model, wav) = fixture();
@@ -638,7 +644,6 @@ fn float_wav_reaches_the_independently_referenced_fixture_codec() {
 #[cfg(feature = "cpu")]
 #[test]
 fn captured_codec_remains_the_loaded_codec_after_source_replacement() {
-    use burn::backend::NdArray;
     use omni_lfm3::{
         Precision,
         codec::{CodecConfig, CodecEncoder},
@@ -707,11 +712,11 @@ fn captured_codec_remains_the_loaded_codec_after_source_replacement() {
             .with_backbone(backbone.clone())
             .unwrap();
         let weights = Weights::from_bytes(captured_weights).unwrap();
-        let encoder = CodecEncoder::<NdArray<f32>>::from_weights(
+        let encoder = CodecEncoder::from_weights(
             &weights,
             parsed,
             Precision::F32,
-            &Default::default(),
+            &burn::tensor::Device::flex(),
         )
         .unwrap();
         fs::write(codec.join("config.json"), &config).unwrap();
@@ -754,7 +759,6 @@ fn codec_snapshot_rejects_oversized_files_and_cancellation() {
 #[test]
 #[ignore = "requires a local official LFM3 checkpoint and independent codec reference"]
 fn official_codec_target_matches_independent_reference() {
-    use burn::backend::NdArray;
     use omni_rsi::speech_audio_target::encode_target;
     use serde::Deserialize;
 
@@ -783,9 +787,13 @@ fn official_codec_target_matches_independent_reference() {
         writer.write_sample(*sample).unwrap();
     }
     writer.finalize().unwrap();
-    let result =
-        encode_target::<NdArray<f32>>(&model, &wav, &Default::default(), &AtomicBool::new(false))
-            .unwrap();
+    let result = encode_target(
+        &model,
+        &wav,
+        &burn::tensor::Device::flex(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(
         &result.frames()[..result.frames().len() - 1],
         reference.frames

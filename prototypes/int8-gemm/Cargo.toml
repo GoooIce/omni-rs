@@ -2,14 +2,16 @@
 name = "int8-gemm"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 publish = false
 description = "Standalone CubeCL int8 gemm probe. Tuning stays here until a kernel replaces omni-kernel."
 
 [dependencies]
-burn = { version = "=0.21.0", default-features = false, features = ["std", "metal", "fusion"] }
-burn-cubecl = { version = "=0.21.0", default-features = false, features = ["std"] }
-burn-fusion = { version = "=0.21.0", default-features = false, features = ["std"] }
-burn-ir = { version = "=0.21.0", default-features = false, features = ["std"] }
-cubecl = { version = "=0.10.0", default-features = false, features = ["std", "wgpu"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "metal", "fusion"] }
+burn-cubecl = { version = "=0.22.1", default-features = false, features = ["std", "fusion", "metal"] }
+burn-dispatch = { version = "=0.22.1", default-features = false, features = ["std"] }
+burn-fusion = { version = "=0.22.1", default-features = false, features = ["std"] }
+burn-ir = { version = "=0.22.1", default-features = false, features = ["std"] }
+cubecl = { version = "=0.11.4", default-features = false, features = ["std", "wgpu"] }
+cubecl-cpp = { version = "=0.11.4", default-features = false, features = ["metal"] }
 log = "0.4"

@@ -8,7 +8,7 @@ use crate::{
     vae::Vae,
     vision::Vision,
 };
-use burn::tensor::{FloatDType, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor, TensorData};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -169,21 +169,21 @@ pub fn validate_output_path(path: &Path, sources: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-pub struct Model<B: Backend> {
+pub struct Model {
     pub config: Config,
-    pub text: TextEncoder<B>,
-    pub dit: Dit<B>,
-    pub vae: Vae<B>,
-    vision: Option<Vision<B>>,
+    pub text: TextEncoder,
+    pub dit: Dit,
+    pub vae: Vae,
+    vision: Option<Vision>,
     root: PathBuf,
     precision: Precision,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Model<B> {
+impl Model {
     pub fn load(
         root: &Path,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
         cancel: &AtomicBool,
         mut progress: impl FnMut(Progress),
     ) -> Result<Self> {
@@ -207,7 +207,7 @@ impl<B: Backend> Model<B> {
             &mut progress,
         )?;
         let vae = Vae::load(root, &config.vae, precision, device, cancel, &mut progress)?;
-        B::sync(device).map_err(|e| Error::Config(e.to_string()))?;
+        device.sync().map_err(|e| Error::Config(e.to_string()))?;
         check_cancel(cancel)?;
         Ok(Self {
             config,
@@ -289,7 +289,7 @@ impl<B: Backend> Model<B> {
 
     fn denoise_observed_row(
         &mut self,
-        state: &mut Generation<B>,
+        state: &mut Generation,
         row: crate::ObservationRow,
         observation: &mut crate::DenoisingObservation,
         cancel: &AtomicBool,
@@ -323,7 +323,7 @@ impl<B: Backend> Model<B> {
         cancel: &AtomicBool,
         mut progress: &mut impl FnMut(Progress),
         noise: Option<Vec<f32>>,
-    ) -> Result<Generation<B>> {
+    ) -> Result<Generation> {
         options.validate()?;
         let (width, height) = options.output_dimensions()?;
         check_cancel(cancel)?;
@@ -354,12 +354,12 @@ impl<B: Backend> Model<B> {
                     &mut progress,
                 )?);
             }
-            let mean = Tensor::<B, 4>::from_data(
+            let mean = Tensor::<4>::from_data(
                 TensorData::new(self.config.vae.latents_mean.clone(), [1, 64, 1, 1]),
                 &self.device,
             )
             .cast(self.precision.dtype());
-            let std = Tensor::<B, 4>::from_data(
+            let std = Tensor::<4>::from_data(
                 TensorData::new(self.config.vae.latents_std.clone(), [1, 64, 1, 1]),
                 &self.device,
             )
@@ -373,7 +373,7 @@ impl<B: Backend> Model<B> {
                 });
                 let h = image.grid_height;
                 let w = image.grid_width;
-                let patches = Tensor::<B, 3>::from_data(
+                let patches = Tensor::<3>::from_data(
                     TensorData::new(image.patches, [1, h * w, 1536]),
                     &self.device,
                 )
@@ -388,7 +388,7 @@ impl<B: Backend> Model<B> {
                 )?;
                 grids.push((feature.height, feature.width));
                 features.push(feature);
-                let rgba = Tensor::<B, 4>::from_data(
+                let rgba = Tensor::<4>::from_data(
                     TensorData::new(image.vae_pixels, [1, 4, h * 16, w * 16]),
                     &self.device,
                 )
@@ -402,7 +402,9 @@ impl<B: Backend> Model<B> {
                     height: h,
                     width: w,
                 });
-                B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+                self.device
+                    .sync()
+                    .map_err(|e| Error::Config(e.to_string()))?;
             }
         }
         let reference_seconds = start.elapsed().as_secs_f64();
@@ -440,7 +442,9 @@ impl<B: Backend> Model<B> {
             None
         };
         drop(features);
-        B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+        self.device
+            .sync()
+            .map_err(|e| Error::Config(e.to_string()))?;
         let text_seconds = text_start.elapsed().as_secs_f64();
         let h = height / 16;
         let w = width / 16;
@@ -455,7 +459,7 @@ impl<B: Backend> Model<B> {
             return Err(Error::Config("初始噪声长度与画布不一致".into()));
         }
         let latents =
-            Tensor::<B, 3>::from_data(TensorData::new(noise, [1, channels, h * w]), &self.device)
+            Tensor::<3>::from_data(TensorData::new(noise, [1, channels, h * w]), &self.device)
                 .swap_dims(1, 2)
                 .cast(self.precision.dtype());
         let cache = Cache::new(self.config.dit.num_layers);
@@ -483,7 +487,7 @@ impl<B: Backend> Model<B> {
     }
     fn finish_generation(
         &self,
-        state: Generation<B>,
+        state: Generation,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
     ) -> Result<GeneratedImage> {
@@ -534,7 +538,7 @@ impl<B: Backend> Model<B> {
 
     fn decode_latents(
         &self,
-        latents: Tensor<B, 3>,
+        latents: Tensor<3>,
         width: usize,
         height: usize,
         h: usize,
@@ -545,12 +549,12 @@ impl<B: Backend> Model<B> {
     ) -> Result<image::RgbaImage> {
         check_cancel(cancel)?;
         let latents = latents.swap_dims(1, 2).reshape([1, channels, h, w]);
-        let mean = Tensor::<B, 4>::from_data(
+        let mean = Tensor::<4>::from_data(
             TensorData::new(self.config.vae.latents_mean.clone(), [1, channels, 1, 1]),
             &self.device,
         )
         .cast(self.precision.dtype());
-        let std = Tensor::<B, 4>::from_data(
+        let std = Tensor::<4>::from_data(
             TensorData::new(self.config.vae.latents_std.clone(), [1, channels, 1, 1]),
             &self.device,
         )
@@ -563,7 +567,7 @@ impl<B: Backend> Model<B> {
         let values = rgba
             .cast(FloatDType::F32)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Config(format!("读取图像失败：{e:?}")))?;
         check_cancel(cancel)?;
         if values.iter().any(|v| !v.is_finite()) {
@@ -583,7 +587,7 @@ impl<B: Backend> Model<B> {
 
     fn advance_generations(
         &self,
-        work: &mut [(&mut Generation<B>, &AtomicBool)],
+        work: &mut [(&mut Generation, &AtomicBool)],
         progress: &mut impl FnMut(Progress),
     ) -> Result<()> {
         use crate::dit::Prediction;
@@ -668,31 +672,33 @@ impl<B: Backend> Model<B> {
             state.latents = euler_step(state.latents.clone(), noise, next - sigma, self.precision);
             state.step += 1;
         }
-        B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+        self.device
+            .sync()
+            .map_err(|e| Error::Config(e.to_string()))?;
         Ok(())
     }
 }
 
 /// Match PyTorch's three FP16 arithmetic boundaries rather than silently
 /// merging the expression into one full-precision multiply-add.
-pub fn classifier_free_guidance<B: Backend>(
-    positive: Tensor<B, 3>,
-    negative: Tensor<B, 3>,
+pub fn classifier_free_guidance(
+    positive: Tensor<3>,
+    negative: Tensor<3>,
     scale: f32,
     precision: Precision,
-) -> Tensor<B, 3> {
+) -> Tensor<3> {
     let delta = (positive.cast(FloatDType::F32) - negative.clone().cast(FloatDType::F32))
         .cast(precision.dtype());
     let scaled = (delta.cast(FloatDType::F32) * scale).cast(precision.dtype());
     (negative.cast(FloatDType::F32) + scaled.cast(FloatDType::F32)).cast(precision.dtype())
 }
 
-pub fn euler_step<B: Backend>(
-    latents: Tensor<B, 3>,
-    velocity: Tensor<B, 3>,
+pub fn euler_step(
+    latents: Tensor<3>,
+    velocity: Tensor<3>,
     delta: f32,
     precision: Precision,
-) -> Tensor<B, 3> {
+) -> Tensor<3> {
     (latents.cast(FloatDType::F32) + velocity.cast(FloatDType::F32) * delta).cast(precision.dtype())
 }
 
@@ -719,18 +725,18 @@ pub fn gaussian_noise(count: usize, seed: u64) -> Vec<f32> {
     output
 }
 
-struct Generation<B: Backend> {
+struct Generation {
     options: Options,
     start: Instant,
     reference_seconds: f64,
     text_seconds: f64,
     denoise_start: Instant,
-    latents: Tensor<B, 3>,
-    text: Tensor<B, 3>,
-    references: Vec<ReferenceLatent<B>>,
+    latents: Tensor<3>,
+    text: Tensor<3>,
+    references: Vec<ReferenceLatent>,
     spans: Vec<crate::text::ImageSpan>,
-    negative: Option<(Tensor<B, 3>, Vec<crate::text::ImageSpan>, Cache<B>)>,
-    cache: Cache<B>,
+    negative: Option<(Tensor<3>, Vec<crate::text::ImageSpan>, Cache)>,
+    cache: Cache,
     step: usize,
     width: usize,
     height: usize,

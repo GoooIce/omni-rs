@@ -14,10 +14,8 @@ use std::{
     time::Instant,
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use burn::backend::wgpu::{Metal, graphics, init_setup};
-    let device = Default::default();
-    init_setup::<graphics::Metal>(&device, Default::default());
-    let model = Arc::new(Model::<Metal>::from_directory(
+    let device = burn::tensor::Device::metal(Default::default());
+    let model = Arc::new(Model::from_directory(
         std::path::Path::new("models/Confucius4-R2T2"),
         Precision::F16,
         &device,

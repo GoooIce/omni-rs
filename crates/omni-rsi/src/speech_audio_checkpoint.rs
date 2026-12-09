@@ -4,9 +4,9 @@ use crate::{
     number_audio_v3::v3_audio_implementation_hash_for_backend,
     speech_audio_data::AudioDataset,
     speech_checkpoint::{atomic_json, implementation_hash},
-    speech_training::{SpeechOptimizer, SpeechOptimizerSnapshot},
+    speech_training::{SpeechOptimizer, SpeechOptimizerSnapshot, backend_name},
 };
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::Device;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -163,9 +163,9 @@ pub(crate) fn hash_audio_sources(domain: &[u8], parent: &str, sources: &[(&str, 
 /// Bind legacy audio training only to its actual shared execution sources.
 pub fn audio_implementation_hash() -> Result<String, String> {
     #[cfg(feature = "cpu")]
-    let backend = "autodiff<ndarray>";
+    let backend = "dispatch<autodiff<flex>>";
     #[cfg(not(feature = "cpu"))]
-    let backend = "autodiff<cubecl<wgpu<msl>>>";
+    let backend = "dispatch<autodiff<fusion<cubecl<wgpu<msl>>>>>";
     audio_implementation_hash_for_backend(backend)
 }
 
@@ -187,8 +187,15 @@ pub fn audio_implementation_hash_for_backend(backend: &str) -> Result<String, St
 
 fn checked_backend_graph<'a>(backend: &str, cpu: &'a str, gpu: &'a str) -> Result<&'a str, String> {
     let backend_hash = match backend {
-        "autodiff<ndarray>" | "ndarray" => cpu,
-        "autodiff<cubecl<wgpu<msl>>>" | "cubecl<wgpu<msl>>" => gpu,
+        "dispatch<autodiff<flex>>" | "dispatch<flex>" | "autodiff<flex>" | "flex" => cpu,
+        "dispatch<autodiff<fusion<cubecl<wgpu<msl>>>>>"
+        | "dispatch<fusion<cubecl<wgpu<msl>>>>"
+        | "dispatch<autodiff<cubecl<wgpu<msl>>>>"
+        | "dispatch<cubecl<wgpu<msl>>>"
+        | "autodiff<fusion<cubecl<wgpu<msl>>>>"
+        | "fusion<cubecl<wgpu<msl>>>"
+        | "autodiff<cubecl<wgpu<msl>>>"
+        | "cubecl<wgpu<msl>>" => gpu,
         _ => return Err("unsupported audio training backend".into()),
     };
     if backend_hash == "backend-unverified-context" {
@@ -298,16 +305,16 @@ impl AudioCheckpoint {
         &self.progress
     }
 
-    pub fn new<B: AutodiffBackend>(
+    pub fn new(
         protocol: AudioProtocol,
         progress: AudioProgress,
-        optimizer: &SpeechOptimizer<B>,
+        optimizer: &SpeechOptimizer,
     ) -> Result<Self, String> {
         validate(&protocol, &progress)?;
         let (a, b) = optimizer.adapter().weights();
         if a.dims() != [4, protocol.width]
             || b.dims() != [protocol.width, 4]
-            || B::name(&a.device()) != protocol.backend
+            || backend_name(&a.device()) != protocol.backend
         {
             return Err("audio optimizer does not match its protocol".into());
         }
@@ -349,18 +356,18 @@ impl AudioCheckpoint {
     /// A preflight result cannot restore optimizer state without `load(expected)`:
     /// ```compile_fail
     /// # use omni_rsi::speech_audio_checkpoint::AudioCheckpoint;
-    /// # use burn::tensor::backend::AutodiffBackend;
-    /// fn restore_from_preflight<B: AutodiffBackend>(state: &std::path::Path, device: &B::Device) {
+    /// # use burn::tensor::Device;
+    /// fn restore_from_preflight(state: &std::path::Path, device: &Device) {
     ///     let info = AudioCheckpoint::inspect(state).unwrap().unwrap();
-    ///     let _ = info.restore::<B>(device);
+    ///     let _ = info.restore(device);
     /// }
     /// ```
-    /// A checkpoint obtained through the checked API supports the same generic call:
+    /// A checkpoint obtained through the checked API supports the same call:
     /// ```no_run
     /// # use omni_rsi::speech_audio_checkpoint::AudioCheckpoint;
-    /// # use burn::tensor::backend::AutodiffBackend;
-    /// fn restore_checked<B: AutodiffBackend>(checkpoint: &AudioCheckpoint, device: &B::Device) {
-    ///     let _ = checkpoint.restore::<B>(device);
+    /// # use burn::tensor::Device;
+    /// fn restore_checked(checkpoint: &AudioCheckpoint, device: &Device) {
+    ///     let _ = checkpoint.restore(device);
     /// }
     /// fn inspect_only(state: &std::path::Path) {
     ///     let info = AudioCheckpoint::inspect(state).unwrap().unwrap();
@@ -409,6 +416,15 @@ impl AudioCheckpoint {
             return Err("audio checkpoint hash mismatch".into());
         }
         let checkpoint: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if matches!(
+            checkpoint.protocol.backend.as_str(),
+            "autodiff<ndarray>" | "ndarray"
+        ) {
+            return Err(
+                "audio checkpoint implementation changed; existing state is untouched; use its original binary"
+                    .into(),
+            );
+        }
         validate(&checkpoint.protocol, &checkpoint.progress)?;
         Ok(Some((checkpoint, id)))
     }
@@ -427,12 +443,9 @@ impl AudioCheckpoint {
         Ok(Some(checkpoint))
     }
 
-    pub fn restore<B: AutodiffBackend>(
-        &self,
-        device: &B::Device,
-    ) -> Result<SpeechOptimizer<B>, String> {
+    pub fn restore(&self, device: &Device) -> Result<SpeechOptimizer, String> {
         validate(&self.protocol, &self.progress)?;
-        if B::name(device) != self.protocol.backend {
+        if backend_name(device) != self.protocol.backend {
             return Err("audio checkpoint backend does not match its protocol".into());
         }
         let optimizer = SpeechOptimizer::restore(self.optimizer.clone(), device)?;
@@ -453,33 +466,45 @@ mod backend_identity_tests {
         let cpu = "1".repeat(64);
         let gpu = "2".repeat(64);
         assert_eq!(
-            checked_backend_graph("autodiff<ndarray>", &cpu, &gpu).unwrap(),
+            checked_backend_graph("dispatch<autodiff<flex>>", &cpu, &gpu).unwrap(),
             cpu
         );
         assert_eq!(
-            checked_backend_graph("autodiff<cubecl<wgpu<msl>>>", &cpu, &gpu).unwrap(),
+            checked_backend_graph("dispatch<autodiff<fusion<cubecl<wgpu<msl>>>>>", &cpu, &gpu)
+                .unwrap(),
             gpu
         );
         assert!(checked_backend_graph("custom-unknown-backend", &cpu, &gpu).is_err());
         assert!(
-            checked_backend_graph("autodiff<cubecl<wgpu<msl>>>", &cpu, "backend-not-enabled")
-                .is_err()
+            checked_backend_graph(
+                "dispatch<autodiff<fusion<cubecl<wgpu<msl>>>>>",
+                &cpu,
+                "backend-not-enabled"
+            )
+            .is_err()
         );
         assert!(
-            checked_backend_graph("autodiff<ndarray>", "backend-unverified-context", &gpu).is_err()
+            checked_backend_graph(
+                "dispatch<autodiff<flex>>",
+                "backend-unverified-context",
+                &gpu
+            )
+            .is_err()
         );
-        assert!(checked_backend_graph("autodiff<cubecl<wgpu<spirv>>>", &cpu, &gpu).is_err());
+        assert!(
+            checked_backend_graph("dispatch<autodiff<cubecl<wgpu<spirv>>>>", &cpu, &gpu).is_err()
+        );
+        assert!(checked_backend_graph("autodiff<ndarray>", &cpu, &gpu).is_err());
     }
 }
 
 #[cfg(all(test, feature = "cpu"))]
 mod tests {
     use super::*;
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
-    type Cpu = Autodiff<NdArray<f32>>;
+
+    fn cpu_device() -> Device {
+        Device::flex().autodiff()
+    }
 
     fn protocol() -> AudioProtocol {
         AudioProtocol {
@@ -488,7 +513,7 @@ mod tests {
             codec_hash: "2".repeat(64),
             dataset_hash: "3".repeat(64),
             implementation_hash: audio_implementation_hash().unwrap(),
-            backend: Cpu::name(&Default::default()),
+            backend: backend_name(&cpu_device()),
             width: 16,
             train_records: 2,
             mask_seed: 159,
@@ -509,7 +534,7 @@ mod tests {
         assert_eq!(legacy, audio_implementation_hash().unwrap());
         assert_eq!(
             v3_hash,
-            v3_audio_implementation_hash_for_backend("autodiff<ndarray>").unwrap()
+            v3_audio_implementation_hash_for_backend("dispatch<autodiff<flex>>").unwrap()
         );
 
         for name in [
@@ -570,8 +595,8 @@ mod tests {
 
     #[test]
     fn checkpoint_version_cannot_use_the_other_paths_implementation_identity() {
-        let device = Default::default();
-        let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 1, &device).unwrap();
+        let device = cpu_device();
+        let optimizer = SpeechOptimizer::new(16, 4, 1, &device).unwrap();
         let mut value = protocol();
         assert!(AudioCheckpoint::new(value.clone(), AudioProgress::default(), &optimizer).is_ok());
         value.version = 2;
@@ -583,7 +608,7 @@ mod tests {
         assert!(AudioCheckpoint::new(value, AudioProgress::default(), &optimizer).is_err());
     }
 
-    fn update(optimizer: &mut SpeechOptimizer<Cpu>) {
+    fn update(optimizer: &mut SpeechOptimizer) {
         let (a, b) = optimizer.adapter().weights();
         optimizer
             .update(
@@ -597,7 +622,8 @@ mod tests {
     fn checkpoint_is_isolated_and_rejects_changed_or_corrupt_state() {
         let root = tempfile::tempdir().unwrap();
         let protocol = protocol();
-        let mut optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 1, &Default::default()).unwrap();
+        let device = cpu_device();
+        let mut optimizer = SpeechOptimizer::new(16, 4, 1, &device).unwrap();
         update(&mut optimizer);
         let progress = AudioProgress {
             epoch: 1,
@@ -612,7 +638,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(restored.progress, progress);
-        let mut resumed = restored.restore::<Cpu>(&Default::default()).unwrap();
+        let mut resumed = restored.restore(&device).unwrap();
         assert_eq!(resumed.export().unwrap(), optimizer.export().unwrap());
         update(&mut optimizer);
         update(&mut resumed);

@@ -4,22 +4,20 @@ use crate::{
     config::VaeConfig,
     ops::{attention, residual},
 };
-use burn::tensor::{
-    FloatDType, Tensor, activation::silu, backend::Backend, module, ops::ConvOptions,
-};
+use burn::tensor::{Device, FloatDType, Tensor, activation::silu, module, ops::ConvOptions};
 use omni_r2t2::weights::Weights;
 use omni_r2t2::{loading::CancellableWeights, weights::WeightSource};
 use std::{path::Path, sync::atomic::AtomicBool};
 
-struct Conv<B: Backend> {
-    w: Tensor<B, 4>,
-    b: Tensor<B, 1>,
+struct Conv {
+    w: Tensor<4>,
+    b: Tensor<1>,
     stride: usize,
     padding: usize,
 }
-impl<B: Backend> Conv<B> {
+impl Conv {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
@@ -27,7 +25,7 @@ impl<B: Backend> Conv<B> {
         stride: usize,
         padding: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             w: w.tensor(
@@ -41,7 +39,7 @@ impl<B: Backend> Conv<B> {
             padding,
         })
     }
-    fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         module::conv2d(
             x,
             self.w.clone(),
@@ -51,18 +49,18 @@ impl<B: Backend> Conv<B> {
     }
 }
 
-struct ChannelNorm<B: Backend> {
-    gamma: Tensor<B, 4>,
+struct ChannelNorm {
+    gamma: Tensor<4>,
     channels: usize,
 }
-impl<B: Backend> ChannelNorm<B> {
+impl ChannelNorm {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         channels: usize,
         rank: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let gamma = if rank == 3 {
             w.tensor::<3>(&format!("{name}.gamma"), [channels, 1, 1], p, d)?
@@ -73,7 +71,7 @@ impl<B: Backend> ChannelNorm<B> {
         };
         Ok(Self { gamma, channels })
     }
-    fn forward(&self, x: Tensor<B, 4>, p: Precision) -> Tensor<B, 4> {
+    fn forward(&self, x: Tensor<4>, p: Precision) -> Tensor<4> {
         // Normalize each pixel across channels, bounding the FP32 temporary.
         // A full [1, 288, 1696, 2528] cast needs 4,939,186,176 bytes, beyond
         // the Metal runtime's single-buffer limit on the target machine.
@@ -85,7 +83,7 @@ impl<B: Backend> ChannelNorm<B> {
         }
         self.forward_full(x, p)
     }
-    fn forward_rows(&self, x: Tensor<B, 4>, p: Precision, rows: usize) -> Tensor<B, 4> {
+    fn forward_rows(&self, x: Tensor<4>, p: Precision, rows: usize) -> Tensor<4> {
         let [b, c, h, w] = x.dims();
         let parts = (0..h)
             .step_by(rows)
@@ -99,28 +97,28 @@ impl<B: Backend> ChannelNorm<B> {
             .collect();
         Tensor::cat(parts, 2)
     }
-    fn forward_full(&self, x: Tensor<B, 4>, p: Precision) -> Tensor<B, 4> {
+    fn forward_full(&self, x: Tensor<4>, p: Precision) -> Tensor<4> {
         let x = x.cast(FloatDType::F32);
         let denom = x.clone().square().sum_dim(1).sqrt().clamp_min(1e-12);
         (x / denom).cast(p.dtype()) * (self.channels as f64).sqrt() * self.gamma.clone()
     }
 }
 
-struct Resnet<B: Backend> {
-    norm1: ChannelNorm<B>,
-    norm2: ChannelNorm<B>,
-    conv1: Conv<B>,
-    conv2: Conv<B>,
-    shortcut: Option<Conv<B>>,
+struct Resnet {
+    norm1: ChannelNorm,
+    norm2: ChannelNorm,
+    conv1: Conv,
+    conv2: Conv,
+    shortcut: Option<Conv>,
 }
-impl<B: Backend> Resnet<B> {
+impl Resnet {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             norm1: ChannelNorm::load(w, &format!("{name}.norm1"), input, 4, p, d)?,
@@ -144,7 +142,7 @@ impl<B: Backend> Resnet<B> {
             },
         })
     }
-    fn forward(&self, x: Tensor<B, 4>, p: Precision) -> Tensor<B, 4> {
+    fn forward(&self, x: Tensor<4>, p: Precision) -> Tensor<4> {
         let skip = self
             .shortcut
             .as_ref()
@@ -155,20 +153,20 @@ impl<B: Backend> Resnet<B> {
     }
 }
 
-struct Mid<B: Backend> {
-    first: Resnet<B>,
-    last: Resnet<B>,
-    norm: ChannelNorm<B>,
-    qkv: Conv<B>,
-    out: Conv<B>,
+struct Mid {
+    first: Resnet,
+    last: Resnet,
+    norm: ChannelNorm,
+    qkv: Conv,
+    out: Conv,
 }
-impl<B: Backend> Mid<B> {
+impl Mid {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         base: &str,
         width: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             first: Resnet::load(w, &format!("{base}.resnets.0"), width, width, p, d)?,
@@ -198,7 +196,7 @@ impl<B: Backend> Mid<B> {
             )?,
         })
     }
-    fn forward(&self, x: Tensor<B, 4>, p: Precision) -> Tensor<B, 4> {
+    fn forward(&self, x: Tensor<4>, p: Precision) -> Tensor<4> {
         let x = self.first.forward(x, p);
         let [b, c, h, w] = x.dims();
         let y = self
@@ -216,7 +214,7 @@ impl<B: Backend> Mid<B> {
     }
 }
 
-fn nearest2<B: Backend>(x: Tensor<B, 4>) -> Tensor<B, 4> {
+fn nearest2(x: Tensor<4>) -> Tensor<4> {
     let [b, c, h, w] = x.dims();
     x.reshape([b, c, h, 1, w, 1])
         .repeat_dim(3, 2)
@@ -225,12 +223,7 @@ fn nearest2<B: Backend>(x: Tensor<B, 4>) -> Tensor<B, 4> {
 }
 
 /// Exact single-frame residual shortcut, including Wan's zero temporal prefix.
-fn avg_down<B: Backend>(
-    x: Tensor<B, 4>,
-    output: usize,
-    spatial: usize,
-    temporal: usize,
-) -> Tensor<B, 4> {
+fn avg_down(x: Tensor<4>, output: usize, spatial: usize, temporal: usize) -> Tensor<4> {
     let [b, c, h, w] = x.dims();
     let x = x
         .reshape([b, c, h / spatial, spatial, w / spatial, spatial])
@@ -248,7 +241,7 @@ fn avg_down<B: Backend>(
         .reshape([b, output, h / spatial, w / spatial])
 }
 
-fn dup_up<B: Backend>(x: Tensor<B, 4>, output: usize, temporal: usize) -> Tensor<B, 4> {
+fn dup_up(x: Tensor<4>, output: usize, temporal: usize) -> Tensor<4> {
     let [b, c, h, w] = x.dims();
     let repeats = output * temporal * 4 / c;
     x.reshape([b, c, 1, h, w])
@@ -260,15 +253,15 @@ fn dup_up<B: Backend>(x: Tensor<B, 4>, output: usize, temporal: usize) -> Tensor
         .reshape([b, output, h * 2, w * 2])
 }
 
-struct Stage<B: Backend> {
-    blocks: Vec<Resnet<B>>,
-    resample: Option<Conv<B>>,
+struct Stage {
+    blocks: Vec<Resnet>,
+    resample: Option<Conv>,
     output: usize,
     temporal: usize,
     up: bool,
 }
-impl<B: Backend> Stage<B> {
-    fn forward(&self, x: Tensor<B, 4>, p: Precision, cancel: &AtomicBool) -> Result<Tensor<B, 4>> {
+impl Stage {
+    fn forward(&self, x: Tensor<4>, p: Precision, cancel: &AtomicBool) -> Result<Tensor<4>> {
         let original = x.clone();
         let mut x = x;
         for block in &self.blocks {
@@ -305,21 +298,21 @@ impl<B: Backend> Stage<B> {
     }
 }
 
-struct Stack<B: Backend> {
-    input: Conv<B>,
-    mid: Mid<B>,
-    stages: Vec<Stage<B>>,
-    norm: ChannelNorm<B>,
-    output: Conv<B>,
+struct Stack {
+    input: Conv,
+    mid: Mid,
+    stages: Vec<Stage>,
+    norm: ChannelNorm,
+    output: Conv,
     up: bool,
 }
-impl<B: Backend> Stack<B> {
+impl Stack {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         c: &VaeConfig,
         up: bool,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
     ) -> Result<Self> {
@@ -400,7 +393,7 @@ impl<B: Backend> Stack<B> {
                 temporal,
                 up,
             });
-            B::sync(d).map_err(|e| Error::Config(e.to_string()))?;
+            d.sync().map_err(|e| Error::Config(e.to_string()))?;
             progress(Progress {
                 stage: if up {
                     "load_vae_decoder"
@@ -433,11 +426,11 @@ impl<B: Backend> Stack<B> {
     }
     fn forward(
         &self,
-        x: Tensor<B, 4>,
+        x: Tensor<4>,
         p: Precision,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-    ) -> Result<Tensor<B, 4>> {
+    ) -> Result<Tensor<4>> {
         check_cancel(cancel)?;
         let mut x = self.input.forward(x);
         if self.up {
@@ -446,7 +439,9 @@ impl<B: Backend> Stack<B> {
         for (i, stage) in self.stages.iter().enumerate() {
             check_cancel(cancel)?;
             x = stage.forward(x, p, cancel)?;
-            B::sync(&x.device()).map_err(|e| Error::Config(e.to_string()))?;
+            x.device()
+                .sync()
+                .map_err(|e| Error::Config(e.to_string()))?;
             progress(Progress {
                 stage: if self.up { "vae_decode" } else { "vae_encode" },
                 current: i + 1,
@@ -460,20 +455,20 @@ impl<B: Backend> Stack<B> {
     }
 }
 
-pub struct Vae<B: Backend> {
-    encoder: Stack<B>,
-    decoder: Stack<B>,
-    quant: Conv<B>,
-    post_quant: Conv<B>,
+pub struct Vae {
+    encoder: Stack,
+    decoder: Stack,
+    quant: Conv,
+    post_quant: Conv,
     p: Precision,
     channels: usize,
 }
-impl<B: Backend> Vae<B> {
+impl Vae {
     pub fn load(
         root: &Path,
         c: &VaeConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
     ) -> Result<Self> {
@@ -491,10 +486,10 @@ impl<B: Backend> Vae<B> {
     }
     pub fn encode(
         &self,
-        rgba: Tensor<B, 4>,
+        rgba: Tensor<4>,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-    ) -> Result<Tensor<B, 4>> {
+    ) -> Result<Tensor<4>> {
         let x = self.encoder.forward(rgba, self.p, cancel, progress)?;
         let x = self.quant.forward(x);
         let [b, _, h, w] = x.dims();
@@ -502,10 +497,10 @@ impl<B: Backend> Vae<B> {
     }
     pub fn decode(
         &self,
-        latents: Tensor<B, 4>,
+        latents: Tensor<4>,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-    ) -> Result<Tensor<B, 4>> {
+    ) -> Result<Tensor<4>> {
         let x = self.post_quant.forward(latents);
         Ok(self
             .decoder
@@ -517,12 +512,11 @@ impl<B: Backend> Vae<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::{backend::NdArray, tensor::TensorData};
-    type B = NdArray<f32>;
+    use burn::tensor::TensorData;
     #[test]
     fn channel_normalization_chunks_preserve_pixels_and_channel_reduction() {
-        let d = Default::default();
-        let norm = ChannelNorm::<B> {
+        let d = Device::flex();
+        let norm = ChannelNorm {
             gamma: Tensor::from_data(TensorData::new(vec![0.5, 1.0, 1.5, 2.0], [1, 4, 1, 1]), &d),
             channels: 4,
         };
@@ -533,19 +527,19 @@ mod tests {
         let expected = norm
             .forward_full(x.clone(), Precision::F32)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         let actual = norm
             .forward_rows(x, Precision::F32, 3)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         assert_eq!(actual, expected);
         let zeros = Tensor::zeros([1, 4, 7, 5], &d);
         assert!(
             norm.forward_rows(zeros, Precision::F32, 3)
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .unwrap()
                 .iter()
                 .all(|x| *x == 0.0)
@@ -553,24 +547,27 @@ mod tests {
     }
     #[test]
     fn spatial_temporal_shortcuts_preserve_checkpoint_channel_order() {
-        let d = Default::default();
-        let x = Tensor::<B, 4>::from_data(
+        let d = Device::flex();
+        let x = Tensor::<4>::from_data(
             TensorData::new((1..=16).map(|x| x as f32).collect::<Vec<_>>(), [1, 4, 2, 2]),
             &d,
         );
         let down = avg_down(x.clone(), 4, 2, 2)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         assert_eq!(down, vec![1.25, 3.25, 5.25, 7.25]);
-        let up = dup_up(x.clone(), 2, 2).into_data().to_vec::<f32>().unwrap();
+        let up = dup_up(x.clone(), 2, 2)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
         assert_eq!(
             &up[..16],
             &[
                 5., 5., 6., 6., 5., 5., 6., 6., 7., 7., 8., 8., 7., 7., 8., 8.
             ]
         );
-        let nearest = nearest2(x).into_data().to_vec::<f32>().unwrap();
+        let nearest = nearest2(x).into_data().try_to_vec::<f32>().unwrap();
         assert_eq!(
             &nearest[..16],
             &[

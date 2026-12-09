@@ -1,6 +1,6 @@
 //! Cooperative checkpoint loading. Each weight read/upload is an interruption point.
 use crate::{Error, Precision, Result, weights::WeightSource};
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::{Device, Tensor};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn check(cancel: &AtomicBool) -> Result<()> {
@@ -30,7 +30,7 @@ impl<'a, W, F: Fn(&str)> CancellableWeights<'a, W, F> {
         check(self.cancel)
     }
 }
-impl<B: Backend, W: WeightSource<B>, F: Fn(&str)> WeightSource<B> for CancellableWeights<'_, W, F> {
+impl<W: WeightSource, F: Fn(&str)> WeightSource for CancellableWeights<'_, W, F> {
     fn contains(&self, name: &str) -> bool {
         self.weights.contains(name)
     }
@@ -43,8 +43,8 @@ impl<B: Backend, W: WeightSource<B>, F: Fn(&str)> WeightSource<B> for Cancellabl
         name: &str,
         shape: [usize; D],
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, D>> {
+        device: &Device,
+    ) -> Result<Tensor<D>> {
         self.before(name)?;
         self.weights.tensor(name, shape, precision, device)
     }
@@ -55,8 +55,8 @@ impl<B: Backend, W: WeightSource<B>, F: Fn(&str)> WeightSource<B> for Cancellabl
         start: usize,
         end: usize,
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, 2>> {
+        device: &Device,
+    ) -> Result<Tensor<2>> {
         self.before(name)?;
         self.weights
             .rows(name, shape, start, end, precision, device)

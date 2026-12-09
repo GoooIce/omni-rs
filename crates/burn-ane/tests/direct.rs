@@ -1,15 +1,43 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use burn_ane::{Ane, AneDevice, AneOptions, AneRuntime, FallbackPolicy};
-use burn_backend::Backend;
-use burn_ndarray::NdArray;
-use burn_tensor::{Tensor, TensorData, activation, module};
+use burn_ane::{AneOptions, AneRuntime, FallbackPolicy};
+use burn_dispatch::backends::Ane;
+use burn_tensor::{Device, Tensor, TensorData, activation, module};
 
-fn tensor<B: Backend, const D: usize>(
-    shape: [usize; D],
-    scale: f32,
-    phase: f32,
-    d: &B::Device,
-) -> Tensor<B, D> {
+struct TestAne {
+    raw: burn_dispatch::devices::AneDevice,
+    device: Device,
+}
+
+impl TestAne {
+    fn new(_fallback: (), options: AneOptions) -> Self {
+        let raw = burn_dispatch::devices::AneDevice::new(Default::default(), options);
+        let device = Device::new(raw.clone());
+        Self { raw, device }
+    }
+
+    fn stats(&self) -> burn_ane::AneStats {
+        self.raw.stats()
+    }
+
+    fn clear_cache(&self) {
+        self.raw.clear_cache();
+    }
+}
+
+impl From<&TestAne> for burn_tensor::TensorCreationOptions {
+    fn from(ane: &TestAne) -> Self {
+        (&ane.device).into()
+    }
+}
+
+impl std::ops::Deref for TestAne {
+    type Target = Device;
+    fn deref(&self) -> &Device {
+        &self.device
+    }
+}
+
+fn tensor<const D: usize>(shape: [usize; D], scale: f32, phase: f32, d: &Device) -> Tensor<D> {
     Tensor::from_data(
         TensorData::new(
             (0..shape.iter().product())
@@ -28,16 +56,16 @@ fn tensor<B: Backend, const D: usize>(
         d,
     )
 }
-fn values<B: Backend, const D: usize>(x: Tensor<B, D>) -> Vec<f32> {
-    x.into_data().convert::<f32>().to_vec().unwrap()
+fn values<const D: usize>(x: Tensor<D>) -> Vec<f32> {
+    x.into_data().convert::<f32>().try_to_vec().unwrap()
 }
 
 fn fp16_tensor<const D: usize>(
     shape: [usize; D],
     scale: f32,
     phase: f32,
-    d: &AneDevice,
-) -> Tensor<Ane, D> {
+    d: &TestAne,
+) -> Tensor<D> {
     Tensor::from_data(
         TensorData::new(
             (0..shape.iter().product())
@@ -49,7 +77,7 @@ fn fp16_tensor<const D: usize>(
                 .collect::<Vec<_>>(),
             shape,
         ),
-        (d, burn_backend::DType::F16),
+        (&**d, burn_backend::DType::F16),
     )
 }
 fn close(a: &[f32], b: &[f32], tolerance: f32) {
@@ -75,9 +103,9 @@ fn close(a: &[f32], b: &[f32], tolerance: f32) {
         "max error {err}, relative RMSE {relative}, tolerance {tolerance}"
     );
 }
-fn device() -> AneDevice {
-    AneDevice::new(
-        Default::default(),
+fn device() -> TestAne {
+    TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -86,7 +114,7 @@ fn device() -> AneDevice {
         },
     )
 }
-fn executed(d: &AneDevice) {
+fn executed(d: &TestAne) {
     let s = d.stats();
     assert!(s.direct_ane_graph_executions > 0, "{s:?}");
     assert_eq!(s.fallback_operations, 0);
@@ -98,20 +126,20 @@ fn executed(d: &AneDevice) {
 fn direct_linear_short_rows_multi_output_and_weight_changes() {
     for rows in [1, 7, 32] {
         for phase in [0., 0.9] {
-            fn run<B: Backend>(rows: usize, phase: f32, d: &B::Device) -> (Vec<f32>, Vec<f32>) {
-                let x = tensor::<B, 3>([1, rows, 512], 0.2, 0.1, d);
+            fn run(rows: usize, phase: f32, d: &Device) -> (Vec<f32>, Vec<f32>) {
+                let x = tensor::<3>([1, rows, 512], 0.2, 0.1, d);
                 let h = module::linear(
                     x,
-                    tensor::<B, 2>([512, 256], 0.02, phase, d),
-                    Some(tensor::<B, 1>([256], 0.02, 0.4, d)),
+                    tensor::<2>([512, 256], 0.02, phase, d),
+                    Some(tensor::<1>([256], 0.02, 0.4, d)),
                 );
                 let saved = h.clone();
                 let out = h.tanh();
                 (values(out), values(saved))
             }
             let d = device();
-            let a = run::<Ane>(rows, phase, &d);
-            let b = run::<NdArray>(rows, phase, &Default::default());
+            let a = run(rows, phase, &d);
+            let b = run(rows, phase, &Device::flex());
             close(&a.0, &b.0, 0.003);
             close(&a.1, &b.1, 0.003);
             executed(&d);
@@ -122,26 +150,26 @@ fn direct_linear_short_rows_multi_output_and_weight_changes() {
 #[test]
 fn direct_fp16_graph_boundaries_preserve_dtype_and_fallback_values() {
     use burn_backend::DType;
-    use burn_router::RunnerClient;
+    use burn_router::RouterClient;
     use burn_tensor::FloatDType;
 
     for n in [1, 7, 32, 33] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 row_bucket: 0,
                 ..Default::default()
             },
         );
-        let w = tensor::<Ane, 2>([256, 256], 0.02, 0.3, &d);
-        let x = tensor::<Ane, 3>([2, n, 256], 0.2, 0.1, &d).cast(FloatDType::F16);
+        let w = tensor::<2>([256, 256], 0.02, 0.3, &d);
+        let x = tensor::<3>([2, n, 256], 0.2, 0.1, &d).cast(FloatDType::F16);
         let h = module::linear(x, w.clone().cast(FloatDType::F16), None).tanh();
-        <Ane as Backend>::sync(&d).unwrap();
+        d.sync().unwrap();
         assert_eq!(h.dtype(), DType::F16);
         // Burn Router's public into_data converts to B::FloatElem (F32), even
         // for a stored FP16 tensor. Read the client to inspect actual storage.
-        let primitive = h.clone().into_primitive().tensor();
+        let primitive = h.clone().try_into_primitive::<Ane>().unwrap();
         let saved = pollster::block_on(
             primitive
                 .client
@@ -149,7 +177,7 @@ fn direct_fp16_graph_boundaries_preserve_dtype_and_fallback_values() {
                 .read_tensor_async(primitive.into_ir()),
         )
         .unwrap();
-        assert_eq!(saved.dtype, DType::F16);
+        assert_eq!(saved.dtype(), DType::F16);
         assert_eq!(saved.as_slice::<half::f16>().unwrap().len(), 2 * n * 256);
 
         // Keep the activation in FP16 for the next ANE graph, then request F32
@@ -158,23 +186,18 @@ fn direct_fp16_graph_boundaries_preserve_dtype_and_fallback_values() {
             .cast(FloatDType::F32)
             .sin();
         let actual = out.into_data();
-        assert_eq!(actual.dtype, DType::F32);
+        assert_eq!(actual.dtype(), DType::F32);
 
-        let cpu = Default::default();
-        let w = tensor::<NdArray, 2>([256, 256], 0.02, 0.3, &cpu);
-        let h = module::linear(
-            tensor::<NdArray, 3>([2, n, 256], 0.2, 0.1, &cpu),
-            w.clone(),
-            None,
-        )
-        .tanh();
+        let cpu = Device::flex();
+        let w = tensor::<2>([256, 256], 0.02, 0.3, &cpu);
+        let h = module::linear(tensor::<3>([2, n, 256], 0.2, 0.1, &cpu), w.clone(), None).tanh();
         close(
-            &saved.convert::<f32>().into_vec().unwrap(),
+            &saved.convert::<f32>().try_into_vec().unwrap(),
             &values(h.clone()),
             0.003,
         );
         close(
-            &actual.into_vec().unwrap(),
+            &actual.try_into_vec().unwrap(),
             &values(module::linear(h, w, None).sin()),
             0.003,
         );
@@ -184,7 +207,11 @@ fn direct_fp16_graph_boundaries_preserve_dtype_and_fallback_values() {
         assert_eq!(s.input_bytes, (2 * 2 * n * 256 * 2) as u64, "{s:?}");
         assert_eq!(s.output_bytes, s.input_bytes, "{s:?}");
         assert_eq!(s.fallback_operations, 1, "{s:?}");
-        assert_eq!(s.fallback_upload_bytes, (2 * n * 256 * 4) as u64, "{s:?}");
+        if cfg!(feature = "metal-shared") {
+            assert!(s.shared_metal_outputs > 0, "{s:?}");
+        } else {
+            assert_eq!(s.fallback_upload_bytes, (2 * n * 256 * 4) as u64, "{s:?}");
+        }
         assert_eq!(s.compilation_failures, 0, "{s:?}");
         assert!(
             s.direct_evaluate_ms > 0.
@@ -198,8 +225,8 @@ fn direct_fp16_graph_boundaries_preserve_dtype_and_fallback_values() {
 #[test]
 fn direct_native_outputs_survive_reuse_branches_and_graph_eviction() {
     use burn_tensor::FloatDType;
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             row_bucket: 16,
@@ -208,20 +235,16 @@ fn direct_native_outputs_survive_reuse_branches_and_graph_eviction() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
+    let cpu = Device::flex();
     let aw = fp16_tensor([64, 64], 0.02, 0.3, &d);
-    let bw = tensor::<NdArray, 2>([64, 64], 0.02, 0.3, &cpu);
+    let bw = tensor::<2>([64, 64], 0.02, 0.3, &cpu);
     let mut saved = Vec::new();
     for i in 0..7 {
         let phase = i as f32 * 0.7;
         let h = module::linear(fp16_tensor([2, 7, 64], 0.2, phase, &d), aw.clone(), None);
         let out = h.clone().tanh();
-        <Ane as Backend>::sync(&d).unwrap();
-        let expected = module::linear(
-            tensor::<NdArray, 3>([2, 7, 64], 0.2, phase, &cpu),
-            bw.clone(),
-            None,
-        );
+        d.sync().unwrap();
+        let expected = module::linear(tensor::<3>([2, 7, 64], 0.2, phase, &cpu), bw.clone(), None);
         saved.push((h, values(expected.clone())));
         saved.push((out, values(expected.tanh())));
     }
@@ -234,8 +257,7 @@ fn direct_native_outputs_survive_reuse_branches_and_graph_eviction() {
     let out = module::linear(branch.clone(), aw.clone(), None)
         .cast(FloatDType::F32)
         .sin();
-    let reference =
-        Tensor::<NdArray, 3>::from_data(TensorData::new(expected.clone(), [2, 7, 64]), &cpu);
+    let reference = Tensor::<3>::from_data(TensorData::new(expected.clone(), [2, 7, 64]), &cpu);
     close(
         &values(out),
         &values(module::linear(reference, bw, None).sin()),
@@ -243,7 +265,7 @@ fn direct_native_outputs_survive_reuse_branches_and_graph_eviction() {
     );
     let stats = d.stats();
     assert!(
-        stats.native_input_tensors > 0 && stats.cache_evictions > 0,
+        (stats.native_input_tensors + stats.shared_native_aliases) > 0 && stats.cache_evictions > 0,
         "{stats:?}"
     );
     assert_eq!(
@@ -263,16 +285,16 @@ fn direct_native_outputs_survive_reuse_branches_and_graph_eviction() {
 fn direct_native_output_pool_reuses_released_buffers() {
     let d = device();
     let w = fp16_tensor([64, 64], 0.02, 0.3, &d);
-    let cpu = Default::default();
-    let reference_w = tensor::<NdArray, 2>([64, 64], 0.02, 0.3, &cpu);
-    let mut previous: Option<(Tensor<Ane, 3>, Vec<f32>)> = None;
+    let cpu = Device::flex();
+    let reference_w = tensor::<2>([64, 64], 0.02, 0.3, &cpu);
+    let mut previous: Option<(Tensor<3>, Vec<f32>)> = None;
     let mut allocations = 0;
     for i in 0..12 {
         let phase = i as f32 * 0.3;
         let out = module::linear(fp16_tensor([1, 7, 64], 0.2, phase, &d), w.clone(), None);
-        <Ane as Backend>::sync(&d).unwrap();
+        d.sync().unwrap();
         let expected = values(module::linear(
-            tensor::<NdArray, 3>([1, 7, 64], 0.2, phase, &cpu),
+            tensor::<3>([1, 7, 64], 0.2, phase, &cpu),
             reference_w.clone(),
             None,
         ));
@@ -297,8 +319,8 @@ fn direct_native_output_pool_reuses_released_buffers() {
 #[test]
 fn direct_host_selection_and_concat_feed_ane_without_fallback_uploads() {
     use burn_tensor::Int;
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             row_bucket: 16,
@@ -306,19 +328,19 @@ fn direct_host_selection_and_concat_feed_ane_without_fallback_uploads() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
+    let cpu = Device::flex();
     let table = fp16_tensor([9, 64], 0.2, 0.7, &d);
     let w = fp16_tensor([64, 64], 0.02, 0.3, &d);
     let select = |indices: Vec<i64>| {
         let len = indices.len();
         table.clone().select(
             0,
-            Tensor::<Ane, 1, Int>::from_data(TensorData::new(indices, [len]), &d),
+            Tensor::<1, Int>::from_data(TensorData::new(indices, [len]), &d),
         )
     };
     let input = Tensor::cat(vec![select(vec![8, 2, 8]), select(vec![1, 0])], 0);
     let h = module::linear(input, w.clone(), None);
-    <Ane as Backend>::sync(&d).unwrap();
+    d.sync().unwrap();
     assert_eq!(d.stats().resident_native_tensors, 1);
     // One native read feeds both branches of the host concat. The lookup table
     // and the concatenated activations never need fallback-device storage.
@@ -327,13 +349,10 @@ fn direct_host_selection_and_concat_feed_ane_without_fallback_uploads() {
         w,
         None,
     );
-    let reference_table = tensor::<NdArray, 2>([9, 64], 0.2, 0.7, &cpu);
-    let reference_w = tensor::<NdArray, 2>([64, 64], 0.02, 0.3, &cpu);
+    let reference_table = tensor::<2>([9, 64], 0.2, 0.7, &cpu);
+    let reference_w = tensor::<2>([64, 64], 0.02, 0.3, &cpu);
     let reference = module::linear(
-        reference_table.select(
-            0,
-            Tensor::<NdArray, 1, Int>::from_data([8i64, 2, 8, 1, 0], &cpu),
-        ),
+        reference_table.select(0, Tensor::<1, Int>::from_data([8i64, 2, 8, 1, 0], &cpu)),
         reference_w.clone(),
         None,
     );
@@ -347,12 +366,19 @@ fn direct_host_selection_and_concat_feed_ane_without_fallback_uploads() {
         0.003,
     );
     let stats = d.stats();
-    assert_eq!(stats.host_copy_operations, 5, "{stats:?}");
-    assert_eq!(
-        stats.fallback_operations, 5,
-        "host copies must remain visible as fallback: {stats:?}"
-    );
-    assert_eq!(stats.fallback_upload_bytes, 0, "{stats:?}");
+    if cfg!(feature = "metal-shared") {
+        assert!(
+            stats.shared_metal_inputs > 0 && stats.shared_metal_outputs > 0,
+            "{stats:?}"
+        );
+    } else {
+        assert_eq!(stats.host_copy_operations, 5, "{stats:?}");
+        assert_eq!(
+            stats.fallback_operations, 5,
+            "host copies must remain visible as fallback: {stats:?}"
+        );
+        assert_eq!(stats.fallback_upload_bytes, 0, "{stats:?}");
+    }
     assert_eq!(stats.direct_ane_graph_executions, 2);
     assert_eq!(stats.compilation_failures, 0);
     d.clear_cache();
@@ -363,7 +389,7 @@ fn direct_strict_policy_still_rejects_host_index_operations() {
     use burn_tensor::Int;
     let d = device();
     let selected =
-        fp16_tensor([4, 32], 0.2, 0.3, &d).select(0, Tensor::<Ane, 1, Int>::from_data([1i64], &d));
+        fp16_tensor([4, 32], 0.2, 0.3, &d).select(0, Tensor::<1, Int>::from_data([1i64], &d));
     assert!(selected.try_into_data().is_err());
     assert_eq!(d.stats().host_copy_operations, 0);
     assert_eq!(d.stats().direct_ane_graph_executions, 0);
@@ -372,19 +398,19 @@ fn direct_strict_policy_still_rejects_host_index_operations() {
 #[test]
 fn direct_native_kv_preserves_saved_tokens_across_padding_rollbacks_and_reload() {
     use burn_tensor::{FloatDType, ops::AttentionModuleOptions};
-    type Kv<B> = (Tensor<B, 4>, Tensor<B, 4>);
-    fn step<B: Backend>(
+    type Kv = (Tensor<4>, Tensor<4>);
+    fn step(
         n: usize,
         keep: usize,
-        previous: Option<Kv<B>>,
-        weights: &Tensor<B, 2>,
+        previous: Option<Kv>,
+        weights: &Tensor<2>,
         fp16: bool,
-        d: &B::Device,
-    ) -> (Vec<f32>, Kv<B>) {
-        let cast = |x: Tensor<B, 4>| if fp16 { x.cast(FloatDType::F16) } else { x };
-        let q = cast(tensor::<B, 4>([1, 8, n, 32], 0.3, keep as f32 * 0.3, d));
-        let k = cast(tensor::<B, 4>([1, 4, n, 32], 0.3, keep as f32 * 0.7, d));
-        let v = cast(tensor::<B, 4>([1, 4, n, 32], 0.3, keep as f32 * 0.9, d));
+        d: &Device,
+    ) -> (Vec<f32>, Kv) {
+        let cast = |x: Tensor<4>| if fp16 { x.cast(FloatDType::F16) } else { x };
+        let q = cast(tensor::<4>([1, 8, n, 32], 0.3, keep as f32 * 0.3, d));
+        let k = cast(tensor::<4>([1, 4, n, 32], 0.3, keep as f32 * 0.7, d));
+        let v = cast(tensor::<4>([1, 4, n, 32], 0.3, keep as f32 * 0.9, d));
         let (k, v) = if let Some((pk, pv)) = previous {
             (
                 Tensor::cat(vec![pk.slice([0..1, 0..4, 0..keep, 0..32]), k], 2),
@@ -394,7 +420,7 @@ fn direct_native_kv_preserves_saved_tokens_across_padding_rollbacks_and_reload()
             (k, v)
         };
         let len = keep + n;
-        let repeat = |x: Tensor<B, 4>| {
+        let repeat = |x: Tensor<4>| {
             x.reshape([1, 4, 1, len, 32])
                 .repeat_dim(2, 2)
                 .reshape([1, 8, len, 32])
@@ -414,8 +440,8 @@ fn direct_native_kv_preserves_saved_tokens_across_padding_rollbacks_and_reload()
         .reshape([1, n, 256]);
         (values(module::linear(h, weights.clone(), None)), (k, v))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -425,9 +451,9 @@ fn direct_native_kv_preserves_saved_tokens_across_padding_rollbacks_and_reload()
             ..Default::default()
         },
     );
-    let cpu = Default::default();
+    let cpu = Device::flex();
     let aw = fp16_tensor([256, 128], 0.02, 0.7, &d);
-    let bw = tensor::<NdArray, 2>([256, 128], 0.02, 0.7, &cpu);
+    let bw = tensor::<2>([256, 128], 0.02, 0.7, &cpu);
     let (mut ac, mut bc) = (None, None);
     let mut saved = Vec::new();
     for (n, keep) in [
@@ -443,8 +469,8 @@ fn direct_native_kv_preserves_saved_tokens_across_padding_rollbacks_and_reload()
         (3, 5),
         (3, 8),
     ] {
-        let (a, akv) = step::<Ane>(n, keep, ac, &aw, true, &d);
-        let (b, bkv) = step::<NdArray>(n, keep, bc, &bw, false, &cpu);
+        let (a, akv) = step(n, keep, ac, &aw, true, &d);
+        let (b, bkv) = step(n, keep, bc, &bw, false, &cpu);
         close(&a, &b, 0.003);
         saved.push((akv.clone(), (values(bkv.0.clone()), values(bkv.1.clone()))));
         ac = Some(akv);
@@ -452,13 +478,14 @@ fn direct_native_kv_preserves_saved_tokens_across_padding_rollbacks_and_reload()
     }
     // Revisit the first graph after several other capacities displaced its
     // sole loaded program slot, while every earlier KV tensor is still live.
-    let (a, akv) = step::<Ane>(3, 0, None, &aw, true, &d);
-    let (b, bkv) = step::<NdArray>(3, 0, None, &bw, false, &cpu);
+    let (a, akv) = step(3, 0, None, &aw, true, &d);
+    let (b, bkv) = step(3, 0, None, &bw, false, &cpu);
     close(&a, &b, 0.003);
     saved.push((akv, (values(bkv.0), values(bkv.1))));
     let stats = d.stats();
     assert!(
-        stats.native_input_tensors > 0 && stats.kv_bucketed_graph_executions >= 10,
+        (stats.native_input_tensors + stats.shared_native_aliases) > 0
+            && stats.kv_bucketed_graph_executions >= 10,
         "{stats:?}"
     );
     assert!(stats.direct_program_reloads > 0, "{stats:?}");
@@ -479,8 +506,8 @@ fn direct_sigmoid_and_silu_match_dense_central_values_and_saturation() {
         let d = device();
         let mut input: Vec<f32> = (0..256).map(|i| i as f32 / 16. - 8.).collect();
         input[..4].copy_from_slice(&[-80., -20., 20., 80.]);
-        let x = Tensor::<Ane, 2>::from_data(TensorData::new(input.clone(), [1, 256]), &d);
-        let identity = Tensor::<Ane, 2>::from_data(
+        let x = Tensor::<2>::from_data(TensorData::new(input.clone(), [1, 256]), &d);
+        let identity = Tensor::<2>::from_data(
             TensorData::new(
                 (0..256 * 256)
                     .map(|i| f32::from(i / 256 == i % 256))
@@ -516,13 +543,8 @@ fn direct_sigmoid_and_silu_match_dense_central_values_and_saturation() {
 
 #[test]
 fn direct_token_concat_after_projection_reuses_weighted_graphs() {
-    fn run<B: Backend>(
-        rows: usize,
-        first: Tensor<B, 2>,
-        second: Tensor<B, 2>,
-        d: &B::Device,
-    ) -> Vec<f32> {
-        let x = tensor::<B, 3>([2, rows, 32], 0.2, 0.1, d);
+    fn run(rows: usize, first: Tensor<2>, second: Tensor<2>, d: &Device) -> Vec<f32> {
+        let x = tensor::<3>([2, rows, 32], 0.2, 0.1, d);
         let projected = module::linear(x, first, None);
         let pieces = vec![
             projected
@@ -533,8 +555,8 @@ fn direct_token_concat_after_projection_reuses_weighted_graphs() {
         ];
         values(module::linear(Tensor::cat(pieces, 0), second, None))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Allow,
@@ -544,14 +566,14 @@ fn direct_token_concat_after_projection_reuses_weighted_graphs() {
         },
     );
     let reference = Default::default();
-    let first = tensor::<Ane, 2>([32, 64], 0.03, 0.2, &d);
-    let second = tensor::<Ane, 2>([64, 32], 0.03, 0.3, &d);
-    let first_ref = tensor::<NdArray, 2>([32, 64], 0.03, 0.2, &reference);
-    let second_ref = tensor::<NdArray, 2>([64, 32], 0.03, 0.3, &reference);
+    let first = tensor::<2>([32, 64], 0.03, 0.2, &d);
+    let second = tensor::<2>([64, 32], 0.03, 0.3, &d);
+    let first_ref = tensor::<2>([32, 64], 0.03, 0.2, &reference);
+    let second_ref = tensor::<2>([64, 32], 0.03, 0.3, &reference);
     for (i, rows) in [3, 5, 9, 17].into_iter().enumerate() {
         close(
-            &run::<Ane>(rows, first.clone(), second.clone(), &d),
-            &run::<NdArray>(rows, first_ref.clone(), second_ref.clone(), &reference),
+            &run(rows, first.clone(), second.clone(), &d),
+            &run(rows, first_ref.clone(), second_ref.clone(), &reference),
             0.005,
         );
         let stats = d.stats();
@@ -571,21 +593,17 @@ fn direct_token_concat_after_projection_reuses_weighted_graphs() {
 
 #[test]
 fn direct_norm_and_gated_ffn_preserve_small_variance_and_saturation() {
-    fn run<B: Backend>(scale: f32, centered: bool, d: &B::Device) -> Vec<f32> {
-        let mut x = tensor::<B, 3>([1, 7, 512], scale, 0.2, d);
+    fn run(scale: f32, centered: bool, d: &Device) -> Vec<f32> {
+        let mut x = tensor::<3>([1, 7, 512], scale, 0.2, d);
         if centered {
             x = x.clone() - x.mean_dim(2);
         }
         let norm = x.clone() / (x.powf_scalar(2.).mean_dim(2) + 1e-6).sqrt();
-        let gate = module::linear(
-            norm.clone(),
-            tensor::<B, 2>([512, 1024], 0.03, 0.2, d),
-            None,
-        );
-        let up = module::linear(norm, tensor::<B, 2>([512, 1024], 0.03, 0.7, d), None);
+        let gate = module::linear(norm.clone(), tensor::<2>([512, 1024], 0.03, 0.2, d), None);
+        let up = module::linear(norm, tensor::<2>([512, 1024], 0.03, 0.7, d), None);
         values(module::linear(
             activation::silu(gate) * up,
-            tensor::<B, 2>([1024, 512], 0.02, 1.1, d),
+            tensor::<2>([1024, 512], 0.02, 1.1, d),
             None,
         ))
     }
@@ -593,8 +611,8 @@ fn direct_norm_and_gated_ffn_preserve_small_variance_and_saturation() {
         for scale in [0.0001, 0.2, 1000.] {
             let d = device();
             close(
-                &run::<Ane>(scale, centered, &d),
-                &run::<NdArray>(scale, centered, &Default::default()),
+                &run(scale, centered, &d),
+                &run(scale, centered, &Device::flex()),
                 0.02,
             );
             executed(&d);
@@ -604,10 +622,10 @@ fn direct_norm_and_gated_ffn_preserve_small_variance_and_saturation() {
 
 #[test]
 fn direct_attention_block() {
-    fn run<B: Backend>(d: &B::Device) -> Vec<f32> {
-        let x = tensor::<B, 3>([1, 32, 512], 0.2, 0.1, d);
+    fn run(d: &Device) -> Vec<f32> {
+        let x = tensor::<3>([1, 32, 512], 0.2, 0.1, d);
         let projection = |phase| {
-            module::linear(x.clone(), tensor::<B, 2>([512, 512], 0.02, phase, d), None)
+            module::linear(x.clone(), tensor::<2>([512, 512], 0.02, phase, d), None)
                 .reshape([1, 32, 8, 64])
                 .swap_dims(1, 2)
         };
@@ -621,58 +639,58 @@ fn direct_attention_block() {
         )
         .swap_dims(1, 2)
         .reshape([1, 32, 512]);
-        values(x + module::linear(h, tensor::<B, 2>([512, 512], 0.02, 1.2, d), None))
+        values(x + module::linear(h, tensor::<2>([512, 512], 0.02, 1.2, d), None))
     }
     let d = device();
-    close(&run::<Ane>(&d), &run::<NdArray>(&Default::default()), 0.008);
+    close(&run(&d), &run(&Device::flex()), 0.008);
     executed(&d);
 }
 
 #[test]
 fn direct_batched_linear_and_broadcast_bias() {
-    fn run<B: Backend>(d: &B::Device) -> Vec<f32> {
-        let x = tensor::<B, 3>([2, 7, 512], 0.2, 0.4, d).reshape([2, 7, 512]);
-        let h = module::linear(x, tensor::<B, 2>([512, 128], 0.02, 0.3, d), None);
-        values(h + tensor::<B, 1>([128], 0.03, 0.1, d).unsqueeze::<3>())
+    fn run(d: &Device) -> Vec<f32> {
+        let x = tensor::<3>([2, 7, 512], 0.2, 0.4, d).reshape([2, 7, 512]);
+        let h = module::linear(x, tensor::<2>([512, 128], 0.02, 0.3, d), None);
+        values(h + tensor::<1>([128], 0.03, 0.1, d).unsqueeze::<3>())
     }
     let d = device();
-    close(&run::<Ane>(&d), &run::<NdArray>(&Default::default()), 0.003);
+    close(&run(&d), &run(&Device::flex()), 0.003);
     executed(&d);
 }
 
 #[test]
 fn direct_convolution_with_static_bias_and_strides() {
     use burn_tensor::ops::ConvOptions;
-    fn run<B: Backend>(d: &B::Device) -> Vec<f32> {
-        let x = tensor::<B, 4>([1, 8, 17, 15], 0.2, 0.4, d);
+    fn run(d: &Device) -> Vec<f32> {
+        let x = tensor::<4>([1, 8, 17, 15], 0.2, 0.4, d);
         let h = module::conv2d(
             x,
-            tensor::<B, 4>([16, 8, 3, 3], 0.02, 0.3, d),
-            Some(tensor::<B, 1>([16], 0.03, 0.1, d)),
+            tensor::<4>([16, 8, 3, 3], 0.02, 0.3, d),
+            Some(tensor::<1>([16], 0.03, 0.1, d)),
             ConvOptions::new([2, 2], [1, 1], [1, 1], 1),
         );
         values(activation::gelu(h))
     }
     let d = device();
-    close(&run::<Ane>(&d), &run::<NdArray>(&Default::default()), 0.003);
+    close(&run(&d), &run(&Device::flex()), 0.003);
     executed(&d);
 }
 
 #[test]
 fn direct_rectangular_causal_attention_bias_and_softcap() {
     use burn_tensor::{Bool, ops::AttentionModuleOptions};
-    fn run<B: Backend>(causal: bool, d: &B::Device) -> Vec<f32> {
+    fn run(causal: bool, d: &Device) -> Vec<f32> {
         let q = module::linear(
-            tensor::<B, 3>([1, 7, 512], 0.1, 0., d),
-            tensor::<B, 2>([512, 512], 0.02, 0.2, d),
+            tensor::<3>([1, 7, 512], 0.1, 0., d),
+            tensor::<2>([512, 512], 0.02, 0.2, d),
             None,
         )
         .reshape([1, 7, 8, 64])
         .swap_dims(1, 2);
-        let k = tensor::<B, 4>([1, 8, 5, 64], 0.1, 0.4, d);
-        let v = tensor::<B, 4>([1, 8, 5, 64], 0.1, 0.9, d);
+        let k = tensor::<4>([1, 8, 5, 64], 0.1, 0.4, d);
+        let v = tensor::<4>([1, 8, 5, 64], 0.1, 0.9, d);
         let mask = (!causal).then(|| {
-            Tensor::<B, 4, Bool>::from_data(
+            Tensor::<4, Bool>::from_data(
                 TensorData::new(
                     (0..35).map(|i| i < 5 || i % 5 == 3).collect::<Vec<_>>(),
                     [1, 1, 7, 5],
@@ -680,7 +698,7 @@ fn direct_rectangular_causal_attention_bias_and_softcap() {
                 d,
             )
         });
-        let bias = Some(tensor::<B, 4>([1, 1, 7, 5], 0.01, 0.1, d));
+        let bias = Some(tensor::<4>([1, 1, 7, 5], 0.01, 0.1, d));
         values(module::attention(
             q,
             k,
@@ -696,11 +714,7 @@ fn direct_rectangular_causal_attention_bias_and_softcap() {
     }
     for causal in [false, true] {
         let d = device();
-        close(
-            &run::<Ane>(causal, &d),
-            &run::<NdArray>(causal, &Default::default()),
-            0.003,
-        );
+        close(&run(causal, &d), &run(causal, &Device::flex()), 0.003);
         executed(&d);
     }
 }
@@ -708,17 +722,17 @@ fn direct_rectangular_causal_attention_bias_and_softcap() {
 #[test]
 fn direct_default_scale_attention_preserves_broadcast_and_all_masked_rows() {
     use burn_tensor::{Bool, ops::AttentionModuleOptions};
-    fn run<B: Backend>(causal: bool, d: &B::Device) -> Vec<f32> {
+    fn run(causal: bool, d: &Device) -> Vec<f32> {
         let q = module::linear(
-            tensor::<B, 3>([1, 7, 512], 0.2, 0.2, d),
-            tensor::<B, 2>([512, 512], 0.02, 0.3, d),
+            tensor::<3>([1, 7, 512], 0.2, 0.2, d),
+            tensor::<2>([512, 512], 0.02, 0.3, d),
             None,
         )
         .reshape([1, 7, 8, 64])
         .swap_dims(1, 2);
-        let k = tensor::<B, 4>([1, 8, 5, 64], 0.2, 0.5, d);
-        let v = tensor::<B, 4>([1, 8, 5, 64], 0.3, 0.8, d);
-        let mask = Tensor::<B, 4, Bool>::from_data(
+        let k = tensor::<4>([1, 8, 5, 64], 0.2, 0.5, d);
+        let v = tensor::<4>([1, 8, 5, 64], 0.3, 0.8, d);
+        let mask = Tensor::<4, Bool>::from_data(
             TensorData::new(
                 (0..35).map(|i| i < 5 || i % 5 == 3).collect::<Vec<_>>(),
                 [1, 1, 7, 5],
@@ -738,8 +752,8 @@ fn direct_default_scale_attention_preserves_broadcast_and_all_masked_rows() {
         ))
     }
     for (causal, kv_bucket) in [(false, 0), (true, 0), (false, 128), (true, 128)] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 fallback: FallbackPolicy::Error,
@@ -748,8 +762,8 @@ fn direct_default_scale_attention_preserves_broadcast_and_all_masked_rows() {
                 ..Default::default()
             },
         );
-        let actual = run::<Ane>(causal, &d);
-        let reference = run::<NdArray>(causal, &Default::default());
+        let actual = run(causal, &d);
+        let reference = run(causal, &Device::flex());
         close(&actual, &reference, 0.003);
         // Every batch/head broadcasts the completely excluded first query.
         for head in actual.chunks(7 * 64) {
@@ -796,8 +810,8 @@ fn direct_attention_probabilities_preserve_masks_at_saturation_and_sentinel_ties
             }
         }
         for kv_bucket in [0, 128] {
-            let d = AneDevice::new(
-                Default::default(),
+            let d = TestAne::new(
+                (),
                 AneOptions {
                     runtime: AneRuntime::Direct,
                     fallback: FallbackPolicy::Error,
@@ -806,7 +820,7 @@ fn direct_attention_probabilities_preserve_masks_at_saturation_and_sentinel_ties
                     ..Default::default()
                 },
             );
-            let x = Tensor::<Ane, 2>::from_data(
+            let x = Tensor::<2>::from_data(
                 TensorData::new(
                     (0..QUERIES * HEADS * WIDTH)
                         .map(|i| f32::from(i.is_multiple_of(WIDTH)))
@@ -815,7 +829,7 @@ fn direct_attention_probabilities_preserve_masks_at_saturation_and_sentinel_ties
                 ),
                 &d,
             );
-            let identity = Tensor::<Ane, 2>::from_data(
+            let identity = Tensor::<2>::from_data(
                 TensorData::new(
                     (0..(HEADS * WIDTH).pow(2))
                         .map(|i| f32::from(i / (HEADS * WIDTH) == i % (HEADS * WIDTH)))
@@ -835,10 +849,9 @@ fn direct_attention_probabilities_preserve_masks_at_saturation_and_sentinel_ties
                     basis[(head * KEYS + key) * WIDTH + key] = 1.;
                 }
             }
-            let k = Tensor::<Ane, 4>::from_data(TensorData::new(keys, [1, HEADS, KEYS, WIDTH]), &d);
-            let v =
-                Tensor::<Ane, 4>::from_data(TensorData::new(basis, [1, HEADS, KEYS, WIDTH]), &d);
-            let mask = Tensor::<Ane, 4, Bool>::from_data(
+            let k = Tensor::<4>::from_data(TensorData::new(keys, [1, HEADS, KEYS, WIDTH]), &d);
+            let v = Tensor::<4>::from_data(TensorData::new(basis, [1, HEADS, KEYS, WIDTH]), &d);
+            let mask = Tensor::<4, Bool>::from_data(
                 TensorData::new(
                     (0..QUERIES * KEYS)
                         .map(|i| excluded(i / KEYS, i % KEYS))
@@ -878,18 +891,18 @@ fn direct_attention_probabilities_preserve_masks_at_saturation_and_sentinel_ties
 
 fn attention_shape_probe(qn: usize, kn: usize, masked: bool) {
     use burn_tensor::Bool;
-    fn run<B: Backend>(qn: usize, kn: usize, masked: bool, d: &B::Device) -> Vec<f32> {
+    fn run(qn: usize, kn: usize, masked: bool, d: &Device) -> Vec<f32> {
         let projection = |n, phase| {
             module::linear(
-                tensor::<B, 3>([1, n, 512], 0.2, phase, d),
-                tensor::<B, 2>([512, 512], 0.02, phase + 0.3, d),
+                tensor::<3>([1, n, 512], 0.2, phase, d),
+                tensor::<2>([512, 512], 0.02, phase + 0.3, d),
                 None,
             )
             .reshape([1, n, 8, 64])
             .swap_dims(1, 2)
         };
         let mask = masked.then(|| {
-            Tensor::<B, 4, Bool>::from_data(
+            Tensor::<4, Bool>::from_data(
                 TensorData::new(
                     (0..qn * kn)
                         .map(|i| (qn > 1 && i < kn) || i % kn == 3)
@@ -908,8 +921,8 @@ fn attention_shape_probe(qn: usize, kn: usize, masked: bool) {
             Default::default(),
         ))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -919,8 +932,8 @@ fn attention_shape_probe(qn: usize, kn: usize, masked: bool) {
         },
     );
     close(
-        &run::<Ane>(qn, kn, masked, &d),
-        &run::<NdArray>(qn, kn, masked, &Default::default()),
+        &run(qn, kn, masked, &d),
+        &run(qn, kn, masked, &Device::flex()),
         0.003,
     );
     executed(&d);
@@ -964,9 +977,9 @@ fn direct_attention_shape_single_query_unaligned_key_masked() {
 #[test]
 fn direct_default_scale_attention_batch_and_value_width() {
     use burn_tensor::{Bool, ops::AttentionModuleOptions};
-    fn run<B: Backend>(causal: bool, d: &B::Device) -> Vec<f32> {
+    fn run(causal: bool, d: &Device) -> Vec<f32> {
         let mask = (!causal).then(|| {
-            Tensor::<B, 4, Bool>::from_data(
+            Tensor::<4, Bool>::from_data(
                 TensorData::new(
                     (0..35).map(|i| i < 5 || i % 5 == 3).collect::<Vec<_>>(),
                     [1, 1, 7, 5],
@@ -975,9 +988,9 @@ fn direct_default_scale_attention_batch_and_value_width() {
             )
         });
         values(module::attention(
-            tensor::<B, 4>([2, 3, 7, 32], 0.2, 0.1, d),
-            tensor::<B, 4>([2, 3, 5, 32], 0.2, 0.4, d),
-            tensor::<B, 4>([2, 3, 5, 16], 0.3, 0.7, d),
+            tensor::<4>([2, 3, 7, 32], 0.2, 0.1, d),
+            tensor::<4>([2, 3, 5, 32], 0.2, 0.4, d),
+            tensor::<4>([2, 3, 5, 16], 0.3, 0.7, d),
             mask,
             None,
             AttentionModuleOptions {
@@ -987,8 +1000,8 @@ fn direct_default_scale_attention_batch_and_value_width() {
         ))
     }
     for causal in [false, true] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 fallback: FallbackPolicy::Error,
@@ -997,8 +1010,8 @@ fn direct_default_scale_attention_batch_and_value_width() {
                 ..Default::default()
             },
         );
-        let actual = run::<Ane>(causal, &d);
-        close(&actual, &run::<NdArray>(causal, &Default::default()), 0.003);
+        let actual = run(causal, &d);
+        close(&actual, &run(causal, &Device::flex()), 0.003);
         for head in actual.chunks(7 * 16) {
             assert!(head[..16].iter().all(|&x| x == 0.));
         }
@@ -1008,10 +1021,10 @@ fn direct_default_scale_attention_batch_and_value_width() {
 
 #[test]
 fn direct_per_head_rmsnorm_small_variance() {
-    fn run<B: Backend>(scale: f32, d: &B::Device) -> Vec<f32> {
-        let x = tensor::<B, 4>([1, 7, 4, 64], scale, 0.4, d);
+    fn run(scale: f32, d: &Device) -> Vec<f32> {
+        let x = tensor::<4>([1, 7, 4, 64], scale, 0.4, d);
         let y = x.clone() / (x.powf_scalar(2.).mean_dim(3) + 1e-6).sqrt();
-        let identity = Tensor::<B, 2>::from_data(
+        let identity = Tensor::<2>::from_data(
             TensorData::new(
                 (0..64 * 64)
                     .map(|i| if i / 64 == i % 64 { 1. } else { 0. })
@@ -1026,8 +1039,8 @@ fn direct_per_head_rmsnorm_small_variance() {
     for scale in [1e-5, 1e-4, 0.01, 1., 1000.] {
         eprintln!("RMSNorm scale {scale}");
         let d = device();
-        let a = run::<Ane>(scale, &d);
-        let b = run::<NdArray>(scale, &Default::default());
+        let a = run(scale, &d);
+        let b = run(scale, &Device::flex());
         let max = a
             .iter()
             .zip(&b)
@@ -1047,28 +1060,28 @@ fn direct_per_head_rmsnorm_small_variance() {
 #[test]
 fn direct_decoder_layer_with_rope_gqa_and_existing_kv() {
     use burn_tensor::Bool;
-    fn norm<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
+    fn norm<const D: usize>(x: Tensor<D>) -> Tensor<D> {
         x.clone() / (x.powf_scalar(2.).mean_dim(D - 1) + 1e-6).sqrt()
     }
-    fn step<B: Backend>(
+    fn step(
         n: usize,
-        previous: Option<(Tensor<B, 4>, Tensor<B, 4>)>,
-        d: &B::Device,
-    ) -> (Tensor<B, 3>, Tensor<B, 4>, Tensor<B, 4>) {
+        previous: Option<(Tensor<4>, Tensor<4>)>,
+        d: &Device,
+    ) -> (Tensor<3>, Tensor<4>, Tensor<4>) {
         let offset = previous.as_ref().map_or(0, |(k, _)| k.dims()[2]);
-        let x = tensor::<B, 3>([1, n, 512], 0.2, offset as f32 * 0.1, d);
+        let x = tensor::<3>([1, n, 512], 0.2, offset as f32 * 0.1, d);
         let h = norm(x.clone());
         let q = norm(
-            module::linear(h.clone(), tensor::<B, 2>([512, 512], 0.02, 0., d), None)
+            module::linear(h.clone(), tensor::<2>([512, 512], 0.02, 0., d), None)
                 .reshape([1, n, 8, 64]),
         )
         .swap_dims(1, 2);
         let k = norm(
-            module::linear(h.clone(), tensor::<B, 2>([512, 256], 0.02, 0.4, d), None)
+            module::linear(h.clone(), tensor::<2>([512, 256], 0.02, 0.4, d), None)
                 .reshape([1, n, 4, 64]),
         )
         .swap_dims(1, 2);
-        let v = module::linear(h, tensor::<B, 2>([512, 256], 0.02, 0.9, d), None)
+        let v = module::linear(h, tensor::<2>([512, 256], 0.02, 0.9, d), None)
             .reshape([1, n, 4, 64])
             .swap_dims(1, 2);
         let angles: Vec<_> = (0..n)
@@ -1076,21 +1089,21 @@ fn direct_decoder_layer_with_rope_gqa_and_existing_kv() {
                 (0..64).map(move |c| (offset + r) as f32 / 10000f32.powf((c % 32) as f32 / 32.))
             })
             .collect();
-        let cos = Tensor::<B, 4>::from_data(
+        let cos = Tensor::<4>::from_data(
             TensorData::new(
                 angles.iter().map(|v| v.cos()).collect::<Vec<_>>(),
                 [1, 1, n, 64],
             ),
             d,
         );
-        let sin = Tensor::<B, 4>::from_data(
+        let sin = Tensor::<4>::from_data(
             TensorData::new(
                 angles.iter().map(|v| v.sin()).collect::<Vec<_>>(),
                 [1, 1, n, 64],
             ),
             d,
         );
-        let rope = |x: Tensor<B, 4>| {
+        let rope = |x: Tensor<4>| {
             let heads = x.dims()[1];
             let left = x.clone().slice([0..1, 0..heads, 0..n, 0..32]);
             let right = x.clone().slice([0..1, 0..heads, 0..n, 32..64]);
@@ -1107,12 +1120,12 @@ fn direct_decoder_layer_with_rope_gqa_and_existing_kv() {
             (k, v)
         };
         let len = offset + n;
-        let repeat = |t: Tensor<B, 4>| {
+        let repeat = |t: Tensor<4>| {
             t.reshape([1, 4, 1, len, 64])
                 .repeat_dim(2, 2)
                 .reshape([1, 8, len, 64])
         };
-        let mask = Tensor::<B, 4, Bool>::from_data(
+        let mask = Tensor::<4, Bool>::from_data(
             TensorData::new(
                 (0..n)
                     .flat_map(|q| (0..len).map(move |k| q == 0 || k > offset + q))
@@ -1131,14 +1144,14 @@ fn direct_decoder_layer_with_rope_gqa_and_existing_kv() {
         )
         .swap_dims(1, 2)
         .reshape([1, n, 512]);
-        let x = x + module::linear(h, tensor::<B, 2>([512, 512], 0.02, 1.2, d), None);
+        let x = x + module::linear(h, tensor::<2>([512, 512], 0.02, 1.2, d), None);
         let h = norm(x.clone());
-        let gate = module::linear(h.clone(), tensor::<B, 2>([512, 1024], 0.02, 0.2, d), None);
-        let up = module::linear(h, tensor::<B, 2>([512, 1024], 0.02, 0.8, d), None);
+        let gate = module::linear(h.clone(), tensor::<2>([512, 1024], 0.02, 0.2, d), None);
+        let up = module::linear(h, tensor::<2>([512, 1024], 0.02, 0.8, d), None);
         (
             x + module::linear(
                 activation::silu(gate) * up,
-                tensor::<B, 2>([1024, 512], 0.02, 1.5, d),
+                tensor::<2>([1024, 512], 0.02, 1.5, d),
                 None,
             ),
             k,
@@ -1146,8 +1159,8 @@ fn direct_decoder_layer_with_rope_gqa_and_existing_kv() {
         )
     }
     for row_bucket in [0, 16] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 fallback: FallbackPolicy::Error,
@@ -1155,13 +1168,13 @@ fn direct_decoder_layer_with_rope_gqa_and_existing_kv() {
                 ..Default::default()
             },
         );
-        let cpu = Default::default();
+        let cpu = Device::flex();
         let mut ac = None;
         let mut bc = None;
         for n in [7, 1, 3] {
             eprintln!("decoder tokens {n}");
-            let (a, ak, av) = step::<Ane>(n, ac, &d);
-            let (b, bk, bv) = step::<NdArray>(n, bc, &cpu);
+            let (a, ak, av) = step(n, ac, &d);
+            let (b, bk, bv) = step(n, bc, &cpu);
             close(&values(a), &values(b), 0.015);
             // Normalizing nearly cancelling projections amplifies intermediate fp16
             // rounding. Bound both absolute and aggregate error on the normalized K.
@@ -1192,18 +1205,18 @@ fn direct_decoder_layer_with_rope_gqa_and_existing_kv() {
 #[test]
 fn direct_kv_capacity_reuses_graphs_and_preserves_append_truncate_and_masks() {
     use burn_tensor::{Bool, ops::AttentionModuleOptions};
-    type Kv<B> = (Tensor<B, 4>, Tensor<B, 4>);
-    fn step<B: Backend>(
+    type Kv = (Tensor<4>, Tensor<4>);
+    fn step(
         n: usize,
         keep: usize,
-        previous: Option<Kv<B>>,
-        weights: &Tensor<B, 2>,
+        previous: Option<Kv>,
+        weights: &Tensor<2>,
         masking: usize,
-        d: &B::Device,
-    ) -> (Vec<f32>, Kv<B>) {
-        let q = tensor::<B, 4>([1, 8, n, 32], 0.3, keep as f32 * 0.3, d);
-        let k = tensor::<B, 4>([1, 4, n, 32], 0.3, keep as f32 * 0.7, d);
-        let v = tensor::<B, 4>([1, 4, n, 32], 0.3, keep as f32 * 0.9, d);
+        d: &Device,
+    ) -> (Vec<f32>, Kv) {
+        let q = tensor::<4>([1, 8, n, 32], 0.3, keep as f32 * 0.3, d);
+        let k = tensor::<4>([1, 4, n, 32], 0.3, keep as f32 * 0.7, d);
+        let v = tensor::<4>([1, 4, n, 32], 0.3, keep as f32 * 0.9, d);
         let (k, v) = if let Some((pk, pv)) = previous {
             (
                 Tensor::cat(vec![pk.slice([0..1, 0..4, 0..keep, 0..32]), k], 2),
@@ -1213,13 +1226,13 @@ fn direct_kv_capacity_reuses_graphs_and_preserves_append_truncate_and_masks() {
             (k, v)
         };
         let len = keep + n;
-        let repeat = |t: Tensor<B, 4>| {
+        let repeat = |t: Tensor<4>| {
             t.reshape([1, 4, 1, len, 32])
                 .repeat_dim(2, 2)
                 .reshape([1, 8, len, 32])
         };
         let mask = (masking == 1).then(|| {
-            Tensor::<B, 4, Bool>::from_data(
+            Tensor::<4, Bool>::from_data(
                 TensorData::new(
                     (0..n)
                         .flat_map(|r| (0..len).map(move |c| r == 0 || c > keep + r))
@@ -1229,7 +1242,7 @@ fn direct_kv_capacity_reuses_graphs_and_preserves_append_truncate_and_masks() {
                 d,
             )
         });
-        let bias = (masking == 1).then(|| tensor::<B, 4>([1, 1, n, len], 0.1, 0.5, d));
+        let bias = (masking == 1).then(|| tensor::<4>([1, 1, n, len], 0.1, 0.5, d));
         let h = module::attention(
             q,
             repeat(k.clone()),
@@ -1246,8 +1259,8 @@ fn direct_kv_capacity_reuses_graphs_and_preserves_append_truncate_and_masks() {
         (values(module::linear(h, weights.clone(), None)), (k, v))
     }
     for masking in 0..3 {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 fallback: FallbackPolicy::Error,
@@ -1256,9 +1269,9 @@ fn direct_kv_capacity_reuses_graphs_and_preserves_append_truncate_and_masks() {
                 ..Default::default()
             },
         );
-        let cpu = Default::default();
-        let aw = tensor::<Ane, 2>([256, 128], 0.02, 0.7, &d);
-        let bw = tensor::<NdArray, 2>([256, 128], 0.02, 0.7, &cpu);
+        let cpu = Device::flex();
+        let aw = tensor::<2>([256, 128], 0.02, 0.7, &d);
+        let bw = tensor::<2>([256, 128], 0.02, 0.7, &cpu);
         let mut ac = None;
         let mut bc = None;
         let mut compiled = 0;
@@ -1280,8 +1293,8 @@ fn direct_kv_capacity_reuses_graphs_and_preserves_append_truncate_and_masks() {
         .into_iter()
         .enumerate()
         {
-            let (a, akv) = step::<Ane>(n, keep, ac, &aw, masking, &d);
-            let (b, bkv) = step::<NdArray>(n, keep, bc, &bw, masking, &cpu);
+            let (a, akv) = step(n, keep, ac, &aw, masking, &d);
+            let (b, bkv) = step(n, keep, bc, &bw, masking, &cpu);
             close(&a, &b, 0.003);
             close(&values(akv.0.clone()), &values(bkv.0.clone()), 0.00001);
             close(&values(akv.1.clone()), &values(bkv.1.clone()), 0.00001);
@@ -1309,18 +1322,18 @@ fn direct_kv_capacity_reuses_graphs_and_preserves_append_truncate_and_masks() {
 
 #[test]
 fn direct_weight_cache_keys_views_and_replacements_and_respects_budget() {
-    fn run<B: Backend>(rows: usize, w: &Tensor<B, 2>, d: &B::Device) -> Vec<f32> {
+    fn run(rows: usize, w: &Tensor<2>, d: &Device) -> Vec<f32> {
         // A new transpose TensorId each call must still refer to the same packed
         // immutable weight. Use different graph shapes to force graph misses.
         values(module::linear(
-            tensor::<B, 3>([1, rows, 256], 0.2, 0.3, d),
+            tensor::<3>([1, rows, 256], 0.2, 0.3, d),
             w.clone().transpose(),
             None,
         ))
     }
     for budget in [0, 65536, 131072] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 fallback: FallbackPolicy::Error,
@@ -1330,19 +1343,19 @@ fn direct_weight_cache_keys_views_and_replacements_and_respects_budget() {
                 ..Default::default()
             },
         );
-        let cpu = Default::default();
+        let cpu = Device::flex();
         let aw = [
-            tensor::<Ane, 2>([128, 256], 0.02, 0.1, &d),
-            tensor::<Ane, 2>([128, 256], 0.02, 1.9, &d),
+            tensor::<2>([128, 256], 0.02, 0.1, &d),
+            tensor::<2>([128, 256], 0.02, 1.9, &d),
         ];
         let bw = [
-            tensor::<NdArray, 2>([128, 256], 0.02, 0.1, &cpu),
-            tensor::<NdArray, 2>([128, 256], 0.02, 1.9, &cpu),
+            tensor::<2>([128, 256], 0.02, 0.1, &cpu),
+            tensor::<2>([128, 256], 0.02, 1.9, &cpu),
         ];
         for (rows, which) in [(1, 0), (3, 0), (5, 0), (7, 1), (9, 0)] {
             close(
-                &run::<Ane>(rows, &aw[which], &d),
-                &run::<NdArray>(rows, &bw[which], &cpu),
+                &run(rows, &aw[which], &d),
+                &run(rows, &bw[which], &cpu),
                 0.003,
             );
         }
@@ -1370,8 +1383,8 @@ fn direct_weight_cache_keys_views_and_replacements_and_respects_budget() {
 
 #[test]
 fn direct_separated_projections_reuse_across_current_token_counts() {
-    fn run<B: Backend>(n: usize, w: &Tensor<B, 2>, d: &B::Device) -> Vec<f32> {
-        let x = tensor::<B, 3>([1, n, 512], 0.2, n as f32 * 0.3, d);
+    fn run(n: usize, w: &Tensor<2>, d: &Device) -> Vec<f32> {
+        let x = tensor::<3>([1, n, 512], 0.2, n as f32 * 0.3, d);
         let q = module::linear(x, w.clone(), None)
             .reshape([1, n, 8, 64])
             .swap_dims(1, 2);
@@ -1382,8 +1395,8 @@ fn direct_separated_projections_reuse_across_current_token_counts() {
             ],
             3,
         );
-        let pk = tensor::<B, 4>([1, 8, 5, 64], 0.2, 0.1, d);
-        let pv = tensor::<B, 4>([1, 8, 5, 64], 0.2, 0.8, d);
+        let pk = tensor::<4>([1, 8, 5, 64], 0.2, 0.1, d);
+        let pv = tensor::<4>([1, 8, 5, 64], 0.2, 0.8, d);
         let k = Tensor::cat(vec![pk.slice([0..1, 0..8, 0..5, 0..64]), q.clone()], 2);
         let v = Tensor::cat(vec![pv.slice([0..1, 0..8, 0..5, 0..64]), q.clone()], 2);
         let h = module::attention(q, k, v, None, None, Default::default())
@@ -1392,8 +1405,8 @@ fn direct_separated_projections_reuse_across_current_token_counts() {
         values(module::linear(h, w.clone(), None))
     }
     for (padded, fused) in [(false, false), (true, false), (false, true)] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 fallback: FallbackPolicy::Error,
@@ -1405,15 +1418,11 @@ fn direct_separated_projections_reuse_across_current_token_counts() {
                 ..Default::default()
             },
         );
-        let cpu = Default::default();
-        let aw = tensor::<Ane, 2>([512, 512], 0.02, 0.3, &d);
-        let bw = tensor::<NdArray, 2>([512, 512], 0.02, 0.3, &cpu);
+        let cpu = Device::flex();
+        let aw = tensor::<2>([512, 512], 0.02, 0.3, &d);
+        let bw = tensor::<2>([512, 512], 0.02, 0.3, &cpu);
         for (i, n) in [1, 3, 7, 2, 1].into_iter().enumerate() {
-            close(
-                &run::<Ane>(n, &aw, &d),
-                &run::<NdArray>(n, &bw, &cpu),
-                0.003,
-            );
+            close(&run(n, &aw, &d), &run(n, &bw, &cpu), 0.003);
             let s = d.stats();
             assert_eq!(s.fallback_operations, 0, "{s:?}");
             assert_eq!(s.weight_cache_misses, 1, "{s:?}");
@@ -1443,14 +1452,8 @@ fn direct_separated_projections_reuse_across_current_token_counts() {
 
 #[test]
 fn direct_token_selection_reuses_graph_and_keeps_logits_unpadded() {
-    fn run<B: Backend>(
-        n: usize,
-        selected: usize,
-        w: &Tensor<B, 2>,
-        head: &Tensor<B, 2>,
-        d: &B::Device,
-    ) -> Vec<f32> {
-        let x = Tensor::<B, 3>::from_data(
+    fn run(n: usize, selected: usize, w: &Tensor<2>, head: &Tensor<2>, d: &Device) -> Vec<f32> {
+        let x = Tensor::<3>::from_data(
             TensorData::new(
                 (0..2 * n * 256)
                     .map(|i| {
@@ -1469,8 +1472,8 @@ fn direct_token_selection_reuses_graph_and_keeps_logits_unpadded() {
         let h = h.slice([0..2, selected..selected + 1, 0..256]);
         values(module::linear(h, head.clone(), None))
     }
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -1479,18 +1482,18 @@ fn direct_token_selection_reuses_graph_and_keeps_logits_unpadded() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
-    let aw = tensor::<Ane, 2>([256, 256], 0.02, 0.7, &d);
-    let ah = tensor::<Ane, 2>([256, 128], 0.02, 0.3, &d);
-    let bw = tensor::<NdArray, 2>([256, 256], 0.02, 0.7, &cpu);
-    let bh = tensor::<NdArray, 2>([256, 128], 0.02, 0.3, &cpu);
+    let cpu = Device::flex();
+    let aw = tensor::<2>([256, 256], 0.02, 0.7, &d);
+    let ah = tensor::<2>([256, 128], 0.02, 0.3, &d);
+    let bw = tensor::<2>([256, 256], 0.02, 0.7, &cpu);
+    let bh = tensor::<2>([256, 128], 0.02, 0.3, &cpu);
     for (i, (n, selected)) in [(3, 2), (1, 0), (7, 0), (2, 1), (13, 12)]
         .into_iter()
         .enumerate()
     {
         close(
-            &run::<Ane>(n, selected, &aw, &ah, &d),
-            &run::<NdArray>(n, selected, &bw, &bh, &cpu),
+            &run(n, selected, &aw, &ah, &d),
+            &run(n, selected, &bw, &bh, &cpu),
             0.003,
         );
         let s = d.stats();
@@ -1505,10 +1508,10 @@ fn direct_token_selection_reuses_graph_and_keeps_logits_unpadded() {
 fn direct_weight_shape_replacement_preserves_other_weights_and_reloads_old_shapes() {
     use burn_ane::ProgramCachePolicy;
 
-    fn run<B: Backend>(rows: usize, weight: &Tensor<B, 2>, d: &B::Device) -> Vec<f32> {
+    fn run(rows: usize, weight: &Tensor<2>, d: &Device) -> Vec<f32> {
         values(
             module::linear(
-                tensor::<B, 3>([1, rows, 128], 0.2, rows as f32 * 0.31, d),
+                tensor::<3>([1, rows, 128], 0.2, rows as f32 * 0.31, d),
                 weight.clone(),
                 None,
             )
@@ -1521,8 +1524,8 @@ fn direct_weight_shape_replacement_preserves_other_weights_and_reloads_old_shape
         ProgramCachePolicy::Lru,
         ProgramCachePolicy::ReplaceWeightShapes,
     ] {
-        let d = AneDevice::new(
-            Default::default(),
+        let d = TestAne::new(
+            (),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 fallback: FallbackPolicy::Error,
@@ -1535,12 +1538,12 @@ fn direct_weight_shape_replacement_preserves_other_weights_and_reloads_old_shape
                 ..Default::default()
             },
         );
-        let cpu = Default::default();
+        let cpu = Device::flex();
         let aw: Vec<_> = (0..2)
-            .map(|i| tensor::<Ane, 2>([128, 128], 0.02, i as f32 * 0.9, &d))
+            .map(|i| tensor::<2>([128, 128], 0.02, i as f32 * 0.9, &d))
             .collect();
         let bw: Vec<_> = (0..2)
-            .map(|i| tensor::<NdArray, 2>([128, 128], 0.02, i as f32 * 0.9, &cpu))
+            .map(|i| tensor::<2>([128, 128], 0.02, i as f32 * 0.9, &cpu))
             .collect();
         // A1, B1, A1 makes B1 the LRU. A3 then has a choice: unload B1 or
         // another shape of A. Revisit both weights and shapes to check reloads.
@@ -1549,8 +1552,8 @@ fn direct_weight_shape_replacement_preserves_other_weights_and_reloads_old_shape
             .enumerate()
         {
             close(
-                &run::<Ane>(rows, &aw[which], &d),
-                &run::<NdArray>(rows, &bw[which], &cpu),
+                &run(rows, &aw[which], &d),
+                &run(rows, &bw[which], &cpu),
                 0.003,
             );
             let stats = d.stats();
@@ -1595,8 +1598,8 @@ fn direct_weight_shape_replacement_preserves_other_weights_and_reloads_old_shape
 
 #[test]
 fn direct_reloads_cached_models_with_a_smaller_program_slot_budget() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -1607,16 +1610,16 @@ fn direct_reloads_cached_models_with_a_smaller_program_slot_budget() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
+    let cpu = Device::flex();
     let aw: Vec<_> = (0..4)
-        .map(|i| tensor::<Ane, 2>([128, 128], 0.02, i as f32 * 0.23, &d))
+        .map(|i| tensor::<2>([128, 128], 0.02, i as f32 * 0.23, &d))
         .collect();
     let bw: Vec<_> = (0..4)
-        .map(|i| tensor::<NdArray, 2>([128, 128], 0.02, i as f32 * 0.23, &cpu))
+        .map(|i| tensor::<2>([128, 128], 0.02, i as f32 * 0.23, &cpu))
         .collect();
     for i in 0..12 {
-        fn run<B: Backend>(w: Tensor<B, 2>, phase: f32, d: &B::Device) -> (Vec<f32>, Vec<f32>) {
-            let h = module::linear(tensor::<B, 3>([2, 3, 128], 0.2, phase, d), w, None);
+        fn run(w: Tensor<2>, phase: f32, d: &Device) -> (Vec<f32>, Vec<f32>) {
+            let h = module::linear(tensor::<3>([2, 3, 128], 0.2, phase, d), w, None);
             (values(h.clone().tanh()), values(h))
         }
         let a = run(aw[i % 4].clone(), i as f32 * 0.37, &d);
@@ -1644,8 +1647,8 @@ fn direct_reloads_cached_models_with_a_smaller_program_slot_budget() {
 
 #[test]
 fn direct_recovers_program_slots_without_caching_transient_failure() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -1656,18 +1659,18 @@ fn direct_recovers_program_slots_without_caching_transient_failure() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
+    let cpu = Device::flex();
     for i in 0..140 {
-        fn run<B: Backend>(phase: f32, d: &B::Device) -> Vec<f32> {
+        fn run(phase: f32, d: &Device) -> Vec<f32> {
             values(module::linear(
-                tensor::<B, 3>([1, 1, 128], 0.2, 0.3, d),
-                tensor::<B, 2>([128, 128], 0.02, phase, d),
+                tensor::<3>([1, 1, 128], 0.2, 0.3, d),
+                tensor::<2>([128, 128], 0.02, phase, d),
                 None,
             ))
         }
         close(
-            &run::<Ane>(i as f32 * 0.13, &d),
-            &run::<NdArray>(i as f32 * 0.13, &cpu),
+            &run(i as f32 * 0.13, &d),
+            &run(i as f32 * 0.13, &cpu),
             0.003,
         );
     }
@@ -1692,8 +1695,8 @@ fn direct_recovers_program_slots_without_caching_transient_failure() {
 
 #[test]
 fn direct_descriptor_weights_share_across_shapes_and_survive_reload() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -1702,12 +1705,12 @@ fn direct_descriptor_weights_share_across_shapes_and_survive_reload() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
-    let weight = tensor::<Ane, 2>([128, 128], 0.02, 0.2, &d);
-    let reference = tensor::<NdArray, 2>([128, 128], 0.02, 0.2, &cpu);
+    let cpu = Device::flex();
+    let weight = tensor::<2>([128, 128], 0.02, 0.2, &d);
+    let reference = tensor::<2>([128, 128], 0.02, 0.2, &cpu);
     for rows in [1, 7, 16, 1] {
-        let actual = tensor::<Ane, 2>([rows, 128], 0.2, 0.4, &d).matmul(weight.clone());
-        let expected = tensor::<NdArray, 2>([rows, 128], 0.2, 0.4, &cpu).matmul(reference.clone());
+        let actual = tensor::<2>([rows, 128], 0.2, 0.4, &d).matmul(weight.clone());
+        let expected = tensor::<2>([rows, 128], 0.2, 0.4, &cpu).matmul(reference.clone());
         close(&values(actual), &values(expected), 0.003);
     }
     let s = d.stats();
@@ -1722,13 +1725,9 @@ fn direct_descriptor_weights_share_across_shapes_and_survive_reload() {
     // A new tensor with the same values shares by content, while changed values
     // allocate another blob and must produce their own numerical result.
     for phase in [0.2, 0.9] {
-        let actual = tensor::<Ane, 2>([3, 128], 0.2, 0.4, &d).matmul(tensor::<Ane, 2>(
-            [128, 128],
-            0.02,
-            phase,
-            &d,
-        ));
-        let expected = tensor::<NdArray, 2>([3, 128], 0.2, 0.4, &cpu).matmul(tensor::<NdArray, 2>(
+        let actual =
+            tensor::<2>([3, 128], 0.2, 0.4, &d).matmul(tensor::<2>([128, 128], 0.02, phase, &d));
+        let expected = tensor::<2>([3, 128], 0.2, 0.4, &cpu).matmul(tensor::<2>(
             [128, 128],
             0.02,
             phase,
@@ -1755,8 +1754,8 @@ fn direct_descriptor_weights_share_across_shapes_and_survive_reload() {
 #[test]
 fn direct_shared_weight_budget_evicts_all_owners_before_reusing_storage() {
     const BUDGET: usize = 64 * 1024;
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -1766,13 +1765,13 @@ fn direct_shared_weight_budget_evicts_all_owners_before_reusing_storage() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
-    let aw = tensor::<Ane, 2>([128, 128], 0.02, 0.2, &d);
-    let bw = tensor::<NdArray, 2>([128, 128], 0.02, 0.2, &cpu);
+    let cpu = Device::flex();
+    let aw = tensor::<2>([128, 128], 0.02, 0.2, &d);
+    let bw = tensor::<2>([128, 128], 0.02, 0.2, &cpu);
     for rows in [1, 7, 16, 1] {
         close(
-            &values(tensor::<Ane, 2>([rows, 128], 0.2, 0.4, &d).matmul(aw.clone())),
-            &values(tensor::<NdArray, 2>([rows, 128], 0.2, 0.4, &cpu).matmul(bw.clone())),
+            &values(tensor::<2>([rows, 128], 0.2, 0.4, &d).matmul(aw.clone())),
+            &values(tensor::<2>([rows, 128], 0.2, 0.4, &cpu).matmul(bw.clone())),
             0.003,
         );
     }
@@ -1788,15 +1787,15 @@ fn direct_shared_weight_budget_evicts_all_owners_before_reusing_storage() {
     // Two different blobs cannot fit. All three owners of the first one must
     // disappear before it is freed; returning to its values must compile again.
     for (i, phase) in [0.9, 0.2].into_iter().enumerate() {
-        fn run<B: Backend>(phase: f32, d: &B::Device) -> Vec<f32> {
-            values(tensor::<B, 2>([5, 128], 0.2, 0.4, d).matmul(tensor::<B, 2>(
+        fn run(phase: f32, d: &Device) -> Vec<f32> {
+            values(tensor::<2>([5, 128], 0.2, 0.4, d).matmul(tensor::<2>(
                 [128, 128],
                 0.02,
                 phase,
                 d,
             )))
         }
-        close(&run::<Ane>(phase, &d), &run::<NdArray>(phase, &cpu), 0.003);
+        close(&run(phase, &d), &run(phase, &cpu), 0.003);
         let s = d.stats();
         assert_eq!(s.compiled_graphs, 4 + i as u64, "{s:?}");
         assert_eq!(s.cache_evictions, 3 + i as u64, "{s:?}");
@@ -1814,8 +1813,8 @@ fn direct_shared_weight_budget_evicts_all_owners_before_reusing_storage() {
 
 #[test]
 fn direct_uncached_predictions_release_shared_weight_ownership() {
-    let d = AneDevice::new(
-        Default::default(),
+    let d = TestAne::new(
+        (),
         AneOptions {
             runtime: AneRuntime::Direct,
             fallback: FallbackPolicy::Error,
@@ -1824,17 +1823,17 @@ fn direct_uncached_predictions_release_shared_weight_ownership() {
             ..Default::default()
         },
     );
-    let cpu = Default::default();
+    let cpu = Device::flex();
     for phase in [0.2, 0.9] {
-        fn run<B: Backend>(phase: f32, d: &B::Device) -> Vec<f32> {
-            values(tensor::<B, 2>([3, 128], 0.2, 0.4, d).matmul(tensor::<B, 2>(
+        fn run(phase: f32, d: &Device) -> Vec<f32> {
+            values(tensor::<2>([3, 128], 0.2, 0.4, d).matmul(tensor::<2>(
                 [128, 128],
                 0.02,
                 phase,
                 d,
             )))
         }
-        close(&run::<Ane>(phase, &d), &run::<NdArray>(phase, &cpu), 0.003);
+        close(&run(phase, &d), &run(phase, &cpu), 0.003);
         let s = d.stats();
         assert_eq!(s.cached_graphs, 0, "{s:?}");
         assert_eq!(s.cached_model_bytes, 0, "{s:?}");

@@ -1,7 +1,7 @@
 //! LFM3's per-frame vision tower and multimodal projector.
 use crate::text::{RmsNorm, norm};
 use burn::tensor::{
-    FloatDType, Tensor, TensorData, activation::silu, backend::Backend, module, ops::ConvOptions,
+    Device, FloatDType, Tensor, TensorData, activation::silu, module, ops::ConvOptions,
 };
 use omni_r2t2::{
     Error, Precision, Result,
@@ -93,21 +93,21 @@ impl VisionEncoderConfig {
         Ok(())
     }
 }
-struct VisionConv<B: Backend> {
-    input: Linear<B>,
-    output: Linear<B>,
-    weight: Tensor<B, 4>,
+struct VisionConv {
+    input: Linear,
+    output: Linear,
+    weight: Tensor<4>,
     width: usize,
     kernel: usize,
     merge: usize,
 }
-impl<B: Backend> VisionConv<B> {
+impl VisionConv {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         c: &VisionConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let h = c.hidden_size;
         Ok(Self {
@@ -124,7 +124,7 @@ impl<B: Backend> VisionConv<B> {
             merge: c.spatial_merge_size,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, height: usize, width: usize) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, height: usize, width: usize) -> Tensor<3> {
         let (h, n, m) = (self.width, height * width, self.merge);
         let projected = self.input.forward(x);
         let b = projected.clone().slice([0..1, 0..n, 0..h]);
@@ -147,26 +147,26 @@ impl<B: Backend> VisionConv<B> {
         self.output.forward(c * patches)
     }
 }
-struct Attention<B: Backend> {
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    q_norm: RmsNorm<B>,
-    k_norm: RmsNorm<B>,
+struct Attention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    q_norm: RmsNorm,
+    k_norm: RmsNorm,
     heads: usize,
     kv_heads: usize,
     dim: usize,
     theta: f64,
     merge: usize,
 }
-impl<B: Backend> Attention<B> {
+impl Attention {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         c: &VisionConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let h = c.hidden_size;
         let dim = h / c.num_attention_heads;
@@ -185,7 +185,7 @@ impl<B: Backend> Attention<B> {
             merge: c.spatial_merge_size,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, height: usize, width: usize) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, height: usize, width: usize) -> Tensor<3> {
         let n = height * width;
         let dtype = tensor::dtype(&x);
         let q = self
@@ -237,7 +237,7 @@ impl<B: Backend> Attention<B> {
         }
         let cos = Tensor::from_data(TensorData::new(cos, [1, 1, n, self.dim]), &x.device());
         let sin = Tensor::from_data(TensorData::new(sin, [1, 1, n, self.dim]), &x.device());
-        let rotate = |v: Tensor<B, 4>| {
+        let rotate = |v: Tensor<4>| {
             tensor::rope(
                 v.cast(FloatDType::F32),
                 &cos,
@@ -254,25 +254,25 @@ impl<B: Backend> Attention<B> {
         )
     }
 }
-enum Operator<B: Backend> {
-    Conv(VisionConv<B>),
-    Attention(Attention<B>),
+enum Operator {
+    Conv(VisionConv),
+    Attention(Attention),
 }
-struct Layer<B: Backend> {
-    op: Operator<B>,
-    op_norm: RmsNorm<B>,
-    ffn_norm: RmsNorm<B>,
-    w1: Linear<B>,
-    w2: Linear<B>,
-    w3: Linear<B>,
+struct Layer {
+    op: Operator,
+    op_norm: RmsNorm,
+    ffn_norm: RmsNorm,
+    w1: Linear,
+    w2: Linear,
+    w3: Linear,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         c: &VisionConfig,
         i: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let (h, m) = (c.hidden_size, c.intermediate_size);
         let name = format!("model.vision_tower.layers.{i}");
@@ -290,7 +290,7 @@ impl<B: Backend> Layer<B> {
             w3: Linear::load(w, &format!("{name}.feed_forward.w3"), h, m, false, p, d)?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, height: usize, width: usize) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, height: usize, width: usize) -> Tensor<3> {
         let dtype = tensor::dtype(&x);
         let normalized = self.op_norm.forward(x.clone(), dtype);
         let y = match &self.op {
@@ -306,27 +306,27 @@ impl<B: Backend> Layer<B> {
 }
 
 /// Encodes one image or one video frame; frames never attend across each other.
-pub struct VisionEncoder<B: Backend> {
+pub struct VisionEncoder {
     config: VisionEncoderConfig,
     precision: Precision,
-    patchifier: Linear<B>,
-    initial_norm: RmsNorm<B>,
-    layers: Vec<Layer<B>>,
-    projector_norm: Norm<B>,
-    projector_1: Linear<B>,
-    projector_2: Linear<B>,
+    patchifier: Linear,
+    initial_norm: RmsNorm,
+    layers: Vec<Layer>,
+    projector_norm: Norm,
+    projector_1: Linear,
+    projector_2: Linear,
 }
-impl<B: Backend> VisionEncoder<B> {
-    pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
+impl VisionEncoder {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self> {
         let config = VisionEncoderConfig::load(directory)?;
         let weights = Weights::open(directory)?;
         Self::from_weights(&weights, config, precision, device)
     }
     pub fn from_weights(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         config: VisionEncoderConfig,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         config.validate()?;
         let c = &config.vision_config;
@@ -392,10 +392,10 @@ impl<B: Backend> VisionEncoder<B> {
     /// `patches` is `[grid_h * grid_w, patch_dim]` in merge-block order.
     pub fn encode_frame(
         &self,
-        patches: Tensor<B, 2>,
+        patches: Tensor<2>,
         grid_h: usize,
         grid_w: usize,
-    ) -> Result<Tensor<B, 2>> {
+    ) -> Result<Tensor<2>> {
         let c = &self.config.vision_config;
         let expected_width = c.in_channels * c.temporal_patch_size * c.patch_size * c.patch_size;
         let n = grid_h

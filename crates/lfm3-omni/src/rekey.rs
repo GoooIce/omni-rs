@@ -9,7 +9,7 @@
 //!   standard `model.safetensors` export.
 
 use crate::{config::TextConfig, loop_adapter::LoopAdapterConfig};
-use burn::tensor::{FloatDType, Tensor, TensorData, activation::silu, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor, TensorData, activation::silu};
 use half::{bf16, f16};
 use omni_r2t2::{Error, Result};
 use safetensors::{Dtype as SafeDtype, SafeTensors, tensor::TensorView};
@@ -486,7 +486,7 @@ impl ReKeyBankHost {
         Ok(Self { config, steps })
     }
 
-    pub fn to_device<B: Backend>(&self, device: &B::Device) -> Result<LoadedReKeyBank<B>> {
+    pub fn to_device(&self, device: &Device) -> Result<LoadedReKeyBank> {
         let h = self.config.hidden_size;
         let r = self.config.rank;
         let mut blocks = HashMap::with_capacity(self.steps.len());
@@ -499,11 +499,10 @@ impl ReKeyBankHost {
             packed_rows.extend_from_slice(&s.w_gate);
             packed_rows.extend_from_slice(&s.k_const);
             let packed_up_t =
-                Tensor::<B, 2>::from_data(TensorData::new(packed_rows, [r + 2, h]), device)
+                Tensor::<2>::from_data(TensorData::new(packed_rows, [r + 2, h]), device)
                     .transpose();
-            let down = Tensor::<B, 2>::from_data(TensorData::new(s.down.clone(), [r, h]), device);
-            let bias =
-                Tensor::<B, 3>::from_data(TensorData::new(s.bias.clone(), [1, 1, h]), device);
+            let down = Tensor::<2>::from_data(TensorData::new(s.down.clone(), [r, h]), device);
+            let bias = Tensor::<3>::from_data(TensorData::new(s.bias.clone(), [1, 1, h]), device);
             blocks.insert(
                 s.step.step_idx,
                 ReKeyBlock {
@@ -522,27 +521,27 @@ impl ReKeyBankHost {
     }
 }
 
-struct ReKeyBlock<B: Backend> {
-    packed_up_t: Tensor<B, 2>, // [H, r + 2] FP32 = [up^T, w_gate, k_const]
-    down: Tensor<B, 2>,        // [r, H] FP32
-    bias: Tensor<B, 3>,        // [1, 1, H] FP32
+struct ReKeyBlock {
+    packed_up_t: Tensor<2>, // [H, r + 2] FP32 = [up^T, w_gate, k_const]
+    down: Tensor<2>,        // [r, H] FP32
+    bias: Tensor<3>,        // [1, 1, H] FP32
     rank: usize,
 }
 
 /// Device-resident `rekey-lfm3-v1` residual key bank attached to `TextModel`.
-pub struct LoadedReKeyBank<B: Backend> {
+pub struct LoadedReKeyBank {
     pub config: ReKeyConfig,
     pub gamma: f32,
-    blocks: HashMap<usize, ReKeyBlock<B>>,
+    blocks: HashMap<usize, ReKeyBlock>,
 }
 
-impl<B: Backend> LoadedReKeyBank<B> {
+impl LoadedReKeyBank {
     pub fn load(
         dir: &Path,
         text: &TextConfig,
         loop_cfg: Option<&LoopAdapterConfig>,
         active_depth: usize,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         let host = ReKeyBankHost::load(dir, text, loop_cfg, active_depth)?;
         host.to_device(device)
@@ -560,12 +559,7 @@ impl<B: Backend> LoadedReKeyBank<B> {
     ///
     /// Exact formula matching `basersi_lfm3.py`:
     /// `E_l(x) = gamma * (silu(x · w_gate) / unit_gate_scale) * ((x · k_const) * bias + (x @ up^T) @ down)`
-    pub fn apply_step(
-        &self,
-        step_idx: usize,
-        x_mlpin: Tensor<B, 3>,
-        out: Tensor<B, 3>,
-    ) -> Tensor<B, 3> {
+    pub fn apply_step(&self, step_idx: usize, x_mlpin: Tensor<3>, out: Tensor<3>) -> Tensor<3> {
         if self.gamma == 0.0 {
             return out;
         }

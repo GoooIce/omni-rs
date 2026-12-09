@@ -1,5 +1,5 @@
 //! HTTP Omni requests: uploaded bytes in, ordered events and a published WAV out.
-use super::{Failure, ModelPaths, OmniBackend};
+use super::{Failure, ModelPaths};
 use crate::jobs::{Context, Output};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use omni_lfm3::{
@@ -175,10 +175,10 @@ impl Request {
 }
 
 pub fn run(
-    model: &OmniModel<OmniBackend>,
+    model: &OmniModel,
     job: Job,
     context: &Context,
-    sessions: &mut HashMap<String, Conversation<OmniBackend>>,
+    sessions: &mut HashMap<String, Conversation>,
 ) -> Result<Output, Failure> {
     let mut media = Vec::with_capacity(job.media.len());
     for input in job.media {
@@ -281,23 +281,19 @@ pub fn run(
     Ok(output)
 }
 
-pub fn load(paths: &ModelPaths, context: &Context) -> Result<OmniModel<OmniBackend>, Failure> {
+pub fn load(paths: &ModelPaths, context: &Context) -> Result<OmniModel, Failure> {
     if context.cancel().load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
     context.progress(json!({"stage":"loading","message":"Loading LFM3 Omni"}));
-    let model = OmniModel::load(&paths.lfm3, paths.precision, &Default::default())?;
+    let model = OmniModel::load(&paths.lfm3, paths.precision, &super::device())?;
     if context.cancel().load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
     Ok(model)
 }
 
-pub fn run_live(
-    model: &OmniModel<OmniBackend>,
-    job: LiveJob,
-    context: &Context,
-) -> Result<Output, Failure> {
+pub fn run_live(model: &OmniModel, job: LiveJob, context: &Context) -> Result<Output, Failure> {
     if job.route == LiveRoute::Stable {
         return run_stable_live(model, job, context);
     }
@@ -425,11 +421,7 @@ pub fn run_live(
     ))
 }
 
-fn run_stable_live(
-    model: &OmniModel<OmniBackend>,
-    job: LiveJob,
-    context: &Context,
-) -> Result<Output, Failure> {
+fn run_stable_live(model: &OmniModel, job: LiveJob, context: &Context) -> Result<Output, Failure> {
     use omni_lfm3::stable::StableTranscription;
     let language = job.language.as_deref().unwrap_or("Chinese");
     let mut live = StableTranscription::new(model, language, 512)?;

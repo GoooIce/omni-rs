@@ -106,9 +106,9 @@ fn audio_watch_refuses_pre_idle_implementation_checkpoints_without_rewriting() {
         // so the captured CPU fixture reaches the implementation identity guard.
         let mut checkpoint: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         checkpoint["protocol"]["backend"] = if cfg!(feature = "metal") {
-            "autodiff<cubecl<wgpu<msl>>>"
+            "dispatch<autodiff<fusion<cubecl<wgpu<msl>>>>>"
         } else {
-            "autodiff<ndarray>"
+            "dispatch<autodiff<flex>>"
         }
         .into();
         let bytes = serde_json::to_vec(&checkpoint).unwrap();

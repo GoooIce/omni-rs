@@ -1,8 +1,5 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use burn::{
-    backend::wgpu::{Metal, WgpuDevice},
-    tensor::{FloatDType, Tensor, TensorData, backend::Backend, module},
-};
+use burn::tensor::{Device, FloatDType, Tensor, TensorData, module};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::time::Instant;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -18,8 +15,7 @@ fn main() {
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
-    type B = Metal;
-    let device = WgpuDevice::default();
+    let device = Device::metal(Default::default());
     for (m, n, k) in [
         (256, 4096, 4096),
         (257, 4096, 4096),
@@ -31,7 +27,7 @@ fn main() {
         (4096, 12288, 4096),
         (4096, 4096, 12288),
     ] {
-        let x = Tensor::<B, 2>::from_data(
+        let x = Tensor::<2>::from_data(
             TensorData::new(
                 (0..m * k).map(|i| sample(i, 42)).collect::<Vec<_>>(),
                 [m, k],
@@ -39,7 +35,7 @@ fn main() {
             &device,
         )
         .cast(FloatDType::F16);
-        let w = Tensor::<B, 2>::from_data(
+        let w = Tensor::<2>::from_data(
             TensorData::new(
                 (0..n * k).map(|i| sample(i, 1234)).collect::<Vec<_>>(),
                 [n, k],
@@ -53,19 +49,24 @@ fn main() {
         for fast in [false, true] {
             let mut times = vec![];
             for run in 0..12 {
-                B::sync(&device).unwrap();
+                device.sync().unwrap();
                 let start = Instant::now();
                 let out = if fast {
                     omni_qwen_image::kernels::try_linear(&x, &w).expect("M5 TensorOps unavailable")
                 } else {
                     module::linear(x.clone(), w.clone(), None)
                 };
-                B::sync(&device).unwrap();
+                device.sync().unwrap();
                 if run >= 3 {
                     times.push(start.elapsed().as_secs_f64() * 1000.0);
                 }
                 if run == 11 {
-                    outputs.push(out.into_data().convert::<f32>().to_vec::<f32>().unwrap());
+                    outputs.push(
+                        out.into_data()
+                            .convert::<f32>()
+                            .try_to_vec::<f32>()
+                            .unwrap(),
+                    );
                 }
             }
             times.sort_by(f64::total_cmp);
@@ -102,7 +103,7 @@ fn main() {
         );
         assert!(max_error < 0.125 && (sqerr / sqref).sqrt() < 0.001 && cpu_max_error < 0.0625);
     }
-    let x = Tensor::<B, 2>::from_data(
+    let x = Tensor::<2>::from_data(
         TensorData::new(
             (0..258 * 4096).map(|i| sample(i, 45)).collect::<Vec<_>>(),
             [258, 4096],
@@ -110,7 +111,7 @@ fn main() {
         &device,
     )
     .cast(FloatDType::F16);
-    let w = Tensor::<B, 2>::from_data(
+    let w = Tensor::<2>::from_data(
         TensorData::new(
             (0..4097 * 4096).map(|i| sample(i, 55)).collect::<Vec<_>>(),
             [4097, 4096],
@@ -145,12 +146,12 @@ fn main() {
             .unwrap()
             .into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         let reference = module::linear(x, w, None)
             .into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         let error: f64 = fast
             .iter()

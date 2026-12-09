@@ -1,7 +1,7 @@
 //! Native music uses the same cancellable admission as speech and image jobs.
 //! Pipeline models are scoped to each request and released before completion.
 use crate::engine_harness::{Adapter, Context, Event, Lifecycle};
-use crate::gpu::{self, GpuBackend as Backend};
+use crate::gpu;
 use omni_music::{pipeline, Error, Progress, SongRequest};
 use std::{
     path::{Path, PathBuf},
@@ -127,7 +127,7 @@ impl Adapter for Worker {
             return Ok(update);
         }
         Self::initialize();
-        let result = pipeline::run::<Backend>(
+        let result = pipeline::run(
             &root,
             gpu::default_precision(),
             &gpu::gpu_device(),

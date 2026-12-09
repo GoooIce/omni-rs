@@ -34,11 +34,3 @@ pub use rekey::{
     UnrolledStage, UnrolledStep,
 };
 pub use text::{TextCache, TextModel};
-
-/// Fused GPU backend (`Metal` on Apple Silicon, `Wgpu` elsewhere).
-/// Custom `#[cube]` RMSNorm kernels in `metal_ops` replace Burn's FP16->FP32
-/// reduction chain so Burn fusion runs reliably across all FP16 LFM3 paths.
-#[cfg(feature = "metal")]
-pub type NativeGpu = burn::backend::wgpu::Metal;
-#[cfg(all(not(feature = "metal"), feature = "wgpu"))]
-pub type NativeGpu = burn::backend::wgpu::Wgpu;

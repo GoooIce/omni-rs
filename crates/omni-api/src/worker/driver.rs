@@ -1,6 +1,6 @@
 //! The sole execution seam: production engines and scripted tests both return
 //! owned events. Job ownership and result publication stay in Models / Jobs.
-use super::{Backend, Command, Failure, Kind, ModelPaths, OmniBackend};
+use super::{Command, Failure, Kind, ModelPaths};
 use std::{
     io::Cursor,
     path::Path,
@@ -134,15 +134,15 @@ pub(crate) trait Driver: 'static {
 }
 pub(crate) struct NativeDriver {
     paths: ModelPaths,
-    omni: Option<Box<omni_lfm3::model::OmniModel<OmniBackend>>>,
-    omni_sessions: std::collections::HashMap<String, omni_lfm3::model::Conversation<OmniBackend>>,
+    omni: Option<Box<omni_lfm3::model::OmniModel>>,
+    omni_sessions: std::collections::HashMap<String, omni_lfm3::model::Conversation>,
 }
 pub(crate) enum NativeLoaded {
     Music(Box<super::music::Music>),
-    Translation(Box<omni_hy_mt::Translator<Backend>>),
-    Transcription(Box<omni_r2t2::stream::TranscriptionBatch<Backend>>),
+    Translation(Box<omni_hy_mt::Translator>),
+    Transcription(Box<omni_r2t2::stream::TranscriptionBatch>),
     Speech(Box<super::speech::Speech>),
-    Image(Box<omni_qwen_image::ImageBatch<Backend>>),
+    Image(Box<omni_qwen_image::ImageBatch>),
 }
 impl NativeDriver {
     pub fn new(paths: ModelPaths) -> Self {
@@ -194,7 +194,7 @@ impl Driver for NativeDriver {
         progress: &dyn Fn(Progress),
     ) -> Result<NativeLoaded, Failure> {
         let paths = &self.paths;
-        let device = Default::default();
+        let device = super::device();
         Ok(match kind {
             Kind::Omni => return Err(Failure::Error("Omni requests use direct execution".into())),
             Kind::Music => NativeLoaded::Music(Box::new(super::music::Music::new(paths.clone()))),

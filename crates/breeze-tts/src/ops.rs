@@ -1,14 +1,14 @@
 //! TTS architecture and optimized-kernel choices over shared tensor operations.
 use crate::{Precision, Result, config::TransformerConfig};
-use burn::tensor::{FloatDType, Tensor, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor};
 use omni_r2t2::{tensor, weights::WeightSource};
 pub use tensor::{Embedding, NormKind, dtype};
 
-pub fn residual<B: Backend, const D: usize>(x: Tensor<B, D>, y: Tensor<B, D>) -> Tensor<B, D> {
+pub fn residual<const D: usize>(x: Tensor<D>, y: Tensor<D>) -> Tensor<D> {
     let output = dtype(&x);
     tensor::residual(x, y, output)
 }
-pub fn gelu<B: Backend, const D: usize>(x: Tensor<B, D>, tanh: bool) -> Tensor<B, D> {
+pub fn gelu<const D: usize>(x: Tensor<D>, tanh: bool) -> Tensor<D> {
     let output = dtype(&x);
     tensor::gelu(
         x,
@@ -21,29 +21,29 @@ pub fn gelu<B: Backend, const D: usize>(x: Tensor<B, D>, tanh: bool) -> Tensor<B
     )
 }
 
-pub struct Linear<B: Backend> {
-    inner: tensor::Linear<B>,
+pub struct Linear {
+    inner: tensor::Linear,
     pub mode: crate::DepthKernelMode,
 }
-impl<B: Backend> Linear<B> {
+impl Linear {
     pub fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
         bias: bool,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             inner: tensor::Linear::load(w, name, input, output, bias, p, d)?,
             mode: crate::DepthKernelMode::Stock,
         })
     }
-    pub fn weight(&self) -> &Tensor<B, 2> {
+    pub fn weight(&self) -> &Tensor<2> {
         self.inner.weight()
     }
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         #[cfg(any(feature = "wgpu", feature = "metal"))]
         if matches!(
             self.mode,
@@ -57,18 +57,18 @@ impl<B: Backend> Linear<B> {
         self.inner.forward(x)
     }
 }
-pub struct Norm<B: Backend> {
-    inner: tensor::Norm<B>,
+pub struct Norm {
+    inner: tensor::Norm,
     pub fused: bool,
 }
-impl<B: Backend> Norm<B> {
+impl Norm {
     pub fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         width: usize,
         eps: f64,
         kind: NormKind,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             inner: tensor::Norm::load(
@@ -83,15 +83,15 @@ impl<B: Backend> Norm<B> {
             fused: false,
         })
     }
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         self.forward_scaled(x, 1.0, 1.0)
     }
     pub(crate) fn forward_scaled<const D: usize>(
         &self,
-        x: Tensor<B, D>,
+        x: Tensor<D>,
         input_scale: f64,
         output_scale: f64,
-    ) -> Tensor<B, D> {
+    ) -> Tensor<D> {
         #[cfg(any(feature = "wgpu", feature = "metal"))]
         if self.fused
             && input_scale == 1.0
@@ -149,27 +149,27 @@ impl Rope {
             .collect();
         Self { frequencies }
     }
-    pub fn tables<B: Backend>(
+    pub fn tables(
         &self,
         offset: usize,
         count: usize,
         p: FloatDType,
-        d: &B::Device,
-    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        d: &Device,
+    ) -> (Tensor<4>, Tensor<4>) {
         tensor::rope_tables(&self.frequencies, offset, count, p, d)
     }
 }
-pub fn rope<B: Backend>(x: Tensor<B, 4>, tables: &(Tensor<B, 4>, Tensor<B, 4>)) -> Tensor<B, 4> {
+pub fn rope(x: Tensor<4>, tables: &(Tensor<4>, Tensor<4>)) -> Tensor<4> {
     tensor::rope(x, &tables.0, &tables.1, tensor::RotaryLayout::SplitHalf)
 }
-pub fn attention<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
+pub fn attention(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
     offset: usize,
     causal: bool,
     window: Option<usize>,
-) -> Tensor<B, 4> {
+) -> Tensor<4> {
     tensor::attention(
         q,
         k,

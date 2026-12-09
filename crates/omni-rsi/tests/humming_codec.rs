@@ -1,6 +1,5 @@
 #![cfg(feature = "cpu")]
 
-use burn::backend::NdArray;
 use omni_lfm3::{
     Precision,
     codec::{Codec, CodecConfig, CodecEncoder},
@@ -60,16 +59,20 @@ fn codec_round_trip_keeps_the_reference_frames_and_padding() {
         .with_backbone(backbone)
         .unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let encoder = CodecEncoder::<NdArray<f32>>::from_weights(
+    let encoder = CodecEncoder::from_weights(
         &weights,
         config.clone(),
         Precision::F32,
-        &Default::default(),
+        &burn::tensor::Device::flex(),
     )
     .unwrap();
-    let decoder =
-        Codec::<NdArray<f32>>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+    let decoder = Codec::from_weights(
+        &weights,
+        config,
+        Precision::F32,
+        &burn::tensor::Device::flex(),
+    )
+    .unwrap();
     let case = &reference.cases[1]; // 113 samples; the 16-sample frame pads to 128.
     let result = codec_round_trip(&encoder, &decoder, 24_000, &case.samples).unwrap();
     assert_eq!(result.frames, case.frames);

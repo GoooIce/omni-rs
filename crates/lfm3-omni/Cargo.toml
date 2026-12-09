@@ -3,23 +3,23 @@ autotests = false
 name = "omni-lfm3"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 license = "Apache-2.0"
 description = "Local LFM3 Omni inference in Rust and Burn"
 
 [features]
 default = ["native", "metal"]
 native = ["dep:clap", "dep:ctrlc"]
-wgpu = ["omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "dep:burn-cubecl", "dep:cubecl", "omni-kernel/wgpu"]
+wgpu = ["omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence", "dep:burn-cubecl", "dep:cubecl", "omni-kernel/wgpu"]
 metal = ["wgpu", "omni-r2t2/metal", "burn/metal", "omni-kernel/metal"]
-cpu = ["omni-r2t2/cpu", "burn/ndarray"]
+cpu = ["omni-r2t2/cpu", "burn/flex"]
 
 [dependencies]
 omni-kernel = { path = "../omni-kernel", default-features = false, optional = true }
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
-burn = { version = "=0.21.0", default-features = false, features = ["std"] }
-burn-cubecl = { version = "=0.21.0", default-features = false, features = ["std"], optional = true }
-cubecl = { version = "=0.10.0", default-features = false, features = ["std", "wgpu"], optional = true }
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
+burn-cubecl = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
+cubecl = { version = "=0.11.4", default-features = false, features = ["std", "wgpu"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 half = "2.7"
@@ -39,7 +39,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
 [dev-dependencies]
-burn = { version = "=0.21.0", default-features = false, features = ["std", "ndarray", "autodiff"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex", "autodiff"] }
 
 [[bin]]
 name = "lfm3-omni"

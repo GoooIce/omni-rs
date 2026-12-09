@@ -7,7 +7,7 @@ use crate::{
     speech_evaluation::SpeechEvaluation,
     speech_generate,
 };
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     model::OmniModel,
@@ -56,9 +56,9 @@ fn validate_data(
     Ok(combined.digest)
 }
 
-pub fn evaluate<B: Backend>(
+pub fn evaluate(
     options: &HoldoutOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<PathBuf, String> {
     if fs::symlink_metadata(options.output).is_ok() {
@@ -104,7 +104,7 @@ pub fn evaluate<B: Backend>(
     }
     let data_hash = validate_data(options, &ids, &plan, &evaluation, &model_hash, &codec_hash)?;
     let human_sources = evaluation.verify_human_sources(options.repository)?;
-    let mut model = OmniModel::<B>::load(options.model, Precision::F32, device)
+    let mut model = OmniModel::load(options.model, Precision::F32, device)
         .map_err(|error| error.to_string())?;
     let adapter = VerifiedAdapter::load(options.candidate, &base_hash, model.text.hidden_size())
         .map_err(|error| error.to_string())?;

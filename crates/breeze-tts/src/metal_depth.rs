@@ -1,10 +1,7 @@
 //! Small-row Metal kernels for the TTS depth decoder, with stock fallbacks.
-use burn::tensor::f16;
-use burn::tensor::{DType, Shape, Tensor as BurnTensor, TensorPrimitive};
+use burn::tensor::{DType, Shape, Tensor as BurnTensor, f16};
 use burn_cubecl::tensor::CubeTensor;
-use cubecl::{prelude::*, wgpu::WgpuRuntime};
-#[cfg(test)]
-use omni_kernel::Metal as B;
+use cubecl::prelude::*;
 use omni_kernel::Raw;
 
 // One SIMD group reduces one output channel. The original Linear's transposed
@@ -33,7 +30,7 @@ fn gemv_kernel(
     }
 }
 
-fn raw_gemv(x: CubeTensor<WgpuRuntime>, w: CubeTensor<WgpuRuntime>) -> CubeTensor<WgpuRuntime> {
+fn raw_gemv(x: CubeTensor, w: CubeTensor) -> CubeTensor {
     let x = burn_cubecl::kernel::into_contiguous(x);
     let rank = x.meta.shape().num_dims();
     let k = x.meta.shape()[rank - 1];
@@ -43,7 +40,7 @@ fn raw_gemv(x: CubeTensor<WgpuRuntime>, w: CubeTensor<WgpuRuntime>) -> CubeTenso
         || w.meta.strides()[0] != 1
         || w.meta.strides()[1] != k
     {
-        use burn::tensor::ops::ModuleOps;
+        use burn::backend::ops::ModuleOps;
         return Raw::linear(x, w, None);
     }
     let m = x.meta.shape().iter().take(rank - 1).product::<usize>();
@@ -66,7 +63,7 @@ fn raw_gemv(x: CubeTensor<WgpuRuntime>, w: CubeTensor<WgpuRuntime>) -> CubeTenso
     // SAFETY: the adapter bounds shape and K, and the runtime has 32-lane SIMD.
     // Input is contiguous, weights are output-major, and excess rows are masked.
     unsafe {
-        gemv_kernel::launch_unchecked::<WgpuRuntime>(
+        gemv_kernel::launch_unchecked(
             &x.client,
             CubeCount::Static(n.div_ceil(4) as u32, m as u32, 1),
             CubeDim::new_1d(128),
@@ -80,12 +77,12 @@ fn raw_gemv(x: CubeTensor<WgpuRuntime>, w: CubeTensor<WgpuRuntime>) -> CubeTenso
     out
 }
 
-// A checked type bridge preserves the public Backend-generic model API.
-pub(crate) fn try_linear<T: burn::tensor::backend::Backend, const D: usize>(
-    x: &BurnTensor<T, D>,
-    w: &BurnTensor<T, 2>,
-) -> Option<BurnTensor<T, D>> {
-    if x.device() != w.device() || omni_kernel::device::<T>(&x.device()).is_none() {
+// Runtime dispatch keeps the model API free of backend generics.
+pub(crate) fn try_linear<const D: usize>(
+    x: &BurnTensor<D>,
+    w: &BurnTensor<2>,
+) -> Option<BurnTensor<D>> {
+    if x.device() != w.device() || omni_kernel::device(&x.device()).is_none() {
         return None;
     }
     let last = D.checked_sub(1)?;
@@ -103,19 +100,17 @@ pub(crate) fn try_linear<T: burn::tensor::backend::Backend, const D: usize>(
     {
         return None;
     }
-    let xp = x.clone().into_primitive().tensor();
-    let wp = w.clone().into_primitive().tensor();
+    let xp = x.clone().into_dispatch();
+    let wp = w.clone().into_dispatch();
     let mut output_shape = shape.to_vec();
     output_shape[last] = n;
-    let output = omni_kernel::dispatch::<T, 2>(
+    let output = omni_kernel::dispatch(
         "breeze_f16_gemv",
         [xp, wp],
         Shape::from(output_shape),
         |[x, w]| raw_gemv(x, w),
     )?;
-    Some(BurnTensor::<T, D>::from_primitive(TensorPrimitive::Float(
-        output,
-    )))
+    Some(BurnTensor::<D>::from_dispatch(output))
 }
 
 #[cfg(test)]
@@ -148,12 +143,9 @@ fn rms_kernel(
     }
 }
 
-fn raw_rms_fallback(
-    x: CubeTensor<WgpuRuntime>,
-    w: CubeTensor<WgpuRuntime>,
-    eps: f32,
-) -> CubeTensor<WgpuRuntime> {
-    use burn::tensor::{FloatDType, ops::FloatTensorOps};
+fn raw_rms_fallback(x: CubeTensor, w: CubeTensor, eps: f32) -> CubeTensor {
+    use burn::backend::ops::FloatTensorOps;
+    use burn::tensor::FloatDType;
     let rank = x.meta.shape().num_dims();
     let mut weight_shape = vec![1; rank];
     weight_shape[rank - 1] = w.meta.shape()[0];
@@ -165,11 +157,7 @@ fn raw_rms_fallback(
     Raw::float_mul(normalized, weight)
 }
 
-fn raw_rms(
-    x: CubeTensor<WgpuRuntime>,
-    w: CubeTensor<WgpuRuntime>,
-    eps: f32,
-) -> CubeTensor<WgpuRuntime> {
+fn raw_rms(x: CubeTensor, w: CubeTensor, eps: f32) -> CubeTensor {
     let x = burn_cubecl::kernel::into_contiguous(x);
     let w = burn_cubecl::kernel::into_contiguous(w);
     let hardware = &x.client.properties().hardware;
@@ -187,7 +175,7 @@ fn raw_rms(
     );
     // SAFETY: try_rms validates shape/dtypes, and the device has 32-lane SIMD.
     unsafe {
-        rms_kernel::launch_unchecked::<WgpuRuntime>(
+        rms_kernel::launch_unchecked(
             &x.client,
             CubeCount::Static(rows as u32, 1, 1),
             CubeDim::new_1d(32),
@@ -201,12 +189,12 @@ fn raw_rms(
     output
 }
 
-pub(crate) fn try_rms<T: burn::tensor::backend::Backend, const D: usize>(
-    x: &BurnTensor<T, D>,
-    w: &BurnTensor<T, 1>,
+pub(crate) fn try_rms<const D: usize>(
+    x: &BurnTensor<D>,
+    w: &BurnTensor<1>,
     eps: f32,
-) -> Option<BurnTensor<T, D>> {
-    if x.device() != w.device() || omni_kernel::device::<T>(&x.device()).is_none() {
+) -> Option<BurnTensor<D>> {
+    if x.device() != w.device() || omni_kernel::device(&x.device()).is_none() {
         return None;
     }
     let last = D.checked_sub(1)?;
@@ -224,15 +212,13 @@ pub(crate) fn try_rms<T: burn::tensor::backend::Backend, const D: usize>(
     {
         return None;
     }
-    let xp = x.clone().into_primitive().tensor();
-    let wp = w.clone().into_primitive().tensor();
-    let output = omni_kernel::dispatch::<T, 2>(
+    let xp = x.clone().into_dispatch();
+    let wp = w.clone().into_dispatch();
+    let output = omni_kernel::dispatch(
         "breeze_depth_rms_f16",
         [xp, wp],
         Shape::from(shape),
         move |[x, w]| raw_rms(x, w, eps),
     )?;
-    Some(BurnTensor::<T, D>::from_primitive(TensorPrimitive::Float(
-        output,
-    )))
+    Some(BurnTensor::<D>::from_dispatch(output))
 }

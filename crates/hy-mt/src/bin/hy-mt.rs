@@ -37,11 +37,11 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     #[cfg(feature = "metal")]
-    type B = burn::backend::wgpu::Metal;
+    let device = burn::tensor::Device::metal(Default::default());
     #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
-    type B = burn::backend::wgpu::Wgpu;
+    let device = burn::tensor::Device::wgpu(Default::default());
     #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
-    type B = burn::backend::NdArray;
+    let device = burn::tensor::Device::flex();
     let p = match args.precision.as_str() {
         "f16" => Precision::F16,
         "f32" => Precision::F32,
@@ -53,10 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     ctrlc::set_handler(move || stop.store(true, Ordering::Release))?;
-    let model =
-        Model::<B>::from_directory(&args.model, p, &Default::default(), &cancel, |n, total| {
-            eprintln!("load {n}/{total}")
-        })?;
+    let model = Model::from_directory(&args.model, p, &device, &cancel, |n, total| {
+        eprintln!("load {n}/{total}")
+    })?;
     let mut translator = Translator::new(model, args.cache_tokens);
     let request = Request {
         text: args.text,

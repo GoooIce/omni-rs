@@ -1,9 +1,8 @@
 //! Long music stages report through a bounded channel while Jobs keeps polling.
 use super::{
-    Backend, Failure, ModelPaths,
+    Failure, ModelPaths,
     driver::{Product, Progress, Step, Update},
 };
-use burn::tensor::backend::Backend as _;
 use std::{
     sync::{
         Arc,
@@ -64,18 +63,11 @@ impl Music {
         let thread = thread::Builder::new()
             .name("omni-music".into())
             .spawn(move || {
-                let device = Default::default();
+                let device = super::device();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    omni_music::pipeline::run::<Backend>(
-                        &root,
-                        precision,
-                        &device,
-                        request,
-                        &cancel,
-                        |p| {
-                            let _ = sender.send(Message::Progress(p));
-                        },
-                    )
+                    omni_music::pipeline::run(&root, precision, &device, request, &cancel, |p| {
+                        let _ = sender.send(Message::Progress(p));
+                    })
                 }));
                 let result = match result {
                     Ok(result) => result.map_err(Failure::from),
@@ -83,7 +75,7 @@ impl Music {
                         "music inference panicked; model resources released".into(),
                     )),
                 };
-                let synced = Backend::sync(&device).map_err(|e| Failure::Error(e.to_string()));
+                let synced = device.sync().map_err(|e| Failure::Error(e.to_string()));
                 let result = result.and_then(|v| synced.map(|_| v));
                 let _ = sender.send(Message::Done(Box::new(result)));
             })?;

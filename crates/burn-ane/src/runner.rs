@@ -8,16 +8,27 @@ use crate::{
 use burn_backend::{
     DType, DTypeUsageSet, Element, ExecutionError, Shape, TensorData, TensorMetadata,
 };
-use burn_ir::{BackendIr, OperationIr, TensorHandle, TensorId, TensorIr, TensorStatus};
-use burn_router::{MultiBackendBridge, RouterTensor, Runner, RunnerChannel, RunnerClient};
+use burn_ir::{
+    BackendIr, GraphBindings, GraphId, OperationIr, TensorHandle, TensorId, TensorIr, TensorStatus,
+};
+use burn_router::{
+    MultiBackendBridge, RouterChannel, RouterClient, RouterTensor, TensorInterpreter,
+};
 use burn_std::future::DynFut;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     marker::PhantomData,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
+
+// Keep client-allocated IDs disjoint from `TensorInterpreter`'s counter (0..)
+// and `burn_router::Graph`'s intermediate IDs (bit 63).
+static CLIENT_TENSOR_ID: AtomicU64 = AtomicU64::new(1 << 62);
 
 fn shared_backend<B: BackendIr>() -> bool {
     #[cfg(all(feature = "metal-shared", target_os = "macos", target_arch = "aarch64"))]
@@ -43,8 +54,14 @@ struct State {
     /// Direct FP16 outputs lease immutable IOSurfaces across graph boundaries.
     /// Other dtypes and Core ML outputs retain their original host storage.
     tensors: HashMap<TensorId, StoredTensor>,
+    graphs: HashMap<GraphId, burn_router::Graph>,
     stats: AneStats,
     error: Option<String>,
+}
+
+struct Session<B: BackendIr> {
+    state: State,
+    interpreter: TensorInterpreter<B>,
 }
 
 /// Burn IR channel backed by the ANE graph compiler.
@@ -54,8 +71,7 @@ pub struct AneChannel<B: BackendIr>(PhantomData<B>);
 /// Tensor client used internally by `Ane`. All execution is serialized per session.
 #[derive(Clone)]
 pub struct AneClient<B: BackendIr> {
-    runner: Runner<B>,
-    state: Arc<Mutex<State>>,
+    session: Arc<Mutex<Session<B>>>,
     device: AneDevice<B>,
 }
 
@@ -224,7 +240,7 @@ impl State {
 
     fn flush<B: BackendIr>(
         &mut self,
-        runner: &Runner<B>,
+        runner: &mut TensorInterpreter<B>,
         options: &AneOptions,
     ) -> Result<(), String> {
         if let Some(error) = &self.error {
@@ -534,7 +550,7 @@ impl State {
 
     fn predict<B: BackendIr, E: Element>(
         &mut self,
-        runner: &Runner<B>,
+        runner: &mut TensorInterpreter<B>,
         plan: &Plan,
         graph: &mut Graph,
         predict: impl FnOnce(&mut Graph, &[E], &mut [E]) -> Result<(), String>,
@@ -602,7 +618,7 @@ impl State {
 
     fn predict_native<B: BackendIr>(
         &mut self,
-        runner: &Runner<B>,
+        runner: &mut TensorInterpreter<B>,
         plan: &Plan,
         graph: &mut Graph,
         options: &AneOptions,
@@ -772,7 +788,7 @@ impl State {
 
     fn read<B: BackendIr, E: Element>(
         &mut self,
-        runner: &Runner<B>,
+        runner: &mut TensorInterpreter<B>,
         tensor: &TensorIr,
     ) -> Result<Vec<E>, String> {
         self.read_view::<B, E>(runner, tensor).map(Cow::into_owned)
@@ -780,13 +796,13 @@ impl State {
 
     fn read_view<'a, B: BackendIr, E: Element>(
         &'a mut self,
-        runner: &Runner<B>,
+        runner: &mut TensorInterpreter<B>,
         tensor: &TensorIr,
     ) -> Result<Cow<'a, [E]>, String> {
         self.ensure_host(tensor.id)?;
         if let Some(StoredTensor::Host(data)) = self.tensors.get(&tensor.id) {
             self.stats.host_tensor_hits += 1;
-            if data.dtype == E::dtype() {
+            if data.dtype() == E::dtype() {
                 return data
                     .as_slice::<E>()
                     .map(Cow::Borrowed)
@@ -795,7 +811,7 @@ impl State {
             return data
                 .clone()
                 .convert::<E>()
-                .into_vec()
+                .try_into_vec()
                 .map(Cow::Owned)
                 .map_err(|e| format!("{e:?}"));
         }
@@ -804,14 +820,14 @@ impl State {
         let data =
             pollster::block_on(runner.read_tensor_async(tensor)).map_err(|e| e.to_string())?;
         data.convert::<E>()
-            .into_vec::<E>()
+            .try_into_vec::<E>()
             .map(Cow::Owned)
             .map_err(|e| format!("{e:?}"))
     }
 
     fn materialize<B: BackendIr>(
         &mut self,
-        runner: &Runner<B>,
+        runner: &mut TensorInterpreter<B>,
         tensor: &TensorIr,
     ) -> Result<(), String> {
         #[cfg(all(feature = "metal-shared", target_os = "macos", target_arch = "aarch64"))]
@@ -826,13 +842,17 @@ impl State {
         }
         self.ensure_host(tensor.id)?;
         if let Some(StoredTensor::Host(data)) = self.tensors.remove(&tensor.id) {
-            self.stats.fallback_upload_bytes += data.bytes.len() as u64;
+            self.stats.fallback_upload_bytes += data.as_bytes().len() as u64;
             runner.register_tensor_data_id(tensor.id, data);
         }
         Ok(())
     }
 
-    fn release_consumed<B: BackendIr>(&mut self, runner: &Runner<B>, ops: &[OperationIr]) {
+    fn release_consumed<B: BackendIr>(
+        &mut self,
+        runner: &mut TensorInterpreter<B>,
+        ops: &[OperationIr],
+    ) {
         let mut removed = HashSet::new();
         for op in ops {
             for t in crate::ir::inputs(op) {
@@ -887,13 +907,13 @@ impl State {
             _ => None,
         };
         Ok(result
-            .filter(|(out, value)| value.dtype == out.dtype && value.shape == out.shape)
+            .filter(|(out, value)| value.dtype() == out.dtype && *value.shape() == out.shape)
             .map(|(out, value)| (out.id, value)))
     }
 
     fn fallback<B: BackendIr>(
         &mut self,
-        runner: &Runner<B>,
+        runner: &mut TensorInterpreter<B>,
         ops: Vec<OperationIr>,
         options: &AneOptions,
         reason: String,
@@ -923,7 +943,7 @@ impl State {
                 match self.host_copy(&op) {
                     Ok(Some((id, data))) => {
                         self.stats.host_copy_operations += 1;
-                        self.stats.host_copy_output_bytes += data.bytes.len() as u64;
+                        self.stats.host_copy_output_bytes += data.as_bytes().len() as u64;
                         self.stats.host_copy_ms += copy_start.elapsed().as_secs_f64() * 1000.;
                         self.release_consumed(runner, std::slice::from_ref(&op));
                         self.tensors.insert(id, StoredTensor::Host(data));
@@ -965,11 +985,11 @@ impl<B: BackendIr> AneClient<B> {
 
     pub(crate) fn begin_fallback_scope(&self) -> Result<crate::FallbackScope, ExecutionError> {
         if !self.allows_fallback() {
-            return Err(ExecutionError::WithContext {
-                reason: "fallback scopes require FallbackPolicy::Allow".into(),
-            });
+            return Err(ExecutionError::with_context(
+                "fallback scopes require FallbackPolicy::Allow",
+            ));
         }
-        self.flush()?;
+        self.flush_pending()?;
         Ok(crate::scheduling::enter(&self.device))
     }
 
@@ -985,42 +1005,43 @@ impl<B: BackendIr> AneClient<B> {
         operation: impl FnOnce([B::FloatTensorPrimitive; N]) -> B::FloatTensorPrimitive,
     ) -> Result<RouterTensor<Self>, ExecutionError> {
         if self.device.options.fallback == FallbackPolicy::Error {
-            return Err(ExecutionError::WithContext {
-                reason: "custom fallback kernels require FallbackPolicy::Allow".into(),
-            });
+            return Err(ExecutionError::with_context(
+                "custom fallback kernels require FallbackPolicy::Allow",
+            ));
         }
         if inputs
             .iter()
-            .any(|t| !Arc::ptr_eq(&self.state, &t.client.state))
+            .any(|t| !Arc::ptr_eq(&self.session, &t.client.session))
         {
-            return Err(ExecutionError::WithContext {
-                reason: "custom fallback inputs belong to different ANE sessions".into(),
-            });
+            return Err(ExecutionError::with_context(
+                "custom fallback inputs belong to different ANE sessions",
+            ));
         }
         if inputs.iter().any(|t| !t.dtype().is_float()) {
-            return Err(ExecutionError::WithContext {
-                reason: "custom float kernels require floating-point inputs".into(),
-            });
+            return Err(ExecutionError::with_context(
+                "custom float kernels require floating-point inputs",
+            ));
         }
-        self.flush()?;
+        self.flush_pending()?;
         let inputs = inputs.map(RouterTensor::into_ir);
-        let mut state = self.state.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
         for input in &inputs {
-            if let Err(reason) = state.materialize(&self.runner, input) {
+            if let Err(reason) = state.materialize(interpreter, input) {
                 state.error = Some(reason.clone());
                 for input in &inputs {
                     if input.status == TensorStatus::ReadWrite {
                         state.tensors.remove(&input.id);
-                        self.runner.register_op(OperationIr::Drop(input.clone()));
+                        interpreter.register_op(OperationIr::Drop(input.clone()));
                     }
                 }
-                return Err(ExecutionError::WithContext { reason });
+                return Err(ExecutionError::with_context(reason));
             }
         }
         let start = Instant::now();
         let inputs = inputs.map(|t| {
             B::float_tensor(TensorHandle {
-                handle: self.runner.get_tensor_handle(&t),
+                handle: interpreter.get_tensor_handle(&t),
                 shape: t.shape,
             })
         });
@@ -1028,8 +1049,7 @@ impl<B: BackendIr> AneClient<B> {
         let shape = output.shape();
         let dtype = output.dtype();
         let output =
-            self.runner
-                .register_tensor(B::float_tensor_handle(output), shape, dtype, self.clone());
+            interpreter.register_tensor(B::float_tensor_handle(output), shape, dtype, self.clone());
         state.stats.fallback_operations += 1;
         if state.stats.custom_fallback_operations.len() < 64
             || state.stats.custom_fallback_operations.contains_key(name)
@@ -1045,7 +1065,8 @@ impl<B: BackendIr> AneClient<B> {
     }
 
     pub(crate) fn stats(&self) -> AneStats {
-        let state = self.state.lock().unwrap();
+        let session = self.session.lock().unwrap();
+        let state = &session.state;
         let mut stats = state.stats.clone();
         stats.cached_graphs = state.cache.len();
         stats.loaded_direct_graphs = state.cache.count(Graph::loaded_direct);
@@ -1073,25 +1094,27 @@ impl<B: BackendIr> AneClient<B> {
         stats
     }
     pub(crate) fn clear_cache(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
+        let state = &mut session.state;
         state.cache.clear();
         state.model_weights.clear();
         state.weights.cache.clear();
         state.failures.clear();
     }
-    fn flush(&self) -> Result<(), ExecutionError> {
-        self.state
-            .lock()
-            .unwrap()
-            .flush(&self.runner, &self.device.options)
-            .map_err(|reason| ExecutionError::WithContext { reason })
+    fn flush_pending(&self) -> Result<(), ExecutionError> {
+        let mut session = self.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
+        state
+            .flush(interpreter, &self.device.options)
+            .map_err(ExecutionError::with_context)
     }
 }
 
-impl<B: BackendIr> RunnerClient for AneClient<B> {
+impl<B: BackendIr> RouterClient for AneClient<B> {
     type Device = AneDevice<B>;
     fn register_op(&self, op: OperationIr) {
-        let mut state = self.state.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
         if matches!(op, OperationIr::Init(_)) {
             return;
         }
@@ -1100,19 +1123,19 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
             if let OperationIr::Drop(t) = &op {
                 state.tensors.remove(&t.id);
             }
-            self.runner.register_op(op);
+            interpreter.register_op(op);
             return;
         }
         if state.error.is_some() {
-            state.release_consumed(&self.runner, &[op]);
+            state.release_consumed(interpreter, &[op]);
             return;
         }
         if crate::scheduling::active(&self.device) {
             // Another submitting thread may have left ANE work pending. Keep
             // its policy and dependency order before dispatching this phase.
-            if let Err(error) = state.flush(&self.runner, &self.device.options) {
+            if let Err(error) = state.flush(interpreter, &self.device.options) {
                 state.error = Some(error);
-                state.release_consumed(&self.runner, &[op]);
+                state.release_consumed(interpreter, &[op]);
                 return;
             }
             let start = Instant::now();
@@ -1122,16 +1145,16 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
                 state.tensors.remove(&t.id);
             } else {
                 for input in crate::ir::inputs(&op) {
-                    if let Err(error) = state.materialize(&self.runner, input) {
+                    if let Err(error) = state.materialize(interpreter, input) {
                         state.error = Some(error);
-                        state.release_consumed(&self.runner, std::slice::from_ref(&op));
+                        state.release_consumed(interpreter, std::slice::from_ref(&op));
                         return;
                     }
                 }
                 state.stats.fallback_operations += 1;
                 state.stats.fallback_scope_operations += 1;
             }
-            self.runner.register_op(op);
+            interpreter.register_op(op);
             state.stats.fallback_dispatch_ms += start.elapsed().as_secs_f64() * 1000.;
             return;
         }
@@ -1150,15 +1173,15 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
                 && matches!(&op, OperationIr::BaseFloat(burn_ir::BaseOperationIr::Cat(t))
                     if t.dim == 0 && t.out.shape.num_dims() == 2 && t.tensors.len() > 1)
             {
-                if state.flush(&self.runner, &self.device.options).is_ok() {
+                if state.flush(interpreter, &self.device.options).is_ok() {
                     let _ = state.fallback(
-                        &self.runner,
+                        interpreter,
                         vec![op],
                         &self.device.options,
                         "input token concatenation".into(),
                     );
                 } else {
-                    state.release_consumed(&self.runner, &[op]);
+                    state.release_consumed(interpreter, &[op]);
                 }
                 return;
             }
@@ -1169,18 +1192,18 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
                 && state.pending.iter().any(has_matrix_weights)
                 && !(self.device.options.fuse_single_token_attention
                     && single_row_projections(&state.pending))
-                && state.flush(&self.runner, &self.device.options).is_err()
+                && state.flush(interpreter, &self.device.options).is_err()
             {
-                state.release_consumed(&self.runner, &[op]);
+                state.release_consumed(interpreter, &[op]);
                 return;
             }
             if separate_attention
                 && cached_append_boundary(&op, &state.pending)
                 && !(self.device.options.fuse_single_token_attention
                     && single_row_projections(&state.pending))
-                && state.flush(&self.runner, &self.device.options).is_err()
+                && state.flush(interpreter, &self.device.options).is_err()
             {
-                state.release_consumed(&self.runner, &[op]);
+                state.release_consumed(interpreter, &[op]);
                 return;
             }
             // Convolution spatial dimensions cannot use token padding. Keep them
@@ -1191,9 +1214,9 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
                     OperationIr::Module(burn_ir::ModuleOperationIr::Linear(_))
                         | OperationIr::Float(_, burn_ir::FloatOperationIr::Matmul(_))
                 )
-                && state.flush(&self.runner, &self.device.options).is_err()
+                && state.flush(interpreter, &self.device.options).is_err()
             {
-                state.release_consumed(&self.runner, &[op]);
+                state.release_consumed(interpreter, &[op]);
                 return;
             }
             let weights = compiler::weight_candidates(&op);
@@ -1207,9 +1230,9 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
                     > self.device.options.max_constant_bytes
             {
                 let views = state.detach_weight_views(&weights);
-                if state.flush(&self.runner, &self.device.options).is_err() {
-                    state.release_consumed(&self.runner, &views);
-                    state.release_consumed(&self.runner, &[op]);
+                if state.flush(interpreter, &self.device.options).is_err() {
+                    state.release_consumed(interpreter, &views);
+                    state.release_consumed(interpreter, &[op]);
                     return;
                 }
                 state.pending_count += views
@@ -1245,24 +1268,28 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
             state.pending.push(op);
             if attention_boundary || state.pending_count >= self.device.options.max_graph_operations
             {
-                let _ = state.flush(&self.runner, &self.device.options);
+                let _ = state.flush(interpreter, &self.device.options);
             }
         } else {
-            if state.flush(&self.runner, &self.device.options).is_ok() {
+            if state.flush(interpreter, &self.device.options).is_ok() {
                 let reason = format!("unsupported operation: {}", op_name(&op));
-                let _ = state.fallback(&self.runner, vec![op], &self.device.options, reason);
+                let _ = state.fallback(interpreter, vec![op], &self.device.options, reason);
             } else {
-                state.release_consumed(&self.runner, &[op]);
+                state.release_consumed(interpreter, &[op]);
             }
         }
     }
     fn read_tensor_async(&self, tensor: TensorIr) -> DynFut<Result<TensorData, ExecutionError>> {
-        match self.flush() {
+        let mut session = self.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
+        match state
+            .flush(interpreter, &self.device.options)
+            .map_err(ExecutionError::with_context)
+        {
             Ok(()) => {
-                let mut state = self.state.lock().unwrap();
                 if let Err(reason) = state.ensure_host(tensor.id) {
                     state.error = Some(reason.clone());
-                    return Box::pin(async { Err(ExecutionError::WithContext { reason }) });
+                    return Box::pin(async { Err(ExecutionError::with_context(reason)) });
                 }
                 let data = if tensor.status == TensorStatus::ReadWrite {
                     state.tensors.remove(&tensor.id)
@@ -1274,33 +1301,42 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
                     Some(StoredTensor::Native(_)) => {
                         unreachable!("ensure_host materializes native tensors")
                     }
-                    None => self.runner.read_tensor_async(tensor),
+                    None => interpreter.read_tensor_async(tensor),
                 }
             }
             Err(e) => {
                 if tensor.status == TensorStatus::ReadWrite {
-                    self.runner.register_op(OperationIr::Drop(tensor));
+                    interpreter.register_op(OperationIr::Drop(tensor));
                 }
                 Box::pin(async { Err(e) })
             }
         }
     }
     fn sync(&self) -> Result<(), ExecutionError> {
-        self.flush()?;
-        self.runner.sync()
+        let mut session = self.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
+        state
+            .flush(interpreter, &self.device.options)
+            .map_err(ExecutionError::with_context)?;
+        interpreter.sync()
+    }
+    fn flush(&self) {
+        let _ = self.flush_pending();
+        let _ = B::flush(&self.device.fallback);
     }
     fn create_empty_handle(&self) -> TensorId {
-        self.runner.create_empty_handle()
+        TensorId::new(CLIENT_TENSOR_ID.fetch_add(1, Ordering::Relaxed))
     }
     fn register_tensor_data(&self, data: TensorData) -> RouterTensor<Self> {
         // Host-origin inputs/weights need no GPU upload if their next consumer is ANE.
         // Materialize a fallback handle only when an operation actually requires it.
-        let id = self.runner.create_empty_handle();
-        let shape = data.shape.clone();
-        let dtype = data.dtype;
-        self.state
+        let id = self.create_empty_handle();
+        let shape = data.shape().clone();
+        let dtype = data.dtype();
+        self.session
             .lock()
             .unwrap()
+            .state
             .tensors
             .insert(id, StoredTensor::Host(data));
         RouterTensor::new(id, shape, dtype, self.clone())
@@ -1309,12 +1345,55 @@ impl<B: BackendIr> RunnerClient for AneClient<B> {
         self.device.clone()
     }
     fn seed(&self, seed: u64) {
-        if self.flush().is_ok() {
-            self.runner.seed(seed);
+        let mut session = self.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
+        if state.flush(interpreter, &self.device.options).is_ok() {
+            interpreter.seed(seed);
         }
     }
     fn dtype_usage(&self, dtype: DType) -> DTypeUsageSet {
-        self.runner.dtype_usage(dtype)
+        self.session.lock().unwrap().interpreter.dtype_usage(dtype)
+    }
+    fn register_and_execute_graph(
+        &self,
+        graph_id: GraphId,
+        relative_graph: Vec<OperationIr>,
+        bindings: GraphBindings,
+    ) {
+        let graph = burn_router::Graph::new(relative_graph);
+        self.session
+            .lock()
+            .unwrap()
+            .state
+            .graphs
+            .insert(graph_id, graph.clone());
+        for op in graph.bind(bindings).operations {
+            self.register_op(op);
+        }
+    }
+    fn execute_graph(&self, graph_id: GraphId, bindings: GraphBindings) {
+        let graph = self
+            .session
+            .lock()
+            .unwrap()
+            .state
+            .graphs
+            .get(&graph_id)
+            .cloned()
+            .expect("graph must be registered before execution");
+        for op in graph.bind(bindings).operations {
+            self.register_op(op);
+        }
+    }
+    fn register_alias(&self, new_id: TensorId, src_id: TensorId) {
+        let mut session = self.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
+        let _ = state.flush(interpreter, &self.device.options);
+        if let Some(stored) = state.tensors.get(&src_id).cloned() {
+            state.tensors.insert(new_id, stored);
+        } else {
+            interpreter.register_alias(new_id, src_id);
+        }
     }
 }
 
@@ -1435,47 +1514,46 @@ fn op_name(op: &OperationIr) -> String {
     }
 }
 
-impl<B: BackendIr> RunnerChannel for AneChannel<B> {
+impl<B: BackendIr> RouterChannel for AneChannel<B> {
     type Device = AneDevice<B>;
     type Bridge = Self;
     type Client = AneClient<B>;
-    type FloatElem = B::FloatElem;
-    type IntElem = B::IntElem;
-    type BoolElem = B::BoolElem;
     fn name(device: &Self::Device) -> String {
         format!("ane<fallback={}>", B::name(&device.fallback))
     }
     fn init_client(device: &Self::Device) -> Self::Client {
         AneClient {
-            runner: Runner::new(device.fallback.clone()),
             device: device.clone(),
-            state: Arc::new(Mutex::new(State {
-                pending: Vec::new(),
-                pending_count: 0,
-                pending_weights: HashSet::new(),
-                pending_weight_bytes: 0,
-                pending_convolution: false,
-                cache: Cache::default(),
-                weights: crate::mil::WeightCache::default(),
-                model_weights: crate::runtime::WeightPool::default(),
-                failures: Cache::default(),
-                tensors: HashMap::new(),
-                stats: AneStats::default(),
-                error: None,
+            session: Arc::new(Mutex::new(Session {
+                interpreter: TensorInterpreter::new(device.fallback.clone()),
+                state: State {
+                    pending: Vec::new(),
+                    pending_count: 0,
+                    pending_weights: HashSet::new(),
+                    pending_weight_bytes: 0,
+                    pending_convolution: false,
+                    cache: Cache::default(),
+                    weights: crate::mil::WeightCache::default(),
+                    model_weights: crate::runtime::WeightPool::default(),
+                    failures: Cache::default(),
+                    tensors: HashMap::new(),
+                    graphs: HashMap::new(),
+                    stats: AneStats::default(),
+                    error: None,
+                },
             })),
         }
     }
     fn get_tensor_handle(tensor: &TensorIr, client: &Self::Client) -> B::Handle {
-        client
-            .flush()
+        let mut session = client.session.lock().unwrap();
+        let Session { state, interpreter } = &mut *session;
+        state
+            .flush(interpreter, &client.device.options)
             .expect("ANE graph failed before device transfer");
-        client
-            .state
-            .lock()
-            .unwrap()
-            .materialize(&client.runner, tensor)
+        state
+            .materialize(interpreter, tensor)
             .expect("ANE tensor read failed before device transfer");
-        client.runner.get_tensor_handle(tensor)
+        interpreter.get_tensor_handle(tensor)
     }
     fn register_tensor(
         client: &Self::Client,
@@ -1483,9 +1561,12 @@ impl<B: BackendIr> RunnerChannel for AneChannel<B> {
         shape: Shape,
         dtype: DType,
     ) -> RouterTensor<Self::Client> {
-        client
-            .runner
-            .register_tensor(handle, shape, dtype, client.clone())
+        client.session.lock().unwrap().interpreter.register_tensor(
+            handle,
+            shape,
+            dtype,
+            client.clone(),
+        )
     }
 }
 

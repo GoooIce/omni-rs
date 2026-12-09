@@ -6,8 +6,8 @@ use crate::config::{
 use alloc::{sync::Arc, vec::Vec};
 use core::fmt::Display;
 
-use cubecl_common::config::logger::LoggerSinks;
-pub(crate) use cubecl_common::config::logger::{LogLevel, LoggerConfig};
+use cubecl_environment::config::logger::LoggerSinks;
+pub(crate) use cubecl_environment::config::logger::{LogLevel, LoggerConfig};
 
 /// Central logging utility for `CubeCL`, managing multiple log outputs.
 #[derive(Debug)]
@@ -16,6 +16,7 @@ pub struct Logger {
     compilation_index: Vec<usize>,
     profiling_index: Vec<usize>,
     autotune_index: Vec<usize>,
+    autotune_decisions_index: Vec<usize>,
     streaming_index: Vec<usize>,
     memory_index: Vec<usize>,
     /// Global configuration for logging settings.
@@ -54,6 +55,13 @@ impl Logger {
             &config.autotune.logger,
             !matches!(config.autotune.logger.level, AutotuneLogLevel::Disabled),
         );
+        // Decisions have their own sink, so they land wherever it points regardless of what the
+        // logger above is set to, including with the logger disabled.
+        let autotune_decisions_index = register_enabled(
+            &mut sinks,
+            &config.autotune.decisions,
+            config.autotune.decisions_enabled(),
+        );
         let streaming_index = register_enabled(
             &mut sinks,
             &config.streaming.logger,
@@ -70,6 +78,7 @@ impl Logger {
             compilation_index,
             profiling_index,
             autotune_index,
+            autotune_decisions_index,
             streaming_index,
             memory_index,
             config,
@@ -78,27 +87,31 @@ impl Logger {
 
     /// Logs a message for streaming, directing it to all configured streaming loggers.
     pub fn log_streaming<S: Display>(&mut self, msg: &S) {
-        self.sinks.log(&self.streaming_index, msg);
+        self.sinks
+            .log(&self.streaming_index, "cubecl::streaming", msg);
     }
 
     /// Logs a message for memory, directing it to all configured memory loggers.
     pub fn log_memory<S: Display>(&mut self, msg: &S) {
-        self.sinks.log(&self.memory_index, msg);
+        self.sinks.log(&self.memory_index, "cubecl::memory", msg);
     }
 
     /// Logs a message for compilation, directing it to all configured compilation loggers.
     pub fn log_compilation<S: Display>(&mut self, msg: &S) {
-        self.sinks.log(&self.compilation_index, msg);
+        self.sinks
+            .log(&self.compilation_index, "cubecl::compilation", msg);
     }
 
     /// Logs a message for profiling, directing it to all configured profiling loggers.
     pub fn log_profiling<S: Display>(&mut self, msg: &S) {
-        self.sinks.log(&self.profiling_index, msg);
+        self.sinks
+            .log(&self.profiling_index, "cubecl::profiling", msg);
     }
 
     /// Logs a message for autotuning, directing it to all configured autotuning loggers.
     pub fn log_autotune<S: Display>(&mut self, msg: &S) {
-        self.sinks.log(&self.autotune_index, msg);
+        self.sinks
+            .log(&self.autotune_index, "cubecl::autotune", msg);
     }
 
     /// Returns the current streaming log level from the global configuration.
@@ -106,9 +119,25 @@ impl Logger {
         self.config.streaming.logger.level
     }
 
+    /// Writes one autotune decision, directing it to all configured decision sinks.
+    pub fn log_autotune_decision<S: Display>(&mut self, msg: &S) {
+        self.sinks.log(
+            &self.autotune_decisions_index,
+            // The target keeps the spelling log filters already name.
+            "cubecl::autotune::record",
+            msg,
+        );
+    }
+
     /// Returns the current autotune log level from the global configuration.
     pub fn log_level_autotune(&self) -> AutotuneLogLevel {
         self.config.autotune.logger.level
+    }
+
+    /// Whether autotune decisions have a sink. See
+    /// [`AutotuneConfig::decisions_enabled`](crate::config::autotune::AutotuneConfig::decisions_enabled).
+    pub fn autotune_decisions_enabled(&self) -> bool {
+        self.config.autotune.decisions_enabled()
     }
 
     /// Returns the current compilation log level from the global configuration.

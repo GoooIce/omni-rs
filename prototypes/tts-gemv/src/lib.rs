@@ -1,16 +1,14 @@
-use burn::tensor::f16;
-use burn::tensor::{DType, Shape, Tensor as BurnTensor, TensorPrimitive};
-use burn_cubecl::{CubeBackend, tensor::CubeTensor};
+use burn::tensor::{DType, ExecutionError, Shape, Tensor as BurnTensor, f16};
+use burn_cubecl::{CubeBackend, fusion::FusionCubeRuntime, tensor::CubeTensor};
+use burn_dispatch::{BackendTensor, DispatchAutodiffContext, DispatchTensor, DispatchTensorKind};
 use burn_fusion::{
-    Fusion, FusionBackend, FusionRuntime,
-    stream::{Operation, OperationStreams},
+    FusionRuntime, FusionTensor,
+    stream::{Operation, StreamId},
 };
-use burn_ir::{CustomOpIr, HandleContainer, OperationIr, OperationOutput, TensorIr};
-use cubecl::{prelude::*, wgpu::WgpuRuntime};
+use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
+use cubecl::prelude::*;
 
-pub type Raw = CubeBackend<WgpuRuntime, f32, i32, u8>;
-pub type B = Fusion<Raw>;
-type Runtime = <Raw as FusionBackend>::FusionRuntime;
+pub type Raw = CubeBackend;
 
 // One SIMD group reduces one output channel. The original Linear's transposed
 // view still stores each output row contiguously. No weight rearrange or copy.
@@ -38,7 +36,7 @@ fn gemv_kernel(
     }
 }
 
-pub fn raw_gemv(x: CubeTensor<WgpuRuntime>, w: CubeTensor<WgpuRuntime>) -> CubeTensor<WgpuRuntime> {
+pub fn raw_gemv(x: CubeTensor, w: CubeTensor) -> CubeTensor {
     let m = x.meta.shape()[0];
     let k = x.meta.shape()[1];
     let n = w.meta.shape()[1];
@@ -57,7 +55,7 @@ pub fn raw_gemv(x: CubeTensor<WgpuRuntime>, w: CubeTensor<WgpuRuntime>) -> CubeT
         DType::F16,
     );
     unsafe {
-        gemv_kernel::launch_unchecked::<WgpuRuntime>(
+        gemv_kernel::launch_unchecked(
             &x.client,
             CubeCount::Static(n.div_ceil(4) as u32, m as u32, 1),
             CubeDim::new_1d(128),
@@ -73,31 +71,49 @@ pub fn raw_gemv(x: CubeTensor<WgpuRuntime>, w: CubeTensor<WgpuRuntime>) -> CubeT
 
 #[derive(Clone, Debug)]
 struct GemvOp(CustomOpIr);
-impl Operation<Runtime> for GemvOp {
-    fn execute(&self, handles: &mut HandleContainer<<Runtime as FusionRuntime>::FusionHandle>) {
+impl Operation<FusionCubeRuntime> for GemvOp {
+    fn execute(
+        &self,
+        handles: &mut HandleContainer<<FusionCubeRuntime as FusionRuntime>::FusionHandle>,
+    ) -> Result<(), ExecutionError> {
         let ([x, w], [out]) = self.0.as_fixed();
         let output = raw_gemv(
             handles.get_float_tensor::<Raw>(x),
             handles.get_float_tensor::<Raw>(w),
         );
         handles.register_float_tensor::<Raw>(&out.id, output);
+        Ok(())
     }
 }
 
-pub fn gemv(x: BurnTensor<B, 2>, w: BurnTensor<B, 2>) -> BurnTensor<B, 2> {
-    let x = x.into_primitive().tensor();
-    let w = w.into_primitive().tensor();
+fn unwrap_fusion(tensor: DispatchTensor) -> FusionTensor<FusionCubeRuntime> {
+    assert_eq!(tensor.autodiff, DispatchAutodiffContext::Disabled);
+    match tensor.kind {
+        DispatchTensorKind::Cube(BackendTensor::Float(tensor)) => tensor,
+        other => panic!("expected Cube float FusionTensor, got {other:?}"),
+    }
+}
+
+pub fn gemv(x: BurnTensor<2>, w: BurnTensor<2>) -> BurnTensor<2> {
+    let x = unwrap_fusion(x.into_dispatch());
+    let w = unwrap_fusion(w.into_dispatch());
     let client = x.client.clone();
-    let streams = OperationStreams::with_inputs([&x, &w]);
     let out = TensorIr::uninit(
         client.create_empty_handle(),
         Shape::new([x.shape[0], w.shape[1]]),
         x.dtype,
     );
     let desc = CustomOpIr::new("breeze_f16_gemv", &[x.into_ir(), w.into_ir()], &[out]);
-    BurnTensor::from_primitive(TensorPrimitive::Float(
-        client
-            .register(streams, OperationIr::Custom(desc.clone()), GemvOp(desc))
-            .output(),
-    ))
+    let output = client
+        .register(
+            StreamId::current(),
+            OperationIr::Custom(desc.clone()),
+            GemvOp(desc),
+        )
+        .pop()
+        .expect("single-output custom op");
+    BurnTensor::from_dispatch(DispatchTensor {
+        kind: DispatchTensorKind::Cube(BackendTensor::Float(output)),
+        autodiff: DispatchAutodiffContext::Disabled,
+    })
 }

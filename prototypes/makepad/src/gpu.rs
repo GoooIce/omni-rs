@@ -1,36 +1,41 @@
 //! Single backend/device selection seam for all desktop inference workers.
 //!
-//! Three backend roles are exposed so every engine reads its backend, device,
+//! Two runtime device roles are exposed so every engine reads its device,
 //! default precision and display labels from one place:
-//! - [`Backend`] / [`Device`] / [`device`]: primary speech backend (ANE + Metal
-//!   on Apple Silicon defaults, Metal/WGPU on GPU-only builds, NdArray on CPU).
-//! - [`GpuBackend`] / [`GpuDevice`] / [`gpu_device`]: fused GPU backend used by
-//!   translation, image and music workers (or NdArray on CPU builds).
-//! - [`EagerBackend`] / [`EagerDevice`] / [`eager_device`]: non-fusion cube
-//!   backend used by LFM3 Omni and the MiniCPM-V speech enhancer (or NdArray on
-//!   CPU builds), avoiding burn-fusion dtype-mix panics on int4 / FP16+FP32 ops.
+//! - [`Device`] / [`device`]: primary speech device (ANE + Metal on Apple
+//!   Silicon defaults, Metal/WGPU on GPU-only builds, Flex on CPU).
+//! - [`gpu_device`]: unified fused GPU device used by LFM3 Omni, translation,
+//!   image and music workers (or Flex on CPU builds), per ADR-0012.
 
 #[cfg(not(any(feature = "wgpu", feature = "metal", feature = "cpu")))]
 compile_error!("r2t2-makepad requires at least one compute backend feature: metal, wgpu, or cpu");
 
+pub type Device = burn::tensor::Device;
+
 #[cfg(any(feature = "wgpu", feature = "metal"))]
 mod wgpu_common {
-    use burn::backend::wgpu::{graphics, init_setup, WgpuDevice};
-
-    pub type EagerBackend = burn_cubecl::CubeBackend<cubecl::wgpu::WgpuRuntime, f32, i32, u32>;
-    pub type GpuDevice = WgpuDevice;
-    pub type EagerDevice = WgpuDevice;
+    use super::Device;
 
     pub const fn default_precision() -> omni_r2t2::Precision {
         omni_r2t2::Precision::F16
     }
 
-    pub fn initialize<G: graphics::GraphicsApi>() {
+    pub fn gpu_device() -> Device {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            Device::metal(Default::default())
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            Device::wgpu(Default::default())
+        }
+    }
+
+    pub fn initialize() {
         static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INITIALIZED.get_or_init(|| {
-            let device = WgpuDevice::default();
-            let setup = init_setup::<G>(&device, Default::default());
-            eprintln!("[engine] {:?}", setup.adapter.get_info());
+            let device = gpu_device();
+            eprintln!("[engine] {:?}", device.identity());
         });
     }
 }
@@ -42,46 +47,48 @@ mod wgpu_common {
     target_arch = "aarch64"
 ))]
 mod imp {
-    use super::wgpu_common;
-    use burn::backend::wgpu::{graphics, WgpuDevice};
+    use super::{wgpu_common, Device};
+    use burn::backend::{
+        AneDevice, AneOptions, AneRuntime, CubeDevice, FallbackPolicy, ProgramCachePolicy,
+        WgpuBackend, WgpuDevice,
+    };
 
-    pub type Backend = burn::backend::Ane<burn::backend::wgpu::Metal>;
-    pub type Device = burn_ane::AneDevice<burn::backend::wgpu::Metal>;
-    pub type GpuBackend = burn::backend::wgpu::Metal;
-    pub use wgpu_common::{default_precision, EagerBackend, EagerDevice, GpuDevice};
+    pub use wgpu_common::{default_precision, gpu_device, initialize};
+
+    fn ane_device() -> &'static AneDevice {
+        static DEVICE: std::sync::OnceLock<AneDevice> = std::sync::OnceLock::new();
+        DEVICE.get_or_init(|| {
+            AneDevice::new(
+                CubeDevice::Wgpu(WgpuDevice::default().on(WgpuBackend::Metal)),
+                AneOptions {
+                    runtime: AneRuntime::Direct,
+                    fallback: FallbackPolicy::Allow,
+                    // Explicit diagnostic override retains the old policy;
+                    // normal UI operation uses the measured latency policy.
+                    ane_first: std::env::var("OMNI_ANE_FIRST").as_deref() == Ok("1"),
+                    prefer_fallback_phases: true,
+                    min_compute_rows: std::env::var("OMNI_ANE_MIN_ROWS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|v| (1..=2048).contains(v))
+                        .unwrap_or(8),
+                    // One process-wide limit covers ASR, TTS and reference encoding.
+                    // LRU lets active decoding displace an idle model's programs.
+                    max_loaded_direct_graphs: 112,
+                    max_cached_graphs: 2048,
+                    program_cache_policy: ProgramCachePolicy::Lru,
+                    max_cached_bytes: native_cache_budget(),
+                    max_cached_weight_bytes: native_cache_budget(),
+                    ..Default::default()
+                },
+            )
+        })
+    }
 
     /// Both speech workers use one synchronized ANE session and Metal device on
     /// Apple Silicon defaults, sharing the bounded program-slot pool.
     pub fn device() -> Device {
-        static DEVICE: std::sync::OnceLock<Device> = std::sync::OnceLock::new();
-        DEVICE
-            .get_or_init(|| {
-                burn_ane::AneDevice::new(
-                    WgpuDevice::default(),
-                    burn_ane::AneOptions {
-                        runtime: burn_ane::AneRuntime::Direct,
-                        fallback: burn_ane::FallbackPolicy::Allow,
-                        // Explicit diagnostic override retains the old policy;
-                        // normal UI operation uses the measured latency policy.
-                        ane_first: std::env::var("OMNI_ANE_FIRST").as_deref() == Ok("1"),
-                        prefer_fallback_phases: true,
-                        min_compute_rows: std::env::var("OMNI_ANE_MIN_ROWS")
-                            .ok()
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .filter(|v| (1..=2048).contains(v))
-                            .unwrap_or(8),
-                        // One process-wide limit covers ASR, TTS and reference encoding.
-                        // LRU lets active decoding displace an idle model's programs.
-                        max_loaded_direct_graphs: 112,
-                        max_cached_graphs: 2048,
-                        program_cache_policy: burn_ane::ProgramCachePolicy::Lru,
-                        max_cached_bytes: native_cache_budget(),
-                        max_cached_weight_bytes: native_cache_budget(),
-                        ..Default::default()
-                    },
-                )
-            })
-            .clone()
+        Device::new(ane_device().clone())
     }
 
     fn native_cache_budget() -> usize {
@@ -125,14 +132,12 @@ mod imp {
     }
 
     pub fn log_stats(device: &Device, engine: &str) {
-        eprintln!(
-            "[accelerator:{engine}] {}",
-            serde_json::to_string(&device.stats()).unwrap()
-        );
-    }
-
-    pub fn initialize() {
-        wgpu_common::initialize::<graphics::Metal>();
+        if *device == self::device() {
+            eprintln!(
+                "[accelerator:{engine}] {}",
+                serde_json::to_string(&ane_device().stats()).unwrap()
+            );
+        }
     }
 }
 
@@ -142,16 +147,12 @@ mod imp {
     not(all(feature = "ane", target_arch = "aarch64"))
 ))]
 mod imp {
-    use super::wgpu_common;
-    use burn::backend::wgpu::{graphics, WgpuDevice};
+    use super::{wgpu_common, Device};
 
-    pub type Backend = burn::backend::wgpu::Metal;
-    pub type Device = WgpuDevice;
-    pub type GpuBackend = burn::backend::wgpu::Metal;
-    pub use wgpu_common::{default_precision, EagerBackend, EagerDevice, GpuDevice};
+    pub use wgpu_common::{default_precision, gpu_device, initialize};
 
     pub fn device() -> Device {
-        Device::default()
+        gpu_device()
     }
 
     pub const fn backend_label() -> &'static str {
@@ -163,10 +164,6 @@ mod imp {
     }
 
     pub fn log_stats(_device: &Device, _engine: &str) {}
-
-    pub fn initialize() {
-        wgpu_common::initialize::<graphics::Metal>();
-    }
 }
 
 #[cfg(all(
@@ -174,16 +171,12 @@ mod imp {
     not(all(feature = "metal", target_os = "macos"))
 ))]
 mod imp {
-    use super::wgpu_common;
-    use burn::backend::wgpu::{graphics, WgpuDevice};
+    use super::{wgpu_common, Device};
 
-    pub type Backend = burn::backend::wgpu::Wgpu;
-    pub type Device = WgpuDevice;
-    pub type GpuBackend = burn::backend::wgpu::Wgpu;
-    pub use wgpu_common::{default_precision, EagerBackend, EagerDevice, GpuDevice};
+    pub use wgpu_common::{default_precision, gpu_device, initialize};
 
     pub fn device() -> Device {
-        Device::default()
+        gpu_device()
     }
 
     pub const fn backend_label() -> &'static str {
@@ -195,23 +188,18 @@ mod imp {
     }
 
     pub fn log_stats(_device: &Device, _engine: &str) {}
-
-    pub fn initialize() {
-        wgpu_common::initialize::<graphics::AutoGraphicsApi>();
-    }
 }
 
 #[cfg(all(not(any(feature = "wgpu", feature = "metal")), feature = "cpu"))]
 mod imp {
-    pub type Backend = burn::backend::NdArray;
-    pub type Device = burn::backend::ndarray::NdArrayDevice;
-    pub type GpuBackend = burn::backend::NdArray;
-    pub type GpuDevice = burn::backend::ndarray::NdArrayDevice;
-    pub type EagerBackend = burn::backend::NdArray;
-    pub type EagerDevice = burn::backend::ndarray::NdArrayDevice;
+    use super::Device;
 
     pub fn device() -> Device {
-        Device::default()
+        Device::flex()
+    }
+
+    pub fn gpu_device() -> Device {
+        Device::flex()
     }
 
     pub const fn default_precision() -> omni_r2t2::Precision {
@@ -233,17 +221,9 @@ mod imp {
 
 #[allow(unused_imports)]
 pub use imp::{
-    backend_label, default_precision, device, initial_backend_label, initialize, log_stats,
-    Backend, Device, EagerBackend, EagerDevice, GpuBackend, GpuDevice,
+    backend_label, default_precision, device, gpu_device, initial_backend_label, initialize,
+    log_stats,
 };
-
-pub fn gpu_device() -> GpuDevice {
-    GpuDevice::default()
-}
-
-pub fn eager_device() -> EagerDevice {
-    EagerDevice::default()
-}
 
 #[cfg(test)]
 mod tests {
@@ -251,7 +231,7 @@ mod tests {
 
     #[test]
     fn backend_selection_labels_and_precision_match_compiled_features() {
-        let _ = (device(), gpu_device(), eager_device());
+        let _ = (device(), gpu_device());
         #[cfg(all(
             feature = "ane",
             feature = "metal",

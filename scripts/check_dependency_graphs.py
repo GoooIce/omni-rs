@@ -25,7 +25,7 @@ def parse_tree(text):
         if not line.strip():
             continue
         package, separator, features = line.partition("|")
-        match = re.fullmatch(r"([\w-]+) v(\S+?)(?: \((.+)\))?", package)
+        match = re.fullmatch(r"([\w-]+) v(\S+?)(?: \(proc-macro\))?(?: \((.+)\))?", package)
         if not separator or not match:
             raise ValueError(f"unrecognized Cargo tree row: {line}")
         name, version, source = match.groups()
@@ -41,19 +41,12 @@ def parse_tree(text):
 def graph_failures(root, packages, policy, *, training=False, macos=True):
     failures = []
     names = {package["name"] for package in packages}
-    # NdArray itself depends on burn-autodiff. The supported ANE fallback can
-    # therefore legitimately include both, even in an inference graph.
     root = root.resolve()
-    fallbacks = policy.get("ndarray_fallbacks", {})
-    cpu_fallback = any(
-        package["name"] == "burn-ane"
-        and package["source"] == str((root / manifest).parent.resolve())
-        and isinstance(reason, str) and bool(reason.strip())
-        for package in packages for manifest, reason in fallbacks.items()
-    )
-    if "burn-ndarray" in names and not cpu_fallback:
-        failures.append("normal GPU graph includes burn-ndarray without the ANE fallback")
-    if "burn-autodiff" in names and not (training or cpu_fallback):
+    if "burn-ndarray" in names:
+        failures.append("normal GPU graph includes retired burn-ndarray")
+    if "burn-flex" in names:
+        failures.append("normal GPU graph includes burn-flex")
+    if "burn-autodiff" in names and not training:
         failures.append("normal inference graph includes burn-autodiff")
     for package in packages:
         name = package["name"]
@@ -100,12 +93,14 @@ def portable_graph_failures(root, packages, policy, *, mode, target):
     is_apple_target = "apple" in target
 
     if mode == "cpu":
-        forbidden = apple_packages | {"wgpu", "burn-wgpu", "objc2-quartz-core"}
+        forbidden = apple_packages | {"wgpu", "burn-wgpu", "burn-ndarray", "objc2-quartz-core"}
         for name in sorted(names & forbidden):
             failures.append(f"portable cpu graph includes forbidden package {name}")
     elif mode == "wgpu":
         if "burn-ndarray" in names:
-            failures.append("portable wgpu graph includes burn-ndarray")
+            failures.append("portable wgpu graph includes retired burn-ndarray")
+        if "burn-flex" in names:
+            failures.append("portable wgpu graph includes burn-flex")
         if "burn-autodiff" in names:
             failures.append("portable wgpu graph includes burn-autodiff")
         # On macOS hosts, wgpu-hal uses objc2-metal as wgpu's native macOS driver.

@@ -1,10 +1,8 @@
-use burn::{backend::NdArray, tensor::TensorData};
+use burn::tensor::{Device, TensorData};
 use omni_lfm3::{LoopCdRef, LoopRuntimeOptions, Precision, TextModel, config::Config};
 use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::PathBuf};
-
-type Cpu = NdArray<f32>;
 
 #[derive(Deserialize)]
 struct LoopCase {
@@ -29,20 +27,20 @@ fn loop_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loop")
 }
 
-fn load_model() -> TextModel<Cpu> {
+fn load_model() -> TextModel {
     let config = Config::load(&text_fixture()).unwrap();
     let weights = Weights::open_file(&text_fixture().join("synthetic.bin")).unwrap();
     TextModel::from_weights(
         &weights,
         config.text_config,
         Precision::F32,
-        &Default::default(),
+        &Device::flex(),
     )
     .unwrap()
 }
 
 fn max_abs_diff(actual: TensorData, expected: &[Vec<f32>]) -> f32 {
-    let actual = actual.to_vec::<f32>().unwrap();
+    let actual = actual.try_to_vec::<f32>().unwrap();
     let expected: Vec<_> = expected.iter().flatten().copied().collect();
     assert_eq!(actual.len(), expected.len());
     actual
@@ -333,7 +331,7 @@ fn bundled_single_weight_loop_auto_loads_and_matches_external() {
     )
     .unwrap();
 
-    let mut model = TextModel::<Cpu>::load(&bundled, Precision::F32, &Default::default()).unwrap();
+    let mut model = TextModel::load(&bundled, Precision::F32, &Device::flex()).unwrap();
     assert_eq!(model.loop_runtime().unwrap().depth, 2);
 
     let mut cache = model.new_cache();

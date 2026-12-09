@@ -1,14 +1,9 @@
-use breeze_gemv_probe::{B, gemv};
-use burn::{
-    backend::wgpu::{graphics, init_setup},
-    tensor::{FloatDType, Tensor, TensorData, backend::Backend, module},
-};
+use breeze_gemv_probe::gemv;
+use burn::tensor::{Device, FloatDType, Tensor, TensorData, module};
 use std::time::Instant;
 
 fn main() {
-    let device = Default::default();
-    let setup = init_setup::<graphics::Metal>(&device, Default::default());
-    eprintln!("{:?}", setup.adapter.get_info());
+    let device = Device::metal(Default::default());
     for (k, n) in [
         (1024, 256),
         (1024, 1024),
@@ -18,7 +13,7 @@ fn main() {
     ] {
         for (batch, tokens) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
             let m = batch * tokens;
-            let x = Tensor::<B, 3>::from_data(
+            let x = Tensor::<3>::from_data(
                 TensorData::new(
                     (0..m * k)
                         .map(|i| ((i * 17 % 97) as f32 - 48.0) / 139.13)
@@ -28,7 +23,7 @@ fn main() {
                 &device,
             )
             .cast(FloatDType::F16);
-            let w = Tensor::<B, 2>::from_data(
+            let w = Tensor::<2>::from_data(
                 TensorData::new(
                     (0..n * k)
                         .map(|i| ((i * 13 % 89) as f32 - 44.0) / 251.31)
@@ -42,12 +37,12 @@ fn main() {
             let expected = module::linear(x.clone(), w.clone(), None)
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .unwrap();
             let actual = gemv(x.clone().reshape([m, k]), w.clone())
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .unwrap();
             let error = actual
                 .iter()
@@ -58,7 +53,7 @@ fn main() {
             // Alternate order; each run submits a batch and then drains once.
             for round in 0..8 {
                 for custom in if round % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] } {
-                    B::sync(&device).unwrap();
+                    device.sync().unwrap();
                     let mut outputs = Vec::with_capacity(100);
                     let t = Instant::now();
                     for _ in 0..100 {
@@ -69,7 +64,7 @@ fn main() {
                         };
                         outputs.push(out);
                     }
-                    B::sync(&device).unwrap();
+                    device.sync().unwrap();
                     println!(
                         "{}",
                         serde_json::json!({"m":m,"batch":batch,"tokens":tokens,"k":k,"n":n,"custom":custom,"round":round,"us":t.elapsed().as_secs_f64()*1e4,"max_abs":error})

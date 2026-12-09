@@ -1,6 +1,6 @@
 #![cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 
-use burn::backend::wgpu::WgpuDevice;
+use burn::tensor::Device;
 use omni_lfm3::{Precision, generate::EndReason, model::OmniModel, stable::StableTranscription};
 use std::{path::PathBuf, sync::atomic::AtomicBool};
 
@@ -9,9 +9,7 @@ use std::{path::PathBuf, sync::atomic::AtomicBool};
 fn confirmed_speech_text_arrives_before_eof_and_never_changes() {
     let dir = PathBuf::from(std::env::var("LFM3_MODEL_DIR").expect("LFM3_MODEL_DIR"));
     let audio = PathBuf::from(std::env::var("LFM3_TEST_AUDIO").expect("LFM3_TEST_AUDIO"));
-    let model =
-        OmniModel::<omni_lfm3::NativeGpu>::load(&dir, Precision::F16, &WgpuDevice::default())
-            .unwrap();
+    let model = OmniModel::load(&dir, Precision::F16, &Device::metal(Default::default())).unwrap();
     let mut wav = hound::WavReader::open(audio).unwrap();
     assert_eq!(wav.spec().sample_rate, 16_000);
     let pcm: Vec<f32> = wav

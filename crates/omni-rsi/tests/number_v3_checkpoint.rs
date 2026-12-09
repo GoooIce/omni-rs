@@ -2,10 +2,6 @@
 
 #[test]
 fn loaded_checkpoint_must_match_the_first_candidate_pointer() {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         number_v3_evaluation::load_matching_checkpoint,
         speech_audio_checkpoint::{
@@ -13,21 +9,20 @@ fn loaded_checkpoint_must_match_the_first_candidate_pointer() {
         },
         speech_training::SpeechOptimizer,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = tempfile::tempdir().unwrap();
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let protocol = AudioProtocol {
         version: 1,
         base_hash: "1".repeat(64),
         codec_hash: "2".repeat(64),
         dataset_hash: "3".repeat(64),
         implementation_hash: audio_implementation_hash().unwrap(),
-        backend: Cpu::name(&device),
+        backend: omni_rsi::speech_training::backend_name(&device),
         width: 16,
         train_records: 2,
         mask_seed: 159,
     };
-    let mut optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 1, &device).unwrap();
+    let mut optimizer = SpeechOptimizer::new(16, 4, 1, &device).unwrap();
     let first =
         AudioCheckpoint::new(protocol.clone(), AudioProgress::default(), &optimizer).unwrap();
     let first_id = first.save(root.path()).unwrap();

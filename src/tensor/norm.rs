@@ -1,5 +1,5 @@
 use crate::{Precision, Result, weights::WeightSource};
-use burn::tensor::{FloatDType, Tensor, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NormKind {
@@ -13,22 +13,22 @@ pub enum NormReduction {
     MultiplyReciprocal,
 }
 
-pub struct Norm<B: Backend> {
-    weight: Tensor<B, 1>,
-    bias: Option<Tensor<B, 1>>,
+pub struct Norm {
+    weight: Tensor<1>,
+    bias: Option<Tensor<1>>,
     eps: f64,
     kind: NormKind,
     reduction: NormReduction,
 }
-impl<B: Backend> Norm<B> {
+impl Norm {
     pub fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         width: usize,
         eps: f64,
         kind: NormKind,
         reduction: NormReduction,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             weight: w.tensor(&format!("{name}.weight"), [width], Precision::F32, d)?,
@@ -42,7 +42,7 @@ impl<B: Backend> Norm<B> {
             reduction,
         })
     }
-    pub fn weight(&self) -> &Tensor<B, 1> {
+    pub fn weight(&self) -> &Tensor<1> {
         &self.weight
     }
     pub fn kind(&self) -> NormKind {
@@ -51,17 +51,17 @@ impl<B: Backend> Norm<B> {
     pub fn epsilon(&self) -> f64 {
         self.eps
     }
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>, output: FloatDType) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>, output: FloatDType) -> Tensor<D> {
         self.forward_scaled(x, output, 1.0, 1.0)
     }
     /// Power-of-two Gemma scaling avoids FP16 residual overflow without altering weights.
     pub fn forward_scaled<const D: usize>(
         &self,
-        x: Tensor<B, D>,
+        x: Tensor<D>,
         output: FloatDType,
         input_scale: f64,
         output_scale: f64,
-    ) -> Tensor<B, D> {
+    ) -> Tensor<D> {
         let mut x = x.cast(FloatDType::F32);
         if self.kind == NormKind::Layer {
             x = x.clone() - x.mean_dim(D - 1);
@@ -96,11 +96,7 @@ impl<B: Backend> Norm<B> {
     }
 }
 
-pub fn layer_norm<B: Backend, const D: usize>(
-    x: Tensor<B, D>,
-    eps: f64,
-    output: FloatDType,
-) -> Tensor<B, D> {
+pub fn layer_norm<const D: usize>(x: Tensor<D>, eps: f64, output: FloatDType) -> Tensor<D> {
     let x = x.cast(FloatDType::F32);
     let centered = x.clone() - x.mean_dim(D - 1);
     (centered.clone() * (centered.square().mean_dim(D - 1) + eps).sqrt().recip()).cast(output)

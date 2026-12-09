@@ -1,10 +1,8 @@
-use burn::{backend::NdArray, tensor::TensorData};
+use burn::tensor::{Device, TensorData};
 use omni_lfm3::{Precision, TextModel, config::Config};
 use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::path::PathBuf;
-
-type Cpu = NdArray<f32>;
 
 #[derive(Deserialize)]
 struct Reference {
@@ -20,20 +18,20 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text")
 }
 
-fn model() -> TextModel<Cpu> {
+fn model() -> TextModel {
     let config = Config::load(&fixture()).unwrap();
     let weights = Weights::open_file(&fixture().join("synthetic.bin")).unwrap();
     TextModel::from_weights(
         &weights,
         config.text_config,
         Precision::F32,
-        &Default::default(),
+        &Device::flex(),
     )
     .unwrap()
 }
 
 fn close(actual: TensorData, expected: &[Vec<f32>]) {
-    let actual = actual.to_vec::<f32>().unwrap();
+    let actual = actual.try_to_vec::<f32>().unwrap();
     let expected: Vec<_> = expected.iter().flatten().copied().collect();
     assert_eq!(actual.len(), expected.len());
     let error = actual

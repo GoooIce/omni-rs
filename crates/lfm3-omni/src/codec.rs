@@ -3,9 +3,7 @@ use crate::{
     config::{Config, RopeConfig, TextConfig},
     text::{Layer, LayerState, RmsNorm, norm},
 };
-use burn::tensor::{
-    Tensor, TensorData, activation::silu, backend::Backend, module, ops::ConvOptions,
-};
+use burn::tensor::{Device, Tensor, TensorData, activation::silu, module, ops::ConvOptions};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{self, Linear},
@@ -172,9 +170,9 @@ impl CodecConfig {
 }
 
 /// A request's independent decoder cache and uncommitted overlap-add tail.
-pub struct CodecStream<B: Backend> {
+pub struct CodecStream {
     codec_id: u64,
-    layers: Vec<LayerState<B>>,
+    layers: Vec<LayerState>,
     position: usize,
     audio: Vec<f32>,
     envelope: Vec<f32>,
@@ -182,34 +180,34 @@ pub struct CodecStream<B: Backend> {
     finished: bool,
 }
 /// Decodes frame-major codebooks into mono PCM.
-pub struct Codec<B: Backend> {
+pub struct Codec {
     id: u64,
     config: CodecConfig,
-    device: B::Device,
+    device: Device,
     precision: Precision,
-    project_out: Option<Linear<B>>,
-    from_quantizer: Linear<B>,
-    layers: Vec<Layer<B>>,
-    final_norm: RmsNorm<B>,
-    spectrogram: Linear<B>,
+    project_out: Option<Linear>,
+    from_quantizer: Linear,
+    layers: Vec<Layer>,
+    final_norm: RmsNorm,
+    spectrogram: Linear,
     window: Vec<f32>,
     inverse_fft: Arc<dyn Fft<f32>>,
 }
 
-struct EncoderConv<B: Backend> {
-    weight: Tensor<B, 3>,
-    bias: Tensor<B, 1>,
+struct EncoderConv {
+    weight: Tensor<3>,
+    bias: Tensor<1>,
 }
 
-impl<B: Backend> EncoderConv<B> {
+impl EncoderConv {
     fn load(
-        weights: &impl WeightSource<B>,
+        weights: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
         kernel: usize,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         Ok(Self {
             weight: weights.tensor(
@@ -222,7 +220,7 @@ impl<B: Backend> EncoderConv<B> {
         })
     }
 
-    fn forward(&self, input: Tensor<B, 3>, stride: usize, padding: usize) -> Tensor<B, 3> {
+    fn forward(&self, input: Tensor<3>, stride: usize, padding: usize) -> Tensor<3> {
         module::conv1d(
             input,
             self.weight.clone(),
@@ -234,33 +232,33 @@ impl<B: Backend> EncoderConv<B> {
 
 /// Native LiquidCodec encoder. Input is finite 24 kHz mono PCM; output is
 /// frame-major quantizer indices, without the model's speech end marker.
-pub struct CodecEncoder<B: Backend> {
+pub struct CodecEncoder {
     config: CodecConfig,
-    device: B::Device,
+    device: Device,
     precision: Precision,
-    in_proj: EncoderConv<B>,
-    conv: EncoderConv<B>,
-    out: EncoderConv<B>,
-    layers: Vec<Layer<B>>,
-    final_norm: RmsNorm<B>,
-    to_quantizer: Linear<B>,
-    project_in: Option<Linear<B>>,
+    in_proj: EncoderConv,
+    conv: EncoderConv,
+    out: EncoderConv,
+    layers: Vec<Layer>,
+    final_norm: RmsNorm,
+    to_quantizer: Linear,
+    project_in: Option<Linear>,
     window: Vec<f32>,
     fft: Arc<dyn Fft<f32>>,
 }
 
-impl<B: Backend> CodecEncoder<B> {
-    pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
+impl CodecEncoder {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self> {
         let config = CodecConfig::load(directory)?;
         let weights = Weights::open(directory)?;
         Self::from_weights(&weights, config, precision, device)
     }
 
     pub fn from_weights(
-        weights: &impl WeightSource<B>,
+        weights: &impl WeightSource,
         config: CodecConfig,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         config.validate()?;
         let p = &config.params;
@@ -411,7 +409,7 @@ impl<B: Backend> CodecEncoder<B> {
                 features[(2 * bins + bin) * frames + frame] = value.im / denominator;
             }
         }
-        let mut x = Tensor::<B, 3>::from_data(
+        let mut x = Tensor::<3>::from_data(
             TensorData::new(features, [1, 3 * bins, frames]),
             &self.device,
         )
@@ -434,7 +432,7 @@ impl<B: Backend> CodecEncoder<B> {
         let values = x
             .into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|error| Error::Inference(format!("codec encoder readback: {error}")))?;
         if values.iter().any(|value| !value.is_finite()) {
             return Err(Error::Audio(
@@ -466,17 +464,17 @@ impl<B: Backend> CodecEncoder<B> {
         Ok(result)
     }
 }
-impl<B: Backend> Codec<B> {
-    pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
+impl Codec {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self> {
         let config = CodecConfig::load(directory)?;
         let weights = Weights::open(directory)?;
         Self::from_weights(&weights, config, precision, device)
     }
     pub fn from_weights(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         config: CodecConfig,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         config.validate()?;
         let p = &config.params;
@@ -531,7 +529,7 @@ impl<B: Backend> Codec<B> {
                 device,
             )?
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Checkpoint(format!("codec window: {e}")))?;
         if window.iter().any(|v| !v.is_finite()) {
             return Err(Error::Checkpoint("non-finite codec window".into()));
@@ -554,7 +552,7 @@ impl<B: Backend> Codec<B> {
     pub fn sample_rate(&self) -> u32 {
         self.config.params.sampling_rate
     }
-    pub fn new_stream(&self) -> CodecStream<B> {
+    pub fn new_stream(&self) -> CodecStream {
         CodecStream {
             codec_id: self.id,
             layers: self.layers.iter().map(Layer::new_state).collect(),
@@ -572,7 +570,7 @@ impl<B: Backend> Codec<B> {
     pub fn decode_stream(
         &self,
         frames: &[Vec<u32>],
-        state: &mut CodecStream<B>,
+        state: &mut CodecStream,
         finalize: bool,
     ) -> Result<Vec<f32>> {
         if state.codec_id != self.id {
@@ -612,7 +610,7 @@ impl<B: Backend> Codec<B> {
                     }
                 }
             }
-            let mut x = Tensor::<B, 2>::from_data(
+            let mut x = Tensor::<2>::from_data(
                 TensorData::new(decoded, [frames.len(), effective]),
                 &self.device,
             )
@@ -649,7 +647,7 @@ impl<B: Backend> Codec<B> {
                 .forward(x)
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("codec spectrum: {e}")))?;
             if spec.iter().any(|v| !v.is_finite()) {
                 state.finished = true;

@@ -7,21 +7,25 @@
 //! `OMNI_CONVROT_TENSOROPS=0`, keep the scalar CubeCL kernel. Weights stay
 //! packed and are not expanded to FP16.
 #[cfg(feature = "wgpu")]
-use crate::{Metal, Raw, RawTensor, RawWgpu, Wgpu};
-use burn::tensor::{DType, FloatDType, Tensor as BurnTensor, backend::Backend};
+use crate::{Raw, RawTensor};
 #[cfg(feature = "wgpu")]
-use burn::tensor::{Shape, TensorMetadata, TensorPrimitive};
+use burn::backend::TensorMetadata;
+use burn::tensor::{DType, FloatDType, Int, Tensor as BurnTensor};
+#[cfg(feature = "wgpu")]
+use burn::tensor::{DispatchTensor, ExecutionError, Shape};
+#[cfg(feature = "wgpu")]
+use burn_cubecl::{CubeDevice, fusion::FusionCubeRuntime};
+#[cfg(feature = "wgpu")]
+use burn_dispatch::{BackendTensor, DispatchAutodiffContext, DispatchTensorKind};
 #[cfg(feature = "wgpu")]
 use burn_fusion::{
-    FusionBackend, FusionRuntime, FusionTensor,
-    stream::{Operation, OperationStreams},
+    FusionRuntime, FusionTensor,
+    stream::{Operation, StreamId},
 };
 #[cfg(feature = "wgpu")]
-use burn_ir::{CustomOpIr, HandleContainer, OperationIr, OperationOutput, TensorIr};
+use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
 #[cfg(feature = "wgpu")]
-use cubecl::{CubeCount, CubeDim, prelude::*, wgpu::WgpuRuntime};
-#[cfg(feature = "wgpu")]
-use std::any::Any;
+use cubecl::{CubeCount, CubeDim, prelude::*};
 
 /// Whether the Apple10 64×64 int8 `matmul2d` TensorOps lowering is compiled in.
 pub const fn apple_tensorops_compiled() -> bool {
@@ -38,6 +42,7 @@ mod gpu {
 
     /// One cube per row, 256 threads. A 4096-wide denoiser row is not scanned by one thread.
     #[cube(launch_unchecked)]
+    #[allow(clippy::manual_div_ceil)]
     fn quantize_rows(
         x: &Tensor<f32>,
         packed: &mut Tensor<i32>,
@@ -46,14 +51,14 @@ mod gpu {
         words: u32,
         #[comptime] write_sum: bool,
     ) {
-        let mut peaks = SharedMemory::<f32>::new(256usize);
-        let mut totals = SharedMemory::<i32>::new(256usize);
+        let mut peaks = Shared::<[f32]>::new_slice(256usize);
+        let mut totals = Shared::<[i32]>::new_slice(256usize);
         let row = CUBE_POS_X as usize;
         let tx = UNIT_POS_X as usize;
         let count = words as usize;
         let width = count * 4;
-        let stride0 = x.stride(0) as usize;
-        let stride1 = x.stride(1) as usize;
+        let stride0 = x.stride(0);
+        let stride1 = x.stride(1);
         let mut peak = 0.0f32;
         let steps = (width + 255usize) / 256usize;
         let word_steps = (count + 255usize) / 256usize;
@@ -171,39 +176,60 @@ mod gpu {
         w_zero: &Tensor<i32>,
     ) {
         let centered = acc - sum * w_zero[column];
-        out[row * out.stride(0) + column * out.stride(1)] =
-            f32::cast_from(centered) * row_scale * w_scale[column];
+        let index = row * out.stride(0) + column * out.stride(1);
+        out[index] = f32::cast_from(centered) * row_scale * w_scale[column];
     }
 
-    /// 64×64 device-tensor int8 `matmul2d`. `MatrixIdent::Accumulator` selects that lowering.
+    /// 64×64 device-tensor int8 `matmul2d` lowered through Metal MPP inline MSL.
     #[cube]
     #[allow(unused_variables)]
     fn mma_i8_64(
         x: &Tensor<i32>,
         w: &Tensor<i32>,
         y: &mut Tensor<i32>,
+        tile_x: u32,
+        tile_y: u32,
         #[comptime] rows: u32,
         #[comptime] cols: u32,
         #[comptime] inner: u32,
     ) {
         intrinsic!(|scope| {
-            use cubecl::ir::{CoopMma, Instruction, Matrix, MatrixIdent, MatrixLayout};
-            scope.register(Instruction::new(
-                CoopMma::ExecuteManual {
-                    matrix: Matrix {
-                        ident: MatrixIdent::Accumulator,
-                        m: rows as usize,
-                        n: cols as usize,
-                        k: inner as usize,
-                        storage: i32::as_type(scope).storage_type(),
-                        layout: MatrixLayout::RowMajor,
-                    },
-                    registers_a: *x.expand,
-                    registers_b: *w.expand,
-                    registers_c: *y.expand,
-                },
-                *y.expand,
-            ));
+            use cubecl::frontend::{BuildAsmExpand, InputKind, RegSpec};
+            let asm = format!(
+                "{{
+auto a = tensor(reinterpret_cast<device int8_t*>(const_cast<device int*>({{0}})), dextents<int, 2>{{{inner}, {rows}}}, array<int, 2>{{1, {inner}}});
+auto b = tensor(reinterpret_cast<device int8_t*>(const_cast<device int*>({{1}})), dextents<int, 2>{{{inner}, {cols}}}, array<int, 2>{{1, {inner}}});
+auto d = tensor({{2}}, dextents<int, 2>{{{cols}, {rows}}}, array<int, 2>{{1, {cols}}});
+auto ta = a.slice(0, int({{4}}) * 64);
+auto tb = b.slice(0, int({{3}}) * 64);
+auto td = d.slice(int({{3}}) * 64, int({{4}}) * 64);
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(64, 64, int(dynamic_extent), false, true, false);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+auto accum = op.get_destination_cooperative_tensor<decltype(ta), decltype(tb), int>();
+op.run(ta, tb, accum);
+accum.store(td);
+threadgroup_barrier(mem_flags::mem_device);
+}}"
+            );
+            let x_ptr = unsafe {
+                x.__expand_as_slice_method(scope)
+                    .__expand_as_ptr_unchecked_method(scope)
+            };
+            let w_ptr = unsafe {
+                w.__expand_as_slice_method(scope)
+                    .__expand_as_ptr_unchecked_method(scope)
+            };
+            let y_ptr = unsafe {
+                y.__expand_as_mut_slice_method(scope)
+                    .__expand_as_mut_ptr_unchecked_method(scope)
+            };
+            BuildAsmExpand::new(asm)
+                .push_input(scope, x_ptr, InputKind::MemIn, RegSpec::Inferred)
+                .push_input(scope, w_ptr, InputKind::MemIn, RegSpec::Inferred)
+                .push_input(scope, y_ptr, InputKind::MemOut, RegSpec::Inferred)
+                .push_input(scope, tile_x, InputKind::In, RegSpec::Inferred)
+                .push_input(scope, tile_y, InputKind::In, RegSpec::Inferred)
+                .register(scope);
         });
     }
 
@@ -221,7 +247,9 @@ mod gpu {
         #[comptime] cols: u32,
         #[comptime] inner: u32,
     ) {
-        mma_i8_64(x_packed, w_packed, acc, rows, cols, inner);
+        mma_i8_64(
+            x_packed, w_packed, acc, CUBE_POS_X, CUBE_POS_Y, rows, cols, inner,
+        );
         let rows = rows as usize;
         let cols = cols as usize;
         let tile_row = (CUBE_POS_Y as usize) * 64usize;
@@ -431,7 +459,7 @@ mod gpu {
         let w_zero = burn_cubecl::kernel::into_contiguous(w_zero);
         unsafe {
             if tile64 {
-                quantize_rows::launch_unchecked::<WgpuRuntime>(
+                quantize_rows::launch_unchecked(
                     &client,
                     CubeCount::Static(rows as u32, 1, 1),
                     CubeDim::new_1d(256),
@@ -443,7 +471,7 @@ mod gpu {
                     true,
                 );
                 let acc = empty_tensor(&out, Shape::new([rows * columns]), DType::I32);
-                int8_dot_tile64::launch_unchecked::<WgpuRuntime>(
+                int8_dot_tile64::launch_unchecked(
                     &client,
                     CubeCount::Static((columns as u32).div_ceil(64), (rows as u32).div_ceil(64), 1),
                     CubeDim::new_1d(128),
@@ -461,7 +489,7 @@ mod gpu {
                 );
                 return out;
             }
-            quantize_rows::launch_unchecked::<WgpuRuntime>(
+            quantize_rows::launch_unchecked(
                 &client,
                 CubeCount::Static(rows as u32, 1, 1),
                 CubeDim::new_1d(256),
@@ -472,7 +500,7 @@ mod gpu {
                 words as u32,
                 false,
             );
-            int8_dot::launch_unchecked::<WgpuRuntime>(
+            int8_dot::launch_unchecked(
                 &out.client,
                 CubeCount::Static(
                     (columns as u32).div_ceil(8).div_ceil(16),
@@ -492,79 +520,76 @@ mod gpu {
         out
     }
 
-    struct Int8Gemm<FB> {
+    struct Int8Gemm {
         desc: CustomOpIr,
-        _backend: std::marker::PhantomData<fn() -> FB>,
     }
 
-    impl<FB> std::fmt::Debug for Int8Gemm<FB> {
+    impl std::fmt::Debug for Int8Gemm {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             self.desc.fmt(f)
         }
     }
 
-    impl<FB> Operation<FB::FusionRuntime> for Int8Gemm<FB>
-    where
-        FB: FusionBackend<FloatTensorPrimitive = RawTensor, IntTensorPrimitive = RawTensor>,
-    {
+    impl Operation<FusionCubeRuntime> for Int8Gemm {
         fn execute(
             &self,
-            handles: &mut HandleContainer<<FB::FusionRuntime as FusionRuntime>::FusionHandle>,
-        ) {
+            handles: &mut HandleContainer<<FusionCubeRuntime as FusionRuntime>::FusionHandle>,
+        ) -> Result<(), ExecutionError> {
             let (inputs, [output]) = self.desc.as_fixed::<4, 1>();
-            let x = handles.get_float_tensor::<FB>(&inputs[0]);
-            let w_packed = handles.get_int_tensor::<FB>(&inputs[1]);
-            let w_scale = handles.get_float_tensor::<FB>(&inputs[2]);
-            let w_zero = handles.get_int_tensor::<FB>(&inputs[3]);
-            handles.register_float_tensor::<FB>(&output.id, launch(x, w_packed, w_scale, w_zero));
+            let x = handles.get_float_tensor::<Raw>(&inputs[0]);
+            let w_packed = handles.get_int_tensor::<Raw>(&inputs[1]);
+            let w_scale = handles.get_float_tensor::<Raw>(&inputs[2]);
+            let w_zero = handles.get_int_tensor::<Raw>(&inputs[3]);
+            handles.register_float_tensor::<Raw>(&output.id, launch(x, w_packed, w_scale, w_zero));
+            Ok(())
         }
     }
 
-    fn fusion_tensor<FB: FusionBackend, B: Backend>(
-        primitive: impl Any,
-    ) -> Option<FusionTensor<FB::FusionRuntime>> {
-        let primitive: Box<dyn Any> = Box::new(primitive);
-        primitive
-            .downcast::<FusionTensor<FB::FusionRuntime>>()
-            .ok()
-            .map(|tensor| *tensor)
+    fn is_wgpu_cube(device: &burn::tensor::Device) -> bool {
+        matches!(
+            device.as_dispatch(),
+            burn_dispatch::DispatchDevice::Cube(CubeDevice::Wgpu(_))
+        )
     }
 
-    fn fusion_out<FB: FusionBackend, B: Backend>(
-        tensor: FusionTensor<FB::FusionRuntime>,
-    ) -> Option<B::FloatTensorPrimitive> {
-        let tensor: Box<dyn Any> = Box::new(tensor);
-        tensor
-            .downcast::<B::FloatTensorPrimitive>()
-            .ok()
-            .map(|tensor| *tensor)
-    }
-
-    pub(super) fn try_gpu_gemm<FB, B>(
-        x: BurnTensor<B, 2>,
-        w_packed: BurnTensor<B, 1, burn::tensor::Int>,
-        w_scale: BurnTensor<B, 1>,
-        w_zero: BurnTensor<B, 1, burn::tensor::Int>,
-    ) -> Option<BurnTensor<B, 2>>
-    where
-        FB: FusionBackend<FloatTensorPrimitive = RawTensor, IntTensorPrimitive = RawTensor>
-            + 'static,
-        B: Backend,
-    {
+    pub(super) fn try_gpu_gemm(
+        x: &BurnTensor<2>,
+        w_packed: &BurnTensor<1, Int>,
+        w_scale: &BurnTensor<1>,
+        w_zero: &BurnTensor<1, Int>,
+    ) -> Option<BurnTensor<2>> {
+        if !is_wgpu_cube(&x.device())
+            || !is_wgpu_cube(&w_packed.device())
+            || !is_wgpu_cube(&w_scale.device())
+            || !is_wgpu_cube(&w_zero.device())
+        {
+            return None;
+        }
         let [rows, _width] = x.dims();
         let columns = w_scale.dims()[0];
-        let x = x.cast(FloatDType::F32);
-        let w_scale = w_scale.cast(FloatDType::F32);
-        let x = match x.into_primitive() {
-            TensorPrimitive::Float(tensor) => fusion_tensor::<FB, B>(tensor)?,
-            TensorPrimitive::QFloat(_) => return None,
+        let x = x.clone().cast(FloatDType::F32).into_dispatch();
+        let w_scale = w_scale.clone().cast(FloatDType::F32).into_dispatch();
+        let w_packed = w_packed.clone().into_dispatch();
+        let w_zero = w_zero.clone().into_dispatch();
+        if x.autodiff != DispatchAutodiffContext::Disabled
+            || w_scale.autodiff != DispatchAutodiffContext::Disabled
+            || w_packed.autodiff != DispatchAutodiffContext::Disabled
+            || w_zero.autodiff != DispatchAutodiffContext::Disabled
+        {
+            return None;
+        }
+        let DispatchTensorKind::Cube(BackendTensor::Float(x)) = x.kind else {
+            return None;
         };
-        let w_scale = match w_scale.into_primitive() {
-            TensorPrimitive::Float(tensor) => fusion_tensor::<FB, B>(tensor)?,
-            TensorPrimitive::QFloat(_) => return None,
+        let DispatchTensorKind::Cube(BackendTensor::Int(w_packed)) = w_packed.kind else {
+            return None;
         };
-        let w_packed = fusion_tensor::<FB, B>(w_packed.into_primitive())?;
-        let w_zero = fusion_tensor::<FB, B>(w_zero.into_primitive())?;
+        let DispatchTensorKind::Cube(BackendTensor::Float(w_scale)) = w_scale.kind else {
+            return None;
+        };
+        let DispatchTensorKind::Cube(BackendTensor::Int(w_zero)) = w_zero.kind else {
+            return None;
+        };
         let client = x.client.clone();
         let output = TensorIr::uninit(
             client.create_empty_handle(),
@@ -572,7 +597,6 @@ mod gpu {
             DType::F32,
         );
         let inputs = [x, w_packed, w_scale, w_zero];
-        let streams = OperationStreams::with_inputs(inputs.iter());
         let desc = CustomOpIr::new(
             "int8_scaled_matmul",
             &inputs.map(FusionTensor::into_ir),
@@ -580,17 +604,16 @@ mod gpu {
         );
         let tensor = client
             .register(
-                streams,
+                StreamId::current(),
                 OperationIr::Custom(desc.clone()),
-                Int8Gemm::<FB> {
-                    desc,
-                    _backend: std::marker::PhantomData,
-                },
+                Int8Gemm { desc },
             )
-            .output();
-        Some(BurnTensor::from_primitive(TensorPrimitive::Float(
-            fusion_out::<FB, B>(tensor)?,
-        )))
+            .pop()
+            .expect("int8 gemm output");
+        Some(BurnTensor::from_dispatch(DispatchTensor {
+            kind: DispatchTensorKind::Cube(BackendTensor::Float(tensor)),
+            autodiff: DispatchAutodiffContext::Disabled,
+        }))
     }
 }
 
@@ -601,43 +624,43 @@ mod gpu {
 /// Apple10 TensorOps lowering only when built with `metal` on Apple Silicon).
 /// Any other backend or CPU-only build runs the host integer gemm in this
 /// module. Returns `None` when the shapes disagree.
-pub fn try_int8_gemm<B: Backend>(
-    x: BurnTensor<B, 2>,
-    w_packed: BurnTensor<B, 1, burn::tensor::Int>,
-    w_scale: BurnTensor<B, 1>,
-    w_zero: BurnTensor<B, 1, burn::tensor::Int>,
-) -> Option<BurnTensor<B, 2>> {
+pub fn try_int8_gemm(
+    x: BurnTensor<2>,
+    w_packed: BurnTensor<1, Int>,
+    w_scale: BurnTensor<1>,
+    w_zero: BurnTensor<1, Int>,
+) -> Option<BurnTensor<2>> {
     let [_rows, width] = x.dims();
     let columns = w_scale.dims()[0];
     if width % 4 != 0 || w_packed.dims()[0] != columns * width / 4 || w_zero.dims()[0] != columns {
         return None;
     }
     #[cfg(feature = "wgpu")]
-    if std::any::TypeId::of::<B>() == std::any::TypeId::of::<Metal>() {
-        return gpu::try_gpu_gemm::<Raw, B>(x, w_packed, w_scale, w_zero);
-    }
-    #[cfg(feature = "wgpu")]
-    if std::any::TypeId::of::<B>() == std::any::TypeId::of::<Wgpu>() {
-        return gpu::try_gpu_gemm::<RawWgpu, B>(x, w_packed, w_scale, w_zero);
+    if let Some(output) = gpu::try_gpu_gemm(&x, &w_packed, &w_scale, &w_zero) {
+        return Some(output);
     }
     host_gemm(x, w_packed, w_scale, w_zero)
 }
 
-fn host_gemm<B: Backend>(
-    x: BurnTensor<B, 2>,
-    w_packed: BurnTensor<B, 1, burn::tensor::Int>,
-    w_scale: BurnTensor<B, 1>,
-    w_zero: BurnTensor<B, 1, burn::tensor::Int>,
-) -> Option<BurnTensor<B, 2>> {
+fn host_gemm(
+    x: BurnTensor<2>,
+    w_packed: BurnTensor<1, Int>,
+    w_scale: BurnTensor<1>,
+    w_zero: BurnTensor<1, Int>,
+) -> Option<BurnTensor<2>> {
     let [rows, width] = x.dims();
     let columns = w_scale.dims()[0];
     let device = x.device();
-    let values = x.cast(FloatDType::F32).into_data().to_vec::<f32>().ok()?;
+    let values = x
+        .cast(FloatDType::F32)
+        .into_data()
+        .try_to_vec::<f32>()
+        .ok()?;
     let words = read_i32(w_packed.into_data())?;
     let scale = w_scale
         .cast(FloatDType::F32)
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .ok()?;
     let zero = read_i32(w_zero.into_data())?;
     let weights = crate::int8_host::unpack_i8(&words);
@@ -649,12 +672,12 @@ fn host_gemm<B: Backend>(
 }
 
 fn read_i32(data: burn::tensor::TensorData) -> Option<Vec<i32>> {
-    match data.dtype {
+    match data.dtype() {
         DType::I64 => data
-            .to_vec::<i64>()
+            .try_to_vec::<i64>()
             .ok()
             .map(|values| values.into_iter().map(|value| value as i32).collect()),
-        _ => data.to_vec::<i32>().ok(),
+        _ => data.try_to_vec::<i32>().ok(),
     }
 }
 
@@ -712,7 +735,7 @@ mod tests {
 
     #[cfg(feature = "wgpu")]
     fn run_gemm(
-        device: &cubecl::wgpu::WgpuDevice,
+        device: &burn::tensor::Device,
         x: Vec<f32>,
         rows: usize,
         width: usize,
@@ -722,7 +745,9 @@ mod tests {
     ) -> Vec<f32> {
         let columns = scale.len();
         let packed: Vec<i32> = weights
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| {
                 chunk.iter().enumerate().fold(0i32, |word, (lane, code)| {
                     word | i32::from(*code as u8) << (8 * lane)
@@ -730,20 +755,14 @@ mod tests {
             })
             .collect();
         let words = packed.len();
-        let x = BurnTensor::<Metal, 2>::from_data(TensorData::new(x, [rows, width]), device);
-        let w_packed = BurnTensor::<Metal, 1, burn::tensor::Int>::from_data(
-            TensorData::new(packed, [words]),
-            device,
-        );
-        let w_scale = BurnTensor::<Metal, 1>::from_data(TensorData::new(scale, [columns]), device);
-        let w_zero = BurnTensor::<Metal, 1, burn::tensor::Int>::from_data(
-            TensorData::new(zero, [columns]),
-            device,
-        );
+        let x = BurnTensor::<2>::from_data(TensorData::new(x, [rows, width]), device);
+        let w_packed = BurnTensor::<1, Int>::from_data(TensorData::new(packed, [words]), device);
+        let w_scale = BurnTensor::<1>::from_data(TensorData::new(scale, [columns]), device);
+        let w_zero = BurnTensor::<1, Int>::from_data(TensorData::new(zero, [columns]), device);
         try_int8_gemm(x, w_packed, w_scale, w_zero)
             .expect("gpu int8 gemm")
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap()
     }
 
@@ -755,9 +774,8 @@ mod tests {
     }
 
     #[test]
-    fn ndarray_int8_gemm_matches_f16_dequantized_weights() {
-        type Cpu = burn::backend::NdArray;
-        let device = Default::default();
+    fn flex_int8_gemm_matches_f16_dequantized_weights() {
+        let device = burn::tensor::Device::flex();
         let x = vec![1.0f32, -2.0, 0.5, 4.0];
         let weights = vec![1i8, -2, 3, -4];
         let scale = vec![0.25f32];
@@ -765,50 +783,40 @@ mod tests {
         let expected = dequantized_weight_reference(&x, 1, 4, &weights, &scale, &zero);
         assert!((expected[0] - (-411.0 / 127.0)).abs() < 1.0e-4);
         let packed: Vec<i32> = weights
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| {
                 chunk.iter().enumerate().fold(0i32, |word, (lane, code)| {
                     word | i32::from(*code as u8) << (8 * lane)
                 })
             })
             .collect();
-        let x = BurnTensor::<Cpu, 2>::from_data(TensorData::new(x, [1, 4]), &device);
-        let w_packed = BurnTensor::<Cpu, 1, burn::tensor::Int>::from_data(
-            TensorData::new(packed, [1]),
-            &device,
-        );
-        let w_scale = BurnTensor::<Cpu, 1>::from_data(TensorData::new(scale, [1]), &device);
-        let w_zero =
-            BurnTensor::<Cpu, 1, burn::tensor::Int>::from_data(TensorData::new(zero, [1]), &device);
+        let x = BurnTensor::<2>::from_data(TensorData::new(x, [1, 4]), &device);
+        let w_packed = BurnTensor::<1, Int>::from_data(TensorData::new(packed, [1]), &device);
+        let w_scale = BurnTensor::<1>::from_data(TensorData::new(scale, [1]), &device);
+        let w_zero = BurnTensor::<1, Int>::from_data(TensorData::new(zero, [1]), &device);
         let got = try_int8_gemm(x, w_packed, w_scale, w_zero)
             .expect("host int8 gemm")
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         assert_close(&got, &expected);
     }
 
     #[test]
     fn invalid_int8_gemm_shape_declines_cleanly() {
-        type Cpu = burn::backend::NdArray;
-        let device = Default::default();
-        let x = BurnTensor::<Cpu, 2>::from_data(
-            TensorData::new(vec![1.0f32, 2.0, 3.0], [1, 3]),
-            &device,
-        );
-        let w_packed = BurnTensor::<Cpu, 1, burn::tensor::Int>::from_data(
-            TensorData::new(vec![0i32], [1]),
-            &device,
-        );
-        let w_scale = BurnTensor::<Cpu, 1>::from_data(TensorData::new(vec![1.0f32], [1]), &device);
-        let w_zero = BurnTensor::<Cpu, 1, burn::tensor::Int>::from_data(
-            TensorData::new(vec![0i32], [1]),
-            &device,
-        );
+        let device = burn::tensor::Device::flex();
+        let x =
+            BurnTensor::<2>::from_data(TensorData::new(vec![1.0f32, 2.0, 3.0], [1, 3]), &device);
+        let w_packed = BurnTensor::<1, Int>::from_data(TensorData::new(vec![0i32], [1]), &device);
+        let w_scale = BurnTensor::<1>::from_data(TensorData::new(vec![1.0f32], [1]), &device);
+        let w_zero = BurnTensor::<1, Int>::from_data(TensorData::new(vec![0i32], [1]), &device);
         assert!(try_int8_gemm(x, w_packed, w_scale, w_zero).is_none());
     }
 
     #[cfg(feature = "wgpu")]
+    #[allow(clippy::type_complexity)]
     fn tile_fixture() -> (Vec<f32>, Vec<i8>, Vec<f32>, Vec<i32>, Vec<f32>) {
         let rows = 64;
         let columns = 64;
@@ -828,7 +836,8 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU device"]
     fn int8_gemm_matches_dequantized_weights_on_scalar_and_tile64() {
-        let device = cubecl::wgpu::WgpuDevice::default();
+        let wgpu = cubecl::wgpu::WgpuDevice::default();
+        let device = burn::tensor::Device::new(CubeDevice::Wgpu(wgpu.clone()));
         // Hand value: codes 32, -64, 16, 127 against weights 1, -2, 3, -4, zero 1.
         let x = vec![1.0, -2.0, 0.5, 4.0];
         let weights = vec![1i8, -2, 3, -4];
@@ -848,7 +857,7 @@ mod tests {
         unsafe { std::env::remove_var("OMNI_CONVROT_TENSOROPS") };
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
         assert!(
-            crate::int8_tensorops::matmul2d_lowered(&device),
+            crate::int8_tensorops::matmul2d_lowered(&wgpu),
             "64×64 matmul2d lowering is off"
         );
         #[cfg(all(

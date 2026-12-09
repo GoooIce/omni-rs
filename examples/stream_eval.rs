@@ -1,11 +1,8 @@
 //! Fixed-corpus runner. Share loaded weights across clips, never session state.
 //! See scripts/evaluate_streaming.py for hashes, CER and acceptance checks.
 use burn::{
-    backend::{
-        Ane, AneDevice, AneOptions, AneRuntime, Metal,
-        wgpu::{graphics, init_setup},
-    },
-    tensor::backend::Backend,
+    backend::{AneDevice, AneOptions, AneRuntime, CubeDevice, WgpuBackend, WgpuDevice},
+    tensor::Device,
 };
 use clap::Parser;
 use omni_r2t2::{Model, Precision, Session, StreamConfig, StreamEvent};
@@ -50,7 +47,7 @@ struct Case {
     audio: PathBuf,
 }
 
-fn transcribe<B: Backend>(model: Arc<Model<B>>, samples: &[f32]) -> Vec<StreamEvent> {
+fn transcribe(model: Arc<Model>, samples: &[f32]) -> Vec<StreamEvent> {
     let config = StreamConfig {
         chunk_ms: 160,
         lookahead_ms: 160,
@@ -65,7 +62,7 @@ fn transcribe<B: Backend>(model: Arc<Model<B>>, samples: &[f32]) -> Vec<StreamEv
     events
 }
 
-fn run<B: Backend>(a: &Args, device: &B::Device, stats: impl Fn() -> serde_json::Value) {
+fn run(a: &Args, device: &Device, stats: impl Fn() -> serde_json::Value) {
     assert!(a.repeats > 0);
     let mut corpus: Corpus = serde_json::from_slice(&std::fs::read(&a.manifest).unwrap()).unwrap();
     for id in &a.case_id {
@@ -78,8 +75,8 @@ fn run<B: Backend>(a: &Args, device: &B::Device, stats: impl Fn() -> serde_json:
         .cases
         .retain(|c| a.case_id.is_empty() || a.case_id.contains(&c.id));
     assert!(!corpus.cases.is_empty());
-    let model = Arc::new(Model::<B>::from_directory(&a.model, Precision::F16, device).unwrap());
-    B::sync(device).unwrap();
+    let model = Arc::new(Model::from_directory(&a.model, Precision::F16, device).unwrap());
+    device.sync().unwrap();
     let initialized = stats();
     for repeat in 1..=a.repeats {
         for case in &corpus.cases {
@@ -116,8 +113,8 @@ fn main() {
     let a = Args::parse();
     match a.backend.as_str() {
         "ane" => {
-            let device = AneDevice::<Metal>::new(
-                Default::default(),
+            let ane = AneDevice::new(
+                CubeDevice::Wgpu(WgpuDevice::default().on(WgpuBackend::Metal)),
                 AneOptions {
                     runtime: AneRuntime::Direct,
                     max_cached_bytes: 16 * 1024 * 1024 * 1024,
@@ -134,16 +131,13 @@ fn main() {
                     ..Default::default()
                 },
             );
-            init_setup::<graphics::Metal>(device.fallback_device(), Default::default());
-            run::<Ane<Metal>>(&a, &device, || {
-                serde_json::to_value(device.stats()).unwrap()
-            });
-            device.clear_cache();
+            let device = Device::new(ane.clone());
+            run(&a, &device, || serde_json::to_value(ane.stats()).unwrap());
+            ane.clear_cache();
         }
         "metal" => {
-            let device = Default::default();
-            init_setup::<graphics::Metal>(&device, Default::default());
-            run::<Metal>(&a, &device, || serde_json::Value::Null);
+            let device = Device::metal(Default::default());
+            run(&a, &device, || serde_json::Value::Null);
         }
         _ => unreachable!(),
     }

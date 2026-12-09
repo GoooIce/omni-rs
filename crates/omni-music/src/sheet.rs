@@ -4,7 +4,7 @@ use crate::{
     ops::{self, Load},
     score::{self, Grammar, Score},
 };
-use burn::tensor::{FloatDType, Tensor, activation::softmax, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor, activation::softmax};
 use omni_r2t2::{
     tensor::{self, AttentionOptions, DecodeCache, Embedding, Linear, Norm},
     weights::Weights,
@@ -27,16 +27,16 @@ struct Config {
     tokenizer_fingerprint: String,
     weights_format: String,
 }
-struct Attention<B: Backend> {
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
+struct Attention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
     heads: usize,
     width: usize,
 }
-impl<B: Backend> Attention<B> {
-    fn load(l: &Load<B>, base: &str, c: &Config) -> Result<Self> {
+impl Attention {
+    fn load(l: &Load, base: &str, c: &Config) -> Result<Self> {
         let w = c.hidden_size;
         Ok(Self {
             q: l.linear(&format!("{base}.q_proj"), w, w, true)?,
@@ -47,27 +47,27 @@ impl<B: Backend> Attention<B> {
             width: w,
         })
     }
-    fn heads(&self, x: Tensor<B, 2>) -> Tensor<B, 4> {
+    fn heads(&self, x: Tensor<2>) -> Tensor<4> {
         let n = x.dims()[0];
         x.reshape([1, n, self.heads, self.width / self.heads])
             .swap_dims(1, 2)
     }
-    fn output(&self, x: Tensor<B, 4>) -> Tensor<B, 2> {
+    fn output(&self, x: Tensor<4>) -> Tensor<2> {
         let n = x.dims()[2];
         self.out.forward(x.swap_dims(1, 2).reshape([n, self.width]))
     }
 }
-struct Layer<B: Backend> {
-    self_attn: Attention<B>,
-    cross: Attention<B>,
-    self_norm: Norm<B>,
-    cross_norm: Norm<B>,
-    final_norm: Norm<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct Layer {
+    self_attn: Attention,
+    cross: Attention,
+    self_norm: Norm,
+    cross_norm: Norm,
+    final_norm: Norm,
+    up: Linear,
+    down: Linear,
 }
-impl<B: Backend> Layer<B> {
-    fn load(l: &Load<B>, i: usize, c: &Config) -> Result<Self> {
+impl Layer {
+    fn load(l: &Load, i: usize, c: &Config) -> Result<Self> {
         let base = format!("decoder.layers.{i}");
         let w = c.hidden_size;
         Ok(Self {
@@ -82,10 +82,10 @@ impl<B: Backend> Layer<B> {
     }
     fn forward(
         &self,
-        x: Tensor<B, 2>,
-        cache: &mut DecodeCache<B>,
-        memory: &(Tensor<B, 4>, Tensor<B, 4>),
-    ) -> Tensor<B, 2> {
+        x: Tensor<2>,
+        cache: &mut DecodeCache,
+        memory: &(Tensor<4>, Tensor<4>),
+    ) -> Tensor<2> {
         let dt = tensor::dtype(&x);
         let a = &self.self_attn;
         let offset = cache.len();
@@ -115,22 +115,22 @@ impl<B: Backend> Layer<B> {
         self.final_norm.forward(tensor::residual(x, y, dt), dt)
     }
 }
-pub struct Model<B: Backend> {
-    encoder: mert::Model<B>,
-    embedding: Embedding<B>,
-    position: Embedding<B>,
-    embedding_norm: Norm<B>,
-    layers: Vec<Layer<B>>,
-    projection: Linear<B>,
+pub struct Model {
+    encoder: mert::Model,
+    embedding: Embedding,
+    position: Embedding,
+    embedding_norm: Norm,
+    layers: Vec<Layer>,
+    projection: Linear,
     mixture: Vec<f32>,
     config: Config,
 }
-impl<B: Backend> Model<B> {
+impl Model {
     pub fn load(
         directory: &Path,
         mert_directory: &Path,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         stop: &AtomicBool,
         progress: impl Fn(Progress),
     ) -> Result<Self> {
@@ -149,7 +149,7 @@ impl<B: Backend> Model<B> {
             return Err(invalid("unsupported SheetSage2 configuration or tokenizer"));
         }
         let w = Weights::open(directory)?;
-        let l = Load::<B> { w: &w, p, d };
+        let l = Load { w: &w, p, d };
         let encoder = mert::Model::load_with_adapter(
             mert_directory,
             p,

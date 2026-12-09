@@ -4,7 +4,6 @@
 //! natural-humming fidelity. Analysis windows use future samples.
 
 use crate::humming::{Clock, Evaluation, InputMode, Note, OutputSpan, Report, pitch_midi_from_hz};
-use burn::tensor::backend::Backend;
 use omni_lfm3::codec::{Codec, CodecEncoder};
 use serde::Serialize;
 
@@ -60,9 +59,9 @@ pub struct CodecReconstruction {
 }
 
 /// Encode and decode PCM with the supplied LiquidCodec pair on its original clock.
-pub fn codec_round_trip<B: Backend>(
-    encoder: &CodecEncoder<B>,
-    decoder: &Codec<B>,
+pub fn codec_round_trip(
+    encoder: &CodecEncoder,
+    decoder: &Codec,
     sample_rate_hz: u32,
     samples: &[f32],
 ) -> Result<CodecReconstruction, String> {
@@ -89,9 +88,9 @@ pub struct CodecMeasurement {
 
 /// Measure offline codec fidelity against caller-supplied score annotations.
 /// The PCM and decoded output use the same sample clock, with no time shift.
-pub fn measure_codec<B: Backend>(
-    encoder: &CodecEncoder<B>,
-    decoder: &Codec<B>,
+pub fn measure_codec(
+    encoder: &CodecEncoder,
+    decoder: &Codec,
     sample_rate_hz: u32,
     samples: &[f32],
     notes: &[Note],

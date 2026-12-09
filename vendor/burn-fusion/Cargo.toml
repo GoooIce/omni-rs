@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-fusion"
-version = "0.21.0"
+version = "0.22.1"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = false
 autolib = false
@@ -31,7 +31,6 @@ keywords = [
 categories = ["science"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tracel-ai/burn/tree/main/crates/burn-fusion"
-resolver = "2"
 
 [package.metadata.docs.rs]
 features = ["doc"]
@@ -41,15 +40,7 @@ rustdoc-args = [
 ]
 
 [features]
-default = [
-    "std",
-    "tracing",
-]
-distributed = [
-    "std",
-    "burn-backend/distributed",
-    "burn-ir/distributed",
-]
+default = ["std"]
 doc = ["default"]
 memory-checks = ["std"]
 std = [
@@ -68,17 +59,17 @@ name = "burn_fusion"
 path = "src/lib.rs"
 
 [dependencies.burn-backend]
-version = "0.21.0"
+version = "0.22.1"
 features = ["default"]
 default-features = false
 
 [dependencies.burn-ir]
-version = "0.21.0"
+version = "0.22.1"
 features = ["default"]
 default-features = false
 
 [dependencies.burn-std]
-version = "0.21.0"
+version = "0.22.1"
 features = ["default"]
 default-features = false
 
@@ -90,26 +81,19 @@ default-features = false
 version = "0.16"
 
 [dependencies.log]
-version = "0.4.29"
+version = "0.4.34"
 default-features = false
 
 [dependencies.serde]
-version = "1.0.228"
+version = "1.0.229"
 features = [
     "derive",
     "alloc",
 ]
 default-features = false
 
-[dependencies.smallvec]
-version = "1"
-features = [
-    "const_generics",
-    "const_new",
-]
-
 [dependencies.spin]
-version = "0.10.0"
+version = "0.12.3"
 features = [
     "mutex",
     "spin_mutex",
@@ -123,6 +107,7 @@ optional = true
 default-features = false
 
 [lints.clippy]
+redundant_field_names = "allow"
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"

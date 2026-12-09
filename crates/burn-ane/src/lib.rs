@@ -1,7 +1,8 @@
 //! Experimental inference backend for Burn, compiling tensor subgraphs to Apple Neural Engine.
 //!
-//! `Ane<B>` implements Burn's Backend through a custom IR runner. `B` stores tensors and
-//! executes unsupported operations (NdArray by default; Metal can be selected by callers).
+//! `Ane<B>` implements Burn's Backend through a custom IR router. `B` stores tensors and
+//! executes unsupported operations (`burn_cubecl::Cube` on Apple Silicon Metal, or `burn_flex::Flex`
+//! under the optional `cpu` feature).
 //! Default execution uses public Core ML APIs. `AneRuntime::Direct` selects an
 //! experimental private ANE runtime. Neither path needs Python or a model exporter.
 //! ANE calculations use reduced precision; this backend is intended for inference.
@@ -20,9 +21,8 @@ mod scheduling;
 mod shared;
 mod storage;
 
-use burn_backend::{Device, DeviceId, DeviceOps};
+use burn_backend::{Device, DeviceId, DeviceOps, DeviceSettings};
 use burn_ir::BackendIr;
-use burn_ndarray::NdArray;
 use burn_router::{BackendRouter, get_client};
 pub use runner::{AneChannel, AneClient};
 pub use scheduling::FallbackScope;
@@ -38,7 +38,7 @@ use std::{
 };
 
 /// ANE graph execution with a configurable Burn fallback backend.
-pub type Ane<B = NdArray<f32>> = BackendRouter<AneChannel<B>>;
+pub type Ane<B> = BackendRouter<AneChannel<B>>;
 
 /// Native compiler and execution API. Direct mode is experimental and uses
 /// private Apple interfaces; an incompatible graph follows `fallback` policy.
@@ -312,7 +312,7 @@ pub struct AneStats {
 }
 
 #[derive(Clone)]
-pub struct AneDevice<B: BackendIr = NdArray<f32>> {
+pub struct AneDevice<B: BackendIr> {
     pub(crate) fallback: B::Device,
     pub(crate) options: Arc<AneOptions>,
     id: DeviceId,
@@ -388,6 +388,7 @@ impl<B: BackendIr> PartialEq for AneDevice<B> {
         self.id == other.id
     }
 }
+impl<B: BackendIr> Eq for AneDevice<B> {}
 impl<B: BackendIr> Device for AneDevice<B> {
     fn from_id(id: DeviceId) -> Self {
         DEVICES
@@ -402,4 +403,8 @@ impl<B: BackendIr> Device for AneDevice<B> {
         self.id
     }
 }
-impl<B: BackendIr> DeviceOps for AneDevice<B> {}
+impl<B: BackendIr> DeviceOps for AneDevice<B> {
+    fn defaults(&self) -> DeviceSettings {
+        self.fallback.defaults()
+    }
+}

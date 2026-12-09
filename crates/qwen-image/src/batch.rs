@@ -8,20 +8,20 @@ pub struct BatchStats {
     pub max_batch_size: usize,
     pub active_requests: usize,
 }
-struct Active<B: Backend> {
+struct Active {
     id: u64,
-    state: Generation<B>,
+    state: Generation,
     cancel: Arc<AtomicBool>,
 }
-pub struct ImageBatch<B: Backend> {
-    model: Model<B>,
-    active: Vec<Active<B>>,
+pub struct ImageBatch {
+    model: Model,
+    active: Vec<Active>,
     capacity: usize,
     next: u64,
     stats: BatchStats,
 }
-impl<B: Backend> ImageBatch<B> {
-    pub fn new(model: Model<B>, capacity: usize) -> Result<Self> {
+impl ImageBatch {
+    pub fn new(model: Model, capacity: usize) -> Result<Self> {
         if !(1..=4).contains(&capacity) {
             return Err(Error::Config("image batch size must be 1..4".into()));
         }
@@ -33,7 +33,7 @@ impl<B: Backend> ImageBatch<B> {
             stats: BatchStats::default(),
         })
     }
-    pub fn model_mut(&mut self) -> &mut Model<B> {
+    pub fn model_mut(&mut self) -> &mut Model {
         assert!(self.active.is_empty());
         &mut self.model
     }
@@ -106,7 +106,7 @@ impl<B: Backend> ImageBatch<B> {
             },
         );
         if let Err(error) = result {
-            let _ = B::sync(&self.model.device);
+            let _ = self.model.device.sync();
             let message = error.to_string();
             for state in self.active.drain(..) {
                 completed.push((

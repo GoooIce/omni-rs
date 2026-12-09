@@ -6,7 +6,7 @@ use crate::{
     model::OmniModel,
     prepared::PreparedMedia,
 };
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Tensor, TensorData};
 use omni_r2t2::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,20 +41,20 @@ enum Source {
 }
 /// One stream has separate audio encoder and text caches. A cancelled or final
 /// stream is closed; create a new one for another recording.
-pub struct LiveTranscription<B: Backend> {
+pub struct LiveTranscription {
     features: AudioFeatureStream,
-    audio: AudioEncoderStream<B>,
-    text: TextCache<B>,
-    pending: Option<Tensor<B, 3>>,
-    encoded: Vec<Tensor<B, 3>>,
+    audio: AudioEncoderStream,
+    text: TextCache,
+    pending: Option<Tensor<3>>,
+    encoded: Vec<Tensor<3>>,
     source: Source,
     samples: usize,
     finished: bool,
     audio_complete: bool,
 }
-impl<B: Backend> LiveTranscription<B> {
+impl LiveTranscription {
     /// `prompt` is the model-specific live-ASR prefix; it must not contain audio placeholders.
-    pub fn new(model: &OmniModel<B>, prompt: &[u32]) -> Result<Self> {
+    pub fn new(model: &OmniModel, prompt: &[u32]) -> Result<Self> {
         let (placeholders, _, _, _, _) = model.live_parameters();
         if prompt.is_empty() || prompt.iter().any(|id| placeholders.contains(id)) {
             return Err(Error::Inference(
@@ -75,7 +75,7 @@ impl<B: Backend> LiveTranscription<B> {
     }
     pub fn push_pcm(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         samples: &[f32],
         sample_rate: u32,
         is_final: bool,
@@ -100,7 +100,7 @@ impl<B: Backend> LiveTranscription<B> {
     /// and live decoder. Do not mix this method with `push_pcm` in one stream.
     pub fn push_features(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         features: AudioFeatures,
         is_final: bool,
         options: &LiveOptions,
@@ -118,7 +118,7 @@ impl<B: Backend> LiveTranscription<B> {
     }
     fn validate(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         options: &LiveOptions,
         cancelled: &AtomicBool,
         source: Source,
@@ -150,7 +150,7 @@ impl<B: Backend> LiveTranscription<B> {
     }
     fn consume(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         features: AudioFeatures,
         is_final: bool,
         options: &LiveOptions,
@@ -205,7 +205,7 @@ impl<B: Backend> LiveTranscription<B> {
                 .logits(hidden.slice([0..1, n - 1..n, 0..width]))
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|error| Error::Inference(format!("read live logits: {error}")))?;
             let token = logits
                 .iter()
@@ -247,7 +247,7 @@ impl<B: Backend> LiveTranscription<B> {
 
     /// Reuse the encoded recording for a full-context answer after live input
     /// finishes. This permits a final transcription to replace provisional text.
-    pub fn into_audio(self) -> Result<PreparedMedia<B>> {
+    pub fn into_audio(self) -> Result<PreparedMedia> {
         if !self.audio_complete || self.encoded.is_empty() {
             return Err(Error::Audio("live audio was not completed".into()));
         }

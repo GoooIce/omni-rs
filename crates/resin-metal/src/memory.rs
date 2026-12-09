@@ -13,7 +13,7 @@
 //! id vectors are not counted; the switch is a KV/state budget, not a total
 //! process-memory cap.
 
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::Tensor;
 
 /// Resident KV bytes plus the release-order counters of one session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl MemoryStats {
 }
 
 /// Allocated bytes of one tensor: shape product times dtype width.
-pub fn tensor_bytes<B: Backend, const D: usize>(tensor: &Tensor<B, D>) -> u64 {
+pub fn tensor_bytes<const D: usize>(tensor: &Tensor<D>) -> u64 {
     let elements = tensor
         .dims()
         .iter()
@@ -74,17 +74,14 @@ pub(crate) struct MemoryCounters {
 #[cfg(test)]
 mod tests {
     use super::tensor_bytes;
-    use burn::tensor::{Tensor, TensorData};
-
-    type B = burn::backend::NdArray;
+    use burn::tensor::{Device, Tensor, TensorData};
 
     #[test]
     fn tensor_bytes_multiply_shape_by_dtype_width() {
-        let device = burn::backend::ndarray::NdArrayDevice::default();
-        let tensor = Tensor::<B, 2>::from_data(TensorData::new(vec![0.0f32; 12], [3, 4]), &device);
+        let device = Device::flex();
+        let tensor = Tensor::<2>::from_data(TensorData::new(vec![0.0f32; 12], [3, 4]), &device);
         assert_eq!(tensor_bytes(&tensor), 12 * 4);
-        let rank_3 =
-            Tensor::<B, 3>::from_data(TensorData::new(vec![0.0f32; 24], [2, 3, 4]), &device);
+        let rank_3 = Tensor::<3>::from_data(TensorData::new(vec![0.0f32; 24], [2, 3, 4]), &device);
         assert_eq!(tensor_bytes(&rank_3), 24 * 4);
     }
 }

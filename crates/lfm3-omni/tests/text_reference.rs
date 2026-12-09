@@ -1,10 +1,8 @@
-use burn::{backend::NdArray, tensor::TensorData};
+use burn::tensor::{Device, TensorData};
 use omni_lfm3::{Precision, TextModel, config::Config};
 use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::path::PathBuf;
-
-type Cpu = NdArray<f32>;
 
 #[derive(Deserialize)]
 struct Reference {
@@ -17,7 +15,7 @@ fn fixture() -> PathBuf {
 }
 
 fn close_to_official(actual: TensorData, expected: &[Vec<f32>]) {
-    let actual = actual.to_vec::<f32>().unwrap();
+    let actual = actual.try_to_vec::<f32>().unwrap();
     let expected: Vec<_> = expected.iter().flatten().copied().collect();
     assert_eq!(actual.len(), expected.len());
     let max_error = actual
@@ -37,11 +35,11 @@ fn full_and_chunked_text_logits_match_official_lfm3() {
         serde_json::from_slice(&std::fs::read(fixture().join("expected.json")).unwrap()).unwrap();
     let config = Config::load(&fixture()).unwrap();
     let weights = Weights::open_file(&fixture().join("synthetic.bin")).unwrap();
-    let model = TextModel::<Cpu>::from_weights(
+    let model = TextModel::from_weights(
         &weights,
         config.text_config,
         Precision::F32,
-        &Default::default(),
+        &Device::flex(),
     )
     .unwrap();
     let mut full_cache = model.new_cache();
@@ -68,11 +66,11 @@ fn independent_conversations_can_restart_without_retaining_previous_context() {
         serde_json::from_slice(&std::fs::read(fixture().join("expected.json")).unwrap()).unwrap();
     let config = Config::load(&fixture()).unwrap();
     let weights = Weights::open_file(&fixture().join("synthetic.bin")).unwrap();
-    let model = TextModel::<Cpu>::from_weights(
+    let model = TextModel::from_weights(
         &weights,
         config.text_config,
         Precision::F32,
-        &Default::default(),
+        &Device::flex(),
     )
     .unwrap();
     let mut first = model.new_cache();

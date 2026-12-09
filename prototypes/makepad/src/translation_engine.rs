@@ -1,5 +1,5 @@
 use crate::engine_harness::{Adapter, Context, Event, Lifecycle};
-use crate::gpu::{self, GpuBackend as Backend};
+use crate::gpu;
 use omni_hub::providers::{
     ChatCompletionRequest, ChatMessage, ChatRole, ExternalProviderTarget, ProviderError,
 };
@@ -45,7 +45,7 @@ impl Event for Update {
     }
 }
 pub struct Worker {
-    translator: Option<Translator<Backend>>,
+    translator: Option<Translator>,
 }
 pub type Engine = crate::engine_harness::Engine<Worker>;
 impl Adapter for Worker {

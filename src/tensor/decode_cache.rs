@@ -2,16 +2,16 @@
 //! The page atlas never escapes this module. A dependency on the preceding
 //! reader orders in-place writes even when callers defer GPU readback.
 use super::{AttentionOptions, KvCache, attention};
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::Tensor;
 
-pub struct DecodeCache<B: Backend> {
-    dense: KvCache<B>,
+pub struct DecodeCache {
+    dense: KvCache,
     paged: bool,
     len: usize,
     #[cfg(any(feature = "wgpu", feature = "metal"))]
-    store: Option<Store<B>>,
+    store: Option<Store>,
 }
-impl<B: Backend> DecodeCache<B> {
+impl DecodeCache {
     pub fn new(paged: bool) -> Self {
         Self {
             dense: KvCache::default(),
@@ -32,11 +32,11 @@ impl<B: Backend> DecodeCache<B> {
     }
     pub fn forward(
         &mut self,
-        q: Tensor<B, 4>,
-        k: Tensor<B, 4>,
-        v: Tensor<B, 4>,
+        q: Tensor<4>,
+        k: Tensor<4>,
+        v: Tensor<4>,
         options: AttentionOptions,
-    ) -> Tensor<B, 4> {
+    ) -> Tensor<4> {
         assert!(
             options.offset <= self.len,
             "cannot skip uninitialized history"
@@ -56,7 +56,7 @@ impl<B: Backend> DecodeCache<B> {
             && (self.store.is_some() || options.offset == 0)
             && options.causal
             && options.window.is_none()
-            && omni_kernel::paged::supported::<B>(&q.device(), q.dtype())
+            && omni_kernel::paged::supported(&q.device(), q.dtype())
         {
             return self
                 .store
@@ -74,30 +74,21 @@ impl<B: Backend> DecodeCache<B> {
 }
 
 #[cfg(any(feature = "wgpu", feature = "metal"))]
-struct Store<B: Backend> {
-    atlas: Option<Tensor<B, 5>>,
-    reader: Option<Tensor<B, 3>>,
+#[derive(Default)]
+struct Store {
+    atlas: Option<Tensor<5>>,
+    reader: Option<Tensor<3>>,
     pages: usize,
 }
 #[cfg(any(feature = "wgpu", feature = "metal"))]
-impl<B: Backend> Default for Store<B> {
-    fn default() -> Self {
-        Self {
-            atlas: None,
-            reader: None,
-            pages: 0,
-        }
-    }
-}
-#[cfg(any(feature = "wgpu", feature = "metal"))]
-impl<B: Backend> Store<B> {
+impl Store {
     fn forward(
         &mut self,
-        q: Tensor<B, 4>,
-        k: Tensor<B, 4>,
-        v: Tensor<B, 4>,
+        q: Tensor<4>,
+        k: Tensor<4>,
+        v: Tensor<4>,
         options: AttentionOptions,
-    ) -> Tensor<B, 4> {
+    ) -> Tensor<4> {
         const PAGE: usize = 16;
         let [b, heads, n, d] = q.dims();
         let kv = k.dims()[1];
@@ -198,12 +189,12 @@ impl<B: Backend> Store<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::{FloatDType, TensorData};
-    fn run<B: Backend>(device: &B::Device, precision: FloatDType, tolerance: f32) {
-        type Cpu = burn::backend::NdArray;
+    use burn::tensor::{Device, FloatDType, TensorData};
+    fn run(device: &Device, precision: FloatDType, tolerance: f32) {
+        let cpu = Device::flex();
         for (b, d) in [(1, 8), (2, 128)] {
-            let mut tested = DecodeCache::<B>::new(true);
-            let mut reference = DecodeCache::<Cpu>::new(false);
+            let mut tested = DecodeCache::new(true);
+            let mut reference = DecodeCache::new(false);
             let mut outputs = Vec::new();
             for (step, (offset, n)) in [
                 (0, 17),
@@ -234,15 +225,15 @@ mod tests {
                     ..Default::default()
                 };
                 let expected = reference.forward(
-                    Tensor::from_data(q.clone(), &Default::default()),
-                    Tensor::from_data(k.clone(), &Default::default()),
-                    Tensor::from_data(v.clone(), &Default::default()),
+                    Tensor::from_data(q.clone(), &cpu),
+                    Tensor::from_data(k.clone(), &cpu),
+                    Tensor::from_data(v.clone(), &cpu),
                     options,
                 );
                 let actual = tested.forward(
-                    Tensor::<B, 4>::from_data(q, device).cast(precision),
-                    Tensor::<B, 4>::from_data(k, device).cast(precision),
-                    Tensor::<B, 4>::from_data(v, device).cast(precision),
+                    Tensor::<4>::from_data(q, device).cast(precision),
+                    Tensor::<4>::from_data(k, device).cast(precision),
+                    Tensor::<4>::from_data(v, device).cast(precision),
                     options,
                 );
                 // Deliberately defer every readback until after rewinding and
@@ -250,8 +241,12 @@ mod tests {
                 outputs.push((actual, expected));
             }
             for (actual, expected) in outputs {
-                let actual = actual.into_data().convert::<f32>().to_vec::<f32>().unwrap();
-                let expected = expected.into_data().to_vec::<f32>().unwrap();
+                let actual = actual
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let expected = expected.into_data().try_to_vec::<f32>().unwrap();
                 let error = actual
                     .iter()
                     .zip(expected)
@@ -268,14 +263,13 @@ mod tests {
     }
     #[test]
     fn paged_cache_cpu_fallback_rewinds_and_grows() {
-        run::<burn::backend::NdArray>(&Default::default(), FloatDType::F32, 1e-6);
+        run(&Device::flex(), FloatDType::F32, 1e-6);
     }
     #[test]
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
     fn paged_cache_metal_orders_lazy_readers_before_rewind_and_growth() {
-        use burn::backend::wgpu::Metal;
         let device = crate::tensor::tests::metal_device();
-        run::<Metal>(&device, FloatDType::F32, 3e-5);
-        run::<Metal>(&device, FloatDType::F16, 2e-3);
+        run(&device, FloatDType::F32, 3e-5);
+        run(&device, FloatDType::F16, 2e-3);
     }
 }

@@ -1,5 +1,5 @@
 use crate::{Precision, Progress, Result, SongRequest, check_cancel};
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use std::{path::Path, sync::atomic::AtomicBool, time::Instant};
 
 #[derive(Clone)]
@@ -19,10 +19,10 @@ pub enum Product {
 }
 
 /// Each stage releases its tensors before the next model takes the device.
-pub fn run<B: Backend>(
+pub fn run(
     root: &Path,
     precision: Precision,
-    device: &B::Device,
+    device: &Device,
     request: Request,
     stop: &AtomicBool,
     progress: impl Fn(Progress),
@@ -31,7 +31,7 @@ pub fn run<B: Backend>(
     let started = Instant::now();
     match request {
         Request::Analyze(audio) => {
-            let model = crate::mert::Model::<B>::load(
+            let model = crate::mert::Model::load(
                 &root.join("MERT-v2-FullSong"),
                 precision,
                 device,
@@ -41,7 +41,7 @@ pub fn run<B: Backend>(
             Ok(Product::Analysis(model.analyze(&audio, stop, progress)?))
         }
         Request::Transcribe { audio, melody_only } => {
-            let model = crate::sheet::Model::<B>::load(
+            let model = crate::sheet::Model::load(
                 &root.join("SheetSage2"),
                 &root.join("MERT-v2-FullSong"),
                 precision,
@@ -58,20 +58,15 @@ pub fn run<B: Backend>(
         }
         Request::Generate(request) => {
             request.validate()?;
-            let model = crate::yue::Model::<B>::load(
-                &root.join("YuE2-3B"),
-                precision,
-                device,
-                stop,
-                &progress,
-            )?;
+            let model =
+                crate::yue::Model::load(&root.join("YuE2-3B"), precision, device, stop, &progress)?;
             let plan = model.plan(&request, stop, &progress)?;
             let semantic = model.semantic(plan, stop, &progress)?;
             let latents = model.synthesize(&semantic, stop, &progress)?;
             drop(model);
             check_cancel(stop)?;
             let decoder =
-                crate::vae::Decoder::<B>::load(&root.join("YuE2-Vae"), device, stop, &progress)?;
+                crate::vae::Decoder::load(&root.join("YuE2-Vae"), device, stop, &progress)?;
             let audio = decoder.audio(&latents, stop, progress)?;
             check_cancel(stop)?;
             Ok(Product::Song {

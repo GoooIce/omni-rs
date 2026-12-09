@@ -1,4 +1,4 @@
-use crate::gpu::{self, GpuBackend as Backend};
+use crate::gpu;
 use omni_hub::providers::ExternalProviderTarget;
 use omni_qwen_image::rewrite::{
     openai::OpenAiRewriter, resolve_canvas, RewriteOutcome, Rewriter, TaskProfile,
@@ -86,8 +86,8 @@ impl crate::engine_harness::Event for Update {
 pub type Engine = crate::engine_harness::Engine<Worker>;
 
 pub struct Worker {
-    device: Option<gpu::GpuDevice>,
-    model: Option<Model<Backend>>,
+    device: Option<gpu::Device>,
+    model: Option<Model>,
 }
 
 impl crate::engine_harness::Adapter for Worker {

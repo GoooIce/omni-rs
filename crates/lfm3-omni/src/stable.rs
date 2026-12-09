@@ -1,6 +1,5 @@
 //! Append-only confirmed text for the optional full-context ASR route.
 use crate::{generate::EndReason, input_stream::AudioInputStream, model::OmniModel};
-use burn::tensor::backend::Backend;
 use omni_r2t2::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -145,8 +144,8 @@ pub struct StableOutput {
 /// Optional ASR route: repeatedly decode completed audio and commit the common
 /// prefix of successive hypotheses. Audio input is grouped into one-second
 /// snapshots irrespective of the caller's packet boundaries.
-pub struct StableTranscription<B: Backend> {
-    audio: AudioInputStream<B>,
+pub struct StableTranscription {
+    audio: AudioInputStream,
     text: ConfirmedText,
     pending: Vec<f32>,
     total_samples: usize,
@@ -155,8 +154,8 @@ pub struct StableTranscription<B: Backend> {
     finished: bool,
     conflict: bool,
 }
-impl<B: Backend> StableTranscription<B> {
-    pub fn new(model: &OmniModel<B>, language: &str, max_tokens: usize) -> Result<Self> {
+impl StableTranscription {
+    pub fn new(model: &OmniModel, language: &str, max_tokens: usize) -> Result<Self> {
         let language = language.trim();
         if language.is_empty()
             || language.len() > 64
@@ -197,7 +196,7 @@ impl<B: Backend> StableTranscription<B> {
     /// the returned output retains every previously delivered text delta.
     pub fn push_pcm(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         samples: &[f32],
         sample_rate: u32,
         is_final: bool,
@@ -241,7 +240,7 @@ impl<B: Backend> StableTranscription<B> {
 
     fn process(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         is_final: bool,
         cancelled: &AtomicBool,
         on_event: &mut impl FnMut(&StableEvent) -> bool,
@@ -274,7 +273,7 @@ impl<B: Backend> StableTranscription<B> {
 
     fn decode(
         &mut self,
-        model: &OmniModel<B>,
+        model: &OmniModel,
         is_final: bool,
         cancelled: &AtomicBool,
         on_event: &mut impl FnMut(&StableEvent) -> bool,

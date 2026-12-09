@@ -1,7 +1,4 @@
-use burn::{
-    backend::NdArray,
-    tensor::{Tensor, TensorData},
-};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{
     Precision,
     vision::{VisionEncoder, VisionEncoderConfig},
@@ -10,7 +7,6 @@ use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::path::PathBuf;
 
-type Cpu = NdArray<f32>;
 #[derive(Deserialize)]
 struct Reference {
     pixels: Vec<Vec<f32>>,
@@ -25,9 +21,8 @@ fn image_and_video_frame_embeddings_match_official_vision_encoder() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let config = VisionEncoderConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let model =
-        VisionEncoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+    let device = Device::flex();
+    let model = VisionEncoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let n = reference.grid[0] * reference.grid[1];
     let patch_width = reference.pixels[0].len();
     let mut actual = Vec::new();
@@ -37,14 +32,11 @@ fn image_and_video_frame_embeddings_match_official_vision_encoder() {
             .flatten()
             .copied()
             .collect();
-        let input = Tensor::from_data(
-            TensorData::new(pixels, [n, patch_width]),
-            &Default::default(),
-        );
+        let input = Tensor::from_data(TensorData::new(pixels, [n, patch_width]), &device);
         let output = model
             .encode_frame(input, reference.grid[0], reference.grid[1])
             .unwrap();
-        actual.extend(output.into_data().to_vec::<f32>().unwrap());
+        actual.extend(output.into_data().try_to_vec::<f32>().unwrap());
     }
     let expected: Vec<_> = reference.projected.into_iter().flatten().collect();
     assert_eq!(actual.len(), expected.len());

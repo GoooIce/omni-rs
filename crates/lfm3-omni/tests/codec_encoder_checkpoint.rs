@@ -1,6 +1,6 @@
 #![cfg(any(feature = "cpu", feature = "metal"))]
 
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use omni_lfm3::{Precision, codec::CodecEncoder};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -11,18 +11,14 @@ struct Reference {
     frames: Vec<Vec<u32>>,
 }
 
-fn real_codec_encoder_matches<B: Backend>() {
+fn real_codec_encoder_matches(device: &Device) {
     let model = PathBuf::from(std::env::var("LFM3_MODEL").expect("set LFM3_MODEL"));
     let reference = PathBuf::from(
         std::env::var("LFM3_CODEC_ENCODE_REFERENCE").expect("set LFM3_CODEC_ENCODE_REFERENCE"),
     );
     let reference: Reference = serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
-    let encoder = CodecEncoder::<B>::load(
-        &model.join("audio_tokenizer"),
-        Precision::F32,
-        &Default::default(),
-    )
-    .unwrap();
+    let encoder =
+        CodecEncoder::load(&model.join("audio_tokenizer"), Precision::F32, device).unwrap();
     let first = encoder.encode(&reference.samples).unwrap();
     assert_eq!(first, reference.frames);
     assert_eq!(encoder.encode(&reference.samples).unwrap(), first);
@@ -32,12 +28,12 @@ fn real_codec_encoder_matches<B: Backend>() {
 #[test]
 #[ignore = "requires a local official LFM3 checkpoint and generated reference"]
 fn cpu_codec_encoder_matches_official_checkpoint() {
-    real_codec_encoder_matches::<burn::backend::NdArray<f32>>();
+    real_codec_encoder_matches(&Device::flex());
 }
 
 #[cfg(feature = "metal")]
 #[test]
 #[ignore = "requires a local official LFM3 checkpoint and an idle Metal device"]
 fn metal_codec_encoder_matches_official_checkpoint() {
-    real_codec_encoder_matches::<omni_lfm3::NativeGpu>();
+    real_codec_encoder_matches(&Device::metal(Default::default()));
 }

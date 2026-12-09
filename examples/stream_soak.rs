@@ -2,11 +2,8 @@
 //! Uses recorded PCM and a virtual arrival queue, not a physical microphone.
 //! Ctrl-C and --stop-after-ms exercise the same Session stop handle as the UI.
 use burn::{
-    backend::{
-        Ane, AneDevice, AneOptions, AneRuntime, Metal,
-        wgpu::{graphics, init_setup},
-    },
-    tensor::backend::Backend,
+    backend::{AneDevice, AneOptions, AneRuntime, CubeDevice, WgpuBackend, WgpuDevice},
+    tensor::Device,
 };
 use clap::Parser;
 use omni_r2t2::{Error, Model, Precision, Session, StreamConfig, StreamEvent};
@@ -130,11 +127,7 @@ impl Report {
     }
 }
 
-fn run<B: Backend>(
-    a: &Args,
-    device: &B::Device,
-    stats: impl Fn() -> serde_json::Value,
-) -> Result<()> {
+fn run(a: &Args, device: &Device, stats: impl Fn() -> serde_json::Value) -> Result<()> {
     let pcm = samples(a)?;
     let total = usize::try_from(a.seconds)?
         .checked_mul(16000)
@@ -142,12 +135,8 @@ fn run<B: Backend>(
     let warm_samples = usize::try_from(a.warmup_seconds)?
         .checked_mul(16000)
         .ok_or("warmup overflow")?;
-    let model = Arc::new(Model::<B>::from_directory(
-        &a.model,
-        Precision::F16,
-        device,
-    )?);
-    B::sync(device).map_err(|e| format!("model sync: {e:?}"))?;
+    let model = Arc::new(Model::from_directory(&a.model, Precision::F16, device)?);
+    device.sync().map_err(|e| format!("model sync: {e:?}"))?;
     let initialized = stats();
     let config = StreamConfig {
         chunk_ms: 160,
@@ -165,7 +154,7 @@ fn run<B: Backend>(
     // No final generation: the measured run will start its own fresh session.
     warmup.interrupt();
     drop(warmup);
-    B::sync(device).map_err(|e| format!("warmup sync: {e:?}"))?;
+    device.sync().map_err(|e| format!("warmup sync: {e:?}"))?;
     let warmed = stats();
     let mut session = Session::new(model, config)?;
     let stop = session.stop_handle();
@@ -318,12 +307,11 @@ fn run<B: Backend>(
 fn main() -> Result<()> {
     let a = Args::parse();
     if a.backend == "metal" {
-        let device = Default::default();
-        init_setup::<graphics::Metal>(&device, Default::default());
-        run::<Metal>(&a, &device, || serde_json::Value::Null)
+        let device = Device::metal(Default::default());
+        run(&a, &device, || serde_json::Value::Null)
     } else {
-        let device = AneDevice::<Metal>::new(
-            Default::default(),
+        let ane = AneDevice::new(
+            CubeDevice::Wgpu(WgpuDevice::default().on(WgpuBackend::Metal)),
             AneOptions {
                 runtime: AneRuntime::Direct,
                 max_cached_bytes: 16 * 1024 * 1024 * 1024,
@@ -339,11 +327,9 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
         );
-        init_setup::<graphics::Metal>(device.fallback_device(), Default::default());
-        let result = run::<Ane<Metal>>(&a, &device, || {
-            serde_json::to_value(device.stats()).unwrap()
-        });
-        device.clear_cache();
+        let device = Device::new(ane.clone());
+        let result = run(&a, &device, || serde_json::to_value(ane.stats()).unwrap());
+        ane.clear_cache();
         result
     }
 }

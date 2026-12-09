@@ -37,7 +37,7 @@ impl PreparedScript {
     }
 }
 
-impl<B: Backend> Model<B> {
+impl Model {
     /// Split a speech script and settle its voice-conditioning once, for every
     /// way the script can be spoken afterwards.
     pub fn prepare_script(&self, options: &ScriptOptions) -> Result<PreparedScript> {
@@ -54,7 +54,7 @@ impl<B: Backend> Model<B> {
         &self,
         prepared: PreparedScript,
         cancel: &AtomicBool,
-        encoder: Option<&ReferenceEncoder<B>>,
+        encoder: Option<&ReferenceEncoder>,
         mut on_event: impl FnMut(ScriptEvent<'_>) -> Result<()>,
     ) -> Result<ScriptReport> {
         if prepared.needs_voice_anchor && encoder.is_none() {
@@ -304,7 +304,7 @@ fn transcript(texts: &[SpeechText]) -> String {
     transcript
 }
 
-impl<B: Backend> Model<B> {
+impl Model {
     /// Speak a speech script. Each speech text is one speech synthesis whose PCM
     /// is handed off before the next speech text starts. Pass the reference
     /// encoder whenever the prepared script needs a voice anchor; without it
@@ -314,7 +314,7 @@ impl<B: Backend> Model<B> {
         &self,
         options: &ScriptOptions,
         cancel: &AtomicBool,
-        encoder: Option<&ReferenceEncoder<B>>,
+        encoder: Option<&ReferenceEncoder>,
         on_event: impl FnMut(ScriptEvent<'_>) -> Result<()>,
     ) -> Result<ScriptReport> {
         self.speak_prepared(self.prepare_script(options)?, cancel, encoder, on_event)

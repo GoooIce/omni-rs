@@ -5,7 +5,7 @@ use crate::{
     speech_data::{SpeechDataset, file_hash},
     speech_evaluation::SpeechEvaluation,
 };
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use omni_lfm3::speech_inbox::{PendingSpeech, SpeechClaim, SpeechOutcome, SpeechWorker};
 use omni_lfm3::{
     Precision,
@@ -189,24 +189,24 @@ pub fn ingest_one<V: SpeechVerifier>(
 }
 
 /// Local R2T2 plus the project's Burn LiquidCodec implementation.
-pub struct LocalVerifier<B: Backend> {
+pub struct LocalVerifier {
     model: PathBuf,
     asr: PathBuf,
     binary: PathBuf,
-    device: B::Device,
+    device: Device,
     precision: Precision,
     ids: VerifierFingerprints,
     model_hash: String,
     codec_hash: String,
 }
 
-impl<B: Backend> LocalVerifier<B> {
+impl LocalVerifier {
     pub fn new(
         model: &Path,
         asr: &Path,
         binary: &Path,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self, String> {
         let model = model.canonicalize().map_err(|error| error.to_string())?;
         let asr = asr.canonicalize().map_err(|error| error.to_string())?;
@@ -252,7 +252,7 @@ pub(crate) fn read_pcm(path: &Path, expected_rate: u32) -> Result<Vec<f32>, Stri
     crate::speech_pcm::decode_mono_pcm(std::io::BufReader::new(file), expected_rate)
 }
 
-impl<B: Backend> SpeechVerifier for LocalVerifier<B> {
+impl SpeechVerifier for LocalVerifier {
     fn fingerprints(&self) -> &VerifierFingerprints {
         &self.ids
     }
@@ -310,7 +310,7 @@ impl<B: Backend> SpeechVerifier for LocalVerifier<B> {
         let source = read_pcm(&source_path, 24_000).map_err(reject)?;
         check_stop()?;
         let directory = self.model.join("audio_tokenizer");
-        let encoder = CodecEncoder::<B>::load(&directory, self.precision, &self.device)
+        let encoder = CodecEncoder::load(&directory, self.precision, &self.device)
             .map_err(|error| retry(error.to_string()))?;
         let codes = encoder
             .encode(&source)
@@ -330,7 +330,7 @@ impl<B: Backend> SpeechVerifier for LocalVerifier<B> {
             return Err(retry("LiquidCodec encoding is not repeatable".into()));
         }
         check_stop()?;
-        let decoder = Codec::<B>::load(&directory, self.precision, &self.device)
+        let decoder = Codec::load(&directory, self.precision, &self.device)
             .map_err(|error| retry(error.to_string()))?;
         let decoded = decoder
             .decode(&codes)

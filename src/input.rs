@@ -1,7 +1,6 @@
 //! Native audio adapters. A source supplies mono PCM; the transcription runner
 //! owns rate conversion, pacing, interruption, EOF and statistics.
 use crate::{Error, Model, Result, RunStatistics, StreamConfig, Transcription, TranscriptionEvent};
-use burn::tensor::backend::Backend;
 use std::{
     io::{Read, Seek},
     sync::{
@@ -33,8 +32,8 @@ pub struct RunOptions {
 
 /// Drive a native source through the same lifecycle exposed to browser callers.
 /// The event sink is invoked in order and its failures stop the run immediately.
-pub fn transcribe<B: Backend>(
-    model: Arc<Model<B>>,
+pub fn transcribe(
+    model: Arc<Model>,
     config: StreamConfig,
     mut source: impl AudioSource,
     options: RunOptions,

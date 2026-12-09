@@ -1,7 +1,6 @@
 use crate::engine_harness::Failure;
 use crate::{
-    gpu::{self, Backend},
-    model_location,
+    gpu, model_location,
     playback::{AudioSink, AudioSinkOpener, DeviceAudio, Playback, PlaybackStats},
     playback_buffer::DurationHistory,
     resampler::NativeResampler,
@@ -937,9 +936,9 @@ pub type Engine = crate::engine_harness::Engine<Worker>;
 
 pub struct Worker {
     device: Option<gpu::Device>,
-    model: Option<Model<Backend>>,
+    model: Option<Model>,
     model_path: PathBuf,
-    reference_encoder: Option<ReferenceEncoder<Backend>>,
+    reference_encoder: Option<ReferenceEncoder>,
     reference_cache: Option<(Vec<f32>, Vec<[u32; 16]>)>,
     pcm: Vec<f32>,
     completed_design: Option<Design>,

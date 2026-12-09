@@ -11,7 +11,7 @@
 //!   SiLU gate and protection-stream p95 diagnostics.
 //! - Exact `DepthDecoder` dormant-neuron selector & zero-FLOP SwiGLU folding.
 
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{DepthLayerPatch, ReKeyStepHost, UnrolledStep, rekey::unit_gate_scale};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -541,26 +541,26 @@ impl MatmulAccel for FastCpuMatmul {
 
 /// Burn tensor matrix multiplication accelerator (runs FP32 GEMM on Metal/WGPU GPU when active).
 /// Falls back to CPU `f64` below `GPU_MATMUL_FLOP_THRESHOLD` to avoid dispatch overhead on tiny matrices.
-pub struct BurnMatmul<'a, B: Backend> {
-    device: &'a B::Device,
+pub struct BurnMatmul<'a> {
+    device: &'a Device,
 }
 
 const GPU_MATMUL_FLOP_THRESHOLD: usize = 262_144;
 
-impl<'a, B: Backend> BurnMatmul<'a, B> {
-    pub fn new(device: &'a B::Device) -> Self {
+impl<'a> BurnMatmul<'a> {
+    pub fn new(device: &'a Device) -> Self {
         Self { device }
     }
 
-    fn to_tensor(&self, data: &[f64], rows: usize, cols: usize) -> Tensor<B, 2> {
+    fn to_tensor(&self, data: &[f64], rows: usize, cols: usize) -> Tensor<2> {
         let f32s: Vec<f32> = data.iter().map(|&v| v as f32).collect();
-        Tensor::<B, 2>::from_data(TensorData::new(f32s, [rows, cols]), self.device)
+        Tensor::<2>::from_data(TensorData::new(f32s, [rows, cols]), self.device)
     }
 
-    fn from_tensor(t: Tensor<B, 2>) -> Vec<f64> {
+    fn from_tensor(t: Tensor<2>) -> Vec<f64> {
         t.into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .expect("BurnMatmul f32 readback")
             .into_iter()
             .map(f64::from)
@@ -568,7 +568,7 @@ impl<'a, B: Backend> BurnMatmul<'a, B> {
     }
 }
 
-impl<B: Backend> MatmulAccel for BurnMatmul<'_, B> {
+impl MatmulAccel for BurnMatmul<'_> {
     fn ab(&self, a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
         if m == 0
             || k == 0
@@ -1957,8 +1957,8 @@ mod tests {
         };
         let (cpu_host, cpu_diag) =
             fit_rekey_step_with(step, h, &gap_records, &route_batch, &opts, &CpuMatmul).unwrap();
-        let dev = burn::backend::ndarray::NdArrayDevice::Cpu;
-        let burn_accel = BurnMatmul::<burn::backend::NdArray<f32>>::new(&dev);
+        let dev = Device::flex();
+        let burn_accel = BurnMatmul::new(&dev);
         let (burn_host, burn_diag) =
             fit_rekey_step_with(step, h, &gap_records, &route_batch, &opts, &burn_accel).unwrap();
 

@@ -2,8 +2,8 @@
 //! Script splitting, prepare-once gating, stable script IDs, voice-anchor
 //! encoding, delivered-audio retention, and inter-segment cancellation live in
 //! `omni_breeze_tts::ScriptBatch`.
+use super::Failure;
 use super::driver::{Event, Product, Progress, Step, Update};
-use super::{Backend, Failure};
 use omni_breeze_tts::{
     ModelScriptBatch, ScriptBatchEvent, ScriptBudget, ScriptOptions, SynthesisOptions,
 };
@@ -13,12 +13,12 @@ use std::{
 };
 
 pub(crate) struct Speech {
-    batch: ModelScriptBatch<Backend>,
+    batch: ModelScriptBatch,
 }
 
 impl Speech {
     pub(super) fn new(
-        model: omni_breeze_tts::Model<Backend>,
+        model: omni_breeze_tts::Model,
         directory: PathBuf,
         capacity: usize,
     ) -> Result<Self, Failure> {

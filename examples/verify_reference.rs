@@ -1,5 +1,5 @@
 //! Compare both networks against fixtures from scripts/export_reference.py.
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::{Device, Tensor};
 use omni_r2t2::{
     ModelConfig, Precision,
     audio::MelFrontend,
@@ -20,10 +20,10 @@ struct Case {
 }
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn compare<B: Backend, const D: usize>(
+fn compare<const D: usize>(
     label: &str,
-    actual: Tensor<B, D>,
-    expected: Tensor<B, D>,
+    actual: Tensor<D>,
+    expected: Tensor<D>,
     tolerance: f32,
     check_top1: bool,
 ) -> AnyResult<()> {
@@ -68,16 +68,16 @@ fn compare<B: Backend, const D: usize>(
     Ok(())
 }
 
-fn verify<B: Backend>(root: &Path, device: &B::Device, precision: Precision) -> AnyResult<()> {
+fn verify(root: &Path, device: &Device, precision: Precision) -> AnyResult<()> {
     let config = ModelConfig::from_json(&std::fs::read(root.join("config.json"))?)?;
     let weights = Weights::open(root)?;
-    let encoder = Encoder::<B>::load(
+    let encoder = Encoder::load(
         &weights,
         &config.thinker_config.audio_config,
         precision,
         device,
     )?;
-    let decoder = Decoder::<B>::load(
+    let decoder = Decoder::load(
         &weights,
         &config.thinker_config.text_config,
         precision,
@@ -92,12 +92,12 @@ fn verify<B: Backend>(root: &Path, device: &B::Device, precision: Precision) -> 
     };
     for case in cases {
         let reference = Weights::from_bytes(vec![std::fs::read(root.join(&case.file))?])?;
-        let pcm: Tensor<B, 1> = reference.tensor("pcm", [case.samples], Precision::F32, device)?;
+        let pcm: Tensor<1> = reference.tensor("pcm", [case.samples], Precision::F32, device)?;
         let pcm = pcm.into_data().convert::<f32>();
         let mut frontend = MelFrontend::new();
         frontend.push(pcm.as_slice::<f32>().map_err(|e| format!("{e:?}"))?)?;
         let mel = frontend.features();
-        let actual = Tensor::<B, 2>::from_data(
+        let actual = Tensor::<2>::from_data(
             burn::tensor::TensorData::new(mel.values.clone(), [128, mel.frames]),
             device,
         );
@@ -166,21 +166,11 @@ fn main() -> AnyResult<()> {
     };
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        let device = burn::backend::wgpu::WgpuDevice::default();
-        burn::backend::wgpu::init_setup::<burn::backend::wgpu::graphics::Metal>(
-            &device,
-            Default::default(),
-        );
-        if std::env::var_os("R2T2_UNFUSED").is_some() {
-            type Unfused =
-                burn::backend::wgpu::CubeBackend<burn::backend::wgpu::WgpuRuntime, f32, i32, u8>;
-            verify::<Unfused>(Path::new(&directory), &device, precision)
-        } else {
-            verify::<burn::backend::wgpu::Metal>(Path::new(&directory), &device, precision)
-        }
+        let device = Device::metal(Default::default());
+        verify(Path::new(&directory), &device, precision)
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
-        verify::<burn::backend::NdArray>(Path::new(&directory), &Default::default(), precision)
+        verify(Path::new(&directory), &Device::flex(), precision)
     }
 }

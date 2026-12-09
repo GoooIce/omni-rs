@@ -4,24 +4,24 @@ use crate::{
     audio_encoder::{AudioEncoder, AudioEncoderStream},
     prepared::PreparedMedia,
 };
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_r2t2::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Accepts mono 16 kHz PCM in arbitrary chunks and encodes completed audio
 /// tokens while input continues. Finalization preserves the padded tail.
 /// Discard a cancelled stream and start a fresh one for the next utterance.
-pub struct AudioInputStream<B: Backend> {
+pub struct AudioInputStream {
     features: AudioFeatureStream,
-    encoder: AudioEncoderStream<B>,
-    device: B::Device,
-    chunks: Vec<Tensor<B, 3>>,
+    encoder: AudioEncoderStream,
+    device: Device,
+    chunks: Vec<Tensor<3>>,
     samples: usize,
     finished: bool,
     failed: bool,
 }
-impl<B: Backend> AudioInputStream<B> {
-    pub fn new(encoder: &AudioEncoder<B>, device: &B::Device) -> Self {
+impl AudioInputStream {
+    pub fn new(encoder: &AudioEncoder, device: &Device) -> Self {
         Self {
             features: AudioFeatureStream::new(),
             encoder: encoder.new_stream(),
@@ -35,7 +35,7 @@ impl<B: Backend> AudioInputStream<B> {
     /// Returns the number of newly encoded tokens, including before EOF.
     pub fn push(
         &mut self,
-        encoder: &AudioEncoder<B>,
+        encoder: &AudioEncoder,
         samples: &[f32],
         sample_rate: u32,
         is_final: bool,
@@ -81,7 +81,7 @@ impl<B: Backend> AudioInputStream<B> {
         self.finished = is_final;
         Ok(count)
     }
-    pub fn finish(self) -> Result<PreparedMedia<B>> {
+    pub fn finish(self) -> Result<PreparedMedia> {
         if !self.finished || self.failed || self.chunks.is_empty() {
             return Err(Error::Audio("audio stream was not completed".into()));
         }
@@ -99,7 +99,7 @@ impl<B: Backend> AudioInputStream<B> {
     }
 
     /// Return completed audio embeddings without flushing or advancing the stream.
-    pub fn snapshot(&self) -> Result<Option<PreparedMedia<B>>> {
+    pub fn snapshot(&self) -> Result<Option<PreparedMedia>> {
         if self.failed {
             return Err(Error::Finished);
         }

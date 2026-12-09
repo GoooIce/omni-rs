@@ -2,7 +2,7 @@
 name = "omni-breeze-tts"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 license = "Apache-2.0"
 description = "Breeze-TTS-2 streaming inference in Rust and Burn"
 
@@ -20,15 +20,15 @@ required-features = ["metal"]
 
 [features]
 default = ["metal"]
-wgpu = ["omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "dep:burn-cubecl", "omni-kernel/wgpu", "dep:cubecl"]
+wgpu = ["omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence", "dep:burn-cubecl", "omni-kernel/wgpu", "dep:cubecl"]
 metal = ["wgpu", "omni-r2t2/metal", "burn/metal", "omni-kernel/metal"]
 ane = ["omni-r2t2/ane", "metal", "burn/ane", "dep:burn-ane", "omni-kernel/ane"]
-cpu = ["omni-r2t2/cpu", "burn/ndarray"]
+cpu = ["omni-r2t2/cpu", "burn/flex"]
 
 [dependencies]
 omni-kernel = { path = "../omni-kernel", default-features = false, optional = true }
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
-burn = { version = "=0.21.0", default-features = false, features = ["std"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
@@ -36,11 +36,11 @@ pollster = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 hound = "3.5"
 ctrlc = "3.4"
-burn-cubecl = { version = "=0.21.0", default-features = false, features = ["std"], optional = true }
-cubecl = { version = "=0.10.0", default-features = false, features = ["std", "stdlib"], optional = true }
+burn-cubecl = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
+cubecl = { version = "=0.11.4", default-features = false, features = ["std", "stdlib"], optional = true }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-burn-ane = { path = "../burn-ane", version = "=0.21.0", default-features = false, features = ["metal-shared"], optional = true }
+burn-ane = { path = "../burn-ane", version = "=0.22.1", default-features = false, features = ["metal-shared"], optional = true }
 
 [dev-dependencies]
-burn = { version = "=0.21.0", default-features = false, features = ["std", "ndarray"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }

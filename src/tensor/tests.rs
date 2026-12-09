@@ -1,14 +1,15 @@
 use super::*;
 use crate::{Error, weights::Weights};
-use burn::backend::NdArray;
 use safetensors::{Dtype, tensor::TensorView};
-type B = NdArray;
 
-fn tensor<const D: usize>(values: Vec<f32>, shape: [usize; D]) -> Tensor<B, D> {
-    Tensor::from_data(TensorData::new(values, shape), &Default::default())
+fn cpu_device() -> Device {
+    Device::flex()
 }
-fn values<const D: usize>(x: Tensor<B, D>) -> Vec<f32> {
-    x.into_data().to_vec::<f32>().unwrap()
+fn tensor<const D: usize>(values: Vec<f32>, shape: [usize; D]) -> Tensor<D> {
+    Tensor::from_data(TensorData::new(values, shape), &cpu_device())
+}
+fn values<const D: usize>(x: Tensor<D>) -> Vec<f32> {
+    x.into_data().try_to_vec::<f32>().unwrap()
 }
 fn close(actual: &[f32], expected: &[f32], tolerance: f32) {
     assert_eq!(actual.len(), expected.len());
@@ -70,8 +71,7 @@ fn linear_loading_preserves_checkpoint_orientation_and_optional_bias() {
         ("proj.bias", vec![2], vec![0.5, -0.25]),
     ]);
     for bias in [false, true] {
-        let linear =
-            Linear::<B>::load(&w, "proj", 3, 2, bias, Precision::F32, &Default::default()).unwrap();
+        let linear = Linear::load(&w, "proj", 3, 2, bias, Precision::F32, &cpu_device()).unwrap();
         let expected = if bias {
             vec![14.5, 31.75, 5.5, 10.75]
         } else {
@@ -112,8 +112,7 @@ fn normalization_policies_and_scaled_gemma_preserve_affine_results() {
             }
         }
         for reduction in [NormReduction::Divide, NormReduction::MultiplyReciprocal] {
-            let norm =
-                Norm::<B>::load(&w, "norm", 3, 1e-5, kind, reduction, &Default::default()).unwrap();
+            let norm = Norm::load(&w, "norm", 3, 1e-5, kind, reduction, &cpu_device()).unwrap();
             let x = tensor(input.iter().map(|&x| x as f32).collect(), [2, 3]);
             close(
                 &values(norm.forward(x.clone(), FloatDType::F32)),
@@ -220,7 +219,7 @@ fn batched_gqa_offset_causal_and_windows_match_scalar_softmax() {
 #[test]
 fn rotary_layouts_share_math_without_reordering_positions() {
     let frequencies = [1.0, 0.01];
-    let (cos, sin) = rope_tables::<B>(&frequencies, 2, 2, FloatDType::F32, &Default::default());
+    let (cos, sin) = rope_tables(&frequencies, 2, 2, FloatDType::F32, &cpu_device());
     let input = vec![1., 2., 3., 4., 5., 6., 7., 8.];
     let expected: Vec<_> = input
         .chunks(4)
@@ -282,11 +281,10 @@ fn rotary_layouts_share_math_without_reordering_positions() {
 
 #[test]
 fn embedding_crosses_shards_preserves_order_and_shares_output_projection() {
-    let size = Embedding::<B>::SHARD_ROWS + 3;
+    let size = Embedding::SHARD_ROWS + 3;
     let data: Vec<f32> = (0..size).flat_map(|i| [i as f32, 1.0]).collect();
     let w = weights(&[("tokens", vec![size, 2], data)]);
-    let embedding =
-        Embedding::<B>::load(&w, "tokens", size, 2, Precision::F32, &Default::default()).unwrap();
+    let embedding = Embedding::load(&w, "tokens", size, 2, Precision::F32, &cpu_device()).unwrap();
     let ids = [8192, 8194, 1, 8191, 8193, 0];
     let expected: Vec<_> = ids.iter().flat_map(|&id| [id as f32, 1.0]).collect();
     close(&values(embedding.embed(&ids).unwrap()), &expected, 0.0);
@@ -306,29 +304,21 @@ fn embedding_crosses_shards_preserves_order_and_shares_output_projection() {
     assert!(embedding.embed(&[]).is_err());
     assert!(embedding.embed(&[size as u32]).is_err());
     let mut uploads = 0;
-    let result = Embedding::<B>::load_with(
-        &w,
-        "tokens",
-        size,
-        2,
-        Precision::F32,
-        &Default::default(),
-        || {
-            uploads += 1;
-            if uploads == 2 {
-                Err(Error::Interrupted)
-            } else {
-                Ok(())
-            }
-        },
-    );
+    let result = Embedding::load_with(&w, "tokens", size, 2, Precision::F32, &cpu_device(), || {
+        uploads += 1;
+        if uploads == 2 {
+            Err(Error::Interrupted)
+        } else {
+            Ok(())
+        }
+    });
     assert!(matches!(result, Err(Error::Interrupted)));
     assert_eq!(uploads, 2);
 }
 
 #[test]
 fn kv_cache_truncates_reuses_suffix_and_preserves_static_prefix() {
-    let mut cache = KvCache::<B>::default();
+    let mut cache = KvCache::default();
     let initial = tensor(vec![1., 2., 3., 4., 5., 6.], [2, 1, 3, 1]);
     cache.append(initial.clone(), initial.clone() * 10.0, 0);
     let next = tensor(vec![7., 8.], [2, 1, 1, 1]);
@@ -365,22 +355,14 @@ fn fp16_ranges_name_the_existing_model_headroom() {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub(super) fn metal_device() -> burn::backend::wgpu::WgpuDevice {
-    use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
-    static INIT: std::sync::Once = std::sync::Once::new();
-    let device = WgpuDevice::default();
-    // init_setup registers a process-wide runtime; a second registration panics.
-    INIT.call_once(|| {
-        init_setup::<graphics::Metal>(&device, Default::default());
-    });
-    device
+pub(super) fn metal_device() -> Device {
+    Device::metal(Default::default())
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn metal_fused_linear_gelu_matches_cpu() {
-    use burn::backend::wgpu::Metal;
-    fn linear<B: Backend>(device: &B::Device) -> Tensor<B, 2> {
+    fn linear(device: &Device) -> Tensor<2> {
         let x: Vec<f32> = (0..32).map(|i| (i as f32 * 0.13).sin()).collect();
         let w: Vec<f32> = (0..64 * 32)
             .map(|i| (i as f32 * 0.07).cos() * 0.1)
@@ -388,23 +370,17 @@ fn metal_fused_linear_gelu_matches_cpu() {
         let b: Vec<f32> = (0..64).map(|i| i as f32 / 640.0).collect();
         module::linear(
             Tensor::from_data(TensorData::new(x, [1, 32]), device),
-            Tensor::<B, 2>::from_data(TensorData::new(w, [64, 32]), device).transpose(),
+            Tensor::<2>::from_data(TensorData::new(w, [64, 32]), device).transpose(),
             Some(Tensor::from_data(TensorData::new(b, [64]), device)),
         )
     }
-    let expected = values(burn::tensor::activation::gelu(linear::<B>(
-        &Default::default(),
-    )));
+    let expected = values(burn::tensor::activation::gelu(linear(&cpu_device())));
     let device = metal_device();
     // Keep the linear result lazy: fusion is the regression case.
-    let actual = gelu(
-        linear::<Metal>(&device),
-        GeluApproximation::Erf,
-        FloatDType::F32,
-    )
-    .into_data()
-    .to_vec::<f32>()
-    .unwrap();
+    let actual = gelu(linear(&device), GeluApproximation::Erf, FloatDType::F32)
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
     close(&actual, &expected, 2e-6);
 }
 

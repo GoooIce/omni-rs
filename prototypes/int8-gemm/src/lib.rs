@@ -1,22 +1,17 @@
 //! CubeCL int8 gemm candidates. The production kernel stays in `omni-kernel`
 //! until one of these is faster and still matches the row-scaled reference.
-use burn::tensor::{
-    DType, FloatDType, Shape, Tensor as BurnTensor, TensorMetadata, TensorPrimitive,
-    backend::Backend,
-};
-use burn_cubecl::{CubeBackend, tensor::CubeTensor};
+use burn::tensor::{DType, ExecutionError, FloatDType, Shape, Tensor as BurnTensor};
+use burn_cubecl::{CubeBackend, fusion::FusionCubeRuntime, tensor::CubeTensor};
+use burn_dispatch::{BackendTensor, DispatchAutodiffContext, DispatchTensor, DispatchTensorKind};
 use burn_fusion::{
-    Fusion, FusionBackend, FusionRuntime, FusionTensor,
-    stream::{Operation, OperationStreams},
+    FusionRuntime, FusionTensor,
+    stream::{Operation, StreamId},
 };
-use burn_ir::{CustomOpIr, HandleContainer, OperationIr, OperationOutput, TensorIr};
-use cubecl::{CubeCount, CubeDim, prelude::*, wgpu::WgpuRuntime};
-use std::any::Any;
+use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
+use cubecl::{CubeCount, CubeDim, prelude::*};
 
-pub type Raw = CubeBackend<WgpuRuntime, f32, i32, u8>;
-pub type Metal = Fusion<Raw>;
-type Runtime = <Raw as FusionBackend>::FusionRuntime;
-type RawTensor = CubeTensor<WgpuRuntime>;
+pub type Raw = CubeBackend;
+type RawTensor = CubeTensor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
@@ -40,7 +35,7 @@ pub enum Kernel {
 /// 4096-wide row is not scanned by a single thread.
 #[cube(launch_unchecked)]
 fn quantize_rows(x: &Tensor<f32>, packed: &mut Tensor<i32>, scale: &mut Tensor<f32>, words: u32) {
-    let mut peaks = SharedMemory::<f32>::new(256usize);
+    let mut peaks = Shared::<[f32]>::new_slice(256usize);
     let row = CUBE_POS_X as usize;
     let tx = UNIT_POS_X as usize;
     let count = words as usize;
@@ -142,23 +137,27 @@ fn sum4(word: i32) -> i32 {
 #[allow(unused_variables)]
 fn mma_i8(a: &Array<i32>, b: &Array<i32>, c: &mut Array<i32>) {
     intrinsic!(|scope| {
-        use cubecl::ir::{CoopMma, Instruction, Matrix, MatrixIdent, MatrixLayout};
-        scope.register(Instruction::new(
-            CoopMma::ExecuteManual {
-                matrix: Matrix {
-                    ident: MatrixIdent::B,
-                    m: 16,
-                    n: 32,
-                    k: 16,
-                    storage: i32::as_type(scope).storage_type(),
-                    layout: MatrixLayout::ColMajor,
-                },
-                registers_a: *a.expand,
-                registers_b: *b.expand,
-                registers_c: *c.expand,
+        use cubecl::cmma::MatrixShape;
+        use cubecl::frontend::ReadValue;
+        use cubecl::ir::dialect::matrix::MmaManualOp;
+        let registers_d = c.__extract_list(scope);
+        let registers_a = a.read_value(scope);
+        let registers_b = b.read_value(scope);
+        let registers_c = c.read_value(scope);
+        let op = MmaManualOp::new(
+            scope.ctx_mut(),
+            registers_a,
+            registers_b,
+            registers_c,
+            registers_d,
+            MatrixShape {
+                m: 16,
+                n: 32,
+                k: 16,
             },
-            *c.expand,
-        ));
+        );
+        cubecl_cpp::metal::mma::set_transpose_b(scope.ctx_mut(), &op);
+        scope.register(&op);
     });
 }
 
@@ -288,8 +287,8 @@ fn int8_dot_naive(
             sum += sum4(x_word);
         }
         let centered = acc - sum * w_zero[column];
-        out[row * out.stride(0) + column * out.stride(1)] =
-            f32::cast_from(centered) * x_scale[row] * w_scale[column];
+        let idx = row * out.stride(0) + column * out.stride(1);
+        out[idx] = f32::cast_from(centered) * x_scale[row] * w_scale[column];
     }
 }
 
@@ -316,8 +315,8 @@ fn int8_dot_coalesced(
             sum += sum4(x_word);
         }
         let centered = acc - sum * w_zero[column];
-        out[row * out.stride(0) + column * out.stride(1)] =
-            f32::cast_from(centered) * x_scale[row] * w_scale[column];
+        let idx = row * out.stride(0) + column * out.stride(1);
+        out[idx] = f32::cast_from(centered) * x_scale[row] * w_scale[column];
     }
 }
 
@@ -333,8 +332,8 @@ fn int8_dot_tiled(
     out: &mut Tensor<f32>,
     words: u32,
 ) {
-    let mut tile_x = SharedMemory::<i32>::new(256usize);
-    let mut tile_w = SharedMemory::<i32>::new(512usize);
+    let mut tile_x = Shared::<[i32]>::new_slice(256usize);
+    let mut tile_w = Shared::<[i32]>::new_slice(512usize);
     let rows = x_scale.shape(0);
     let columns = w_scale.shape(0);
     let count = words as usize;
@@ -613,8 +612,8 @@ fn store(
     w_zero: &Tensor<i32>,
 ) {
     let centered = acc - sum * w_zero[column];
-    out[row * out.stride(0) + column * out.stride(1)] =
-        f32::cast_from(centered) * row_scale * w_scale[column];
+    let idx = row * out.stride(0) + column * out.stride(1);
+    out[idx] = f32::cast_from(centered) * row_scale * w_scale[column];
 }
 
 fn empty_tensor(like: &RawTensor, shape: Shape, dtype: DType) -> RawTensor {
@@ -637,10 +636,10 @@ fn launch(
     quant_repeats: u32,
     gemm_repeats: u32,
 ) -> RawTensor {
-    let x_shape = x.shape();
+    let x_shape = x.meta.shape();
     let rows = x_shape[0];
     let width = x_shape[1];
-    let columns = w_scale.shape()[0];
+    let columns = w_scale.meta.shape()[0];
     let words = width / 4;
     let client = x.client.clone();
     let x_packed = empty_tensor(&x, Shape::new([rows * words]), DType::I32);
@@ -648,7 +647,7 @@ fn launch(
     let out = empty_tensor(&x, Shape::new([rows, columns]), DType::F32);
     unsafe {
         for _ in 0..quant_repeats {
-            quantize_rows::launch_unchecked::<WgpuRuntime>(
+            quantize_rows::launch_unchecked(
                 &client,
                 CubeCount::Static(rows as u32, 1, 1),
                 CubeDim::new_1d(256),
@@ -668,35 +667,56 @@ fn launch(
     out
 }
 
-/// 64×64 device-tensor int8 `matmul2d`. `MatrixIdent::Accumulator` selects this lowering.
+/// 64×64 device-tensor int8 `matmul2d` lowered through Metal MPP inline MSL.
 #[cube]
 #[allow(unused_variables)]
 fn mma_i8_64(
     x: &Tensor<i32>,
     w: &Tensor<i32>,
     y: &mut Tensor<i32>,
+    tile_x: u32,
+    tile_y: u32,
     #[comptime] rows: u32,
     #[comptime] cols: u32,
     #[comptime] inner: u32,
 ) {
     intrinsic!(|scope| {
-        use cubecl::ir::{CoopMma, Instruction, Matrix, MatrixIdent, MatrixLayout};
-        scope.register(Instruction::new(
-            CoopMma::ExecuteManual {
-                matrix: Matrix {
-                    ident: MatrixIdent::Accumulator,
-                    m: rows as usize,
-                    n: cols as usize,
-                    k: inner as usize,
-                    storage: i32::as_type(scope).storage_type(),
-                    layout: MatrixLayout::RowMajor,
-                },
-                registers_a: *x.expand,
-                registers_b: *w.expand,
-                registers_c: *y.expand,
-            },
-            *y.expand,
-        ));
+        use cubecl::frontend::{BuildAsmExpand, InputKind, RegSpec};
+        let asm = format!(
+            "{{
+auto a = tensor(reinterpret_cast<device int8_t*>(const_cast<device int*>({{0}})), dextents<int, 2>{{{inner}, {rows}}}, array<int, 2>{{1, {inner}}});
+auto b = tensor(reinterpret_cast<device int8_t*>(const_cast<device int*>({{1}})), dextents<int, 2>{{{inner}, {cols}}}, array<int, 2>{{1, {inner}}});
+auto d = tensor({{2}}, dextents<int, 2>{{{cols}, {rows}}}, array<int, 2>{{1, {cols}}});
+auto ta = a.slice(0, int({{4}}) * 64);
+auto tb = b.slice(0, int({{3}}) * 64);
+auto td = d.slice(int({{3}}) * 64, int({{4}}) * 64);
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(64, 64, int(dynamic_extent), false, true, false);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+auto accum = op.get_destination_cooperative_tensor<decltype(ta), decltype(tb), int>();
+op.run(ta, tb, accum);
+accum.store(td);
+threadgroup_barrier(mem_flags::mem_device);
+}}"
+        );
+        let x_ptr = unsafe {
+            x.__expand_as_slice_method(scope)
+                .__expand_as_ptr_unchecked_method(scope)
+        };
+        let w_ptr = unsafe {
+            w.__expand_as_slice_method(scope)
+                .__expand_as_ptr_unchecked_method(scope)
+        };
+        let y_ptr = unsafe {
+            y.__expand_as_mut_slice_method(scope)
+                .__expand_as_mut_ptr_unchecked_method(scope)
+        };
+        BuildAsmExpand::new(asm)
+            .push_input(scope, x_ptr, InputKind::MemIn, RegSpec::Inferred)
+            .push_input(scope, w_ptr, InputKind::MemIn, RegSpec::Inferred)
+            .push_input(scope, y_ptr, InputKind::MemOut, RegSpec::Inferred)
+            .push_input(scope, tile_x, InputKind::In, RegSpec::Inferred)
+            .push_input(scope, tile_y, InputKind::In, RegSpec::Inferred)
+            .register(scope);
     });
 }
 
@@ -709,7 +729,9 @@ fn int8_dot_tile64(
     #[comptime] cols: u32,
     #[comptime] inner: u32,
 ) {
-    mma_i8_64(x_packed, w_packed, acc, rows, cols, inner);
+    mma_i8_64(
+        x_packed, w_packed, acc, CUBE_POS_X, CUBE_POS_Y, rows, cols, inner,
+    );
 }
 
 #[cube(launch_unchecked)]
@@ -767,7 +789,7 @@ fn launch_dot(
 ) {
     unsafe {
         match kernel {
-            Kernel::Naive => int8_dot_naive::launch_unchecked::<WgpuRuntime>(
+            Kernel::Naive => int8_dot_naive::launch_unchecked(
                 &out.client,
                 CubeCount::Static((columns as u32).div_ceil(16), (rows as u32).div_ceil(16), 1),
                 CubeDim::new_2d(16, 16),
@@ -779,7 +801,7 @@ fn launch_dot(
                 out.clone().into_tensor_arg(),
                 words as u32,
             ),
-            Kernel::Reuse4 => int8_dot_reuse4::launch_unchecked::<WgpuRuntime>(
+            Kernel::Reuse4 => int8_dot_reuse4::launch_unchecked(
                 &out.client,
                 CubeCount::Static((columns as u32).div_ceil(64), (rows as u32).div_ceil(16), 1),
                 CubeDim::new_2d(16, 16),
@@ -791,7 +813,7 @@ fn launch_dot(
                 out.clone().into_tensor_arg(),
                 words as u32,
             ),
-            Kernel::Tiled => int8_dot_tiled::launch_unchecked::<WgpuRuntime>(
+            Kernel::Tiled => int8_dot_tiled::launch_unchecked(
                 &out.client,
                 CubeCount::Static((columns as u32).div_ceil(32), (rows as u32).div_ceil(16), 1),
                 CubeDim::new_2d(8, 16),
@@ -807,7 +829,7 @@ fn launch_dot(
                 let acc = empty_tensor(out, Shape::new([rows * columns]), DType::I32);
                 let x_sum = empty_tensor(out, Shape::new([rows]), DType::I32);
                 {
-                    int8_row_sum::launch_unchecked::<WgpuRuntime>(
+                    int8_row_sum::launch_unchecked(
                         &out.client,
                         CubeCount::Static((rows as u32).div_ceil(256), 1, 1),
                         CubeDim::new_1d(256),
@@ -815,7 +837,7 @@ fn launch_dot(
                         x_sum.clone().into_tensor_arg(),
                         words as u32,
                     );
-                    int8_dot_tile64::launch_unchecked::<WgpuRuntime>(
+                    int8_dot_tile64::launch_unchecked(
                         &out.client,
                         CubeCount::Static(
                             (columns as u32).div_ceil(64),
@@ -830,7 +852,7 @@ fn launch_dot(
                         columns as u32,
                         (words * 4) as u32,
                     );
-                    int8_epilogue::launch_unchecked::<WgpuRuntime>(
+                    int8_epilogue::launch_unchecked(
                         &out.client,
                         CubeCount::Static((rows * columns).div_ceil(256) as u32, 1, 1),
                         CubeDim::new_1d(256),
@@ -844,7 +866,7 @@ fn launch_dot(
                     );
                 }
             }
-            Kernel::Mma => int8_dot_mma::launch_unchecked::<WgpuRuntime>(
+            Kernel::Mma => int8_dot_mma::launch_unchecked(
                 &out.client,
                 CubeCount::Static((columns as u32).div_ceil(32), (rows as u32).div_ceil(16), 1),
                 CubeDim::new_1d(32),
@@ -856,7 +878,7 @@ fn launch_dot(
                 out.clone().into_tensor_arg(),
                 words as u32,
             ),
-            Kernel::Wide => int8_dot_wide::launch_unchecked::<WgpuRuntime>(
+            Kernel::Wide => int8_dot_wide::launch_unchecked(
                 &out.client,
                 CubeCount::Static(
                     (columns as u32).div_ceil(8).div_ceil(16),
@@ -872,7 +894,7 @@ fn launch_dot(
                 out.clone().into_tensor_arg(),
                 words as u32,
             ),
-            Kernel::Coalesced => int8_dot_coalesced::launch_unchecked::<WgpuRuntime>(
+            Kernel::Coalesced => int8_dot_coalesced::launch_unchecked(
                 &out.client,
                 CubeCount::Static((columns as u32).div_ceil(32), (rows as u32).div_ceil(8), 1),
                 CubeDim::new_2d(32, 8),
@@ -904,8 +926,11 @@ impl std::fmt::Debug for Int8Gemm {
     }
 }
 
-impl Operation<Runtime> for Int8Gemm {
-    fn execute(&self, handles: &mut HandleContainer<<Runtime as FusionRuntime>::FusionHandle>) {
+impl Operation<FusionCubeRuntime> for Int8Gemm {
+    fn execute(
+        &self,
+        handles: &mut HandleContainer<<FusionCubeRuntime as FusionRuntime>::FusionHandle>,
+    ) -> Result<(), ExecutionError> {
         let (inputs, [output]) = self.desc.as_fixed::<4, 1>();
         let x = handles.get_float_tensor::<Raw>(&inputs[0]);
         let w_packed = handles.get_int_tensor::<Raw>(&inputs[1]);
@@ -923,41 +948,51 @@ impl Operation<Runtime> for Int8Gemm {
                 self.gemm_repeats,
             ),
         );
+        Ok(())
     }
 }
 
-fn fusion_tensor<B: Backend>(primitive: impl Any) -> Option<FusionTensor<Runtime>> {
-    if std::any::TypeId::of::<B>() != std::any::TypeId::of::<Metal>() {
+fn fusion_float(tensor: DispatchTensor) -> Option<FusionTensor<FusionCubeRuntime>> {
+    if tensor.autodiff != DispatchAutodiffContext::Disabled {
         return None;
     }
-    let primitive: Box<dyn Any> = Box::new(primitive);
-    primitive
-        .downcast::<FusionTensor<Runtime>>()
-        .ok()
-        .map(|tensor| *tensor)
+    match tensor.kind {
+        DispatchTensorKind::Cube(BackendTensor::Float(tensor)) => Some(tensor),
+        _ => None,
+    }
 }
 
-pub fn try_int8_gemm<B: Backend>(
+fn fusion_int(tensor: DispatchTensor) -> Option<FusionTensor<FusionCubeRuntime>> {
+    if tensor.autodiff != DispatchAutodiffContext::Disabled {
+        return None;
+    }
+    match tensor.kind {
+        DispatchTensorKind::Cube(BackendTensor::Int(tensor)) => Some(tensor),
+        _ => None,
+    }
+}
+
+pub fn try_int8_gemm(
     kernel: Kernel,
-    x: BurnTensor<B, 2>,
-    w_packed: BurnTensor<B, 1, burn::tensor::Int>,
-    w_scale: BurnTensor<B, 1>,
-    w_zero: BurnTensor<B, 1, burn::tensor::Int>,
-) -> Option<BurnTensor<B, 2>> {
+    x: BurnTensor<2>,
+    w_packed: BurnTensor<1, burn::tensor::Int>,
+    w_scale: BurnTensor<1>,
+    w_zero: BurnTensor<1, burn::tensor::Int>,
+) -> Option<BurnTensor<2>> {
     try_int8_gemm_times(kernel, x, w_packed, w_scale, w_zero, 1, 1)
 }
 
 /// Repeat the quantize and gemm launches inside one fused op so a bench can
 /// subtract the fixed upload and readback.
-pub fn try_int8_gemm_times<B: Backend>(
+pub fn try_int8_gemm_times(
     kernel: Kernel,
-    x: BurnTensor<B, 2>,
-    w_packed: BurnTensor<B, 1, burn::tensor::Int>,
-    w_scale: BurnTensor<B, 1>,
-    w_zero: BurnTensor<B, 1, burn::tensor::Int>,
+    x: BurnTensor<2>,
+    w_packed: BurnTensor<1, burn::tensor::Int>,
+    w_scale: BurnTensor<1>,
+    w_zero: BurnTensor<1, burn::tensor::Int>,
     quant_repeats: u32,
     gemm_repeats: u32,
-) -> Option<BurnTensor<B, 2>> {
+) -> Option<BurnTensor<2>> {
     let [rows, width] = x.dims();
     let columns = w_scale.dims()[0];
     if width % 4 != 0 || w_packed.dims()[0] != columns * width / 4 || w_zero.dims()[0] != columns {
@@ -965,16 +1000,10 @@ pub fn try_int8_gemm_times<B: Backend>(
     }
     let x = x.cast(FloatDType::F32);
     let w_scale = w_scale.cast(FloatDType::F32);
-    let x = match x.into_primitive() {
-        TensorPrimitive::Float(tensor) => fusion_tensor::<B>(tensor)?,
-        TensorPrimitive::QFloat(_) => return None,
-    };
-    let w_scale = match w_scale.into_primitive() {
-        TensorPrimitive::Float(tensor) => fusion_tensor::<B>(tensor)?,
-        TensorPrimitive::QFloat(_) => return None,
-    };
-    let w_packed = fusion_tensor::<B>(w_packed.into_primitive())?;
-    let w_zero = fusion_tensor::<B>(w_zero.into_primitive())?;
+    let x = fusion_float(x.into_dispatch())?;
+    let w_scale = fusion_float(w_scale.into_dispatch())?;
+    let w_packed = fusion_int(w_packed.into_dispatch())?;
+    let w_zero = fusion_int(w_zero.into_dispatch())?;
     let client = x.client.clone();
     let output = TensorIr::uninit(
         client.create_empty_handle(),
@@ -982,7 +1011,6 @@ pub fn try_int8_gemm_times<B: Backend>(
         DType::F32,
     );
     let inputs = [x, w_packed, w_scale, w_zero];
-    let streams = OperationStreams::with_inputs(inputs.iter());
     let desc = CustomOpIr::new(
         "int8_gemm_probe",
         &inputs.map(FusionTensor::into_ir),
@@ -990,7 +1018,7 @@ pub fn try_int8_gemm_times<B: Backend>(
     );
     let tensor = client
         .register(
-            streams,
+            StreamId::current(),
             OperationIr::Custom(desc.clone()),
             Int8Gemm {
                 desc,
@@ -999,10 +1027,12 @@ pub fn try_int8_gemm_times<B: Backend>(
                 gemm_repeats,
             },
         )
-        .output();
-    Some(BurnTensor::from_primitive(TensorPrimitive::Float(
-        fusion_out::<B>(tensor)?,
-    )))
+        .pop()
+        .expect("single-output custom op");
+    Some(BurnTensor::from_dispatch(DispatchTensor {
+        kind: DispatchTensorKind::Cube(BackendTensor::Float(tensor)),
+        autodiff: DispatchAutodiffContext::Disabled,
+    }))
 }
 
 /// `[column, k_word]` to `[k_word, column]` so a warp can read one K step contiguously.
@@ -1014,12 +1044,4 @@ pub fn transpose_packed(packed: &[i32], columns: usize, words: usize) -> Vec<i32
         }
     }
     out
-}
-
-fn fusion_out<B: Backend>(tensor: FusionTensor<Runtime>) -> Option<B::FloatTensorPrimitive> {
-    let tensor: Box<dyn Any> = Box::new(tensor);
-    tensor
-        .downcast::<B::FloatTensorPrimitive>()
-        .ok()
-        .map(|tensor| *tensor)
 }

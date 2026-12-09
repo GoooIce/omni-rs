@@ -1,5 +1,5 @@
 #![cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-use burn::backend::wgpu::{Metal, WgpuDevice};
+use burn::tensor::Device;
 use omni_lfm3::{Precision, TextModel, config::Config};
 use omni_r2t2::weights::Weights;
 use serde::Deserialize;
@@ -42,11 +42,11 @@ fn synthetic_text_logits_match_official_on_metal() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
     let config = Config::load(&fixture).unwrap();
-    let model = TextModel::<Metal>::from_weights(
+    let model = TextModel::from_weights(
         &weights,
         config.text_config,
         Precision::F32,
-        &WgpuDevice::default(),
+        &Device::metal(Default::default()),
     )
     .unwrap();
     let mut cache = model.new_cache();
@@ -54,7 +54,11 @@ fn synthetic_text_logits_match_official_on_metal() {
         let hidden = model
             .forward(&reference.input_ids[start..end], &mut cache)
             .unwrap();
-        let actual = model.logits(hidden).into_data().to_vec::<f32>().unwrap();
+        let actual = model
+            .logits(hidden)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
         let expected: Vec<_> = reference.logits[start..end]
             .iter()
             .flatten()
@@ -74,8 +78,12 @@ fn official_checkpoint_text_logits_and_greedy_decode_match() {
         std::env::var("LFM3_REFERENCE_JSON").expect("LFM3_REFERENCE_JSON is required");
     let reference: Checkpoint =
         serde_json::from_slice(&std::fs::read(reference_path).unwrap()).unwrap();
-    let model =
-        TextModel::<Metal>::load(&model_dir, Precision::F32, &WgpuDevice::default()).unwrap();
+    let model = TextModel::load(
+        &model_dir,
+        Precision::F32,
+        &Device::metal(Default::default()),
+    )
+    .unwrap();
     let mut cache = model.new_cache();
     let mut ids = reference.prompt;
     for expected in reference.rows {
@@ -85,7 +93,7 @@ fn official_checkpoint_text_logits_and_greedy_decode_match() {
         let logits = model
             .logits(hidden.slice([0..1, n - 1..n, 0..h]))
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         assert_close(&logits, &expected.logits, 0.002, 0.0003);
         let token = logits
@@ -117,8 +125,8 @@ fn official_checkpoint_audio_encoder_matches() {
         std::env::var("LFM3_AUDIO_REFERENCE_JSON").expect("LFM3_AUDIO_REFERENCE_JSON is required");
     let reference: AudioCheckpoint =
         serde_json::from_slice(&std::fs::read(reference_path).unwrap()).unwrap();
-    let device = WgpuDevice::default();
-    let model = AudioEncoder::<Metal>::load(&model_dir, Precision::F32, &device).unwrap();
+    let device = Device::metal(Default::default());
+    let model = AudioEncoder::load(&model_dir, Precision::F32, &device).unwrap();
     let bins = reference.features.len();
     let frames = reference.features[0].len();
     let expected: Vec<_> = reference.projected.into_iter().flatten().collect();
@@ -128,7 +136,7 @@ fn official_checkpoint_audio_encoder_matches() {
         .encode(features)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert_close(&output, &expected, 0.002, 0.0003);
 
@@ -145,11 +153,11 @@ fn official_checkpoint_audio_encoder_matches() {
             .encode_stream(Some(features), &mut stream, false)
             .unwrap()
         {
-            streamed.extend(output.into_data().to_vec::<f32>().unwrap());
+            streamed.extend(output.into_data().try_to_vec::<f32>().unwrap());
         }
     }
     if let Some(output) = model.encode_stream(None, &mut stream, true).unwrap() {
-        streamed.extend(output.into_data().to_vec::<f32>().unwrap());
+        streamed.extend(output.into_data().try_to_vec::<f32>().unwrap());
     }
     assert_close(&streamed, &expected, 0.002, 0.0003);
 }
@@ -173,8 +181,8 @@ fn official_checkpoint_vision_encoder_matches() {
         .expect("LFM3_VISION_REFERENCE_JSON is required");
     let reference: VisionCheckpoint =
         serde_json::from_slice(&std::fs::read(reference_path).unwrap()).unwrap();
-    let device = WgpuDevice::default();
-    let model = VisionEncoder::<Metal>::load(&model_dir, Precision::F32, &device).unwrap();
+    let device = Device::metal(Default::default());
+    let model = VisionEncoder::load(&model_dir, Precision::F32, &device).unwrap();
     let n = reference.pixels.len();
     let width = reference.pixels[0].len();
     let pixels: Vec<_> = reference.pixels.into_iter().flatten().collect();
@@ -184,7 +192,7 @@ fn official_checkpoint_vision_encoder_matches() {
         .encode_frame(patches, reference.grid[0], reference.grid[1])
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert_close(&output, &expected, 0.002, 0.0003);
 }
@@ -209,15 +217,15 @@ fn official_checkpoint_depth_decoder_matches() {
         std::env::var("LFM3_DEPTH_REFERENCE_JSON").expect("LFM3_DEPTH_REFERENCE_JSON is required");
     let reference: DepthCheckpoint =
         serde_json::from_slice(&std::fs::read(reference_path).unwrap()).unwrap();
-    let device = WgpuDevice::default();
-    let decoder = DepthDecoder::<Metal>::load(&model_dir, Precision::F32, &device).unwrap();
+    let device = Device::metal(Default::default());
+    let decoder = DepthDecoder::load(&model_dir, Precision::F32, &device).unwrap();
     let width = reference.hidden.len();
     let hidden = Tensor::from_data(TensorData::new(reference.hidden, [1, width]), &device);
     let output = decoder
         .logits(hidden, &reference.codes, &reference.masked)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let expected: Vec<_> = reference.logits.into_iter().flatten().collect();
     assert_close(&output, &expected, 0.002, 0.0003);
@@ -248,8 +256,8 @@ fn official_checkpoint_depth_temperature_sampling_matches() {
     let path = std::env::var("LFM3_SAMPLING_REFERENCE_JSON")
         .expect("LFM3_SAMPLING_REFERENCE_JSON is required");
     let reference: Reference = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let device = WgpuDevice::default();
-    let decoder = DepthDecoder::<Metal>::load(&model_dir, Precision::F32, &device).unwrap();
+    let device = Device::metal(Default::default());
+    let decoder = DepthDecoder::load(&model_dir, Precision::F32, &device).unwrap();
     let width = reference.hidden.len();
     for case in reference.cases {
         let hidden = Tensor::from_data(
@@ -293,10 +301,10 @@ fn official_checkpoint_codec_waveform_matches() {
         std::env::var("LFM3_CODEC_REFERENCE_JSON").expect("LFM3_CODEC_REFERENCE_JSON is required");
     let reference: CodecCheckpoint =
         serde_json::from_slice(&std::fs::read(reference_path).unwrap()).unwrap();
-    let codec = Codec::<Metal>::load(
+    let codec = Codec::load(
         &model_dir.join("audio_tokenizer"),
         Precision::F32,
-        &WgpuDevice::default(),
+        &Device::metal(Default::default()),
     )
     .unwrap();
     assert_eq!(codec.sample_rate(), 24_000);
@@ -327,8 +335,12 @@ fn official_text_conversation_generates_the_reference_tokens() {
         std::env::var("LFM3_REFERENCE_JSON").expect("LFM3_REFERENCE_JSON is required");
     let reference: Checkpoint =
         serde_json::from_slice(&std::fs::read(reference_path).unwrap()).unwrap();
-    let model =
-        OmniModel::<Metal>::load(&model_dir, Precision::F32, &WgpuDevice::default()).unwrap();
+    let model = OmniModel::load(
+        &model_dir,
+        Precision::F32,
+        &Device::metal(Default::default()),
+    )
+    .unwrap();
     let messages = vec![serde_json::json!({"role":"user", "content":"What is 2+2?"})];
     let mut cache = model.new_text_cache();
     let mut delivered = Vec::new();
@@ -371,8 +383,12 @@ fn official_mixed_image_audio_text_generation_matches() {
         .expect("LFM3_MULTIMODAL_REFERENCE_JSON is required");
     let reference: MultimodalCheckpoint =
         serde_json::from_slice(&std::fs::read(reference_path).unwrap()).unwrap();
-    let model =
-        OmniModel::<Metal>::load(&model_dir, Precision::F32, &WgpuDevice::default()).unwrap();
+    let model = OmniModel::load(
+        &model_dir,
+        Precision::F32,
+        &Device::metal(Default::default()),
+    )
+    .unwrap();
     let image = model
         .prepare_image(&std::fs::read(&reference.image_file).unwrap())
         .unwrap();
@@ -392,7 +408,7 @@ fn official_mixed_image_audio_text_generation_matches() {
         .text
         .logits(hidden.slice([0..1, n - 1..n, 0..h]))
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert_close(&logits, &reference.logits, 0.01, 0.001);
     let mut cache = model.new_text_cache();
@@ -420,9 +436,7 @@ fn official_fp16_mixed_image_audio_generates_reference_tokens() {
         .expect("LFM3_MULTIMODAL_REFERENCE_JSON is required");
     let reference: MultimodalCheckpoint =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model =
-        OmniModel::<omni_lfm3::NativeGpu>::load(&dir, Precision::F16, &WgpuDevice::default())
-            .unwrap();
+    let model = OmniModel::load(&dir, Precision::F16, &Device::metal(Default::default())).unwrap();
     let media = vec![
         model
             .prepare_image(&std::fs::read(&reference.image_file).unwrap())
@@ -470,7 +484,7 @@ fn official_audio_and_interleaved_generation_match() {
         .expect("LFM3_SPEECH_REFERENCE_JSON is required");
     let reference: SpeechCheckpoint =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model = OmniModel::<Metal>::load(&dir, Precision::F32, &WgpuDevice::default()).unwrap();
+    let model = OmniModel::load(&dir, Precision::F32, &Device::metal(Default::default())).unwrap();
     let prompt_len = model
         .prepare_prompt(&reference.messages, None, &[])
         .unwrap()
@@ -526,9 +540,7 @@ fn official_fp16_speech_produces_finite_24khz_audio() {
     };
     use std::sync::atomic::AtomicBool;
     let dir = PathBuf::from(std::env::var("LFM3_MODEL_DIR").expect("LFM3_MODEL_DIR is required"));
-    let model =
-        OmniModel::<omni_lfm3::NativeGpu>::load(&dir, Precision::F16, &WgpuDevice::default())
-            .unwrap();
+    let model = OmniModel::load(&dir, Precision::F16, &Device::metal(Default::default())).unwrap();
     assert_eq!(model.audio_sampling_defaults().temperature, Some(0.4));
     let messages = vec![serde_json::json!({"role":"user","content":"Say hello."})];
     let mut cache = model.new_text_cache();
@@ -618,9 +630,7 @@ fn cached_speech_history_matches_rebuilt_multiturn_prompt() {
         .expect("LFM3_SPEECH_REFERENCE_JSON is required");
     let reference: SpeechCheckpoint =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model =
-        OmniModel::<omni_lfm3::NativeGpu>::load(&dir, Precision::F32, &WgpuDevice::default())
-            .unwrap();
+    let model = OmniModel::load(&dir, Precision::F32, &Device::metal(Default::default())).unwrap();
     let user = serde_json::json!({"role":"user","content":"Please speak."});
     let next = serde_json::json!({"role":"user","content":"What did you say?"});
     let frames = &reference
@@ -717,9 +727,7 @@ fn official_live_transcription_delivers_each_chunk_and_closes() {
     let path =
         std::env::var("LFM3_LIVE_REFERENCE_JSON").expect("LFM3_LIVE_REFERENCE_JSON is required");
     let reference: LiveCheckpoint = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model =
-        OmniModel::<omni_lfm3::NativeGpu>::load(&dir, Precision::F32, &WgpuDevice::default())
-            .unwrap();
+    let model = OmniModel::load(&dir, Precision::F32, &Device::metal(Default::default())).unwrap();
     let mut state = LiveTranscription::new(&model, &reference.prompt).unwrap();
     let mut other = LiveTranscription::new(&model, &reference.prompt).unwrap();
     let options = LiveOptions {
@@ -826,9 +834,7 @@ fn official_chinese_asr_and_streamed_audio_refinement_match() {
         .expect("LFM3_CHINESE_ASR_REFERENCE_JSON is required");
     let reference: ChineseAsrCheckpoint =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model =
-        OmniModel::<omni_lfm3::NativeGpu>::load(&dir, Precision::F32, &WgpuDevice::default())
-            .unwrap();
+    let model = OmniModel::load(&dir, Precision::F32, &Device::metal(Default::default())).unwrap();
     let media = model.prepare_audio(&reference.samples, 16_000).unwrap();
     let prompt = model
         .prepare_prompt(&reference.messages, None, &[media])
@@ -844,7 +850,7 @@ fn official_chinese_asr_and_streamed_audio_refinement_match() {
         .text
         .logits(hidden.slice([0..1, n - 1..n, 0..h]))
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert_close(&logits, &reference.logits, 0.01, 0.001);
     let stop = AtomicBool::new(false);
@@ -904,7 +910,7 @@ fn official_spoken_video_question_matches() {
         .expect("LFM3_SPOKEN_VIDEO_REFERENCE_JSON is required");
     let reference: SpokenVideoCheckpoint =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model = OmniModel::<Metal>::load(&dir, Precision::F32, &WgpuDevice::default()).unwrap();
+    let model = OmniModel::load(&dir, Precision::F32, &Device::metal(Default::default())).unwrap();
     let mut rgb = vec![255_u8; 64 * 64 * 3];
     for y in 12..52 {
         for x in 12..52 {
@@ -943,7 +949,7 @@ fn official_spoken_video_question_matches() {
         .text
         .logits(hidden.slice([0..1, n - 1..n, 0..h]))
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert_close(&logits, &reference.logits, 0.01, 0.001);
     let mut cache = model.new_text_cache();
@@ -973,7 +979,7 @@ fn official_video_with_soundtrack_generation_matches() {
     let path =
         std::env::var("LFM3_VIDEO_REFERENCE_JSON").expect("LFM3_VIDEO_REFERENCE_JSON is required");
     let r: VideoCheckpoint = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model = OmniModel::<Metal>::load(&dir, Precision::F32, &WgpuDevice::default()).unwrap();
+    let model = OmniModel::load(&dir, Precision::F32, &Device::metal(Default::default())).unwrap();
     let mut frames = Vec::new();
     for t in 0..r.count {
         let mut rgb = vec![0; r.width * r.height * 3];
@@ -1007,7 +1013,7 @@ fn official_video_with_soundtrack_generation_matches() {
         .text
         .logits(hidden.slice([0..1, n - 1..n, 0..h]))
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert_close(&logits, &r.logits, 0.01, 0.001);
     let mut cache = model.new_text_cache();
@@ -1032,11 +1038,11 @@ fn synthetic_text_fp16_runs_and_matches_official_greedy_logits() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
     let config = Config::load(&fixture).unwrap();
-    let model = TextModel::<omni_lfm3::NativeGpu>::from_weights(
+    let model = TextModel::from_weights(
         &weights,
         config.text_config,
         Precision::F16,
-        &WgpuDevice::default(),
+        &Device::metal(Default::default()),
     )
     .unwrap();
     let mut cache = model.new_cache();
@@ -1045,7 +1051,7 @@ fn synthetic_text_fp16_runs_and_matches_official_greedy_logits() {
         .logits(hidden)
         .into_data()
         .convert::<f32>()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let expected: Vec<_> = reference.logits.into_iter().flatten().collect();
     assert_close(&actual, &expected, 0.01, 0.002);
@@ -1057,9 +1063,7 @@ fn official_text_only_fp16_greedy_token() {
     let dir = PathBuf::from(std::env::var("LFM3_MODEL_DIR").expect("LFM3_MODEL_DIR is required"));
     let path = std::env::var("LFM3_REFERENCE_JSON").expect("LFM3_REFERENCE_JSON is required");
     let reference: Checkpoint = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let model =
-        TextModel::<omni_lfm3::NativeGpu>::load(&dir, Precision::F16, &WgpuDevice::default())
-            .unwrap();
+    let model = TextModel::load(&dir, Precision::F16, &Device::metal(Default::default())).unwrap();
     let mut cache = model.new_cache();
     let hidden = model.forward(&reference.prompt, &mut cache).unwrap();
     let [_, n, h] = hidden.dims();
@@ -1067,7 +1071,7 @@ fn official_text_only_fp16_greedy_token() {
         .logits(hidden.slice([0..1, n - 1..n, 0..h]))
         .into_data()
         .convert::<f32>()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let token = logits
         .iter()

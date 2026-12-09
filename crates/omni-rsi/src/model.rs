@@ -3,7 +3,7 @@ use crate::{
     chart::{ChartProgram, ChartSpec, Question},
     reader::Example,
 };
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use omni_lfm3::{
     Precision,
@@ -16,20 +16,15 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub struct FrozenReader<B: Backend> {
-    model: OmniModel<B>,
+pub struct FrozenReader {
+    model: OmniModel,
     yes: usize,
     no: usize,
     directory: PathBuf,
 }
-impl<B: Backend> FrozenReader<B> {
-    pub fn load(
-        directory: &Path,
-        precision: Precision,
-        device: &B::Device,
-    ) -> Result<Self, String> {
-        let model =
-            OmniModel::<B>::load(directory, precision, device).map_err(|e| e.to_string())?;
+impl FrozenReader {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self, String> {
+        let model = OmniModel::load(directory, precision, device).map_err(|e| e.to_string())?;
         let yes = model.tokenizer.encode("Yes").map_err(|e| e.to_string())?;
         let no = model.tokenizer.encode("No").map_err(|e| e.to_string())?;
         if yes.len() != 1 || no.len() != 1 || yes == no {
@@ -122,12 +117,12 @@ impl<B: Backend> FrozenReader<B> {
             .logits(last.clone())
             .into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| e.to_string())?;
         let features = last
             .into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| e.to_string())?;
         if self.yes >= logits.len()
             || self.no >= logits.len()

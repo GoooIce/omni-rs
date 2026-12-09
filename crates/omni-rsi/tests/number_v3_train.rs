@@ -59,7 +59,8 @@ fn v3_training_snapshot_does_not_open_holdout_files() {
     let model = root.path().join("model");
     let stop = AtomicBool::new(false);
     let data = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
-    let protocol = AudioProtocol::for_v3(&model, &data, "autodiff<ndarray>".into(), &stop).unwrap();
+    let protocol =
+        AudioProtocol::for_v3(&model, &data, "dispatch<autodiff<flex>>".into(), &stop).unwrap();
     assert_eq!(protocol.train_records, 2);
 }
 
@@ -71,16 +72,19 @@ fn v3_training_protocol_binds_model_and_refuses_stale_target_codec() {
     let model = root.path().join("model");
     let stop = AtomicBool::new(false);
     let data = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
-    let first = AudioProtocol::for_v3(&model, &data, "autodiff<ndarray>".into(), &stop).unwrap();
+    let first =
+        AudioProtocol::for_v3(&model, &data, "dispatch<autodiff<flex>>".into(), &stop).unwrap();
     assert_eq!(first.dataset_hash, data.digest());
     assert_eq!(first.train_records, 2);
     let path = model.join("model.safetensors");
     let original = fs::read(&path).unwrap();
     fs::write(&path, b"changed synthetic model").unwrap();
-    assert!(AudioProtocol::for_v3(&model, &data, "autodiff<ndarray>".into(), &stop).is_err());
+    assert!(
+        AudioProtocol::for_v3(&model, &data, "dispatch<autodiff<flex>>".into(), &stop).is_err()
+    );
     let reloaded = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
     let changed =
-        AudioProtocol::for_v3(&model, &reloaded, "autodiff<ndarray>".into(), &stop).unwrap();
+        AudioProtocol::for_v3(&model, &reloaded, "dispatch<autodiff<flex>>".into(), &stop).unwrap();
     assert_ne!(first.base_hash, changed.base_hash);
     fs::write(path, original).unwrap();
 }
@@ -93,7 +97,8 @@ fn v3_training_uses_a_distinct_version_and_implementation_identity() {
     let model = root.path().join("model");
     let stop = AtomicBool::new(false);
     let data = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
-    let protocol = AudioProtocol::for_v3(&model, &data, "autodiff<ndarray>".into(), &stop).unwrap();
+    let protocol =
+        AudioProtocol::for_v3(&model, &data, "dispatch<autodiff<flex>>".into(), &stop).unwrap();
     assert_eq!(protocol.version, 2);
     assert_ne!(
         protocol.implementation_hash,
@@ -104,17 +109,12 @@ fn v3_training_uses_a_distinct_version_and_implementation_identity() {
 #[cfg(feature = "cpu")]
 #[test]
 fn checkpoints_from_4735758_are_not_assumed_compatible() {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         speech_audio_checkpoint::{AudioCheckpoint, AudioProgress, AudioProtocol},
         speech_training::SpeechOptimizer,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
-    let device = Default::default();
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     let protocol = AudioProtocol {
         version: 1,
         base_hash: "1".repeat(64),
@@ -122,7 +122,7 @@ fn checkpoints_from_4735758_are_not_assumed_compatible() {
         dataset_hash: "3".repeat(64),
         implementation_hash: "72e33fa08dff04970ff83c1212f1d34d72390fd7ff49247e90dc9814d8072ebe"
             .into(),
-        backend: Cpu::name(&device),
+        backend: omni_rsi::speech_training::backend_name(&device),
         width: 16,
         train_records: 1,
         mask_seed: 159,
@@ -232,17 +232,12 @@ fn v3_training_digest_binds_train_dev_frames_sources_and_public_commitment() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn legacy_checkpoint_from_previous_implementation_is_rejected_without_overwrite() {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         speech_audio_checkpoint::{AudioCheckpoint, AudioProgress, AudioProtocol},
         speech_audio_data::AudioDataset,
         speech_audio_round::{AudioRoundOptions, train_audio_round},
         speech_training::SpeechOptimizer,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     const OLD_IMPLS: [&str; 2] = [
         "a5f92d8378900730e5cc3159ef19e6a8a7a628d354a791a0d80d2aafb161fb2d",
         "bcf40480cfd095d8534a49e161c029cccbab3241c21d7498bb6e7de1c6f55eb4",
@@ -260,11 +255,17 @@ fn legacy_checkpoint_from_previous_implementation_is_rejected_without_overwrite(
         "authorization":{"kind":"licensed-synthetic","source":"fixture","license":"CC0-1.0"},
         "instruction":"把听到的数字加一，用中文回答。","answer":"十三"}]}),
     );
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let stop = AtomicBool::new(false);
     let data = AudioDataset::load(&data_dir, &stop).unwrap();
     let model = root.path().join("model");
-    let protocol = AudioProtocol::for_dataset(&model, &data, Cpu::name(&device), &stop).unwrap();
+    let protocol = AudioProtocol::for_dataset(
+        &model,
+        &data,
+        omni_rsi::speech_training::backend_name(&device),
+        &stop,
+    )
+    .unwrap();
     eprintln!(
         "audio_implementation_sha256={}",
         protocol.implementation_hash
@@ -274,7 +275,7 @@ fn legacy_checkpoint_from_previous_implementation_is_rejected_without_overwrite(
             .iter()
             .all(|old| protocol.implementation_hash != *old)
     );
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     let checkpoint = AudioCheckpoint::new(protocol, AudioProgress::default(), &optimizer).unwrap();
     let mut value = serde_json::to_value(checkpoint).unwrap();
     let state = root.path().join("state");
@@ -297,9 +298,7 @@ fn legacy_checkpoint_from_previous_implementation_is_rejected_without_overwrite(
         fs::write(&checkpoint_file, &bytes).unwrap();
         write_json(&pointer, &json!({"sha256":id}));
         let pointer_before = fs::read(&pointer).unwrap();
-        let error = train_audio_round::<Cpu>(&options, &device, &stop)
-            .err()
-            .unwrap();
+        let error = train_audio_round(&options, &device, &stop).err().unwrap();
         assert!(error.contains("implementation changed"), "{error}");
         assert_eq!(fs::read(&pointer).unwrap(), pointer_before);
         assert_eq!(fs::read(checkpoint_file).unwrap(), bytes);
@@ -309,16 +308,11 @@ fn legacy_checkpoint_from_previous_implementation_is_rejected_without_overwrite(
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_checkpoint_with_856_implementation_is_rejected_without_overwrite() {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         speech_audio_checkpoint::{AudioCheckpoint, AudioProgress, AudioProtocol},
         speech_audio_round::{AudioRoundOptions, train_v3_audio_round},
         speech_training::SpeechOptimizer,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     // Derived from the actual 856b313 source inputs, not a claim that this
     // synthetic checkpoint was created by the historical binary.
     const OLD_V3: &str = "bdc32a47c21314bf9af76fda6202a322afd302482bd863c182bc097a234c1d29";
@@ -337,11 +331,17 @@ fn v3_checkpoint_with_856_implementation_is_rejected_without_overwrite() {
     let model = root.path().join("model");
     let state = root.path().join("state");
     let stop = AtomicBool::new(false);
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let data = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
-    let protocol = AudioProtocol::for_v3(&model, &data, Cpu::name(&device), &stop).unwrap();
+    let protocol = AudioProtocol::for_v3(
+        &model,
+        &data,
+        omni_rsi::speech_training::backend_name(&device),
+        &stop,
+    )
+    .unwrap();
     assert_ne!(protocol.implementation_hash, OLD_V3);
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     let checkpoint = AudioCheckpoint::new(protocol, AudioProgress::default(), &optimizer).unwrap();
     let mut value = serde_json::to_value(checkpoint).unwrap();
     value["protocol"]["implementation_hash"] = OLD_V3.into();
@@ -362,7 +362,7 @@ fn v3_checkpoint_with_856_implementation_is_rejected_without_overwrite() {
         max_updates: 1,
         resume: true,
     };
-    let error = train_v3_audio_round::<Cpu>(&options, &device, &stop)
+    let error = train_v3_audio_round(&options, &device, &stop)
         .err()
         .unwrap();
     assert!(error.contains("implementation changed"), "{error}");
@@ -373,17 +373,12 @@ fn v3_checkpoint_with_856_implementation_is_rejected_without_overwrite() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_checkpoint_resumes_optimizer_and_rejects_changed_frames_in_separate_state() {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         speech_audio_checkpoint::{AudioCheckpoint, AudioProgress, AudioProtocol},
         speech_audio_round::{AudioRoundOptions, train_v3_audio_round},
         speech_training::SpeechOptimizer,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
-    fn update(optimizer: &mut SpeechOptimizer<Cpu>) {
+    fn update(optimizer: &mut SpeechOptimizer) {
         let (a, b) = optimizer.adapter().weights();
         optimizer
             .update(
@@ -399,11 +394,17 @@ fn v3_checkpoint_resumes_optimizer_and_rejects_changed_frames_in_separate_state(
     let legacy = state.join("audio-conditioned-v1");
     fs::create_dir_all(&legacy).unwrap();
     fs::write(legacy.join("marker"), b"legacy is unchanged").unwrap();
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let stop = AtomicBool::new(false);
     let dataset = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
-    let protocol = AudioProtocol::for_v3(&model, &dataset, Cpu::name(&device), &stop).unwrap();
-    let mut optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let protocol = AudioProtocol::for_v3(
+        &model,
+        &dataset,
+        omni_rsi::speech_training::backend_name(&device),
+        &stop,
+    )
+    .unwrap();
+    let mut optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     update(&mut optimizer);
     let progress = AudioProgress {
         epoch: 0,
@@ -418,7 +419,7 @@ fn v3_checkpoint_resumes_optimizer_and_rejects_changed_frames_in_separate_state(
         .unwrap()
         .unwrap();
     assert_eq!(loaded.progress(), &progress);
-    let mut resumed = loaded.restore::<Cpu>(&device).unwrap();
+    let mut resumed = loaded.restore(&device).unwrap();
     assert_eq!(resumed.export().unwrap(), optimizer.export().unwrap());
     update(&mut resumed);
     update(&mut optimizer);
@@ -429,8 +430,13 @@ fn v3_checkpoint_resumes_optimizer_and_rejects_changed_frames_in_separate_state(
     manifest["records"][0]["speech_target"]["frames"][0][0] = 5.into();
     write_json(&train, &manifest);
     let changed_data = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
-    let changed_protocol =
-        AudioProtocol::for_v3(&model, &changed_data, Cpu::name(&device), &stop).unwrap();
+    let changed_protocol = AudioProtocol::for_v3(
+        &model,
+        &changed_data,
+        omni_rsi::speech_training::backend_name(&device),
+        &stop,
+    )
+    .unwrap();
     assert!(
         AudioCheckpoint::load(&v3_state, &changed_protocol)
             .err()
@@ -445,7 +451,7 @@ fn v3_checkpoint_resumes_optimizer_and_rejects_changed_frames_in_separate_state(
         max_updates: 1,
         resume: true,
     };
-    let error = train_v3_audio_round::<Cpu>(&options, &device, &stop)
+    let error = train_v3_audio_round(&options, &device, &stop)
         .err()
         .unwrap();
     assert!(error.contains("unverified"), "{error}");
@@ -469,9 +475,7 @@ fn v3_loading_fails_closed_when_safe_directory_handles_are_unsupported() {
 #[cfg(all(not(unix), feature = "cpu"))]
 #[test]
 fn v3_registration_and_comparison_fail_closed_without_cooperative_leases() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, evaluate_v3_with, preregister_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let registration = root.path().join("registration");
@@ -486,13 +490,16 @@ fn v3_registration_and_comparison_fail_closed_without_cooperative_leases() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let error = preregister_v3::<Cpu>(&options, &Default::default(), &stop)
+    let error = preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop)
         .err()
         .unwrap();
     assert!(error.contains("not supported"), "{error}");
-    let error = evaluate_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
-        panic!("unsupported platform reached inference")
-    })
+    let error = evaluate_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| panic!("unsupported platform reached inference"),
+    )
     .err()
     .unwrap();
     assert!(error.contains("not supported"), "{error}");
@@ -503,9 +510,7 @@ fn v3_registration_and_comparison_fail_closed_without_cooperative_leases() {
 #[cfg(all(not(unix), feature = "cpu"))]
 #[test]
 fn v3_training_fails_closed_without_cooperative_leases() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::speech_audio_round::{AudioRoundOptions, train_v3_audio_round};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let options = AudioRoundOptions {
@@ -516,9 +521,13 @@ fn v3_training_fails_closed_without_cooperative_leases() {
         max_updates: 1,
         resume: false,
     };
-    let error = train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-        .err()
-        .unwrap();
+    let error = train_v3_audio_round(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &AtomicBool::new(false),
+    )
+    .err()
+    .unwrap();
     assert!(error.contains("not supported"), "{error}");
     assert!(!state.join("number-audio-v3/audio-conditioned-v1").exists());
 }
@@ -526,12 +535,10 @@ fn v3_training_fails_closed_without_cooperative_leases() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_and_legacy_trainers_share_the_parent_training_lease() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         lease::Lease,
         speech_audio_round::{AudioRoundOptions, train_v3_audio_round},
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -546,9 +553,13 @@ fn v3_and_legacy_trainers_share_the_parent_training_lease() {
         max_updates: 1,
         resume: false,
     };
-    let error = train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-        .err()
-        .unwrap();
+    let error = train_v3_audio_round(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &AtomicBool::new(false),
+    )
+    .err()
+    .unwrap();
     assert!(
         error.contains("another audio trainer owns this state"),
         "{error}"
@@ -567,15 +578,10 @@ fn evaluation_fixture_with_signed_zero(signed_zero: bool) -> tempfile::TempDir {
 
 #[cfg(all(unix, feature = "cpu"))]
 fn evaluation_fixture_with_options(signed_zero: bool, fractional_cer: bool) -> tempfile::TempDir {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         speech_audio_checkpoint::{AudioCheckpoint, AudioProgress, AudioProtocol},
         speech_training::SpeechOptimizer,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = fixture();
     let path = root.path();
     let model = path.join("model");
@@ -665,10 +671,16 @@ fn evaluation_fixture_with_options(signed_zero: bool, fractional_cer: bool) -> t
         &json!({"version":1,"criterion":"no_degradation","groups":groups}),
     );
     let stop = AtomicBool::new(false);
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let data = NumberAudioV3::load(path, &model, &stop).unwrap();
-    let protocol = AudioProtocol::for_v3(&model, &data, Cpu::name(&device), &stop).unwrap();
-    let mut optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let protocol = AudioProtocol::for_v3(
+        &model,
+        &data,
+        omni_rsi::speech_training::backend_name(&device),
+        &stop,
+    )
+    .unwrap();
+    let mut optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     let (a, b) = optimizer.adapter().weights();
     optimizer
         .update(
@@ -711,7 +723,6 @@ fn fake_r2t2(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_mock_speech_tracks_swapped_audio_and_preserves_raw_output() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         number_v3_evaluation::{
             DecodedSpeech, DecodedText, TextEnd, V3AsrMode, V3Options, evaluate_v3_voice_with,
@@ -719,7 +730,6 @@ fn v3_mock_speech_tracks_swapped_audio_and_preserves_raw_output() {
         },
         speech_asr::AsrEvent,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -748,8 +758,8 @@ fn v3_mock_speech_tracks_swapped_audio_and_preserves_raw_output() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3_with_asr::<Cpu>(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3_with_asr(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
     let policy: Value =
         serde_json::from_slice(&fs::read(registration.join("v3-evaluation-policy.json")).unwrap())
             .unwrap();
@@ -774,7 +784,7 @@ fn v3_mock_speech_tracks_swapped_audio_and_preserves_raw_output() {
         "omni-r2t2-native-cpu-f32-exact-tuning-v1"
     );
     assert!(
-        evaluate_v3_voice_with::<Cpu>(
+        evaluate_v3_voice_with(
             &options,
             &voice_dir,
             &device,
@@ -786,7 +796,7 @@ fn v3_mock_speech_tracks_swapped_audio_and_preserves_raw_output() {
         .is_err()
     );
     assert!(!voice_dir.exists());
-    let report = evaluate_v3_voice_with::<Cpu>(
+    let report = evaluate_v3_voice_with(
         &options,
         &voice_dir,
         &device,
@@ -866,7 +876,6 @@ fn v3_mock_speech_tracks_swapped_audio_and_preserves_raw_output() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_speech_marks_abnormal_end_and_invalid_silent_output() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         number_v3_evaluation::{
             DecodedSpeech, DecodedText, TextEnd, V3AsrMode, V3Options, evaluate_v3_voice_with,
@@ -874,7 +883,6 @@ fn v3_speech_marks_abnormal_end_and_invalid_silent_output() {
         },
         speech_asr::AsrEvent,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let (r2t2, binary) = fake_r2t2(root.path());
     let model = root.path().join("model");
@@ -892,9 +900,9 @@ fn v3_speech_marks_abnormal_end_and_invalid_silent_output() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3_with_asr::<Cpu>(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
-    let report = evaluate_v3_voice_with::<Cpu>(
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3_with_asr(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
+    let report = evaluate_v3_voice_with(
         &options,
         &voice_dir,
         &device,
@@ -962,7 +970,7 @@ fn v3_speech_marks_abnormal_end_and_invalid_silent_output() {
         output: &second_output,
         ..options
     };
-    let report = evaluate_v3_voice_with::<Cpu>(
+    let report = evaluate_v3_voice_with(
         &second,
         &second_dir,
         &device,
@@ -995,7 +1003,6 @@ fn v3_speech_marks_abnormal_end_and_invalid_silent_output() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_speech_rejects_r2t2_change_during_transcription_and_keeps_output_reserved() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         number_v3_evaluation::{
             DecodedSpeech, DecodedText, TextEnd, V3AsrMode, V3Options, evaluate_v3_voice_with,
@@ -1003,7 +1010,6 @@ fn v3_speech_rejects_r2t2_change_during_transcription_and_keeps_output_reserved(
         },
         speech_asr::AsrEvent,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let (r2t2, binary) = fake_r2t2(root.path());
     let model = root.path().join("model");
@@ -1021,9 +1027,9 @@ fn v3_speech_rejects_r2t2_change_during_transcription_and_keeps_output_reserved(
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3_with_asr::<Cpu>(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
-    let result = evaluate_v3_voice_with::<Cpu>(
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3_with_asr(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
+    let result = evaluate_v3_voice_with(
         &options,
         &voice_dir,
         &device,
@@ -1057,7 +1063,7 @@ fn v3_speech_rejects_r2t2_change_during_transcription_and_keeps_output_reserved(
     let old_artifact = fs::read(voice_dir.join("000000.wav")).unwrap();
     fs::write(&binary, b"synthetic executable").unwrap();
     assert!(
-        evaluate_v3_voice_with::<Cpu>(
+        evaluate_v3_voice_with(
             &options,
             &voice_dir,
             &device,
@@ -1078,7 +1084,6 @@ fn v3_speech_rejects_r2t2_change_during_transcription_and_keeps_output_reserved(
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_speech_rejects_audio_modified_during_transcription() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         number_v3_evaluation::{
             DecodedSpeech, DecodedText, TextEnd, V3AsrMode, V3Options, evaluate_v3_voice_with,
@@ -1086,7 +1091,6 @@ fn v3_speech_rejects_audio_modified_during_transcription() {
         },
         speech_asr::AsrEvent,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let (r2t2, binary) = fake_r2t2(root.path());
     let model = root.path().join("model");
@@ -1104,9 +1108,9 @@ fn v3_speech_rejects_audio_modified_during_transcription() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3_with_asr::<Cpu>(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
-    let result = evaluate_v3_voice_with::<Cpu>(
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3_with_asr(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
+    let result = evaluate_v3_voice_with(
         &options,
         &voice_dir,
         &device,
@@ -1141,13 +1145,11 @@ fn v3_speech_rejects_audio_modified_during_transcription() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_cancelled_speech_leaves_no_report_and_does_not_reuse_directory() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedSpeech, DecodedText, TextEnd, V3AsrMode, V3Options, evaluate_v3_voice_with,
         preregister_v3_with_asr,
     };
     use std::sync::atomic::Ordering;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let (r2t2, binary) = fake_r2t2(root.path());
     let model = root.path().join("model");
@@ -1165,9 +1167,9 @@ fn v3_cancelled_speech_leaves_no_report_and_does_not_reuse_directory() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3_with_asr::<Cpu>(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
-    let result = evaluate_v3_voice_with::<Cpu>(
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3_with_asr(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
+    let result = evaluate_v3_voice_with(
         &options,
         &voice_dir,
         &device,
@@ -1195,7 +1197,7 @@ fn v3_cancelled_speech_leaves_no_report_and_does_not_reuse_directory() {
     assert!(voice_dir.is_dir());
     stop.store(false, Ordering::Release);
     assert!(
-        evaluate_v3_voice_with::<Cpu>(
+        evaluate_v3_voice_with(
             &options,
             &voice_dir,
             &device,
@@ -1211,12 +1213,10 @@ fn v3_cancelled_speech_leaves_no_report_and_does_not_reuse_directory() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_oversized_speech_is_rejected_before_asr_or_report() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedSpeech, DecodedText, TextEnd, V3AsrMode, V3Options, evaluate_v3_voice_with,
         preregister_v3_with_asr,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let (r2t2, binary) = fake_r2t2(root.path());
     let model = root.path().join("model");
@@ -1234,9 +1234,9 @@ fn v3_oversized_speech_is_rejected_before_asr_or_report() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3_with_asr::<Cpu>(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
-    let result = evaluate_v3_voice_with::<Cpu>(
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3_with_asr(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
+    let result = evaluate_v3_voice_with(
         &options,
         &voice_dir,
         &device,
@@ -1267,11 +1267,9 @@ fn v3_oversized_speech_is_rejected_before_asr_or_report() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_registered_mock_requires_checkpoint_and_cannot_overwrite_report() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1287,11 +1285,11 @@ fn v3_registered_mock_requires_checkpoint_and_cannot_overwrite_report() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3(&options, &device, &stop).unwrap();
     let protocol_before = fs::read(registration.join("protocol.json")).unwrap();
     let policy_before = fs::read(registration.join("v3-evaluation-policy.json")).unwrap();
-    assert!(preregister_v3::<Cpu>(&options, &device, &stop).is_err());
+    assert!(preregister_v3(&options, &device, &stop).is_err());
     assert_eq!(
         fs::read(registration.join("protocol.json")).unwrap(),
         protocol_before
@@ -1300,7 +1298,7 @@ fn v3_registered_mock_requires_checkpoint_and_cannot_overwrite_report() {
         fs::read(registration.join("v3-evaluation-policy.json")).unwrap(),
         policy_before
     );
-    let report = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, samples| {
+    let report = evaluate_v3_with(&options, &device, &stop, |_, _, samples| {
         Ok(DecodedText {
             text: if samples.iter().all(|x| *x == 0.0) {
                 "零"
@@ -1318,7 +1316,7 @@ fn v3_registered_mock_requires_checkpoint_and_cannot_overwrite_report() {
     assert_eq!(report["output_speech_r2t2_cer"], "not_run");
     let bytes = fs::read(&output).unwrap();
     assert!(
-        evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| panic!(
+        evaluate_v3_with(&options, &device, &stop, |_, _, _| panic!(
             "existing report reached inference"
         ))
         .is_err()
@@ -1329,11 +1327,9 @@ fn v3_registered_mock_requires_checkpoint_and_cannot_overwrite_report() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_comparison_routes_each_frozen_audio_and_scores_its_answer() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1349,10 +1345,10 @@ fn v3_comparison_routes_each_frozen_audio_and_scores_its_answer() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3(&options, &device, &stop).unwrap();
     let mut calls = 0;
-    let report = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, instruction, samples| {
+    let report = evaluate_v3_with(&options, &device, &stop, |_, instruction, samples| {
         assert_eq!(instruction, "把听到的数字加一，用中文回答。");
         calls += 1;
         let text = if samples.iter().all(|value| *value == 0.0) {
@@ -1385,11 +1381,9 @@ fn v3_comparison_routes_each_frozen_audio_and_scores_its_answer() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_recheck_rejects_stop_token_outside_the_frozen_policy() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1405,10 +1399,10 @@ fn v3_recheck_rejects_stop_token_outside_the_frozen_policy() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3(&options, &device, &stop).unwrap();
 
-    let bad = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| {
+    let bad = evaluate_v3_with(&options, &device, &stop, |_, _, _| {
         Ok(DecodedText {
             text: "不确定".into(),
             end: TextEnd::Stop(99),
@@ -1417,7 +1411,7 @@ fn v3_recheck_rejects_stop_token_outside_the_frozen_policy() {
     assert!(bad.is_err());
     assert!(!output.exists());
 
-    let report = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| {
+    let report = evaluate_v3_with(&options, &device, &stop, |_, _, _| {
         Ok(DecodedText {
             text: "不确定".into(),
             end: TextEnd::Stop(7),
@@ -1442,7 +1436,7 @@ fn v3_recheck_rejects_stop_token_outside_the_frozen_policy() {
         ..options
     };
     let mut observation_index = 0;
-    let regressed = evaluate_v3_with::<Cpu>(&second_options, &device, &stop, |_, _, _| {
+    let regressed = evaluate_v3_with(&second_options, &device, &stop, |_, _, _| {
         let candidate_swapped = observation_index % 6 == 4;
         observation_index += 1;
         Ok(DecodedText {
@@ -1473,11 +1467,9 @@ fn v3_recheck_rejects_stop_token_outside_the_frozen_policy() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_report_pcm_identity_matches_frozen_signed_zero_audio() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture_with_signed_zero(true);
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1493,12 +1485,12 @@ fn v3_report_pcm_identity_matches_frozen_signed_zero_audio() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3(&options, &device, &stop).unwrap();
     let protocol: Value =
         serde_json::from_slice(&fs::read(registration.join("protocol.json")).unwrap()).unwrap();
     let mut saw_signed_zero = false;
-    let report = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, samples| {
+    let report = evaluate_v3_with(&options, &device, &stop, |_, _, samples| {
         saw_signed_zero |= samples[0].is_sign_negative();
         Ok(DecodedText {
             text: "不知道".into(),
@@ -1521,12 +1513,10 @@ fn v3_report_pcm_identity_matches_frozen_signed_zero_audio() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_rejects_changed_inputs_and_cancellation_without_writing_report() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
     use std::sync::atomic::Ordering;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1542,8 +1532,8 @@ fn v3_rejects_changed_inputs_and_cancellation_without_writing_report() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3(&options, &device, &stop).unwrap();
     let pointer: Value = serde_json::from_slice(
         &fs::read(state.join("number-audio-v3/audio-conditioned-v1/latest.json")).unwrap(),
     )
@@ -1580,7 +1570,7 @@ fn v3_rejects_changed_inputs_and_cancellation_without_writing_report() {
             value
         };
         fs::write(&path, changed).unwrap();
-        let result = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| {
+        let result = evaluate_v3_with(&options, &device, &stop, |_, _, _| {
             panic!("changed input reached inference")
         });
         assert!(result.is_err(), "{}", path.display());
@@ -1588,7 +1578,7 @@ fn v3_rejects_changed_inputs_and_cancellation_without_writing_report() {
         fs::write(path, before).unwrap();
     }
     let mut calls = 0;
-    let result = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| {
+    let result = evaluate_v3_with(&options, &device, &stop, |_, _, _| {
         calls += 1;
         stop.store(true, Ordering::Release);
         Ok(DecodedText {
@@ -1604,11 +1594,9 @@ fn v3_rejects_changed_inputs_and_cancellation_without_writing_report() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_concurrent_report_creation_is_never_overwritten() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1624,18 +1612,23 @@ fn v3_concurrent_report_creation_is_never_overwritten() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let mut first = true;
-    let result = evaluate_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
-        if first {
-            fs::write(&output, b"external report").unwrap();
-            first = false;
-        }
-        Ok(DecodedText {
-            text: "不知道".into(),
-            end: TextEnd::Stop(7),
-        })
-    });
+    let result = evaluate_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            if first {
+                fs::write(&output, b"external report").unwrap();
+                first = false;
+            }
+            Ok(DecodedText {
+                text: "不知道".into(),
+                end: TextEnd::Stop(7),
+            })
+        },
+    );
     assert!(result.is_err());
     assert_eq!(fs::read(output).unwrap(), b"external report");
 }
@@ -1643,9 +1636,7 @@ fn v3_concurrent_report_creation_is_never_overwritten() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn incomplete_v3_policy_cannot_be_used_or_silently_replaced() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, evaluate_v3_with, preregister_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1661,16 +1652,19 @@ fn incomplete_v3_policy_cannot_be_used_or_silently_replaced() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let protocol = fs::read(registration.join("protocol.json")).unwrap();
     fs::remove_file(registration.join("v3-evaluation-policy.json")).unwrap();
     assert!(
-        evaluate_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| panic!(
-            "incomplete registration reached inference"
-        ))
+        evaluate_v3_with(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &stop,
+            |_, _, _| panic!("incomplete registration reached inference")
+        )
         .is_err()
     );
-    assert!(preregister_v3::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err());
     assert_eq!(
         fs::read(registration.join("protocol.json")).unwrap(),
         protocol
@@ -1681,12 +1675,10 @@ fn incomplete_v3_policy_cannot_be_used_or_silently_replaced() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn published_report_is_retained_when_parent_directory_sync_fails() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
     use std::os::unix::fs::PermissionsExt;
-    type Cpu = Autodiff<NdArray<f32>>;
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("permission-based directory sync test requires a non-root user");
         return;
@@ -1708,10 +1700,10 @@ fn published_report_is_retained_when_parent_directory_sync_fails() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3(&options, &device, &stop).unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o300)).unwrap();
-    let result = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| {
+    let result = evaluate_v3_with(&options, &device, &stop, |_, _, _| {
         Ok(DecodedText {
             text: "不知道".into(),
             end: TextEnd::Stop(7),
@@ -1727,7 +1719,7 @@ fn published_report_is_retained_when_parent_directory_sync_fails() {
     assert_eq!(report["candidate_eligible"], false);
     let original = fs::read(&output).unwrap();
     assert!(
-        evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| panic!(
+        evaluate_v3_with(&options, &device, &stop, |_, _, _| panic!(
             "report was overwritten"
         ))
         .is_err()
@@ -1738,12 +1730,10 @@ fn published_report_is_retained_when_parent_directory_sync_fails() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_evaluation_and_registration_respect_nested_training_lease() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         lease::Lease,
         number_v3_evaluation::{V3Options, evaluate_v3_with, preregister_v3},
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1760,15 +1750,15 @@ fn v3_evaluation_and_registration_respect_nested_training_lease() {
     };
     let lock = state.join("number-audio-v3/audio-training.lock");
     let stop = AtomicBool::new(false);
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let held = Lease::try_acquire(&lock).unwrap().unwrap();
-    assert!(preregister_v3::<Cpu>(&options, &device, &stop).is_err());
+    assert!(preregister_v3(&options, &device, &stop).is_err());
     assert!(!registration.exists());
     drop(held);
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    preregister_v3(&options, &device, &stop).unwrap();
     let _held = Lease::try_acquire(&lock).unwrap().unwrap();
     assert!(
-        evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| {
+        evaluate_v3_with(&options, &device, &stop, |_, _, _| {
             panic!("nested training lease reached inference")
         })
         .is_err()
@@ -1779,12 +1769,10 @@ fn v3_evaluation_and_registration_respect_nested_training_lease() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_registration_respects_the_shared_foreground_lock() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         lease::Lease,
         number_v3_evaluation::{V3Options, preregister_v3},
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1802,18 +1790,23 @@ fn v3_registration_respects_the_shared_foreground_lock() {
         r2t2: None,
         breeze: None,
     };
-    assert!(preregister_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false)).is_err());
+    assert!(
+        preregister_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
     assert!(!registration.exists());
 }
 
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_registered_local_tool_identities_are_rechecked_but_not_executed() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1846,25 +1839,33 @@ fn v3_registered_local_tool_identities_are_rechecked_but_not_executed() {
         breeze: Some((&breeze, &tts_binary)),
     };
     let stop = AtomicBool::new(false);
-    preregister_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     for path in [r2t2.join("config.json"), breeze.join("model.safetensors")] {
         let before = fs::read(&path).unwrap();
         fs::write(&path, b"changed").unwrap();
         assert!(
-            evaluate_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| panic!(
-                "changed tool reached inference"
-            ))
+            evaluate_v3_with(
+                &options,
+                &burn::tensor::Device::flex().autodiff(),
+                &stop,
+                |_, _, _| panic!("changed tool reached inference")
+            )
             .is_err()
         );
         assert!(!output.exists());
         fs::write(path, before).unwrap();
     }
-    let report = evaluate_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
-        Ok(DecodedText {
-            text: "不知道".into(),
-            end: TextEnd::Stop(7),
-        })
-    })
+    let report = evaluate_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            Ok(DecodedText {
+                text: "不知道".into(),
+                end: TextEnd::Stop(7),
+            })
+        },
+    )
     .unwrap();
     assert_eq!(report["output_speech_r2t2_cer"], "not_run");
     assert_eq!(report["candidate_eligible"], false);
@@ -1874,10 +1875,8 @@ fn v3_registered_local_tool_identities_are_rechecked_but_not_executed() {
 #[test]
 #[ignore = "requires an explicit local model, matching trained v3 state and development data"]
 fn v3_real_registered_development_with_local_weights() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, evaluate_v3, preregister_v3};
     use std::path::PathBuf;
-    type Cpu = Autodiff<NdArray<f32>>;
     let model = PathBuf::from(std::env::var_os("LFM3_MODEL").expect("LFM3_MODEL"));
     let data = PathBuf::from(std::env::var_os("LFM3_NUMBER_V3_DATA").expect("LFM3_NUMBER_V3_DATA"));
     let state =
@@ -1895,8 +1894,8 @@ fn v3_real_registered_development_with_local_weights() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let report = evaluate_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let report = evaluate_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     assert_eq!(report["execution"], "local_rust_burn_unverified");
     assert_eq!(report["candidate_eligible"], false);
     assert_eq!(report["status"], "insufficient_evidence");
@@ -1906,11 +1905,9 @@ fn v3_real_registered_development_with_local_weights() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_rechecks_inputs_after_inference_before_writing_report() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1926,10 +1923,10 @@ fn v3_rechecks_inputs_after_inference_before_writing_report() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3::<Cpu>(&options, &device, &stop).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3(&options, &device, &stop).unwrap();
     let mut changed = false;
-    let result = evaluate_v3_with::<Cpu>(&options, &device, &stop, |_, _, _| {
+    let result = evaluate_v3_with(&options, &device, &stop, |_, _, _| {
         if !changed {
             wav(&root.path().join("dev-media/dev-a.wav"), 16_000, 4000);
             changed = true;
@@ -1946,11 +1943,9 @@ fn v3_rechecks_inputs_after_inference_before_writing_report() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_unfinished_answers_and_silence_use_existing_scoring_rules() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -1966,18 +1961,23 @@ fn v3_unfinished_answers_and_silence_use_existing_scoring_rules() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let report = evaluate_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, samples| {
-        Ok(DecodedText {
-            text: if samples.iter().all(|v| *v == 0.0) {
-                "我听到的是0，加一就是1。"
-            } else {
-                "十三"
-            }
-            .into(),
-            end: TextEnd::Limit,
-        })
-    })
+    preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let report = evaluate_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, samples| {
+            Ok(DecodedText {
+                text: if samples.iter().all(|v| *v == 0.0) {
+                    "我听到的是0，加一就是1。"
+                } else {
+                    "十三"
+                }
+                .into(),
+                end: TextEnd::Limit,
+            })
+        },
+    )
     .unwrap();
     assert_eq!(report["baseline"]["original_correct"], 0);
     assert_eq!(report["candidate"]["swapped_correct"], 0);
@@ -1989,12 +1989,10 @@ fn v3_unfinished_answers_and_silence_use_existing_scoring_rules() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_registration_and_mock_run_do_not_open_holdout_files() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_v3_with, preregister_v3,
     };
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let private = root.path().join("holdout");
     fs::create_dir(&private).unwrap();
@@ -2017,13 +2015,18 @@ fn v3_registration_and_mock_run_do_not_open_holdout_files() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let report = evaluate_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
-        Ok(DecodedText {
-            text: "不知道".into(),
-            end: TextEnd::Stop(7),
-        })
-    })
+    preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let report = evaluate_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            Ok(DecodedText {
+                text: "不知道".into(),
+                end: TextEnd::Stop(7),
+            })
+        },
+    )
     .unwrap();
     assert_eq!(report["candidate_eligible"], false);
 }
@@ -2031,7 +2034,6 @@ fn v3_registration_and_mock_run_do_not_open_holdout_files() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         number_regression::Arm,
         number_v3_evaluation::{
@@ -2040,7 +2042,6 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
         },
     };
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let private = root.path().join("holdout");
     fs::create_dir(&private).unwrap();
@@ -2068,9 +2069,12 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let report =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |arm, id, prompt| {
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let report = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |arm, id, prompt| {
             assert_eq!(id, "one");
             assert_eq!(prompt, "计算一加一。");
             Ok(DecodedText {
@@ -2081,20 +2085,21 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
                     TextEnd::Limit
                 },
             })
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!(report["result"]["execution"], "injected_unverified");
     assert_eq!(report["result"]["correct_delta"], -1);
     assert_eq!(report["candidate_eligible"], false);
     let published = fs::read(&output).unwrap();
     assert_eq!(
-        recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap(),
+        recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap(),
         report
     );
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(
+        evaluate_chinese_v3_with(
             &options,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &stop,
             |_, _, _| unreachable!()
         )
@@ -2107,22 +2112,26 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
         1,
     );
     fs::write(&output, duplicate).unwrap();
-    assert!(recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err());
     fs::write(&output, published).unwrap();
     let next_output = root.path().join("next.json");
     let next = V3Options {
         output: &next_output,
         ..options
     };
-    let cancelled =
-        evaluate_chinese_v3_with::<Cpu>(&next, &Default::default(), &stop, |_, _, _| {
+    let cancelled = evaluate_chinese_v3_with(
+        &next,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             stop.store(true, std::sync::atomic::Ordering::Release);
             Ok(DecodedText {
                 text: "二".into(),
                 end: TextEnd::Cancelled,
             })
-        })
-        .unwrap_err();
+        },
+    )
+    .unwrap_err();
     let diagnostic: Value = serde_json::from_str(&cancelled).unwrap();
     assert_eq!(diagnostic["status"], "insufficient_evidence");
     assert_eq!(diagnostic["detail"]["outcome"], "cancelled_unverified");
@@ -2138,9 +2147,9 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
     let policy = fs::read(&policy_path).unwrap();
     fs::write(&policy_path, b"{\"version\":1,\"version\":1}").unwrap();
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(
+        evaluate_chinese_v3_with(
             &next,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &stop,
             |_, _, _| unreachable!()
         )
@@ -2153,9 +2162,9 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
     changed_plan.push(b' ');
     fs::write(&plan_path, changed_plan).unwrap();
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(
+        evaluate_chinese_v3_with(
             &next,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &stop,
             |_, _, _| unreachable!()
         )
@@ -2163,22 +2172,27 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
     );
     fs::write(&plan_path, plan).unwrap();
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(&next, &Default::default(), &stop, |_, _, _| {
-            write_json(&manifest_path, &json!({"changed":true}));
-            Ok(DecodedText {
-                text: "二".into(),
-                end: TextEnd::Stop(7),
-            })
-        })
+        evaluate_chinese_v3_with(
+            &next,
+            &burn::tensor::Device::flex().autodiff(),
+            &stop,
+            |_, _, _| {
+                write_json(&manifest_path, &json!({"changed":true}));
+                Ok(DecodedText {
+                    text: "二".into(),
+                    end: TextEnd::Stop(7),
+                })
+            }
+        )
         .is_err()
     );
     assert!(!next_output.exists());
     write_json(&manifest_path, &manifest);
     write_json(&manifest_path, &json!({"changed":true}));
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(
+        evaluate_chinese_v3_with(
             &next,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &stop,
             |_, _, _| unreachable!()
         )
@@ -2190,12 +2204,10 @@ fn chinese_registered_mock_run_is_bounded_rechecked_and_never_opens_holdout() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chinese_registration_refuses_old_state_and_linked_paths() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         V3Options, evaluate_chinese_v3_with, preregister_chinese_v3, preregister_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     let manifest_path = root.path().join("regression-inputs/chinese.json");
     write_json(
@@ -2218,18 +2230,20 @@ fn chinese_registration_refuses_old_state_and_linked_paths() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let protocol = fs::read(registration.join("protocol.json")).unwrap();
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(
+        evaluate_chinese_v3_with(
             &options,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &stop,
             |_, _, _| unreachable!()
         )
         .is_err()
     );
-    assert!(preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(
+        preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err()
+    );
     assert!(!registration.join("chinese-regression-policy.json").exists());
     assert_eq!(
         fs::read(registration.join("protocol.json")).unwrap(),
@@ -2244,9 +2258,9 @@ fn chinese_registration_refuses_old_state_and_linked_paths() {
         output: &linked_output,
         ..options
     };
-    let error = evaluate_chinese_v3_with::<Cpu>(
+    let error = evaluate_chinese_v3_with(
         &linked,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &stop,
         |_, _, _| unreachable!(),
     )
@@ -2257,9 +2271,9 @@ fn chinese_registration_refuses_old_state_and_linked_paths() {
         output: &traversing,
         ..options
     };
-    let error = evaluate_chinese_v3_with::<Cpu>(
+    let error = evaluate_chinese_v3_with(
         &traversing,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &stop,
         |_, _, _| unreachable!(),
     )
@@ -2274,22 +2288,34 @@ fn chinese_registration_refuses_old_state_and_linked_paths() {
         registration: &fresh,
         ..options
     };
-    assert!(preregister_chinese_v3::<Cpu>(&linked_manifest, &Default::default(), &stop).is_err());
+    assert!(
+        preregister_chinese_v3(
+            &linked_manifest,
+            &burn::tensor::Device::flex().autodiff(),
+            &stop
+        )
+        .is_err()
+    );
     assert!(!fresh.exists());
     fs::remove_file(&manifest_path).unwrap();
     fs::hard_link(&target, &manifest_path).unwrap();
-    assert!(preregister_chinese_v3::<Cpu>(&linked_manifest, &Default::default(), &stop).is_err());
+    assert!(
+        preregister_chinese_v3(
+            &linked_manifest,
+            &burn::tensor::Device::flex().autodiff(),
+            &stop
+        )
+        .is_err()
+    );
     assert!(!fresh.exists());
 }
 
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chinese_rejects_duplicate_fields_inside_the_frozen_protocol() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture();
     write_json(
         &root.path().join("regression-inputs/chinese.json"),
@@ -2313,7 +2339,7 @@ fn chinese_rejects_duplicate_fields_inside_the_frozen_protocol() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let path = registration.join("protocol.json");
     let original = fs::read_to_string(&path).unwrap();
     let field = "\"rule\": \"number-plus-one-v1\"";
@@ -2323,26 +2349,34 @@ fn chinese_rejects_duplicate_fields_inside_the_frozen_protocol() {
         original.replacen(field, &format!("{field},\n{field}"), 1),
     )
     .unwrap();
-    let result =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    let result = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             Ok(DecodedText {
                 text: "二".into(),
                 end: TextEnd::Stop(7),
             })
-        });
+        },
+    );
     assert!(
         result.is_err(),
         "duplicate protocol fields must fail closed"
     );
     assert!(!output.exists());
     fs::write(&path, format!("{original} ")).unwrap();
-    let result =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    let result = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             Ok(DecodedText {
                 text: "二".into(),
                 end: TextEnd::Stop(7),
             })
-        });
+        },
+    );
     assert!(result.is_err(), "changed protocol bytes must fail closed");
     assert!(!output.exists());
 }
@@ -2364,13 +2398,11 @@ fn review_chinese_fixture() -> tempfile::TempDir {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chosen_root_ancestor_alias_works_for_chinese_register_run_and_recheck() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
         recheck_chinese_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let aliases = tempfile::tempdir().unwrap();
     let alias = aliases.path().join("synthetic-parent-alias");
@@ -2390,18 +2422,22 @@ fn chosen_root_ancestor_alias_works_for_chinese_register_run_and_recheck() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let report =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let report = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             Ok(DecodedText {
                 text: "11".into(),
                 end: TextEnd::Stop(7),
             })
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!(report["candidate_eligible"], false);
     assert_eq!(
-        recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap(),
+        recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap(),
         report
     );
 }
@@ -2409,13 +2445,11 @@ fn chosen_root_ancestor_alias_works_for_chinese_register_run_and_recheck() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chosen_ancestor_alias_does_not_allow_internal_links_or_final_report_link() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
         recheck_chinese_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let aliases = tempfile::tempdir().unwrap();
     let alias = aliases.path().join("synthetic-parent-alias");
@@ -2439,15 +2473,20 @@ fn chosen_ancestor_alias_does_not_allow_internal_links_or_final_report_link() {
     let saved_plan = root.path().join("synthetic-saved-plan.json");
     fs::rename(&plan, &saved_plan).unwrap();
     symlink(&saved_plan, &plan).unwrap();
-    assert!(preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(
+        preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err()
+    );
     assert!(!registration.exists());
     fs::remove_file(&plan).unwrap();
     fs::rename(&saved_plan, &plan).unwrap();
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
 
     let mut changed = false;
-    let result =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    let result = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             if !changed {
                 fs::rename(&plan, &saved_plan).unwrap();
                 symlink(&saved_plan, &plan).unwrap();
@@ -2457,39 +2496,43 @@ fn chosen_ancestor_alias_does_not_allow_internal_links_or_final_report_link() {
                 text: "11".into(),
                 end: TextEnd::Stop(7),
             })
-        });
+        },
+    );
     assert!(result.unwrap_err().contains("postcheck"));
     assert!(!output.exists());
     fs::remove_file(&plan).unwrap();
     fs::rename(&saved_plan, &plan).unwrap();
-    evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
-        Ok(DecodedText {
-            text: "11".into(),
-            end: TextEnd::Stop(7),
-        })
-    })
+    evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            Ok(DecodedText {
+                text: "11".into(),
+                end: TextEnd::Stop(7),
+            })
+        },
+    )
     .unwrap();
 
     let report = root.path().join("report.json");
     let saved_report = root.path().join("synthetic-saved-report.json");
     fs::rename(&report, &saved_report).unwrap();
     symlink(&saved_report, &report).unwrap();
-    assert!(recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err());
     fs::remove_file(&report).unwrap();
     fs::rename(&saved_report, &report).unwrap();
-    recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
 }
 
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chosen_data_root_cannot_hide_a_link_in_nested_registration_path() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
         recheck_chinese_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let aliases = tempfile::tempdir().unwrap();
     let alias = aliases.path().join("trusted-parent-alias");
@@ -2512,8 +2555,12 @@ fn chosen_data_root_cannot_hide_a_link_in_nested_registration_path() {
         breeze: None,
     };
     assert!(
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false),)
-            .is_err()
+        preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false),
+        )
+        .is_err()
     );
     assert!(!other_parent.join("registration").exists());
 
@@ -2523,16 +2570,16 @@ fn chosen_data_root_cannot_hide_a_link_in_nested_registration_path() {
         ..options
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&safe, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&safe, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     // Spell the same data root differently to exercise alias recognition.
     let linked_output = root.path().join("internal-link/report.json");
     let unsafe_output = V3Options {
         output: &linked_output,
         ..safe
     };
-    let error = evaluate_chinese_v3_with::<Cpu>(
+    let error = evaluate_chinese_v3_with(
         &unsafe_output,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &stop,
         |_, _, _| unreachable!(),
     )
@@ -2544,12 +2591,17 @@ fn chosen_data_root_cannot_hide_a_link_in_nested_registration_path() {
         output: &output,
         ..unsafe_output
     };
-    evaluate_chinese_v3_with::<Cpu>(&safe, &Default::default(), &stop, |_, _, _| {
-        Ok(DecodedText {
-            text: "11".into(),
-            end: TextEnd::Stop(7),
-        })
-    })
+    evaluate_chinese_v3_with(
+        &safe,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            Ok(DecodedText {
+                text: "11".into(),
+                end: TextEnd::Stop(7),
+            })
+        },
+    )
     .unwrap();
     let saved = other_parent.join("report.json");
     fs::rename(root.path().join("report.json"), &saved).unwrap();
@@ -2558,7 +2610,12 @@ fn chosen_data_root_cannot_hide_a_link_in_nested_registration_path() {
         output: &linked_output,
         ..safe
     };
-    let error = recheck_chinese_v3::<Cpu>(&unsafe_output, &Default::default(), &stop).unwrap_err();
+    let error = recheck_chinese_v3(
+        &unsafe_output,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+    )
+    .unwrap_err();
     assert!(error.contains("linked"), "{error}");
     assert_eq!(fs::read(saved).unwrap(), saved_bytes);
 }
@@ -2566,12 +2623,10 @@ fn chosen_data_root_cannot_hide_a_link_in_nested_registration_path() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chosen_ancestor_retarget_during_inference_prevents_publication() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let aliases = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
@@ -2592,10 +2647,13 @@ fn chosen_ancestor_retarget_during_inference_prevents_publication() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let mut changed = false;
-    let result =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    let result = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             if !changed {
                 fs::remove_file(&alias).unwrap();
                 symlink(other.path(), &alias).unwrap();
@@ -2605,7 +2663,8 @@ fn chosen_ancestor_retarget_during_inference_prevents_publication() {
                 text: "11".into(),
                 end: TextEnd::Stop(7),
             })
-        });
+        },
+    );
     assert!(result.unwrap_err().contains("postcheck"));
     assert!(!root.path().join("report.json").exists());
 }
@@ -2613,12 +2672,10 @@ fn chosen_ancestor_retarget_during_inference_prevents_publication() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn chosen_separate_state_alias_keeps_checkpoint_descendants_nofollow() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let state_parent = tempfile::tempdir().unwrap();
     fs::rename(root.path().join("state"), state_parent.path().join("state")).unwrap();
@@ -2639,7 +2696,7 @@ fn chosen_separate_state_alias_keeps_checkpoint_descendants_nofollow() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let checkpoints = state_parent
         .path()
         .join("state/number-audio-v3/audio-conditioned-v1/checkpoints");
@@ -2647,9 +2704,9 @@ fn chosen_separate_state_alias_keeps_checkpoint_descendants_nofollow() {
     fs::rename(&checkpoints, &saved).unwrap();
     symlink(&saved, &checkpoints).unwrap();
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(
+        evaluate_chinese_v3_with(
             &options,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &stop,
             |_, _, _| unreachable!()
         )
@@ -2672,9 +2729,7 @@ fn review_set_old_access_time(path: &Path) {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_hardlinked_other_group_before_registration() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     for name in [
         "plan",
         "chinese",
@@ -2709,9 +2764,12 @@ fn review_chinese_rejects_hardlinked_other_group_before_registration() {
             r2t2: None,
             breeze: None,
         };
-        let error =
-            preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                .unwrap_err();
+        let error = preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
         assert!(error.contains("single-link"), "{name}: {error}");
         assert!(!registration.exists());
         assert!(!output.exists());
@@ -2721,11 +2779,9 @@ fn review_chinese_rejects_hardlinked_other_group_before_registration() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_hardlinked_protocol_before_parsing() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         V3Options, evaluate_chinese_v3_with, preregister_chinese_v3, recheck_chinese_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -2741,7 +2797,7 @@ fn review_chinese_rejects_hardlinked_protocol_before_parsing() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let private = root.path().join("synthetic-private.json");
     fs::write(&private, b"not-json-synthetic-private").unwrap();
     let control = root.path().join("synthetic-atime-control");
@@ -2755,9 +2811,9 @@ fn review_chinese_rejects_hardlinked_protocol_before_parsing() {
     let protocol = registration.join("protocol.json");
     fs::remove_file(&protocol).unwrap();
     fs::hard_link(&private, &protocol).unwrap();
-    let error = evaluate_chinese_v3_with::<Cpu>(
+    let error = evaluate_chinese_v3_with(
         &options,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &stop,
         |_, _, _| unreachable!(),
     )
@@ -2766,7 +2822,8 @@ fn review_chinese_rejects_hardlinked_protocol_before_parsing() {
         error.contains("single-link"),
         "expected alias rejection before parsing: {error}"
     );
-    let error = recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap_err();
+    let error =
+        recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap_err();
     assert!(
         error.contains("single-link"),
         "expected alias rejection before parsing: {error}"
@@ -2785,9 +2842,9 @@ fn review_chinese_rejects_hardlinked_protocol_before_parsing() {
     }
     fs::remove_file(&protocol).unwrap();
     fs::write(&protocol, vec![b' '; 32 * 1024 * 1024 + 1]).unwrap();
-    let error = evaluate_chinese_v3_with::<Cpu>(
+    let error = evaluate_chinese_v3_with(
         &options,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &stop,
         |_, _, _| unreachable!(),
     )
@@ -2799,10 +2856,8 @@ fn review_chinese_rejects_hardlinked_protocol_before_parsing() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_does_not_follow_foreground_lock_symlink() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -2820,8 +2875,12 @@ fn review_chinese_does_not_follow_foreground_lock_symlink() {
         breeze: None,
     };
     assert!(
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-            .is_err()
+        preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     assert!(!outside.exists());
     assert!(!registration.exists());
@@ -2830,9 +2889,7 @@ fn review_chinese_does_not_follow_foreground_lock_symlink() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_does_not_lock_or_modify_a_hardlinked_foreground_file() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -2851,8 +2908,12 @@ fn review_chinese_does_not_lock_or_modify_a_hardlinked_foreground_file() {
         breeze: None,
     };
     assert!(
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-            .is_err()
+        preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
     assert!(!registration.exists());
@@ -2861,10 +2922,8 @@ fn review_chinese_does_not_lock_or_modify_a_hardlinked_foreground_file() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_every_derived_lock_symlink() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     for name in [
         "device.lock",
         "audio-training.lock",
@@ -2887,8 +2946,12 @@ fn review_chinese_rejects_every_derived_lock_symlink() {
             breeze: None,
         };
         assert!(
-            preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                .is_err(),
+            preregister_chinese_v3(
+                &options,
+                &burn::tensor::Device::flex().autodiff(),
+                &AtomicBool::new(false)
+            )
+            .is_err(),
             "{name}"
         );
         assert!(!outside.exists());
@@ -2899,10 +2962,8 @@ fn review_chinese_rejects_every_derived_lock_symlink() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_linked_data_root_plan_and_manifest_directory() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     for scenario in ["data-root", "plan", "manifest-directory"] {
         let root = review_chinese_fixture();
         let model = root.path().join("model");
@@ -2933,8 +2994,12 @@ fn review_chinese_rejects_linked_data_root_plan_and_manifest_directory() {
             breeze: None,
         };
         assert!(
-            preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                .is_err(),
+            preregister_chinese_v3(
+                &options,
+                &burn::tensor::Device::flex().autodiff(),
+                &AtomicBool::new(false)
+            )
+            .is_err(),
             "{scenario}"
         );
         assert!(!registration.exists());
@@ -2944,10 +3009,8 @@ fn review_chinese_rejects_linked_data_root_plan_and_manifest_directory() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_does_not_follow_nested_state_symlink() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -2967,8 +3030,12 @@ fn review_chinese_does_not_follow_nested_state_symlink() {
         breeze: None,
     };
     assert!(
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-            .is_err()
+        preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     assert!(!outside.join("audio-training.lock").exists());
     assert!(!registration.exists());
@@ -2977,12 +3044,10 @@ fn review_chinese_does_not_follow_nested_state_symlink() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rechecks_all_groups_before_and_after_inference() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
         recheck_chinese_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -2998,20 +3063,25 @@ fn review_chinese_rechecks_all_groups_before_and_after_inference() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
-        Ok(DecodedText {
-            text: "11".into(),
-            end: TextEnd::Stop(7),
-        })
-    })
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            Ok(DecodedText {
+                text: "11".into(),
+                end: TextEnd::Stop(7),
+            })
+        },
+    )
     .unwrap();
     let original_report = fs::read(&output).unwrap();
     let english = root.path().join("regression-inputs/english.json");
     let outside = root.path().join("synthetic-outside-english.json");
     fs::rename(&english, &outside).unwrap();
     fs::hard_link(&outside, &english).unwrap();
-    assert!(recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err());
     assert_eq!(fs::read(&output).unwrap(), original_report);
     fs::remove_file(&english).unwrap();
     fs::rename(&outside, &english).unwrap();
@@ -3021,17 +3091,22 @@ fn review_chinese_rechecks_all_groups_before_and_after_inference() {
         ..options
     };
     let mut changed = false;
-    let result = evaluate_chinese_v3_with::<Cpu>(&after, &Default::default(), &stop, |_, _, _| {
-        if !changed {
-            fs::rename(&english, &outside).unwrap();
-            fs::hard_link(&outside, &english).unwrap();
-            changed = true;
-        }
-        Ok(DecodedText {
-            text: "11".into(),
-            end: TextEnd::Stop(7),
-        })
-    });
+    let result = evaluate_chinese_v3_with(
+        &after,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            if !changed {
+                fs::rename(&english, &outside).unwrap();
+                fs::hard_link(&outside, &english).unwrap();
+                changed = true;
+            }
+            Ok(DecodedText {
+                text: "11".into(),
+                end: TextEnd::Stop(7),
+            })
+        },
+    );
     assert!(result.is_err());
     assert!(!after_output.exists());
 }
@@ -3039,9 +3114,7 @@ fn review_chinese_rechecks_all_groups_before_and_after_inference() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_oversized_other_group_before_registration() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let mut manifest = b"{}".to_vec();
     manifest.resize(256 * 1024 + 1, b' ');
@@ -3060,8 +3133,12 @@ fn review_chinese_rejects_oversized_other_group_before_registration() {
         breeze: None,
     };
     assert!(
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-            .is_err()
+        preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     assert!(!registration.exists());
 }
@@ -3069,9 +3146,7 @@ fn review_chinese_rejects_oversized_other_group_before_registration() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_oversized_plan_before_registration() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let plan_path = root.path().join("regression-plan.json");
     let mut plan = fs::read(&plan_path).unwrap();
@@ -3091,8 +3166,12 @@ fn review_chinese_rejects_oversized_plan_before_registration() {
         breeze: None,
     };
     assert!(
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-            .is_err()
+        preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     assert!(!registration.exists());
 }
@@ -3100,12 +3179,10 @@ fn review_chinese_rejects_oversized_plan_before_registration() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_lock_replacement_during_inference() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -3121,13 +3198,16 @@ fn review_chinese_rejects_lock_replacement_during_inference() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let lock = state.join("foreground.lock");
     let retired = root.path().join("synthetic-retired-lock");
     let outside = root.path().join("synthetic-outside-lock");
     let mut changed = false;
-    let result =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    let result = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             if !changed {
                 fs::rename(&lock, &retired).unwrap();
                 symlink(&outside, &lock).unwrap();
@@ -3137,7 +3217,8 @@ fn review_chinese_rejects_lock_replacement_during_inference() {
                 text: "11".into(),
                 end: TextEnd::Stop(7),
             })
-        });
+        },
+    );
     assert!(result.is_err());
     assert!(!outside.exists());
     assert!(!output.exists());
@@ -3146,9 +3227,7 @@ fn review_chinese_rejects_lock_replacement_during_inference() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_accepts_other_group_at_the_exact_byte_limit() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let mut manifest = b"{}".to_vec();
     manifest.resize(256 * 1024, b' ');
@@ -3170,19 +3249,20 @@ fn review_chinese_accepts_other_group_at_the_exact_byte_limit() {
         r2t2: None,
         breeze: None,
     };
-    let result =
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-            .unwrap();
+    let result = preregister_chinese_v3(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(result["candidate_eligible"], false);
 }
 
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_linked_checkpoint_pointer_and_directory() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
     for scenario in [
         "pointer-symlink",
         "pointer-hardlink",
@@ -3225,8 +3305,12 @@ fn review_chinese_rejects_linked_checkpoint_pointer_and_directory() {
             breeze: None,
         };
         assert!(
-            preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                .is_err(),
+            preregister_chinese_v3(
+                &options,
+                &burn::tensor::Device::flex().autodiff(),
+                &AtomicBool::new(false)
+            )
+            .is_err(),
             "{scenario}"
         );
         assert!(!registration.exists());
@@ -3239,7 +3323,6 @@ fn review_chinese_rejects_linked_checkpoint_pointer_and_directory() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_keeps_existing_lease_semantics_and_stops_on_returned_cancel() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         lease::Lease,
         number_v3_evaluation::{
@@ -3247,7 +3330,6 @@ fn review_chinese_keeps_existing_lease_semantics_and_stops_on_returned_cancel() 
             recheck_chinese_v3,
         },
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -3263,17 +3345,24 @@ fn review_chinese_keeps_existing_lease_semantics_and_stops_on_returned_cancel() 
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let mut calls = 0;
-    let error = evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
-        calls += 1;
-        assert!(Lease::try_acquire(&state.join("foreground.lock"))?.is_none());
-        assert!(Lease::try_acquire(&state.join("number-audio-v3/audio-training.lock"))?.is_none());
-        Ok(DecodedText {
-            text: "partial".into(),
-            end: TextEnd::Cancelled,
-        })
-    })
+    let error = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
+            calls += 1;
+            assert!(Lease::try_acquire(&state.join("foreground.lock"))?.is_none());
+            assert!(
+                Lease::try_acquire(&state.join("number-audio-v3/audio-training.lock"))?.is_none()
+            );
+            Ok(DecodedText {
+                text: "partial".into(),
+                end: TextEnd::Cancelled,
+            })
+        },
+    )
     .unwrap_err();
     let diagnostic: Value = serde_json::from_str(&error).unwrap();
     assert_eq!(calls, 1);
@@ -3283,22 +3372,26 @@ fn review_chinese_keeps_existing_lease_semantics_and_stops_on_returned_cancel() 
         "partial"
     );
     assert!(!output.exists());
-    let mut report =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    let mut report = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             Ok(DecodedText {
                 text: "partial".into(),
                 end: TextEnd::Limit,
             })
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     report["result"]["observations"][0]["end"] = json!({"kind":"cancelled"});
     fs::write(&output, serde_json::to_vec(&report).unwrap()).unwrap();
-    assert!(recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err());
     let forged = fs::read(&output).unwrap();
     assert!(
-        evaluate_chinese_v3_with::<Cpu>(
+        evaluate_chinese_v3_with(
             &options,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &stop,
             |_, _, _| unreachable!()
         )
@@ -3310,9 +3403,7 @@ fn review_chinese_keeps_existing_lease_semantics_and_stops_on_returned_cancel() 
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn review_chinese_rejects_old_training_identity_without_mutating_checkpoint() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{V3Options, preregister_chinese_v3};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = review_chinese_fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -3342,8 +3433,12 @@ fn review_chinese_rejects_old_training_identity_without_mutating_checkpoint() {
         breeze: None,
     };
     assert!(
-        preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-            .is_err()
+        preregister_chinese_v3(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     assert_eq!(fs::read(&old).unwrap(), bytes);
     assert_eq!(fs::read(&pointer_path).unwrap(), pointer_bytes);
@@ -3354,11 +3449,9 @@ fn review_chinese_rejects_old_training_identity_without_mutating_checkpoint() {
 #[test]
 #[ignore = "explicit local real-weight run only; needs prepared public/development inputs and a new registration"]
 fn chinese_real_weights_explicit_opt_in() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         V3Options, evaluate_chinese_v3, preregister_chinese_v3, recheck_chinese_v3,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let path = |name| {
         std::path::PathBuf::from(std::env::var_os(name).expect("explicit local path required"))
     };
@@ -3377,12 +3470,13 @@ fn chinese_real_weights_explicit_opt_in() {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let report = evaluate_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let report =
+        evaluate_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     assert_eq!(report["result"]["execution"], "local_rust_burn_unverified");
     assert_eq!(report["candidate_eligible"], false);
     assert_eq!(
-        recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap(),
+        recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap(),
         report
     );
 }
@@ -3390,12 +3484,10 @@ fn chinese_real_weights_explicit_opt_in() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_trainer_locks_the_actual_checkpoint_namespace() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::{
         lease::Lease,
         speech_audio_round::{AudioRoundOptions, train_v3_audio_round},
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -3412,9 +3504,13 @@ fn v3_trainer_locks_the_actual_checkpoint_namespace() {
         max_updates: 1,
         resume: false,
     };
-    let error = train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-        .err()
-        .unwrap();
+    let error = train_v3_audio_round(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &AtomicBool::new(false),
+    )
+    .err()
+    .unwrap();
     assert!(
         error.contains("another audio trainer owns this state"),
         "{error}"
@@ -3425,9 +3521,7 @@ fn v3_trainer_locks_the_actual_checkpoint_namespace() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn v3_rejects_unverified_speech_targets_before_creating_a_checkpoint() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::speech_audio_round::{AudioRoundOptions, train_v3_audio_round};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = fixture();
     let model = root.path().join("model");
     let state = root.path().join("state");
@@ -3447,10 +3541,13 @@ fn v3_rejects_unverified_speech_targets_before_creating_a_checkpoint() {
         manifest["records"][0]["speech_target"]["runtime_backend"] =
             "caller_supplied_unverified".into();
         write_json(&manifest_path, &manifest);
-        let error =
-            train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
-                .err()
-                .unwrap();
+        let error = train_v3_audio_round(
+            &options,
+            &burn::tensor::Device::flex().autodiff(),
+            &AtomicBool::new(false),
+        )
+        .err()
+        .unwrap();
         assert!(error.contains("unverified"), "{error}");
         assert!(!state.join("number-audio-v3/audio-conditioned-v1").exists());
     }
@@ -3458,9 +3555,7 @@ fn v3_rejects_unverified_speech_targets_before_creating_a_checkpoint() {
 
 #[cfg(all(unix, feature = "cpu"))]
 fn assert_training_budget_fails_before_checkpoint(root: &Path, expected: &str) {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::speech_audio_round::{AudioRoundOptions, train_v3_audio_round};
-    type Cpu = Autodiff<NdArray<f32>>;
     let model = root.join("model");
     let state = root.join("state");
     let stop = AtomicBool::new(false);
@@ -3473,7 +3568,7 @@ fn assert_training_budget_fails_before_checkpoint(root: &Path, expected: &str) {
         max_updates: 1,
         resume: false,
     };
-    let error = train_v3_audio_round::<Cpu>(&options, &Default::default(), &stop)
+    let error = train_v3_audio_round(&options, &burn::tensor::Device::flex().autodiff(), &stop)
         .err()
         .unwrap();
     assert!(error.contains(expected), "{error}");
@@ -3488,7 +3583,7 @@ fn assert_training_budget_fails_before_checkpoint(root: &Path, expected: &str) {
         resume: true,
         ..options
     };
-    let error = train_v3_audio_round::<Cpu>(&options, &Default::default(), &stop)
+    let error = train_v3_audio_round(&options, &burn::tensor::Device::flex().autodiff(), &stop)
         .err()
         .unwrap();
     assert!(error.contains(expected), "{error}");
@@ -3541,14 +3636,14 @@ fn text_only_v3_preflights_the_model_tree_before_fingerprinting() {
     let weight = model.join("model.safetensors");
     fs::remove_file(&weight).unwrap();
     symlink(root.path().join("layout.v3"), &weight).unwrap();
-    let error = AudioProtocol::for_v3(&model, &data, "autodiff<ndarray>".into(), &stop)
+    let error = AudioProtocol::for_v3(&model, &data, "dispatch<autodiff<flex>>".into(), &stop)
         .err()
         .unwrap();
     assert!(error.contains("symlink or special file"), "{error}");
     fs::remove_file(&weight).unwrap();
     let name = CString::new(weight.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    let error = AudioProtocol::for_v3(&model, &data, "autodiff<ndarray>".into(), &stop)
+    let error = AudioProtocol::for_v3(&model, &data, "dispatch<autodiff<flex>>".into(), &stop)
         .err()
         .unwrap();
     assert!(error.contains("symlink or special file"), "{error}");
@@ -3558,16 +3653,11 @@ fn text_only_v3_preflights_the_model_tree_before_fingerprinting() {
 #[test]
 #[ignore = "requires an official local codec and an isolated non-holdout v3 fixture"]
 fn v3_real_codec_rejects_forged_frames_before_new_and_resumed_checkpoints() {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         speech_audio_checkpoint::{AudioCheckpoint, AudioProgress, AudioProtocol},
         speech_audio_round::{AudioRoundOptions, train_v3_audio_round},
         speech_training::SpeechOptimizer,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let model = std::path::PathBuf::from(std::env::var_os("LFM3_MODEL").expect("LFM3_MODEL"));
     let source = std::path::PathBuf::from(
         std::env::var_os("LFM3_NUMBER_V3_DATA").expect("LFM3_NUMBER_V3_DATA"),
@@ -3604,13 +3694,19 @@ fn v3_real_codec_rejects_forged_frames_before_new_and_resumed_checkpoints() {
         }
     }
     let stop = AtomicBool::new(false);
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let original = NumberAudioV3::load(&data, &model, &stop).unwrap();
     assert!(original.example(0).unwrap().frames().is_some());
-    let protocol = AudioProtocol::for_v3(&model, &original, Cpu::name(&device), &stop).unwrap();
+    let protocol = AudioProtocol::for_v3(
+        &model,
+        &original,
+        omni_rsi::speech_training::backend_name(&device),
+        &stop,
+    )
+    .unwrap();
     let state = root.path().join("resume-state");
     let nested = state.join("number-audio-v3");
-    let optimizer = SpeechOptimizer::<Cpu>::new(protocol.width, 4, 761, &device).unwrap();
+    let optimizer = SpeechOptimizer::new(protocol.width, 4, 761, &device).unwrap();
     AudioCheckpoint::new(protocol, AudioProgress::default(), &optimizer)
         .unwrap()
         .save(&nested)
@@ -3648,7 +3744,7 @@ fn v3_real_codec_rejects_forged_frames_before_new_and_resumed_checkpoints() {
             max_updates: 1,
             resume,
         };
-        let error = train_v3_audio_round::<Cpu>(&options, &device, &stop)
+        let error = train_v3_audio_round(&options, &device, &stop)
             .err()
             .unwrap();
         assert!(error.contains("frames do not match"), "{error}");
@@ -3675,12 +3771,7 @@ fn voice_recheck_fixture() -> VoiceRecheckFixture {
 fn voice_recheck_options(
     fixture: &VoiceRecheckFixture,
 ) -> omni_rsi::number_development::RegistrationOptions<'_> {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::number_development::{RegistrationOptions, ToolPaths};
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = fixture.registration_dir.parent().unwrap();
     let pointer: Value = serde_json::from_slice(
         &fs::read(root.join("state/number-audio-v3/audio-conditioned-v1/latest.json")).unwrap(),
@@ -3693,7 +3784,7 @@ fn voice_recheck_options(
             .join("state/number-audio-v3/audio-conditioned-v1/checkpoints")
             .join(format!("{}.json", pointer["sha256"].as_str().unwrap())),
         evaluator_file: std::env::current_exe().unwrap(),
-        backend: Cpu::name(&Default::default()),
+        backend: omni_rsi::speech_training::backend_name(&burn::tensor::Device::flex().autodiff()),
         r2t2: Some(ToolPaths {
             model: root.join("r2t2"),
             binary: root.join("r2t2-binary"),
@@ -3714,10 +3805,6 @@ fn voice_recheck_fixture_fractional_cer() -> VoiceRecheckFixture {
 
 #[cfg(all(unix, feature = "cpu"))]
 fn voice_recheck_fixture_variant(failures: bool, fractional_cer: bool) -> VoiceRecheckFixture {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use omni_rsi::{
         number_development::{RegistrationOptions, ToolPaths, verify_registration},
         number_v3_evaluation::{
@@ -3726,7 +3813,6 @@ fn voice_recheck_fixture_variant(failures: bool, fractional_cer: bool) -> VoiceR
         },
         speech_asr::AsrEvent,
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let root = evaluation_fixture_with_options(false, fractional_cer);
     let root_path = fs::canonicalize(root.path()).unwrap();
     let model = root_path.join("model");
@@ -3745,10 +3831,10 @@ fn voice_recheck_fixture_variant(failures: bool, fractional_cer: bool) -> VoiceR
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    let device = Default::default();
-    preregister_v3_with_asr::<Cpu>(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    preregister_v3_with_asr(&options, &device, &stop, V3AsrMode::CpuF32).unwrap();
     let mut index = 0;
-    let report = evaluate_v3_voice_with::<Cpu>(
+    let report = evaluate_v3_voice_with(
         &options,
         &voice_dir,
         &device,
@@ -3824,7 +3910,7 @@ fn voice_recheck_fixture_variant(failures: bool, fractional_cer: bool) -> VoiceR
             model_dir: model,
             candidate_file: candidate,
             evaluator_file: std::env::current_exe().unwrap(),
-            backend: Cpu::name(&device),
+            backend: omni_rsi::speech_training::backend_name(&device),
             r2t2: Some(ToolPaths {
                 model: r2t2,
                 binary,
@@ -5222,16 +5308,11 @@ fn voice_recheck_cli_returns_failure_if_output_reader_closes() {
 #[test]
 #[ignore = "requires the separately built native number_voice_recheck example and lsof"]
 fn voice_recheck_cli_interrupts_an_in_progress_legacy_identity_hash() {
-    use burn::{
-        backend::{Autodiff, NdArray},
-        tensor::backend::Backend,
-    };
     use std::{
         process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
-    type Cpu = Autodiff<NdArray<f32>>;
     let fixture = voice_recheck_fixture();
     let root = fixture.registration_dir.parent().unwrap();
     let pointer: Value = serde_json::from_slice(
@@ -5257,7 +5338,9 @@ fn voice_recheck_cli_interrupts_an_in_progress_legacy_identity_hash() {
         .arg(&fixture.registration_dir)
         .arg(root.join("report.json"))
         .arg(&fixture.voice_dir)
-        .arg(Cpu::name(&Default::default()))
+        .arg(omni_rsi::speech_training::backend_name(
+            &burn::tensor::Device::flex().autodiff(),
+        ))
         .arg(root.join("r2t2"))
         .arg(root.join("r2t2-binary"))
         .stdout(Stdio::piped())
@@ -5679,7 +5762,7 @@ fn voice_recheck_accepts_reordered_fields_in_the_valid_registered_protocol() {
             model_dir: root.join("model"),
             candidate_file: candidate,
             evaluator_file: std::env::current_exe().unwrap(),
-            backend: "autodiff<ndarray>".into(),
+            backend: "dispatch<autodiff<flex>>".into(),
             r2t2: Some(ToolPaths {
                 model: root.join("r2t2"),
                 binary: root.join("r2t2-binary"),
@@ -5767,12 +5850,10 @@ fn voice_recheck_recomputes_fractional_cer_after_report_json_roundtrip() {
 #[cfg(all(unix, feature = "cpu"))]
 #[test]
 fn relative_output_link_inside_selected_data_root_is_rejected() {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
     };
     use std::{os::unix::fs::symlink, process::Command};
-    type Cpu = Autodiff<NdArray<f32>>;
     const ROOT: &str = "OMNI_RSI_TEST_RELATIVE_ALIAS_ROOT";
 
     if let Some(root) = std::env::var_os(ROOT) {
@@ -5789,9 +5870,9 @@ fn relative_output_link_inside_selected_data_root_is_rejected() {
             r2t2: None,
             breeze: None,
         };
-        let error = evaluate_chinese_v3_with::<Cpu>(
+        let error = evaluate_chinese_v3_with(
             &options,
-            &Default::default(),
+            &burn::tensor::Device::flex().autodiff(),
             &AtomicBool::new(false),
             |_, _, _| {
                 Ok(DecodedText {
@@ -5829,7 +5910,12 @@ fn relative_output_link_inside_selected_data_root_is_rejected() {
         r2t2: None,
         breeze: None,
     };
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &AtomicBool::new(false)).unwrap();
+    preregister_chinese_v3(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     let child = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg("number_v3_train::relative_output_link_inside_selected_data_root_is_rejected")
@@ -5858,12 +5944,10 @@ enum ExternalAlias {
 
 #[cfg(all(unix, feature = "cpu"))]
 fn check_external_alias_into_selected_subdirectory(scenario: ExternalAlias) {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
     };
     use std::os::unix::fs::symlink;
-    type Cpu = Autodiff<NdArray<f32>>;
 
     let root = evaluation_fixture();
     write_json(
@@ -5915,14 +5999,18 @@ fn check_external_alias_into_selected_subdirectory(scenario: ExternalAlias) {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let result =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let result = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             Ok(DecodedText {
                 text: "二".into(),
                 end: TextEnd::Stop(7),
             })
-        });
+        },
+    );
     if matches!(scenario, ExternalAlias::Safe | ExternalAlias::SafeChain) {
         assert!(result.is_ok(), "valid alias was rejected: {result:?}");
         assert!(nested.join("report.json").is_file());
@@ -5967,13 +6055,11 @@ fn external_alias_cycle_is_rejected() {
 }
 #[cfg(all(target_os = "macos", feature = "cpu"))]
 fn check_case_alias_below_selected_root(escape: bool, alternate_root: bool) {
-    use burn::backend::{Autodiff, NdArray};
     use omni_rsi::number_v3_evaluation::{
         DecodedText, TextEnd, V3Options, evaluate_chinese_v3_with, preregister_chinese_v3,
         recheck_chinese_v3,
     };
     use std::os::unix::fs::{MetadataExt, symlink};
-    type Cpu = Autodiff<NdArray<f32>>;
 
     let root = evaluation_fixture();
     let physical = fs::canonicalize(root.path()).unwrap();
@@ -6032,14 +6118,18 @@ fn check_case_alias_below_selected_root(escape: bool, alternate_root: bool) {
         breeze: None,
     };
     let stop = AtomicBool::new(false);
-    preregister_chinese_v3::<Cpu>(&options, &Default::default(), &stop).unwrap();
-    let result =
-        evaluate_chinese_v3_with::<Cpu>(&options, &Default::default(), &stop, |_, _, _| {
+    preregister_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
+    let result = evaluate_chinese_v3_with(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &stop,
+        |_, _, _| {
             Ok(DecodedText {
                 text: "二".into(),
                 end: TextEnd::Stop(7),
             })
-        });
+        },
+    );
     if escape {
         let escaped = outside.path().join("report.json").exists();
         assert!(
@@ -6047,7 +6137,7 @@ fn check_case_alias_below_selected_root(escape: bool, alternate_root: bool) {
             "outside report={escaped}, result={result:?}"
         );
         assert!(result.unwrap_err().contains("linked"));
-        let recheck = recheck_chinese_v3::<Cpu>(&options, &Default::default(), &stop);
+        let recheck = recheck_chinese_v3(&options, &burn::tensor::Device::flex().autodiff(), &stop);
         assert!(recheck.unwrap_err().contains("linked"));
 
         let escaped_registration = output_root.join("nested-case/escape/registration");
@@ -6055,8 +6145,11 @@ fn check_case_alias_below_selected_root(escape: bool, alternate_root: bool) {
             registration: &escaped_registration,
             ..options
         };
-        let registration_result =
-            preregister_chinese_v3::<Cpu>(&escaped_options, &Default::default(), &stop);
+        let registration_result = preregister_chinese_v3(
+            &escaped_options,
+            &burn::tensor::Device::flex().autodiff(),
+            &stop,
+        );
         assert!(registration_result.unwrap_err().contains("linked"));
         assert!(!outside.path().join("registration").exists());
     } else {

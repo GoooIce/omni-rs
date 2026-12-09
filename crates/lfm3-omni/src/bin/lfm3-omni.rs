@@ -1,4 +1,4 @@
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use clap::{Parser, ValueEnum};
 use omni_lfm3::{
     Precision,
@@ -182,44 +182,39 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         BackendChoice::Cpu
     });
-    match backend {
+    let device = match backend {
         BackendChoice::Metal => {
             #[cfg(feature = "metal")]
             {
-                use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
-                let device = WgpuDevice::default();
-                let _setup = init_setup::<graphics::Metal>(&device, Default::default());
-                run::<omni_lfm3::NativeGpu>(&args, precision, &device, &stop)
+                Device::metal(Default::default())
             }
             #[cfg(not(feature = "metal"))]
             {
-                Err("binary was built without the metal feature".into())
+                return Err("binary was built without the metal feature".into());
             }
         }
         BackendChoice::Wgpu => {
             #[cfg(any(feature = "wgpu", feature = "metal"))]
             {
-                use burn::backend::wgpu::{WgpuDevice, graphics, init_setup};
-                let device = WgpuDevice::default();
-                let _setup = init_setup::<graphics::AutoGraphicsApi>(&device, Default::default());
-                run::<burn::backend::wgpu::Wgpu>(&args, precision, &device, &stop)
+                Device::wgpu(Default::default())
             }
             #[cfg(not(any(feature = "wgpu", feature = "metal")))]
             {
-                Err("binary was built without the wgpu feature".into())
+                return Err("binary was built without the wgpu feature".into());
             }
         }
         BackendChoice::Cpu => {
             #[cfg(feature = "cpu")]
             {
-                run::<burn::backend::NdArray<f32>>(&args, precision, &Default::default(), &stop)
+                Device::flex()
             }
             #[cfg(not(feature = "cpu"))]
             {
-                Err("binary was built without the cpu feature".into())
+                return Err("binary was built without the cpu feature".into());
             }
         }
-    }
+    };
+    run(&args, precision, &device, &stop)
 }
 fn parse_part(value: &str) -> Result<InputPart, Box<dyn std::error::Error>> {
     let (kind, value) = value
@@ -233,11 +228,11 @@ fn parse_part(value: &str) -> Result<InputPart, Box<dyn std::error::Error>> {
         _ => return Err(format!("unsupported part type {kind:?}").into()),
     })
 }
-fn prepare_history<B: Backend>(
-    model: &OmniModel<B>,
+fn prepare_history(
+    model: &OmniModel,
     messages: &mut [Value],
     stop: &AtomicBool,
-) -> Result<Vec<omni_lfm3::prepared::PreparedMedia<B>>, Box<dyn std::error::Error>> {
+) -> Result<Vec<omni_lfm3::prepared::PreparedMedia>, Box<dyn std::error::Error>> {
     let mut all = Vec::new();
     for message in messages {
         let Some(parts) = message.get("content").and_then(Value::as_array) else {
@@ -305,10 +300,10 @@ fn save_wav(path: &Path, samples: &[f32], rate: u32) -> Result<(), Box<dyn std::
     temp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
 }
-fn run<B: Backend>(
+fn run(
     args: &Args,
     precision: Precision,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut messages: Vec<Value> = match &args.conversation {
@@ -340,7 +335,7 @@ fn run<B: Backend>(
             Ok(serde_json::from_slice(&std::fs::read(path)?)?)
         })
         .transpose()?;
-    let mut model = OmniModel::<B>::load(&args.model, precision, device)?;
+    let mut model = OmniModel::load(&args.model, precision, device)?;
     if let Some(directory) = &args.speech_adapter {
         let apply = || -> omni_lfm3::Result<_> {
             let fingerprint = omni_lfm3::speech_adapter::source_fingerprint(&args.model)?;
@@ -538,8 +533,8 @@ fn read_pcm(mut input: impl Read, sender: std::sync::mpsc::SyncSender<PcmInput>)
         }
     }
 }
-fn run_live<B: Backend>(
-    model: &OmniModel<B>,
+fn run_live(
+    model: &OmniModel,
     args: &Args,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -662,8 +657,8 @@ fn run_live<B: Backend>(
     Ok(())
 }
 
-fn run_stable_live<B: Backend>(
-    model: &OmniModel<B>,
+fn run_stable_live(
+    model: &OmniModel,
     args: &Args,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {

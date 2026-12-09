@@ -38,7 +38,6 @@ fn heldout_metrics_require_complete_pairs_and_do_not_promote() {
 #[cfg(feature = "cpu")]
 #[test]
 fn existing_heldout_report_is_never_overwritten() {
-    use burn::backend::NdArray;
     use omni_rsi::speech_holdout::{HoldoutOptions, evaluate};
     use std::sync::atomic::AtomicBool;
     let root = tempfile::tempdir().unwrap();
@@ -56,7 +55,12 @@ fn existing_heldout_report_is_never_overwritten() {
         output: &output,
     };
     assert!(
-        evaluate::<NdArray<f32>>(&options, &Default::default(), &AtomicBool::new(false)).is_err()
+        evaluate(
+            &options,
+            &burn::tensor::Device::flex(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     assert_eq!(std::fs::read(output.join("report.json")).unwrap(), b"keep");
 }

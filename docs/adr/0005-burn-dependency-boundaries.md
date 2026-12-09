@@ -13,6 +13,8 @@
 ## 落地与验收
 
 > 状态更新（2026-11-26）：下文「各模型暂时保持独立 Cargo 项目」的临时条款已由 [ADR-0006](0006-unified-cargo-workspace-and-artifact-lifecycle.md) 取代，仓库改为单一 Cargo Workspace（`resolver = "3"`）；本决定关于默认 GPU 推理、CPU/训练显式 feature 与按包依赖图检查的规则继续生效。
+>
+> 状态更新（2026-12-09）：Burn 0.22 升级的目标依赖与后端边界已由 [ADR-0012](0012-burn-022-runtime-dispatch-and-backend-boundaries.md) 定稿（目标锁定 Burn `0.22.1` / CubeCL `0.11.4` / CubeK `0.3.1` / WGPU `30.0.0`，以 `burn-flex` 替代 `burn-ndarray`，并将 `burn-ane` 的 CPU 回退改为可选 feature 以撤销生产 GPU 图的 CPU/`burn-autodiff` 例外）；在代码迁移落地前，当前工作区清单与检查脚本仍按 `0.21.0` 基线执行。
 
 各模型原保持独立 Cargo 项目时的依赖约束如下：依赖或补丁变更要更新锁文件；兼容的公共库版本对齐。每个消费者都必须解析到仓库内相应的 vendored 补丁，补丁说明写在对应 `vendor/*/LOCAL-CHANGES.md`。
 

@@ -1,17 +1,12 @@
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::Tensor;
 
 /// Resident key/value history. Models choose append, retained suffix or immutable
 /// copied prefix; storage and offset truncation use the same implementation.
-#[derive(Clone)]
-pub struct KvCache<B: Backend> {
-    tensors: Option<(Tensor<B, 4>, Tensor<B, 4>)>,
+#[derive(Clone, Default)]
+pub struct KvCache {
+    tensors: Option<(Tensor<4>, Tensor<4>)>,
 }
-impl<B: Backend> Default for KvCache<B> {
-    fn default() -> Self {
-        Self { tensors: None }
-    }
-}
-impl<B: Backend> KvCache<B> {
+impl KvCache {
     pub fn len(&self) -> usize {
         self.tensors.as_ref().map_or(0, |(k, _)| k.dims()[2])
     }
@@ -32,7 +27,7 @@ impl<B: Backend> KvCache<B> {
         let [b, h, _, d] = k.dims();
         let source = [0..b, 0..h, start..end, 0..d];
         let destination = [0..b, 0..h, 0..end - start, 0..d];
-        let copy = |x: &Tensor<B, 4>| {
+        let copy = |x: &Tensor<4>| {
             Tensor::empty([b, h, end - start, d], (&x.device(), x.dtype()))
                 .slice_assign(destination.clone(), x.clone().slice(source.clone()))
         };
@@ -49,25 +44,20 @@ impl<B: Backend> KvCache<B> {
         }
         let (k, v) = self.tensors.as_ref().expect("nonempty cache");
         let device = k.device();
-        let ids = Tensor::<B, 1, burn::tensor::Int>::from_data(
+        let ids = Tensor::<1, burn::tensor::Int>::from_data(
             burn::tensor::TensorData::new(
                 slots.iter().map(|&slot| slot as i64).collect(),
                 [slots.len()],
             ),
             &device,
         );
-        let select = |x: &Tensor<B, 4>| x.clone().select(2, ids.clone());
+        let select = |x: &Tensor<4>| x.clone().select(2, ids.clone());
         Self {
             tensors: Some((select(k), select(v))),
         }
     }
     /// Concatenate a logical prefix without changing the retained cache.
-    pub fn concat(
-        &self,
-        k: Tensor<B, 4>,
-        v: Tensor<B, 4>,
-        offset: usize,
-    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    pub fn concat(&self, k: Tensor<4>, v: Tensor<4>, offset: usize) -> (Tensor<4>, Tensor<4>) {
         assert_eq!(k.dims(), v.dims());
         if offset == 0 {
             return (k, v);
@@ -81,12 +71,7 @@ impl<B: Backend> KvCache<B> {
             Tensor::cat(vec![previous_v.clone().slice(range), v], 2),
         )
     }
-    pub fn append(
-        &mut self,
-        k: Tensor<B, 4>,
-        v: Tensor<B, 4>,
-        offset: usize,
-    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    pub fn append(&mut self, k: Tensor<4>, v: Tensor<4>, offset: usize) -> (Tensor<4>, Tensor<4>) {
         let (k, v) = self.concat(k, v, offset);
         self.tensors = Some((k.clone(), v.clone()));
         (k, v)
@@ -103,7 +88,7 @@ impl<B: Backend> KvCache<B> {
         }
     }
     /// A narrow allocation prevents a static image prefix from pinning target KV.
-    pub fn copy_prefix(k: &Tensor<B, 4>, v: &Tensor<B, 4>, count: usize) -> Self {
+    pub fn copy_prefix(k: &Tensor<4>, v: &Tensor<4>, count: usize) -> Self {
         assert_eq!(k.dims(), v.dims());
         let [b, h, n, d] = k.dims();
         assert!(count <= n);
@@ -111,7 +96,7 @@ impl<B: Backend> KvCache<B> {
             return Self::default();
         }
         let range = [0..b, 0..h, 0..count, 0..d];
-        let copy = |x: &Tensor<B, 4>| {
+        let copy = |x: &Tensor<4>| {
             Tensor::empty([b, h, count, d], (&x.device(), x.dtype()))
                 .slice_assign(range.clone(), x.clone().slice(range.clone()))
         };
@@ -121,12 +106,12 @@ impl<B: Backend> KvCache<B> {
     }
     /// Read-only access to the resident K/V pair for a checkpoint snapshot
     /// (#75); `None` when this cache has never been written.
-    pub fn snapshot(&self) -> Option<(&Tensor<B, 4>, &Tensor<B, 4>)> {
+    pub fn snapshot(&self) -> Option<(&Tensor<4>, &Tensor<4>)> {
         self.tensors.as_ref().map(|(k, v)| (k, v))
     }
     /// Rebuild a cache from snapshot tensors (#75). Shape and dtype are the
     /// adapter's contract; the pair must match.
-    pub fn from_tensors(k: Tensor<B, 4>, v: Tensor<B, 4>) -> Self {
+    pub fn from_tensors(k: Tensor<4>, v: Tensor<4>) -> Self {
         assert_eq!(k.dims(), v.dims());
         Self {
             tensors: Some((k, v)),

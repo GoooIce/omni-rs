@@ -1,11 +1,11 @@
 //! Deterministic tiny checkpoint: exercises real model math without downloads.
 use crate::{Config, Model, Precision, Result};
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_r2t2::weights::WeightSource;
 use std::sync::atomic::AtomicBool;
 
 struct Weights;
-impl<B: Backend> WeightSource<B> for Weights {
+impl WeightSource for Weights {
     fn contains(&self, _: &str) -> bool {
         true
     }
@@ -14,8 +14,8 @@ impl<B: Backend> WeightSource<B> for Weights {
         name: &str,
         shape: [usize; D],
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, D>> {
+        device: &Device,
+    ) -> Result<Tensor<D>> {
         let hash = name
             .bytes()
             .fold(0u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64));
@@ -28,10 +28,7 @@ impl<B: Backend> WeightSource<B> for Weights {
                 if D == 1 { 1.0 + x } else { x }
             })
             .collect::<Vec<_>>();
-        Ok(
-            Tensor::<B, D>::from_data(TensorData::new(values, shape), device)
-                .cast(precision.dtype()),
-        )
+        Ok(Tensor::<D>::from_data(TensorData::new(values, shape), device).cast(precision.dtype()))
     }
     fn rows(
         &self,
@@ -40,14 +37,14 @@ impl<B: Backend> WeightSource<B> for Weights {
         start: usize,
         end: usize,
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, 2>> {
+        device: &Device,
+    ) -> Result<Tensor<2>> {
         Ok(self
             .tensor(name, shape, precision, device)?
             .slice([start..end, 0..shape[1]]))
     }
 }
-pub(crate) fn model<B: Backend>(precision: Precision) -> Model<B> {
+pub(crate) fn model(device: &Device, precision: Precision) -> Model {
     let config = Config::from_json(
         serde_json::to_string(&serde_json::json!({
             "model_type":"hunyuan_v1_dense","hidden_size":32,"intermediate_size":64,
@@ -86,19 +83,13 @@ pub(crate) fn model<B: Backend>(precision: Precision) -> Model<B> {
         tokenizer.to_string(false).unwrap().as_bytes(),
         &Weights,
         precision,
-        &Default::default(),
+        device,
         &AtomicBool::new(false),
         |_, _| {},
     )
     .unwrap()
 }
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn init_metal() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        burn::backend::wgpu::init_setup::<burn::backend::wgpu::graphics::Metal>(
-            &Default::default(),
-            Default::default(),
-        );
-    });
+pub(crate) fn metal_device() -> Device {
+    Device::metal(Default::default())
 }

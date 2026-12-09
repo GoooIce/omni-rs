@@ -9,10 +9,8 @@ use std::{
     time::Instant,
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use burn::backend::wgpu::{Metal, graphics, init_setup};
-    let device = Default::default();
-    init_setup::<graphics::Metal>(&device, Default::default());
-    let mut model = Model::<Metal>::load(
+    let device = burn::tensor::Device::metal(Default::default());
+    let mut model = Model::load(
         std::path::Path::new("models/Breeze-TTS-2"),
         if std::env::args().any(|a| a == "--fp32") {
             Precision::F32
@@ -195,9 +193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Full-weight checks use the production public interfaces; callbacks exercise
 /// cancellation in both a complete chunk and a final one-frame tail.
-fn check_lifecycle<B: burn::tensor::backend::Backend>(
-    engine: &mut SynthesisBatch<B>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn check_lifecycle(engine: &mut SynthesisBatch) -> Result<(), Box<dyn std::error::Error>> {
     let options = SynthesisOptions {
         text: "你好，欢迎使用本地语音合成。".into(),
         max_frames: 3,

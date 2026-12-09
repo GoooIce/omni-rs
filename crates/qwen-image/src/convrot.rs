@@ -5,7 +5,7 @@
 //! then asks the shared int8 kernel to quantize each row and multiply. Which
 //! lowering runs is decided inside that kernel.
 use crate::{Error, Precision, Result};
-use burn::tensor::{DType, Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use omni_r2t2::weights::Weights;
 use std::path::Path;
 
@@ -27,15 +27,15 @@ impl ConvRotFile {
         }))
     }
 
-    pub fn linear<B: Backend>(
+    pub fn linear(
         &self,
         name: &str,
         input: usize,
         output: usize,
-        hadamard: &Tensor<B, 2>,
+        hadamard: &Tensor<2>,
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Int8Linear<B>> {
+        device: &Device,
+    ) -> Result<Int8Linear> {
         if !input.is_multiple_of(GROUP) || !input.is_multiple_of(4) {
             return Err(Error::Config(format!(
                 "{name}: ConvRot 输入维度 {input} 不能按 group {GROUP} 旋转"
@@ -55,30 +55,27 @@ impl ConvRotFile {
         Ok(Int8Linear {
             input,
             output,
-            packed: Tensor::<B, 1, Int>::from_data(TensorData::new(packed, [words]), device),
-            scale: Tensor::<B, 1>::from_data(
-                TensorData::new(scale, [output]),
-                (device, DType::F32),
-            ),
-            zero: Tensor::<B, 1, Int>::from_data(TensorData::new(zero, [output]), device),
+            packed: Tensor::<1, Int>::from_data(TensorData::new(packed, [words]), device),
+            scale: Tensor::<1>::from_data(TensorData::new(scale, [output]), (device, DType::F32)),
+            zero: Tensor::<1, Int>::from_data(TensorData::new(zero, [output]), device),
             hadamard: hadamard.clone(),
             precision,
         })
     }
 }
 
-pub struct Int8Linear<B: Backend> {
+pub struct Int8Linear {
     input: usize,
     output: usize,
-    packed: Tensor<B, 1, Int>,
-    scale: Tensor<B, 1>,
-    zero: Tensor<B, 1, Int>,
-    hadamard: Tensor<B, 2>,
+    packed: Tensor<1, Int>,
+    scale: Tensor<1>,
+    zero: Tensor<1, Int>,
+    hadamard: Tensor<2>,
     precision: Precision,
 }
 
-impl<B: Backend> Int8Linear<B> {
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+impl Int8Linear {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         let dims = x.dims();
         let input = dims[D - 1];
         assert_eq!(input, self.input, "ConvRot 输入维度不匹配");
@@ -91,7 +88,7 @@ impl<B: Backend> Int8Linear<B> {
         y.cast(self.precision.dtype()).reshape(out_dims)
     }
 
-    fn project(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+    fn project(&self, x: Tensor<2>) -> Tensor<2> {
         omni_kernel::int8_matmul::try_int8_gemm(
             x,
             self.packed.clone(),
@@ -102,15 +99,15 @@ impl<B: Backend> Int8Linear<B> {
     }
 }
 
-pub fn hadamard_tensor<B: Backend>(device: &B::Device) -> Tensor<B, 2> {
+pub fn hadamard_tensor(device: &Device) -> Tensor<2> {
     let values = hadamard(GROUP);
-    Tensor::<B, 2>::from_data(
+    Tensor::<2>::from_data(
         TensorData::new(values, [GROUP, GROUP]),
         (device, DType::F32),
     )
 }
 
-fn rotate<B: Backend>(x: Tensor<B, 2>, hadamard: &Tensor<B, 2>) -> Tensor<B, 2> {
+fn rotate(x: Tensor<2>, hadamard: &Tensor<2>) -> Tensor<2> {
     let [rows, width] = x.dims();
     let groups = width / GROUP;
     x.reshape([rows * groups, GROUP])
@@ -162,8 +159,6 @@ fn pack_i8(codes: &[i8]) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(feature = "metal"))]
-    use burn::backend::NdArray;
     use burn::tensor::DType;
 
     #[test]
@@ -222,9 +217,8 @@ mod tests {
     #[test]
     #[cfg(not(feature = "metal"))]
     fn ndarray_linear_rotates_then_matches_the_int8_reference() {
-        type Cpu = NdArray;
-        let device = Default::default();
-        let hadamard = hadamard_tensor::<Cpu>(&device);
+        let device = Device::flex();
+        let hadamard = hadamard_tensor(&device);
         let input = GROUP;
         let output = 2;
         let rows = 2;
@@ -236,34 +230,31 @@ mod tests {
             .collect();
         let scale = vec![0.05, 0.2];
         let zero = vec![0, 2];
-        let x = Tensor::<Cpu, 2>::from_data(TensorData::new(values, [rows, input]), &device);
+        let x = Tensor::<2>::from_data(TensorData::new(values, [rows, input]), &device);
         let linear = Int8Linear {
             input,
             output,
-            packed: Tensor::<Cpu, 1, Int>::from_data(
+            packed: Tensor::<1, Int>::from_data(
                 TensorData::new(pack_i8(&weights), [output * input / 4]),
                 &device,
             ),
-            scale: Tensor::<Cpu, 1>::from_data(
+            scale: Tensor::<1>::from_data(
                 TensorData::new(scale.clone(), [output]),
                 (&device, DType::F32),
             ),
-            zero: Tensor::<Cpu, 1, Int>::from_data(
-                TensorData::new(zero.clone(), [output]),
-                &device,
-            ),
+            zero: Tensor::<1, Int>::from_data(TensorData::new(zero.clone(), [output]), &device),
             hadamard: hadamard.clone(),
             precision: Precision::F32,
         };
         let rotated = rotate(x.clone(), &hadamard);
         let expected = dequantized(
-            &rotated.into_data().to_vec::<f32>().unwrap(),
+            &rotated.into_data().try_to_vec::<f32>().unwrap(),
             input,
             &weights,
             &scale,
             &zero,
         );
-        let got = linear.forward(x).into_data().to_vec::<f32>().unwrap();
+        let got = linear.forward(x).into_data().try_to_vec::<f32>().unwrap();
         assert_eq!(got.len(), expected.len());
         for (got, expected) in got.iter().zip(&expected) {
             assert!((got - expected).abs() < 1.0e-2, "{got} != {expected}");
@@ -312,13 +303,8 @@ mod tests {
     #[test]
     #[cfg(feature = "metal")]
     fn metal_linear_rotates_then_matches_dequantized_weights() {
-        type Gpu = omni_kernel::Metal;
-        let device = cubecl::wgpu::WgpuDevice::default();
-        burn::backend::wgpu::init_setup::<burn::backend::wgpu::graphics::Metal>(
-            &device,
-            Default::default(),
-        );
-        let hadamard = hadamard_tensor::<Gpu>(&device);
+        let device = Device::metal(Default::default());
+        let hadamard = hadamard_tensor(&device);
         let input = GROUP;
         let output = 2;
         let rows = 2;
@@ -330,34 +316,31 @@ mod tests {
             .collect();
         let scale = vec![0.05, 0.2];
         let zero = vec![0, 2];
-        let x = Tensor::<Gpu, 2>::from_data(TensorData::new(values, [rows, input]), &device);
+        let x = Tensor::<2>::from_data(TensorData::new(values, [rows, input]), &device);
         let linear = Int8Linear {
             input,
             output,
-            packed: Tensor::<Gpu, 1, Int>::from_data(
+            packed: Tensor::<1, Int>::from_data(
                 TensorData::new(pack_i8(&weights), [output * input / 4]),
                 &device,
             ),
-            scale: Tensor::<Gpu, 1>::from_data(
+            scale: Tensor::<1>::from_data(
                 TensorData::new(scale.clone(), [output]),
                 (&device, DType::F32),
             ),
-            zero: Tensor::<Gpu, 1, Int>::from_data(
-                TensorData::new(zero.clone(), [output]),
-                &device,
-            ),
+            zero: Tensor::<1, Int>::from_data(TensorData::new(zero.clone(), [output]), &device),
             hadamard: hadamard.clone(),
             precision: Precision::F32,
         };
         let rotated = rotate(x.clone(), &hadamard);
         let expected = dequantized(
-            &rotated.into_data().to_vec::<f32>().unwrap(),
+            &rotated.into_data().try_to_vec::<f32>().unwrap(),
             input,
             &weights,
             &scale,
             &zero,
         );
-        let got = linear.forward(x).into_data().to_vec::<f32>().unwrap();
+        let got = linear.forward(x).into_data().try_to_vec::<f32>().unwrap();
         assert_eq!(got.len(), expected.len());
         for (got, expected) in got.iter().zip(expected) {
             assert!((got - expected).abs() < 1.0e-2, "{got} != {expected}");
