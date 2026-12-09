@@ -14,6 +14,11 @@
   `f32: From<NativeExpand<f32>> is not satisfied`，且错误 span 指向整个
   `#[cube]` 属性，零局部性。修法：两行式
   `let mut x = 0.0f32; x = x - 3.4e38;`。语句位置的 `-变量`、e 记数字面量正常。
+- **CubeCL 0.11→0.12 `Float::new` 迁 `f64` 与具体类型字面量后缀差异**：泛型
+  `F::new(0.0)` 去掉 `f32` 后缀在 0.11（推导 `f32`）与 0.12（推导 `f64`）双版本
+  无告警兼容；但具体类型 `f32::new(1.0e-30)` 在 Rust 2024 + 0.11 下去掉后缀会触发
+  `falling back to f32 as the trait bound f32: From<f64> is not satisfied` 告警，
+  应保留 `1.0e-30_f32` 直至真正升级 CubeCL 0.12 时再统一改为 `f64`。
 - **burn 的 Int 张量默认 I64**：`Tensor::<B,1,Int>::from_data` 须显式
   `TensorCreationOptions { dtype: Some(DType::I32) }`，否则 i32 内核读进交错垃圾。
 - **`TensorData` 的 f32 数据默认上成设备 f16**：scales 等必须用显式 F32 options。

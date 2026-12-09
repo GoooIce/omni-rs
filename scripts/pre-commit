@@ -3,7 +3,7 @@
 # profile must pass. Install the forwarding hook with:
 #   ./scripts/install-hooks.py
 #
-# The check follows path dependencies: a crates/minicpm-v edit also checks the
+# The check follows path dependencies: a crates/omni-kernel edit also checks the
 # manifests that depend on it, because a staged file's own manifest is not
 # enough to catch a dependency break (omni-rs #56). Set PRECOMMIT_FAST=1 to
 # check only the manifests that own the staged files.

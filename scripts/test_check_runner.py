@@ -73,6 +73,10 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertIn("repository", names)
         self.assertIn("python-tests", names)
         self.assertIn("fmt-root", names)
+        self.assertIn("workspace-check", names)
+        workspace_step = next(step for step in steps if step["id"] == "workspace-check")
+        self.assertIn("--workspace", workspace_step["command"])
+        self.assertIn("--all-targets", workspace_step["command"])
         for manifest in json.loads((root / "scripts/checks.json").read_text())["manifests"]:
             if not manifest["metal"]:
                 continue

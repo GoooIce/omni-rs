@@ -15,6 +15,60 @@ from target_layout import integration_tests
 ROOT = Path(__file__).resolve().parents[1]
 
 
+STEERING_DOCS = ("AGENTS.md", "CODING_STANDARDS.md", "docs/agent-workflow.md", "README.md")
+OMNI_KERNEL_LIB = "crates/omni-kernel/src/lib.rs"
+OMNI_KERNEL_MANIFEST = "crates/omni-kernel/Cargo.toml"
+KERNEL_ONLY_GPU_PACKAGES = {"objc2-metal", "cubecl-wgpu"}
+
+
+def steering_doc_link_failures(root):
+    failures = []
+    for rel in STEERING_DOCS:
+        doc = root / rel
+        if not doc.is_file():
+            continue
+        in_fence = False
+        for lineno, line in enumerate(doc.read_text().splitlines(), 1):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for match in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", line):
+                target = match.group(1).strip()
+                if not target or target.startswith(("http://", "https://", "mailto:", "file://", "#")):
+                    continue
+                path_part = target.split("#", 1)[0]
+                if not path_part:
+                    continue
+                resolved = (doc.parent / path_part).resolve()
+                if not resolved.exists():
+                    failures.append(f"{rel}:{lineno}: broken relative link {target!r}")
+    return failures
+
+
+def single_metal_device_seam_failures(root):
+    if not (root / OMNI_KERNEL_LIB).is_file():
+        return []
+    failures = []
+    for parent in ("src", "crates", "prototypes"):
+        base = root / parent
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if rel == OMNI_KERNEL_LIB:
+                continue
+            for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if re.search(r"\bDevice::metal\s*\(", code):
+                    failures.append(
+                        f"{rel}:{lineno}: call omni_kernel::metal_device() / omni_r2t2::metal_device() "
+                        f"instead of Device::metal(...) directly"
+                    )
+    return failures
+
+
 def python_helper_failures(path, tree):
     relative = path.as_posix()
     if path.name.startswith("test_") or relative in {
@@ -38,7 +92,9 @@ def check(root):
         for path in (root / parent).glob("*/Cargo.toml")
     }
     failures = (profile_failures(root, config) + document_failures(root, config)
-                + dependency_failures(root, config))
+                + dependency_failures(root, config)
+                + steering_doc_link_failures(root)
+                + single_metal_device_seam_failures(root))
     for path in sorted((root / ".github/workflows").glob("*")):
         if path.suffix in (".yml", ".yaml"):
             failures.append(f"{path.relative_to(root)}: remote CI is disabled; "
@@ -53,6 +109,7 @@ def check(root):
                 if target not in known or not reason.strip():
                     failures.append(f"{row['path']}: CPU-only integration {target} needs an existing target and reason")
     forbidden = set(config["forbidden_runtime_packages"])
+    enforce_kernel_gpu_seam = (root / OMNI_KERNEL_MANIFEST).is_file()
     for manifest in sorted(actual):
         value = tomllib.loads((root / manifest).read_text())
         scopes = [value, *value.get("target", {}).values()]
@@ -62,6 +119,15 @@ def check(root):
                     package = dep.get("package", alias) if isinstance(dep, dict) else alias
                     if package in forbidden:
                         failures.append(f"{manifest}: {kind} {alias} introduces {package}")
+                    if (
+                        enforce_kernel_gpu_seam
+                        and manifest != OMNI_KERNEL_MANIFEST
+                        and package in KERNEL_ONLY_GPU_PACKAGES
+                    ):
+                        failures.append(
+                            f"{manifest}: {kind} {alias} directly depends on {package}; "
+                            f"route Apple GPU access through {OMNI_KERNEL_MANIFEST}"
+                        )
         source = (root / manifest).parent / "src"
         for path in source.rglob("*.rs"):
             for match in re.finditer(r'Command\s*::\s*new\s*\(\s*"(?:python(?:3(?:\.\d+)?)?|mlx)"',

@@ -1,22 +1,22 @@
 # Checks and recovery
 
-Use a login shell with `cargo`, `rustc` and `uv` on PATH. `./scripts/check` selects Python 3.12 via uv and `.python-version`. Python dependencies for official model comparisons remain separate from the production runtime. Routine validation and default builds target Apple Silicon macOS with native Metal/ANE, while portable compute backends (`wgpu` / `cpu`) stay decoupled from Apple-only acceleration layers (`metal` / `ane`) per [ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md). WASM and browser WebGPU remain retired.
+Use a login shell with `cargo`, `rustc` and `uv` on PATH. `./scripts/check` selects Python 3.12 via uv and `.python-version`. For one-off Python scripts that need Python 3.12+ stdlib modules (such as `tomllib`), run `uv run --no-project --python 3.12 python ...` instead of bare `python3`. Python dependencies for official model comparisons remain separate from the production runtime. Routine validation and default builds target Apple Silicon macOS with Metal, while portable compute backends (`wgpu` / `cpu`) stay decoupled from the Apple accelerator layer (`metal`, Neural Accelerator TensorOps, precompiled MSL) per [ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md) and [ADR-0013](adr/0013-architecture-subtraction-and-deep-seams.md). WASM and browser WebGPU remain retired.
 
 | Command | Coverage | Requirements |
 | --- | --- | --- |
-| `./scripts/check quick` | Live Cargo layout, profile policy, documented Cargo commands, manifest coverage, runtime and portable-dependency boundaries (`cargo tree --offline --locked` for `cpu`/`wgpu` closures plus portable kernel/image/desktop unit tests), local-only workflow policy, Python tests, attention negative controls and formatting | Rust with rustfmt; no weights or device |
-| `./scripts/check metal` | Hook wiring, quick checks, Clippy and tests for registered Metal manifests; production attention benchmark against the independent CPU f64 oracle | Real Apple Silicon Mac with rustfmt and clippy |
+| `./scripts/check quick` | Live Cargo layout, profile policy, documented Cargo commands, steering-doc relative links, single `Device::metal()` / `omni-kernel` GPU seam, manifest coverage, runtime and portable-dependency boundaries (`cargo tree --offline --locked` for `cpu`/`wgpu` closures plus portable kernel/image/desktop/lfm3 unit tests), local-only workflow policy, Python tests, attention negative controls and formatting | Rust with rustfmt; no weights or device |
+| `./scripts/check metal` | Hook wiring, quick checks, full `--workspace --all-targets` check, Clippy and tests for registered Metal manifests; production attention benchmark against the independent CPU f64 oracle | Real Apple Silicon Mac with rustfmt and clippy |
 | `./scripts/check native` | Build native app and ASR harness; ASR matrix, native pause/resume, lifecycle, TTS and music checks, including long streams and muted device callbacks | Logged-in macOS desktop, local weights/recordings and an output device |
 | `./scripts/check cpu` | Optional CPU diagnostics: quick checks, Clippy and library/integration tests for registered CPU-capable manifests | Rust with rustfmt and clippy; no weights |
 | `./scripts/check status` | Latest five check reports and their resume commands | Existing reports |
 
 Use `--list` to inspect a profile without executing it. The coverage source is `scripts/checks.json`; adding a crate without registering it fails the quick check. Remote CI is disabled; the repository gate rejects GitHub workflow YAML files. Run `metal` locally for routine GPU acceptance, and the affected `native` harness for desktop behavior. CPU checks remain an explicit diagnostic.
 
-Install local commit checks with `./scripts/install-hooks.py`, then verify them with `./scripts/install-hooks.py --check`. The installer preserves an existing hook under `artifacts/hooks/` and installs a forwarder that resolves the current checkout at invocation time, honoring `core.hooksPath`. Updates to `scripts/pre-commit` take effect immediately in every checkout using that hook. The Metal profile checks this wiring before running. Before compiling, the hook checks the live layout and repository policy. It then uses `./scripts/cargo check --locked` for staged source owners and their transitive dependents, followed by quick. The root manifest optionally depends on `omni-kernel`, so a dependency change in `crates/omni-kernel/Cargo.toml` refreshes both `crates/omni-kernel/Cargo.lock` and the root `Cargo.lock` in the same commit. The root `--locked` check fails until that root lock is current.
+Install local commit checks with `./scripts/install-hooks.py`, then verify them with `./scripts/install-hooks.py --check`. The installer preserves an existing hook under `artifacts/hooks/` and installs a forwarder that resolves the current checkout at invocation time, honoring `core.hooksPath`. Updates to `scripts/pre-commit` take effect immediately in every checkout using that hook. The Metal profile checks this wiring before running. Before compiling, the hook checks the live layout and repository policy. It then uses `./scripts/cargo check --locked` for staged source owners and their transitive dependents, followed by quick. The root manifest optionally depends on `omni-kernel`, so a dependency change in `crates/omni-kernel/Cargo.toml` refreshes the unified root `Cargo.lock` in the same commit. The root `--locked` check fails until that root lock is current.
 
-Audio checkpoint tests require a verified Cargo invocation and Cargo home. `./scripts/check` preserves an explicit `CARGO_HOME` or exports the default `$HOME/.cargo` before launching Cargo. For direct Cargo commands, set it first, for example `export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"`. The optional CPU profile first runs the real audio checkpoint compatibility test as a context precondition. If the Cargo parent or home cannot be verified, that step fails with an explicit diagnostic instead of counting the checkpoint test as passed. Ordinary builds still work in an unverified context, while the audio identity API returns an error; a direct full `cargo test --lib --tests` in that context will fail identity-dependent tests. Unsupported platforms cannot run the identity-dependent CPU suite as verified; this is not a model or hardware test. To exercise the unverified API separately, run the `audio_identity_matches_the_build_context_availability` test using the direct toolchain Cargo with `CARGO_HOME` unset; that one test does not certify the CPU suite.
+## Local artifacts and worktrees
 
-## Local artifacts
+Temporary worktrees belong under the primary checkout's ignored `artifacts/worktrees/`; keep their notes and evidence under `artifacts/`. Linked worktrees keep their own local `target/` (do not symlink into the primary `target/`). Before removing a finished worktree, check for active use and uncommitted or ignored files, preserve needed data, then use `git worktree remove`.
 
 `artifacts/` stays gitignored and holds check logs, waveforms, upstream checkouts and one-off measurements. Durable contracts and decisions go in `docs/`. A note that exists only under `artifacts/` is local evidence, not something the next checkout can read.
 
@@ -45,9 +45,9 @@ Routine `dev` and inherited `test` builds use `debug = "line-tables-only"`, `spl
 
 `debug-full` inherits the workspace's dev optimization, enables full packed DWARF debug information and incremental compilation, and writes under `target/debug-full/`. Release settings are independent. Shell examples in README/docs are checked for unregistered target overrides. Development-only Python reference oracles are declared in root `pyproject.toml` (`uv run --group <name> python scripts/...`) rather than per-model `.venv-*` directories.
 
-The Metal profile leaves the explicitly registered full-weight CPU-only integration tests in the optional CPU diagnostic; MiniCPM uses `metal_spot` for its GPU image parity. Every exclusion has an existing target and reason in `cpu_only_tests`, checked by the repository gate. Newly added integration targets are included automatically. The Metal profile explicitly includes the normally ignored Breeze tensor and shared-kernel tests. Makepad's audible output-device unit test stays ignored there; the native profile exercises device timing, drain and cancellation through the existing muted TTS suite.
+The Metal profile leaves any explicitly registered full-weight CPU-only integration tests in the optional CPU diagnostic. Every exclusion has an existing target and reason in `cpu_only_tests`, checked by the repository gate. Newly added integration targets are included automatically. The Metal profile explicitly includes the normally ignored Breeze tensor and shared-kernel tests. Makepad's audible output-device unit test stays ignored there; the native profile exercises device timing, drain and cancellation through the existing muted TTS suite.
 
-Clippy is strict for `hy-mt` and `omni-api`, whose existing checks enforce warning-free code. Other packages still have existing style warnings; those warnings remain visible in logs. `check_repo.py` catches named Python/MLX Cargo dependencies, aliases and literal subprocess launches in production source. It does not prove the absence of every possible FFI or indirect runtime path; review that boundary using `CODING_STANDARDS.md`.
+Clippy is strict for `hy-mt`, `omni-api`, `omni-hub`, and `omni-kernel`, whose existing checks enforce warning-free code. Other packages still have existing style warnings; those warnings remain visible in logs. `check_repo.py` catches named Python/MLX Cargo dependencies, aliases, literal subprocess launches, direct `Device::metal(...)` calls outside `omni-kernel`, direct `objc2-metal`/`cubecl-wgpu` dependencies outside `omni-kernel`, and broken relative links in steering docs. It does not prove the absence of every possible FFI or indirect runtime path; review that boundary using `CODING_STANDARDS.md`.
 
 Changes to native streaming, pause/stop or playback require the affected native regression suite. These suites inject recorded PCM and automate production callbacks; physical microphone capture and subjective listening require separate evidence. For ASR variants, reference generation and model-specific performance gates, follow `VALIDATION.md` and the relevant module README. The common profiles do not replace those specialized checks.
 
@@ -57,29 +57,23 @@ The pause validator checks each tail once processing reaches three seconds into 
 
 ## Vendored dependencies
 
-Burn backend, training, and platform-decoupling dependency rules are recorded in
-[ADR-0005](adr/0005-burn-dependency-boundaries.md) and
-[ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md). Quick checks
+Burn backend, platform-decoupling, and architecture-subtraction dependency rules are recorded in
+[ADR-0005](adr/0005-burn-dependency-boundaries.md),
+[ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md),
+[ADR-0012](adr/0012-burn-022-runtime-dispatch-and-backend-boundaries.md), and
+[ADR-0013](adr/0013-architecture-subtraction-and-deep-seams.md). Quick checks
 validate direct versions, explicit features, aliases, target-specific
 declarations, and locked portable (`cpu` / `wgpu`) `cargo tree --offline --locked`
 graphs for every decoupled manifest (ensuring `objc2-metal` and `cubecl-cpp`
 stay out of portable closures) alongside portable unit tests for
-`omni-kernel`, `omni-qwen-image`, and `r2t2-makepad`. Metal checks also inspect
-locked normal/build dependency graphs for every registered manifest on Apple
-Silicon macOS, selected GPU features, aligned shared-library versions and
-vendored patch routing. Dev/test graphs deliberately retain numerical references.
+`omni-kernel`, `omni-qwen-image`, `r2t2-makepad`, and `omni-lfm3`. Metal checks
+also inspect locked normal/build dependency graphs for every registered manifest
+on Apple Silicon macOS, selected GPU features, aligned shared-library versions
+and vendored patch routing. Dev/test graphs deliberately retain numerical
+references; production default/metal/wgpu dependency graphs contain zero
+`burn-autodiff`.
 
 Patches under `[patch.crates-io]` live once in the root workspace `Cargo.toml` (ADR-0006); member manifests must not declare `[patch.*]`. Each vendored crate under `vendor/` documents its delta in a `LOCAL-CHANGES.md` next to its sources.
-
-The text-condition backend migration has a full-checkpoint, cold-cache Metal
-gate. It exercises the public 1B loader at several prompt lengths against an
-independent CPU execution backend, including rejection controls for corrupted
-results. Run it separately in release mode with the local 1B checkpoint:
-
-```sh
-./scripts/cargo test --offline --locked --release --manifest-path crates/qwen-image/Cargo.toml \
-  --lib minicpm_1b_gpu_condition_matches_cpu_across_prompt_lengths -- --ignored --test-threads=1 --nocapture
-```
 
 ## Logs and interruptions
 
@@ -89,85 +83,20 @@ Live layout, profile and hook preflights run again on resume, even when sources 
 
 After interruption, inspect `./scripts/check status`, then use the report's `resume_command`. Resume writes a new report. A CPU resume reruns every step, even if the source and recorded environment are unchanged: the runner cannot fully establish that external Cargo configuration, compiler inputs and backend identity are unchanged. A quick resume may reuse passed steps only with unchanged sources, recorded environment and commands; missing logs and failed/running steps run again. Hardware checks always run anew. Model weights and hardware state are external inputs and are never certified by a reused CPU result.
 
-The CPU audio context precondition is rerun on resume along with the rest of the CPU profile, and `CARGO_HOME` is part of the recorded environment. If sources or the recorded environment have changed, CPU resume still starts all steps from the beginning; it keeps the earlier report only as history. A resume for a different profile is rejected.
-
-The build-context tests run the direct-Cargo verified and failure-closed probes in the optional CPU suite. Two rustup-specific positive probes are marked ignored there, so a direct-Cargo installation does not need a rustup proxy. An ignored probe is **not verified coverage**. For an explicit local rustup diagnostic, use a host with a rustup proxy at `$CARGO_HOME/bin/cargo` and a valid `RUSTUP_HOME` (or its default), and run:
-
-```sh
-CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=1 \
-  cargo test --offline --locked --manifest-path crates/omni-rsi/Cargo.toml \
-  --no-default-features --features native,cpu --test backend_production_context \
-  rustup_ -- --ignored --test-threads=1
-```
-
-The explicit rustup command fails if the proxy, rustup home, inspectable Cargo parent or verified identity is unavailable; it does not turn those conditions into a passing probe. Set `CARGO_HOME` before launching Cargo. On systems without rustup, report the rustup-specific coverage as not run; the production audio identity remains fail-closed when Cargo's actual parent or home cannot be verified.
-
 Before a long operation, keep the current objective, branch, approved scope, accepted decisions, changed paths, last report path and next command in `artifacts/task-checkpoint.json`. Keep its top-level fields about the current task; put older task records under `artifacts/` and link them from `history`. `NOTES.md` is a short human-readable summary pointing to that checkpoint and its history. Refresh both when a phase completes or a blocker changes. On continuation, read the current checkpoint and reports before opening historical records. A model/server streaming failure may prevent a final message even after files were written: inspect artifacts and running processes first. This repository's runner preserves local work; it cannot retry the hosting assistant's failed model stream.
 
 ## Performance measurement
 
 Absolute wall times on this machine swing with GPU thermal state (plain decode has measured 134→422 ms/token for the same workload). Performance claims therefore need an interleaved, same-state A/B:
 
-- Run the two variants back to back, alternating (old, new, old, new), same prompt and token count. Treat `MINICPM_DSPARK_TRACE=1`'s `propose` phase as the thermal indicator: only compare phases from runs whose propose times agree; scale expectations accordingly.
-- Durable baselines are release binaries in their own target dirs (e.g. `target/minicpm-v-old` holds the pre-fusion DSpark build). Do not rely on source backups under `/tmp` — they are volatile.
-- Per-kernel timing and launch counts come from the vendored cubecl logger, no instrumentation needed: `CUBECL_DEBUG_OPTION=profile` (or `profile-medium`/`profile-full`) plus a sink from `CUBECL_DEBUG_LOG` (`stdout`, `stderr`, `1` for `/tmp/cubecl.log`, or a path). Output streams one `| duration | KernelName |` line per launch (count with grep); it also slows execution, so use it for structure, not for wall-time claims. Env must be set before the first GPU client initializes.
-- The logger's per-kernel durations are queue-drain artifacts, not execution times: under async batch submission the sync point charges the drain to whichever kernel it lands in (a heavy kernel absorbs other kernels' time; light ones log ~0, even below their bandwidth floor). Launch counts stay exact. For per-kernel costs comparable across code variants, use an isolated micro-benchmark (one entry point in a loop with a single trailing sync — the pattern of `moe_bench_model_scale` in `crates/minicpm-v/src/moe_dense.rs`, `#[ignore]`d).
-- Perf claims written to `VALIDATION.md` or `artifacts/task-checkpoint.json` must name their source — isolated bench, profile log, or clean wall — and numbers from different sources are never compared or used as premises for each other. (A profile-log figure once carried into the checkpoint as "47 ms against a 30 ms floor" and cost a methodology rebuild to falsify.)
-- Phase-level timings for speculative decoding: `MINICPM_DSPARK_TRACE=1` prints propose/verify/accept/retain ms per cycle (plus per-cycle propose sub-splits: draft forward, logits, markov chain, readback). The draft block adapts over a fixed ladder `[3, 8, 16]`; `MINICPM_DSPARK_BLOCK=N` (1..=31) pins it for experiments. A block size not seen before pays a one-time autotune for its matmul/attention shapes (seconds, cached persistently under `target/autotune`), so first-run numbers for a new size are polluted — re-run before trusting them. Historical evidence and A/B tables live in `VALIDATION.md`.
-- Sustained GPU load puts this machine into a temporary degraded state (everything ~2.5x slower, even phases that skip the changed code; no `pmset` thermal warning). It recovers after minutes idle, not seconds — if a whole run looks uniformly bad, idle and re-measure before believing a regression. Never run tests and benchmarks concurrently: they contend for the GPU and pollute each other.
-- Compare per-kernel durations only within one thermal window (consecutive runs); prefer a same-binary kill switch (env var) over cross-binary A/Bs — it eliminates binary, numerics and thermal-pairing noise at once.
-- After editing kernels, confirm the benchmark binary was actually relinked before trusting numbers (check its mtime against the source, or `strings` for the kernel name) — a cached `cargo build` finishing in <1s is a warning sign, not a success.
-
-### Kapitsa #57 switches and gates
-
-One mechanism, one switch; every new switch defaults off. Mechanism map, code seams, measured
-outcomes and limits: [kapitsa-57.md](kapitsa-57.md). `MINICPM_DSPARK_TRACE=1` or `OMNI_AB_HEADER=1`
-prints the model-side header; a session with an engine switch on prints the engine header once per
-process. The environment override wins over an explicit config `false`, so leave an arm's variable
-unset when the harness owns that arm.
-
-| Switch | Default | Mechanism |
-| --- | --- | --- |
-| `MINICPM_DSPARK_TREE` | off | full-binary markov tree (adaptive runs only) |
-| `MINICPM_DSPARK_TREE_BEST` | off | best-first tree with the confidence prefix; implies tree mode |
-| `MINICPM_DSPARK_LEDGER` | off | calibrated verify-size ledger (`MINICPM_DSPARK_LEDGER_PATH`, `MINICPM_DSPARK_CHIP`) |
-
-The resin engine integration (`crates/resin-metal` and `vendor/resin-core`) and its `RESIN_*`
-switches have been removed from the workspace. The existing `MINICPM_DSPARK_BLOCK`,
-`MINICPM_DSPARK_LAYERS`, `MINICPM_DSPARK_MARKOV_QUANT` and `MINICPM_DSPARK_TRACE` switches are
-unchanged. Weight gates are `#[ignore]`d and skip when their checkpoint is absent; run them one at a
-time on an idle machine.
-
-```text
-# Model-side parity gates (historical; run from crates/minicpm-v if present).
-cargo test --no-default-features --features native,cpu --test multi_verify_parity -- --ignored --nocapture
-cargo test --release --features metal --test multi_verify_parity -- --ignored --nocapture
-cargo test --no-default-features --features native,cpu --test tree_best_parity -- --ignored --nocapture
-cargo test --release --features metal --test tree_best_parity -- --ignored --nocapture
-```
-
-## GPU reproduction and gates
-
-`./scripts/check metal` runs debug builds of every crate — unusable for iterating on the 35B checkpoint. Use these release commands from `crates/minicpm-v` (its manifest is not a root workspace member, so `-p omni-minicpm-v` from the repo root fails):
-
-```text
-# End-to-end dspark chain: phase averages plus propose sub-splits on stderr.
-MINICPM_DSPARK_TRACE=1 cargo run --release --features metal --bin minicpm-v -- generate \
-  --model ../../models/MiniCPM-V-4.7-35B-A3B-int4 \
-  --dspark ../../models/MiniCPM-V-4.7-35B-A3B-DSpark \
-  --prompt "…" --greedy --max-new-tokens 200 --no-think
-```
-
-Pick the harness by the path it exercises, not its name:
-
-| Command (from `crates/minicpm-v`) | Exercises |
-| --- | --- |
-| `--test greedy_parity` | 1B checkpoint on CPU (NdArray): text parity only, never dspark |
-| `--test verify_commit`, `--test verify_profile` (`#[ignore]`d) | 35B verify path on Metal |
-| `--lib moe_dense`, `--lib glue`, `--lib moe_bench` (`#[ignore]`d) | Metal kernel numerics and isolated per-kernel wall |
-| the dspark CLI above | the only end-to-end speculative chain (propose + verify + accept) |
-
-GPU gate list for kernel or model changes, serial and with nothing else on the GPU (~10 min): `cargo test --release --features metal --lib` → `--test verify_commit` → `--test metal_spot` → `--test greedy_parity` → `cargo check --no-default-features` → `cargo fmt --all -- --check`.
+- Run the two variants back to back, alternating (old, new, old, new), on identical prompts/inputs and output budgets, and compare only within one thermal window.
+- Pin durable A/B release binaries under `artifacts/baselines/<tag>/` with `./scripts/storage-report --pin-baseline <binary> --tag <name> --purpose "..."`. Do not rely on source backups under `/tmp` — they are volatile.
+- Per-kernel launch counts and approximate queue timings come from the CubeCL profiler logger: `CUBECL_DEBUG_OPTION=profile` (or `profile-medium`/`profile-full`) plus a sink from `CUBECL_DEBUG_LOG` (`stdout`, `stderr`, `1` for `/tmp/cubecl.log`, or a path). Output streams one `| duration | KernelName |` line per launch (count with grep); it slows execution, so use it for structure, not wall-time claims. Env must be set before the first GPU client initializes.
+- Profiler per-kernel durations are queue-drain artifacts, not isolated execution times: under async batch submission the sync point charges the drain to whichever kernel it lands in. Launch counts stay exact. For per-kernel costs comparable across code variants, use an isolated micro-benchmark (one entry point in a loop with a single trailing sync).
+- Perf claims written to `VALIDATION.md` or `artifacts/task-checkpoint.json` must name their source — isolated bench, profile log, or clean wall — and numbers from different sources are never compared or used as premises for each other.
+- First-run numbers for a new shape pay one-time autotune compilation (cached persistently under `target/autotune`), so warm up before measuring. Historical evidence and A/B tables live in `VALIDATION.md`.
+- Sustained GPU load can put the machine into a temporary degraded state (uniformly ~2.5× slower with no `pmset` thermal warning) that recovers after minutes idle. Never run tests and benchmarks concurrently: they contend for the GPU and pollute each other.
+- Prefer a same-binary kill switch (env var) over cross-binary A/Bs when feasible, and confirm the benchmark binary was actually relinked before trusting numbers.
 
 ## Bounded inspection
 

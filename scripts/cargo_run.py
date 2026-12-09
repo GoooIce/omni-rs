@@ -39,6 +39,32 @@ def command(checkout, arguments):
     return ["cargo", *forwarded, "--target-dir", str(target), *tail]
 
 
+def _is_makepad_duplicate_warning_start(line):
+    return (
+        line.startswith("warning: skipping duplicate package `")
+        and "github.com/makepad/makepad" in line
+    )
+
+
+def run_cargo(planned, cwd, env):
+    if env.get("OMNI_CARGO_RAW_STDERR") == "1":
+        return subprocess.call(planned, cwd=cwd, env=env)
+    process = subprocess.Popen(planned, cwd=cwd, env=env, stderr=subprocess.PIPE, text=True)
+    skip_continuation = False
+    assert process.stderr is not None
+    for line in process.stderr:
+        if _is_makepad_duplicate_warning_start(line):
+            skip_continuation = True
+            continue
+        if skip_continuation:
+            if line.startswith(("  ", "in favor of ")) or line.strip() == "":
+                continue
+            skip_continuation = False
+        sys.stderr.write(line)
+        sys.stderr.flush()
+    return process.wait()
+
+
 def main():
     try:
         arguments = sys.argv[1:]
@@ -54,7 +80,7 @@ def main():
             raise ValueError("Less than 8 GiB free before Cargo; inspect storage before continuing")
         env = os.environ.copy()
         env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
-        return subprocess.call(planned, cwd=ROOT, env=env)
+        return run_cargo(planned, cwd=ROOT, env=env)
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1

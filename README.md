@@ -165,7 +165,7 @@ curl -s http://127.0.0.1:8848/v1/translations \
 | WGPU | 通用计算后端 | 可移植 Burn/CubeCL GPU 路径（不含 Apple 专属依赖与 MSL passthrough） | `--no-default-features --features native,wgpu -- --backend wgpu` |
 | CPU | 通用计算后端 | 正确性对照与无 GPU 诊断，不承诺实时 | `--no-default-features --features native,cpu -- --backend cpu` |
 
-ANE 把 Burn 子图编译成 Core ML，再由 Swift 桥执行。无 ANE 分配或编译失败会按原因回退。2026-10-11 的固定 96 条中文集热态一轮 RTF 0.7708，但 40 秒连续输入 RTF 0.9951，30 分钟复测约 1.017，**长流验收未通过**。原生界面默认通过 `Ane<Metal>` 延迟路由将主路径留在 Metal。选择与对照见 [优化目标](docs/ane-optimization-goal.md) 和 [后端说明](crates/burn-ane/README.md)。
+实验性 ANE 后端已按 [ADR-0013](docs/adr/0013-architecture-subtraction-and-deep-seams.md) 退场（历史评测见 [优化目标](docs/ane-optimization-goal.md)），当前 Apple Silicon macOS 统一默认使用融合 Metal GPU 路径。
 
 WASM 与浏览器 WebGPU 推理后端已退役；非 Apple 平台的硬件调优与打包尚未开展，但通用 `wgpu` / `cpu` feature 闭包由 `./scripts/check quick` 持续守护，不误引入 `burn-ane`、`objc2-metal`、`mtl4` 或 CoreML。本地 HTTP API 与其浏览器客户端继续可用，推理在原生进程执行。已有浏览器验证只作为历史记录，旧构建缓存不自动删除。
 

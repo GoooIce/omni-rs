@@ -144,6 +144,9 @@ def plan(root, profile, output):
     elif profile == "metal":
         add("dependency-graphs", [python, "scripts/check_dependency_graphs.py",
                                   "--report", str(output / "dependency-graphs.json")], 180)
+        if any(row["path"] == "Cargo.toml" for row in config["manifests"]):
+            add("workspace-check", ["cargo", "check", "--offline", "--locked", "--workspace",
+                                    "--all-targets", "--target-dir", output_dir("Cargo.toml")], 600)
         for row in config["manifests"]:
             if not row["metal"]:
                 continue

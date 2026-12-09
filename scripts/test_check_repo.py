@@ -80,6 +80,61 @@ class RepositoryGateTests(unittest.TestCase):
             self.assertNotEqual(res2.returncode, 0)
             self.assertIn("unregistered CARGO_TARGET_DIR", res2.stderr)
 
+    def test_steering_doc_links_and_single_metal_seam_are_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "crates/omni-kernel/src").mkdir(parents=True)
+            (root / "crates/demo/src").mkdir(parents=True)
+            (root / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\n' + PROFILE_TEXT)
+            (root / "crates/omni-kernel/Cargo.toml").write_text(
+                '[package]\nname="omni-kernel"\nversion="0.1.0"\n[dependencies]\nobjc2-metal="0.3"\n'
+            )
+            (root / "crates/omni-kernel/src/lib.rs").write_text(
+                "pub fn metal_device() { let _ = Device::metal(Default::default()); }\n"
+            )
+            (root / "crates/demo/Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\n')
+            (root / "crates/demo/src/lib.rs").write_text("pub fn ok() {}\n")
+            (root / "AGENTS.md").write_text("See [README](README.md).\n")
+            (root / "README.md").write_text("# Fixture\n")
+            (root / "scripts/checks.json").write_text(json.dumps({
+                "manifests": [
+                    {"path": "Cargo.toml", "target": "target"},
+                    {"path": "crates/omni-kernel/Cargo.toml", "target": "target"},
+                    {"path": "crates/demo/Cargo.toml", "target": "target"},
+                ],
+                "profiles": POLICIES,
+                "forbidden_runtime_packages": [],
+            }))
+            def run():
+                return subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("check_repo.py")), "--root", str(root)],
+                    capture_output=True, text=True,
+                )
+            self.assertEqual(run().returncode, 0)
+
+            # Broken relative link in AGENTS.md
+            (root / "AGENTS.md").write_text("See [missing](docs/does-not-exist.md).\n")
+            res = run()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("broken relative link", res.stderr)
+            (root / "AGENTS.md").write_text("See [README](README.md).\n")
+
+            # Direct Device::metal(...) outside omni-kernel
+            (root / "crates/demo/src/lib.rs").write_text("pub fn bad() { Device::metal(Default::default()); }\n")
+            res = run()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("omni_kernel::metal_device()", res.stderr)
+            (root / "crates/demo/src/lib.rs").write_text("pub fn ok() {}\n")
+
+            # Direct objc2-metal / cubecl-wgpu dependency outside omni-kernel
+            (root / "crates/demo/Cargo.toml").write_text(
+                '[package]\nname="demo"\nversion="0.1.0"\n[dependencies]\nobjc2-metal="0.3"\n'
+            )
+            res = run()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("directly depends on objc2-metal", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

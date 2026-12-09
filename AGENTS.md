@@ -1,8 +1,7 @@
 # Working in omni-rs
 
 - Start with [README.md](README.md) for entry points and [CODING_STANDARDS.md](CODING_STANDARDS.md) for design decisions.
-- Use [docs/agent-workflow.md](docs/agent-workflow.md) for checks, compilation directories, bounded searches and interruption recovery. All 11 manifests in [scripts/checks.json](scripts/checks.json) belong to the root Cargo workspace (`resolver = "3"`) and share root `target/` and root `Cargo.lock` (see [ADR-0006](docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)).
-- Temporary worktrees belong under the primary checkout's ignored `artifacts/worktrees/`; keep their notes and evidence under `artifacts/`. Linked worktrees keep their own local `target/` (do not symlink into the primary `target/`). Before removing a finished worktree, check for active use and uncommitted or ignored files, preserve needed data, then use `git worktree remove`.
+- Use [docs/agent-workflow.md](docs/agent-workflow.md) for checks, compilation directories, temporary worktrees, bounded searches, one-off Python 3.12 scripts, and interruption recovery. All 11 manifests in [scripts/checks.json](scripts/checks.json) belong to the root Cargo workspace (`resolver = "3"`) and share root `target/` and root `Cargo.lock` (see [ADR-0006](docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)).
 - Native app behavior, desktop binary `./target/release/r2t2-makepad`, and regression commands: [prototypes/makepad/README.md](prototypes/makepad/README.md). Numerical and hardware evidence lives in [VALIDATION.md](VALIDATION.md) and the relevant module document under `docs/`.
 - ConvRot int8 matmul and Apple10 precompiled MSL seam: [crates/omni-kernel/src/int8_matmul.rs](crates/omni-kernel/src/int8_matmul.rs), [crates/omni-kernel/src/int8_tile64.metal](crates/omni-kernel/src/int8_tile64.metal), and [crates/omni-kernel/src/apple.rs](crates/omni-kernel/src/apple.rs).
 - Before writing or debugging a `#[cube]` kernel, read [docs/cube-dsl-pitfalls.md](docs/cube-dsl-pitfalls.md) (macro breaks, dtype defaults, weight layouts, GPU readback landmines). Performance A/B protocol and per-kernel profiling knobs: [docs/agent-workflow.md](docs/agent-workflow.md).
@@ -25,7 +24,7 @@ Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents
 
 ## Local validation
 
-Routine validation uses the local Apple Silicon GPU. Metal, the Makepad desktop app, microphone capture, and the Apple Neural Engine need a logged-in Apple Silicon Mac. Model weights are not part of environment setup.
+Routine validation uses the local Apple Silicon GPU. Metal, the Makepad desktop app, and microphone capture need a logged-in Apple Silicon Mac. Model weights are not part of environment setup.
 
 - Install or verify the forwarding commit hook with `./scripts/install-hooks.py` or `./scripts/install-hooks.py --check`.
 - Device-free checks: `./scripts/check quick`. GPU acceptance: `./scripts/check metal`; desktop changes also need the affected native harness. Remote CI is disabled. `cpu` is an optional local diagnostic.

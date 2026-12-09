@@ -61,6 +61,7 @@
       "path": "crates/omni-kernel/Cargo.toml",
       "cpu_features": "",
       "target": "target",
+      "strict_clippy": true,
       "metal": true
     },
     {

@@ -87,6 +87,26 @@ class CargoCommandTests(unittest.TestCase):
                 self.assertIn("unexpected member target entry", result.stderr)
                 self.assertFalse(marker.exists())
 
+    def test_cargo_run_folds_makepad_duplicate_package_warning(self):
+        import contextlib, io
+        from cargo_run import run_cargo
+
+        script = (
+            "import sys\n"
+            "sys.stderr.write("
+            "'warning: skipping duplicate package `bitflags v2.10.0 (https://github.com/makepad/makepad?rev=abc#abc)`:\\n'"
+            "'  /a/libs/vulkan/bitflags/Cargo.toml\\n'"
+            "'in favor of /a/libs/bitflags/Cargo.toml\\n\\n'"
+            "'error[E0425]: real compile error\\n'"
+            ")\n"
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = run_cargo([sys.executable, "-c", script], cwd=ROOT, env=os.environ.copy())
+        self.assertEqual(rc, 0)
+        self.assertNotIn("skipping duplicate package", buf.getvalue())
+        self.assertIn("error[E0425]: real compile error", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
