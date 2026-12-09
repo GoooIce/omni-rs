@@ -589,16 +589,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bincode"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
-dependencies = [
- "serde",
- "unty",
-]
-
-[[package]]
 name = "bindgen"
 version = "0.69.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -788,9 +778,10 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "burn"
 version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09357be5df46979e4d10052aafed65e77bbca82a7896fed75e1261d50e7699b8"
 dependencies = [
  "burn-core",
- "burn-dispatch",
  "burn-linalg",
  "burn-nn",
  "burn-optim",
@@ -799,36 +790,6 @@ dependencies = [
  "burn-store",
  "burn-vision",
  "cubecl",
-]
-
-[[package]]
-name = "burn-ane"
-version = "0.22.1"
-dependencies = [
- "bincode",
- "burn-backend",
- "burn-core",
- "burn-cubecl",
- "burn-dispatch",
- "burn-flex",
- "burn-fusion",
- "burn-ir",
- "burn-nn",
- "burn-router",
- "burn-std",
- "burn-tensor",
- "cubecl",
- "cubecl-common",
- "cubecl-wgpu",
- "half",
- "objc2",
- "objc2-metal",
- "pollster",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "wgpu",
 ]
 
 [[package]]
@@ -869,6 +830,8 @@ dependencies = [
 [[package]]
 name = "burn-backend-extension"
 version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44e9f488bc7c4754f007d1885f72314dc5b91848b05a892b29cd522d083e1d71"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -986,8 +949,9 @@ dependencies = [
 [[package]]
 name = "burn-dispatch"
 version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64d255d7609901f7aaf2138b394a6fe8dd8c7b526d1ed2736ba2c643944028fa"
 dependencies = [
- "burn-ane",
  "burn-autodiff",
  "burn-backend",
  "burn-backend-extension",
@@ -1027,6 +991,8 @@ dependencies = [
 [[package]]
 name = "burn-fusion"
 version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67c4c22adbda0d9c68eedf62b1802c94cd788807bafe2fc40767bc6ab91347b"
 dependencies = [
  "burn-backend",
  "burn-ir",
@@ -1161,6 +1127,8 @@ dependencies = [
 [[package]]
 name = "burn-router"
 version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ee6cc0353eb5c0aa07df9150c58887bcebfc55bdfe9476d8036c6be5ec4abdf"
 dependencies = [
  "burn-backend",
  "burn-fusion",
@@ -5675,7 +5643,6 @@ name = "omni-breeze-tts"
 version = "0.1.0"
 dependencies = [
  "burn",
- "burn-ane",
  "burn-cubecl",
  "clap",
  "ctrlc",
@@ -5727,7 +5694,6 @@ name = "omni-kernel"
 version = "0.1.0"
 dependencies = [
  "burn",
- "burn-ane",
  "burn-cubecl",
  "burn-dispatch",
  "burn-fusion",
@@ -6342,7 +6308,6 @@ name = "r2t2-makepad"
 version = "0.1.0"
 dependencies = [
  "burn",
- "burn-ane",
  "cpal",
  "hound",
  "makepad-widgets",
@@ -8249,12 +8214,6 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "unty"
-version = "0.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
 
 [[package]]
 name = "ureq"

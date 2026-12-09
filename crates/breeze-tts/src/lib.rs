@@ -8,7 +8,6 @@ mod metal_depth;
 mod ops;
 pub mod profile;
 pub mod reference;
-mod routing;
 pub mod sampling;
 pub mod script;
 mod script_batch;
@@ -386,7 +385,6 @@ impl Model {
         Ok(x)
     }
     pub fn encode_text(&self, ids: &[u32]) -> Result<Tensor<3>> {
-        let _routing = crate::routing::metal_phase(&self.device);
         Ok(self.text_projection.forward(
             self.text_encoder
                 .forward(self.text_input(ids)?, &mut self.text_encoder.cache()),
@@ -426,7 +424,6 @@ impl Model {
         reference: Option<&ReferenceAudio>,
         cancel: &AtomicBool,
     ) -> Result<Option<Tensor<3>>> {
-        let _routing = crate::routing::metal_phase(&self.device);
         let encode = |ids: &[u32]| -> Result<Option<Tensor<3>>> {
             Ok(self
                 .text_encoder
@@ -484,7 +481,6 @@ impl Model {
         cache: &mut TransformerCache,
         cancel: &AtomicBool,
     ) -> Result<Option<Tensor<3>>> {
-        let _routing = crate::routing::metal_phase(&self.device);
         let Some(input) = self.conditioning_input(prompt, reference, cancel)? else {
             return Ok(None);
         };

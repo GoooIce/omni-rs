@@ -15,71 +15,6 @@ struct Args {
     backend: DeviceKind,
     #[arg(long, value_enum, default_value = "f16", global = true)]
     precision: FloatKind,
-    /// Persistent Core ML cache; defaults to ~/Library/Caches/burn-ane.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true)]
-    ane_cache_dir: Option<PathBuf>,
-    /// Experimental direct MIL/ANE execution uses private Apple interfaces.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value = "coreml", value_parser = ["coreml", "direct"])]
-    ane_runtime: String,
-    /// 1 attempts ANE even for single-token graphs; higher values enable cost routing.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 1)]
-    ane_min_rows: usize,
-    /// Direct ANE KV capacity quantum; 0 disables specialization (no context limit).
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 128)]
-    ane_kv_bucket: usize,
-    /// Packed immutable weight cache budget in MiB; additional to resident models.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 4096)]
-    ane_weight_cache_mib: usize,
-    /// Resident serialized-model cache budget in MiB (not a process RSS limit).
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 8192)]
-    ane_graph_cache_mib: usize,
-    /// Maximum resident graph count, including small weight-free attention graphs.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 1024)]
-    ane_max_cached_graphs: usize,
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 112)]
-    ane_loaded_graphs: usize,
-    /// Direct ANE program replacement policy within the loaded-program budget.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value = "prefer-small")]
-    ane_program_cache_policy: burn::backend::ane::ProgramCachePolicy,
-    /// Maximum FP32-equivalent constant bytes per graph, in MiB (fusion limit).
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 256)]
-    ane_max_constant_mib: usize,
-    /// Maximum captured operations per graph (independent of cache budgets).
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 512)]
-    ane_max_ops: usize,
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true, default_value_t = 32)]
-    ane_row_bucket: usize,
-    /// Share single-token projection programs with multi-token row buckets.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true)]
-    ane_pad_single_row: bool,
-    /// Fuse single-token cached attention with its projections and FFN.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true)]
-    ane_fuse_single_token: bool,
-    /// Disable separation of cached Attention from row-bucketed projections/FFNs.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true)]
-    ane_no_separate_attention: bool,
-    /// Forbid Burn fallback. Core ML CPU assignments are reported separately.
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true)]
-    ane_strict: bool,
-    #[cfg(feature = "ane")]
-    #[arg(long, global = true)]
-    ane_trace: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -88,7 +23,6 @@ enum DeviceKind {
     Auto,
     Metal,
     Wgpu,
-    Ane,
     Cpu,
 }
 #[derive(Clone, Copy, ValueEnum)]
@@ -198,95 +132,21 @@ fn main() -> AnyResult<()> {
     let backend = match args.backend {
         DeviceKind::Auto if cfg!(all(target_os = "macos", feature = "metal")) => DeviceKind::Metal,
         DeviceKind::Auto if cfg!(feature = "wgpu") => DeviceKind::Wgpu,
-        DeviceKind::Auto
-            if cfg!(all(
-                target_os = "macos",
-                target_arch = "aarch64",
-                feature = "ane"
-            )) =>
-        {
-            DeviceKind::Ane
-        }
         DeviceKind::Auto if cfg!(feature = "cpu") => DeviceKind::Cpu,
         DeviceKind::Auto => {
             return Err(
-                "No backend enabled. Build with metal, wgpu, or ane; cpu is for reference diagnostics."
+                "No backend enabled. Build with metal or wgpu; cpu is for reference diagnostics."
                     .into(),
             );
         }
         selected => selected,
     };
     match backend {
-        DeviceKind::Ane => {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "ane"))]
-            {
-                use burn::backend::{
-                    AneDevice, AneOptions, AneRuntime, CubeDevice, FallbackPolicy, WgpuBackend,
-                    WgpuDevice,
-                };
-                let cache_dir = args.ane_cache_dir.clone().or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(|p| PathBuf::from(p).join("Library/Caches/burn-ane"))
-                });
-                let ane_device = AneDevice::new(
-                    CubeDevice::Wgpu(WgpuDevice::default().on(WgpuBackend::Metal)),
-                    AneOptions {
-                        runtime: if args.ane_runtime == "direct" {
-                            AneRuntime::Direct
-                        } else {
-                            AneRuntime::CoreMl
-                        },
-                        cache_dir,
-                        max_cached_bytes: args.ane_graph_cache_mib.saturating_mul(1024 * 1024),
-                        max_cached_graphs: args.ane_max_cached_graphs.max(1),
-                        max_loaded_direct_graphs: args.ane_loaded_graphs.max(1),
-                        program_cache_policy: args.ane_program_cache_policy,
-                        max_constant_bytes: args.ane_max_constant_mib.saturating_mul(1024 * 1024),
-                        max_graph_operations: args.ane_max_ops.max(1),
-                        row_bucket: args.ane_row_bucket,
-                        pad_single_row: args.ane_pad_single_row,
-                        fuse_single_token_attention: args.ane_fuse_single_token,
-                        max_cached_weight_bytes: args
-                            .ane_weight_cache_mib
-                            .saturating_mul(1024 * 1024),
-                        kv_bucket: args.ane_kv_bucket,
-                        separate_cached_attention: !args.ane_no_separate_attention,
-                        min_compute_rows: args.ane_min_rows,
-                        fallback: if args.ane_strict {
-                            FallbackPolicy::Error
-                        } else {
-                            FallbackPolicy::Allow
-                        },
-                        trace: args.ane_trace,
-                        ..Default::default()
-                    },
-                );
-                let device = Device::new(ane_device.clone());
-                eprintln!(
-                    "Burn ANE backend (experimental; unsupported subgraphs use the configured Burn fallback)"
-                );
-                let observe = |phase: &str| {
-                    eprintln!(
-                        "ANE phase {phase}: {}",
-                        serde_json::to_string(&ane_device.stats()).unwrap()
-                    );
-                };
-                let result = run(&args.command, precision, &device, Some(&observe));
-                eprintln!(
-                    "ANE statistics: {}",
-                    serde_json::to_string(&ane_device.stats())?
-                );
-                ane_device.clear_cache();
-                result
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "ane")))]
-            Err("ANE needs Apple Silicon, macOS 15+ and --features ane".into())
-        }
         DeviceKind::Metal => {
             #[cfg(all(target_os = "macos", feature = "metal"))]
             {
                 let device = Device::metal(Default::default());
-                run(&args.command, precision, &device, None)
+                run(&args.command, precision, &device)
             }
             #[cfg(not(all(target_os = "macos", feature = "metal")))]
             Err("Metal needs macOS and the metal feature".into())
@@ -295,7 +155,7 @@ fn main() -> AnyResult<()> {
             #[cfg(any(feature = "wgpu", feature = "metal"))]
             {
                 let device = Device::wgpu(Default::default());
-                run(&args.command, precision, &device, None)
+                run(&args.command, precision, &device)
             }
             #[cfg(not(any(feature = "wgpu", feature = "metal")))]
             Err("WGPU needs the wgpu feature".into())
@@ -306,7 +166,7 @@ fn main() -> AnyResult<()> {
                 if precision != Precision::F32 {
                     eprintln!("CPU reference backend uses FP32 precision.");
                 }
-                run(&args.command, Precision::F32, &Device::flex(), None)
+                run(&args.command, Precision::F32, &Device::flex())
             }
             #[cfg(not(feature = "cpu"))]
             Err("Build with --no-default-features --features native,cpu".into())
@@ -315,12 +175,7 @@ fn main() -> AnyResult<()> {
     }
 }
 
-fn run(
-    command: &Command,
-    precision: Precision,
-    device: &Device,
-    observer: Option<&dyn Fn(&str)>,
-) -> AnyResult<()> {
+fn run(command: &Command, precision: Precision, device: &Device) -> AnyResult<()> {
     precision.validate_device(device)?;
     match command {
         Command::Doctor => {
@@ -364,9 +219,6 @@ fn run(
             device
                 .sync()
                 .map_err(|e| format!("weight initialization failed: {e:?}"))?;
-            if let Some(observe) = observer {
-                observe("initialized");
-            }
             eprintln!("Burn backend: {device:?}");
             let model = Arc::new(loaded);
             eprintln!(
@@ -406,9 +258,6 @@ fn run(
                     RunOptions::default(),
                     |_| Ok(()),
                 )?;
-                if let Some(observe) = observer {
-                    observe("warmup");
-                }
             }
             let emit = |event| emit_event(event, options.json);
             let statistics = if let Some(path) = &options.audio {
@@ -459,9 +308,6 @@ fn run(
                 statistics.rtf,
                 statistics.p95_step_ms,
             );
-            if let Some(observe) = observer {
-                observe("measured");
-            }
             Ok(())
         }
         Command::Inspect { .. } => unreachable!(),

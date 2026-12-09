@@ -248,7 +248,7 @@ ASR、TTS 共用一个加锁的 ANE 会话，统一管理 112 个已加载程序
 直接引用共享表面，ANE 输出的 CPU 物化次数为 0；这不包括最终 token 的正常 CPU 读取。
 结果见 [ASR smoke](../artifacts/apple-shared-ane/asr-smoke.json)。
 
-```sh
+```text
 cargo test --manifest-path crates/burn-ane/Cargo.toml --release \
   --features metal-shared --test shared_metal -- --test-threads=1
 cargo build --manifest-path prototypes/makepad/Cargo.toml --release --example apple-hybrid

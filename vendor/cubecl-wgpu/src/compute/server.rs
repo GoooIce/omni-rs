@@ -127,36 +127,9 @@ impl<C: WgpuCompiler> WriteScoped for WgpuServer<C> {
 }
 
 impl<C: WgpuCompiler> WgpuServer<C> {
-    /// Access to the native wgpu device for hardware capability probes and zero-copy interop.
+    /// Access to the native wgpu device for hardware capability probes.
     pub fn wgpu_device(&self) -> wgpu::Device {
         self.device.clone()
-    }
-
-    /// Import initialized, immutable storage without copying its contents.
-    ///
-    /// # Safety
-    /// The buffer must belong to this device, be fully initialized, and have
-    /// `STORAGE`, `COPY_SRC`, and `COPY_DST` usages. Its external owner must keep
-    /// the allocation alive until the last native buffer reference is released and
-    /// must not write to it while any imported tensor/command can access it.
-    pub unsafe fn import_buffer(
-        &mut self,
-        buffer: wgpu::Buffer,
-        service: cubecl_common::device::ServiceId,
-        stream_id: StreamId,
-    ) -> cubecl_core::server::Handle {
-        let size = buffer.size();
-        assert!(size > 0);
-        assert!(buffer.usage().contains(
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST
-        ));
-        let handle = self
-            .scheduler
-            .stream(&stream_id)
-            .import_buffer(buffer);
-        cubecl_core::server::Handle::from_memory(handle, service, stream_id, size)
     }
 
     /// Create a new server.

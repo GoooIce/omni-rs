@@ -375,8 +375,6 @@ impl Synthesis {
             .collect();
         let computed = ready.len();
         if !ready.is_empty() {
-            #[allow(clippy::let_unit_value)]
-            let _routing = crate::routing::metal_phase(&model.device);
             if let Err(error) = packed::advance(model, members, &ready, emit, &mut completed) {
                 let _ = model.device.sync();
                 let message = error.to_string();

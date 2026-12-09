@@ -481,7 +481,6 @@ impl Transformer {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return None;
         }
-        let _routing = crate::routing::metal_phase(&x.device());
         let precision = dtype(&x);
         if self.residual_scale != 1.0 {
             x = x.cast(FloatDType::F32) * self.residual_scale;

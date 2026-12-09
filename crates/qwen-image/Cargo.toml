@@ -10,7 +10,6 @@ description = "Qwen-Image-2.1-Turbo local image inference in Rust and Burn"
 default = ["metal"]
 wgpu = ["burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence", "omni-r2t2/wgpu", "omni-kernel/wgpu", "dep:burn-cubecl", "dep:cubecl"]
 metal = ["wgpu", "burn/metal", "omni-r2t2/metal", "omni-kernel/metal", "dep:cubek-attention", "dep:cubecl-common", "dep:cubecl-cpp", "dep:cubecl-runtime", "dep:cubecl-wgpu", "dep:objc2-metal", "dep:wgpu"]
-ane = ["metal", "burn/ane", "omni-kernel/ane"]
 cpu = ["burn/flex", "omni-r2t2/cpu"]
 # Prompt-rewrite support (prompt assets, parser, OpenAI-compatible backend).
 rewrite = ["dep:omni-hub", "dep:base64"]

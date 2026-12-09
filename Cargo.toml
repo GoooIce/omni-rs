@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     ".",
     "crates/breeze-tts",
-    "crates/burn-ane",
     "crates/hy-mt",
     "crates/lfm3-omni",
     "crates/omni-api",
@@ -44,26 +43,6 @@ required-features = ["native", "metal"]
 name = "asr-batch-bench"
 required-features = ["native", "metal"]
 
-[[example]]
-name = "ane_backend"
-required-features = ["ane"]
-
-[[example]]
-name = "ane_metal"
-required-features = ["ane", "metal"]
-
-[[example]]
-name = "ane_blocks"
-required-features = ["ane", "metal"]
-
-[[example]]
-name = "stream_eval"
-required-features = ["ane", "metal"]
-
-[[example]]
-name = "stream_soak"
-required-features = ["ane", "metal", "microphone"]
-
 [features]
 default = ["native", "metal"]
 native = ["dep:clap", "dep:hound", "dep:memmap2", "dep:pollster"]
@@ -71,7 +50,6 @@ wgpu = ["burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence", "omni-k
 metal = ["wgpu", "burn/metal", "omni-kernel/metal"]
 cpu = ["burn/flex"]
 microphone = ["native", "dep:cpal", "dep:ctrlc"]
-ane = ["native", "metal", "burn/ane", "omni-kernel?/ane"]
 
 [dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
@@ -94,11 +72,6 @@ burn = { version = "=0.22.1", default-features = false, features = ["std", "flex
 pollster = "0.4"
 
 [patch.crates-io]
-burn = { path = "vendor/burn" }
-burn-backend-extension = { path = "vendor/burn-backend-extension" }
-burn-dispatch = { path = "vendor/burn-dispatch" }
-burn-fusion = { path = "vendor/burn-fusion" }
-burn-router = { path = "vendor/burn-router" }
 cubecl-cpp = { path = "vendor/cubecl-cpp" }
 cubecl-environment = { path = "vendor/cubecl-environment" }
 cubecl-runtime = { path = "vendor/cubecl-runtime" }

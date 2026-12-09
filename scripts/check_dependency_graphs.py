@@ -14,8 +14,8 @@ VULKAN_PACKAGES = {
     "ash", "gpu-allocator", "gpu-descriptor", "gpu-descriptor-types",
     "presser", "renderdoc-sys", "spirv",
 }
-DEFAULT_APPLE_PACKAGES = {"burn-ane", "objc2-metal", "cubecl-cpp"}
-DEFAULT_APPLE_FEATURES = {"metal", "ane", "metal-shared"}
+DEFAULT_APPLE_PACKAGES = {"objc2-metal", "cubecl-cpp"}
+DEFAULT_APPLE_FEATURES = {"metal"}
 PORTABLE_NON_APPLE_TARGET = "x86_64-unknown-linux-gnu"
 
 
@@ -105,7 +105,7 @@ def portable_graph_failures(root, packages, policy, *, mode, target):
             failures.append("portable wgpu graph includes burn-autodiff")
         # On macOS hosts, wgpu-hal uses objc2-metal as wgpu's native macOS driver.
         # Non-Apple targets must pull zero Apple packages (including objc2-metal);
-        # macOS host wgpu graphs must still exclude burn-ane and cubecl-cpp.
+        # macOS host wgpu graphs must still exclude cubecl-cpp.
         forbidden = (apple_packages - {"objc2-metal"}) if is_apple_target else (
             apple_packages | {"objc2", "objc2-quartz-core"}
         )
@@ -165,15 +165,11 @@ def cases(root, config):
         value = tomllib.loads((root / manifest).read_text())
         features = value.get("features", {})
         yield dict(manifest=manifest, mode="default", flags=[], training=manifest in training)
-        for backend in ("metal", "ane"):
-            if backend in features:
-                selected = (["native"] if "native" in features else []) + [backend]
-                yield dict(manifest=manifest, mode=backend,
-                           flags=["--no-default-features", "--features", ",".join(selected)],
-                           training=False)
-        if value.get("package", {}).get("name") == "burn-ane":
-            yield dict(manifest=manifest, mode="metal-shared",
-                       flags=["--features", "metal-shared"], training=False)
+        if "metal" in features:
+            selected = (["native"] if "native" in features else []) + ["metal"]
+            yield dict(manifest=manifest, mode="metal",
+                       flags=["--no-default-features", "--features", ",".join(selected)],
+                       training=False)
 
 
 def check(root, report_path):

@@ -564,10 +564,6 @@ impl Codec {
         Ok(self.decode_embeddings(x, state))
     }
     fn decode_embeddings(&self, x: Tensor<3>, state: &mut CodecState) -> Tensor<3> {
-        // Streaming decoder chunks repeatedly alternate convolution, Snake and
-        // transposed convolution. Measured boundary costs exceed ANE compute
-        // savings; keep this whole dependent phase on the existing Metal path.
-        let _routing = crate::routing::metal_phase(&self.device);
         let x = self
             .input
             .forward(self.pre_conv.forward(x, state).swap_dims(1, 2));

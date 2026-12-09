@@ -58,12 +58,6 @@
       "metal": true
     },
     {
-      "path": "crates/burn-ane/Cargo.toml",
-      "target": "target",
-      "strict_clippy": true,
-      "metal": true
-    },
-    {
       "path": "crates/omni-kernel/Cargo.toml",
       "cpu_features": "",
       "target": "target",
@@ -98,11 +92,6 @@
       "serde_json": "1.0.157"
     },
     "vendored_paths": {
-      "burn": "vendor/burn",
-      "burn-backend-extension": "vendor/burn-backend-extension",
-      "burn-dispatch": "vendor/burn-dispatch",
-      "burn-fusion": "vendor/burn-fusion",
-      "burn-router": "vendor/burn-router",
       "cubecl-cpp": "vendor/cubecl-cpp",
       "cubecl-environment": "vendor/cubecl-environment",
       "cubecl-runtime": "vendor/cubecl-runtime",
@@ -114,14 +103,11 @@
       "vulkan"
     ],
     "apple_only_packages": [
-      "burn-ane",
       "objc2-metal",
       "cubecl-cpp"
     ],
     "apple_only_features": [
-      "metal",
-      "ane",
-      "metal-shared"
+      "metal"
     ],
     "portable_manifests": {
       "Cargo.toml": {

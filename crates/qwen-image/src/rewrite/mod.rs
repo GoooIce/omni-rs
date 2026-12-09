@@ -313,12 +313,10 @@ pub fn resolve_canvas(
     }
 }
 
-/// The CLI's fallback backend factory, used when the crate is built without
-/// the `rewrite` feature: it fails loudly instead of silently passing the
-/// raw prompt through. With `rewrite` enabled the CLI constructs
-/// [`minicpm::MinicpmRewriter`] directly (the concrete backend type depends
-/// on the build's Burn backend).
-#[cfg(not(feature = "rewrite"))]
+/// The CLI's fallback backend factory: it fails loudly instead of silently
+/// passing the raw prompt through because no local CLI rewrite backend is
+/// compiled in (the desktop app uses [`openai`] when `feature = "rewrite"`
+/// is enabled).
 pub fn default_backend() -> Result<Box<dyn Rewriter>> {
     Err(Error::Config(
         "--rewrite 需要本地改写后端：官方流程使用 Qwen-Image-2.1-PE（Qwen3.5-VL 9B 微调）checkpoint，\
@@ -850,8 +848,7 @@ mod tests {
         assert_eq!(outcome.positive_prompt, "一只柯基");
         assert_eq!(outcome.ratio, RatioDecision::WhRatio(3, 2));
 
-        // Without the `rewrite` feature the CLI factory must fail loudly.
-        #[cfg(not(feature = "rewrite"))]
+        // Without a local CLI rewrite backend, the CLI factory must fail loudly.
         {
             let err = match default_backend() {
                 Ok(_) => panic!("expected a no-backend error"),

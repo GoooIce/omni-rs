@@ -988,11 +988,6 @@ impl crate::engine_harness::Adapter for Worker {
     fn check_files(path: &Path) -> Result<(), String> {
         check_files(path)
     }
-    fn after_command(&self) {
-        if let Some(device) = &self.device {
-            gpu::log_stats(device, "tts");
-        }
-    }
 
     fn load(
         &mut self,

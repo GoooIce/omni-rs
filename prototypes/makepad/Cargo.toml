@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [features]
-default = ["metal", "ane"]
+default = ["metal"]
 wgpu = [
     "omni-r2t2/wgpu",
     "burn/wgpu",
@@ -28,13 +28,6 @@ metal = [
     "omni-music/metal",
     "omni-lfm3/metal",
 ]
-ane = [
-    "metal",
-    "omni-r2t2/ane",
-    "burn/ane",
-    "omni-breeze-tts/ane",
-    "dep:burn-ane",
-]
 cpu = [
     "omni-r2t2/cpu",
     "burn/flex",
@@ -44,10 +37,6 @@ cpu = [
     "omni-music/cpu",
     "omni-lfm3/cpu",
 ]
-
-[[example]]
-name = "apple-hybrid"
-required-features = ["metal", "ane"]
 
 [dependencies]
 makepad-widgets = { git = "https://github.com/makepad/makepad", rev = "711521dbfaba2d04be4d88176deef367f33d9ed3", default-features = false }
@@ -64,6 +53,3 @@ omni-hy-mt = { path = "../../crates/hy-mt", default-features = false, features =
 omni-music = { path = "../../crates/omni-music", default-features = false }
 omni-lfm3 = { path = "../../crates/lfm3-omni", default-features = false }
 omni-hub = { path = "../../crates/omni-hub", default-features = false }
-
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-burn-ane = { path = "../../crates/burn-ane", version = "=0.22.1", default-features = false, features = ["metal-shared"], optional = true }

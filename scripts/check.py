@@ -149,8 +149,6 @@ def plan(root, profile, output):
                 continue
             name = Path(row["path"]).parent.name if "/" in row["path"] else "root"
             flags = ["--locked", "--manifest-path", row["path"], "--target-dir", output_dir(row["path"])]
-            if name == "burn-ane":
-                flags += ["--features", "metal-shared"]
             targets = ["--tests"] if name == "makepad" else ["--lib", "--tests"]
             add("clippy-" + name, ["cargo", "clippy", "--no-deps", *flags, *targets] +
                 (["--", "-D", "warnings"] if row.get("strict_clippy") else []))

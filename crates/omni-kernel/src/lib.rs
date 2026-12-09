@@ -1,7 +1,7 @@
 //! One adapter for lazy custom GPU kernels, used by the TTS, ASR, and image models.
 //!
 //! Kernel owners validate their shapes and implement a raw kernel. This module
-//! owns backend checks, device access, Fusion registration and the ANE handoff.
+//! owns backend checks, device access, and Fusion registration.
 //! No tensor is copied to CPU or synchronously read to cross this seam.
 #[cfg(feature = "wgpu")]
 use burn::tensor::{DType, Device, DispatchTensor, ExecutionError, Shape};
@@ -32,24 +32,11 @@ pub type Raw = CubeBackend;
 #[cfg(feature = "wgpu")]
 pub type RawTensor = CubeTensor;
 
-/// Return the actual GPU device only for supported backend and fallback policy.
-/// Image kernels can apply their hardware guard equally to Metal, Wgpu and Ane<Cube>.
+/// Return the actual GPU device for supported Cube(Wgpu) backends (Metal / WGPU).
 #[cfg(feature = "wgpu")]
 pub fn device(device: &Device) -> Option<&WgpuDevice> {
     match device.as_dispatch() {
         DispatchDevice::Cube(CubeDevice::Wgpu(device)) => Some(device),
-        #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-        DispatchDevice::Ane(device) => {
-            if device.options().ane_first
-                || device.options().fallback != burn_ane::FallbackPolicy::Allow
-            {
-                return None;
-            }
-            match device.fallback_device() {
-                CubeDevice::Wgpu(device) => Some(device),
-                _ => None,
-            }
-        }
         _ => None,
     }
 }
@@ -184,22 +171,8 @@ fn all_cube_wgpu_float(inputs: &[DispatchTensor]) -> bool {
     })
 }
 
-#[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-fn all_ane_wgpu_float(inputs: &[DispatchTensor]) -> bool {
-    use burn::backend::TensorMetadata;
-    inputs.iter().all(|t| {
-        t.autodiff == DispatchAutodiffContext::Disabled
-            && matches!(
-                &t.kind,
-                DispatchTensorKind::Ane(BackendTensor::Float(rt))
-                    if rt.client.prefers_fallback_kernels()
-                        && matches!(rt.device().fallback_device(), CubeDevice::Wgpu(_))
-            )
-    })
-}
-
 /// Register a single-output operation whose output dtype matches `inputs[0]`.
-/// Unsupported backends (Flex, Autodiff, strict ANE) decline cleanly.
+/// Unsupported backends (Flex, Autodiff) decline cleanly.
 #[cfg(feature = "wgpu")]
 pub fn dispatch<const N: usize>(
     name: &'static str,
@@ -219,24 +192,6 @@ pub fn dispatch<const N: usize>(
         let out = register_fused_dtype(name, inputs, shape, dtype, run);
         return Some(DispatchTensor {
             kind: DispatchTensorKind::Cube(BackendTensor::Float(out)),
-            autodiff: DispatchAutodiffContext::Disabled,
-        });
-    }
-    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-    if all_ane_wgpu_float(&inputs) {
-        let inputs = inputs.map(|t| match t.kind {
-            DispatchTensorKind::Ane(BackendTensor::Float(rt)) => rt,
-            _ => unreachable!("checked ANE float"),
-        });
-        let client = inputs[0].client.clone();
-        let out = client
-            .fallback_float(name, inputs, move |inputs| {
-                let dtype = inputs[0].dtype;
-                register_fused_dtype(name, inputs, shape, dtype, run)
-            })
-            .expect("custom GPU kernel handoff failed");
-        return Some(DispatchTensor {
-            kind: DispatchTensorKind::Ane(BackendTensor::Float(out)),
             autodiff: DispatchAutodiffContext::Disabled,
         });
     }
@@ -263,23 +218,6 @@ pub fn dispatch_dtype<const N: usize>(
         let out = register_fused_dtype(name, inputs, shape, out_dtype, run);
         return Some(DispatchTensor {
             kind: DispatchTensorKind::Cube(BackendTensor::Float(out)),
-            autodiff: DispatchAutodiffContext::Disabled,
-        });
-    }
-    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-    if all_ane_wgpu_float(&inputs) {
-        let inputs = inputs.map(|t| match t.kind {
-            DispatchTensorKind::Ane(BackendTensor::Float(rt)) => rt,
-            _ => unreachable!("checked ANE float"),
-        });
-        let client = inputs[0].client.clone();
-        let out = client
-            .fallback_float(name, inputs, move |inputs| {
-                register_fused_dtype(name, inputs, shape, out_dtype, run)
-            })
-            .expect("custom GPU kernel handoff failed");
-        return Some(DispatchTensor {
-            kind: DispatchTensorKind::Ane(BackendTensor::Float(out)),
             autodiff: DispatchAutodiffContext::Disabled,
         });
     }
@@ -356,29 +294,6 @@ mod tests {
         let gpu = WgpuDevice::default();
         let dev = Device::new(CubeDevice::Wgpu(gpu.clone()));
         assert_eq!(device(&dev), Some(&gpu));
-    }
-
-    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn ane_device_guard_respects_routing_and_strict_fallback_policy() {
-        use burn_ane::{AneDevice, AneOptions, FallbackPolicy};
-        for (ane_first, fallback, allowed) in [
-            (false, FallbackPolicy::Allow, true),
-            (true, FallbackPolicy::Allow, false),
-            (false, FallbackPolicy::Error, false),
-        ] {
-            let gpu = WgpuDevice::default();
-            let ane = AneDevice::<burn_cubecl::Cube>::new(
-                CubeDevice::Wgpu(gpu.clone()),
-                AneOptions {
-                    ane_first,
-                    fallback,
-                    ..Default::default()
-                },
-            );
-            let dev = Device::new(ane);
-            assert_eq!(device(&dev), allowed.then_some(&gpu));
-        }
     }
 
     #[cfg(feature = "wgpu")]

@@ -74,7 +74,7 @@ impl Adapter for Worker {
     const NAME: &'static str = "r2t2";
 
     fn new() -> Self {
-        // Defer GPU/ANE device initialization until a local model is loaded so
+        // Defer GPU device initialization until a local model is loaded so
         // external-only ASR runs never touch local hardware devices.
         Self {
             model: None,
@@ -93,11 +93,6 @@ impl Adapter for Worker {
     }
     fn check_files(path: &Path) -> Result<(), String> {
         crate::model_location::check_files(path)
-    }
-    fn after_command(&self) {
-        if let Some(device) = &self.device {
-            gpu::log_stats(device, "asr");
-        }
     }
 
     fn load(&mut self, path: &Path, context: &Context<Update>) -> Result<Update, Failure> {

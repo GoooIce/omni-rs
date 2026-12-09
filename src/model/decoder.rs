@@ -320,24 +320,6 @@ impl Decoder {
         mut outputs: Option<&mut Vec<Tensor<2>>>,
         mut trace: Option<&mut Vec<(String, Tensor<2>)>>,
     ) -> Result<Tensor<2>> {
-        // Keep prefill and recurrent KV updates on the same Metal path in the
-        // native latency policy. Per-small-graph switching changes the numeric
-        // boundaries inside cached decoding and adds repeated device fences.
-        // The acoustic encoder can still offload its larger graphs to ANE.
-        #[cfg(all(
-            feature = "ane",
-            feature = "metal",
-            target_os = "macos",
-            target_arch = "aarch64"
-        ))]
-        let _routing = match self.device.as_dispatch() {
-            burn::backend::DispatchDevice::Ane(device) if device.prefers_fallback_phases() => Some(
-                device
-                    .fallback_scope()
-                    .map_err(|e| Error::Inference(e.to_string()))?,
-            ),
-            _ => None,
-        };
         if inputs.is_empty() || inputs.len() != caches.len() {
             return Err(Error::Inference(
                 "decoder batch must contain one cache per input".into(),

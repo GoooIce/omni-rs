@@ -204,11 +204,11 @@ model = { path = "crates/model", default-features = false, features = ["cpu"] }
                    "crates/model/Cargo.toml", package="omni-minicpm-v")
         self.assertIn("features.default reaches cpu via model/cpu", self.errors())
 
-    def test_default_ane_cannot_pull_cpu_backend(self):
+    def test_default_gpu_feature_cannot_pull_cpu_backend(self):
         self.write(f"""
 [features]
-default = ["ane"]
-ane = ["burn/flex"]
+default = ["metal"]
+metal = ["burn/flex"]
 [dependencies]
 burn = {_BURN}
 """)
@@ -365,10 +365,10 @@ reference = { package = "burn-flex", version = "=0.22.1", default-features = fal
         self.assertIn("burn-flex must be activated by local feature cpu", self.errors())
 
     def test_vendored_paths_require_nonempty_local_changes_notes(self):
-        self.config["dependency_policy"]["vendored_paths"] = {"burn": "vendor/burn"}
+        self.config["dependency_policy"]["vendored_paths"] = {"cubecl-wgpu": "vendor/cubecl-wgpu"}
         self.write("")
         self.assertIn("must document patches in LOCAL-CHANGES.md", self.errors())
-        notes = self.root / "vendor/burn/LOCAL-CHANGES.md"
+        notes = self.root / "vendor/cubecl-wgpu/LOCAL-CHANGES.md"
         notes.parent.mkdir(parents=True, exist_ok=True)
         notes.write_text("# Local patch\n", encoding="utf-8")
         self.assertEqual(self.failures(), [])
@@ -421,8 +421,8 @@ external = { path = "vendor/external" }
         self.assertEqual(self.failures(), [])
 
     def test_path_dependency_ecosystem_pins_and_defaults_are_still_checked(self):
-        self.write("", "crates/burn-ane/Cargo.toml", package="burn-ane")
-        self.write('[dependencies]\nbackend = { package = "burn-ane", path = "crates/burn-ane" }')
+        self.write("", "crates/burn-custom/Cargo.toml", package="burn-custom")
+        self.write('[dependencies]\nbackend = { package = "burn-custom", path = "crates/burn-custom" }')
         self.assertIn("version must be '=0.22.1'", self.errors())
         self.assertIn("default-features must be false", self.errors())
 
@@ -433,7 +433,7 @@ burn = {_BURN}
 cubecl = {_CUBECL}
 wgpu = {_WGPU}
 [patch.crates-io]
-burn = {{ path = "vendor/burn" }}
+cubecl-wgpu = {{ path = "vendor/cubecl-wgpu" }}
 """)
         self.assertEqual(self.failures(), [])
 
@@ -454,8 +454,8 @@ burn = {{ path = "vendor/burn" }}
 
     def test_portable_manifests_reject_apple_only_packages_and_features(self):
         self.config["dependency_policy"].update({
-            "apple_only_packages": ["burn-ane", "objc2-metal", "cubecl-cpp"],
-            "apple_only_features": ["metal", "ane", "metal-shared"],
+            "apple_only_packages": ["objc2-metal", "cubecl-cpp"],
+            "apple_only_features": ["metal"],
             "portable_manifests": {"Cargo.toml": {"cpu": ["cpu"], "wgpu": ["wgpu"]}},
         })
         self.write(f"""

@@ -37,13 +37,12 @@ use cubecl_server::memory_management::{Cleanup, MemoryManagement};
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::{
-        ErrorGraph, FailureId, ManagedMemoryHandle, ManagedMemoryId, SharedMemoryBindings,
+        ErrorGraph, FailureId, ManagedMemoryHandle, SharedMemoryBindings,
     },
     metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
     stream::{StreamCapture, StreamMemory},
     timestamp_profiler::TimestampProfiler,
 };
-use hashbrown::HashMap;
 #[cfg(renderdoc)]
 use renderdoc::{RenderDoc, V100};
 use std::{future::Future, num::NonZero, pin::Pin, sync::Arc};
@@ -86,8 +85,6 @@ impl Timings {
 pub struct WgpuStream {
     /// The memory every buffer a user allocates lives in.
     pub memory: MemoryManagement<WgpuStorage>,
-    /// Externally owned buffers imported for zero-copy native interop (e.g. ANE IOSurface).
-    external: HashMap<ManagedMemoryId, (ManagedMemoryHandle, wgpu::Buffer)>,
     /// The memories the stream keeps for its own reads and launches.
     pub auxiliary: AuxiliaryMemory,
     pub device: wgpu::Device,
@@ -132,24 +129,15 @@ pub struct WgpuStream {
 
 impl StreamMemory for WgpuStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
-        if self.external.contains_key(&binding.memory.id()) {
-            return None;
-        }
         self.memory.failure(&binding.memory, binding.range())
     }
 
     fn taint(&mut self, binding: &BufferBinding, failure: FailureId, failures: &mut ErrorGraph) {
-        if self.external.contains_key(&binding.memory.id()) {
-            return;
-        }
         self.memory
             .taint(&binding.memory, binding.range(), failure, failures)
     }
 
     fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph) {
-        if self.external.contains_key(&binding.memory.id()) {
-            return;
-        }
         self.memory
             .written(&binding.memory, binding.range(), failures)
     }
@@ -169,12 +157,7 @@ impl RelocatableStream for WgpuStream {
     }
 
     fn bytes_allocated(&self) -> u64 {
-        let external_bytes: u64 = self
-            .external
-            .values()
-            .map(|(_, buffer)| buffer.size())
-            .sum();
-        self.memory.bytes_allocated() + self.auxiliary.bytes_allocated() + external_bytes
+        self.memory.bytes_allocated() + self.auxiliary.bytes_allocated()
     }
 
     fn relocate(&mut self, reason: RelocationReason, failures: &mut ErrorGraph) {
@@ -183,33 +166,14 @@ impl RelocatableStream for WgpuStream {
     }
 
     fn cleanup_memory(&mut self, failures: &mut ErrorGraph) {
-        self.external.retain(|_, (handle, _)| !handle.is_free());
         self.memory.cleanup(Cleanup::Explicit, failures);
         self.auxiliary.cleanup_uniforms();
     }
 }
 
 impl WgpuStream {
-    /// Import an externally owned buffer as a read-only managed handle on this stream.
-    pub(crate) fn import_buffer(&mut self, buffer: wgpu::Buffer) -> ManagedMemoryHandle {
-        self.external.retain(|_, (handle, _)| !handle.is_free());
-        let handle = ManagedMemoryHandle::new().read_only();
-        let id = handle.clone().binding().id();
-        self.external.insert(id, (handle.clone(), buffer));
-        handle
-    }
-
     /// The resource the bytes `binding` names live in.
     pub(crate) fn resource(&mut self, binding: BufferBinding) -> Result<WgpuResource, IoError> {
-        if let Some((_, buffer)) = self.external.get(&binding.memory.id()) {
-            let start = binding.offset_start.unwrap_or(0);
-            let end = buffer
-                .size()
-                .checked_sub(binding.offset_end.unwrap_or(0))
-                .expect("external buffer end offset out of bounds");
-            assert!(start <= end, "external buffer start offset out of bounds");
-            return Ok(WgpuResource::new(buffer.clone(), None, start, end - start));
-        }
         self.memory
             .get_resource(binding.memory, binding.offset_start, binding.offset_end)
     }
@@ -261,7 +225,6 @@ impl WgpuStream {
 
         Self {
             memory,
-            external: HashMap::new(),
             auxiliary,
             compute_pass: None,
             timings,

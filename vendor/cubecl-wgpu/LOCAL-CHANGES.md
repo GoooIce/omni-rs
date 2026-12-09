@@ -12,12 +12,7 @@ Changed files:
   bind-group layout for precompiled MSL passthrough shaders (`repr: None`) on macOS
   Metal, since `wgpu 30.0.0` rejects `layout: None` for passthrough shader stages.
 - `src/compute/server.rs`: expose `WgpuServer::wgpu_device()` (used by Apple10
-  capability probes in `omni-kernel` and `qwen-image`, and by `burn-ane` `metal-shared`)
-  and `unsafe fn WgpuServer::import_buffer(...)` (zero-copy buffer import for `burn-ane`).
-- `src/compute/stream.rs`: track externally imported read-only `wgpu::Buffer` handles
-  in `WgpuStream::external`, resolve them in `resource()`, bypass pool taint lookups
-  in `StreamMemory`, include their bytes in `bytes_allocated()`, and reclaim freed
-  entries in `cleanup_memory()` / `import_buffer()`.
+  capability probes in `omni-kernel` and `qwen-image`).
 
 See [ADR-0005](../../docs/adr/0005-burn-dependency-boundaries.md) and
 [ADR-0012](../../docs/adr/0012-burn-022-runtime-dispatch-and-backend-boundaries.md).

@@ -270,7 +270,7 @@ p95 的 1.00% 增幅不能解释为确定的性能变化；这次保留的是已
 
 复现回归、真实模型数值和长流输入（预热结束后计时，满 30 分钟按 Ctrl-C）：
 
-```sh
+```text
 cargo test --offline --manifest-path crates/burn-ane/Cargo.toml -- --test-threads=1
 artifacts/burn-ane-goal/surface-recovery-bin/ane_blocks --model models/Confucius4-R2T2 \
   --ane-runtime direct --row-bucket 64 --kv-bucket 256 --fuse-single-token \

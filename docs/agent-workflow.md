@@ -33,7 +33,7 @@ Records live in the primary checkout's `artifacts/storage-retention.json`; `--ke
 
 ## Compilation directories
 
-All 12 manifests in `scripts/checks.json` belong to the unified root Cargo workspace (`resolver = "3"`, see [ADR-0006](adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)) and share one workspace `Cargo.lock`, one `[patch.crates-io]`, one `[profile.*]` and one checkout-local `target/`. Linked worktrees keep their own local `target/` instead of symlinking into the primary checkout so Cargo's absolute-path hashing never pollutes the primary `target/`.
+All 11 manifests in `scripts/checks.json` belong to the unified root Cargo workspace (`resolver = "3"`, see [ADR-0006](adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)) and share one workspace `Cargo.lock`, one `[patch.crates-io]`, one `[profile.*]` and one checkout-local `target/`. Linked worktrees keep their own local `target/` instead of symlinking into the primary checkout so Cargo's absolute-path hashing never pollutes the primary `target/`.
 
 `./scripts/check` and `./scripts/cargo` resolve output paths from `scripts/checks.json`. Use `./scripts/cargo` for builds, tests and runs; it checks the live layout before launching Cargo and keeps program arguments after `--` intact. Run `uv run --no-project --python 3.12 python scripts/share-target.py` to remove any obsolete member or cross-worktree `target` symlinks (`--check` is read-only and is the first step of each check profile and the commit hook). Setup rejects real member `target/` directories so their contents are reconciled before removal.
 
@@ -62,14 +62,12 @@ Burn backend, training, and platform-decoupling dependency rules are recorded in
 [ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md). Quick checks
 validate direct versions, explicit features, aliases, target-specific
 declarations, and locked portable (`cpu` / `wgpu`) `cargo tree --offline --locked`
-graphs for every decoupled manifest (ensuring `burn-ane`, `objc2-metal`,
-and `cubecl-cpp` stay out of portable closures) alongside portable unit tests for
+graphs for every decoupled manifest (ensuring `objc2-metal` and `cubecl-cpp`
+stay out of portable closures) alongside portable unit tests for
 `omni-kernel`, `omni-qwen-image`, and `r2t2-makepad`. Metal checks also inspect
 locked normal/build dependency graphs for every registered manifest on Apple
 Silicon macOS, selected GPU features, aligned shared-library versions and
-vendored patch routing. Dev/test graphs deliberately retain numerical references;
-ANE's existing CPU fallback and RSI's default training graph are documented
-exceptions.
+vendored patch routing. Dev/test graphs deliberately retain numerical references.
 
 Patches under `[patch.crates-io]` live once in the root workspace `Cargo.toml` (ADR-0006); member manifests must not declare `[patch.*]`. Each vendored crate under `vendor/` documents its delta in a `LOCAL-CHANGES.md` next to its sources.
 

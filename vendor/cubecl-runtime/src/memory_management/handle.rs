@@ -11,7 +11,6 @@ pub struct ManagedMemoryHandle {
     descriptor: Arc<ManagedMemoryDescriptor>,
     // Holds only the reference counts of the handle.
     handle_count: Arc<()>,
-    read_only: bool,
 }
 
 /// Binding of a memory handle
@@ -40,7 +39,6 @@ impl Clone for ManagedMemoryHandle {
         Self {
             descriptor: self.descriptor.clone(),
             handle_count: self.handle_count.clone(),
-            read_only: self.read_only,
         }
     }
 }
@@ -208,14 +206,7 @@ impl ManagedMemoryHandle {
                 location: AtomicU64::new(MemoryLocation::uninit().to_bits()),
             }),
             handle_count: Arc::new(()),
-            read_only: false,
         }
-    }
-
-    /// Mark an externally imported handle as immutable so CubeCL never mutates it in-place.
-    pub fn read_only(mut self) -> Self {
-        self.read_only = true;
-        self
     }
 
     /// Retrieves the descriptor for the current handle.
@@ -226,7 +217,7 @@ impl ManagedMemoryHandle {
 
     /// Return whether the current handle can be modified in-place.
     pub fn can_mut(&self) -> bool {
-        !self.read_only && Arc::strong_count(&self.handle_count) <= 2
+        Arc::strong_count(&self.handle_count) <= 2
     }
 
     /// Whether a [binding](Self::binding) is out: something holds the

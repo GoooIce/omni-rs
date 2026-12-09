@@ -6,20 +6,15 @@ Omit dependency_policy to disable these checks; {} enables the base rules:
 
     "dependency_policy": {
         "unsupported_features": ["wasm", "webgpu", "vulkan"],
-        "training_manifests": ["crates/omni-rsi/Cargo.toml"],
-        "ndarray_fallbacks": {
-            "crates/burn-ane/Cargo.toml": "ANE host operations need CPU fallback"
-        }
+        "training_manifests": ["crates/omni-rsi/Cargo.toml"]
     }
 
 Direct burn/burn-* dependencies require =0.22.1, cubecl/cubecl-* require
 =0.11.4, cubek/cubek-* require =0.3.1, and wgpu requires =30.0.0. All require an explicit
 default-features = false, including development and path dependencies.
 Development dependencies may enable reference CPU/autodiff implementations.
-Default inference rejects CPU effects except the explicit ANE fallback.
+Default inference rejects CPU effects.
 training_manifests only permits training in the default feature closure.
-ndarray_fallbacks only permits direct production burn-ndarray in a package
-actually named burn-ane, with a nonempty reason.
 
 Repository-local path targets outside vendor/ are first-party. Their declared
 default features, even an empty list, require default-features = false.
@@ -207,7 +202,7 @@ def dependency_failures(root, config) -> list[str]:
                 if requested in unsupported:
                     failures.append(f"{relative}: features.{name} requests unsupported feature {member}")
         closures = {name: _closure(features, production, name)
-                    for name in features.keys() | {"cpu", "ane", "training"}}
+                    for name in features.keys() | {"cpu", "training"}}
         cpu_effects = _forwarded_effects(closures["cpu"], production)
         training_effects = _forwarded_effects(closures["training"], production)
 
