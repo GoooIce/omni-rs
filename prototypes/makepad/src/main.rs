@@ -1,5 +1,4 @@
 use makepad_widgets::*;
-mod asr;
 mod audio_spool;
 mod capture_buffer;
 mod clip_playback;
@@ -7,13 +6,11 @@ mod desktop_runtime;
 mod download_ui;
 mod engine;
 mod engine_harness;
-mod engine_ui;
 mod export;
 mod gpu;
 mod image_engine;
 mod image_ui;
 mod microphone;
-mod model_loader;
 mod model_location;
 mod models_state;
 mod music_engine;
@@ -30,6 +27,7 @@ mod transcription_ui;
 mod translation_engine;
 mod translation_ui;
 mod tts_engine;
+mod tts_script_schedule;
 mod tts_ui;
 mod workspace_ui;
 use desktop_runtime::Runtime;
@@ -1305,12 +1303,24 @@ impl App {
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        self.tts = Some(tts_ui::State::new(&root, self.runtime.clone()));
-        self.image = Some(image_ui::State::new(&root, self.runtime.clone()));
-        self.initialize_music(cx, &root);
-        self.initialize_omni(cx, &root);
+        self.initialize_downloads(cx, &root);
+        let asr_dir = self.checkpoint_directory(omni_hub::catalog::CheckpointId::Confucius4R2t2);
+        let tts_dir = self.checkpoint_directory(omni_hub::catalog::CheckpointId::BreezeTts2);
+        let image_dir =
+            self.checkpoint_directory(omni_hub::catalog::CheckpointId::QwenImage21Turbo);
+        let translation_dir = self.checkpoint_directory(omni_hub::catalog::CheckpointId::HyMt2_7b);
+        let music_root = self.music_models_root();
+        let omni_dir = self.checkpoint_directory(omni_hub::catalog::CheckpointId::Lfm3Omni2b);
+
+        self.tts = Some(tts_ui::State::new(&root, tts_dir, self.runtime.clone()));
+        self.image = Some(image_ui::State::new(image_dir, self.runtime.clone()));
+        self.initialize_music(cx, music_root);
+        self.initialize_omni(cx, omni_dir);
         self.refresh_workspace_layout(cx, 1000.0);
-        self.translation = Some(translation_ui::State::new(&root, self.runtime.clone()));
+        self.translation = Some(translation_ui::State::new(
+            translation_dir,
+            self.runtime.clone(),
+        ));
         self.ui
             .view(cx, ids!(asr_translation_group))
             .set_visible(cx, true);
@@ -1324,9 +1334,8 @@ impl MatchEvent for App {
         self.ui
             .label(cx, ids!(app_subtitle))
             .set_text(cx, "声音、文字、图像与音乐");
-        self.initialize_downloads(cx, &root);
-        self.open_transcription(cx, &root);
-        self.sync_transcription_download_directory(cx);
+        self.open_transcription(cx, &root, asr_dir);
+        self.refresh_download_controls(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {

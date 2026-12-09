@@ -9,9 +9,9 @@ use std::{
     fmt,
     path::Path,
     sync::{
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, OnceLock,
     },
 };
 

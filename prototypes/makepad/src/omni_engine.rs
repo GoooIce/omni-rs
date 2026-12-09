@@ -2,15 +2,15 @@
 use crate::engine_harness::{Adapter, Context, Event, Lifecycle};
 use crate::gpu;
 use omni_lfm3::{
+    Error, Result,
     generate::{EndReason, OmniEvent, OmniOptions, OutputMode},
     model::{Conversation, InputPart, OmniModel},
-    Error, Result,
 };
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -87,21 +87,10 @@ impl Adapter for Worker {
         }
     }
     fn check_files(path: &Path) -> std::result::Result<(), String> {
-        crate::model_location::require_files(
+        crate::model_location::check_checkpoint_ready(
+            omni_hub::catalog::CheckpointId::Lfm3Omni2b,
             path,
-            &[
-                "config.json",
-                "processor_config.json",
-                "generation_config.json",
-                "chat_template.jinja",
-                "tokenizer.json",
-                "tokenizer_config.json",
-            ],
-        )?;
-        crate::model_location::check_weights(path, "model")?;
-        let codec = path.join("audio_tokenizer");
-        crate::model_location::require_files(&codec, &["config.json"])?;
-        crate::model_location::check_weights(&codec, "model")
+        )
     }
     fn is_cancelled(error: &Error) -> bool {
         matches!(error, Error::Interrupted)

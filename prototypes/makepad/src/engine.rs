@@ -1,20 +1,21 @@
-use crate::asr::read_wav;
 use crate::engine_harness::Failure;
 use crate::engine_harness::{Adapter, Context, Event, Lifecycle};
 use crate::gpu;
 use crate::protocol::Update;
 use crate::resampler::NativeResampler;
 use crate::transcription_start::stream_config;
+use omni_hub::catalog::CheckpointId;
 use omni_hub::providers::{
-    encode_mono_wav_16k, map_asr_language_to_iso, ExternalProviderTarget, ProviderError,
-    TranscriptionRequest,
+    ExternalProviderTarget, ProviderError, TranscriptionRequest, encode_mono_wav_16k,
+    map_asr_language_to_iso,
 };
+use omni_r2t2::input::{AudioSource, WavSource};
 use omni_r2t2::{Model, Transcription, TranscriptionEvent};
 use std::{
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
@@ -92,14 +93,14 @@ impl Adapter for Worker {
         }
     }
     fn check_files(path: &Path) -> Result<(), String> {
-        crate::model_location::check_files(path)
+        crate::model_location::check_checkpoint_ready(CheckpointId::Confucius4R2t2, path)
     }
 
     fn load(&mut self, path: &Path, context: &Context<Update>) -> Result<Update, Failure> {
         let start = Instant::now();
         let device = self.device.get_or_insert_with(gpu::device);
         self.model = Some(Arc::new(
-            crate::model_loader::load(
+            Model::from_directory_cancellable(
                 path,
                 gpu::default_precision(),
                 device,
@@ -146,7 +147,7 @@ impl Adapter for Worker {
                 language,
             } => {
                 let model = self.model.as_ref().ok_or("请先载入模型")?.clone();
-                let pcm = read_wav(&path)?;
+                let pcm = read_wav_16k(&path)?;
                 let mut runner =
                     Transcription::new(model, stream_config(mode, false, language, context), 16000)
                         .map_err(Failure::from)?;
@@ -240,7 +241,7 @@ fn run_external_file(
     target: &ExternalProviderTarget,
     job: &Context<Update>,
 ) -> Result<Update, Failure> {
-    let pcm = read_wav(path)?;
+    let pcm = read_wav_16k(path)?;
     let audio_seconds = pcm.len() as f64 / 16_000.0;
     let filename = Path::new(path)
         .file_name()
@@ -417,6 +418,25 @@ fn upload_external_pcm(
         language: resp.language.unwrap_or_default(),
         ..Default::default()
     })
+}
+
+fn read_wav_16k(path: &str) -> Result<Vec<f32>, String> {
+    let mut source = WavSource::open(path).map_err(|e| e.to_string())?;
+    let rate = source.sample_rate();
+    let max_samples = rate as usize * 600;
+    let mut resampler = NativeResampler::new(rate, 16_000).map_err(str::to_owned)?;
+    let stop = AtomicBool::new(false);
+    let mut read_samples = 0usize;
+    let mut out = Vec::new();
+    while let Some(packet) = source.next_packet(&stop).map_err(|e| e.to_string())? {
+        read_samples = read_samples.saturating_add(packet.len());
+        if read_samples > max_samples {
+            return Err("原型支持最长 10 分钟的 WAV".into());
+        }
+        out.extend(resampler.push(&packet, false).map_err(str::to_owned)?);
+    }
+    out.extend(resampler.push(&[], true).map_err(str::to_owned)?);
+    Ok(out)
 }
 
 fn map_provider_error(err: ProviderError) -> Failure {

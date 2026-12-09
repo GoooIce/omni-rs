@@ -1,19 +1,17 @@
 use crate::ActionButtonState;
 use crate::{
-    model_location,
+    App, model_location,
     translation_engine::{Command, Engine},
-    App,
 };
 use makepad_widgets::*;
 use omni_hub::providers::CapabilitySlot;
 use omni_hy_mt::{Options, Request};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub struct State {
     engine: Engine,
     dialog: Option<crate::desktop_runtime::Dialog>,
     path: PathBuf,
-    settings: Option<PathBuf>,
     ready: bool,
     pub busy: bool,
     picking: bool,
@@ -28,9 +26,6 @@ impl State {
     pub fn ready(&self) -> bool {
         self.ready
     }
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
     pub fn set_directory(&mut self, dir: PathBuf) {
         self.path = dir;
         self.ready = false;
@@ -38,19 +33,11 @@ impl State {
     pub fn running(&self) -> Option<bool> {
         (self.busy && !self.picking).then_some(self.stopping)
     }
-    pub fn new(root: &Path, runtime: crate::desktop_runtime::Runtime) -> Self {
-        let settings = model_location::settings_path_for("HY_MT_SETTINGS_PATH", "hy-mt.json");
-        let path = model_location::initial_directory_for(
-            root,
-            settings.as_deref(),
-            "HY_MT_MODEL_DIR",
-            "models/Hy-MT2-7B",
-        );
+    pub fn new(path: PathBuf, runtime: crate::desktop_runtime::Runtime) -> Self {
         Self {
             engine: Engine::spawn_shared(SignalToUI::set_ui_signal, runtime),
             dialog: None,
             path,
-            settings,
             ready: false,
             busy: false,
             picking: false,
@@ -280,7 +267,7 @@ impl App {
         state.dialog = Some(dialog);
         state.picking = true;
         state.busy = true;
-        crate::engine_ui::choose_directory(cx, &state.path, "选择 Hy-MT2-7B 模型目录");
+        crate::workspace_ui::choose_directory(cx, &state.path, "选择 Hy-MT2-7B 模型目录");
     }
     pub fn handle_translation_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.translation.is_none() {
@@ -356,7 +343,7 @@ impl App {
             state.dialog = Some(dialog);
             state.picking = true;
             state.busy = true;
-            crate::engine_ui::choose_directory(cx, &state.path, "选择 Hy-MT2-7B 模型目录");
+            crate::workspace_ui::choose_directory(cx, &state.path, "选择 Hy-MT2-7B 模型目录");
             return;
         }
         if self
@@ -456,15 +443,20 @@ impl App {
             match update.kind {
                 "ready" => {
                     state.ready = true;
-                    if let Some(settings) = &state.settings {
-                        let _ = model_location::remember(settings, &state.path);
-                    }
+                    let remembered_path = state.path.clone();
                     if state.pending.is_none() {
                         state.busy = false;
                         state.current = None;
                     }
-                    if state.stopping {
+                    let stopping = state.stopping;
+                    if stopping {
                         state.stopping = false;
+                    }
+                    let _ = self.remember_checkpoint_directory(
+                        omni_hub::catalog::CheckpointId::HyMt2_7b,
+                        &remembered_path,
+                    );
+                    if stopping {
                         self.translation_status(cx, "翻译已停止 · 模型已就绪");
                         continue;
                     }

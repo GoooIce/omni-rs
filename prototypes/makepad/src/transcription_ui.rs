@@ -1,5 +1,5 @@
 use crate::protocol::{self, Update};
-use crate::{engine, model_location, ActionButtonState, App};
+use crate::{ActionButtonState, App, engine, model_location};
 use makepad_widgets::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +48,6 @@ pub struct State {
     picking_model: bool,
     picking_audio: bool,
     remember_model: bool,
-    settings_path: Option<std::path::PathBuf>,
     finish_recording: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     external_uploading: bool,
     external_error: Option<String>,
@@ -70,11 +69,6 @@ impl State {
 }
 
 impl App {
-    pub fn transcription_directory(&self) -> Option<std::path::PathBuf> {
-        (!self.transcription.directory.is_empty())
-            .then(|| std::path::PathBuf::from(&self.transcription.directory))
-    }
-
     pub fn apply_downloaded_asr_directory(&mut self, cx: &mut Cx, dir: &std::path::Path) {
         self.transcription.directory = dir.to_string_lossy().into_owned();
         self.ui
@@ -93,10 +87,12 @@ impl App {
         }
     }
 
-    pub fn open_transcription(&mut self, cx: &mut Cx, root: &std::path::Path) {
-        self.transcription.settings_path = model_location::settings_path();
-        let directory =
-            model_location::initial_directory(root, self.transcription.settings_path.as_deref());
+    pub fn open_transcription(
+        &mut self,
+        cx: &mut Cx,
+        root: &std::path::Path,
+        directory: std::path::PathBuf,
+    ) {
         self.transcription.directory = directory.to_string_lossy().into_owned();
         self.ui
             .text_input(cx, ids!(model_path))
@@ -442,7 +438,7 @@ impl App {
     }
 
     fn set_model_progress(&self, cx: &mut Cx, progress: f64) {
-        crate::engine_ui::set_progress(
+        crate::workspace_ui::set_progress(
             &self.ui,
             cx,
             ids!(model_progress),
@@ -505,7 +501,7 @@ impl App {
         self.transcription.busy = true;
         self.transcription.loading = true;
         let current = std::path::PathBuf::from(self.ui.text_input(cx, ids!(model_path)).text());
-        crate::engine_ui::choose_directory(
+        crate::workspace_ui::choose_directory(
             cx,
             &current,
             "选择 Confucius4-R2T2 模型目录（包含 config.json、tokenizer.json 和 safetensors 权重）",
@@ -534,14 +530,10 @@ impl App {
                 if self.transcription.remember_model {
                     self.transcription.remember_model = false;
                     let path = self.ui.text_input(cx, ids!(model_path)).text();
-                    let result = self
-                        .transcription
-                        .settings_path
-                        .as_deref()
-                        .ok_or_else(|| "找不到用户设置目录".to_owned())
-                        .and_then(|settings| {
-                            model_location::remember(settings, std::path::Path::new(&path))
-                        });
+                    let result = self.remember_checkpoint_directory(
+                        omni_hub::catalog::CheckpointId::Confucius4R2t2,
+                        std::path::Path::new(&path),
+                    );
                     if let Err(error) = result {
                         self.status(cx, &format!("模型已就绪 · 目录未能保存：{error}"));
                     }

@@ -66,7 +66,10 @@ impl Adapter for Worker {
         }
     }
     fn check_files(path: &Path) -> Result<(), String> {
-        crate::model_location::check_files(path)
+        crate::model_location::check_checkpoint_ready(
+            omni_hub::catalog::CheckpointId::HyMt2_7b,
+            path,
+        )
     }
     fn is_cancelled(error: &Error) -> bool {
         matches!(error, Error::Interrupted)
@@ -278,9 +281,11 @@ mod tests {
         assert_eq!(update.kind, "done");
         assert_eq!(update.job_id, 7);
         assert_eq!(update.text, "こんにちは世界");
-        assert!(captured
-            .lock()
-            .unwrap()
-            .contains("Translate the following text into Japanese."));
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .contains("Translate the following text into Japanese.")
+        );
     }
 }

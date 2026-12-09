@@ -2,10 +2,10 @@
 //! Pipeline models are scoped to each request and released before completion.
 use crate::engine_harness::{Adapter, Context, Event, Lifecycle};
 use crate::gpu;
-use omni_music::{pipeline, Error, Progress, SongRequest};
+use omni_music::{Error, Progress, SongRequest, pipeline};
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{Arc, atomic::Ordering},
 };
 
 pub enum Job {
@@ -218,24 +218,16 @@ fn check_models(
     request: &pipeline::Request,
 ) -> Result<(), (omni_hub::catalog::CheckpointId, String)> {
     use omni_hub::catalog::CheckpointId;
-    let required: &[(CheckpointId, &str)] = match request {
-        pipeline::Request::Analyze(_) => &[(CheckpointId::MertV2FullSong, "MERT-v2-FullSong")],
-        pipeline::Request::Transcribe { .. } => &[
-            (CheckpointId::MertV2FullSong, "MERT-v2-FullSong"),
-            (CheckpointId::SheetSage2, "SheetSage2"),
-        ],
-        pipeline::Request::Generate(_) => &[
-            (CheckpointId::Yue2_3b, "YuE2-3B"),
-            (CheckpointId::Yue2Vae, "YuE2-Vae"),
-        ],
-    };
-    for &(id, name) in required {
-        let dir = root.join(name);
-        crate::model_location::require_files(&dir, &["config.json"]).map_err(|e| (id, e))?;
-        crate::model_location::check_weights(&dir, "model").map_err(|e| (id, e))?;
-        if id == CheckpointId::Yue2_3b {
-            crate::model_location::require_files(&dir, &["qwen.tiktoken"]).map_err(|e| (id, e))?;
+    let required: &[CheckpointId] = match request {
+        pipeline::Request::Analyze(_) => &[CheckpointId::MertV2FullSong],
+        pipeline::Request::Transcribe { .. } => {
+            &[CheckpointId::MertV2FullSong, CheckpointId::SheetSage2]
         }
+        pipeline::Request::Generate(_) => &[CheckpointId::Yue2_3b, CheckpointId::Yue2Vae],
+    };
+    for &id in required {
+        let dir = root.join(id.descriptor().dir_name());
+        crate::model_location::check_checkpoint_ready(id, &dir).map_err(|e| (id, e))?;
     }
     Ok(())
 }

@@ -1,8 +1,8 @@
 //! Playback scheduling and lock-free consumption; no device or model dependency.
 use crate::capture_buffer::CaptureBuffer;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 pub struct Buffer {

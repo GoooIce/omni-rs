@@ -1,7 +1,7 @@
 use crate::gpu;
 use omni_hub::providers::ExternalProviderTarget;
 use omni_qwen_image::rewrite::{
-    openai::OpenAiRewriter, resolve_canvas, RewriteOutcome, Rewriter, TaskProfile,
+    RewriteOutcome, Rewriter, TaskProfile, openai::OpenAiRewriter, resolve_canvas,
 };
 use omni_qwen_image::{Config, Error, GeneratedImage, Model, ObservationRow, Options, Progress};
 use std::{
@@ -116,15 +116,11 @@ impl crate::engine_harness::Adapter for Worker {
         }
     }
     fn check_files(path: &Path) -> Result<(), String> {
+        crate::model_location::check_checkpoint_ready(
+            omni_hub::catalog::CheckpointId::QwenImage21Turbo,
+            path,
+        )?;
         Config::load(path).map_err(|e| e.to_string())?;
-        crate::model_location::require_files(path, &["processor/tokenizer.json"])?;
-        for (directory, name) in [
-            ("text_encoder", "model"),
-            ("transformer", "diffusion_pytorch_model"),
-            ("vae", "diffusion_pytorch_model"),
-        ] {
-            crate::model_location::check_weights(&path.join(directory), name)?;
-        }
         Ok(())
     }
     fn is_cancelled(error: &Error) -> bool {

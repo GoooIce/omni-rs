@@ -5,11 +5,11 @@ mod capture_buffer;
 #[allow(dead_code)]
 #[path = "../src/playback_buffer.rs"]
 mod playback_buffer;
-use playback_buffer::{estimated_seconds, AdaptiveBuffer, Buffer, Consumer};
+use playback_buffer::{AdaptiveBuffer, Buffer, Consumer, estimated_seconds};
 use serde::Deserialize;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Deserialize)]

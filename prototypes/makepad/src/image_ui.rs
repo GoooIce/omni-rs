@@ -1,12 +1,13 @@
 use crate::ActionButtonState;
 use crate::{
+    App,
     image_engine::{Command, Engine, RewriteTarget},
-    model_location, App,
+    model_location,
 };
 use makepad_widgets::*;
 use omni_hub::providers::CapabilitySlot;
-use omni_qwen_image::{dimensions, Options};
-use std::path::{Path, PathBuf};
+use omni_qwen_image::{Options, dimensions};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ImageControls {
@@ -32,7 +33,6 @@ pub struct State {
     saving_snapshot: Option<crate::export::Snapshot>,
     exporting: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     path: PathBuf,
-    settings: Option<PathBuf>,
     initialized: bool,
     ready: bool,
     busy: bool,
@@ -55,9 +55,6 @@ impl State {
     pub fn needs_model(&self) -> bool {
         !self.ready && !self.loading
     }
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
     pub fn set_directory_ready_for_load(&mut self, dir: PathBuf) {
         self.path = dir;
         self.needs_directory = false;
@@ -66,15 +63,7 @@ impl State {
         self.controls = None;
     }
 
-    pub fn new(root: &Path, runtime: crate::desktop_runtime::Runtime) -> Self {
-        let settings =
-            model_location::settings_path_for("QWEN_IMAGE_SETTINGS_PATH", "qwen-image.json");
-        let path = model_location::initial_directory_for(
-            root,
-            settings.as_deref(),
-            "QWEN_IMAGE_MODEL_DIR",
-            "models/Qwen-Image-2.1-Turbo",
-        );
+    pub fn new(path: PathBuf, runtime: crate::desktop_runtime::Runtime) -> Self {
         Self {
             engine: Engine::spawn_shared(SignalToUI::set_ui_signal, runtime),
             dialog: None,
@@ -83,7 +72,6 @@ impl State {
             saving_snapshot: None,
             exporting: None,
             path,
-            settings,
             initialized: false,
             ready: false,
             busy: false,
@@ -148,7 +136,7 @@ impl App {
             .set_text(cx, &message);
     }
     fn image_progress(&self, cx: &mut Cx, progress: f64) {
-        crate::engine_ui::set_progress(
+        crate::workspace_ui::set_progress(
             &self.ui,
             cx,
             ids!(image_progress),
@@ -232,7 +220,11 @@ impl App {
         i.needs_directory = false;
         i.picking = true;
         i.busy = true;
-        crate::engine_ui::choose_directory(cx, &i.path, "选择 Qwen-Image-2.1-Turbo 完整模型目录");
+        crate::workspace_ui::choose_directory(
+            cx,
+            &i.path,
+            "选择 Qwen-Image-2.1-Turbo 完整模型目录",
+        );
     }
     pub fn refresh_image_controls(&mut self, cx: &mut Cx) {
         let other_busy = self.inference_busy();
@@ -389,15 +381,18 @@ impl App {
                     self.ui
                         .view(cx, ids!(image_progress))
                         .set_visible(cx, false);
-                    let remembered = if i.remember {
+                    let remember_path = i.remember.then(|| {
                         i.remember = false;
-                        i.settings
-                            .as_deref()
-                            .map(|p| model_location::remember(p, &i.path))
-                            .transpose()
-                    } else {
-                        Ok(None)
-                    };
+                        i.path.clone()
+                    });
+                    let remembered = remember_path
+                        .map(|path| {
+                            self.remember_checkpoint_directory(
+                                omni_hub::catalog::CheckpointId::QwenImage21Turbo,
+                                &path,
+                            )
+                        })
+                        .transpose();
                     self.image_status(
                         cx,
                         &match remembered {
@@ -1304,9 +1299,11 @@ mod tests {
             assert_eq!(rows[0].cells().len(), step);
             assert_eq!(rows[0].slots()[0].unwrap().pixels[0], 1);
         }
-        assert!(board
-            .show(ObservationRow::Official, 1, 320, 240, &paint(99))
-            .is_err());
+        assert!(
+            board
+                .show(ObservationRow::Official, 1, 320, 240, &paint(99))
+                .is_err()
+        );
         assert_eq!(board.rows()[0].slots()[7].unwrap().pixels[0], 8);
     }
 }

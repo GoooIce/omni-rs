@@ -1,15 +1,15 @@
 use crate::{
-    omni_engine::{Command, Engine, Part},
     ActionButtonState, App,
+    omni_engine::{Command, Engine, Part},
 };
 use makepad_widgets::*;
 use omni_lfm3::generate::OutputMode;
 use std::{
     path::{Path, PathBuf},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
-        Arc,
     },
 };
 
@@ -20,7 +20,6 @@ enum Picking {
 }
 pub struct State {
     engine: Engine,
-    settings: Option<PathBuf>,
     dialog: Option<crate::desktop_runtime::Dialog>,
     picking: Option<Picking>,
     exporting: Option<Receiver<Result<String, String>>>,
@@ -47,10 +46,6 @@ impl State {
     fn new(runtime: crate::desktop_runtime::Runtime) -> Self {
         Self {
             engine: Engine::spawn_shared(SignalToUI::set_ui_signal, runtime),
-            settings: crate::model_location::settings_path_for(
-                "LFM3_SETTINGS_PATH",
-                "lfm3-omni.json",
-            ),
             dialog: None,
             picking: None,
             exporting: None,
@@ -98,14 +93,8 @@ fn part_label(part: &Part) -> String {
     }
 }
 impl App {
-    pub fn initialize_omni(&mut self, cx: &mut Cx, root: &Path) {
+    pub fn initialize_omni(&mut self, cx: &mut Cx, path: PathBuf) {
         let state = State::new(self.runtime.clone());
-        let path = crate::model_location::initial_directory_for(
-            root,
-            state.settings.as_deref(),
-            "LFM3_MODEL_DIR",
-            "models/LFM3-Omni-2B",
-        );
         self.ui
             .text_input(cx, ids!(omni_model))
             .set_text(cx, &path.to_string_lossy());
@@ -286,11 +275,15 @@ impl App {
                 state.ready = true;
                 state.can_continue = true;
                 state.loaded_path = state.loading_path.take();
-                if let (Some(settings), Some(path)) = (&state.settings, &state.loaded_path) {
-                    let _ = crate::model_location::remember(settings, path);
-                }
+                let loaded_path = state.loaded_path.clone();
                 state.transcript.clear();
                 state.audio = None;
+                if let Some(path) = loaded_path {
+                    let _ = self.remember_checkpoint_directory(
+                        omni_hub::catalog::CheckpointId::Lfm3Omni2b,
+                        &path,
+                    );
+                }
             } else if update.kind == "cleared" {
                 state.transcript.clear();
                 state.response.clear();
@@ -348,7 +341,7 @@ impl App {
         };
         state.dialog = Some(dialog);
         state.picking = Some(Picking::Model);
-        crate::engine_ui::choose_directory(
+        crate::workspace_ui::choose_directory(
             cx,
             Path::new(&self.ui.text_input(cx, ids!(omni_model)).text()),
             "选择 LFM3-Omni-2B 模型目录",
@@ -476,7 +469,7 @@ impl App {
             state.dialog = Some(dialog);
             if model {
                 state.picking = Some(Picking::Model);
-                crate::engine_ui::choose_directory(
+                crate::workspace_ui::choose_directory(
                     cx,
                     Path::new(&self.ui.text_input(cx, ids!(omni_model)).text()),
                     "选择 LFM3-Omni-2B 模型目录",

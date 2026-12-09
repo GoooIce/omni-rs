@@ -1,13 +1,14 @@
 //! Playback of a completed 48 kHz stereo clip. Conversion stays off the callback.
 use crate::resampler::NativeResampler;
 use cpal::{
-    traits::{DeviceTrait, HostTrait, StreamTrait},
     FromSample, SampleFormat, SizedSample,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use std::{
     sync::{
+        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc,
     },
     time::{Duration, Instant},
 };

@@ -1,7 +1,7 @@
 //! One model operation at a time, independent of pages, playback and exports.
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 #[derive(Default, Clone)]
 pub struct Runtime(Arc<Mutex<State>>);

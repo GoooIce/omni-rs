@@ -7,9 +7,9 @@ use crate::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
-        mpsc::{self, SyncSender},
         Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},

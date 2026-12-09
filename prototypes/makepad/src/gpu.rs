@@ -41,7 +41,7 @@ mod wgpu_common {
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod imp {
-    use super::{wgpu_common, Device};
+    use super::{Device, wgpu_common};
 
     pub use wgpu_common::{default_precision, gpu_device, initialize};
 
@@ -63,7 +63,7 @@ mod imp {
     not(all(feature = "metal", target_os = "macos"))
 ))]
 mod imp {
-    use super::{wgpu_common, Device};
+    use super::{Device, wgpu_common};
 
     pub use wgpu_common::{default_precision, gpu_device, initialize};
 

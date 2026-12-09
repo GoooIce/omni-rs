@@ -2,21 +2,19 @@
 //! workbench panels) and the unified Models & Download Settings panel.
 
 use crate::models_state::{
-    slot_index, CheckpointLifecycle, FallbackPreset, ModelsController, RecoveryCardModel,
-    RoutePreset, SettingsTab, TokenFieldState,
+    DownloadCommand, FallbackPreset, ModelsController, ProviderCommand, ProviderOutcome,
+    RecoveryCardModel, RoutePreset, TokenCommand, TokenTarget, TokenView,
 };
 use crate::{ActionButtonState, App};
 use makepad_widgets::*;
 use omni_hub::catalog::CheckpointId;
-use omni_hub::credentials::CredentialStore;
 use omni_hub::providers::{CapabilitySlot, ExternalProviderTarget};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy)]
-enum TokenTarget {
-    Hf,
-    ModelScope,
-    ProviderApiKey,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    ModelsAndDownload,
+    ExternalProviders,
 }
 
 struct TokenFieldIds {
@@ -37,6 +35,7 @@ struct RecoveryCardIds {
 }
 
 struct SlotRowIds {
+    index: usize,
     slot: CapabilitySlot,
     badge: &'static [LiveId],
     local: &'static [LiveId],
@@ -49,6 +48,7 @@ struct SlotRowIds {
 fn slot_rows() -> [SlotRowIds; 4] {
     [
         SlotRowIds {
+            index: 0,
             slot: CapabilitySlot::PromptEnhancement,
             badge: ids!(slot_enhance_badge),
             local: ids!(slot_enhance_local),
@@ -58,6 +58,7 @@ fn slot_rows() -> [SlotRowIds; 4] {
             use_first: ids!(slot_enhance_use_first),
         },
         SlotRowIds {
+            index: 1,
             slot: CapabilitySlot::Asr,
             badge: ids!(slot_asr_badge),
             local: ids!(slot_asr_local),
@@ -67,6 +68,7 @@ fn slot_rows() -> [SlotRowIds; 4] {
             use_first: ids!(slot_asr_use_first),
         },
         SlotRowIds {
+            index: 2,
             slot: CapabilitySlot::Tts,
             badge: ids!(slot_tts_badge),
             local: ids!(slot_tts_local),
@@ -76,6 +78,7 @@ fn slot_rows() -> [SlotRowIds; 4] {
             use_first: ids!(slot_tts_use_first),
         },
         SlotRowIds {
+            index: 3,
             slot: CapabilitySlot::Translation,
             badge: ids!(slot_translation_badge),
             local: ids!(slot_translation_local),
@@ -85,6 +88,15 @@ fn slot_rows() -> [SlotRowIds; 4] {
             use_first: ids!(slot_translation_use_first),
         },
     ]
+}
+
+fn slot_model_input_ids(slot: CapabilitySlot) -> &'static [LiveId] {
+    match slot {
+        CapabilitySlot::PromptEnhancement => ids!(slot_enhance_model),
+        CapabilitySlot::Asr => ids!(slot_asr_model),
+        CapabilitySlot::Tts => ids!(slot_tts_model),
+        CapabilitySlot::Translation => ids!(slot_translation_model),
+    }
 }
 
 struct RowIds {
@@ -204,21 +216,20 @@ fn checkpoint_rows() -> [RowIds; 9] {
 }
 
 pub struct UiState {
-    pub ctrl: ModelsController,
+    ctrl: ModelsController,
+    settings_open: bool,
+    settings_tab: SettingsTab,
     picking: Option<CheckpointId>,
     dialog: Option<crate::desktop_runtime::Dialog>,
-    pub asr_missing_shown: bool,
-    pub asr_load_error: Option<String>,
-    pub tts_missing_shown: bool,
-    pub tts_load_error: Option<String>,
-    pub translation_missing_shown: bool,
-    pub image_missing_shown: bool,
-    pub image_load_error: Option<String>,
-    pub music_missing_checkpoint: Option<CheckpointId>,
-    pub omni_missing_shown: bool,
-    last_hf_rendered: String,
-    last_ms_rendered: String,
-    last_provider_key_rendered: String,
+    asr_missing_shown: bool,
+    asr_load_error: Option<String>,
+    tts_missing_shown: bool,
+    tts_load_error: Option<String>,
+    translation_missing_shown: bool,
+    image_missing_shown: bool,
+    image_load_error: Option<String>,
+    music_missing_checkpoint: Option<CheckpointId>,
+    omni_missing_shown: bool,
 }
 
 impl UiState {
@@ -226,6 +237,8 @@ impl UiState {
         let ctrl = ModelsController::new(root.to_path_buf(), SignalToUI::set_ui_signal);
         Self {
             ctrl,
+            settings_open: false,
+            settings_tab: SettingsTab::ModelsAndDownload,
             picking: None,
             dialog: None,
             asr_missing_shown: false,
@@ -237,141 +250,130 @@ impl UiState {
             image_load_error: None,
             music_missing_checkpoint: None,
             omni_missing_shown: false,
-            last_hf_rendered: String::new(),
-            last_ms_rendered: String::new(),
-            last_provider_key_rendered: String::new(),
         }
     }
 }
 
 impl App {
     pub fn initialize_downloads(&mut self, cx: &mut Cx, root: &Path) {
-        let mut state = UiState::new(root);
+        let state = UiState::new(root);
 
-        // Sync existing panel directories (including env overrides used by harnesses)
-        // into ModelsController so readiness reflects the exact active paths.
-        if let Some(dir) = self.transcription_directory() {
-            state.ctrl.set_directory(CheckpointId::Confucius4R2t2, dir);
-        }
-        if let Some(t) = &self.tts {
-            state
-                .ctrl
-                .set_directory(CheckpointId::BreezeTts2, t.path().to_path_buf());
-        }
-        if let Some(tr) = &self.translation {
-            state
-                .ctrl
-                .set_directory(CheckpointId::HyMt2_7b, tr.path().to_path_buf());
-        }
-        if let Some(img) = &self.image {
-            state
-                .ctrl
-                .set_directory(CheckpointId::QwenImage21Turbo, img.path().to_path_buf());
-        }
-        let music_root = PathBuf::from(self.ui.text_input(cx, ids!(music_models)).text());
-        if !music_root.as_os_str().is_empty() {
-            for (id, sub) in [
-                (CheckpointId::MertV2FullSong, "MERT-v2-FullSong"),
-                (CheckpointId::SheetSage2, "SheetSage2"),
-                (CheckpointId::Yue2_3b, "YuE2-3B"),
-                (CheckpointId::Yue2Vae, "YuE2-Vae"),
-            ] {
-                state.ctrl.set_directory(id, music_root.join(sub));
-            }
-        }
-        let omni_dir = PathBuf::from(self.ui.text_input(cx, ids!(omni_model)).text());
-        if !omni_dir.as_os_str().is_empty() {
-            state.ctrl.set_directory(CheckpointId::Lfm3Omni2b, omni_dir);
-        }
-
-        // Seed route & token inputs once without clobbering later unsaved edits.
+        // Seed route, token, and provider inputs once without clobbering later unsaved edits.
+        let view = state.ctrl.downloads_view();
         self.ui
             .text_input(cx, ids!(mirror_url_input))
-            .set_text(cx, &state.ctrl.route_draft.mirror_url);
+            .set_text(cx, &view.mirror_url);
         self.ui
             .text_input(cx, ids!(proxy_url_input))
-            .set_text(cx, &state.ctrl.route_draft.proxy_url);
-
-        state.last_hf_rendered = self.apply_token_input(
-            cx,
-            ids!(hf_token_input),
-            &state.ctrl.hf_token,
-            state.ctrl.credentials.as_ref(),
-        );
-        state.last_ms_rendered = self.apply_token_input(
-            cx,
-            ids!(ms_token_input),
-            &state.ctrl.ms_token,
-            state.ctrl.credentials.as_ref(),
-        );
-
-        self.seed_provider_inputs_from_state(cx, &mut state);
+            .set_text(cx, &view.proxy_url);
+        self.apply_token_view(cx, ids!(hf_token_input), &view.hf_token);
+        self.apply_token_view(cx, ids!(ms_token_input), &view.ms_token);
+        self.seed_provider_inputs(cx, &state);
 
         self.downloads = Some(state);
-        self.refresh_download_controls(cx);
     }
 
-    fn apply_token_input(
-        &self,
-        cx: &mut Cx,
-        input_id: &[LiveId],
-        field: &TokenFieldState,
-        store: &dyn CredentialStore,
-    ) -> String {
-        let (text, ro) = field.rendered_input(store);
+    pub fn checkpoint_directory(&self, id: CheckpointId) -> PathBuf {
+        self.downloads
+            .as_ref()
+            .expect("downloads initialized before panels")
+            .ctrl
+            .directory(id)
+    }
+
+    pub fn music_models_root(&self) -> PathBuf {
+        self.downloads
+            .as_ref()
+            .expect("downloads initialized before panels")
+            .ctrl
+            .music_models_root()
+    }
+
+    pub fn remember_checkpoint_directory(
+        &mut self,
+        id: CheckpointId,
+        dir: &Path,
+    ) -> Result<(), String> {
+        let Some(d) = self.downloads.as_mut() else {
+            return Err("找不到用户设置状态".to_owned());
+        };
+        d.ctrl.remember_directory(id, dir)
+    }
+
+    pub fn remember_music_models_root(&mut self, root: &Path) -> Result<(), String> {
+        let Some(d) = self.downloads.as_mut() else {
+            return Err("找不到用户设置状态".to_owned());
+        };
+        d.ctrl.remember_music_root(root)
+    }
+
+    fn apply_token_view(&self, cx: &mut Cx, input_id: &[LiveId], view: &TokenView) {
         let input = self.ui.text_input(cx, input_id);
-        input.set_is_password(cx, field.is_masked());
-        input.set_text(cx, &text);
-        input.set_is_read_only(cx, ro);
-        text
+        input.set_is_password(cx, view.is_masked);
+        input.set_text(cx, &view.input_text);
+        input.set_is_read_only(cx, view.is_read_only);
     }
 
-    pub fn sync_transcription_download_directory(&mut self, cx: &mut Cx) {
-        if let Some(dir) = self.transcription_directory() {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.set_directory(CheckpointId::Confucius4R2t2, dir);
-            }
-            self.refresh_download_controls(cx);
-        }
-    }
-
-    fn seed_provider_inputs_from_state(&self, cx: &mut Cx, state: &mut UiState) {
-        let draft = &state.ctrl.provider_draft;
+    fn seed_provider_inputs(&self, cx: &mut Cx, state: &UiState) {
+        let form = state.ctrl.provider_form_view();
         self.ui
             .text_input(cx, ids!(provider_id_input))
-            .set_text(cx, &draft.id);
+            .set_text(cx, &form.id);
         self.ui
             .text_input(cx, ids!(provider_name_input))
-            .set_text(cx, &draft.name);
+            .set_text(cx, &form.name);
         self.ui
             .text_input(cx, ids!(provider_base_url_input))
-            .set_text(cx, &draft.base_url);
+            .set_text(cx, &form.base_url);
         self.ui
             .text_input(cx, ids!(provider_timeout_input))
-            .set_text(cx, &draft.timeout_secs);
+            .set_text(cx, &form.timeout_secs);
         self.ui
             .text_input(cx, ids!(provider_api_key_env_input))
-            .set_text(cx, &draft.api_key_env);
+            .set_text(cx, &form.api_key_env);
         self.ui
             .text_input(cx, ids!(provider_custom_headers_input))
-            .set_text(cx, &draft.custom_headers);
-
-        state.last_provider_key_rendered = self.apply_token_input(
-            cx,
-            ids!(provider_api_key_input),
-            &state.ctrl.provider_api_key,
-            state.ctrl.credentials.as_ref(),
-        );
+            .set_text(cx, &form.custom_headers);
+        self.apply_token_view(cx, ids!(provider_api_key_input), &form.api_key);
 
         for row in slot_rows() {
             self.ui
                 .text_input(cx, row.model)
-                .set_text(cx, &state.ctrl.slot_drafts[slot_index(row.slot)].model);
+                .set_text(cx, &form.slot_models[row.index]);
         }
-        self.ui.text_input(cx, ids!(slot_tts_voice)).set_text(
-            cx,
-            &state.ctrl.slot_drafts[slot_index(CapabilitySlot::Tts)].voice,
-        );
+        self.ui
+            .text_input(cx, ids!(slot_tts_voice))
+            .set_text(cx, &form.tts_voice);
+    }
+
+    fn apply_provider_outcome(&mut self, cx: &mut Cx, outcome: ProviderOutcome) {
+        if outcome.reseed_inputs
+            && let Some(state) = self.downloads.take()
+        {
+            self.seed_provider_inputs(cx, &state);
+            self.downloads = Some(state);
+        } else if outcome.refresh_api_key_input
+            && let Some(state) = self.downloads.take()
+        {
+            let form = state.ctrl.provider_form_view();
+            self.apply_token_view(cx, ids!(provider_api_key_input), &form.api_key);
+            self.downloads = Some(state);
+        }
+        if let Some((slot, model)) = outcome.filled_slot_model {
+            self.ui
+                .text_input(cx, slot_model_input_ids(slot))
+                .set_text(cx, &model);
+        }
+        for slot in outcome.changed_slots {
+            self.on_slot_routing_changed(cx, slot);
+        }
+    }
+
+    fn dispatch_provider(&mut self, cx: &mut Cx, cmd: ProviderCommand) {
+        let Some(outcome) = self.downloads.as_mut().map(|d| d.ctrl.handle_provider(cmd)) else {
+            return;
+        };
+        self.apply_provider_outcome(cx, outcome);
     }
 
     pub fn slot_is_external(&self, slot: CapabilitySlot) -> bool {
@@ -400,16 +402,13 @@ impl App {
     }
 
     pub fn switch_slot_to_local(&mut self, cx: &mut Cx, slot: CapabilitySlot) {
-        if let Some(d) = self.downloads.as_mut() {
-            d.ctrl.switch_slot_to_local(slot);
-        }
-        self.on_slot_routing_changed(cx, slot);
+        self.dispatch_provider(cx, ProviderCommand::SwitchSlotToLocal(slot));
         self.refresh_download_controls(cx);
     }
 
     pub fn open_providers_settings(&mut self, cx: &mut Cx) {
         if let Some(d) = self.downloads.as_mut() {
-            d.ctrl.settings_tab = SettingsTab::ExternalProviders;
+            d.settings_tab = SettingsTab::ExternalProviders;
         }
         self.open_settings_panel(cx);
     }
@@ -427,15 +426,13 @@ impl App {
     }
 
     pub fn settings_panel_open(&self) -> bool {
-        self.downloads
-            .as_ref()
-            .is_some_and(|d| d.ctrl.settings_open)
+        self.downloads.as_ref().is_some_and(|d| d.settings_open)
     }
 
     pub fn open_settings_panel(&mut self, cx: &mut Cx) {
         if let Some(d) = self.downloads.as_mut() {
-            d.ctrl.settings_open = true;
-            d.ctrl.refresh_all_readiness();
+            d.settings_open = true;
+            d.ctrl.handle_download(DownloadCommand::RefreshAllReadiness);
         }
         self.ui.view(cx, ids!(settings_panel)).set_visible(cx, true);
         self.ui.view(cx, ids!(page_stage)).set_visible(cx, false);
@@ -447,10 +444,10 @@ impl App {
 
     pub fn close_settings_panel(&mut self, cx: &mut Cx) {
         if let Some(d) = self.downloads.as_mut() {
-            if !d.ctrl.settings_open {
+            if !d.settings_open {
                 return;
             }
-            d.ctrl.settings_open = false;
+            d.settings_open = false;
         }
         self.ui
             .view(cx, ids!(settings_panel))
@@ -488,7 +485,8 @@ impl App {
 
     pub fn notify_panel_missing(&mut self, cx: &mut Cx, id: CheckpointId) {
         if let Some(d) = self.downloads.as_mut() {
-            d.ctrl.refresh_readiness(id);
+            d.ctrl
+                .handle_download(DownloadCommand::RefreshReadiness(id));
             match id {
                 CheckpointId::Confucius4R2t2 => d.asr_missing_shown = true,
                 CheckpointId::BreezeTts2 => d.tts_missing_shown = true,
@@ -507,7 +505,7 @@ impl App {
     pub fn sync_checkpoint_directory(&mut self, cx: &mut Cx, id: CheckpointId, dir: PathBuf) {
         if let Some(d) = self.downloads.as_mut() {
             d.ctrl.set_directory(id, dir);
-            if d.ctrl.lifecycle(id).is_ready() {
+            if d.ctrl.is_ready(id) {
                 match id {
                     CheckpointId::Confucius4R2t2 => d.asr_missing_shown = false,
                     CheckpointId::BreezeTts2 => d.tts_missing_shown = false,
@@ -529,27 +527,8 @@ impl App {
     }
 
     fn trigger_checkpoint_primary_action(&mut self, cx: &mut Cx, id: CheckpointId) {
-        let Some(d) = self.downloads.as_mut() else {
-            return;
-        };
-        let lc = d.ctrl.lifecycle(id).clone();
-        match lc {
-            CheckpointLifecycle::Failed {
-                can_switch_hf: true,
-                ..
-            } => {
-                let _ = d.ctrl.download_via_hf_fallback(id);
-            }
-            CheckpointLifecycle::Failed {
-                can_clean_retry: true,
-                ..
-            } => {
-                let _ = d.ctrl.clean_and_redownload(id);
-            }
-            CheckpointLifecycle::Ready => {}
-            _ => {
-                let _ = d.ctrl.start_download(id, None);
-            }
+        if let Some(d) = self.downloads.as_mut() {
+            d.ctrl.handle_download(DownloadCommand::TriggerPrimary(id));
         }
         self.refresh_download_controls(cx);
     }
@@ -565,7 +544,7 @@ impl App {
         d.picking = Some(id);
         let current = d.ctrl.directory(id);
         let title = format!("选择 {} 模型目录", id.descriptor().display_name);
-        crate::engine_ui::choose_directory(cx, &current, &title);
+        crate::workspace_ui::choose_directory(cx, &current, &title);
     }
 
     fn apply_ready_checkpoint_to_panels(&mut self, cx: &mut Cx, id: CheckpointId, dir: &Path) {
@@ -705,14 +684,13 @@ impl App {
         }
         if let Some((id, dir)) = chosen_from_settings {
             if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.set_directory(id, dir.clone());
-                let _ = d.ctrl.settings.save(&d.ctrl.settings_path);
+                d.ctrl
+                    .handle_download(DownloadCommand::SaveChosenDirectory {
+                        id,
+                        directory: dir.clone(),
+                    });
             }
-            if self
-                .downloads
-                .as_ref()
-                .is_some_and(|d| d.ctrl.lifecycle(id).is_ready())
-            {
+            if self.downloads.as_ref().is_some_and(|d| d.ctrl.is_ready(id)) {
                 self.apply_ready_checkpoint_to_panels(cx, id, &dir);
             }
         }
@@ -763,81 +741,44 @@ impl App {
             return;
         }
 
-        if self
-            .ui
-            .button(cx, ids!(asr_download_model))
-            .clicked(actions)
-        {
-            self.trigger_checkpoint_primary_action(cx, CheckpointId::Confucius4R2t2);
-        }
-        if self
-            .ui
-            .button(cx, ids!(asr_download_pause))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.pause_download(CheckpointId::Confucius4R2t2);
+        for (id, download_btn, pause_btn, cancel_btn) in [
+            (
+                CheckpointId::Confucius4R2t2,
+                ids!(asr_download_model),
+                ids!(asr_download_pause),
+                ids!(asr_download_cancel),
+            ),
+            (
+                CheckpointId::BreezeTts2,
+                ids!(tts_download_model),
+                ids!(tts_download_pause),
+                ids!(tts_download_cancel),
+            ),
+            (
+                CheckpointId::HyMt2_7b,
+                ids!(translation_download_model),
+                ids!(translation_download_pause),
+                ids!(translation_download_cancel),
+            ),
+            (
+                CheckpointId::QwenImage21Turbo,
+                ids!(image_download_model),
+                ids!(image_download_pause),
+                ids!(image_download_cancel),
+            ),
+        ] {
+            if self.ui.button(cx, download_btn).clicked(actions) {
+                self.trigger_checkpoint_primary_action(cx, id);
             }
-        }
-        if self
-            .ui
-            .button(cx, ids!(asr_download_cancel))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.cancel_download(CheckpointId::Confucius4R2t2);
+            if self.ui.button(cx, pause_btn).clicked(actions)
+                && let Some(d) = self.downloads.as_mut()
+            {
+                d.ctrl.handle_download(DownloadCommand::Pause(id));
             }
-        }
-
-        if self
-            .ui
-            .button(cx, ids!(tts_download_model))
-            .clicked(actions)
-        {
-            self.trigger_checkpoint_primary_action(cx, CheckpointId::BreezeTts2);
-        }
-        if self
-            .ui
-            .button(cx, ids!(tts_download_pause))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.pause_download(CheckpointId::BreezeTts2);
-            }
-        }
-        if self
-            .ui
-            .button(cx, ids!(tts_download_cancel))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.cancel_download(CheckpointId::BreezeTts2);
-            }
-        }
-
-        if self
-            .ui
-            .button(cx, ids!(translation_download_model))
-            .clicked(actions)
-        {
-            self.trigger_checkpoint_primary_action(cx, CheckpointId::HyMt2_7b);
-        }
-        if self
-            .ui
-            .button(cx, ids!(translation_download_pause))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.pause_download(CheckpointId::HyMt2_7b);
-            }
-        }
-        if self
-            .ui
-            .button(cx, ids!(translation_download_cancel))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.cancel_download(CheckpointId::HyMt2_7b);
+            if self.ui.button(cx, cancel_btn).clicked(actions)
+                && let Some(d) = self.downloads.as_mut()
+            {
+                d.ctrl.handle_download(DownloadCommand::Cancel(id));
             }
         }
         if self
@@ -846,32 +787,6 @@ impl App {
             .clicked(actions)
         {
             self.open_translation_folder_picker(cx);
-        }
-
-        if self
-            .ui
-            .button(cx, ids!(image_download_model))
-            .clicked(actions)
-        {
-            self.trigger_checkpoint_primary_action(cx, CheckpointId::QwenImage21Turbo);
-        }
-        if self
-            .ui
-            .button(cx, ids!(image_download_pause))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.pause_download(CheckpointId::QwenImage21Turbo);
-            }
-        }
-        if self
-            .ui
-            .button(cx, ids!(image_download_cancel))
-            .clicked(actions)
-        {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.cancel_download(CheckpointId::QwenImage21Turbo);
-            }
         }
 
         let music_target = self
@@ -890,19 +805,18 @@ impl App {
             .ui
             .button(cx, ids!(music_download_pause))
             .clicked(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.pause_download(music_target);
-            }
+            d.ctrl.handle_download(DownloadCommand::Pause(music_target));
         }
         if self
             .ui
             .button(cx, ids!(music_download_cancel))
             .clicked(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.cancel_download(music_target);
-            }
+            d.ctrl
+                .handle_download(DownloadCommand::Cancel(music_target));
         }
         if self
             .ui
@@ -930,7 +844,7 @@ impl App {
             .clicked(actions)
         {
             if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.settings_tab = SettingsTab::ModelsAndDownload;
+                d.settings_tab = SettingsTab::ModelsAndDownload;
             }
             self.ui
                 .view(cx, ids!(pages))
@@ -943,7 +857,7 @@ impl App {
             .clicked(actions)
         {
             if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.settings_tab = SettingsTab::ExternalProviders;
+                d.settings_tab = SettingsTab::ExternalProviders;
             }
             self.ui
                 .view(cx, ids!(pages))
@@ -954,7 +868,7 @@ impl App {
         let active_tab = self
             .downloads
             .as_ref()
-            .map(|d| d.ctrl.settings_tab)
+            .map(|d| d.settings_tab)
             .unwrap_or(SettingsTab::ModelsAndDownload);
         if active_tab == SettingsTab::ExternalProviders {
             self.handle_provider_settings_actions(cx, actions);
@@ -966,77 +880,62 @@ impl App {
             .ui
             .text_input(cx, ids!(mirror_url_input))
             .changed(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.route_draft.mirror_url = text;
-                d.ctrl.route_draft.dirty = true;
-            }
+            d.ctrl.handle_download(DownloadCommand::EditMirrorUrl(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(proxy_url_input))
             .changed(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.route_draft.proxy_url = text;
-                d.ctrl.route_draft.dirty = true;
-            }
+            d.ctrl.handle_download(DownloadCommand::EditProxyUrl(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(hf_token_input))
             .changed(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.hf_token.set_draft(text.clone());
-                d.last_hf_rendered = text;
-            }
+            let _ = d
+                .ctrl
+                .handle_token(TokenTarget::Hf, TokenCommand::SetDraft(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(ms_token_input))
             .changed(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.ms_token.set_draft(text.clone());
-                d.last_ms_rendered = text;
-            }
+            let _ = d
+                .ctrl
+                .handle_token(TokenTarget::ModelScope, TokenCommand::SetDraft(text));
         }
 
         // Route & fallback presets.
-        if self.ui.button(cx, ids!(route_modelscope)).clicked(actions) {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.route_draft.route_preset = RoutePreset::ModelScope;
-            d.ctrl.route_draft.dirty = true;
+        for (btn, preset) in [
+            (ids!(route_modelscope), RoutePreset::ModelScope),
+            (ids!(route_huggingface), RoutePreset::HuggingFace),
+            (ids!(route_custom_mirror), RoutePreset::CustomMirror),
+        ] {
+            if self.ui.button(cx, btn).clicked(actions)
+                && let Some(d) = self.downloads.as_mut()
+            {
+                d.ctrl.handle_download(DownloadCommand::SelectRoute(preset));
+            }
         }
-        if self.ui.button(cx, ids!(route_huggingface)).clicked(actions) {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.route_draft.route_preset = RoutePreset::HuggingFace;
-            d.ctrl.route_draft.dirty = true;
-        }
-        if self
-            .ui
-            .button(cx, ids!(route_custom_mirror))
-            .clicked(actions)
-        {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.route_draft.route_preset = RoutePreset::CustomMirror;
-            d.ctrl.route_draft.dirty = true;
-        }
-        if self.ui.button(cx, ids!(fallback_prompt)).clicked(actions) {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.route_draft.fallback_preset = FallbackPreset::Prompt;
-            d.ctrl.route_draft.dirty = true;
-        }
-        if self.ui.button(cx, ids!(fallback_hf)).clicked(actions) {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.route_draft.fallback_preset = FallbackPreset::UseHuggingFace;
-            d.ctrl.route_draft.dirty = true;
-        }
-        if self.ui.button(cx, ids!(fallback_mirror)).clicked(actions) {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.route_draft.fallback_preset = FallbackPreset::UseCustomMirror;
-            d.ctrl.route_draft.dirty = true;
+        for (btn, preset) in [
+            (ids!(fallback_prompt), FallbackPreset::Prompt),
+            (ids!(fallback_hf), FallbackPreset::UseHuggingFace),
+            (ids!(fallback_mirror), FallbackPreset::UseCustomMirror),
+        ] {
+            if self.ui.button(cx, btn).clicked(actions)
+                && let Some(d) = self.downloads.as_mut()
+            {
+                d.ctrl
+                    .handle_download(DownloadCommand::SelectFallback(preset));
+            }
         }
 
         // Save route / Test connection.
@@ -1044,19 +943,17 @@ impl App {
             .ui
             .button(cx, ids!(settings_save_route))
             .clicked(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            let d = self.downloads.as_mut().unwrap();
-            if let Err(err) = d.ctrl.save_route_draft() {
-                d.ctrl.route_feedback = format!("保存失败：{err}");
-            }
+            d.ctrl.handle_download(DownloadCommand::SaveRoute);
         }
         if self
             .ui
             .button(cx, ids!(settings_test_connection))
             .clicked(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.start_connectivity_test();
+            d.ctrl.handle_download(DownloadCommand::TestConnectivity);
         }
 
         // Token toggle / save / clear (HF & ModelScope).
@@ -1089,11 +986,11 @@ impl App {
                 self.trigger_checkpoint_primary_action(cx, row.id);
             } else if self.ui.button(cx, row.pause).clicked(actions) {
                 if let Some(d) = self.downloads.as_mut() {
-                    d.ctrl.pause_download(row.id);
+                    d.ctrl.handle_download(DownloadCommand::Pause(row.id));
                 }
             } else if self.ui.button(cx, row.cancel).clicked(actions) {
                 if let Some(d) = self.downloads.as_mut() {
-                    d.ctrl.cancel_download(row.id);
+                    d.ctrl.handle_download(DownloadCommand::Cancel(row.id));
                 }
             } else if self.ui.button(cx, row.choose).clicked(actions) {
                 self.choose_checkpoint_directory(cx, row.id);
@@ -1102,18 +999,13 @@ impl App {
     }
 
     fn handle_provider_settings_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        // Saved profile switcher & deletion.
+        // Saved profile switcher, deletion, and presets.
         if self
             .ui
             .button(cx, ids!(provider_profile_prev))
             .clicked(actions)
         {
-            if let Some(mut state) = self.downloads.take() {
-                if state.ctrl.step_provider_profile(-1).is_some() {
-                    self.seed_provider_inputs_from_state(cx, &mut state);
-                }
-                self.downloads = Some(state);
-            }
+            self.dispatch_provider(cx, ProviderCommand::StepProfile(-1));
             return;
         }
         if self
@@ -1121,45 +1013,19 @@ impl App {
             .button(cx, ids!(provider_profile_next))
             .clicked(actions)
         {
-            if let Some(mut state) = self.downloads.take() {
-                if state.ctrl.step_provider_profile(1).is_some() {
-                    self.seed_provider_inputs_from_state(cx, &mut state);
-                }
-                self.downloads = Some(state);
-            }
+            self.dispatch_provider(cx, ProviderCommand::StepProfile(1));
             return;
         }
         if self.ui.button(cx, ids!(provider_delete)).clicked(actions) {
-            let mut reset_slots = Vec::new();
-            if let Some(mut state) = self.downloads.take() {
-                match state.ctrl.delete_current_provider_profile() {
-                    Ok(slots) => {
-                        reset_slots = slots;
-                        self.seed_provider_inputs_from_state(cx, &mut state);
-                    }
-                    Err(err) => {
-                        state.ctrl.provider_feedback = err;
-                    }
-                }
-                self.downloads = Some(state);
-            }
-            for slot in reset_slots {
-                self.on_slot_routing_changed(cx, slot);
-            }
+            self.dispatch_provider(cx, ProviderCommand::DeleteCurrentProfile);
             return;
         }
-
-        // Provider preset buttons.
         if self
             .ui
             .button(cx, ids!(provider_preset_magpie))
             .clicked(actions)
         {
-            if let Some(mut state) = self.downloads.take() {
-                state.ctrl.apply_magpie_preset();
-                self.seed_provider_inputs_from_state(cx, &mut state);
-                self.downloads = Some(state);
-            }
+            self.dispatch_provider(cx, ProviderCommand::ApplyMagpiePreset);
             return;
         }
         if self
@@ -1167,11 +1033,7 @@ impl App {
             .button(cx, ids!(provider_preset_custom))
             .clicked(actions)
         {
-            if let Some(mut state) = self.downloads.take() {
-                state.ctrl.apply_custom_preset();
-                self.seed_provider_inputs_from_state(cx, &mut state);
-                self.downloads = Some(state);
-            }
+            self.dispatch_provider(cx, ProviderCommand::ApplyCustomPreset);
             return;
         }
 
@@ -1181,82 +1043,55 @@ impl App {
             .text_input(cx, ids!(provider_id_input))
             .changed(actions)
         {
-            if let Some(mut state) = self.downloads.take() {
-                state.ctrl.provider_draft.id = text;
-                state.ctrl.provider_draft.dirty = true;
-                state.ctrl.sync_provider_api_key_state();
-                state.last_provider_key_rendered = self.apply_token_input(
-                    cx,
-                    ids!(provider_api_key_input),
-                    &state.ctrl.provider_api_key,
-                    state.ctrl.credentials.as_ref(),
-                );
-                self.downloads = Some(state);
-            }
+            self.dispatch_provider(cx, ProviderCommand::EditId(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(provider_name_input))
             .changed(actions)
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.provider_draft.name = text;
-                d.ctrl.provider_draft.dirty = true;
-            }
+            self.dispatch_provider(cx, ProviderCommand::EditName(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(provider_base_url_input))
             .changed(actions)
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.provider_draft.base_url = text;
-                d.ctrl.provider_draft.dirty = true;
-            }
+            self.dispatch_provider(cx, ProviderCommand::EditBaseUrl(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(provider_timeout_input))
             .changed(actions)
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.provider_draft.timeout_secs = text;
-                d.ctrl.provider_draft.dirty = true;
-            }
+            self.dispatch_provider(cx, ProviderCommand::EditTimeoutSecs(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(provider_api_key_env_input))
             .changed(actions)
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.provider_draft.api_key_env = text;
-                d.ctrl.provider_draft.dirty = true;
-                d.ctrl.sync_provider_api_key_state();
-            }
+            self.dispatch_provider(cx, ProviderCommand::EditApiKeyEnv(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(provider_custom_headers_input))
             .changed(actions)
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.provider_draft.custom_headers = text;
-                d.ctrl.provider_draft.dirty = true;
-            }
+            self.dispatch_provider(cx, ProviderCommand::EditCustomHeaders(text));
         }
         if let Some(text) = self
             .ui
             .text_input(cx, ids!(provider_api_key_input))
             .changed(actions)
+            && let Some(d) = self.downloads.as_mut()
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.provider_api_key.set_draft(text.clone());
-                d.last_provider_key_rendered = text;
-            }
+            let _ = d
+                .ctrl
+                .handle_token(TokenTarget::ProviderApiKey, TokenCommand::SetDraft(text));
         }
 
-        // Provider API key reveal / save / clear (reusing 0600 CredentialStore & handle_token_buttons).
+        // Provider API key reveal / save / clear.
         self.handle_token_buttons(
             cx,
             actions,
@@ -1271,26 +1106,26 @@ impl App {
 
         // Save provider profile / fetch /v1/models.
         if self.ui.button(cx, ids!(provider_save)).clicked(actions) {
-            let d = self.downloads.as_mut().unwrap();
-            if let Err(err) = d.ctrl.save_provider_draft() {
-                d.ctrl.provider_feedback = format!("保存失败：{err}");
-            }
+            self.dispatch_provider(cx, ProviderCommand::SaveProfile);
         }
         if self
             .ui
             .button(cx, ids!(provider_fetch_models))
             .clicked(actions)
         {
-            let d = self.downloads.as_mut().unwrap();
-            d.ctrl.start_provider_probe();
+            self.dispatch_provider(cx, ProviderCommand::ProbeModels);
         }
 
         // Per-slot model & voice text inputs.
         for row in slot_rows() {
             if let Some(text) = self.ui.text_input(cx, row.model).changed(actions) {
-                if let Some(d) = self.downloads.as_mut() {
-                    d.ctrl.set_slot_model(row.slot, text);
-                }
+                self.dispatch_provider(
+                    cx,
+                    ProviderCommand::SetSlotModel {
+                        slot: row.slot,
+                        model: text,
+                    },
+                );
             }
         }
         if let Some(text) = self
@@ -1298,140 +1133,82 @@ impl App {
             .text_input(cx, ids!(slot_tts_voice))
             .changed(actions)
         {
-            if let Some(d) = self.downloads.as_mut() {
-                d.ctrl.set_tts_slot_voice(text);
-            }
+            self.dispatch_provider(cx, ProviderCommand::SetTtsVoice(text));
         }
 
         // Per-slot Local / External toggles, provider profile selector, and quick-fill buttons.
         for row in slot_rows() {
             if self.ui.button(cx, row.local).clicked(actions) {
-                if let Some(d) = self.downloads.as_mut() {
-                    let _ = d.ctrl.set_slot_mode(row.slot, false);
-                }
-                self.on_slot_routing_changed(cx, row.slot);
+                self.dispatch_provider(
+                    cx,
+                    ProviderCommand::SetSlotMode {
+                        slot: row.slot,
+                        external: false,
+                    },
+                );
             } else if self.ui.button(cx, row.external).clicked(actions) {
-                let filled_model = {
-                    let d = self.downloads.as_mut().unwrap();
-                    if let Err(err) = d.ctrl.set_slot_mode(row.slot, true) {
-                        d.ctrl.slot_feedback = format!("切换失败：{err}");
-                        None
-                    } else {
-                        Some(d.ctrl.slot_drafts[slot_index(row.slot)].model.clone())
-                    }
-                };
-                if let Some(model) = filled_model {
-                    self.ui.text_input(cx, row.model).set_text(cx, &model);
-                    self.on_slot_routing_changed(cx, row.slot);
-                }
+                self.dispatch_provider(
+                    cx,
+                    ProviderCommand::SetSlotMode {
+                        slot: row.slot,
+                        external: true,
+                    },
+                );
             } else if self.ui.button(cx, row.provider).clicked(actions) {
-                let changed_external = {
-                    let d = self.downloads.as_mut().unwrap();
-                    match d.ctrl.cycle_slot_provider(row.slot) {
-                        Ok(_) => d.ctrl.is_slot_external(row.slot),
-                        Err(err) => {
-                            d.ctrl.slot_feedback = err;
-                            false
-                        }
-                    }
-                };
-                if changed_external {
-                    self.on_slot_routing_changed(cx, row.slot);
-                }
+                self.dispatch_provider(cx, ProviderCommand::CycleSlotProvider(row.slot));
             } else if self.ui.button(cx, row.use_first).clicked(actions) {
-                let picked = self
-                    .downloads
-                    .as_mut()
-                    .and_then(|d| d.ctrl.use_first_discovered_model(row.slot));
-                if let Some(model) = picked {
-                    self.ui.text_input(cx, row.model).set_text(cx, &model);
-                } else if let Some(d) = self.downloads.as_mut() {
-                    d.ctrl.slot_feedback =
-                        "尚未拉取到可用模型，请先点击「拉取模型 / 测试连接」".to_owned();
-                }
+                self.dispatch_provider(cx, ProviderCommand::UseFirstDiscoveredModel(row.slot));
             }
         }
 
         if self.ui.button(cx, ids!(slot_save_all)).clicked(actions) {
-            let res = self.downloads.as_mut().unwrap().ctrl.save_all_slots();
-            if let Err(err) = res {
-                self.downloads.as_mut().unwrap().ctrl.slot_feedback = format!("保存失败：{err}");
-            } else {
-                for slot in CapabilitySlot::ALL {
-                    self.on_slot_routing_changed(cx, slot);
-                }
-            }
+            self.dispatch_provider(cx, ProviderCommand::SaveAllSlots);
         }
     }
 
     fn handle_token_buttons(&mut self, cx: &mut Cx, actions: &Actions, ids: &TokenFieldIds) {
-        let toggle_clicked = self.ui.button(cx, ids.toggle).clicked(actions);
-        let save_clicked = self.ui.button(cx, ids.save).clicked(actions);
-        let clear_clicked = self.ui.button(cx, ids.clear).clicked(actions);
-        if !toggle_clicked && !save_clicked && !clear_clicked {
-            return;
-        }
-        let Some(mut state) = self.downloads.take() else {
+        let cmd = if self.ui.button(cx, ids.toggle).clicked(actions) {
+            TokenCommand::ToggleReveal
+        } else if self.ui.button(cx, ids.save).clicked(actions) {
+            TokenCommand::Save
+        } else if self.ui.button(cx, ids.clear).clicked(actions) {
+            TokenCommand::Clear
+        } else {
             return;
         };
-        let store = state.ctrl.credentials.clone();
-        let (field, feedback, last_rendered) = match ids.target {
-            TokenTarget::Hf => (
-                &mut state.ctrl.hf_token,
-                &mut state.ctrl.token_feedback,
-                &mut state.last_hf_rendered,
-            ),
-            TokenTarget::ModelScope => (
-                &mut state.ctrl.ms_token,
-                &mut state.ctrl.token_feedback,
-                &mut state.last_ms_rendered,
-            ),
-            TokenTarget::ProviderApiKey => (
-                &mut state.ctrl.provider_api_key,
-                &mut state.ctrl.provider_feedback,
-                &mut state.last_provider_key_rendered,
-            ),
+        let Some(view) = self
+            .downloads
+            .as_mut()
+            .map(|d| d.ctrl.handle_token(ids.target, cmd))
+        else {
+            return;
         };
-        if toggle_clicked {
-            field.toggle_reveal(store.as_ref());
-        } else if save_clicked {
-            match field.save(store.as_ref()) {
-                Ok(msg) => *feedback = msg,
-                Err(err) => *feedback = err,
-            }
-        } else if clear_clicked {
-            match field.clear(store.as_ref()) {
-                Ok(msg) => *feedback = msg,
-                Err(err) => *feedback = err,
-            }
-        }
-        *last_rendered = self.apply_token_input(cx, ids.input, field, store.as_ref());
-        self.downloads = Some(state);
+        self.apply_token_view(cx, ids.input, &view);
     }
 
     pub fn refresh_download_controls(&mut self, cx: &mut Cx) {
         let Some(d) = self.downloads.as_ref() else {
             return;
         };
+        let dl_view = d.ctrl.downloads_view();
 
         // Top-bar settings button label + non-blocking background download banner.
         self.ui.button(cx, ids!(settings_toggle)).set_text(
             cx,
-            if d.ctrl.settings_open {
+            if d.settings_open {
                 "● 模型与设置"
             } else {
                 "模型与设置"
             },
         );
-        let active_summary = d.ctrl.active_download_summary();
-        let show_banner = active_summary.is_some() && !d.ctrl.settings_open;
+        let show_banner = dl_view.active_summary.is_some() && !d.settings_open;
         self.ui
             .view(cx, ids!(download_banner))
             .set_visible(cx, show_banner);
-        if let Some(summary) = active_summary {
+        if let Some(summary) = &dl_view.active_summary {
             self.ui
                 .label(cx, ids!(download_banner_status))
-                .set_text(cx, &summary);
+                .set_text(cx, summary);
         }
 
         // Paint active-provider badges on every workbench header.
@@ -1470,7 +1247,7 @@ impl App {
 
         // Refresh all 6 inline workbench recovery cards (suppressed when slot is External).
         let asr_external = d.ctrl.is_slot_external(CapabilitySlot::Asr);
-        let mut asr_card = d.ctrl.recovery_card_with_error(
+        let mut asr_card = d.ctrl.recovery_card(
             CheckpointId::Confucius4R2t2,
             d.asr_missing_shown && !asr_external,
             (!asr_external)
@@ -1495,7 +1272,7 @@ impl App {
         );
 
         let tts_external = d.ctrl.is_slot_external(CapabilitySlot::Tts);
-        let mut tts_card = d.ctrl.recovery_card_with_error(
+        let mut tts_card = d.ctrl.recovery_card(
             CheckpointId::BreezeTts2,
             d.tts_missing_shown && !tts_external,
             (!tts_external)
@@ -1523,6 +1300,7 @@ impl App {
         let mut tr_card = d.ctrl.recovery_card(
             CheckpointId::HyMt2_7b,
             d.translation_missing_shown && !tr_external,
+            None,
         );
         if tr_external {
             tr_card.visible = false;
@@ -1541,7 +1319,7 @@ impl App {
             true,
         );
 
-        let image_card = d.ctrl.recovery_card_with_error(
+        let image_card = d.ctrl.recovery_card(
             CheckpointId::QwenImage21Turbo,
             d.image_missing_shown,
             d.image_load_error.as_deref(),
@@ -1563,7 +1341,7 @@ impl App {
         let music_id = d.music_missing_checkpoint.unwrap_or(CheckpointId::Yue2_3b);
         let music_card = d
             .ctrl
-            .recovery_card(music_id, d.music_missing_checkpoint.is_some());
+            .recovery_card(music_id, d.music_missing_checkpoint.is_some(), None);
         self.paint_inline_recovery(
             cx,
             &music_card,
@@ -1579,7 +1357,9 @@ impl App {
         );
 
         let omni_show = d.omni_missing_shown || self.omni.as_ref().is_some_and(|o| o.visible());
-        let omni_card = d.ctrl.recovery_card(CheckpointId::Lfm3Omni2b, omni_show);
+        let omni_card = d
+            .ctrl
+            .recovery_card(CheckpointId::Lfm3Omni2b, omni_show, None);
         self.paint_inline_recovery(
             cx,
             &omni_card,
@@ -1594,12 +1374,12 @@ impl App {
             true,
         );
 
-        if !d.ctrl.settings_open {
+        if !d.settings_open {
             return;
         }
 
         // Settings sub-tab visibility & labels.
-        let on_models = d.ctrl.settings_tab == SettingsTab::ModelsAndDownload;
+        let on_models = d.settings_tab == SettingsTab::ModelsAndDownload;
         self.ui.button(cx, ids!(settings_tab_models)).set_text(
             cx,
             if on_models {
@@ -1629,10 +1409,9 @@ impl App {
         }
 
         // Paint Settings panel route & proxy controls.
-        let draft = &d.ctrl.route_draft;
         self.ui.button(cx, ids!(route_modelscope)).set_text(
             cx,
-            if draft.route_preset == RoutePreset::ModelScope {
+            if dl_view.route_preset == RoutePreset::ModelScope {
                 "● 魔搭 ModelScope（默认）"
             } else {
                 "魔搭 ModelScope"
@@ -1640,7 +1419,7 @@ impl App {
         );
         self.ui.button(cx, ids!(route_huggingface)).set_text(
             cx,
-            if draft.route_preset == RoutePreset::HuggingFace {
+            if dl_view.route_preset == RoutePreset::HuggingFace {
                 "● Hugging Face 官方"
             } else {
                 "Hugging Face 官方"
@@ -1648,7 +1427,7 @@ impl App {
         );
         self.ui.button(cx, ids!(route_custom_mirror)).set_text(
             cx,
-            if draft.route_preset == RoutePreset::CustomMirror {
+            if dl_view.route_preset == RoutePreset::CustomMirror {
                 "● 自定义 HF 镜像"
             } else {
                 "自定义 HF 镜像"
@@ -1657,7 +1436,7 @@ impl App {
 
         self.ui.button(cx, ids!(fallback_prompt)).set_text(
             cx,
-            if draft.fallback_preset == FallbackPreset::Prompt {
+            if dl_view.fallback_preset == FallbackPreset::Prompt {
                 "● 仅 HF 模型时提示切换"
             } else {
                 "仅 HF 模型时提示切换"
@@ -1665,7 +1444,7 @@ impl App {
         );
         self.ui.button(cx, ids!(fallback_hf)).set_text(
             cx,
-            if draft.fallback_preset == FallbackPreset::UseHuggingFace {
+            if dl_view.fallback_preset == FallbackPreset::UseHuggingFace {
                 "● 自动走 HF 官方"
             } else {
                 "自动走 HF 官方"
@@ -1673,161 +1452,113 @@ impl App {
         );
         self.ui.button(cx, ids!(fallback_mirror)).set_text(
             cx,
-            if draft.fallback_preset == FallbackPreset::UseCustomMirror {
+            if dl_view.fallback_preset == FallbackPreset::UseCustomMirror {
                 "● 自动走自定义镜像"
             } else {
                 "自动走自定义镜像"
             },
         );
 
-        let mirror_hint = draft.mirror_validation_hint().unwrap_or_else(|| {
-            "例如 https://hf-mirror.com 或自建反向代理；切换线路时输入会被保留。".to_owned()
-        });
         self.ui
             .label(cx, ids!(mirror_url_hint))
-            .set_text(cx, &mirror_hint);
-        let proxy_hint = draft.proxy_validation_hint().unwrap_or_else(|| {
-            "留空则沿用系统 HTTPS_PROXY / HTTP_PROXY；支持 http:// 或 https:// 代理。".to_owned()
-        });
+            .set_text(cx, &dl_view.mirror_hint);
         self.ui
             .label(cx, ids!(proxy_url_hint))
-            .set_text(cx, &proxy_hint);
+            .set_text(cx, &dl_view.proxy_hint);
 
-        let save_check = draft.can_save();
         self.ui
             .button(cx, ids!(settings_save_route))
-            .set_action_enabled(cx, save_check.is_ok());
+            .set_action_enabled(cx, dl_view.can_save);
         self.ui
             .button(cx, ids!(settings_test_connection))
-            .set_action_enabled(cx, !d.ctrl.connectivity_testing && save_check.is_ok());
+            .set_action_enabled(cx, !dl_view.connectivity_testing && dl_view.can_save);
         self.ui.button(cx, ids!(settings_test_connection)).set_text(
             cx,
-            if d.ctrl.connectivity_testing {
+            if dl_view.connectivity_testing {
                 "测试中…"
             } else {
                 "测试连接"
             },
         );
 
-        let route_status = if let Err(reason) = save_check {
-            format!("无法保存：{reason}")
-        } else if draft.dirty {
-            "有未保存的线路修改 · 可先「测试连接」或「保存线路配置」".to_owned()
-        } else if !d.ctrl.route_feedback.is_empty() {
-            d.ctrl.route_feedback.clone()
-        } else {
-            format!(
-                "当前生效线路：{}",
-                d.ctrl.settings.download.route.display_label()
-            )
-        };
         self.ui
             .label(cx, ids!(settings_save_status))
-            .set_text(cx, &route_status);
+            .set_text(cx, &dl_view.route_status);
         self.ui
             .label(cx, ids!(connectivity_status))
-            .set_text(cx, &d.ctrl.connectivity_message);
+            .set_text(cx, &dl_view.connectivity_message);
 
         // Token status & button labels.
         self.ui
             .label(cx, ids!(hf_token_source))
-            .set_text(cx, &d.ctrl.hf_token.source_badge());
+            .set_text(cx, &dl_view.hf_token.source_badge);
         self.ui.button(cx, ids!(hf_token_toggle)).set_text(
             cx,
-            if d.ctrl.hf_token.revealed {
+            if dl_view.hf_token.revealed {
                 "隐藏"
             } else {
                 "显示"
             },
         );
-        self.ui.button(cx, ids!(hf_token_clear)).set_action_enabled(
-            cx,
-            d.ctrl.hf_token.has_saved_file || !d.ctrl.hf_token.draft_input.is_empty(),
-        );
+        self.ui
+            .button(cx, ids!(hf_token_clear))
+            .set_action_enabled(cx, dl_view.hf_token.can_clear);
 
         self.ui
             .label(cx, ids!(ms_token_source))
-            .set_text(cx, &d.ctrl.ms_token.source_badge());
+            .set_text(cx, &dl_view.ms_token.source_badge);
         self.ui.button(cx, ids!(ms_token_toggle)).set_text(
             cx,
-            if d.ctrl.ms_token.revealed {
+            if dl_view.ms_token.revealed {
                 "隐藏"
             } else {
                 "显示"
             },
         );
-        self.ui.button(cx, ids!(ms_token_clear)).set_action_enabled(
-            cx,
-            d.ctrl.ms_token.has_saved_file || !d.ctrl.ms_token.draft_input.is_empty(),
-        );
+        self.ui
+            .button(cx, ids!(ms_token_clear))
+            .set_action_enabled(cx, dl_view.ms_token.can_clear);
 
-        let token_note = if d.ctrl.token_feedback.is_empty() {
-            "Token 仅保存在独立 0600 凭据文件；环境变量 HF_TOKEN / MODELSCOPE_API_TOKEN 优先生效，不写入日志或下载清单。"
-        } else {
-            d.ctrl.token_feedback.as_str()
-        };
         self.ui
             .label(cx, ids!(token_status))
-            .set_text(cx, token_note);
+            .set_text(cx, &dl_view.token_note);
 
-        // Paint all 11 managed checkpoint rows in Settings.
+        // Paint all 9 managed checkpoint rows in Settings.
         for row in checkpoint_rows() {
-            let desc = row.id.descriptor();
-            let lc = d.ctrl.lifecycle(row.id);
-            let card = d.ctrl.recovery_card(row.id, true);
-            let status_line = format!(
-                "{} · {} · {} · {}",
-                desc.panel_label,
-                desc.formatted_size(),
-                desc.source_badge(),
-                lc.status_badge()
-            );
-            self.ui.label(cx, row.status).set_text(cx, &status_line);
-
-            let show_progress = lc.is_active() || matches!(lc, CheckpointLifecycle::Paused { .. });
+            let rv = d.ctrl.checkpoint_row_view(row.id);
+            self.ui.label(cx, row.status).set_text(cx, &rv.status_line);
             self.ui
                 .view(cx, row.progress)
-                .set_visible(cx, show_progress);
-            if show_progress {
-                crate::engine_ui::set_progress(
+                .set_visible(cx, rv.show_progress);
+            if rv.show_progress {
+                crate::workspace_ui::set_progress(
                     &self.ui,
                     cx,
                     row.progress,
                     row.progress_fill,
-                    lc.progress_fraction(),
+                    rv.progress,
                 );
             }
-
-            let hint = match lc {
-                CheckpointLifecycle::Ready => {
-                    format!("目录：{}", d.ctrl.directory(row.id).display())
-                }
-                _ => card.hint_text.clone(),
-            };
-            self.ui.label(cx, row.hint).set_text(cx, &hint);
-
+            self.ui.label(cx, row.hint).set_text(cx, &rv.hint);
             self.ui
                 .button(cx, row.action)
-                .set_text(cx, &card.download_button_text);
+                .set_text(cx, &rv.action_label);
             self.ui
                 .button(cx, row.action)
-                .set_action_enabled(cx, card.download_enabled);
-
+                .set_action_enabled(cx, rv.action_enabled);
+            self.ui.button(cx, row.pause).set_visible(cx, rv.can_pause);
             self.ui
                 .button(cx, row.pause)
-                .set_visible(cx, card.can_pause);
-            self.ui
-                .button(cx, row.pause)
-                .set_action_enabled(cx, card.can_pause);
+                .set_action_enabled(cx, rv.can_pause);
             self.ui
                 .button(cx, row.cancel)
-                .set_visible(cx, card.can_cancel);
+                .set_visible(cx, rv.can_cancel);
             self.ui
                 .button(cx, row.cancel)
-                .set_action_enabled(cx, card.can_cancel);
+                .set_action_enabled(cx, rv.can_cancel);
             self.ui
                 .button(cx, row.choose)
-                .set_action_enabled(cx, !lc.is_active() && !self.runtime.dialog_busy());
+                .set_action_enabled(cx, rv.can_choose && !self.runtime.dialog_busy());
         }
     }
 
@@ -1867,43 +1598,29 @@ impl App {
     }
 
     fn paint_provider_settings(&self, cx: &mut Cx, d: &UiState) {
-        let draft = &d.ctrl.provider_draft;
-        let saved_count = d.ctrl.settings.providers.profiles.len();
-        let current_is_saved = d.ctrl.settings.providers.profile(draft.id.trim()).is_some();
-        let can_switch_profile = saved_count > 1 || (saved_count > 0 && !current_is_saved);
+        let view = d.ctrl.providers_view();
         self.ui
             .label(cx, ids!(provider_profile_summary))
-            .set_text(cx, &d.ctrl.provider_profile_summary());
+            .set_text(cx, &view.profile_summary);
         self.ui
             .button(cx, ids!(provider_profile_prev))
-            .set_action_enabled(cx, can_switch_profile);
+            .set_action_enabled(cx, view.can_switch_profile);
         self.ui
             .button(cx, ids!(provider_profile_next))
-            .set_action_enabled(cx, can_switch_profile);
+            .set_action_enabled(cx, view.can_switch_profile);
         self.ui
             .button(cx, ids!(provider_delete))
-            .set_action_enabled(cx, current_is_saved);
+            .set_action_enabled(cx, view.current_is_saved);
 
-        let url_hint = draft.url_validation_hint().unwrap_or_else(|| {
-            "默认 Magpie 本地网关为 http://127.0.0.1:3425/v1（允许空 API Key），也可填写任意 OpenAI 兼容网关。".to_owned()
-        });
         self.ui
             .label(cx, ids!(provider_url_hint))
-            .set_text(cx, &url_hint);
-
-        let key_source = if d.ctrl.provider_api_key.env_override.is_none()
-            && !d.ctrl.provider_api_key.has_saved_file
-        {
-            "未配置（本地 Magpie 网关可留空）".to_owned()
-        } else {
-            d.ctrl.provider_api_key.source_badge()
-        };
+            .set_text(cx, &view.url_hint);
         self.ui
             .label(cx, ids!(provider_api_key_source))
-            .set_text(cx, &key_source);
+            .set_text(cx, &view.api_key.source_badge);
         self.ui.button(cx, ids!(provider_api_key_toggle)).set_text(
             cx,
-            if d.ctrl.provider_api_key.revealed {
+            if view.api_key.revealed {
                 "隐藏"
             } else {
                 "显示"
@@ -1911,86 +1628,39 @@ impl App {
         );
         self.ui
             .button(cx, ids!(provider_api_key_clear))
-            .set_action_enabled(
-                cx,
-                d.ctrl.provider_api_key.has_saved_file
-                    || !d.ctrl.provider_api_key.draft_input.is_empty(),
-            );
+            .set_action_enabled(cx, view.api_key.can_clear);
 
-        let save_check = draft.can_save();
         self.ui
             .button(cx, ids!(provider_save))
-            .set_action_enabled(cx, save_check.is_ok());
+            .set_action_enabled(cx, view.can_save);
         self.ui
             .button(cx, ids!(provider_fetch_models))
-            .set_action_enabled(cx, !d.ctrl.provider_probing && save_check.is_ok());
+            .set_action_enabled(cx, !view.probing && view.can_save);
         self.ui.button(cx, ids!(provider_fetch_models)).set_text(
             cx,
-            if d.ctrl.provider_probing {
+            if view.probing {
                 "查询中…"
             } else {
                 "拉取模型 / 测试连接"
             },
         );
 
-        let save_status = if let Err(reason) = save_check {
-            format!("无法保存：{reason}")
-        } else if !d.ctrl.provider_feedback.is_empty() {
-            d.ctrl.provider_feedback.clone()
-        } else if draft.dirty {
-            "有未保存的网关配置 · 可先「拉取模型 / 测试连接」或「保存提供方」".to_owned()
-        } else {
-            format!(
-                "已配置 {} 个外部提供方",
-                d.ctrl.settings.providers.profiles.len()
-            )
-        };
         self.ui
             .label(cx, ids!(provider_save_status))
-            .set_text(cx, &save_status);
+            .set_text(cx, &view.save_status);
         self.ui
             .label(cx, ids!(provider_probe_status))
-            .set_text(cx, &d.ctrl.provider_probe_message);
-
-        let models_summary = if draft.discovered_models.is_empty() {
-            "尚未拉取模型列表 · 点击「拉取模型 / 测试连接」从 GET /v1/models 自动发现".to_owned()
-        } else {
-            let preview: Vec<&str> = draft
-                .discovered_models
-                .iter()
-                .take(8)
-                .map(String::as_str)
-                .collect();
-            format!(
-                "已发现 {} 个模型：{}{}",
-                draft.discovered_models.len(),
-                preview.join("、"),
-                if draft.discovered_models.len() > 8 {
-                    "…"
-                } else {
-                    ""
-                }
-            )
-        };
+            .set_text(cx, &view.probe_status);
         self.ui
             .label(cx, ids!(provider_models_summary))
-            .set_text(cx, &models_summary);
+            .set_text(cx, &view.models_summary);
 
-        let any_models = !draft.discovered_models.is_empty()
-            || d.ctrl
-                .settings
-                .providers
-                .profiles
-                .iter()
-                .any(|p| !p.discovered_models.is_empty());
         for row in slot_rows() {
-            let ext = d.ctrl.is_slot_external(row.slot);
-            self.ui
-                .label(cx, row.badge)
-                .set_text(cx, &d.ctrl.slot_badge(row.slot));
+            let slot_view = &view.slots[row.index];
+            self.ui.label(cx, row.badge).set_text(cx, &slot_view.badge);
             self.ui.button(cx, row.local).set_text(
                 cx,
-                if ext {
+                if slot_view.external {
                     "本地模型"
                 } else {
                     "● 本地模型"
@@ -1998,7 +1668,7 @@ impl App {
             );
             self.ui.button(cx, row.external).set_text(
                 cx,
-                if ext {
+                if slot_view.external {
                     "● 外部网关"
                 } else {
                     "外部网关"
@@ -2006,22 +1676,17 @@ impl App {
             );
             self.ui
                 .button(cx, row.provider)
-                .set_text(cx, &d.ctrl.slot_provider_label(row.slot));
+                .set_text(cx, &slot_view.provider_label);
             self.ui
                 .button(cx, row.provider)
-                .set_action_enabled(cx, saved_count > 1);
+                .set_action_enabled(cx, view.saved_count > 1);
             self.ui
                 .button(cx, row.use_first)
-                .set_action_enabled(cx, any_models);
+                .set_action_enabled(cx, view.any_models);
         }
 
-        let slot_status = if d.ctrl.slot_feedback.is_empty() {
-            "4 个能力槽位互不干扰，修改后立即生效并保存到 app-settings.json。".to_owned()
-        } else {
-            d.ctrl.slot_feedback.clone()
-        };
         self.ui
             .label(cx, ids!(slot_save_status))
-            .set_text(cx, &slot_status);
+            .set_text(cx, &view.slot_status);
     }
 }

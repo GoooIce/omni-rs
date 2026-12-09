@@ -1,7 +1,5 @@
 //! Real-model native ASR runner. Uses the desktop start config, WAV reader and resampler.
 //! Usage: asr-regression CASES.json [MODEL_DIR] > events.jsonl
-#[path = "../src/asr.rs"]
-mod asr;
 #[allow(dead_code)]
 #[path = "../src/gpu.rs"]
 mod gpu;
@@ -11,9 +9,29 @@ mod resampler;
 #[path = "../src/transcription_start.rs"]
 mod transcription_start;
 
+use omni_r2t2::input::{AudioSource, WavSource};
 use omni_r2t2::{Error, Model, Session};
 use serde::Deserialize;
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, sync::Arc, sync::atomic::AtomicBool, time::Instant};
+
+fn read_wav_16k(path: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let mut source = WavSource::open(path)?;
+    let rate = source.sample_rate();
+    let max_samples = rate as usize * 600;
+    let mut resampler = resampler::NativeResampler::new(rate, 16_000)?;
+    let stop = AtomicBool::new(false);
+    let mut read_samples = 0usize;
+    let mut out = Vec::new();
+    while let Some(packet) = source.next_packet(&stop)? {
+        read_samples = read_samples.saturating_add(packet.len());
+        if read_samples > max_samples {
+            return Err("原型支持最长 10 分钟的 WAV".into());
+        }
+        out.extend(resampler.push(&packet, false)?);
+    }
+    out.extend(resampler.push(&[], true)?);
+    Ok(out)
+}
 
 #[derive(Deserialize)]
 struct Corpus {
@@ -62,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
     for case in corpus.cases {
         assert!(!case.packet_sizes.is_empty() && case.packet_sizes.iter().all(|&n| n > 0));
-        let pcm = asr::read_wav(&case.audio)?;
+        let pcm = read_wav_16k(&case.audio)?;
         let mut config = transcription_start::stream_config(
             case.mode,
             case.microphone,

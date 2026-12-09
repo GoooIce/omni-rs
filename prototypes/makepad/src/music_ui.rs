@@ -1,13 +1,13 @@
 use crate::ActionButtonState;
 use crate::{
-    music_engine::{Command, Engine, Job, Output, Song},
     App,
+    music_engine::{Command, Engine, Job, Output, Song},
 };
 use makepad_widgets::*;
 use omni_music::{Planning, Sampling, SongRequest};
 use std::{
     path::{Path, PathBuf},
-    sync::{mpsc::Receiver, Arc},
+    sync::{Arc, mpsc::Receiver},
 };
 
 enum Picking {
@@ -38,7 +38,6 @@ struct MusicControls {
 
 pub struct State {
     engine: Engine,
-    settings: Option<PathBuf>,
     dialog: Option<crate::desktop_runtime::Dialog>,
     picking: Option<Picking>,
     exporting: Option<Receiver<Result<String, String>>>,
@@ -59,7 +58,6 @@ impl State {
     pub fn new(runtime: crate::desktop_runtime::Runtime) -> Self {
         Self {
             engine: Engine::spawn_shared(SignalToUI::set_ui_signal, runtime),
-            settings: crate::model_location::settings_path_for("MUSIC_SETTINGS_PATH", "music.json"),
             dialog: None,
             picking: None,
             exporting: None,
@@ -89,14 +87,8 @@ impl State {
 }
 
 impl App {
-    pub fn initialize_music(&mut self, cx: &mut Cx, root: &Path) {
+    pub fn initialize_music(&mut self, cx: &mut Cx, path: PathBuf) {
         let state = State::new(self.runtime.clone());
-        let path = crate::model_location::initial_directory_for(
-            root,
-            state.settings.as_deref(),
-            "MUSIC_MODELS_DIR",
-            "models",
-        );
         self.ui
             .text_input(cx, ids!(music_models))
             .set_text(cx, &path.to_string_lossy());
@@ -228,7 +220,7 @@ impl App {
                 if !m.stopping {
                     self.music_status(cx, &update.message);
                 }
-                crate::engine_ui::set_progress(
+                crate::workspace_ui::set_progress(
                     &self.ui,
                     cx,
                     ids!(music_progress),
@@ -326,14 +318,12 @@ impl App {
                         m.song = Some(song);
                     }
                 }
-                if let Some(root) = m.submitted_root.take() {
-                    if let Some(settings) = &m.settings {
-                        if let Err(error) = crate::model_location::remember(settings, &root) {
-                            self.ui
-                                .label(cx, ids!(music_export_status))
-                                .set_text(cx, &format!("模型目录未能保存：{error}"));
-                        }
-                    }
+                if let Some(root) = m.submitted_root.take()
+                    && let Err(error) = self.remember_music_models_root(&root)
+                {
+                    self.ui
+                        .label(cx, ids!(music_export_status))
+                        .set_text(cx, &format!("模型目录未能保存：{error}"));
                 }
             } else {
                 m.submitted_root = None;
@@ -368,7 +358,7 @@ impl App {
                 m.submitted = Some(draft);
                 m.submitted_root = Some(root);
                 self.ui.view(cx, ids!(music_progress)).set_visible(cx, true);
-                crate::engine_ui::set_progress(
+                crate::workspace_ui::set_progress(
                     &self.ui,
                     cx,
                     ids!(music_progress),
@@ -406,7 +396,7 @@ impl App {
         m.dialog = Some(dialog);
         m.picking = Some(Picking::Models);
         let path = self.ui.text_input(cx, ids!(music_models)).text();
-        crate::engine_ui::choose_directory(cx, Path::new(&path), "选择包含音乐模型的父目录");
+        crate::workspace_ui::choose_directory(cx, Path::new(&path), "选择包含音乐模型的父目录");
     }
     pub fn handle_music_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.music.is_none() {
@@ -456,16 +446,8 @@ impl App {
             m.dialog = None;
         }
         if let Some(root_dir) = selected_models_root {
-            for (id, sub) in [
-                (
-                    omni_hub::catalog::CheckpointId::MertV2FullSong,
-                    "MERT-v2-FullSong",
-                ),
-                (omni_hub::catalog::CheckpointId::SheetSage2, "SheetSage2"),
-                (omni_hub::catalog::CheckpointId::Yue2_3b, "YuE2-3B"),
-                (omni_hub::catalog::CheckpointId::Yue2Vae, "YuE2-Vae"),
-            ] {
-                self.sync_checkpoint_directory(cx, id, root_dir.join(sub));
+            for id in omni_hub::catalog::MUSIC_CHECKPOINTS {
+                self.sync_checkpoint_directory(cx, id, root_dir.join(id.descriptor().dir_name()));
             }
         }
         let source = self.ui.text_input(cx, ids!(music_source)).text();
@@ -500,7 +482,7 @@ impl App {
                 if models {
                     m.picking = Some(Picking::Models);
                     let path = self.ui.text_input(cx, ids!(music_models)).text();
-                    crate::engine_ui::choose_directory(
+                    crate::workspace_ui::choose_directory(
                         cx,
                         Path::new(&path),
                         "选择包含音乐模型的父目录",

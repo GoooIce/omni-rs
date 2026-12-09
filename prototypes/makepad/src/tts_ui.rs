@@ -1,8 +1,7 @@
 use crate::ActionButtonState;
 use crate::{
-    model_location,
+    App, model_location,
     tts_engine::{Command, Engine, EnhancementTarget, ReferenceInput},
-    App,
 };
 use makepad_widgets::*;
 use omni_hub::providers::CapabilitySlot;
@@ -87,7 +86,6 @@ pub struct State {
     saving_snapshot: Option<crate::export::Snapshot>,
     exporting: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     path: PathBuf,
-    settings: Option<PathBuf>,
     initialized: bool,
     ready: bool,
     busy: bool,
@@ -125,9 +123,6 @@ impl State {
     pub fn needs_model(&self) -> bool {
         !self.ready && !self.loading
     }
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
     pub fn enhancement_checkpoint(&self) -> &Path {
         &self.checkpoint
     }
@@ -143,23 +138,13 @@ impl State {
         self.controls = None;
     }
 
-    pub fn new(root: &Path, runtime: crate::desktop_runtime::Runtime) -> Self {
-        let settings =
-            model_location::settings_path_for("BREEZE_TTS_SETTINGS_PATH", "breeze-tts.json");
-        let enhancement_settings = settings
-            .as_ref()
-            .map(|path| path.with_file_name("breeze-tts-enhancement.json"));
+    pub fn new(root: &Path, path: PathBuf, runtime: crate::desktop_runtime::Runtime) -> Self {
+        let enhancement_settings = model_location::tts_enhancement_settings_path();
         let session = enhancement_settings
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
             .map(|bytes| omni_breeze_tts::enhancement::Session::load(&bytes))
             .unwrap_or_default();
-        let path = model_location::initial_directory_for(
-            root,
-            settings.as_deref(),
-            "BREEZE_TTS_MODEL_DIR",
-            "models/Breeze-TTS-2",
-        );
         Self {
             engine: Engine::spawn_shared(SignalToUI::set_ui_signal, runtime),
             dialog: None,
@@ -168,7 +153,6 @@ impl State {
             saving_snapshot: None,
             exporting: None,
             path,
-            settings,
             initialized: false,
             ready: false,
             busy: false,
@@ -356,14 +340,14 @@ impl App {
         t.picking = true;
         t.busy = true;
         t.loading = true;
-        crate::engine_ui::choose_directory(
+        crate::workspace_ui::choose_directory(
             cx,
             &t.path,
             "选择 Breeze-TTS-2 模型目录（需包含 audio_tokenizer 子目录）",
         );
     }
     fn tts_progress(&self, cx: &mut Cx, progress: f64) {
-        crate::engine_ui::set_progress(
+        crate::workspace_ui::set_progress(
             &self.ui,
             cx,
             ids!(tts_progress),
@@ -671,15 +655,18 @@ impl App {
                     t.ready = true;
                     t.busy = false;
                     t.loading = false;
-                    let result = if t.remember {
+                    let remember_path = t.remember.then(|| {
                         t.remember = false;
-                        t.settings
-                            .as_deref()
-                            .map(|s| model_location::remember(s, &t.path))
-                            .transpose()
-                    } else {
-                        Ok(None)
-                    };
+                        t.path.clone()
+                    });
+                    let result = remember_path
+                        .map(|path| {
+                            self.remember_checkpoint_directory(
+                                omni_hub::catalog::CheckpointId::BreezeTts2,
+                                &path,
+                            )
+                        })
+                        .transpose();
                     self.ui.view(cx, ids!(tts_progress)).set_visible(cx, false);
                     self.ui.view(cx, ids!(tts_recovery)).set_visible(cx, false);
                     self.clear_panel_load_error(cx, omni_hub::catalog::CheckpointId::BreezeTts2);
@@ -1059,13 +1046,27 @@ impl App {
             return;
         }
         for (id, description) in [
-            (ids!(tts_voice_gentle), "一位温柔自信的年轻女性，声音清晰，音色温暖柔和，语气亲切，语速自然。"),
-            (ids!(tts_voice_warm), "一位沉稳的成年男性，声音低沉温暖，吐字清晰，语气从容可靠，以平稳自然的节奏讲述。"),
-            (ids!(tts_voice_bright), "一位清朗的年轻男性，声音明亮有活力，吐字干净，语气轻快友好，语速自然。"),
-            (ids!(tts_voice_english), "A warm, thoughtful young woman with a clear voice and a calm, reflective delivery."),
+            (
+                ids!(tts_voice_gentle),
+                "一位温柔自信的年轻女性，声音清晰，音色温暖柔和，语气亲切，语速自然。",
+            ),
+            (
+                ids!(tts_voice_warm),
+                "一位沉稳的成年男性，声音低沉温暖，吐字清晰，语气从容可靠，以平稳自然的节奏讲述。",
+            ),
+            (
+                ids!(tts_voice_bright),
+                "一位清朗的年轻男性，声音明亮有活力，吐字干净，语气轻快友好，语速自然。",
+            ),
+            (
+                ids!(tts_voice_english),
+                "A warm, thoughtful young woman with a clear voice and a calm, reflective delivery.",
+            ),
         ] {
             if self.ui.button(cx, id).clicked(actions) && t.design {
-                self.ui.text_input(cx, ids!(tts_instruction)).set_text(cx, description);
+                self.ui
+                    .text_input(cx, ids!(tts_instruction))
+                    .set_text(cx, description);
                 return;
             }
         }
@@ -1666,7 +1667,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models_state::ModelsController;
+    use crate::models_state::{ModelsController, ProviderCommand};
     use omni_hub::credentials::{CredentialStore, FileCredentialStore, MapEnv};
     use omni_hub::download::DownloadOptions;
     use std::sync::Arc;
@@ -1698,11 +1699,16 @@ mod tests {
     #[test]
     fn external_enhance_error_surfaces_banner_retry_and_switch_prompt_enhancement_to_local() {
         let (dir, mut ctrl) = temp_controller("enhance-err");
-        ctrl.apply_magpie_preset();
-        ctrl.save_provider_draft().unwrap();
-        ctrl.set_slot_model(CapabilitySlot::PromptEnhancement, "qwen-pe".to_owned());
-        ctrl.set_slot_mode(CapabilitySlot::PromptEnhancement, true)
-            .unwrap();
+        ctrl.handle_provider(ProviderCommand::ApplyMagpiePreset);
+        ctrl.handle_provider(ProviderCommand::SaveProfile);
+        ctrl.handle_provider(ProviderCommand::SetSlotModel {
+            slot: CapabilitySlot::PromptEnhancement,
+            model: "qwen-pe".to_owned(),
+        });
+        ctrl.handle_provider(ProviderCommand::SetSlotMode {
+            slot: CapabilitySlot::PromptEnhancement,
+            external: true,
+        });
 
         let pending = Pending::Sampling {
             reference: None,
@@ -1725,7 +1731,7 @@ mod tests {
         assert!(banner.contains("HTTP 502 Bad Gateway"));
 
         // Clicking "切回本地模型" switches PromptEnhancement (not Tts) back to Local.
-        ctrl.switch_slot_to_local(origin.slot());
+        ctrl.handle_provider(ProviderCommand::SwitchSlotToLocal(origin.slot()));
         assert!(!ctrl.is_slot_external(CapabilitySlot::PromptEnhancement));
         assert_eq!(
             ctrl.slot_badge(CapabilitySlot::PromptEnhancement),
@@ -1738,11 +1744,16 @@ mod tests {
     #[test]
     fn external_draft_error_surfaces_banner_retry_and_switch_prompt_enhancement_to_local() {
         let (dir, mut ctrl) = temp_controller("draft-err");
-        ctrl.apply_magpie_preset();
-        ctrl.save_provider_draft().unwrap();
-        ctrl.set_slot_model(CapabilitySlot::PromptEnhancement, "qwen-pe".to_owned());
-        ctrl.set_slot_mode(CapabilitySlot::PromptEnhancement, true)
-            .unwrap();
+        ctrl.handle_provider(ProviderCommand::ApplyMagpiePreset);
+        ctrl.handle_provider(ProviderCommand::SaveProfile);
+        ctrl.handle_provider(ProviderCommand::SetSlotModel {
+            slot: CapabilitySlot::PromptEnhancement,
+            model: "qwen-pe".to_owned(),
+        });
+        ctrl.handle_provider(ProviderCommand::SetSlotMode {
+            slot: CapabilitySlot::PromptEnhancement,
+            external: true,
+        });
 
         let origin = classify_external_error_origin(
             ctrl.is_slot_external(CapabilitySlot::Tts),
@@ -1758,7 +1769,7 @@ mod tests {
         assert!(banner.contains("提示词增强"));
         assert!(banner.contains("不会静默回退本地"));
 
-        ctrl.switch_slot_to_local(origin.slot());
+        ctrl.handle_provider(ProviderCommand::SwitchSlotToLocal(origin.slot()));
         assert!(!ctrl.is_slot_external(CapabilitySlot::PromptEnhancement));
 
         // Local enhance/draft failures must not surface the external error banner.

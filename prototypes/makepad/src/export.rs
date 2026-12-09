@@ -2,8 +2,8 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        mpsc::{self, Receiver},
         Arc,
+        mpsc::{self, Receiver},
     },
 };
 #[derive(Clone)]
@@ -105,11 +105,13 @@ mod tests {
             wav.samples::<f32>().collect::<Result<Vec<_>, _>>().unwrap(),
             pcm.as_ref()
         );
-        assert!(Snapshot::Music(Arc::from([f32::NAN, 0.0]))
-            .save(path.clone(), || {})
-            .recv()
-            .unwrap()
-            .is_err());
+        assert!(
+            Snapshot::Music(Arc::from([f32::NAN, 0.0]))
+                .save(path.clone(), || {})
+                .recv()
+                .unwrap()
+                .is_err()
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         let text = directory.join("score.abc");
