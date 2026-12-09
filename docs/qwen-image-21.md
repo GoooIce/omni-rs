@@ -2,7 +2,7 @@
 
 通过 `crates/qwen-image` 在 Rust/Burn 0.21 内运行视觉编码器、文本编码器、扩散主干和 RGBA VAE。
 Makepad 新增“图像生成”页面：自动加载、进度、中文/英文描述、尺寸、种子、停止、预览及 PNG 保存。
-运行时无需 Python、Diffusers、Core ML 导出模型或网络服务。Python 只用于下载与开发阶段的官方对照。
+运行时无需 Python、Diffusers、Core ML 导出模型或网络服务。Python 只用于开发阶段的官方对照（权重下载使用 `omni-hub`）。
 
 已接通文生图与文字指令驱动的图片编辑，支持 1–4 张参考图片、透明通道和多图条件。
 保留其他原生平台的 WebGPU 后端编译入口，本次验收平台为 M5 Max / macOS，未新增浏览器界面。
@@ -10,7 +10,7 @@ Makepad 新增“图像生成”页面：自动加载、进度、中文/英文�
 ## 运行
 
 ```sh
-python3 scripts/download_qwen_image.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download qwen-image-2.1-turbo
 python3 prototypes/makepad/build-native.py
 ./target/release/r2t2-makepad
 ```

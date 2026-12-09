@@ -9,7 +9,7 @@ macOS 使用 Metal；其他原生平台选择 WGPU。Python 仅用于开发时�
 在仓库根目录执行，已有完整模型时可跳过下载：
 
 ```sh
-python3 scripts/download_breeze.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download breeze-tts-2
 python3 prototypes/makepad/build-native.py
 ./target/release/r2t2-makepad
 ```

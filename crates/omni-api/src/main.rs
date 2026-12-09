@@ -1,25 +1,29 @@
 use clap::Parser;
-use omni_api::{Jobs, ModelPaths, router};
-use std::path::PathBuf;
+use omni_api::{Jobs, ModelPathOverrides, ModelPaths, ResolvedModelDirs, router};
+use std::path::{Path, PathBuf};
 #[derive(Parser)]
 #[command(about = "Local Burn inference HTTP API and browser interface")]
 struct Args {
     #[arg(long, default_value_t = 8848)]
     port: u16,
-    #[arg(long, default_value = "models/Confucius4-R2T2")]
-    asr_model: PathBuf,
-    /// Directory containing the LFM3 Omni checkpoint and audio tokenizer.
-    #[arg(long, default_value = "models/LFM3-Omni-2B")]
-    lfm3_model: PathBuf,
-    #[arg(long, default_value = "models/Breeze-TTS-2")]
-    tts_model: PathBuf,
-    #[arg(long, default_value = "models/Hy-MT2-7B")]
-    translation_model: PathBuf,
-    #[arg(long, default_value = "models/Qwen-Image-2.1-Turbo")]
-    image_model: PathBuf,
-    /// Parent directory containing the four pinned music checkpoints.
-    #[arg(long, default_value = "models")]
-    music_models: PathBuf,
+    /// Directory containing Confucius4-R2T2 (defaults to R2T2_MODEL_DIR / omni-hub settings / models/Confucius4-R2T2).
+    #[arg(long)]
+    asr_model: Option<PathBuf>,
+    /// Directory containing the LFM3 Omni checkpoint and audio tokenizer (defaults to LFM3_MODEL_DIR / omni-hub settings / models/LFM3-Omni-2B).
+    #[arg(long)]
+    lfm3_model: Option<PathBuf>,
+    /// Directory containing Breeze-TTS-2 (defaults to BREEZE_TTS_MODEL_DIR / omni-hub settings / models/Breeze-TTS-2).
+    #[arg(long)]
+    tts_model: Option<PathBuf>,
+    /// Directory containing Hy-MT2-7B (defaults to HY_MT_MODEL_DIR / omni-hub settings / models/Hy-MT2-7B).
+    #[arg(long)]
+    translation_model: Option<PathBuf>,
+    /// Directory containing Qwen-Image-2.1-Turbo (defaults to QWEN_IMAGE_MODEL_DIR / omni-hub settings / models/Qwen-Image-2.1-Turbo).
+    #[arg(long)]
+    image_model: Option<PathBuf>,
+    /// Parent directory containing the four pinned music checkpoints (defaults to MUSIC_MODELS_DIR / omni-hub settings / models).
+    #[arg(long)]
+    music_models: Option<PathBuf>,
     #[arg(long, default_value = "artifacts/api-output")]
     output: PathBuf,
     #[arg(long, default_value_t = 4096)]
@@ -65,14 +69,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=4).contains(&args.image_batch_size) {
         return Err("image batch size must be 1..4".into());
     }
+    let settings = match omni_hub::config::app_settings_path() {
+        Some(path) => match omni_hub::config::AppSettings::load(&path) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                eprintln!(
+                    "Warning: failed to load omni-hub settings ({err}); falling back to defaults"
+                );
+                omni_hub::config::AppSettings::default()
+            }
+        },
+        None => omni_hub::config::AppSettings::default(),
+    };
+    let dirs = ResolvedModelDirs::resolve(
+        Path::new("."),
+        &settings,
+        &omni_hub::credentials::SystemEnv,
+        ModelPathOverrides {
+            lfm3: args.lfm3_model.as_deref(),
+            asr: args.asr_model.as_deref(),
+            tts: args.tts_model.as_deref(),
+            translation: args.translation_model.as_deref(),
+            image: args.image_model.as_deref(),
+            music: args.music_models.as_deref(),
+        },
+    );
     std::fs::create_dir_all(&args.output)?;
     let paths = ModelPaths {
-        lfm3: args.lfm3_model,
-        asr: args.asr_model,
-        tts: args.tts_model,
-        translation: args.translation_model,
-        image: args.image_model,
-        music: args.music_models,
+        lfm3: dirs.lfm3,
+        asr: dirs.asr,
+        tts: dirs.tts,
+        translation: dirs.translation,
+        image: dirs.image,
+        music: dirs.music,
         output: args.output.clone(),
         precision,
         cache_tokens: args.cache_tokens,

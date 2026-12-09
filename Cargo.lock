@@ -5628,6 +5628,7 @@ dependencies = [
  "clap",
  "hound",
  "omni-breeze-tts",
+ "omni-hub",
  "omni-hy-mt",
  "omni-lfm3",
  "omni-music",

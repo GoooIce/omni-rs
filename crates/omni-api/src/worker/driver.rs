@@ -199,6 +199,7 @@ impl Driver for NativeDriver {
             Kind::Omni => return Err(Failure::Error("Omni requests use direct execution".into())),
             Kind::Music => NativeLoaded::Music(Box::new(super::music::Music::new(paths.clone()))),
             Kind::Translation => {
+                paths.check_ready(omni_hub::catalog::CheckpointId::HyMt2_7b)?;
                 let model = omni_hy_mt::Model::from_directory(
                     &paths.translation,
                     paths.precision,
@@ -213,6 +214,7 @@ impl Driver for NativeDriver {
                 )?))
             }
             Kind::Transcription => {
+                paths.check_ready(omni_hub::catalog::CheckpointId::Confucius4R2t2)?;
                 let model = omni_r2t2::Model::from_directory_cancellable(
                     &paths.asr,
                     paths.precision,
@@ -231,6 +233,7 @@ impl Driver for NativeDriver {
                 )?))
             }
             Kind::Speech => {
+                paths.check_ready(omni_hub::catalog::CheckpointId::BreezeTts2)?;
                 let model = omni_breeze_tts::Model::load_cancellable(
                     &paths.tts,
                     paths.precision,
@@ -250,6 +253,7 @@ impl Driver for NativeDriver {
                 )?))
             }
             Kind::Image => {
+                paths.check_ready(omni_hub::catalog::CheckpointId::QwenImage21Turbo)?;
                 let model = omni_qwen_image::Model::load(
                     &paths.image,
                     paths.precision,

@@ -34,7 +34,7 @@
 
 ```sh
 git clone https://github.com/GoooIce/omni-rs && cd omni-rs
-python3 scripts/download_model.py         # Confucius4-R2T2，约 4.08 GB，默认 ModelScope
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download confucius4-r2t2  # Confucius4-R2T2，约 4.08 GB，默认 ModelScope
 cargo run --release -- doctor
 cargo run --release -- transcribe \
   --model models/Confucius4-R2T2 --audio speech.wav \
@@ -73,7 +73,7 @@ cargo run --release -- transcribe \
 Makepad 的 ASR、TTS 页面都能翻译，两处共用一份模型和前缀缓存。目标语言写完整名称，如 `English`。原始权重约 16.1 GB，Apache-2.0，固定到上游 `9b0eb4e8f001def3e5ff6469a0ac96fdb39ec223`。
 
 ```sh
-python3 scripts/download_hy_mt.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download hy-mt2-7b
 cargo run --release --manifest-path crates/hy-mt/Cargo.toml -- \
   --text '今天天气很好，我们一起去公园散步吧。' --target-language English --json
 ```
@@ -85,7 +85,7 @@ cargo run --release --manifest-path crates/hy-mt/Cargo.toml -- \
 在 Makepad「语言」工作台载入模型。支持中文/英文、音色设计、参考声音克隆、边生成边播放和 WAV 保存。权重与本地输出是研究/非商业许可。范围见 [接入说明](docs/breeze-tts.md)。
 
 ```sh
-python3 scripts/download_breeze.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download breeze-tts-2
 python3 prototypes/makepad/build-native.py && ./target/release/r2t2-makepad
 ```
 
@@ -107,7 +107,7 @@ CARGO_TARGET_DIR=target cargo run --release --manifest-path crates/lfm3-omni/Car
 视觉编码器、文本编码器、扩散主干和 RGBA VAE 都在 `crates/qwen-image` 里。支持 8 步文生图、1–4 张参考图编辑和透明 PNG。完整权重约 32.5 GB，Qwen Research License。默认 2048×2048、seed 42；七组官方比例的最长边是 2752，自定义宽高须在 256–2752 且总像素不超过 4,300,800。
 
 ```sh
-python3 scripts/download_qwen_image.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download qwen-image-2.1-turbo
 ./target/release/qwen-image generate --prompt "清晨的山谷，写实摄影" \
   --aspect-ratio 16:9 --output valley.png
 ```
@@ -119,7 +119,7 @@ python3 scripts/download_qwen_image.py
 导入 WAV 后走 **MERT2 → SheetSage2 → YuE2**：特征、ABC/MIDI，再按风格和歌词生成 **48 kHz 双声道 WAV**。也可以不给乐谱，让 YuE2 先写谱再生成。四份权重约 10.55 GB。转谱最长 5 分钟，超长会标明截断。用法与许可见 [音乐模块](crates/omni-music/README.md)。
 
 ```sh
-uv run --with huggingface-hub==0.36.2 python scripts/download_music.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download mert-v2-fullsong sheetsage2 yue2-3b yue2-vae
 cargo run --release --manifest-path crates/omni-api/Cargo.toml -- --port 8848
 ```
 

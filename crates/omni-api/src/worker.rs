@@ -1,8 +1,17 @@
 use crate::jobs::{Context, Executor, Output};
+use omni_hub::catalog::{
+    CheckpointId, ReadinessReport, inspect_readiness, resolve_checkpoint_dir,
+    resolve_music_models_dir,
+};
+use omni_hub::config::AppSettings;
+use omni_hub::credentials::EnvLookup;
 use omni_r2t2::{Precision, StreamConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub(super) fn device() -> burn::tensor::Device {
     #[cfg(feature = "metal")]
@@ -16,6 +25,76 @@ pub(super) fn device() -> burn::tensor::Device {
     #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
     {
         burn::tensor::Device::flex()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModelPathOverrides<'a> {
+    pub lfm3: Option<&'a Path>,
+    pub asr: Option<&'a Path>,
+    pub tts: Option<&'a Path>,
+    pub translation: Option<&'a Path>,
+    pub image: Option<&'a Path>,
+    pub music: Option<&'a Path>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedModelDirs {
+    pub lfm3: PathBuf,
+    pub asr: PathBuf,
+    pub tts: PathBuf,
+    pub translation: PathBuf,
+    pub image: PathBuf,
+    pub music: PathBuf,
+}
+
+impl ResolvedModelDirs {
+    /// Resolve local checkpoint directories using `omni-hub` catalog metadata
+    /// with precedence: explicit CLI override > env var > `AppSettings` > catalog default.
+    pub fn resolve(
+        root: &Path,
+        settings: &AppSettings,
+        env: &dyn EnvLookup,
+        overrides: ModelPathOverrides<'_>,
+    ) -> Self {
+        Self {
+            lfm3: resolve_checkpoint_dir(
+                CheckpointId::Lfm3Omni2b,
+                root,
+                settings,
+                env,
+                overrides.lfm3,
+            ),
+            asr: resolve_checkpoint_dir(
+                CheckpointId::Confucius4R2t2,
+                root,
+                settings,
+                env,
+                overrides.asr,
+            ),
+            tts: resolve_checkpoint_dir(
+                CheckpointId::BreezeTts2,
+                root,
+                settings,
+                env,
+                overrides.tts,
+            ),
+            translation: resolve_checkpoint_dir(
+                CheckpointId::HyMt2_7b,
+                root,
+                settings,
+                env,
+                overrides.translation,
+            ),
+            image: resolve_checkpoint_dir(
+                CheckpointId::QwenImage21Turbo,
+                root,
+                settings,
+                env,
+                overrides.image,
+            ),
+            music: resolve_music_models_dir(root, settings, env, overrides.music),
+        }
     }
 }
 
@@ -36,6 +115,43 @@ pub struct ModelPaths {
     pub image_batch_size: usize,
     pub asr_paged_attention: bool,
     pub tts_paged_attention: bool,
+}
+
+impl ModelPaths {
+    pub fn directory_for(&self, id: CheckpointId) -> PathBuf {
+        match id {
+            CheckpointId::Confucius4R2t2 => self.asr.clone(),
+            CheckpointId::BreezeTts2 => self.tts.clone(),
+            CheckpointId::HyMt2_7b => self.translation.clone(),
+            CheckpointId::QwenImage21Turbo => self.image.clone(),
+            CheckpointId::Lfm3Omni2b => self.lfm3.clone(),
+            CheckpointId::MertV2FullSong
+            | CheckpointId::SheetSage2
+            | CheckpointId::Yue2_3b
+            | CheckpointId::Yue2Vae => self.music.join(id.descriptor().dir_name()),
+        }
+    }
+
+    pub fn inspect(&self, id: CheckpointId) -> ReadinessReport {
+        let dir = self.directory_for(id);
+        inspect_readiness(id, &dir)
+    }
+
+    pub fn check_ready(&self, id: CheckpointId) -> Result<(), Failure> {
+        let report = self.inspect(id);
+        if report.ready {
+            Ok(())
+        } else {
+            Err(Failure::Error(report.diagnostic_message()))
+        }
+    }
+
+    pub fn readiness_catalog(&self) -> Vec<ReadinessReport> {
+        CheckpointId::ALL
+            .into_iter()
+            .map(|id| self.inspect(id))
+            .collect()
+    }
 }
 pub enum Command {
     Omni(omni::Job),

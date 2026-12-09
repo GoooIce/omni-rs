@@ -12,8 +12,15 @@ from pathlib import Path
 import urllib.request
 import wave
 
-from download_model import file_sha256
 from evaluate_streaming import normalize
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 REVISION = "e73dc7f096ecea5c8e5c722446c8d3b4014fdd18"
 REPOSITORY = "AudioLLMs/aishell_1_zh_test"

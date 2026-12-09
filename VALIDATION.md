@@ -2092,7 +2092,7 @@ p95 统计每次解码步骤，包括最终刷新；它不是麦克风到字幕�
 ```sh
 mkdir -p artifacts
 curl -L https://raw.githubusercontent.com/netease-youdao/Confucius4-R2T2/26d55a54ce5670cff9947a167d8ed95d569fd4d9/resources/test.wav -o artifacts/test.wav
-python3 scripts/download_model.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download confucius4-r2t2
 cargo run --release -- transcribe --model models/Confucius4-R2T2 \
   --audio artifacts/test.wav --language Chinese --backend metal --warmup --json
 # 加 --realtime 可按输入时钟模拟采集。

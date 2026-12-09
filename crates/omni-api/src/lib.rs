@@ -11,13 +11,25 @@ use axum::{
     routing::{get, post},
 };
 pub use jobs::Jobs;
+use omni_hub::catalog::{CheckpointId, inspect_readiness};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, mpsc::SyncSender},
 };
-pub use worker::ModelPaths;
+pub use worker::{ModelPathOverrides, ModelPaths, ResolvedModelDirs};
+
+const API_MODEL_IDS: [CheckpointId; 8] = [
+    CheckpointId::Confucius4R2t2,
+    CheckpointId::BreezeTts2,
+    CheckpointId::HyMt2_7b,
+    CheckpointId::QwenImage21Turbo,
+    CheckpointId::MertV2FullSong,
+    CheckpointId::SheetSage2,
+    CheckpointId::Yue2_3b,
+    CheckpointId::Lfm3Omni2b,
+];
 
 #[derive(Clone)]
 struct AppState {
@@ -31,26 +43,32 @@ fn error(code: StatusCode, message: impl ToString) -> (StatusCode, Json<Value>) 
 
 pub fn router(jobs: Jobs) -> Router {
     Router::new()
-        .route("/",get(||async {Html(include_str!("../assets/api.html"))}))
-        .route("/health",get(||async {Json(json!({"status":"ok"}))}))
-        .route("/v1/models",get(||async {Json(json!({"models":["netease-youdao/Confucius4-R2T2","BreezeBlue/Breeze-TTS-2","tencent/Hy-MT2-7B","Qwen/Qwen-Image-2.1-Turbo", "m-a-p/MERT-v2-FullSong", "m-a-p/SheetSage2", "m-a-p/YuE2-3B", "LiquidAI/LFM3-Omni-2B"]}))}))
-        .route("/v1/omni/generations",post(omni))
-        .route("/v1/omni/live",post(omni_live_start))
-        .route("/v1/omni/live/{id}",post(omni_live_push))
-        .route("/v1/omni/sessions/{id}",axum::routing::delete(omni_forget))
-        .route("/v1/translations",post(translate))
-        .route("/v1/audio/transcriptions",post(transcribe))
-        .route("/v1/audio/speech",post(speech))
-        .route("/v1/images/generations",post(image))
-        .route("/v1/music/analyses",post(music_analysis))
-        .route("/v1/music/scores",post(music_score))
-        .route("/v1/music/generations",post(music_generation))
-        .route("/v1/jobs/{id}",get(job).delete(cancel))
-        .route("/v1/jobs/{id}/events",get(events))
-        .route("/v1/files/{name}",get(file))
-        .layer(DefaultBodyLimit::max(64*1024*1024))
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../assets/api.html")) }),
+        )
+        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/v1/models", get(models))
+        .route("/v1/omni/generations", post(omni))
+        .route("/v1/omni/live", post(omni_live_start))
+        .route("/v1/omni/live/{id}", post(omni_live_push))
+        .route("/v1/omni/sessions/{id}", axum::routing::delete(omni_forget))
+        .route("/v1/translations", post(translate))
+        .route("/v1/audio/transcriptions", post(transcribe))
+        .route("/v1/audio/speech", post(speech))
+        .route("/v1/images/generations", post(image))
+        .route("/v1/music/analyses", post(music_analysis))
+        .route("/v1/music/scores", post(music_score))
+        .route("/v1/music/generations", post(music_generation))
+        .route("/v1/jobs/{id}", get(job).delete(cancel))
+        .route("/v1/jobs/{id}/events", get(events))
+        .route("/v1/files/{name}", get(file))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(middleware::from_fn(same_origin))
-        .with_state(AppState {jobs,live_inputs:Arc::new(Mutex::new(HashMap::new()))})
+        .with_state(AppState {
+            jobs,
+            live_inputs: Arc::new(Mutex::new(HashMap::new())),
+        })
 }
 // The bundled page is same-origin. Foreign browser pages cannot control local
 // inference through simple requests; CLI clients need no Origin header.
@@ -77,6 +95,38 @@ async fn same_origin(headers: HeaderMap, request: axum::extract::Request, next: 
         }
     }
     next.run(request).await
+}
+async fn models(State(state): State<AppState>) -> Json<Value> {
+    let model_ids: Vec<&'static str> = API_MODEL_IDS
+        .into_iter()
+        .map(|id| id.descriptor().canonical_repo_id())
+        .collect();
+    let reports = match state.jobs.model_paths() {
+        Some(paths) => paths.readiness_catalog(),
+        None => CheckpointId::ALL
+            .into_iter()
+            .map(|id| inspect_readiness(id, std::path::Path::new(id.descriptor().default_rel_dir)))
+            .collect(),
+    };
+    let checkpoints: Vec<Value> = reports
+        .into_iter()
+        .map(|report| {
+            let desc = report.checkpoint.descriptor();
+            json!({
+                "slug": desc.slug,
+                "id": desc.canonical_repo_id(),
+                "display_name": desc.display_name,
+                "ready": report.ready,
+                "missing_files": report.missing_files,
+                "invalid_reasons": report.invalid_reasons,
+                "auto_downloadable": desc.is_auto_downloadable(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "models": model_ids,
+        "checkpoints": checkpoints,
+    }))
 }
 fn submit(state: &AppState, command: worker::Command) -> ApiResult<(StatusCode, Json<jobs::View>)> {
     state
@@ -898,5 +948,150 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         jobs.shutdown();
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_and_preload_readiness_reuse_omni_hub_catalog() {
+        let dir = results::tests::Directory::new();
+        let asr_dir = dir.0.join("Confucius4-R2T2");
+        std::fs::create_dir_all(&asr_dir).unwrap();
+        std::fs::write(asr_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(asr_dir.join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(asr_dir.join("model.safetensors"), b"ok").unwrap();
+
+        let paths = ModelPaths {
+            lfm3: dir.0.join("missing-lfm3"),
+            asr: asr_dir,
+            tts: dir.0.join("missing-tts"),
+            translation: dir.0.join("missing-hy-mt"),
+            image: dir.0.join("missing-image"),
+            music: dir.0.join("missing-music"),
+            output: dir.0.join("out"),
+            precision: omni_r2t2::Precision::F32,
+            cache_tokens: 16,
+            translation_batch: Default::default(),
+            asr_batch_size: 4,
+            tts_batch_size: 4,
+            image_batch_size: 1,
+            asr_paged_attention: false,
+            tts_paged_attention: false,
+        };
+        let jobs = Jobs::spawn(paths);
+        let app = router(jobs.clone());
+
+        let response = get(&app, "/v1/models").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload["models"],
+            json!([
+                "netease-youdao/Confucius4-R2T2",
+                "BreezeBlue/Breeze-TTS-2",
+                "tencent/Hy-MT2-7B",
+                "Qwen/Qwen-Image-2.1-Turbo",
+                "m-a-p/MERT-v2-FullSong",
+                "m-a-p/SheetSage2",
+                "m-a-p/YuE2-3B",
+                "LiquidAI/LFM3-Omni-2B"
+            ])
+        );
+        let checkpoints = payload["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints.len(), CheckpointId::ALL.len());
+        let asr_entry = checkpoints
+            .iter()
+            .find(|c| c["slug"] == "confucius4-r2t2")
+            .unwrap();
+        assert_eq!(asr_entry["ready"], true);
+        let hy_entry = checkpoints
+            .iter()
+            .find(|c| c["slug"] == "hy-mt2-7b")
+            .unwrap();
+        assert_eq!(hy_entry["ready"], false);
+        assert!(
+            hy_entry["missing_files"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("config.json"))
+        );
+
+        // Pre-load readiness check catches missing translation weights cleanly.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/translations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"hi","target_language":"Chinese"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let view: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let id = view["id"].as_str().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let failed = loop {
+            let current = jobs.get(id).unwrap();
+            if current.status == "error" {
+                break current;
+            }
+            assert!(std::time::Instant::now() < deadline, "{current:?}");
+            tokio::task::yield_now().await;
+        };
+        let err_msg = failed.error.unwrap();
+        assert!(err_msg.contains("Hy-MT2-7B"), "{err_msg}");
+        assert!(err_msg.contains("config.json"), "{err_msg}");
+        assert!(err_msg.contains("download hy-mt2-7b"), "{err_msg}");
+        jobs.shutdown();
+    }
+
+    #[test]
+    fn model_directory_resolution_preserves_cli_env_settings_default_precedence() {
+        let mut settings = omni_hub::config::AppSettings::default();
+        settings.model_directories.insert(
+            "confucius4-r2t2".to_owned(),
+            std::path::PathBuf::from("/settings/asr"),
+        );
+        settings.model_directories.insert(
+            "hy-mt2-7b".to_owned(),
+            std::path::PathBuf::from("/settings/hy-mt"),
+        );
+        settings.model_directories.insert(
+            "mert-v2-fullsong".to_owned(),
+            std::path::PathBuf::from("/settings-music/MERT-v2-FullSong"),
+        );
+        let env = omni_hub::credentials::MapEnv::new([("HY_MT_MODEL_DIR", "/env/hy-mt")]);
+        let resolved = ResolvedModelDirs::resolve(
+            std::path::Path::new("."),
+            &settings,
+            &env,
+            ModelPathOverrides {
+                tts: Some(std::path::Path::new("/cli/tts")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(resolved.tts, std::path::PathBuf::from("/cli/tts"));
+        assert_eq!(resolved.translation, std::path::PathBuf::from("/env/hy-mt"));
+        assert_eq!(resolved.asr, std::path::PathBuf::from("/settings/asr"));
+        assert_eq!(resolved.music, std::path::PathBuf::from("/settings-music"));
+        assert_eq!(
+            resolved.image,
+            std::path::PathBuf::from("models/Qwen-Image-2.1-Turbo")
+        );
+        assert_eq!(
+            resolved.lfm3,
+            std::path::PathBuf::from("models/LFM3-Omni-2B")
+        );
     }
 }

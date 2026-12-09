@@ -6,6 +6,10 @@ rust-version = "1.92"
 description = "Pure-Rust checkpoint catalog, downloader, route settings, and isolated credential store"
 license = "Apache-2.0"
 
+[[bin]]
+name = "omni-hub"
+path = "src/bin/omni-hub.rs"
+
 [dependencies]
 base64 = "0.22"
 hound = "3.5"

@@ -2,12 +2,22 @@
 //! local file-readiness inspection shared by the downloader and desktop UI.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::DownloadSource;
+use crate::config::{AppSettings, DownloadSource};
+use crate::credentials::EnvLookup;
+
+pub const MUSIC_MODELS_ENV: &str = "MUSIC_MODELS_DIR";
+pub const MUSIC_CHECKPOINTS: [CheckpointId; 4] = [
+    CheckpointId::MertV2FullSong,
+    CheckpointId::SheetSage2,
+    CheckpointId::Yue2_3b,
+    CheckpointId::Yue2Vae,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -149,6 +159,48 @@ impl CheckpointDescriptor {
 
     pub fn formatted_size(&self) -> String {
         format_bytes(self.estimated_bytes)
+    }
+
+    /// Canonical upstream repository identifier (`org/model`) used by API
+    /// model listings and documentation.
+    pub fn canonical_repo_id(&self) -> &'static str {
+        if let Some(hf) = self.huggingface {
+            return hf.repository;
+        }
+        if let Some(ms) = self.modelscope {
+            return ms.repository;
+        }
+        if let Some(url) = self.manual_url
+            && let Some(repo) = url.strip_prefix("https://huggingface.co/")
+        {
+            return repo;
+        }
+        self.display_name
+    }
+
+    /// Leaf checkpoint directory name (e.g. `Confucius4-R2T2`, `MERT-v2-FullSong`).
+    pub fn dir_name(&self) -> &'static str {
+        self.default_rel_dir
+            .rsplit('/')
+            .next()
+            .unwrap_or(self.default_rel_dir)
+    }
+
+    /// Conventional environment variable overriding this checkpoint's directory,
+    /// matching desktop and CLI defaults. Music checkpoints share
+    /// [`MUSIC_MODELS_ENV`] as their parent directory override.
+    pub fn env_var(&self) -> Option<&'static str> {
+        match self.id {
+            CheckpointId::Confucius4R2t2 => Some("R2T2_MODEL_DIR"),
+            CheckpointId::BreezeTts2 => Some("BREEZE_TTS_MODEL_DIR"),
+            CheckpointId::HyMt2_7b => Some("HY_MT_MODEL_DIR"),
+            CheckpointId::QwenImage21Turbo => Some("QWEN_IMAGE_MODEL_DIR"),
+            CheckpointId::Lfm3Omni2b => Some("LFM3_MODEL_DIR"),
+            CheckpointId::MertV2FullSong
+            | CheckpointId::SheetSage2
+            | CheckpointId::Yue2_3b
+            | CheckpointId::Yue2Vae => None,
+        }
     }
 }
 
@@ -356,7 +408,7 @@ impl CheckpointCatalog {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReadinessReport {
     pub checkpoint: CheckpointId,
     pub directory: PathBuf,
@@ -388,6 +440,116 @@ impl ReadinessReport {
         }
         parts.join("；")
     }
+
+    /// Actionable pre-load diagnostic message referencing missing files and
+    /// how to fetch or point to the checkpoint directory.
+    pub fn diagnostic_message(&self) -> String {
+        let desc = self.checkpoint.descriptor();
+        if self.ready {
+            return format!(
+                "{} 已就绪（{}）",
+                desc.display_name,
+                self.directory.display()
+            );
+        }
+        let hint = if desc.is_auto_downloadable() {
+            format!(
+                "可执行 `./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download {}` 下载，或通过 CLI 参数 / 环境变量指定目录。",
+                desc.slug
+            )
+        } else if let Some(url) = desc.manual_url {
+            format!("请从 {url} 手动下载后通过 CLI 参数 / 环境变量指定本地目录。")
+        } else {
+            "请通过 CLI 参数 / 环境变量指定有效的本地权重目录。".to_owned()
+        };
+        format!(
+            "{} 权重未就绪（{}）：{}。{hint}",
+            desc.display_name,
+            self.directory.display(),
+            self.summary()
+        )
+    }
+}
+
+fn join_root(root: &Path, rel: &str) -> PathBuf {
+    if root.as_os_str().is_empty() || root == Path::new(".") {
+        PathBuf::from(rel)
+    } else {
+        root.join(rel)
+    }
+}
+
+/// Resolve a checkpoint directory with precedence:
+/// explicit CLI override > checkpoint env var (or `MUSIC_MODELS_DIR` for music
+/// checkpoints) > `AppSettings.model_directories` > `root/default_rel_dir`.
+pub fn resolve_checkpoint_dir(
+    id: CheckpointId,
+    root: &Path,
+    settings: &AppSettings,
+    env: &dyn EnvLookup,
+    explicit: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return path.to_path_buf();
+    }
+    let desc = id.descriptor();
+    if let Some(env_name) = desc.env_var()
+        && let Some(raw) = env.get_var(env_name)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if MUSIC_CHECKPOINTS.contains(&id)
+        && let Some(raw) = env.get_var(MUSIC_MODELS_ENV)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(desc.dir_name());
+        }
+    }
+    if let Some(remembered) = settings.model_directories.get(desc.slug)
+        && !remembered.as_os_str().is_empty()
+    {
+        return remembered.clone();
+    }
+    join_root(root, desc.default_rel_dir)
+}
+
+/// Resolve the parent directory containing the four music checkpoints with
+/// precedence: explicit CLI override > `MUSIC_MODELS_DIR` > parent directory of
+/// a remembered music checkpoint in `AppSettings` > `root/models`.
+pub fn resolve_music_models_dir(
+    root: &Path,
+    settings: &AppSettings,
+    env: &dyn EnvLookup,
+    explicit: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return path.to_path_buf();
+    }
+    if let Some(raw) = env.get_var(MUSIC_MODELS_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    for id in MUSIC_CHECKPOINTS {
+        let desc = id.descriptor();
+        if let Some(remembered) = settings.model_directories.get(desc.slug)
+            && remembered.file_name() == Some(OsStr::new(desc.dir_name()))
+            && let Some(parent) = remembered.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return parent.to_path_buf();
+        }
+    }
+    join_root(root, "models")
 }
 
 /// Inspect a local checkpoint directory and return every missing file or
@@ -656,5 +818,122 @@ mod tests {
         assert!(ready.ready);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_resolution_precedence_and_canonical_repo_ids_are_consistent() {
+        use crate::credentials::MapEnv;
+
+        assert_eq!(
+            CheckpointId::Confucius4R2t2
+                .descriptor()
+                .canonical_repo_id(),
+            "netease-youdao/Confucius4-R2T2"
+        );
+        assert_eq!(
+            CheckpointId::Lfm3Omni2b.descriptor().canonical_repo_id(),
+            "LiquidAI/LFM3-Omni-2B"
+        );
+        assert_eq!(
+            CheckpointId::MertV2FullSong.descriptor().dir_name(),
+            "MERT-v2-FullSong"
+        );
+
+        let mut settings = AppSettings::default();
+        settings.model_directories.insert(
+            "hy-mt2-7b".to_owned(),
+            PathBuf::from("/remembered/Hy-MT2-7B"),
+        );
+        settings.model_directories.insert(
+            "mert-v2-fullsong".to_owned(),
+            PathBuf::from("/remembered-music/MERT-v2-FullSong"),
+        );
+
+        let empty_env = MapEnv::default();
+        // Default falls back to default_rel_dir without leading `./`.
+        assert_eq!(
+            resolve_checkpoint_dir(
+                CheckpointId::BreezeTts2,
+                Path::new("."),
+                &settings,
+                &empty_env,
+                None,
+            ),
+            PathBuf::from("models/Breeze-TTS-2")
+        );
+        // Remembered directory from AppSettings overrides catalog default.
+        assert_eq!(
+            resolve_checkpoint_dir(
+                CheckpointId::HyMt2_7b,
+                Path::new("."),
+                &settings,
+                &empty_env,
+                None,
+            ),
+            PathBuf::from("/remembered/Hy-MT2-7B")
+        );
+        // Music parent directory derived from remembered music checkpoint.
+        assert_eq!(
+            resolve_music_models_dir(Path::new("."), &settings, &empty_env, None),
+            PathBuf::from("/remembered-music")
+        );
+
+        // Env overrides AppSettings, and explicit CLI overrides env.
+        let env = MapEnv::new([
+            ("HY_MT_MODEL_DIR", "/env/Hy-MT2-7B"),
+            ("MUSIC_MODELS_DIR", "/env-music"),
+        ]);
+        assert_eq!(
+            resolve_checkpoint_dir(
+                CheckpointId::HyMt2_7b,
+                Path::new("."),
+                &settings,
+                &env,
+                None
+            ),
+            PathBuf::from("/env/Hy-MT2-7B")
+        );
+        assert_eq!(
+            resolve_checkpoint_dir(
+                CheckpointId::HyMt2_7b,
+                Path::new("."),
+                &settings,
+                &env,
+                Some(Path::new("/cli/Hy-MT2-7B")),
+            ),
+            PathBuf::from("/cli/Hy-MT2-7B")
+        );
+        assert_eq!(
+            resolve_checkpoint_dir(
+                CheckpointId::SheetSage2,
+                Path::new("."),
+                &settings,
+                &env,
+                None,
+            ),
+            PathBuf::from("/env-music/SheetSage2")
+        );
+        assert_eq!(
+            resolve_music_models_dir(Path::new("."), &settings, &env, None),
+            PathBuf::from("/env-music")
+        );
+        assert_eq!(
+            resolve_music_models_dir(
+                Path::new("."),
+                &settings,
+                &env,
+                Some(Path::new("/cli-music")),
+            ),
+            PathBuf::from("/cli-music")
+        );
+
+        let missing_report = inspect_readiness(CheckpointId::BreezeTts2, Path::new("/nonexistent"));
+        let msg = missing_report.diagnostic_message();
+        assert!(msg.contains("Breeze-TTS-2"));
+        assert!(msg.contains("download breeze-tts-2"));
+
+        let omni_report = inspect_readiness(CheckpointId::Lfm3Omni2b, Path::new("/nonexistent"));
+        let omni_msg = omni_report.diagnostic_message();
+        assert!(omni_msg.contains("LiquidAI/LFM3-Omni-2B"));
     }
 }

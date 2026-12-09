@@ -275,6 +275,7 @@ struct Inner<C> {
     thread: Mutex<Option<JoinHandle<()>>>,
     prefix: String,
     files: Results,
+    model_paths: Option<ModelPaths>,
 }
 impl<C> Inner<C> {
     fn close(&self) {
@@ -309,16 +310,29 @@ impl<C> Clone for Jobs<C> {
 impl Jobs {
     pub fn spawn(paths: ModelPaths) -> Self {
         let files = Results::new(paths.output.clone());
-        Self::with_executor(files, 4, move || Models::new(paths))
+        let stored_paths = paths.clone();
+        Self::with_executor_and_paths(files, 4, Some(stored_paths), move || Models::new(paths))
     }
     pub(crate) fn read_file(&self, name: &str) -> std::io::Result<(Vec<u8>, &'static str)> {
         self.inner.files.read(name)
     }
+    pub(crate) fn model_paths(&self) -> Option<&ModelPaths> {
+        self.inner.model_paths.as_ref()
+    }
 }
 impl<C: Send + 'static> Jobs<C> {
+    #[cfg(test)]
     pub(crate) fn with_executor<E: Executor<Command = C>>(
         files: Results,
         capacity: usize,
+        factory: impl FnOnce() -> E + Send + 'static,
+    ) -> Self {
+        Self::with_executor_and_paths(files, capacity, None, factory)
+    }
+    fn with_executor_and_paths<E: Executor<Command = C>>(
+        files: Results,
+        capacity: usize,
+        model_paths: Option<ModelPaths>,
         factory: impl FnOnce() -> E + Send + 'static,
     ) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<Queued<C>>(capacity);
@@ -340,6 +354,7 @@ impl<C: Send + 'static> Jobs<C> {
                 thread: Mutex::new(Some(thread)),
                 prefix: format!("{nonce:x}"),
                 files,
+                model_paths,
             }),
         }
     }

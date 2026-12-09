@@ -285,6 +285,7 @@ pub fn load(paths: &ModelPaths, context: &Context) -> Result<OmniModel, Failure>
     if context.cancel().load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
+    paths.check_ready(omni_hub::catalog::CheckpointId::Lfm3Omni2b)?;
     context.progress(json!({"stage":"loading","message":"Loading LFM3 Omni"}));
     let model = OmniModel::load(&paths.lfm3, paths.precision, &super::device())?;
     if context.cancel().load(Ordering::Acquire) {

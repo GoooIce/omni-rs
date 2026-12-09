@@ -55,6 +55,20 @@ impl Music {
         if self.running.is_some() {
             return Ok(None);
         }
+        use omni_hub::catalog::CheckpointId;
+        match request {
+            omni_music::pipeline::Request::Analyze(_) => {
+                self.paths.check_ready(CheckpointId::MertV2FullSong)?;
+            }
+            omni_music::pipeline::Request::Transcribe { .. } => {
+                self.paths.check_ready(CheckpointId::MertV2FullSong)?;
+                self.paths.check_ready(CheckpointId::SheetSage2)?;
+            }
+            omni_music::pipeline::Request::Generate(_) => {
+                self.paths.check_ready(CheckpointId::Yue2_3b)?;
+                self.paths.check_ready(CheckpointId::Yue2Vae)?;
+            }
+        }
         let root = self.paths.music.clone();
         let precision = self.paths.precision;
         let request = request.clone();

@@ -13,6 +13,7 @@ metal = ["wgpu", "omni-r2t2/metal", "burn/metal", "omni-hy-mt/metal", "omni-bree
 cpu = ["omni-r2t2/cpu", "burn/flex", "omni-hy-mt/cpu", "omni-breeze-tts/cpu", "omni-qwen-image/cpu", "omni-music/cpu", "omni-lfm3/cpu"]
 
 [dependencies]
+omni-hub = { path = "../omni-hub", default-features = false }
 omni-lfm3 = { path = "../lfm3-omni", default-features = false }
 base64 = "0.22"
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }

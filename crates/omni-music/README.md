@@ -2,8 +2,8 @@
 
 Rust/Burn inference for MERT2 representations, SheetSage2 transcription and YuE2
 song generation. The production CLI and HTTP service do not invoke Python.
-The Python programs in `scripts/` download checkpoints or run independent upstream
-numerical references.
+Checkpoint downloads use `omni-hub`; the Python programs in `scripts/` run
+independent upstream numerical references.
 
 The supplied YuE repository now publishes YuE2. The implementation follows its
 [recording-to-song workflow](https://github.com/multimodal-art-projection/YuE/blob/1647252d68b70cbead046ffd3f7caf036dde47ee/docs/covers.md).
@@ -33,16 +33,15 @@ Raw MIDI import and PDF notation rendering are not implemented.
 From the repository root:
 
 ```sh
-uv run --with huggingface-hub==0.36.2 python scripts/download_music.py
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download mert-v2-fullsong sheetsage2 yue2-3b yue2-vae
 cargo run --release --manifest-path crates/omni-api/Cargo.toml -- --port 8848
 # Open http://127.0.0.1:8848 and use 音乐理解 → 乐谱 → 歌曲.
 ```
 
-Alternatively install `huggingface-hub==0.36.2` in a Python environment and run the
-same download script there. The four original checkpoints total about 10.55 GB.
-Downloads pin revisions, check byte counts and LFS SHA256, and save per-file
-manifests and original licenses in `models/`. Large downloads use the official
-Hub transport, including its resumable LFS/Xet support.
+The four original checkpoints total about 10.55 GB. Downloads via `omni-hub` pin
+revisions, support HTTP Range resume, check byte counts and SHA256, and save
+per-file manifests and original licenses in `models/`. Pass `--hf-endpoint` or
+`--proxy` when using a custom Hugging Face mirror or proxy.
 
 The web workflow allows review/editing before generation and downloads features,
 timed events, ABC, MIDI and audio. A failed ABC reconstruction preserves events

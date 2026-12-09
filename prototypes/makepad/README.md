@@ -10,7 +10,7 @@
 同一份 Rust 界面接入完整的 Confucius4-R2T2 / Burn 推理。用于验证技术选型，支持模型加载、WAV 文件、默认麦克风、输入电平、流式文字更新、手动打断、速度档位、复制全文、中文提示词和推理期间的界面操作。尚未提供安装包、模型下载管理或移动端布局。
 
 语言工作台的 ASR、TTS 两栏均提供 Hy-MT2-7B 翻译按钮、目标语言、停止和模型目录选择。
-先运行 `python3 scripts/download_hy_mt.py`，首次翻译会自动载入模型；也可用 `HY_MT_MODEL_DIR` 指定目录。
+先运行 `./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download hy-mt2-7b`，首次翻译会自动载入模型；也可用 `HY_MT_MODEL_DIR` 指定目录。
 ASR 保留原始转写，TTS 在点击“用译文朗读”后将译文填入朗读文本，再点击合成。
 两个入口共用翻译模型及 Radix 前缀缓存。浏览器通过[本地 Web API](../../README.md#本地-web-api)使用同样的翻译能力。
 
@@ -24,7 +24,7 @@ TTS 生成完成后会释放推理名额；尾音播放和再次试听可与另�
 ## 音乐创作
 
 “创作”工作台的音乐区提供 **MERT2 → SheetSage2 → YuE2** 工作流，直接调用 `omni-music`，无需 Web 服务。
-先用 `scripts/download_music.py` 准备四份权重。默认父目录为 `models/`，其中包含
+先用 `./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download mert-v2-fullsong sheetsage2 yue2-3b yue2-vae` 准备四份权重。默认父目录为 `models/`，其中包含
 `MERT-v2-FullSong`、`SheetSage2`、`YuE2-3B` 和 `YuE2-Vae`；可在页面选择父目录或设置
 `MUSIC_MODELS_DIR`。成功运行后记住目录，`MUSIC_SETTINGS_PATH` 可指定独立设置文件。
 打开创作工作台不会加载音乐权重；点击提取特征、转谱或生成时，仅加载所需模型，各阶段结束后释放。
