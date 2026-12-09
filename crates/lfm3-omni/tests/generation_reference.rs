@@ -1,4 +1,4 @@
-use burn::backend::NdArray;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision, TextModel,
     config::Config,
@@ -8,13 +8,12 @@ use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::{path::PathBuf, sync::atomic::AtomicBool};
 
-type Cpu = NdArray<f32>;
 #[derive(Deserialize)]
 struct Reference {
     input_ids: Vec<u32>,
     greedy: Vec<u32>,
 }
-fn model() -> (TextModel<Cpu>, Reference) {
+fn model() -> (TextModel, Reference) {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text");
     let reference =
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
@@ -25,7 +24,7 @@ fn model() -> (TextModel<Cpu>, Reference) {
             &weights,
             config.text_config,
             Precision::F32,
-            &Default::default(),
+            &Device::flex(),
         )
         .unwrap(),
         reference,

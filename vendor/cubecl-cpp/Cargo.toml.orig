@@ -25,7 +25,14 @@ default = [
 ]
 hip = []
 metal = []
-std = ["cubecl-runtime/std", "cubecl-common/std", "cubecl-core/std"]
+pliron-dump = ["std"]
+std = [
+    "cubecl-runtime/std",
+    "cubecl-common/std",
+    "cubecl-core/std",
+    "cubecl-opt/std",
+    "pliron/std",
+]
 
 tracing = [
     "cubecl-runtime/tracing",
@@ -35,16 +42,25 @@ tracing = [
 ]
 
 [dependencies]
-cubecl-common = { path = "../cubecl-common", version = "0.10.0", default-features = false }
-cubecl-core = { path = "../cubecl-core", version = "0.10.0", default-features = false }
+cubecl-common = { path = "../cubecl-common", version = "0.11.4", default-features = false }
+cubecl-core = { path = "../cubecl-core", version = "0.11.4", default-features = false, features = [
+    "amd",
+] }
+cubecl-environment = { path = "../cubecl-environment", version = "0.11.4", default-features = false }
 # For shared allocation
-cubecl-opt = { path = "../cubecl-opt", version = "0.10.0", default-features = false }
-cubecl-runtime = { path = "../cubecl-runtime", version = "0.10.0", default-features = false, features = [
+cubecl-opt = { path = "../cubecl-opt", version = "0.11.4", default-features = false }
+cubecl-runtime = { path = "../cubecl-runtime", version = "0.11.4", default-features = false, features = [
     "channel-mutex",
 ] }
-itertools = { version = "0.14.0", default-features = false }
 
 bytemuck = { workspace = true }
 derive-new = { workspace = true }
+derive_more = { workspace = true }
 half = { workspace = true }
+itertools = { workspace = true }
 log = { workspace = true }
+num-traits = { workspace = true }
+paste = { workspace = true }
+pliron = { workspace = true }
+sanitize-filename = { workspace = true }
+thiserror = { workspace = true }

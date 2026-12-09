@@ -1,5 +1,5 @@
 use crate::{Model, ModelConfig, Precision, StreamConfig, Transcription, weights::DeviceWeights};
-use burn::backend::wgpu::{WebGpu, WgpuDevice, graphics, init_setup_async};
+use burn::tensor::{Device, wgpu::WgpuBackend};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
@@ -31,8 +31,8 @@ impl WebResampler {
 pub struct WebModelBuilder {
     config: ModelConfig,
     tokenizer: Vec<u8>,
-    weights: DeviceWeights<WebGpu>,
-    device: WgpuDevice,
+    weights: DeviceWeights,
+    device: Device,
     precision: Precision,
 }
 
@@ -49,11 +49,12 @@ impl WebModelBuilder {
             "f32" => Precision::F32,
             _ => return Err(js_error("precision must be f16 or f32")),
         };
-        let device = WgpuDevice::default();
-        init_setup_async::<graphics::WebGpu>(&device, Default::default()).await;
-        precision
-            .validate_device::<WebGpu>(&device)
+        let device = Device::wgpu_options()
+            .graphics_api(WgpuBackend::WebGpu)
+            .init_async()
+            .await
             .map_err(js_error)?;
+        precision.validate_device(&device).map_err(js_error)?;
         Ok(Self {
             config,
             tokenizer,
@@ -107,7 +108,7 @@ impl WebModelBuilder {
 
 #[wasm_bindgen]
 pub struct WebModel {
-    model: Arc<Model<WebGpu>>,
+    model: Arc<Model>,
 }
 #[wasm_bindgen]
 impl WebModel {
@@ -133,7 +134,7 @@ impl WebModel {
 
 #[wasm_bindgen]
 pub struct WebSession {
-    transcription: Transcription<WebGpu>,
+    transcription: Transcription,
 }
 
 /// Independent from WebSession's mutable Wasm borrow during an async push.

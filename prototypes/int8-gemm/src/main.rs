@@ -4,8 +4,8 @@
 //! cargo run --release --manifest-path prototypes/int8-gemm/Cargo.toml -- check
 //! cargo run --release --manifest-path prototypes/int8-gemm/Cargo.toml -- bench
 //! ```
-use burn::tensor::{Tensor, TensorData};
-use int8_gemm::{Kernel, Metal, transpose_packed, try_int8_gemm_times};
+use burn::tensor::{Device, Tensor, TensorData};
+use int8_gemm::{Kernel, transpose_packed, try_int8_gemm_times};
 use std::{
     env,
     io::Write,
@@ -47,11 +47,7 @@ fn main() {
     static LOGGER: StderrLog = StderrLog;
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Error);
-    let device = cubecl::wgpu::WgpuDevice::default();
-    burn::backend::wgpu::init_setup::<burn::backend::wgpu::graphics::Metal>(
-        &device,
-        Default::default(),
-    );
+    let device = Device::metal(Default::default());
     match env::args().nth(1).as_deref() {
         Some("bench") => bench(&device),
         _ => {
@@ -66,7 +62,7 @@ fn main() {
     }
 }
 
-fn check(device: &cubecl::wgpu::WgpuDevice, kernel: Kernel) {
+fn check(device: &Device, kernel: Kernel) {
     for (rows, width, columns) in [(5, 12, 6), (17, 36, 14)] {
         let x: Vec<f32> = (0..rows * width)
             .map(|i| ((i * 17) % 41) as f32 - 20.0)
@@ -88,7 +84,7 @@ fn check(device: &cubecl::wgpu::WgpuDevice, kernel: Kernel) {
     }
 }
 
-fn bench(device: &cubecl::wgpu::WgpuDevice) {
+fn bench(device: &Device) {
     for (rows, width, columns) in [
         (128, 1024, 1024),
         (256, 4096, 4096),
@@ -154,7 +150,7 @@ fn bench(device: &cubecl::wgpu::WgpuDevice) {
 }
 
 fn measure(
-    device: &cubecl::wgpu::WgpuDevice,
+    device: &Device,
     kernel: Kernel,
     x: &[f32],
     rows: usize,
@@ -197,7 +193,7 @@ fn measure(
 }
 
 fn run(
-    device: &cubecl::wgpu::WgpuDevice,
+    device: &Device,
     kernel: Kernel,
     x: &[f32],
     rows: usize,
@@ -226,7 +222,7 @@ fn pack_rows(weights: &[i8]) -> Vec<i32> {
 }
 
 fn run_packed(
-    device: &cubecl::wgpu::WgpuDevice,
+    device: &Device,
     kernel: Kernel,
     x: &[f32],
     rows: usize,
@@ -239,7 +235,7 @@ fn run_packed(
 }
 
 fn run_times(
-    device: &cubecl::wgpu::WgpuDevice,
+    device: &Device,
     kernel: Kernel,
     x: &[f32],
     rows: usize,
@@ -251,13 +247,13 @@ fn run_times(
     gemm_repeats: u32,
 ) -> Vec<f32> {
     let columns = scale.len();
-    let x = Tensor::<Metal, 2>::from_data(TensorData::new(x.to_vec(), [rows, width]), device);
-    let w_packed = Tensor::<Metal, 1, burn::tensor::Int>::from_data(
+    let x = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, width]), device);
+    let w_packed = Tensor::<1, burn::tensor::Int>::from_data(
         TensorData::new(packed.to_vec(), [packed.len()]),
         device,
     );
-    let w_scale = Tensor::<Metal, 1>::from_data(TensorData::new(scale.to_vec(), [columns]), device);
-    let w_zero = Tensor::<Metal, 1, burn::tensor::Int>::from_data(
+    let w_scale = Tensor::<1>::from_data(TensorData::new(scale.to_vec(), [columns]), device);
+    let w_zero = Tensor::<1, burn::tensor::Int>::from_data(
         TensorData::new(zero.to_vec(), [columns]),
         device,
     );
@@ -272,7 +268,7 @@ fn run_times(
     )
     .expect("metal int8 gemm")
     .into_data()
-    .to_vec::<f32>()
+    .try_to_vec::<f32>()
     .unwrap();
     refuse_shader_failure();
     values

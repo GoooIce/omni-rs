@@ -20,13 +20,23 @@ use std::{
     },
 };
 
-#[cfg(feature = "metal")]
-type ModelBackend = omni_lfm3::NativeGpu;
-#[cfg(all(not(feature = "metal"), feature = "cpu"))]
-type ModelBackend = burn::backend::NdArray<f32>;
 #[cfg(not(any(feature = "metal", feature = "cpu")))]
 compile_error!("select the cpu or metal feature");
-type TrainingBackend = burn::backend::Autodiff<ModelBackend>;
+
+fn model_device() -> burn::tensor::Device {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        burn::tensor::Device::metal(Default::default())
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        burn::tensor::Device::flex()
+    }
+}
+
+fn training_device() -> burn::tensor::Device {
+    model_device().autodiff()
+}
 
 const USAGE: &str = "Usage:\n  number_audio fingerprint-tts BREEZE_MODEL BREEZE_BINARY\n  number_audio fingerprint-asr R2T2_MODEL R2T2_BINARY\n  number_audio verify-input WAV R2T2_MODEL R2T2_BINARY\n  number_audio encode-target MODEL_DIR ANSWER_WAV\n  number_audio build DATA_DIR PLAN_JSON\n  number_audio dev MODEL_DIR DATA_DIR STATE_DIR REPORT_JSON [R2T2_MODEL R2T2_BINARY]\n  number_audio preregister-v3 MODEL_DIR DATA_DIR STATE_DIR REGISTRATION_DIR [TOOL OPTIONS]\n  number_audio dev-v3 MODEL_DIR DATA_DIR STATE_DIR REGISTRATION_DIR REPORT_JSON [TOOL OPTIONS]\n  number_audio preregister-chinese-v3 MODEL_DIR DATA_DIR STATE_DIR REGISTRATION_DIR\n  number_audio dev-chinese-v3 MODEL_DIR DATA_DIR STATE_DIR REGISTRATION_DIR REPORT_JSON\n  number_audio recheck-chinese-v3 MODEL_DIR DATA_DIR STATE_DIR REGISTRATION_DIR REPORT_JSON\n\nTOOL OPTIONS: --r2t2-model PATH --r2t2-binary PATH [--r2t2-mode cpu-f32|metal-f16] --breeze-model PATH --breeze-binary PATH. For dev-v3 with R2T2, --voice-dir NEW_DIRECTORY is required. Reports never activate a candidate.";
 
@@ -131,10 +141,10 @@ fn execute() -> Result<(), String> {
             );
         }
         Some("encode-target") if args.len() == 3 => {
-            let result = encode_target::<ModelBackend>(
+            let result = encode_target(
                 Path::new(&args[1]),
                 Path::new(&args[2]),
-                &Default::default(),
+                &model_device(),
                 &stop,
             )?;
             println!(
@@ -169,7 +179,7 @@ fn execute() -> Result<(), String> {
                 .ok_or("another RSI foreground request is active")?;
             let _device = Lease::try_acquire(&state.join("device.lock"))?
                 .ok_or("another RSI process owns the device lease")?;
-            let result = evaluate_development::<TrainingBackend>(
+            let result = evaluate_development(
                 &DevelopmentOptions {
                     model: &model,
                     data: &data,
@@ -178,7 +188,7 @@ fn execute() -> Result<(), String> {
                     asr_model: asr_model.as_deref(),
                     asr_binary: asr_binary.as_deref(),
                 },
-                &Default::default(),
+                &training_device(),
                 &stop,
             )?;
             println!(
@@ -233,31 +243,21 @@ fn execute() -> Result<(), String> {
                     .zip(tools.breeze_binary.as_deref()),
             };
             let mode = tools.r2t2_mode.unwrap_or(V3AsrMode::MetalF16);
+            let device = training_device();
             let result = if command == "preregister-chinese-v3" {
-                preregister_chinese_v3::<TrainingBackend>(&options, &Default::default(), &stop)?
+                preregister_chinese_v3(&options, &device, &stop)?
             } else if command == "dev-chinese-v3" {
-                evaluate_chinese_v3::<TrainingBackend>(&options, &Default::default(), &stop)?
+                evaluate_chinese_v3(&options, &device, &stop)?
             } else if command == "recheck-chinese-v3" {
-                recheck_chinese_v3::<TrainingBackend>(&options, &Default::default(), &stop)?
+                recheck_chinese_v3(&options, &device, &stop)?
             } else if is_registration && options.r2t2.is_some() {
-                preregister_v3_with_asr::<TrainingBackend>(
-                    &options,
-                    &Default::default(),
-                    &stop,
-                    mode,
-                )?
+                preregister_v3_with_asr(&options, &device, &stop, mode)?
             } else if is_registration {
-                preregister_v3::<TrainingBackend>(&options, &Default::default(), &stop)?
+                preregister_v3(&options, &device, &stop)?
             } else if let Some(directory) = tools.voice_dir.as_deref() {
-                evaluate_v3_voice::<TrainingBackend>(
-                    &options,
-                    directory,
-                    &Default::default(),
-                    &stop,
-                    mode,
-                )?
+                evaluate_v3_voice(&options, directory, &device, &stop, mode)?
             } else {
-                evaluate_v3::<TrainingBackend>(&options, &Default::default(), &stop)?
+                evaluate_v3(&options, &device, &stop)?
             };
             println!(
                 "{}",

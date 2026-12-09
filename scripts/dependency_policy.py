@@ -12,8 +12,8 @@ Omit dependency_policy to disable these checks; {} enables the base rules:
         }
     }
 
-Direct burn/burn-* and cubecl/cubecl-* dependencies require =0.21.0 and
-=0.10.0 respectively; wgpu requires =29.0.4. All require an explicit
+Direct burn/burn-* dependencies require =0.22.1, cubecl/cubecl-* require
+=0.11.4, cubek/cubek-* require =0.3.1, and wgpu requires =30.0.0. All require an explicit
 default-features = false, including development and path dependencies.
 Development dependencies may enable reference CPU/autodiff implementations.
 Default inference rejects CPU effects except the explicit ANE fallback.
@@ -36,8 +36,15 @@ import tomllib
 
 
 _KINDS = ("dependencies", "build-dependencies", "dev-dependencies")
-_BACKENDS = {"burn-ndarray": "cpu", "burn-autodiff": "training"}
-_BURN_FEATURES = {"ndarray": "cpu", "cpu": "cpu", "autodiff": "training", "train": "training"}
+_BACKENDS = {"burn-flex": "cpu", "burn-ndarray": "cpu", "burn-autodiff": "training"}
+_BURN_FEATURES = {
+    "flex": "cpu",
+    "ndarray": "cpu",
+    "cpu": "cpu",
+    "autodiff": "training",
+    "optim": "training",
+    "train": "training",
+}
 
 
 @dataclass
@@ -72,11 +79,13 @@ def _dependencies(manifest):
 
 def _pin(package):
     if package == "burn" or package.startswith("burn-"):
-        return "=0.21.0"
+        return "=0.22.1"
     if package == "cubecl" or package.startswith("cubecl-"):
-        return "=0.10.0"
+        return "=0.11.4"
+    if package == "cubek" or package.startswith("cubek-"):
+        return "=0.3.1"
     if package == "wgpu":
-        return "=29.0.4"
+        return "=30.0.0"
     return None
 
 
@@ -151,11 +160,16 @@ def dependency_failures(root, config) -> list[str]:
     root = Path(root).resolve()
     training = set(policy.get("training_manifests", []))
     unsupported = set(policy.get("unsupported_features", []))
-    fallbacks = policy.get("ndarray_fallbacks", {})
     apple_packages = set(policy.get("apple_only_packages", []))
     apple_features = set(policy.get("apple_only_features", []))
     portable_manifests = policy.get("portable_manifests", {})
+    vendored_paths = policy.get("vendored_paths", {})
     failures, cache = [], {}
+
+    for pkg, rel_dir in sorted(vendored_paths.items()):
+        notes = (root / rel_dir / "LOCAL-CHANGES.md").resolve()
+        if not notes.is_file() or not notes.read_text(encoding="utf-8").strip():
+            failures.append(f"{rel_dir}: vendored crate {pkg} must document patches in LOCAL-CHANGES.md")
 
     def label(path):
         return path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
@@ -194,13 +208,9 @@ def dependency_failures(root, config) -> list[str]:
                     failures.append(f"{relative}: features.{name} requests unsupported feature {member}")
         closures = {name: _closure(features, production, name)
                     for name in features.keys() | {"cpu", "ane", "training"}}
-        cpu_effects = (_forwarded_effects(closures["cpu"], production)
-                       | _forwarded_effects(closures["ane"], production))
+        cpu_effects = _forwarded_effects(closures["cpu"], production)
         training_effects = _forwarded_effects(closures["training"], production)
 
-        reason = fallbacks.get(relative)
-        fallback = (manifest.get("package", {}).get("name") == "burn-ane"
-                    and isinstance(reason, str) and bool(reason.strip()))
         for dep in dependencies:
             context = f"{relative}: {dep.scope}.{dep.alias} ({dep.package})"
             for name in sorted(set(dep.spec.get("features", [])) & unsupported):
@@ -242,14 +252,21 @@ def dependency_failures(root, config) -> list[str]:
                 for name in dep.spec.get("features", []):
                     if name not in _BURN_FEATURES:
                         continue
-                    gates = ("cpu", "ane") if _BURN_FEATURES[name] == "cpu" else ("training",)
+                    if name == "ndarray":
+                        failures.append(f"{context}: burn/ndarray is deprecated and retired; use burn/flex")
+                        continue
+                    gate = "cpu" if _BURN_FEATURES[name] == "cpu" else "training"
                     if (dep.spec.get("optional") is not True
-                            or not any(dep.alias in closures[gate].activated for gate in gates)):
+                            or dep.alias not in closures[gate].activated):
                         failures.append(f"{context}: {name} must be enabled through local "
-                                        f"feature {' or '.join(gates)}, not unconditionally")
-            if dep.package == "burn-ndarray" and not fallback:
-                failures.append(f"{context}: production burn-ndarray is only allowed for a "
-                                "burn-ane fallback with a nonempty ndarray_fallbacks reason")
+                                        f"feature {gate}, not unconditionally")
+            if dep.package == "burn-ndarray":
+                failures.append(f"{context}: production burn-ndarray is retired by ADR-0012; use optional burn-flex")
+            if dep.package == "burn-flex":
+                if dep.spec.get("optional") is not True:
+                    failures.append(f"{context}: production burn-flex must be optional")
+                if dep.alias not in closures["cpu"].activated:
+                    failures.append(f"{context}: burn-flex must be activated by local feature cpu")
             if dep.package == "burn-autodiff":
                 if dep.spec.get("optional") is not True:
                     failures.append(f"{context}: production burn-autodiff must be optional")
@@ -260,26 +277,20 @@ def dependency_failures(root, config) -> list[str]:
         forwarded = set().union(*(_forwarded_effects(value, production)
                                   for value in closures.values()))
         for category, request in sorted(forwarded):
+            if request.endswith("/ndarray"):
+                failures.append(f"{relative}: {request} is deprecated and retired by ADR-0012; use flex")
+                continue
             allowed = cpu_effects if category == "cpu" else training_effects
             if (category, request) not in allowed:
-                gates = "cpu or ane" if category == "cpu" else "training"
-                failures.append(f"{relative}: {request} must be enabled through local feature {gates}")
+                gate = "cpu" if category == "cpu" else "training"
+                failures.append(f"{relative}: {request} must be enabled through local feature {gate}")
 
         for name in ("metal", "wgpu", "webgpu", "default"):
             if name != "default" and name not in features:
                 continue
             effects = _effects(_closure(features, production, name, include_base=True), production)
-            if fallback:
-                effects -= {("cpu", f"dep:{dep.alias} (burn-ndarray)")
-                            for dep in dependencies
-                            if dep.kind != "dev-dependencies" and dep.package == "burn-ndarray"}
-            if name == "default":
-                # The explicit ANE gate may request its host fallback. Its
-                # presence does not exempt another model's normal CPU feature.
-                effects -= {effect for effect in _forwarded_effects(closures["ane"], production)
-                            if effect[0] == "cpu"}
-                if relative in training:
-                    effects = {effect for effect in effects if effect[0] != "training"}
+            if name == "default" and relative in training:
+                effects = {effect for effect in effects if effect[0] != "training"}
             if effects:
                 details = ", ".join(f"{category} via {source}" for category, source in sorted(effects))
                 failures.append(f"{relative}: features.{name} reaches {details}")

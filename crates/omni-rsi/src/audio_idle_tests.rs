@@ -1,16 +1,13 @@
 use super::*;
 use crate::{AudioStart, WatchConfig};
-use burn::{
-    backend::{Autodiff, NdArray},
-    tensor::backend::Backend,
-};
+use burn::tensor::Device;
 use omni_rsi::{
     idle::{IdlePolicy, IdleSnapshot},
     lease::Lease,
     speech_audio_checkpoint::{
         AudioCheckpoint, AudioProgress, AudioProtocol, audio_implementation_hash,
     },
-    speech_training::SpeechOptimizer,
+    speech_training::{SpeechOptimizer, backend_name},
 };
 use std::{
     fs,
@@ -24,7 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Cpu = Autodiff<NdArray<f32>>;
+fn cpu_device() -> Device {
+    Device::flex().autodiff()
+}
 
 #[allow(dead_code)]
 #[path = "../tests/support/number_v3_fixture.rs"]
@@ -56,15 +55,15 @@ fn job(root: &Path) -> AudioJob {
 }
 
 fn write_checkpoint(stage: &Path, progress: AudioProgress) -> serde_json::Value {
-    let device = Default::default();
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let device = cpu_device();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     let protocol = AudioProtocol {
         version: 1,
         base_hash: "1".repeat(64),
         codec_hash: "2".repeat(64),
         dataset_hash: "3".repeat(64),
         implementation_hash: audio_implementation_hash().unwrap(),
-        backend: Cpu::name(&device),
+        backend: backend_name(&device),
         width: 16,
         train_records: 2,
         mask_seed: 159,
@@ -478,9 +477,9 @@ fn v3_audio_route_counts_partial_then_complete_without_touching_legacy_state() {
     let model = data_root.path().join("model");
     let stop = AtomicBool::new(false);
     let data = NumberAudioV3::load(data_root.path(), &model, &stop).unwrap();
-    let device = Default::default();
-    let protocol = AudioProtocol::for_v3(&model, &data, Cpu::name(&device), &stop).unwrap();
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let device = cpu_device();
+    let protocol = AudioProtocol::for_v3(&model, &data, backend_name(&device), &stop).unwrap();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     for (name, progress, status) in [
         (
             "one",

@@ -1,14 +1,18 @@
 use crate::config::memory::MemoryConfig;
 use crate::config::streaming::StreamingConfig;
 
-use super::{autotune::AutotuneConfig, compilation::CompilationConfig, profiling::ProfilingConfig};
+use super::{
+    autotune::AutotuneConfig, compilation::CompilationConfig, profiling::ProfilingConfig,
+    throughput::ThroughputConfig,
+};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use cubecl_common::config::RuntimeConfig;
+use cubecl_environment::config::RuntimeConfig;
+use cubecl_environment::sync::Mutex;
 
 /// Static mutex holding the global configuration, initialized as `None`.
-static CUBE_GLOBAL_CONFIG: spin::Mutex<Option<Arc<CubeClRuntimeConfig>>> = spin::Mutex::new(None);
+static CUBE_GLOBAL_CONFIG: Mutex<Option<Arc<CubeClRuntimeConfig>>> = Mutex::new(None);
 
 /// Represents the global configuration for `CubeCL`, combining profiling, autotuning, and compilation settings.
 #[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -21,6 +25,10 @@ pub struct CubeClRuntimeConfig {
     #[serde(default)]
     pub autotune: AutotuneConfig,
 
+    /// Configuration for throughput settings.
+    #[serde(default)]
+    pub throughput: ThroughputConfig,
+
     /// Configuration for compilation settings.
     #[serde(default)]
     pub compilation: CompilationConfig,
@@ -32,11 +40,25 @@ pub struct CubeClRuntimeConfig {
     /// Configuration for memory settings.
     #[serde(default)]
     pub memory: MemoryConfig,
+
+    /// Which named environment to warm into.
+    #[serde(default)]
+    pub environment: super::environment::EnvironmentConfig,
 }
 
 impl RuntimeConfig for CubeClRuntimeConfig {
-    fn storage() -> &'static spin::Mutex<Option<Arc<Self>>> {
+    fn storage() -> &'static Mutex<Option<Arc<Self>>> {
         &CUBE_GLOBAL_CONFIG
+    }
+
+    fn on_loaded(&self) {
+        cubecl_environment::stream::set_policy_from_config(self.streaming.policy);
+        cubecl_environment::records::configure(self.environment.records);
+        // Before any device is initialized, so every cache opened afterwards
+        // lands in the chosen environment.
+        cubecl_environment::environment::activate(&self.environment.name);
+        #[cfg(std_io)]
+        cubecl_environment::environment::set_root(self.environment.path.root());
     }
 
     fn file_names() -> &'static [&'static str] {
@@ -49,7 +71,7 @@ impl RuntimeConfig for CubeClRuntimeConfig {
 
     #[cfg(std_io)]
     fn override_from_env(mut self) -> Self {
-        use super::compilation::CompilationLogLevel;
+        use super::compilation::{CompilationLogLevel, F16Evaluation};
         use crate::config::{
             autotune::{AutotuneLevel, AutotuneLogLevel},
             profiling::ProfilingLogLevel,
@@ -133,7 +155,66 @@ impl RuntimeConfig for CubeClRuntimeConfig {
             }
         }
 
+        if let Ok(val) = std::env::var("CUBECL_CPU_F16_EVAL") {
+            match val.as_str() {
+                "per-operation" => {
+                    self.compilation.f16_evaluation = Some(F16Evaluation::PerOperation);
+                }
+                "chain" => {
+                    self.compilation.f16_evaluation = Some(F16Evaluation::Chain);
+                }
+                "accumulators" => {
+                    self.compilation.f16_evaluation = Some(F16Evaluation::Accumulators);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(enabled) = env_bool("CUBECL_THROUGHPUT_CACHE") {
+            self.throughput.disable_cache = !enabled;
+        }
+
+        if let Ok(val) = std::env::var("CUBECL_ENVIRONMENT") {
+            self.environment.name = val;
+        }
+
+        if let Ok(val) = std::env::var("CUBECL_ENVIRONMENT_RECORDS") {
+            use cubecl_environment::records::RecordLevel;
+
+            match val.as_str() {
+                "off" | "0" => self.environment.records.level = RecordLevel::Off,
+                "basic" | "1" => self.environment.records.level = RecordLevel::Basic,
+                "full" | "2" => self.environment.records.level = RecordLevel::Full,
+                _ => {}
+            }
+        }
+
+        if let Some(enabled) = env_bool("CUBECL_AUTOTUNE_CACHE") {
+            self.autotune.disable_cache = !enabled;
+        }
+
+        if let Some(enabled) = env_bool("CUBECL_AUTOTUNE_SHORT_CIRCUIT") {
+            self.autotune.disable_short_circuit = !enabled;
+        }
+
+        if let Some(enabled) = env_bool("CUBECL_AUTOTUNE_BENCH_ADAPTIVE") {
+            self.autotune.bench.adaptive = enabled;
+        }
+
         self
+    }
+}
+
+/// A boolean environment variable, or `None` when it is unset or unreadable.
+///
+/// An unrecognized value is `None` rather than an error: the variable is an
+/// override, so failing to parse it means leaving the configured value alone.
+#[cfg(std_io)]
+fn env_bool(name: &str) -> Option<bool> {
+    match std::env::var(name).ok()?.as_str() {
+        "true" | "1" | "on" => Some(true),
+        "false" | "0" | "off" => Some(false),
+        _ => None,
     }
 }
 

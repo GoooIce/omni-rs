@@ -4,8 +4,8 @@
 //! array on the common path, delegating other operations to the upstream API.
 //! Mutable traversal preserves scalar/options fields during specialization.
 use burn_ir::{
-    BaseOperationIr as Base, FloatOperationIr as Float, ModuleOperationIr as Module,
-    NumericOperationIr as Numeric, OperationIr as Op, TensorIr,
+    ActivationOperationIr as Activation, BaseOperationIr as Base, FloatOperationIr as Float,
+    ModuleOperationIr as Module, NumericOperationIr as Numeric, OperationIr as Op, TensorIr,
 };
 
 enum Tensors<'a, I> {
@@ -112,7 +112,8 @@ pub(crate) fn inputs(op: &Op) -> impl Iterator<Item = &TensorIr> {
             Numeric::MeanDim(t) | Numeric::SumDim(t) | Numeric::MaxDim(t) | Numeric::MinDim(t),
         ) => Tensors::one(&t.input),
         Op::NumericFloat(_, Numeric::Clamp(t)) => Tensors::one(&t.tensor),
-        Op::NumericFloat(_, Numeric::Abs(t))
+        Op::NumericFloat(_, Numeric::Abs(t) | Numeric::Neg(t))
+        | Op::Activation(Activation::Relu(t) | Activation::Gelu(t) | Activation::Sigmoid(t))
         | Op::Float(
             _,
             Float::Exp(t)
@@ -177,7 +178,8 @@ pub(crate) fn outputs(op: &Op) -> impl Iterator<Item = &TensorIr> {
             Numeric::MeanDim(t) | Numeric::SumDim(t) | Numeric::MaxDim(t) | Numeric::MinDim(t),
         ) => &t.out,
         Op::NumericFloat(_, Numeric::Clamp(t)) => &t.out,
-        Op::NumericFloat(_, Numeric::Abs(t))
+        Op::NumericFloat(_, Numeric::Abs(t) | Numeric::Neg(t))
+        | Op::Activation(Activation::Relu(t) | Activation::Gelu(t) | Activation::Sigmoid(t))
         | Op::Float(
             _,
             Float::Exp(t)
@@ -241,7 +243,8 @@ pub(crate) fn tensors_mut(op: &mut Op, mut visit: impl FnMut(&mut TensorIr)) {
             Numeric::MeanDim(t) | Numeric::SumDim(t) | Numeric::MaxDim(t) | Numeric::MinDim(t),
         ) => nodes!(&mut t.input, &mut t.out),
         Op::NumericFloat(_, Numeric::Clamp(t)) => nodes!(&mut t.tensor, &mut t.out),
-        Op::NumericFloat(_, Numeric::Abs(t))
+        Op::NumericFloat(_, Numeric::Abs(t) | Numeric::Neg(t))
+        | Op::Activation(Activation::Relu(t) | Activation::Gelu(t) | Activation::Sigmoid(t))
         | Op::Float(
             _,
             Float::Exp(t)
@@ -323,7 +326,7 @@ mod tests {
                 bias,
                 options: Conv2dOptionsIr {
                     stride: [1, 1],
-                    padding: [0, 0],
+                    padding: [(0, 0), (0, 0)],
                     dilation: [1, 1],
                     groups: 1,
                 },

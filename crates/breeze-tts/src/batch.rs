@@ -13,21 +13,21 @@ pub struct BatchStats {
     pub max_batch_size: usize,
     pub active_requests: usize,
 }
-struct Active<B: Backend> {
+struct Active {
     id: RequestId,
-    request: Box<Synthesis<B>>,
+    request: Box<Synthesis>,
     cancel: Arc<AtomicBool>,
 }
 /// Owns one model and independent synthesis requests; admission occurs between frames.
-pub struct SynthesisBatch<B: Backend> {
-    model: Model<B>,
-    active: Vec<Active<B>>,
+pub struct SynthesisBatch {
+    model: Model,
+    active: Vec<Active>,
     capacity: usize,
     next: RequestId,
     stats: BatchStats,
 }
-impl<B: Backend> SynthesisBatch<B> {
-    pub fn new(model: Model<B>, capacity: usize) -> Result<Self> {
+impl SynthesisBatch {
+    pub fn new(model: Model, capacity: usize) -> Result<Self> {
         if !(1..=16).contains(&capacity) {
             return Err(Error::Config("speech batch size must be 1..16".into()));
         }
@@ -39,7 +39,7 @@ impl<B: Backend> SynthesisBatch<B> {
             stats: BatchStats::default(),
         })
     }
-    pub fn model(&self) -> &Model<B> {
+    pub fn model(&self) -> &Model {
         &self.model
     }
     pub fn stats(&self) -> BatchStats {

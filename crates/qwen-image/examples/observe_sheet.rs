@@ -29,25 +29,16 @@ fn main() {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
     ctrlc::set_handler(move || flag.store(true, Ordering::Release)).expect("ctrl-c");
-    let device = Default::default();
+    let device = burn::tensor::Device::default();
     eprintln!("loading Qwen-Image-2.1-Turbo from {}", model_dir.display());
-    let mut model = Model::<burn::backend::wgpu::Metal>::load(
-        &model_dir,
-        Precision::F16,
-        &device,
-        &cancel,
-        |progress| {
-            if progress.stage == "step"
-                || progress.current == 1
-                || progress.current == progress.total
-            {
-                eprintln!(
-                    "load {} {}/{}",
-                    progress.stage, progress.current, progress.total
-                );
-            }
-        },
-    )
+    let mut model = Model::load(&model_dir, Precision::F16, &device, &cancel, |progress| {
+        if progress.stage == "step" || progress.current == 1 || progress.current == progress.total {
+            eprintln!(
+                "load {} {}/{}",
+                progress.stage, progress.current, progress.total
+            );
+        }
+    })
     .expect("image model");
 
     for (index, prompt) in prompts.iter().enumerate() {

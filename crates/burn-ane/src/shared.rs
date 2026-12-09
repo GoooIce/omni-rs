@@ -7,15 +7,15 @@ use crate::{
     storage::{Layout, NativeTensor},
 };
 use burn_backend::{DType, Device, Shape, TensorMetadata, ops::FloatTensorOps};
-use burn_cubecl::{CubeBackend, tensor::CubeTensor};
-use burn_fusion::{FusionBackend, client::GlobalFusionClient};
+use burn_cubecl::{Cube, CubeBackend, CubeDevice, tensor::CubeTensor};
+use burn_fusion::{FusionBackend, client::GlobalFusionClient, stream::StreamId};
 use burn_ir::{BackendIr, TensorIr, TensorStatus};
-use burn_router::{Runner, RunnerClient};
+use burn_router::TensorInterpreter;
 use cubecl::{
     prelude::*,
-    wgpu::{WgpuDevice, WgpuRuntime, WgpuServer},
+    wgpu::{AutoCompiler, WgpuDevice, WgpuServer},
 };
-use cubecl_common::{device_handle::DeviceHandle, stream_id::StreamId};
+use cubecl_common::device_handle::DeviceHandle;
 use half::f16;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::MTLBuffer;
@@ -25,8 +25,8 @@ use std::{
     sync::Arc,
 };
 
-type Metal = burn_wgpu::Metal;
-type Raw = CubeBackend<WgpuRuntime, f32, i32, u8>;
+type Metal = Cube;
+type Raw = CubeBackend;
 type FusionRuntime = <Raw as FusionBackend>::FusionRuntime;
 
 unsafe extern "C" {
@@ -81,9 +81,10 @@ fn import(
     surface: &Arc<Surface>,
     device: &WgpuDevice,
     info: &[usize; 13],
-) -> Result<CubeTensor<WgpuRuntime>, String> {
-    let client = WgpuRuntime::client(device);
-    let server = DeviceHandle::<WgpuServer>::new(device.to_id());
+) -> Result<CubeTensor, String> {
+    let cube_device = CubeDevice::Wgpu(device.clone());
+    let client = cube_device.client();
+    let server = DeviceHandle::<WgpuServer<AutoCompiler>>::new(device.to_id());
     let wgpu_device = server
         .submit_blocking(|server| server.wgpu_device())
         .unwrap();
@@ -128,12 +129,13 @@ fn import(
     // New commands only see completed ANE outputs, or a private graph input
     // explicitly filled below. No outside producer may mutate a leased output.
     let stream = StreamId::current();
+    let service = client.service_id();
     let handle = server
-        .submit_blocking(move |server| unsafe { server.import_buffer(buffer, stream) })
+        .submit_blocking(move |server| unsafe { server.import_buffer(buffer, service, stream) })
         .unwrap();
     Ok(CubeTensor::new_contiguous(
         client,
-        device.clone(),
+        cube_device,
         Shape::from([info[12] / 2]),
         handle,
         DType::F16,
@@ -197,7 +199,7 @@ fn metadata(layout: &Layout, info: &[usize; 13]) -> Result<Vec<u8>, String> {
 }
 
 #[cube]
-fn offset(index: usize, m: &Array<u32>) -> usize {
+fn offset(index: usize, m: &Tensor<u32>) -> usize {
     let mut position = Array::<usize>::new(4usize);
     let mut remaining = index;
     if m[0] < 4 {
@@ -251,7 +253,7 @@ fn clear_surface(out: &mut Tensor<f16>) {
 }
 
 #[cube(launch_unchecked)]
-fn transfer(input: &Tensor<f16>, out: &mut Tensor<f16>, m: &Array<u32>, #[comptime] pack: bool) {
+fn transfer(input: &Tensor<f16>, out: &mut Tensor<f16>, m: &Tensor<u32>, #[comptime] pack: bool) {
     if ABSOLUTE_POS < m[1] as usize {
         let position = offset(ABSOLUTE_POS, m);
         if pack {
@@ -263,43 +265,47 @@ fn transfer(input: &Tensor<f16>, out: &mut Tensor<f16>, m: &Array<u32>, #[compti
 }
 
 fn copy_layout(
-    input: CubeTensor<WgpuRuntime>,
-    out: CubeTensor<WgpuRuntime>,
+    input: CubeTensor,
+    out: CubeTensor,
     layout: &Layout,
     info: &[usize; 13],
     pack: bool,
 ) -> Result<(), String> {
     let bytes = metadata(layout, info)?;
     let handle = input.client.create_from_slice(&bytes);
+    let meta_tensor = CubeTensor::new_contiguous(
+        input.client.clone(),
+        input.device.clone(),
+        Shape::from([bytes.len() / 4]),
+        handle,
+        DType::U32,
+    );
     let count = layout.shape.iter().product::<usize>();
     // Shapes and byte strides are validated by the native surface constructor;
     // the mapping touches only logical coordinates, including segmented padding.
     unsafe {
         if pack {
-            clear_surface::launch_unchecked::<WgpuRuntime>(
+            clear_surface::launch_unchecked(
                 &input.client,
                 CubeCount::Static((info[12] / 2).div_ceil(256) as u32, 1, 1),
                 CubeDim::new_1d(256),
                 out.clone().into_tensor_arg(),
             );
         }
-        transfer::launch_unchecked::<WgpuRuntime>(
+        transfer::launch_unchecked(
             &input.client,
             CubeCount::Static(count.div_ceil(256) as u32, 1, 1),
             CubeDim::new_1d(256),
             input.clone().into_tensor_arg(),
             out.into_tensor_arg(),
-            ArrayArg::from_raw_parts(handle, bytes.len() / 4),
+            meta_tensor.into_tensor_arg(),
             pack,
         );
     }
     Ok(())
 }
 
-fn export_raw(
-    tensor: &NativeTensor,
-    device: &WgpuDevice,
-) -> Result<(CubeTensor<WgpuRuntime>, bool), String> {
+fn export_raw(tensor: &NativeTensor, device: &WgpuDevice) -> Result<(CubeTensor, bool), String> {
     let info = surface_info(&tensor.surface)?;
     let mut raw = import(&tensor.surface, device, &info)?;
     let shape = Shape::from(tensor.layout.shape.clone());
@@ -316,7 +322,7 @@ fn export_raw(
     } else {
         let out = CubeTensor::new_contiguous(
             raw.client.clone(),
-            device.clone(),
+            CubeDevice::Wgpu(device.clone()),
             shape.clone(),
             raw.client.empty(shape.num_elements() * 2),
             DType::F16,
@@ -331,18 +337,25 @@ fn export_raw(
     Ok((raw, zero_copy))
 }
 
+fn wgpu_device_of<B: BackendIr>(runner: &TensorInterpreter<B>) -> Result<WgpuDevice, String> {
+    let device = runner.device();
+    match (&device as &dyn Any).downcast_ref::<CubeDevice>() {
+        Some(CubeDevice::Wgpu(device)) => Ok(device.clone()),
+        _ => Err("ANE Metal sharing requires a CubeDevice::Wgpu device".into()),
+    }
+}
+
 pub(crate) fn materialize<B: BackendIr>(
-    runner: &Runner<B>,
+    runner: &mut TensorInterpreter<B>,
     id: burn_ir::TensorId,
     tensor: &NativeTensor,
 ) -> Result<bool, String> {
     assert!(enabled::<B>());
-    let device = runner.device();
-    let device = (&device as &dyn Any).downcast_ref::<WgpuDevice>().unwrap();
-    let (raw, zero_copy) = export_raw(tensor, device)?;
+    let device = wgpu_device_of(runner)?;
+    let (raw, zero_copy) = export_raw(tensor, &device)?;
     let shape = raw.shape();
     let dtype = raw.dtype;
-    let client = GlobalFusionClient::<FusionRuntime>::load(device);
+    let client = GlobalFusionClient::<FusionRuntime>::load(&CubeDevice::Wgpu(device));
     let handle = client.register_external_tensor(Raw::float_tensor_handle(raw), shape, dtype);
     let handle: Box<dyn Any> = Box::new(handle);
     runner.register_tensor_handle_id(id, *handle.downcast::<B::Handle>().unwrap());
@@ -350,7 +363,7 @@ pub(crate) fn materialize<B: BackendIr>(
 }
 
 pub(crate) fn prepare_input<B: BackendIr>(
-    runner: &Runner<B>,
+    runner: &mut TensorInterpreter<B>,
     tensor: &TensorIr,
     native: Option<&NativeTensor>,
     layout: Layout,
@@ -358,8 +371,7 @@ pub(crate) fn prepare_input<B: BackendIr>(
     index: usize,
 ) -> Result<(NativeTensor, bool), String> {
     assert!(enabled::<B>());
-    let device = runner.device();
-    let device = (&device as &dyn Any).downcast_ref::<WgpuDevice>().unwrap();
+    let device = wgpu_device_of(runner)?;
     let surface = graph.input_surface(index)?;
     let info = surface_info(&surface)?;
     let raw = if let Some(native) = native {
@@ -375,7 +387,7 @@ pub(crate) fn prepare_input<B: BackendIr>(
         if same_layout && surface_info(&native.surface)?[..12] == info[..12] {
             return Ok((native.clone(), false));
         }
-        export_raw(native, device)?.0
+        export_raw(native, &device)?.0
     } else {
         let mut tensor = tensor.clone();
         tensor.status = TensorStatus::ReadOnly;
@@ -392,7 +404,7 @@ pub(crate) fn prepare_input<B: BackendIr>(
         raw
     };
     let raw = burn_cubecl::kernel::into_contiguous(raw);
-    let target = import(&surface, device, &info)?;
+    let target = import(&surface, &device, &info)?;
     copy_layout(raw, target, &layout, &info, true)?;
     Ok((
         NativeTensor {
@@ -404,6 +416,6 @@ pub(crate) fn prepare_input<B: BackendIr>(
     ))
 }
 
-pub(crate) fn synchronize<B: BackendIr>(runner: &Runner<B>) -> Result<(), String> {
+pub(crate) fn synchronize<B: BackendIr>(runner: &TensorInterpreter<B>) -> Result<(), String> {
     runner.sync().map_err(|e| e.to_string())
 }

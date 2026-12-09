@@ -2,8 +2,9 @@
 //! This compiler is model independent. Unsupported layouts fail before evaluation.
 use crate::compiler::{Plan, permute_constant, transpose_matrix};
 use burn_ir::{
-    BaseOperationIr as Base, FloatOperationIr as Float, ModuleOperationIr as Module,
-    NumericOperationIr as Numeric, OperationIr as Op, TensorId, TensorIr,
+    ActivationOperationIr as Activation, BaseOperationIr as Base, FloatOperationIr as Float,
+    ModuleOperationIr as Module, NumericOperationIr as Numeric, OperationIr as Op, TensorId,
+    TensorIr,
 };
 use serde::Serialize;
 use std::{
@@ -729,6 +730,26 @@ impl Lower<'_> {
                     self.b.scalar_op("pow", &x, t.rhs.elem())
                 }
             }
+            Op::NumericFloat(_, Numeric::Neg(t)) => {
+                let x = self.get(&t.input)?;
+                self.b.scalar_op("mul", &x, -1.)
+            }
+            Op::Activation(Activation::Relu(t)) => {
+                let x = self.get(&t.input)?;
+                self.b.unary("relu", &x)
+            }
+            Op::Activation(Activation::Sigmoid(t)) => {
+                let x = self.get(&t.input)?;
+                self.b.sigmoid(&x)
+            }
+            Op::Activation(Activation::Gelu(t)) => {
+                let x = self.get(&t.input)?;
+                let scaled = self.b.scalar_op("mul", &x, std::f32::consts::FRAC_1_SQRT_2);
+                let erf = self.b.unary("erf", &scaled);
+                let one_plus = self.b.scalar_op("add", &erf, 1.0);
+                let half = self.b.scalar_op("mul", &one_plus, 0.5);
+                self.b.binary("mul", &x, &half, &shape)
+            }
             Op::Float(
                 _,
                 Float::Exp(t)
@@ -777,10 +798,10 @@ impl Lower<'_> {
                     &shape,
                     &t.options.stride,
                     &[
-                        t.options.padding[0],
-                        t.options.padding[0],
-                        t.options.padding[1],
-                        t.options.padding[1],
+                        t.options.padding[0].0,
+                        t.options.padding[0].1,
+                        t.options.padding[1].0,
+                        t.options.padding[1].1,
                     ],
                     &t.options.dilation,
                     t.options.groups,

@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
-use burn::backend::NdArray;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     audio_encoder::{AudioEncoder, AudioEncoderConfig},
@@ -13,8 +13,6 @@ use omni_lfm3::{
 };
 use omni_r2t2::weights::Weights;
 
-type Cpu = NdArray<f32>;
-
 fn at(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
@@ -22,7 +20,7 @@ fn at(ms: u64) -> Duration {
 #[test]
 fn stop_waits_for_producer_and_callback_while_input_continues() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(2), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(2), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 8).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -70,8 +68,8 @@ fn stop_waits_for_producer_and_callback_while_input_continues() {
 #[test]
 fn foreign_same_length_loan_cannot_fail_or_complete_another_owner_or_later_turn() {
     let encoder = encoder();
-    let a = AudioSession::new(SessionId(3), &encoder, &Default::default(), at(0)).unwrap();
-    let b = AudioSession::new(SessionId(3), &encoder, &Default::default(), at(0)).unwrap();
+    let a = AudioSession::new(SessionId(3), &encoder, &Device::flex(), at(0)).unwrap();
+    let b = AudioSession::new(SessionId(3), &encoder, &Device::flex(), at(0)).unwrap();
     let mut a = StopBarrier::new(a, 4).unwrap();
     let mut b = StopBarrier::new(b, 4).unwrap();
     a.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
@@ -132,7 +130,7 @@ fn foreign_same_length_loan_cannot_fail_or_complete_another_owner_or_later_turn(
 #[test]
 fn normal_finish_waits_for_partial_callbacks_and_drains_the_remainder_in_order() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(4), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(4), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -168,18 +166,18 @@ fn normal_finish_waits_for_partial_callbacks_and_drains_the_remainder_in_order()
 #[test]
 fn producer_borrows_its_original_input_snapshot_until_stop() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(5), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(5), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
     assert_eq!(snapshot.input_end(), 3200);
     let producer = owner.start(at(2), snapshot, 24_000).unwrap();
     assert_eq!(producer.input_end(), 3200);
-    let values = |media: &PreparedMedia<Cpu>| {
+    let values = |media: &PreparedMedia| {
         let PreparedMedia::Audio(tensor) = media else {
             panic!("audio snapshot required")
         };
-        tensor.clone().into_data().to_vec::<f32>().unwrap()
+        tensor.clone().into_data().try_to_vec::<f32>().unwrap()
     };
     let before = values(owner.media(&producer).unwrap());
     assert!(!before.is_empty());
@@ -198,7 +196,7 @@ fn producer_borrows_its_original_input_snapshot_until_stop() {
 #[test]
 fn invalid_callback_and_repeated_stop_do_not_allow_an_early_session_change() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(6), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(6), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -244,7 +242,7 @@ fn invalid_callback_and_repeated_stop_do_not_allow_an_early_session_change() {
 #[test]
 fn repeated_playback_failure_during_stop_preserves_reason_loan_and_observed_time() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(16), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(16), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -290,7 +288,7 @@ fn repeated_playback_failure_during_stop_preserves_reason_loan_and_observed_time
 #[test]
 fn a_lost_loan_keeps_stop_and_session_change_fail_closed() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(8), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(8), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -321,7 +319,7 @@ fn a_lost_loan_keeps_stop_and_session_change_fail_closed() {
 #[test]
 fn observed_input_failure_and_producer_failure_preserve_stop_time_and_wait_for_ack() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(10), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(10), &encoder, &Device::flex(), at(0)).unwrap();
     let input_cancel = session.cancellation();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
@@ -363,7 +361,7 @@ fn observed_input_failure_and_producer_failure_preserve_stop_time_and_wait_for_a
 #[test]
 fn input_control_remains_scoped_and_serialized_through_the_owner() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(11), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(11), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     owner.user_paused(at(2), 3200).unwrap();
@@ -383,7 +381,7 @@ fn input_control_remains_scoped_and_serialized_through_the_owner() {
 #[test]
 fn an_empty_playback_poll_establishes_a_monotonic_observation_time() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(13), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(13), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 4).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -399,7 +397,7 @@ fn an_empty_playback_poll_establishes_a_monotonic_observation_time() {
 #[test]
 fn finished_producer_can_drain_its_previously_generated_unqueued_tail() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(14), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(14), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 2).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -423,7 +421,7 @@ fn finished_producer_can_drain_its_previously_generated_unqueued_tail() {
 #[test]
 fn callback_failure_after_producer_finish_does_not_report_normal_completion() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(15), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(15), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 2).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();
@@ -455,18 +453,18 @@ fn callback_failure_after_producer_finish_does_not_report_normal_completion() {
     )));
 }
 
-fn encoder() -> AudioEncoder<Cpu> {
+fn encoder() -> AudioEncoder {
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio_encoder_128");
     let config = AudioEncoderConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    AudioEncoder::from_weights(&weights, config, Precision::F32, &Default::default()).unwrap()
+    AudioEncoder::from_weights(&weights, config, Precision::F32, &Device::flex()).unwrap()
 }
 
 #[test]
 fn borrowed_samples_count_toward_capacity_and_failed_admission_does_not_advance_the_timeline() {
     let encoder = encoder();
-    let session = AudioSession::new(SessionId(1), &encoder, &Default::default(), at(0)).unwrap();
+    let session = AudioSession::new(SessionId(1), &encoder, &Device::flex(), at(0)).unwrap();
     let mut owner = StopBarrier::new(session, 2).unwrap();
     owner.push(at(1), &vec![0.1; 3200], 16_000, false).unwrap();
     let snapshot = owner.snapshot().unwrap().unwrap();

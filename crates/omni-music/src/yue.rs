@@ -5,7 +5,7 @@ use crate::{
     song::*,
     tokenizer::TextTokenizer,
 };
-use burn::tensor::{FloatDType, Tensor, activation::silu, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor, activation::silu};
 use omni_r2t2::{
     tensor::{self, AttentionOptions, DecodeCache, Embedding, Linear},
     weights::Weights,
@@ -30,18 +30,18 @@ struct Config {
     max_position_embeddings: usize,
     timestep_shift: f64,
 }
-struct Rms<B: Backend> {
-    weight: Tensor<B, 1>,
+struct Rms {
+    weight: Tensor<1>,
     eps: f64,
 }
-impl<B: Backend> Rms<B> {
-    fn load(l: &Load<B>, name: &str, width: usize, eps: f64) -> Result<Self> {
+impl Rms {
+    fn load(l: &Load, name: &str, width: usize, eps: f64) -> Result<Self> {
         Ok(Self {
             weight: l.tensor(&format!("{name}.weight"), [width])?,
             eps,
         })
     }
-    fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         let dt = tensor::dtype(&x);
         let scale = (x.clone().cast(FloatDType::F32).square().mean_dim(D - 1) + self.eps)
             .sqrt()
@@ -50,19 +50,19 @@ impl<B: Backend> Rms<B> {
         x * scale * self.weight.clone().unsqueeze::<D>()
     }
 }
-struct Attention<B: Backend> {
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    qn: Rms<B>,
-    kn: Rms<B>,
+struct Attention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    qn: Rms,
+    kn: Rms,
     heads: usize,
     kv: usize,
     width: usize,
 }
-impl<B: Backend> Attention<B> {
-    fn load(l: &Load<B>, base: &str, c: &Config) -> Result<Self> {
+impl Attention {
+    fn load(l: &Load, base: &str, c: &Config) -> Result<Self> {
         Ok(Self {
             q: l.linear(
                 &format!("{base}.q_proj"),
@@ -97,9 +97,9 @@ impl<B: Backend> Attention<B> {
     }
     fn project(
         &self,
-        x: Tensor<B, 2>,
-        r: &(Tensor<B, 4>, Tensor<B, 4>),
-    ) -> (Tensor<B, 4>, Tensor<B, 4>, Tensor<B, 4>) {
+        x: Tensor<2>,
+        r: &(Tensor<4>, Tensor<4>),
+    ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
         let n = x.dims()[0];
         let q = self.qn.forward(
             self.q
@@ -120,22 +120,22 @@ impl<B: Backend> Attention<B> {
             .swap_dims(1, 2);
         (ops::rope(q, r), ops::rope(k, r), v)
     }
-    fn output(&self, y: Tensor<B, 4>) -> Tensor<B, 2> {
+    fn output(&self, y: Tensor<4>) -> Tensor<2> {
         let n = y.dims()[2];
         self.out
             .forward(y.swap_dims(1, 2).reshape([n, self.heads * self.width]))
     }
 }
-struct Branch<B: Backend> {
-    norm: Rms<B>,
-    attention: Attention<B>,
-    post: Rms<B>,
-    gate: Linear<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct Branch {
+    norm: Rms,
+    attention: Attention,
+    post: Rms,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
 }
-impl<B: Backend> Branch<B> {
-    fn load(l: &Load<B>, base: &str, c: &Config, nar: bool) -> Result<Self> {
+impl Branch {
+    fn load(l: &Load, base: &str, c: &Config, nar: bool) -> Result<Self> {
         let (norm, attn, post, mlp) = if nar {
             (
                 "nar_input_layernorm",
@@ -175,7 +175,7 @@ impl<B: Backend> Branch<B> {
             )?,
         })
     }
-    fn finish(&self, x: Tensor<B, 2>, attended: Tensor<B, 4>) -> Tensor<B, 2> {
+    fn finish(&self, x: Tensor<2>, attended: Tensor<4>) -> Tensor<2> {
         let dt = tensor::dtype(&x);
         let x = tensor::residual(x, self.attention.output(attended), dt);
         let y = self.post.forward(x.clone());
@@ -183,23 +183,23 @@ impl<B: Backend> Branch<B> {
         tensor::residual(x, self.down.forward(y), dt)
     }
 }
-struct Layer<B: Backend> {
-    ar: Branch<B>,
-    nar: Branch<B>,
+struct Layer {
+    ar: Branch,
+    nar: Branch,
 }
-pub struct Model<B: Backend> {
+pub struct Model {
     config: Config,
-    embedding: Embedding<B>,
-    head: Embedding<B>,
-    norm: Rms<B>,
-    layers: Vec<Layer<B>>,
-    vae_in: Linear<B>,
-    vae_out: Linear<B>,
-    time_in: Linear<B>,
-    time_out: Linear<B>,
+    embedding: Embedding,
+    head: Embedding,
+    norm: Rms,
+    layers: Vec<Layer>,
+    vae_in: Linear,
+    vae_out: Linear,
+    time_in: Linear,
+    time_out: Linear,
     tokenizer: TextTokenizer,
     precision: Precision,
-    device: B::Device,
+    device: Device,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Plan {
@@ -215,11 +215,11 @@ pub struct Semantic {
     pub tokens: Vec<u32>,
     pub truncated: bool,
 }
-impl<B: Backend> Model<B> {
+impl Model {
     pub fn load(
         path: &Path,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         stop: &AtomicBool,
         progress: impl Fn(Progress),
     ) -> Result<Self> {
@@ -238,7 +238,7 @@ impl<B: Backend> Model<B> {
         }
         let tokenizer = TextTokenizer::load(&path.join("qwen.tiktoken"))?;
         let w = Weights::open(path)?;
-        let l = Load::<B> { w: &w, p, d };
+        let l = Load { w: &w, p, d };
         let embedding = Embedding::load(
             &w,
             "model.embed_tokens.weight",
@@ -383,9 +383,9 @@ impl<B: Backend> Model<B> {
     fn forward(
         &self,
         ids: &[u32],
-        cache: &mut [DecodeCache<B>],
+        cache: &mut [DecodeCache],
         stop: &AtomicBool,
-    ) -> Result<Tensor<B, 2>> {
+    ) -> Result<Tensor<2>> {
         if ids.is_empty() {
             return Err(invalid("empty YuE2 input"));
         }
@@ -425,13 +425,13 @@ impl<B: Backend> Model<B> {
     fn prefill(
         &self,
         ids: &[u32],
-        cache: &mut [DecodeCache<B>],
+        cache: &mut [DecodeCache],
         stop: &AtomicBool,
-    ) -> Result<Tensor<B, 2>> {
+    ) -> Result<Tensor<2>> {
         let mut result = None;
         for block in ids.chunks(256) {
             result = Some(self.forward(block, cache, stop)?);
-            B::sync(&self.device).map_err(|e| invalid(e.to_string()))?;
+            self.device.sync().map_err(|e| invalid(e.to_string()))?;
         }
         result.ok_or_else(|| invalid("empty YuE2 prompt"))
     }
@@ -570,7 +570,7 @@ impl<B: Backend> Model<B> {
                 let mid = state.clone() - first * (dt / 2.0);
                 state =
                     state - self.velocity(mid, time - dt / 2.0, &cache, &r, &position, stop)? * dt;
-                B::sync(&self.device).map_err(|e| invalid(e.to_string()))?;
+                self.device.sync().map_err(|e| invalid(e.to_string()))?;
                 progress(Progress {
                     stage: "music_acoustics",
                     current: index * steps + step + 1,
@@ -623,7 +623,7 @@ impl<B: Backend> Model<B> {
         &self,
         ids: &[u32],
         stop: &AtomicBool,
-    ) -> Result<Vec<(Tensor<B, 4>, Tensor<B, 4>)>> {
+    ) -> Result<Vec<(Tensor<4>, Tensor<4>)>> {
         let mut x = self.embedding.embed(ids)?;
         let r = ops::rotary(
             0,
@@ -641,11 +641,11 @@ impl<B: Backend> Model<B> {
             let y = ops::attend(q, k.clone(), v.clone(), true, 0);
             cache.push((k, v));
             x = b.finish(x, y);
-            B::sync(&self.device).map_err(|e| invalid(e.to_string()))?;
+            self.device.sync().map_err(|e| invalid(e.to_string()))?;
         }
         Ok(cache)
     }
-    fn latent_positions(&self, n: usize) -> Tensor<B, 2> {
+    fn latent_positions(&self, n: usize) -> Tensor<2> {
         let w = self.config.hidden_size;
         let mut values = Vec::with_capacity(n * w);
         for pos in 0..n {
@@ -658,15 +658,15 @@ impl<B: Backend> Model<B> {
     }
     fn velocity(
         &self,
-        state: Tensor<B, 2>,
+        state: Tensor<2>,
         time: f64,
-        cache: &[(Tensor<B, 4>, Tensor<B, 4>)],
-        r: &(Tensor<B, 4>, Tensor<B, 4>),
-        position: &Tensor<B, 2>,
+        cache: &[(Tensor<4>, Tensor<4>)],
+        r: &(Tensor<4>, Tensor<4>),
+        position: &Tensor<2>,
         stop: &AtomicBool,
-    ) -> Result<Tensor<B, 2>> {
+    ) -> Result<Tensor<2>> {
         let n = state.dims()[0];
-        let pad = Tensor::<B, 2>::zeros([1, 64], &self.device).cast(self.precision.dtype());
+        let pad = Tensor::<2>::zeros([1, 64], &self.device).cast(self.precision.dtype());
         let z = Tensor::cat(vec![pad.clone(), state, pad], 0);
         let time = time.clamp(1.0 / (1.0 + 20f64.exp()), 1.0 / (1.0 + (-20f64).exp()));
         let t =

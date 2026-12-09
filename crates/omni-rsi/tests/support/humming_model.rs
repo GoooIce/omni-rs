@@ -3,12 +3,14 @@
 //! or relationship to these artificial target codes is asserted.
 use std::{collections::BTreeMap, fs, path::Path};
 
-use burn::backend::{Autodiff, NdArray};
+use burn::tensor::Device;
 use omni_lfm3::{Precision, codec::CodecConfig, config::TextConfig, model::OmniModel};
 use omni_r2t2::weights::Weights;
 use serde_json::{Value, json};
 
-pub type Cpu = Autodiff<NdArray<f32>>;
+pub fn cpu_device() -> Device {
+    Device::flex().autodiff()
+}
 
 fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
@@ -109,15 +111,15 @@ fn merge_fixture_weights(fixtures: &Path, output: &Path, answer_layer: bool) {
     fs::write(output, file).unwrap();
 }
 
-pub fn model() -> (tempfile::TempDir, OmniModel<Cpu>) {
+pub fn model() -> (tempfile::TempDir, OmniModel) {
     fixture(false)
 }
 
-pub fn answer_model() -> (tempfile::TempDir, OmniModel<Cpu>) {
+pub fn answer_model() -> (tempfile::TempDir, OmniModel) {
     fixture(true)
 }
 
-fn fixture(answer_layer: bool) -> (tempfile::TempDir, OmniModel<Cpu>) {
+fn fixture(answer_layer: bool) -> (tempfile::TempDir, OmniModel) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lfm3-omni/tests/fixtures");
     let root = tempfile::tempdir().unwrap();
     let mut config = read_json(&fixtures.join("text/config.json"));
@@ -241,10 +243,10 @@ fn fixture(answer_layer: bool) -> (tempfile::TempDir, OmniModel<Cpu>) {
         .with_backbone(backbone)
         .unwrap();
     let codec_weights = Weights::open_file(&codec.join("synthetic.bin")).unwrap();
-    let model = OmniModel::<Cpu>::load_with_codec_weights(
+    let model = OmniModel::load_with_codec_weights(
         root.path(),
         Precision::F32,
-        &Default::default(),
+        &cpu_device(),
         &codec_weights,
         codec_config,
     )

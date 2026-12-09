@@ -8,12 +8,12 @@ use crate::{
         layout::{DecoderLayerLayout, DecoderLayout},
     },
 };
-use burn::tensor::{Int, Tensor, TensorData, activation::silu, backend::Backend};
+use burn::tensor::{Device, Int, Tensor, TensorData, activation::silu};
 
-fn record_activation<B: Backend, const D: usize>(
-    trace: &mut Option<&mut Vec<(String, Tensor<B, 2>)>>,
+fn record_activation<const D: usize>(
+    trace: &mut Option<&mut Vec<(String, Tensor<2>)>>,
     name: &str,
-    value: &Tensor<B, D>,
+    value: &Tensor<D>,
 ) {
     if let Some(trace) = trace {
         let dims = value.dims();
@@ -23,29 +23,29 @@ fn record_activation<B: Backend, const D: usize>(
     }
 }
 
-struct Layer<B: Backend> {
-    norm1: Norm<B>,
-    norm2: Norm<B>,
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    q_norm: Norm<B>,
-    k_norm: Norm<B>,
-    gate: Linear<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct Layer {
+    norm1: Norm,
+    norm2: Norm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    q_norm: Norm,
+    k_norm: Norm,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         names: &DecoderLayerLayout,
         c: &TextConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let width = c.hidden_size;
         Ok(Self {
@@ -99,13 +99,13 @@ impl<B: Backend> Layer<B> {
     }
     fn forward(
         &self,
-        x: Tensor<B, 2>,
-        caches: &mut [&mut DecodeCache<B>],
+        x: Tensor<2>,
+        caches: &mut [&mut DecodeCache],
         segments: &[(usize, usize, usize)],
-        cos: &Tensor<B, 4>,
-        sin: &Tensor<B, 4>,
-        mut trace: Option<&mut Vec<(String, Tensor<B, 2>)>>,
-    ) -> Tensor<B, 2> {
+        cos: &Tensor<4>,
+        sin: &Tensor<4>,
+        mut trace: Option<&mut Vec<(String, Tensor<2>)>>,
+    ) -> Tensor<2> {
         let n = x.dims()[0];
         record_activation(&mut trace, "input", &x);
         let norm = self.norm1.forward(x.clone());
@@ -191,11 +191,11 @@ impl<B: Backend> Layer<B> {
     }
 }
 
-pub struct DecoderCache<B: Backend> {
-    layers: Vec<DecodeCache<B>>,
+pub struct DecoderCache {
+    layers: Vec<DecodeCache>,
     pub len: usize,
 }
-impl<B: Backend> DecoderCache<B> {
+impl DecoderCache {
     pub fn new(layers: usize) -> Self {
         Self {
             layers: (0..layers).map(|_| DecodeCache::new(false)).collect(),
@@ -220,22 +220,17 @@ impl<B: Backend> DecoderCache<B> {
     }
 }
 
-pub struct Decoder<B: Backend> {
-    embedding: Embedding<B>,
-    head: Embedding<B>,
-    layers: Vec<Layer<B>>,
-    norm: Norm<B>,
+pub struct Decoder {
+    embedding: Embedding,
+    head: Embedding,
+    layers: Vec<Layer>,
+    norm: Norm,
     config: TextConfig,
     precision: Precision,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Decoder<B> {
-    pub fn load(
-        w: &impl WeightSource<B>,
-        c: &TextConfig,
-        p: Precision,
-        d: &B::Device,
-    ) -> Result<Self> {
+impl Decoder {
+    pub fn load(w: &impl WeightSource, c: &TextConfig, p: Precision, d: &Device) -> Result<Self> {
         let names = DecoderLayout::new(c);
         // HF may omit either side of a tied embedding. Never substitute an untied head.
         let embedding_name = if w.contains(&names.embedding) {
@@ -271,14 +266,16 @@ impl<B: Backend> Decoder<B> {
     }
 
     pub(crate) fn synchronize(&self) -> Result<()> {
-        B::sync(&self.device).map_err(|e| Error::Inference(e.to_string()))
+        self.device
+            .sync()
+            .map_err(|e| Error::Inference(e.to_string()))
     }
 
-    pub fn embed(&self, ids: &[u32]) -> Result<Tensor<B, 2>> {
+    pub fn embed(&self, ids: &[u32]) -> Result<Tensor<2>> {
         self.embedding.embed(ids)
     }
 
-    pub fn forward(&self, x: Tensor<B, 2>, cache: &mut DecoderCache<B>) -> Result<Tensor<B, 2>> {
+    pub fn forward(&self, x: Tensor<2>, cache: &mut DecoderCache) -> Result<Tensor<2>> {
         self.forward_impl(vec![x], &mut [cache], None, None)
     }
 
@@ -286,10 +283,10 @@ impl<B: Backend> Decoder<B> {
     /// outputs can change backend fusion; do not use this path for timing.
     pub fn forward_with_layer_outputs(
         &self,
-        x: Tensor<B, 2>,
-        cache: &mut DecoderCache<B>,
-        outputs: &mut Vec<Tensor<B, 2>>,
-    ) -> Result<Tensor<B, 2>> {
+        x: Tensor<2>,
+        cache: &mut DecoderCache,
+        outputs: &mut Vec<Tensor<2>>,
+    ) -> Result<Tensor<2>> {
         outputs.clear();
         self.forward_impl(vec![x], &mut [cache], Some(outputs), None)
     }
@@ -299,10 +296,10 @@ impl<B: Backend> Decoder<B> {
     /// affect backend fusion. Compare final logits with an untraced control.
     pub fn forward_with_activation_trace(
         &self,
-        x: Tensor<B, 2>,
-        cache: &mut DecoderCache<B>,
-        trace: &mut Vec<(String, Tensor<B, 2>)>,
-    ) -> Result<Tensor<B, 2>> {
+        x: Tensor<2>,
+        cache: &mut DecoderCache,
+        trace: &mut Vec<(String, Tensor<2>)>,
+    ) -> Result<Tensor<2>> {
         trace.clear();
         self.forward_impl(vec![x], &mut [cache], None, Some(trace))
     }
@@ -311,18 +308,18 @@ impl<B: Backend> Decoder<B> {
     /// rotary positions, attention mask and rewindable cache.
     pub fn forward_batch(
         &self,
-        inputs: Vec<Tensor<B, 2>>,
-        caches: &mut [&mut DecoderCache<B>],
-    ) -> Result<Tensor<B, 2>> {
+        inputs: Vec<Tensor<2>>,
+        caches: &mut [&mut DecoderCache],
+    ) -> Result<Tensor<2>> {
         self.forward_impl(inputs, caches, None, None)
     }
     fn forward_impl(
         &self,
-        inputs: Vec<Tensor<B, 2>>,
-        caches: &mut [&mut DecoderCache<B>],
-        mut outputs: Option<&mut Vec<Tensor<B, 2>>>,
-        mut trace: Option<&mut Vec<(String, Tensor<B, 2>)>>,
-    ) -> Result<Tensor<B, 2>> {
+        inputs: Vec<Tensor<2>>,
+        caches: &mut [&mut DecoderCache],
+        mut outputs: Option<&mut Vec<Tensor<2>>>,
+        mut trace: Option<&mut Vec<(String, Tensor<2>)>>,
+    ) -> Result<Tensor<2>> {
         // Keep prefill and recurrent KV updates on the same Metal path in the
         // native latency policy. Per-small-graph switching changes the numeric
         // boundaries inside cached decoding and adds repeated device fences.
@@ -333,18 +330,13 @@ impl<B: Backend> Decoder<B> {
             target_os = "macos",
             target_arch = "aarch64"
         ))]
-        let _routing = {
-            use std::any::Any;
-            let device = (&self.device as &dyn Any)
-                .downcast_ref::<burn::backend::AneDevice<burn::backend::wgpu::Metal>>();
-            match device {
-                Some(device) if device.prefers_fallback_phases() => Some(
-                    device
-                        .fallback_scope()
-                        .map_err(|e| Error::Inference(e.to_string()))?,
-                ),
-                _ => None,
-            }
+        let _routing = match self.device.as_dispatch() {
+            burn::backend::DispatchDevice::Ane(device) if device.prefers_fallback_phases() => Some(
+                device
+                    .fallback_scope()
+                    .map_err(|e| Error::Inference(e.to_string()))?,
+            ),
+            _ => None,
         };
         if inputs.is_empty() || inputs.len() != caches.len() {
             return Err(Error::Inference(
@@ -396,8 +388,7 @@ impl<B: Backend> Decoder<B> {
         for (cache, &(_, n, _)) in caches.iter_mut().zip(&segments) {
             cache.len += n;
         }
-        let last =
-            Tensor::<B, 1, Int>::from_data(TensorData::new(last, [caches.len()]), &self.device);
+        let last = Tensor::<1, Int>::from_data(TensorData::new(last, [caches.len()]), &self.device);
         Ok(self.head.logits(self.norm.forward(x.select(0, last))))
     }
 }

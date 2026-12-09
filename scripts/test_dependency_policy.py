@@ -6,9 +6,10 @@ from dependency_policy import dependency_failures
 
 
 _PACKAGE = '[package]\nname = "demo"\nversion = "0.1.0"\n'
-_BURN = '{ version = "=0.21.0", default-features = false }'
-_CUBECL = '{ version = "=0.10.0", default-features = false }'
-_WGPU = '{ version = "=29.0.4", default-features = false }'
+_BURN = '{ version = "=0.22.1", default-features = false }'
+_CUBECL = '{ version = "=0.11.4", default-features = false }'
+_CUBEK = '{ version = "=0.3.1", default-features = false }'
+_WGPU = '{ version = "=30.0.0", default-features = false }'
 
 
 class DependencyPolicyTests(unittest.TestCase):
@@ -40,12 +41,12 @@ class DependencyPolicyTests(unittest.TestCase):
 metal = ["hidden"]
 hidden = ["engine?/{name}"]
 [dependencies]
-engine = {{ package = "burn", version = "=0.21.0", default-features = false, optional = true }}
+engine = {{ package = "burn", version = "=0.22.1", default-features = false, optional = true }}
 """)
                 self.assertIn(f"unsupported feature engine?/{name}", self.errors())
                 for scope in ("dependencies", "build-dependencies", "dev-dependencies",
                               'target.\'cfg(unix)\'.dependencies'):
-                    self.write(f'[{scope}]\nengine = {{ package = "burn", version = "=0.21.0", '
+                    self.write(f'[{scope}]\nengine = {{ package = "burn", version = "=0.22.1", '
                                f'default-features = false, features = ["{name}"] }}')
                     self.assertIn(f"unsupported feature {name}", self.errors())
 
@@ -56,7 +57,7 @@ engine = {{ package = "burn", version = "=0.21.0", default-features = false, opt
 metal = ["burn/metal"]
 [dependencies]
 burn = {_BURN}
-wgpu = {{ version = "=29.0.4", default-features = false, features = ["metal", "wgsl"] }}
+wgpu = {{ version = "=30.0.0", default-features = false, features = ["metal", "wgsl"] }}
 """)
         self.assertEqual(self.failures(), [])
 
@@ -70,16 +71,15 @@ wgpu = {{ version = "=29.0.4", default-features = false, features = ["metal", "w
         self.write("""
 [features]
 default = ["metal"]
-cpu = ["engine/ndarray"]
-ane = ["engine/ndarray"]
-training = ["engine/autodiff"]
+cpu = ["engine/flex"]
+training = ["engine/autodiff", "engine/optim"]
 metal = ["gpu"]
 webgpu = ["gpu"]
 gpu = ["engine/metal"]
 [dependencies]
-engine = { package = "burn", version = "=0.21.0", default-features = false, features = ["std"] }
+engine = { package = "burn", version = "=0.22.1", default-features = false, features = ["std"] }
 [dev-dependencies]
-engine = { package = "burn", version = "=0.21.0", default-features = false, features = ["std", "ndarray", "autodiff"] }
+engine = { package = "burn", version = "=0.22.1", default-features = false, features = ["std", "flex", "autodiff"] }
 """)
         self.assertEqual(self.failures(), [])
 
@@ -89,22 +89,23 @@ engine = { package = "burn", version = "=0.21.0", default-features = false, feat
                 with self.subTest(scope=scope, prefix=prefix):
                     self.write(f"""
 [{prefix}{scope}]
-engine = {{ package = "burn-core", version = "=0.20.0", default-features = false }}
-compute = {{ package = "cubecl-runtime", version = "=0.10.0", default-features = true }}
-graphics = {{ package = "wgpu", version = "29.0.4" }}
+engine = {{ package = "burn-core", version = "=0.21.0", default-features = false }}
+compute = {{ package = "cubecl-runtime", version = "=0.11.4", default-features = true }}
+graphics = {{ package = "wgpu", version = "30.0.0" }}
 """)
                     errors = self.errors()
-                    self.assertIn(f"{scope}.engine (burn-core): version must be '=0.21.0'", errors)
+                    self.assertIn(f"{scope}.engine (burn-core): version must be '=0.22.1'", errors)
                     self.assertIn(f"{scope}.compute (cubecl-runtime): default-features", errors)
-                    self.assertIn(f"{scope}.graphics (wgpu): version must be '=29.0.4'", errors)
+                    self.assertIn(f"{scope}.graphics (wgpu): version must be '=30.0.0'", errors)
                     self.assertIn(f"{scope}.graphics (wgpu): default-features", errors)
                     if prefix:
                         self.assertIn('target[\'cfg(target_os = "macos")\']', errors)
 
     def test_exact_pins_and_explicit_default_features_are_required(self):
-        for package, pin in (("burn", "=0.21.0"), ("burn-tensor", "=0.21.0"),
-                             ("cubecl", "=0.10.0"), ("cubecl-common", "=0.10.0"),
-                             ("wgpu", "=29.0.4")):
+        for package, pin in (("burn", "=0.22.1"), ("burn-tensor", "=0.22.1"),
+                             ("cubecl", "=0.11.4"), ("cubecl-common", "=0.11.4"),
+                             ("cubek-attention", "=0.3.1"),
+                             ("wgpu", "=30.0.0")):
             for value in (f'"{pin}"', f'{{ version = "{pin}", default-features = true }}',
                           f'{{ version = "{pin[1:]}", default-features = false }}',
                           '{ default-features = false }'):
@@ -117,7 +118,7 @@ graphics = {{ package = "wgpu", version = "29.0.4" }}
     def test_multiple_configured_manifests_are_checked(self):
         self.write(f"[dependencies]\nburn = {_BURN}\n")
         path = "crates/other/Cargo.toml"
-        self.write('[build-dependencies]\ngpu = { package = "wgpu", version = "28" }', path)
+        self.write('[build-dependencies]\ngpu = { package = "wgpu", version = "29" }', path)
         self.config["manifests"].append({"path": path})
         self.assertTrue(all(error.startswith(path + ":") for error in self.failures()))
         self.assertIn("build-dependencies.gpu", self.errors())
@@ -125,15 +126,15 @@ graphics = {{ package = "wgpu", version = "29.0.4" }}
     def test_unconditional_burn_backends_fail_in_production_and_build_scopes(self):
         for scope in ("dependencies", "build-dependencies",
                       'target.\'cfg(unix)\'.dependencies'):
-            for name, gate in (("ndarray", "cpu or ane"), ("autodiff", "training"),
-                               ("train", "training")):
+            for name, gate in (("flex", "cpu"), ("autodiff", "training"),
+                               ("optim", "training"), ("train", "training")):
                 with self.subTest(scope=scope, name=name):
                     self.write(f"""
 [features]
-cpu = ["engine/ndarray"]
+cpu = ["engine/flex"]
 training = ["engine/autodiff"]
 [{scope}]
-engine = {{ package = "burn", version = "=0.21.0", default-features = false, features = ["{name}"] }}
+engine = {{ package = "burn", version = "=0.22.1", default-features = false, features = ["{name}"] }}
 """)
                     self.assertIn(f"{name} must be enabled through local feature {gate}", self.errors())
                     self.assertIn("not unconditionally", self.errors())
@@ -144,22 +145,22 @@ engine = {{ package = "burn", version = "=0.21.0", default-features = false, fea
 cpu = ["dep:engine"]
 metal = []
 [dependencies]
-engine = { package = "burn", version = "=0.21.0", default-features = false, optional = true, features = ["ndarray"] }
+engine = { package = "burn", version = "=0.22.1", default-features = false, optional = true, features = ["flex"] }
 """)
         self.assertEqual(self.failures(), [])
         content = (self.root / "Cargo.toml").read_text()
         (self.root / "Cargo.toml").write_text(content.replace('cpu = ["dep:engine"]', "cpu = []"))
-        self.assertIn("local feature cpu or ane", self.errors())
+        self.assertIn("local feature cpu", self.errors())
 
-    def test_sensitive_forwarding_requires_local_cpu_ane_or_training(self):
-        for feature, gate in (("ndarray", "cpu or ane"), ("autodiff", "training"),
-                              ("train", "training")):
+    def test_sensitive_forwarding_requires_local_cpu_or_training(self):
+        for feature, gate in (("flex", "cpu"), ("autodiff", "training"),
+                              ("optim", "training"), ("train", "training")):
             with self.subTest(feature=feature):
                 self.write(f"""
 [features]
 helper = ["engine/{feature}"]
 [dependencies]
-engine = {{ package = "burn", version = "=0.21.0", default-features = false }}
+engine = {{ package = "burn", version = "=0.22.1", default-features = false }}
 """)
                 self.assertIn(f"engine/{feature} must be enabled through local feature {gate}",
                               self.errors())
@@ -168,7 +169,7 @@ engine = {{ package = "burn", version = "=0.21.0", default-features = false }}
         self.write(f"""
 [features]
 cpu = ["host"]
-host = ["cycle", "burn/ndarray"]
+host = ["cycle", "burn/flex"]
 cycle = ["host"]
 training = ["gradients"]
 gradients = ["burn/autodiff"]
@@ -180,7 +181,7 @@ burn = {_BURN}
 
     def test_gpu_closure_catches_cpu_and_training_through_intermediate_features(self):
         for gpu in ("metal", "wgpu", "webgpu"):
-            for gate, backend in (("cpu", "ndarray"), ("training", "autodiff")):
+            for gate, backend in (("cpu", "flex"), ("training", "autodiff")):
                 with self.subTest(gpu=gpu, gate=gate):
                     self.write(f"""
 [features]
@@ -189,7 +190,7 @@ middle = ["cycle", "{gate}"]
 cycle = ["middle"]
 {gate} = ["engine/{backend}"]
 [dependencies]
-engine = {{ package = "burn", version = "=0.21.0", default-features = false }}
+engine = {{ package = "burn", version = "=0.22.1", default-features = false }}
 """)
                     self.assertIn(f"features.{gpu} reaches", self.errors())
                     self.assertIn(f"engine/{backend}", self.errors())
@@ -203,20 +204,15 @@ model = { path = "crates/model", default-features = false, features = ["cpu"] }
                    "crates/model/Cargo.toml", package="omni-minicpm-v")
         self.assertIn("features.default reaches cpu via model/cpu", self.errors())
 
-    def test_default_ane_fallback_does_not_exempt_another_model_cpu_feature(self):
+    def test_default_ane_cannot_pull_cpu_backend(self):
         self.write(f"""
 [features]
 default = ["ane"]
-ane = ["burn/ndarray"]
+ane = ["burn/flex"]
 [dependencies]
 burn = {_BURN}
-model = {{ version = "1", default-features = false, features = ["cpu"] }}
 """)
-        self.assertIn("cpu via model/cpu", self.errors())
-        self.assertNotIn("cpu via burn/ndarray", self.errors())
-        path = self.root / "Cargo.toml"
-        path.write_text(path.read_text().replace('features = ["cpu"]', 'features = []'))
-        self.assertEqual(self.failures(), [])
+        self.assertIn("features.default reaches cpu via burn/flex", self.errors())
 
     def test_default_training_exception_does_not_allow_cpu_training_by_default(self):
         self.config["dependency_policy"]["training_manifests"] = ["Cargo.toml"]
@@ -224,7 +220,7 @@ model = {{ version = "1", default-features = false, features = ["cpu"] }}
 [features]
 default = ["training", "cpu"]
 training = ["burn/autodiff"]
-cpu = ["burn/ndarray"]
+cpu = ["burn/flex"]
 [dependencies]
 burn = {_BURN}
 """)
@@ -235,23 +231,23 @@ burn = {_BURN}
         self.write(f"""
 [features]
 metal = ["middle"]
-middle = ["burn/ndarray"]
-cpu = ["burn/ndarray"]
+middle = ["burn/flex"]
+cpu = ["burn/flex"]
 [dependencies]
 burn = {_BURN}
 """)
-        self.assertIn("features.metal reaches cpu via burn/ndarray", self.errors())
+        self.assertIn("features.metal reaches cpu via burn/flex", self.errors())
 
     def test_weak_feature_requests_are_inspected_conservatively(self):
         self.write("""
 [features]
-cpu = ["engine?/ndarray"]
+cpu = ["engine?/flex"]
 metal = ["middle"]
-middle = ["engine?/ndarray"]
+middle = ["engine?/flex"]
 [dependencies]
-engine = { package = "burn", version = "=0.21.0", default-features = false, optional = true }
+engine = { package = "burn", version = "=0.22.1", default-features = false, optional = true }
 """)
-        self.assertIn("features.metal reaches cpu via engine/ndarray", self.errors())
+        self.assertIn("features.metal reaches cpu via engine/flex", self.errors())
 
     def test_forwarded_dependency_cpu_and_training_features_are_checked(self):
         for name in ("cpu", "training"):
@@ -276,9 +272,9 @@ metal = ["burn/metal"]
 [dependencies]
 burn = {_BURN}
 [{scope}]
-burn = {{ version = "=0.21.0", default-features = false, features = ["ndarray", "autodiff"] }}
-reference = {{ package = "burn-ndarray", version = "=0.21.0", default-features = false }}
-gradient = {{ package = "burn-autodiff", version = "=0.21.0", default-features = false }}
+burn = {{ version = "=0.22.1", default-features = false, features = ["flex", "autodiff"] }}
+reference = {{ package = "burn-flex", version = "=0.22.1", default-features = false }}
+gradient = {{ package = "burn-autodiff", version = "=0.22.1", default-features = false }}
 """)
                 self.assertEqual(self.failures(), [])
 
@@ -290,7 +286,7 @@ gradient = {{ package = "burn-autodiff", version = "=0.21.0", default-features =
 training = ["helper"]
 helper = ["{activation}"]
 [dependencies]
-gradient = {{ package = "burn-autodiff", version = "=0.21.0", default-features = false, optional = true }}
+gradient = {{ package = "burn-autodiff", version = "=0.22.1", default-features = false, optional = true }}
 """)
                 self.assertEqual(self.failures(), [])
         content = (self.root / "Cargo.toml").read_text()
@@ -306,7 +302,7 @@ training = ["dep:gradient"]
 metal = ["helper"]
 helper = ["dep:gradient"]
 [dependencies]
-gradient = { package = "burn-autodiff", version = "=0.21.0", default-features = false, optional = true }
+gradient = { package = "burn-autodiff", version = "=0.22.1", default-features = false, optional = true }
 """)
         self.assertIn("features.metal reaches training via dep:gradient (burn-autodiff)",
                       self.errors())
@@ -335,7 +331,7 @@ burn = {_BURN}
         self.write(f"""
 [features]
 default = ["cpu"]
-cpu = ["burn/ndarray"]
+cpu = ["burn/flex"]
 training = ["burn/autodiff"]
 [dependencies]
 burn = {_BURN}
@@ -346,30 +342,36 @@ burn = {_BURN}
                                                             'default = ["burn/autodiff"]'))
         self.assertIn("features.default reaches training via burn/autodiff", self.errors())
 
-    def test_cpu_fallback_needs_burn_ane_manifest_and_nonempty_reason(self):
-        path = "crates/burn-ane/Cargo.toml"
-        self.config["manifests"] = [{"path": path}]
-        self.write(f"[dependencies]\nreference = {{ package = \"burn-ndarray\", "
-                   'version = "=0.21.0", default-features = false }', path, package="burn-ane")
-        self.assertIn("ndarray_fallbacks reason", self.errors())
-        for reason in ("", "   ", None):
-            with self.subTest(reason=reason):
-                self.config["dependency_policy"]["ndarray_fallbacks"] = {path: reason}
-                self.assertTrue(self.failures())
-        self.config["dependency_policy"]["ndarray_fallbacks"] = {path: "ANE host fallback"}
-        self.assertEqual(self.failures(), [])
-        content = (self.root / path).read_text()
-        (self.root / path).write_text(content.replace('name = "burn-ane"', 'name = "other"'))
-        self.assertIn("production burn-ndarray", self.errors())
-
-    def test_optional_ndarray_still_requires_the_cpu_fallback_exception(self):
+    def test_production_ndarray_is_retired_and_flex_requires_optional_cpu_gate(self):
         self.write("""
 [features]
 cpu = ["dep:reference"]
 [dependencies]
-reference = { package = "burn-ndarray", version = "=0.21.0", default-features = false, optional = true }
+reference = { package = "burn-ndarray", version = "=0.22.1", default-features = false, optional = true }
 """)
-        self.assertIn("production burn-ndarray", self.errors())
+        self.assertIn("production burn-ndarray is retired", self.errors())
+        self.write("""
+[features]
+cpu = ["dep:reference"]
+[dependencies]
+reference = { package = "burn-flex", version = "=0.22.1", default-features = false, optional = true }
+""")
+        self.assertEqual(self.failures(), [])
+        self.write("""
+[dependencies]
+reference = { package = "burn-flex", version = "=0.22.1", default-features = false }
+""")
+        self.assertIn("production burn-flex must be optional", self.errors())
+        self.assertIn("burn-flex must be activated by local feature cpu", self.errors())
+
+    def test_vendored_paths_require_nonempty_local_changes_notes(self):
+        self.config["dependency_policy"]["vendored_paths"] = {"burn": "vendor/burn"}
+        self.write("")
+        self.assertIn("must document patches in LOCAL-CHANGES.md", self.errors())
+        notes = self.root / "vendor/burn/LOCAL-CHANGES.md"
+        notes.parent.mkdir(parents=True, exist_ok=True)
+        notes.write_text("# Local patch\n", encoding="utf-8")
+        self.assertEqual(self.failures(), [])
 
     def test_first_party_paths_disable_declared_defaults_in_every_scope(self):
         target = "crates/model/Cargo.toml"
@@ -421,7 +423,7 @@ external = { path = "vendor/external" }
     def test_path_dependency_ecosystem_pins_and_defaults_are_still_checked(self):
         self.write("", "crates/burn-ane/Cargo.toml", package="burn-ane")
         self.write('[dependencies]\nbackend = { package = "burn-ane", path = "crates/burn-ane" }')
-        self.assertIn("version must be '=0.21.0'", self.errors())
+        self.assertIn("version must be '=0.22.1'", self.errors())
         self.assertIn("default-features must be false", self.errors())
 
     def test_patch_tables_are_not_direct_dependencies(self):
@@ -461,7 +463,7 @@ burn = {{ path = "vendor/burn" }}
 default = ["metal"]
 wgpu = ["burn/wgpu"]
 metal = ["wgpu", "burn/metal", "dep:objc2-metal"]
-cpu = ["burn/ndarray"]
+cpu = ["burn/flex"]
 [dependencies]
 burn = {_BURN}
 objc2-metal = {{ version = "0.3", optional = true }}
@@ -474,7 +476,7 @@ objc2-metal = {{ version = "0.3", optional = true }}
 default = ["metal"]
 wgpu = ["burn/wgpu"]
 metal = ["wgpu", "burn/metal"]
-cpu = ["burn/ndarray"]
+cpu = ["burn/flex"]
 [dependencies]
 burn = {_BURN}
 objc2-metal = "0.3"
@@ -489,7 +491,7 @@ objc2-metal = "0.3"
 default = ["metal"]
 wgpu = ["burn/wgpu", "burn/metal"]
 metal = ["wgpu"]
-cpu = ["burn/ndarray"]
+cpu = ["burn/flex"]
 [dependencies]
 burn = {_BURN}
 """)
@@ -499,10 +501,10 @@ burn = {_BURN}
         self.write("""
 [features]
 metal = ["cpu", "training"]
-cpu = ["burn/ndarray"]
+cpu = ["burn/flex"]
 training = ["burn/autodiff"]
 [dependencies]
-burn = { version = "0.21.0" }
+burn = { version = "0.22.1" }
 """)
         first = self.failures()
         self.assertEqual(first, self.failures())

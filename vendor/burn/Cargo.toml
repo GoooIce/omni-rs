@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 name = "burn"
-version = "0.21.0"
+version = "0.22.1"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = false
 autolib = false
@@ -39,204 +39,183 @@ categories = [
 ]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tracel-ai/burn"
-resolver = "2"
+
+[package.metadata.docs.rs]
+features = ["doc"]
+rustdoc-args = [
+    "--cfg",
+    "docsrs",
+]
 
 [features]
-ane = ["std", "dep:burn-ane"]
-accelerate = [
-    "burn-candle?/accelerate",
-    "burn-ndarray?/blas-accelerate",
+accelerate = ["burn-core/accelerate"]
+ane = [
+    "std",
+    "extension",
+    "dep:burn-dispatch",
+    "burn-dispatch/ane",
 ]
-apple-amx = ["burn-flex?/apple-amx"]
+apple-amx = ["burn-core/apple-amx"]
 audio = ["burn-core/audio"]
 autodiff = [
-    "burn-autodiff",
-    "burn-dispatch?/autodiff",
+    "burn-core/autodiff",
+    "burn-signal?/autodiff",
 ]
 autotune = [
-    "burn-wgpu?/autotune",
-    "burn-cuda?/autotune",
-    "burn-rocm?/autotune",
-    "burn-cpu?/autotune",
+    "burn-core/autotune",
+    "burn-signal?/autotune",
 ]
-autotune-checks = [
-    "burn-wgpu?/autotune-checks",
-    "burn-cuda?/autotune-checks",
-    "burn-rocm?/autotune-checks",
-    "burn-cpu?/autotune-checks",
-]
-blas-netlib = ["burn-ndarray?/blas-netlib"]
-candle = ["burn-candle"]
-candle-cuda = [
-    "candle",
-    "burn-candle/cuda",
-]
-candle-metal = ["burn-candle?/metal"]
-collective = [
-    "burn-collective",
-    "burn-optim/collective",
+autotune-checks = ["burn-core/autotune-checks"]
+blas-netlib = ["burn-core/blas-netlib"]
+capture = [
+    "burn-core/capture",
+    "burn-linalg?/capture",
+    "burn-signal?/capture",
 ]
 cpu = [
-    "burn-cpu",
-    "burn-dispatch?/cpu",
-    "burn-vision?/cubecl-backend",
+    "burn-core/cpu",
+    "burn-linalg?/cpu",
+    "burn-signal?/cpu",
+    "burn-vision?/cpu",
 ]
 cubecl = ["dep:cubecl"]
 cuda = [
-    "burn-cuda",
-    "burn-dispatch?/cuda",
-    "burn-vision?/cubecl-backend",
+    "burn-core/cuda",
+    "burn-linalg?/cuda",
+    "burn-signal?/cuda",
+    "burn-vision?/cuda",
 ]
 dataset = ["burn-core/dataset"]
 default = [
     "std",
+    "optim",
     "burn-core/default",
     "burn-train?/default",
-    "burn-collective?/default",
-    "burn-candle?/default",
-    "burn-cpu?/default",
-    "burn-flex?/default",
-    "burn-ndarray?/default",
-    "burn-tch?/default",
-    "burn-wgpu?/default",
-    "burn-router?/default",
-    "burn-remote?/default",
-    "burn-cuda?/default",
-    "burn-autodiff?/default",
-    "burn-rocm?/default",
     "burn-nn/default",
-    "burn-optim/default",
-    "burn-dispatch?/default",
-]
-dispatch = ["burn-dispatch"]
-distributed = [
-    "std",
-    "burn-core/distributed",
-    "burn-optim/distributed",
-    "burn-train?/ddp",
-    "burn-cuda?/distributed",
-    "burn-autodiff?/distributed",
-    "burn-dispatch?/distributed",
-    "burn-router?/distributed",
+    "burn-linalg?/default",
+    "burn-optim?/default",
+    "burn-signal?/default",
+    "burn-vision?/default",
 ]
 doc = [
     "default",
+    "flex",
     "train",
     "burn-core/doc",
     "burn-train/doc",
-    "burn-collective/doc",
     "burn-store?/std",
-    "burn-candle/doc",
-    "burn-cpu?/doc",
-    "burn-flex?/doc",
-    "burn-ndarray/doc",
-    "burn-tch/doc",
-    "burn-wgpu/doc",
-    "burn-router/doc",
-    "burn-cuda/doc",
-    "burn-autodiff?/std",
-    "burn-rocm/doc",
     "burn-nn/doc",
-    "burn-optim/doc",
-    "burn-dispatch?/doc",
+    "linalg",
+    "burn-optim?/doc",
+    "rl",
+    "signal",
+    "vision",
 ]
+extension = ["burn-core/extension"]
 flex = [
-    "burn-flex",
-    "burn-dispatch?/flex",
+    "burn-core/flex",
+    "burn-linalg?/flex",
+    "burn-signal?/flex",
     "burn-vision?/flex",
 ]
 fusion = [
     "ir",
-    "burn-wgpu?/fusion",
-    "burn-cuda?/fusion",
-    "burn-rocm?/fusion",
-    "burn-cpu?/fusion",
+    "burn-core/fusion",
+    "burn-linalg?/fusion",
+    "burn-signal?/fusion",
     "burn-vision?/fusion",
 ]
-ir = ["burn-ir"]
+ir = ["burn-core/ir"]
+linalg = ["dep:burn-linalg"]
 metal = [
     "wgpu",
-    "burn-wgpu/metal",
-    "burn-dispatch?/metal",
+    "burn-core/metal",
+    "burn-linalg?/metal",
+    "burn-signal?/metal",
+    "burn-vision?/metal",
 ]
 metrics = ["burn-train?/sys-metrics"]
 ndarray = [
-    "burn-ndarray",
-    "burn-dispatch?/ndarray",
+    "burn-core/ndarray",
+    "burn-linalg?/ndarray",
 ]
 network = ["burn-core/network"]
-openblas = ["burn-ndarray?/blas-openblas"]
-openblas-system = ["burn-ndarray?/blas-openblas-system"]
-record-item-custom-serde = ["burn-core/record-item-custom-serde"]
+openblas = ["burn-core/openblas"]
+openblas-system = ["burn-core/openblas-system"]
+optim = [
+    "burn-optim",
+    "autodiff",
+]
+persistence = [
+    "burn-core/persistence",
+    "cubecl?/persistence",
+]
+pytorch = [
+    "store",
+    "burn-store?/pytorch",
+]
+rayon = ["burn-core/rayon"]
 remote = [
-    "burn-remote/client",
-    "ir",
+    "burn-core/remote",
+    "burn-linalg?/remote",
+    "burn-signal?/remote",
+]
+remote-server = [
+    "remote",
+    "burn-core/remote-server",
+    "burn-signal?/router",
+]
+remote-websocket = [
+    "remote",
+    "burn-core/remote-websocket",
+    "burn-signal?/remote-websocket",
 ]
 rl = [
     "dep:burn-rl",
     "burn-train?/rl",
 ]
 rocm = [
-    "burn-rocm",
-    "burn-dispatch?/rocm",
-    "burn-vision?/cubecl-backend",
+    "burn-core/rocm",
+    "burn-linalg?/rocm",
+    "burn-signal?/rocm",
+    "burn-vision?/rocm",
 ]
-router = [
-    "burn-router",
-    "ir",
+safetensors = [
+    "store",
+    "burn-store?/safetensors",
 ]
-server = ["burn-remote/server"]
-simd = [
-    "burn-ndarray?/simd",
-    "burn-flex?/simd",
-]
+signal = ["dep:burn-signal"]
+simd = ["burn-core/simd"]
 sqlite = ["burn-core/sqlite"]
 sqlite-bundled = ["burn-core/sqlite-bundled"]
 std = [
     "burn-core/std",
-    "burn-candle?/std",
-    "burn-cpu?/std",
-    "burn-flex?/std",
-    "burn-ndarray?/std",
-    "burn-wgpu?/std",
-    "burn-router?/std",
-    "burn-cuda?/std",
-    "burn-autodiff?/std",
-    "burn-rocm?/std",
     "burn-store?/std",
-    "burn-tch?/std",
     "burn-nn/std",
-    "burn-optim/std",
-    "burn-dispatch?/std",
+    "burn-linalg?/std",
+    "burn-signal?/std",
+    "burn-optim?/std",
 ]
 store = ["burn-store"]
 tch = [
-    "burn-tch",
+    "burn-core/tch",
+    "burn-linalg?/tch",
+    "burn-signal?/tch",
     "burn-vision?/tch",
 ]
-template = ["burn-wgpu?/template"]
+template = ["burn-core/template"]
 tracing = [
     "cubecl?/tracing",
     "burn-core/tracing",
-    "burn-candle?/tracing",
-    "burn-cpu?/tracing",
-    "burn-flex?/tracing",
-    "burn-ndarray?/tracing",
-    "burn-wgpu?/tracing",
-    "burn-router?/tracing",
-    "burn-cuda?/tracing",
-    "burn-autodiff?/tracing",
-    "burn-rocm?/tracing",
-    "burn-tch?/tracing",
-    "burn-store?/tracing",
-    "burn-nn/tracing",
-    "burn-optim/tracing",
-    "burn-dispatch?/tracing",
+    "burn-signal?/tracing",
     "burn-vision?/tracing",
+    "burn-nn/tracing",
+    "burn-linalg?/tracing",
+    "burn-optim?/tracing",
 ]
 train = [
     "burn-train",
-    "autodiff",
+    "optim",
     "dataset",
 ]
 tui = ["burn-train?/tui"]
@@ -246,144 +225,114 @@ vision = [
 ]
 vulkan = [
     "wgpu",
-    "burn-wgpu/vulkan",
-    "burn-dispatch?/vulkan",
+    "burn-core/vulkan",
+    "burn-linalg?/vulkan",
+    "burn-signal?/vulkan",
+    "burn-vision?/vulkan",
 ]
 webgpu = [
     "wgpu",
-    "burn-wgpu/webgpu",
-    "burn-dispatch?/webgpu",
+    "burn-core/webgpu",
+    "burn-linalg?/webgpu",
+    "burn-signal?/webgpu",
+    "burn-vision?/webgpu",
 ]
 wgpu = [
-    "burn-wgpu",
-    "burn-dispatch?/wgpu",
-    "burn-vision?/cubecl-backend",
+    "burn-core/wgpu",
+    "burn-linalg?/wgpu",
+    "burn-signal?/wgpu",
+    "burn-vision?/wgpu",
 ]
-x86-v4 = ["burn-flex?/x86-v4"]
+x86-v4 = ["burn-core/x86-v4"]
 
 [lib]
 name = "burn"
 path = "src/lib.rs"
 
-[dependencies.burn-autodiff]
-version = "0.21.0"
-optional = true
-default-features = false
+[[test]]
+name = "backend_extension_remote"
+path = "tests/backend_extension_remote.rs"
 
-[dependencies.burn-candle]
-version = "0.21.0"
-features = ["default"]
-optional = true
-default-features = false
+[[test]]
+name = "backend_extension_runtime"
+path = "tests/backend_extension_runtime.rs"
 
-[dependencies.burn-collective]
-version = "0.21.0"
-optional = true
-default-features = false
+[[test]]
+name = "profile"
+path = "tests/profile.rs"
+
+[[test]]
+name = "profile_remote"
+path = "tests/profile_remote.rs"
+
+[[test]]
+name = "public_api_linalg"
+path = "tests/public_api_linalg.rs"
+
+[[test]]
+name = "public_api_signal"
+path = "tests/public_api_signal.rs"
 
 [dependencies.burn-core]
-version = "0.21.0"
-default-features = false
-
-[dependencies.burn-cpu]
-version = "0.21.0"
-optional = true
-default-features = false
-
-[dependencies.burn-cuda]
-version = "0.21.0"
-optional = true
+version = "0.22.1"
 default-features = false
 
 [dependencies.burn-dispatch]
-version = "0.21.0"
+version = "0.22.1"
 optional = true
 default-features = false
 
-[dependencies.burn-flex]
-version = "0.21.0"
-optional = true
-default-features = false
-
-[dependencies.burn-ir]
-version = "0.21.0"
-optional = true
-default-features = false
-
-[dependencies.burn-ndarray]
-version = "0.21.0"
+[dependencies.burn-linalg]
+version = "0.22.1"
 optional = true
 default-features = false
 
 [dependencies.burn-nn]
-version = "0.21.0"
+version = "0.22.1"
 default-features = false
 
 [dependencies.burn-optim]
-version = "0.21.0"
-default-features = false
-
-[dependencies.burn-remote]
-version = "0.21.0"
+version = "0.22.1"
 optional = true
 default-features = false
 
 [dependencies.burn-rl]
-version = "0.21.0"
+version = "0.22.1"
 optional = true
 default-features = false
 
-[dependencies.burn-rocm]
-version = "0.21.0"
-optional = true
-default-features = false
-
-[dependencies.burn-router]
-version = "0.21.0"
+[dependencies.burn-signal]
+version = "0.22.1"
 optional = true
 default-features = false
 
 [dependencies.burn-std]
-version = "0.21.0"
+version = "0.22.1"
 default-features = false
 
 [dependencies.burn-store]
-version = "0.21.0"
-optional = true
-default-features = false
-
-[dependencies.burn-tch]
-version = "0.21.0"
+version = "0.22.1"
 optional = true
 default-features = false
 
 [dependencies.burn-train]
-version = "0.21.0"
+version = "0.22.1"
 optional = true
 default-features = false
 
 [dependencies.burn-vision]
-version = "0.21.0"
-optional = true
-default-features = false
-
-[dependencies.burn-wgpu]
-version = "0.21.0"
+version = "0.22.1"
 optional = true
 default-features = false
 
 [dependencies.cubecl]
-version = "0.10.0"
+version = "0.11.1"
 optional = true
 default-features = false
 
 [lints.clippy]
+redundant_field_names = "allow"
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"
 invalid_html_tags = "deny"
-
-[dependencies.burn-ane]
-version = "=0.21.0"
-path = "../../crates/burn-ane"
-optional = true

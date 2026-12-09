@@ -14,18 +14,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     gpu::initialize();
     #[cfg(target_os = "macos")]
     if mode == "metal-tts" {
-        return run_tts::<burn::backend::wgpu::Metal>(&args, &Default::default(), |_, _| {});
+        return run_tts(&args, &gpu::gpu_device(), |_, _| {});
     }
     #[cfg(target_os = "macos")]
     if mode == "metal-asr" {
-        return run_asr::<burn::backend::wgpu::Metal>(&args, &Default::default(), |_, _| {});
+        return run_asr(&args, &gpu::gpu_device(), |_, _| {});
     }
     #[cfg(target_os = "macos")]
     if matches!(mode, "metal-trace" | "metal-text-trace") {
-        let model = omni_breeze_tts::Model::<burn::backend::wgpu::Metal>::load(
+        let model = omni_breeze_tts::Model::load(
             Path::new("models/Breeze-TTS-2"),
             omni_breeze_tts::Precision::F16,
-            &Default::default(),
+            &gpu::gpu_device(),
             |_, _| {},
         )?;
         let text = args
@@ -44,14 +44,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = gpu::device();
     eprintln!("{}", gpu::backend_label());
     if mode == "tts" {
-        return run_tts::<gpu::Backend>(&args, &device, gpu::log_stats);
+        return run_tts(&args, &device, gpu::log_stats);
     }
     if mode == "asr" {
-        return run_asr::<gpu::Backend>(&args, &device, gpu::log_stats);
+        return run_asr(&args, &device, gpu::log_stats);
     }
     match mode {
         "trace" | "text-trace" => {
-            let model = omni_breeze_tts::Model::<gpu::Backend>::load(
+            let model = omni_breeze_tts::Model::load(
                 Path::new("models/Breeze-TTS-2"),
                 omni_breeze_tts::Precision::F16,
                 &device,
@@ -80,10 +80,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_asr<B: burn::tensor::backend::Backend>(
+fn run_asr(
     args: &[String],
-    device: &B::Device,
-    log_stats: impl Fn(&B::Device, &str),
+    device: &gpu::Device,
+    log_stats: impl Fn(&gpu::Device, &str),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let model_dir = args.get(2).expect("asr MODEL_DIRECTORY AUDIO_WAV [RUNS]");
@@ -93,7 +93,7 @@ fn run_asr<B: burn::tensor::backend::Backend>(
         .map(|v| v.parse::<usize>())
         .transpose()?
         .unwrap_or(1);
-    let model = Arc::new(omni_r2t2::Model::<B>::from_directory(
+    let model = Arc::new(omni_r2t2::Model::from_directory(
         model_dir,
         omni_r2t2::Precision::F16,
         device,
@@ -128,13 +128,13 @@ fn run_asr<B: burn::tensor::backend::Backend>(
     Ok(())
 }
 
-fn run_tts<B: burn::tensor::backend::Backend>(
+fn run_tts(
     args: &[String],
-    device: &B::Device,
-    log_stats: impl Fn(&B::Device, &str),
+    device: &gpu::Device,
+    log_stats: impl Fn(&gpu::Device, &str),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let mut model = omni_breeze_tts::Model::<B>::load(
+    let mut model = omni_breeze_tts::Model::load(
         Path::new("models/Breeze-TTS-2"),
         omni_breeze_tts::Precision::F16,
         device,

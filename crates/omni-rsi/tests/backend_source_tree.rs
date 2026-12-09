@@ -73,9 +73,13 @@ fn independent_self_reading_implementation_identity_is_unchanged() {
     // Repinned on 2026-12-06 after adding the `loop-lfm3-v1` recurrent-depth
     // adapter runtime and bundled single-weight auto-load in `omni-lfm3`
     // (ADR-0008); no `omni-rsi` training, loss, or checkpoint algorithm changed.
+    // Repinned on 2026-12-09 after migrating the workspace to Burn 0.22.1
+    // runtime dispatch (`burn-flex` CPU, `wgpu 30.0.0`, `SpeechOptimizerSnapshot`
+    // v2 replacing removed `NamedMpkBytesRecorder`, and consumed-tape rollback
+    // handling in `SpeechOptimizer::update`; ADR-0012).
     assert_eq!(
         omni_rsi::speech_checkpoint::implementation_hash(),
-        "7295fc6f56aec86c32aef1c8e4821a938e3480b05ae6a02e609bcd1d022495c4"
+        "129a460fe5318f69c50d2e64016895a772ad7ff66ade3c6c1f829e995709698d"
     );
 }
 
@@ -243,7 +247,7 @@ fn scanner_manifest_keeps_the_real_cpu_roots_without_scanning_gpu_only_paths() {
         "crates/lfm3-omni/Cargo.toml",
         "crates/omni-rsi/Cargo.toml",
         "vendor/burn/Cargo.toml",
-        "vendor/cubecl-common/Cargo.toml",
+        "vendor/cubecl-environment/Cargo.toml",
         "crates/burn-ane/Cargo.toml",
     ] {
         let destination = repo.join(name);
@@ -296,7 +300,7 @@ fn scanner_manifest_keeps_the_real_cpu_roots_without_scanning_gpu_only_paths() {
             "ae43f28673449477f9e34cde9e9f3289ce55b4a352ea059aa357649d9b872701",
         ),
         (
-            "vendor/cubecl-common/Cargo.toml",
+            "vendor/cubecl-environment/Cargo.toml",
             "68c03a500f4eafe809cf3b1beb5a6d348d510bb082bc8ab1c7c6fc316b688150",
         ),
         (

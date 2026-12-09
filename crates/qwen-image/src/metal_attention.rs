@@ -1,21 +1,18 @@
 //! Burn Fusion adapter for the Rust/CubeCL FlashAttention kernel.
 use crate::flash_attention as kernel;
-use burn::tensor::{DType, Shape, Tensor, TensorPrimitive, backend::Backend};
+use burn::tensor::{DType, Shape, Tensor};
 use burn_cubecl::tensor::CubeTensor;
-use cubecl::{
-    prelude::{CubeCount, CubeDim},
-    wgpu::WgpuRuntime,
-};
+use cubecl::prelude::{CubeCount, CubeDim};
 use std::sync::OnceLock;
 
 fn raw_attention(
-    q: CubeTensor<WgpuRuntime>,
-    k: CubeTensor<WgpuRuntime>,
-    v: CubeTensor<WgpuRuntime>,
+    q: CubeTensor,
+    k: CubeTensor,
+    v: CubeTensor,
     causal: bool,
     offset: usize,
-) -> CubeTensor<WgpuRuntime> {
-    let aligned = |x: CubeTensor<WgpuRuntime>| {
+) -> CubeTensor {
+    let aligned = |x: CubeTensor| {
         if x.meta.strides()[3] == 1
             && x.meta.strides()[..3].iter().all(|s| s % 4 == 0)
             && x.handle.offset_start.unwrap_or(0) % 8 == 0
@@ -23,8 +20,11 @@ fn raw_attention(
             return x;
         }
         // Force a GPU copy even for dense slices with an unaligned byte offset.
-        let storage =
-            cubecl::std::tensor::into_contiguous(&x.client, x.clone().binding(), x.dtype.into());
+        let storage = cubecl::std::tensor::into_contiguous(
+            &x.client,
+            x.clone().binding(),
+            cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16),
+        );
         CubeTensor::new(
             x.client,
             storage.handle,
@@ -47,7 +47,7 @@ fn raw_attention(
     // SAFETY: try_attention checks dtype, D=128, device family, dimensions and
     // GQA. The Rust kernel bounds all Q/K tails and uses each tensor's strides.
     unsafe {
-        kernel::flash_attention::launch_unchecked::<WgpuRuntime>(
+        kernel::flash_attention::launch_unchecked(
             &q.client,
             CubeCount::Static(ql.div_ceil(64) as u32, h as u32, b as u32),
             CubeDim::new_1d(128),
@@ -64,13 +64,13 @@ fn raw_attention(
     out
 }
 
-pub fn try_attention<T: Backend>(
-    q: &Tensor<T, 4>,
-    k: &Tensor<T, 4>,
-    v: &Tensor<T, 4>,
+pub fn try_attention(
+    q: &Tensor<4>,
+    k: &Tensor<4>,
+    v: &Tensor<4>,
     causal: bool,
     offset: usize,
-) -> Option<Tensor<T, 4>> {
+) -> Option<Tensor<4>> {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !ENABLED.get_or_init(|| std::env::var("OMNI_QWEN_RUST_ATTN").as_deref() != Ok("0")) {
         return None;
@@ -98,15 +98,15 @@ pub fn try_attention<T: Backend>(
     {
         return None;
     }
-    if !super::metal_tensorops::supported(omni_kernel::device::<T>(&q.device())?) {
+    if !super::metal_tensorops::supported(omni_kernel::device(&q.device())?) {
         return None;
     }
-    let inputs = [q, k, v].map(|input| input.clone().into_primitive().tensor());
-    let output = omni_kernel::dispatch::<T, 3>(
+    let inputs = [q, k, v].map(|input| input.clone().into_dispatch());
+    let output = omni_kernel::dispatch(
         "qwen_rust_flash_attention",
         inputs,
         Shape::new([b, h, ql, d]),
         move |[q, k, v]| raw_attention(q, k, v, causal, offset),
     )?;
-    Some(Tensor::from_primitive(TensorPrimitive::Float(output)))
+    Some(Tensor::from_dispatch(output))
 }

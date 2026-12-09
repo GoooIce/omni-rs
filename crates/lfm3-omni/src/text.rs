@@ -10,9 +10,8 @@ use crate::{
     },
 };
 use burn::tensor::{
-    FloatDType, Tensor, TensorData,
+    Device, FloatDType, Tensor, TensorData,
     activation::{log_softmax, sigmoid, silu},
-    backend::Backend,
     module,
     ops::ConvOptions,
 };
@@ -34,10 +33,7 @@ static NEXT_MODEL: AtomicU64 = AtomicU64::new(1);
 const PREFIX: &str = "model.language_model";
 
 #[inline]
-pub(crate) fn fast_linear<B: Backend, const D: usize>(
-    linear: &Linear<B>,
-    x: Tensor<B, D>,
-) -> Tensor<B, D> {
+pub(crate) fn fast_linear<const D: usize>(linear: &Linear, x: Tensor<D>) -> Tensor<D> {
     #[cfg(any(feature = "wgpu", feature = "metal"))]
     if !linear.has_bias() {
         if let Some(out) = crate::metal_ops::try_linear_f16_gemv(&x, linear.weight()) {
@@ -47,19 +43,19 @@ pub(crate) fn fast_linear<B: Backend, const D: usize>(
     linear.forward(x)
 }
 
-fn concat_linear_outputs<B: Backend>(linears: &[&Linear<B>]) -> Linear<B> {
-    let rows: Vec<Tensor<B, 2>> = linears
+fn concat_linear_outputs(linears: &[&Linear]) -> Linear {
+    let rows: Vec<Tensor<2>> = linears
         .iter()
         .map(|l| l.weight().clone().transpose())
         .collect();
     Linear::from_parts(Tensor::cat(rows, 0), None)
 }
 
-fn merge_linear_with_lora<B: Backend>(
-    base: &Linear<B>,
-    lora: Option<&LoopLoRA<B>>,
+fn merge_linear_with_lora(
+    base: &Linear,
+    lora: Option<&LoopLoRA>,
     pass_ctx: Option<(usize, usize)>,
-) -> Linear<B> {
+) -> Linear {
     let Some(lora) = lora else {
         return Linear::from_parts(base.weight().clone().transpose(), None);
     };
@@ -69,12 +65,12 @@ fn merge_linear_with_lora<B: Backend>(
     Linear::from_parts((w_f32 + delta).cast(out_dtype), None)
 }
 
-fn apply_linear_with_lora<B: Backend>(
-    linear: &Linear<B>,
-    lora: Option<&LoopLoRA<B>>,
-    x: Tensor<B, 3>,
+fn apply_linear_with_lora(
+    linear: &Linear,
+    lora: Option<&LoopLoRA>,
+    x: Tensor<3>,
     pass_ctx: Option<(usize, usize)>,
-) -> Tensor<B, 3> {
+) -> Tensor<3> {
     if let Some(lora) = lora {
         let base = fast_linear(linear, x.clone());
         lora.apply(x, base, pass_ctx)
@@ -85,15 +81,11 @@ fn apply_linear_with_lora<B: Backend>(
 
 /// RMSNorm wrapper that dispatches to a single fused CubeCL Metal kernel on FP16 GPU inputs,
 /// avoiding Burn 0.21's FP16->FP32 reduction fusion bug while collapsing ~10 ops into 1.
-pub(crate) struct RmsNorm<B: Backend>(Norm<B>);
+pub(crate) struct RmsNorm(Norm);
 
-impl<B: Backend> RmsNorm<B> {
+impl RmsNorm {
     #[inline]
-    pub(crate) fn forward<const D: usize>(
-        &self,
-        x: Tensor<B, D>,
-        output: FloatDType,
-    ) -> Tensor<B, D> {
+    pub(crate) fn forward<const D: usize>(&self, x: Tensor<D>, output: FloatDType) -> Tensor<D> {
         #[cfg(any(feature = "wgpu", feature = "metal"))]
         if let Some(out) =
             crate::metal_ops::try_rms_norm_f16(&x, self.0.weight(), self.0.epsilon() as f32, output)
@@ -104,35 +96,35 @@ impl<B: Backend> RmsNorm<B> {
     }
 }
 
-pub(crate) enum LayerState<B: Backend> {
-    Conv(Option<Tensor<B, 3>>),
-    PagedAttention(DecodeCache<B>),
-    WindowedAttention(KvCache<B>),
+pub(crate) enum LayerState {
+    Conv(Option<Tensor<3>>),
+    PagedAttention(DecodeCache),
+    WindowedAttention(KvCache),
 }
 
-enum CacheStorage<B: Backend> {
-    Linear(Vec<LayerState<B>>),
+enum CacheStorage {
+    Linear(Vec<LayerState>),
     Looped {
-        prelude: Vec<LayerState<B>>,
-        core_passes: Vec<Vec<LayerState<B>>>,
-        coda: Vec<LayerState<B>>,
+        prelude: Vec<LayerState>,
+        core_passes: Vec<Vec<LayerState>>,
+        coda: Vec<LayerState>,
     },
 }
 
 /// Request-owned incremental state. Create a separate cache for each conversation.
-pub struct TextCache<B: Backend> {
+pub struct TextCache {
     model_id: u64,
     length: usize,
-    storage: CacheStorage<B>,
+    storage: CacheStorage,
 }
-impl<B: Backend> TextCache<B> {
+impl TextCache {
     pub fn len(&self) -> usize {
         self.length
     }
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
-    fn clear_states(states: &mut [LayerState<B>]) {
+    fn clear_states(states: &mut [LayerState]) {
         for layer in states {
             match layer {
                 LayerState::Conv(history) => *history = None,
@@ -161,27 +153,27 @@ impl<B: Backend> TextCache<B> {
     }
 }
 
-pub(crate) struct ShortConv<B: Backend> {
-    input: Linear<B>,
-    output: Linear<B>,
-    weight: Tensor<B, 3>,
-    bias: Option<Tensor<B, 1>>,
+pub(crate) struct ShortConv {
+    input: Linear,
+    output: Linear,
+    weight: Tensor<3>,
+    bias: Option<Tensor<1>>,
     width: usize,
     kernel: usize,
-    lora: Option<ConvLoRA<B>>,
+    lora: Option<ConvLoRA>,
 }
 
-struct ConvLoRA<B: Backend> {
-    a: Linear<B>,
-    b: Linear<B>,
+struct ConvLoRA {
+    a: Linear,
+    b: Linear,
 }
-impl<B: Backend> ShortConv<B> {
+impl ShortConv {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         prefix: &str,
         c: &TextConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Self::load_parts(
             w,
@@ -194,13 +186,13 @@ impl<B: Backend> ShortConv<B> {
         )
     }
     pub(crate) fn load_parts(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         prefix: &str,
         width: usize,
         kernel: usize,
         bias: bool,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             input: Linear::load(
@@ -224,21 +216,17 @@ impl<B: Backend> ShortConv<B> {
             lora: None,
         })
     }
-    pub(crate) fn forward(
-        &self,
-        x: Tensor<B, 3>,
-        state: &mut Option<Tensor<B, 3>>,
-    ) -> Tensor<B, 3> {
+    pub(crate) fn forward(&self, x: Tensor<3>, state: &mut Option<Tensor<3>>) -> Tensor<3> {
         self.forward_with_lora(x, state, None, None, None)
     }
     fn forward_with_lora(
         &self,
-        x: Tensor<B, 3>,
-        state: &mut Option<Tensor<B, 3>>,
-        loop_lora: Option<&LayerLoopLoRA<B>>,
+        x: Tensor<3>,
+        state: &mut Option<Tensor<3>>,
+        loop_lora: Option<&LayerLoopLoRA>,
         pass_ctx: Option<(usize, usize)>,
-        merged_override: Option<(&Linear<B>, &Linear<B>)>,
-    ) -> Tensor<B, 3> {
+        merged_override: Option<(&Linear, &Linear)>,
+    ) -> Tensor<3> {
         let n = x.dims()[1];
         let h = self.width;
         let projected = if let Some((in_m, _)) = merged_override {
@@ -273,7 +261,7 @@ impl<B: Backend> ShortConv<B> {
                 None
             };
             #[cfg(not(any(feature = "wgpu", feature = "metal")))]
-            let fused_out: Option<Tensor<B, 3>> = None;
+            let fused_out: Option<Tensor<3>> = None;
 
             if let Some(out) = fused_out {
                 out
@@ -322,30 +310,30 @@ impl<B: Backend> ShortConv<B> {
     }
 }
 
-struct Attention<B: Backend> {
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    gate: Linear<B>,
-    qkv_gate: Linear<B>,
-    q_norm: RmsNorm<B>,
-    k_norm: RmsNorm<B>,
+struct Attention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    gate: Linear,
+    qkv_gate: Linear,
+    q_norm: RmsNorm,
+    k_norm: RmsNorm,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
     frequencies: Vec<f64>,
-    rope_cos: Tensor<B, 2>,
-    rope_sin: Tensor<B, 2>,
+    rope_cos: Tensor<2>,
+    rope_sin: Tensor<2>,
     window: Option<usize>,
 }
-pub(crate) fn norm<B: Backend>(
-    w: &impl WeightSource<B>,
+pub(crate) fn norm(
+    w: &impl WeightSource,
     name: &str,
     size: usize,
     eps: f64,
-    d: &B::Device,
-) -> Result<RmsNorm<B>> {
+    d: &Device,
+) -> Result<RmsNorm> {
     Ok(RmsNorm(Norm::load(
         w,
         name,
@@ -356,14 +344,14 @@ pub(crate) fn norm<B: Backend>(
         d,
     )?))
 }
-impl<B: Backend> Attention<B> {
+impl Attention {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         prefix: &str,
         c: &TextConfig,
         kind: &str,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let h = c.hidden_size;
         let q_width = c.num_attention_heads * c.head_dim;
@@ -415,12 +403,7 @@ impl<B: Backend> Attention<B> {
             window: (kind == "sliding_attention").then_some(c.sliding_window),
         })
     }
-    fn rope_slice(
-        &self,
-        position: usize,
-        n: usize,
-        device: &B::Device,
-    ) -> (Tensor<B, 2>, Tensor<B, 2>) {
+    fn rope_slice(&self, position: usize, n: usize, device: &Device) -> (Tensor<2>, Tensor<2>) {
         if position + n <= self.rope_cos.dims()[0] {
             (
                 self.rope_cos
@@ -441,11 +424,11 @@ impl<B: Backend> Attention<B> {
     }
     fn apply_rope_bnhd(
         &self,
-        t_bnhd: Tensor<B, 4>,
-        cos2: &Tensor<B, 2>,
-        sin2: &Tensor<B, 2>,
+        t_bnhd: Tensor<4>,
+        cos2: &Tensor<2>,
+        sin2: &Tensor<2>,
         output_dtype: FloatDType,
-    ) -> Tensor<B, 4> {
+    ) -> Tensor<4> {
         #[cfg(any(feature = "wgpu", feature = "metal"))]
         if let Some(rotated) = crate::metal_ops::try_rope_bnhd_f16(&t_bnhd, cos2, sin2) {
             return rotated.swap_dims(1, 2);
@@ -464,14 +447,14 @@ impl<B: Backend> Attention<B> {
     #[allow(clippy::too_many_arguments)]
     fn forward_with_lora(
         &self,
-        x: Tensor<B, 3>,
-        state: &mut LayerState<B>,
+        x: Tensor<3>,
+        state: &mut LayerState,
         position: usize,
         causal: bool,
-        loop_lora: Option<&LayerLoopLoRA<B>>,
+        loop_lora: Option<&LayerLoopLoRA>,
         pass_ctx: Option<(usize, usize)>,
-        merged_override: Option<(&Linear<B>, &Linear<B>)>,
-    ) -> Tensor<B, 3> {
+        merged_override: Option<(&Linear, &Linear)>,
+    ) -> Tensor<3> {
         let [b, n, _] = x.dims();
         let (heads, kv, dim) = (self.heads, self.kv_heads, self.head_dim);
         let q_w = heads * dim;
@@ -581,39 +564,39 @@ impl<B: Backend> Attention<B> {
     }
 }
 
-struct MergedLayerLinears<B: Backend> {
-    op_in: Linear<B>,
-    op_out: Linear<B>,
-    w1_w3: Linear<B>,
-    w2: Linear<B>,
+struct MergedLayerLinears {
+    op_in: Linear,
+    op_out: Linear,
+    w1_w3: Linear,
+    w2: Linear,
 }
 
-enum Operator<B: Backend> {
-    Conv(ShortConv<B>),
-    Attention(Attention<B>),
+enum Operator {
+    Conv(ShortConv),
+    Attention(Attention),
 }
-pub(crate) struct Layer<B: Backend> {
-    operator: Operator<B>,
-    operator_norm: RmsNorm<B>,
-    post_operator_norm: Option<RmsNorm<B>>,
-    ffn_norm: RmsNorm<B>,
-    post_ffn_norm: Option<RmsNorm<B>>,
-    w1: Linear<B>,
-    w2: Linear<B>,
-    w3: Linear<B>,
-    fused_w1_w3: Option<Linear<B>>,
+pub(crate) struct Layer {
+    operator: Operator,
+    operator_norm: RmsNorm,
+    post_operator_norm: Option<RmsNorm>,
+    ffn_norm: RmsNorm,
+    post_ffn_norm: Option<RmsNorm>,
+    w1: Linear,
+    w2: Linear,
+    w3: Linear,
+    fused_w1_w3: Option<Linear>,
 }
-struct MlpInCapture<B: Backend> {
+struct MlpInCapture {
     start: usize,
-    tensor: Option<Tensor<B, 3>>,
+    tensor: Option<Tensor<3>>,
 }
 
 /// Captured per-layer intermediate GPU tensors for `DepthDecoder` in-place BaseRSI fitting.
 /// Kept on device so callers can batch across frames/passes before a single readback.
-pub(crate) struct DepthLayerCapture<B: Backend> {
-    pub(crate) mlpin: Option<Tensor<B, 3>>,
-    pub(crate) output: Option<Tensor<B, 3>>,
-    pub(crate) neuron_abs_sum: Option<Tensor<B, 1>>,
+pub(crate) struct DepthLayerCapture {
+    pub(crate) mlpin: Option<Tensor<3>>,
+    pub(crate) output: Option<Tensor<3>>,
+    pub(crate) neuron_abs_sum: Option<Tensor<1>>,
 }
 
 /// Cached host FP32 copies of one `Layer`'s base SwiGLU weights so gamma line search avoids
@@ -628,13 +611,13 @@ pub struct SwiGluHostBase {
 }
 
 /// Reversible backup of a `Layer`'s three SwiGLU projection matrices (`w1`, `w2`, `w3`).
-pub struct SwiGluBackup<B: Backend> {
-    w1: Linear<B>,
-    w2: Linear<B>,
-    w3: Linear<B>,
+pub struct SwiGluBackup {
+    w1: Linear,
+    w2: Linear,
+    w3: Linear,
 }
 
-impl<B: Backend> Clone for SwiGluBackup<B> {
+impl Clone for SwiGluBackup {
     fn clone(&self) -> Self {
         Self {
             w1: Linear::from_parts(self.w1.weight().clone().transpose(), None),
@@ -644,8 +627,8 @@ impl<B: Backend> Clone for SwiGluBackup<B> {
     }
 }
 
-impl<B: Backend> Layer<B> {
-    pub(crate) fn snapshot_swiglu(&self) -> SwiGluBackup<B> {
+impl Layer {
+    pub(crate) fn snapshot_swiglu(&self) -> SwiGluBackup {
         SwiGluBackup {
             w1: Linear::from_parts(self.w1.weight().clone().transpose(), None),
             w2: Linear::from_parts(self.w2.weight().clone().transpose(), None),
@@ -653,7 +636,7 @@ impl<B: Backend> Layer<B> {
         }
     }
 
-    pub(crate) fn restore_swiglu(&mut self, backup: &SwiGluBackup<B>) {
+    pub(crate) fn restore_swiglu(&mut self, backup: &SwiGluBackup) {
         self.w1 = Linear::from_parts(backup.w1.weight().clone().transpose(), None);
         self.w2 = Linear::from_parts(backup.w2.weight().clone().transpose(), None);
         self.w3 = Linear::from_parts(backup.w3.weight().clone().transpose(), None);
@@ -665,7 +648,7 @@ impl<B: Backend> Layer<B> {
         let [inter, hidden] = w.dims();
         let data = w
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read w2 weights: {e}")))?;
         let mut norms = Vec::with_capacity(inter);
         for row in 0..inter {
@@ -689,7 +672,7 @@ impl<B: Backend> Layer<B> {
             .transpose()
             .cast(FloatDType::F32)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read ffn w1: {e}")))?;
         let w3 = self
             .w3
@@ -698,7 +681,7 @@ impl<B: Backend> Layer<B> {
             .transpose()
             .cast(FloatDType::F32)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read ffn w3: {e}")))?;
         let w2 = self
             .w2
@@ -707,7 +690,7 @@ impl<B: Backend> Layer<B> {
             .transpose()
             .cast(FloatDType::F32)
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read ffn w2: {e}")))?;
         Ok(SwiGluHostBase {
             hidden,
@@ -760,18 +743,15 @@ impl<B: Backend> Layer<B> {
             }
         }
         self.w1 = Linear::from_parts(
-            Tensor::<B, 2>::from_data(TensorData::new(w1_buf, [inter, hidden]), &device)
-                .cast(dtype),
+            Tensor::<2>::from_data(TensorData::new(w1_buf, [inter, hidden]), &device).cast(dtype),
             None,
         );
         self.w3 = Linear::from_parts(
-            Tensor::<B, 2>::from_data(TensorData::new(w3_buf, [inter, hidden]), &device)
-                .cast(dtype),
+            Tensor::<2>::from_data(TensorData::new(w3_buf, [inter, hidden]), &device).cast(dtype),
             None,
         );
         self.w2 = Linear::from_parts(
-            Tensor::<B, 2>::from_data(TensorData::new(w2_buf, [hidden, inter]), &device)
-                .cast(dtype),
+            Tensor::<2>::from_data(TensorData::new(w2_buf, [hidden, inter]), &device).cast(dtype),
             None,
         );
         Ok(())
@@ -790,14 +770,14 @@ impl<B: Backend> Layer<B> {
 
     pub(crate) fn forward_with_depth_trace(
         &self,
-        x: Tensor<B, 3>,
-        state: &mut LayerState<B>,
+        x: Tensor<3>,
+        state: &mut LayerState,
         position: usize,
         causal: bool,
         capture_io: bool,
         count_neurons: bool,
-        patch_delta: Option<Tensor<B, 3>>,
-    ) -> Result<(Tensor<B, 3>, Option<DepthLayerCapture<B>>)> {
+        patch_delta: Option<Tensor<3>>,
+    ) -> Result<(Tensor<3>, Option<DepthLayerCapture>)> {
         let dtype = tensor::dtype(&x);
         let normalized_op = self.operator_norm.forward(x.clone(), dtype);
         let y_op = match (&self.operator, state) {
@@ -861,12 +841,12 @@ impl<B: Backend> Layer<B> {
     }
 
     pub(crate) fn load_named(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         prefix: &str,
         c: &TextConfig,
         i: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let name = format!("{prefix}.layers.{i}");
         let h = c.hidden_size;
@@ -884,7 +864,7 @@ impl<B: Backend> Layer<B> {
                 d,
             )?)
         };
-        let sandwich = |suffix: &str| -> Result<Option<RmsNorm<B>>> {
+        let sandwich = |suffix: &str| -> Result<Option<RmsNorm>> {
             if c.use_sandwich_norm {
                 Ok(Some(norm(
                     w,
@@ -916,9 +896,9 @@ impl<B: Backend> Layer<B> {
     }
     fn build_merged_linears(
         &self,
-        lora: &LayerLoopLoRA<B>,
+        lora: &LayerLoopLoRA,
         pass_ctx: Option<(usize, usize)>,
-    ) -> MergedLayerLinears<B> {
+    ) -> MergedLayerLinears {
         let (op_in, op_out) = match &self.operator {
             Operator::Conv(conv) => (
                 merge_linear_with_lora(&conv.input, lora.conv_in.as_ref(), pass_ctx),
@@ -945,7 +925,7 @@ impl<B: Backend> Layer<B> {
             w2,
         }
     }
-    pub(crate) fn new_state(&self) -> LayerState<B> {
+    pub(crate) fn new_state(&self) -> LayerState {
         match &self.operator {
             Operator::Conv(_) => LayerState::Conv(None),
             Operator::Attention(attn) => {
@@ -959,26 +939,26 @@ impl<B: Backend> Layer<B> {
     }
     pub(crate) fn forward(
         &self,
-        x: Tensor<B, 3>,
-        state: &mut LayerState<B>,
+        x: Tensor<3>,
+        state: &mut LayerState,
         position: usize,
         causal: bool,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         self.forward_with_adapters(x, state, position, causal, None, None, None, None, None)
     }
     #[allow(clippy::too_many_arguments)]
     fn forward_with_adapters(
         &self,
-        x: Tensor<B, 3>,
-        state: &mut LayerState<B>,
+        x: Tensor<3>,
+        state: &mut LayerState,
         position: usize,
         causal: bool,
-        loop_lora: Option<&LayerLoopLoRA<B>>,
+        loop_lora: Option<&LayerLoopLoRA>,
         pass_ctx: Option<(usize, usize)>,
-        merged: Option<&MergedLayerLinears<B>>,
-        rekey: Option<(&LoadedReKeyBank<B>, usize)>,
-        capture_mlpin: Option<&mut MlpInCapture<B>>,
-    ) -> Tensor<B, 3> {
+        merged: Option<&MergedLayerLinears>,
+        rekey: Option<(&LoadedReKeyBank, usize)>,
+        capture_mlpin: Option<&mut MlpInCapture>,
+    ) -> Tensor<3> {
         let dtype = tensor::dtype(&x);
         let normalized = self.operator_norm.forward(x.clone(), dtype);
         let op_override = merged.map(|m| (&m.op_in, &m.op_out));
@@ -1096,20 +1076,20 @@ impl<B: Backend> Layer<B> {
 }
 
 /// The official text backbone, also used to accept projected media embeddings.
-pub struct TextModel<B: Backend> {
+pub struct TextModel {
     id: u64,
     config: TextConfig,
-    embeddings: Embedding<B>,
-    layers: Vec<Layer<B>>,
-    final_norm: RmsNorm<B>,
-    loop_adapter: Option<LoadedLoopAdapter<B>>,
-    merged_core_passes: Vec<Vec<MergedLayerLinears<B>>>,
-    merged_coda: Vec<Option<MergedLayerLinears<B>>>,
-    rekey_bank: Option<LoadedReKeyBank<B>>,
-    device: B::Device,
+    embeddings: Embedding,
+    layers: Vec<Layer>,
+    final_norm: RmsNorm,
+    loop_adapter: Option<LoadedLoopAdapter>,
+    merged_core_passes: Vec<Vec<MergedLayerLinears>>,
+    merged_coda: Vec<Option<MergedLayerLinears>>,
+    rekey_bank: Option<LoadedReKeyBank>,
+    device: Device,
 }
-impl<B: Backend> TextModel<B> {
-    pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
+impl TextModel {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self> {
         let config = Config::load(directory)?;
         let weights = Weights::open(directory)?;
         let mut model =
@@ -1127,10 +1107,10 @@ impl<B: Backend> TextModel<B> {
         Ok(model)
     }
     pub fn from_weights(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         config: TextConfig,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         // Validate even if the config was supplied by the caller.
         let checked = Config {
@@ -1170,7 +1150,7 @@ impl<B: Backend> TextModel<B> {
             device: device.clone(),
         })
     }
-    pub fn new_cache(&self) -> TextCache<B> {
+    pub fn new_cache(&self) -> TextCache {
         let storage = if let Some(adapter) = &self.loop_adapter {
             let cs = adapter.config.core_start;
             let ce = adapter.config.core_end;
@@ -1239,7 +1219,7 @@ impl<B: Backend> TextModel<B> {
             for p in 1..depth {
                 let p_idx = p - 1;
                 let rem_idx = depth - 1 - p;
-                let pass_merged: Vec<MergedLayerLinears<B>> = self.layers[cs..ce]
+                let pass_merged: Vec<MergedLayerLinears> = self.layers[cs..ce]
                     .iter()
                     .enumerate()
                     .map(|(idx, layer)| {
@@ -1260,7 +1240,7 @@ impl<B: Backend> TextModel<B> {
             .collect();
     }
     /// Attach an already-validated `LoadedLoopAdapter` and invalidate prior caches.
-    pub fn install_loop_adapter(&mut self, adapter: LoadedLoopAdapter<B>) -> Result<()> {
+    pub fn install_loop_adapter(&mut self, adapter: LoadedLoopAdapter) -> Result<()> {
         if self.has_any_conv_lora() {
             return Err(Error::Config(
                 "cannot install loop adapter while a speech ConvLoRA is active".into(),
@@ -1345,7 +1325,7 @@ impl<B: Backend> TextModel<B> {
         self.install_rekey_bank(bank)
     }
     /// Attach an already-validated device-resident `LoadedReKeyBank`.
-    pub fn install_rekey_bank(&mut self, bank: LoadedReKeyBank<B>) -> Result<()> {
+    pub fn install_rekey_bank(&mut self, bank: LoadedReKeyBank) -> Result<()> {
         if self.has_any_conv_lora() {
             return Err(Error::Config(
                 "cannot install rekey bank while a speech ConvLoRA is active".into(),
@@ -1379,7 +1359,7 @@ impl<B: Backend> TextModel<B> {
             self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
         }
     }
-    pub fn rekey_bank(&self) -> Option<&LoadedReKeyBank<B>> {
+    pub fn rekey_bank(&self) -> Option<&LoadedReKeyBank> {
         self.rekey_bank.as_ref()
     }
     /// Install explicitly supplied low-rank weights at a conversation boundary.
@@ -1413,8 +1393,8 @@ impl<B: Backend> TextModel<B> {
             ));
         };
         let device = conv.weight.device();
-        let left = Tensor::<B, 2>::from_data(TensorData::new(a.to_vec(), [rank, width]), &device);
-        let right = Tensor::<B, 2>::from_data(TensorData::new(b.to_vec(), [width, rank]), &device);
+        let left = Tensor::<2>::from_data(TensorData::new(a.to_vec(), [rank, width]), &device);
+        let right = Tensor::<2>::from_data(TensorData::new(b.to_vec(), [width, rank]), &device);
         self.install_conv_lora_tensors(layer, left, right)
     }
 
@@ -1426,8 +1406,8 @@ impl<B: Backend> TextModel<B> {
     pub fn install_conv_lora_tensors(
         &mut self,
         layer: usize,
-        left: Tensor<B, 2>,
-        right: Tensor<B, 2>,
+        left: Tensor<2>,
+        right: Tensor<2>,
     ) -> Result<()> {
         if self.loop_adapter.is_some() || self.rekey_bank.is_some() {
             return Err(Error::Config(
@@ -1465,7 +1445,7 @@ impl<B: Backend> TextModel<B> {
             let values = tensor
                 .clone()
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|error| Error::Inference(format!("LoRA tensor readback: {error}")))?;
             if values.iter().any(|value| !value.is_finite()) {
                 return Err(Error::Config("non-finite convolution LoRA tensor".into()));
@@ -1494,7 +1474,7 @@ impl<B: Backend> TextModel<B> {
         }
         Ok(())
     }
-    pub fn embed_tokens(&self, ids: &[u32]) -> Result<Tensor<B, 3>> {
+    pub fn embed_tokens(&self, ids: &[u32]) -> Result<Tensor<3>> {
         self.embeddings.forward(ids)
     }
     pub fn vocab_size(&self) -> usize {
@@ -1503,16 +1483,12 @@ impl<B: Backend> TextModel<B> {
     pub fn hidden_size(&self) -> usize {
         self.config.hidden_size
     }
-    pub fn forward(&self, ids: &[u32], cache: &mut TextCache<B>) -> Result<Tensor<B, 3>> {
+    pub fn forward(&self, ids: &[u32], cache: &mut TextCache) -> Result<Tensor<3>> {
         self.forward_embeddings(self.embed_tokens(ids)?, cache)
     }
     /// Predict each target using only the prompt and earlier target tokens.
     /// The prompt may already contain encoded audio or other media.
-    pub fn teacher_forced_logits(
-        &self,
-        prompt: Tensor<B, 3>,
-        targets: &[u32],
-    ) -> Result<Tensor<B, 3>> {
+    pub fn teacher_forced_logits(&self, prompt: Tensor<3>, targets: &[u32]) -> Result<Tensor<3>> {
         let [batch, length, width] = prompt.dims();
         if batch != 1
             || length == 0
@@ -1537,11 +1513,7 @@ impl<B: Backend> TextModel<B> {
         let hidden = hidden.slice([0..1, length - 1..length - 1 + targets.len(), 0..width]);
         Ok(self.logits(hidden))
     }
-    pub fn forward_embeddings(
-        &self,
-        mut x: Tensor<B, 3>,
-        cache: &mut TextCache<B>,
-    ) -> Result<Tensor<B, 3>> {
+    pub fn forward_embeddings(&self, mut x: Tensor<3>, cache: &mut TextCache) -> Result<Tensor<3>> {
         let [batch, n, width] = x.dims();
         if cache.model_id != self.id {
             return Err(Error::Inference(
@@ -1733,13 +1705,13 @@ impl<B: Backend> TextModel<B> {
     fn run_unrolled_step(
         &self,
         step: UnrolledStep,
-        x: Tensor<B, 3>,
-        anchor: Option<&Tensor<B, 3>>,
-        s_prev: Option<&Tensor<B, 3>>,
-        prev_layer_out: Option<&Tensor<B, 3>>,
+        x: Tensor<3>,
+        anchor: Option<&Tensor<3>>,
+        s_prev: Option<&Tensor<3>>,
+        prev_layer_out: Option<&Tensor<3>>,
         use_rekey: bool,
-        capture_mlpin: Option<&mut MlpInCapture<B>>,
-    ) -> Result<Tensor<B, 3>> {
+        capture_mlpin: Option<&mut MlpInCapture>,
+    ) -> Result<Tensor<3>> {
         let rk = if use_rekey {
             self.rekey_bank.as_ref().map(|b| (b, step.step_idx))
         } else {
@@ -1880,9 +1852,9 @@ impl<B: Backend> TextModel<B> {
     /// residual gaps `g_res = h_t[:, cut_t:] - h_hyb_out[:, cut_s:]` telescope across layers.
     pub fn capture_regap_pair(
         &self,
-        student_embeds: Tensor<B, 3>,
+        student_embeds: Tensor<3>,
         student_prompt_len: usize,
-        teacher_embeds: Tensor<B, 3>,
+        teacher_embeds: Tensor<3>,
         teacher_prompt_len: usize,
         tail_positions: usize,
         target_steps: &[usize],
@@ -1914,7 +1886,7 @@ impl<B: Backend> TextModel<B> {
             )));
         }
 
-        let hybridize = |hs: &Tensor<B, 3>, ht_t: &Tensor<B, 3>| -> Tensor<B, 3> {
+        let hybridize = |hs: &Tensor<3>, ht_t: &Tensor<3>| -> Tensor<3> {
             if cut_s == 0 {
                 ht_t.clone().slice([0..1, cut_t..t_t, 0..h])
             } else {
@@ -1944,23 +1916,23 @@ impl<B: Backend> TextModel<B> {
         let mut h_t = teacher_embeds;
         let mut h_sum_res = check_exactness.then_some(student_embeds);
 
-        let mut anchor_s: Option<Tensor<B, 3>> = None;
-        let mut anchor_t: Option<Tensor<B, 3>> = None;
-        let mut anchor_res: Option<Tensor<B, 3>> = None;
-        let mut s_prev_s: Option<Tensor<B, 3>> = None;
-        let mut s_prev_t: Option<Tensor<B, 3>> = None;
-        let mut s_prev_res: Option<Tensor<B, 3>> = None;
-        let mut prev_s: Vec<Tensor<B, 3>> = Vec::new();
-        let mut prev_t: Vec<Tensor<B, 3>> = Vec::new();
-        let mut prev_res: Vec<Tensor<B, 3>> = Vec::new();
-        let mut curr_s: Vec<Tensor<B, 3>> = Vec::new();
-        let mut curr_t: Vec<Tensor<B, 3>> = Vec::new();
-        let mut curr_res: Vec<Tensor<B, 3>> = Vec::new();
+        let mut anchor_s: Option<Tensor<3>> = None;
+        let mut anchor_t: Option<Tensor<3>> = None;
+        let mut anchor_res: Option<Tensor<3>> = None;
+        let mut s_prev_s: Option<Tensor<3>> = None;
+        let mut s_prev_t: Option<Tensor<3>> = None;
+        let mut s_prev_res: Option<Tensor<3>> = None;
+        let mut prev_s: Vec<Tensor<3>> = Vec::new();
+        let mut prev_t: Vec<Tensor<3>> = Vec::new();
+        let mut prev_res: Vec<Tensor<3>> = Vec::new();
+        let mut curr_s: Vec<Tensor<3>> = Vec::new();
+        let mut curr_t: Vec<Tensor<3>> = Vec::new();
+        let mut curr_res: Vec<Tensor<3>> = Vec::new();
         let mut last_pass: i32 = -1;
 
         let mut captured_steps: Vec<usize> = Vec::new();
-        let mut mlpin_tensors: Vec<Tensor<B, 3>> = Vec::new();
-        let mut gap_tensors: Vec<Tensor<B, 3>> = Vec::new();
+        let mut mlpin_tensors: Vec<Tensor<3>> = Vec::new();
+        let mut gap_tensors: Vec<Tensor<3>> = Vec::new();
 
         for st in steps {
             if st.stage == UnrolledStage::Core && (st.pass_idx as i32) != last_pass {
@@ -2118,11 +2090,11 @@ impl<B: Backend> TextModel<B> {
             let chunk_elems = stream_len * h;
             let all_mlpin = Tensor::cat(mlpin_tensors, 0)
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("read batched mlpin tensors: {e}")))?;
             let all_gaps = Tensor::cat(gap_tensors, 0)
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("read batched gap tensors: {e}")))?;
             for (i, &sid) in captured_steps.iter().enumerate() {
                 let off = i * chunk_elems;
@@ -2137,7 +2109,7 @@ impl<B: Backend> TextModel<B> {
             .abs()
             .max()
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read exactness diff: {e}")))?;
             diff.into_iter().next()
         } else {
@@ -2157,7 +2129,7 @@ impl<B: Backend> TextModel<B> {
     /// on the frozen base graph (`use_rekey = false`).
     pub fn capture_route_inputs(
         &self,
-        embeds: Tensor<B, 3>,
+        embeds: Tensor<3>,
         prompt_len: usize,
         tail_positions: usize,
         is_routed: bool,
@@ -2190,13 +2162,13 @@ impl<B: Backend> TextModel<B> {
             .map_or(0, |a| a.config.core_start);
 
         let mut x = embeds;
-        let mut anchor: Option<Tensor<B, 3>> = None;
-        let mut s_prev: Option<Tensor<B, 3>> = None;
-        let mut prev_outs: Vec<Tensor<B, 3>> = Vec::new();
-        let mut curr_outs: Vec<Tensor<B, 3>> = Vec::new();
+        let mut anchor: Option<Tensor<3>> = None;
+        let mut s_prev: Option<Tensor<3>> = None;
+        let mut prev_outs: Vec<Tensor<3>> = Vec::new();
+        let mut curr_outs: Vec<Tensor<3>> = Vec::new();
         let mut last_pass: i32 = -1;
         let mut captured_steps: Vec<usize> = Vec::new();
-        let mut mlpin_tensors: Vec<Tensor<B, 3>> = Vec::new();
+        let mut mlpin_tensors: Vec<Tensor<3>> = Vec::new();
 
         for st in steps {
             if st.stage == UnrolledStage::Core && (st.pass_idx as i32) != last_pass {
@@ -2245,7 +2217,7 @@ impl<B: Backend> TextModel<B> {
             let chunk_elems = total * h;
             let all_mlpin = Tensor::cat(mlpin_tensors, 0)
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("read batched route mlpin: {e}")))?;
             for (i, &sid) in captured_steps.iter().enumerate() {
                 let off = i * chunk_elems;
@@ -2263,9 +2235,9 @@ impl<B: Backend> TextModel<B> {
     /// directly on the active GPU/CPU device (avoiding multi-MB vocab downloads for KL line search).
     pub fn forward_embeddings_logp_tensor(
         &self,
-        embeds: Tensor<B, 3>,
+        embeds: Tensor<3>,
         start_pos: usize,
-    ) -> Result<Tensor<B, 2>> {
+    ) -> Result<Tensor<2>> {
         let [b, total, width] = embeds.dims();
         if b != 1 || start_pos >= total || width != self.config.hidden_size {
             return Err(Error::Inference("invalid logp slice bounds".into()));
@@ -2281,18 +2253,18 @@ impl<B: Backend> TextModel<B> {
     /// for positions `start_pos..total_len` (used for held-out KL line search).
     pub fn forward_embeddings_logp(
         &self,
-        embeds: Tensor<B, 3>,
+        embeds: Tensor<3>,
         start_pos: usize,
     ) -> Result<(Vec<f32>, usize, usize)> {
         let lp_t = self.forward_embeddings_logp_tensor(embeds, start_pos)?;
         let [count, vocab] = lp_t.dims();
         let lp = lp_t
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|e| Error::Inference(format!("read logp: {e}")))?;
         Ok((lp, count, vocab))
     }
-    pub fn logits(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn logits(&self, hidden: Tensor<3>) -> Tensor<3> {
         let [batch, n, width] = hidden.dims();
         let h2 = hidden.reshape([batch * n, width]);
         #[cfg(any(feature = "wgpu", feature = "metal"))]
@@ -2321,10 +2293,7 @@ impl<B: Backend> TextModel<B> {
 
 /// Compute mean KL(teacher || student) directly on GPU from two `[rows, vocab]` FP32 log-prob
 /// tensors, reading back only a single scalar float instead of transferring full-vocab arrays.
-pub fn mean_kl_logp_tensors<B: Backend>(
-    teacher_logp: &Tensor<B, 2>,
-    student_logp: &Tensor<B, 2>,
-) -> Result<f64> {
+pub fn mean_kl_logp_tensors(teacher_logp: &Tensor<2>, student_logp: &Tensor<2>) -> Result<f64> {
     let [rt, vt] = teacher_logp.dims();
     let [rs, vs] = student_logp.dims();
     let r = rt.min(rs);
@@ -2338,7 +2307,7 @@ pub fn mean_kl_logp_tensors<B: Backend>(
     let val = kl
         .into_data()
         .convert::<f32>()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|e| Error::Inference(format!("read gpu kl scalar: {e}")))?[0];
     Ok(f64::from(val))
 }

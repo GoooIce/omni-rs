@@ -11,23 +11,30 @@ use crate::WgslCompiler;
 pub fn bindings(
     repr: &<WgslCompiler as Compiler>::Representation,
     args: &KernelArguments,
-) -> (Vec<Visibility>, Option<Visibility>, bool) {
-    let bindings = repr
+) -> (Vec<Visibility>, usize) {
+    let mut bindings = repr
         .buffers
         .iter()
-        .map(|it| {
-            if it.item.elem().is_atomic() {
-                Visibility::ReadWrite
+        .map(|vis| {
+            // When slices are shared, it needs to be read-write if ANY of the slices is read-write,
+            // and since we can't be sure, we'll assume everything is read-write.
+            if cubecl_server::memory_management::EXCLUSIVE_MEMORY_ONLY {
+                *vis
             } else {
-                it.visibility
+                Visibility::ReadWrite
             }
         })
         .collect::<Vec<_>>();
-    let meta = (!args.info.data.is_empty()).then_some(Visibility::Read);
-    (bindings, meta, false)
+    if !args.info.data.is_empty() {
+        bindings.push(Visibility::Read);
+    }
+    (bindings, 0)
 }
 
-pub async fn request_device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
+/// Request a WGSL device, returning device creation failures.
+pub async fn try_request_device(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), crate::WgpuInitError> {
     let limits = adapter.limits();
     adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -45,14 +52,9 @@ pub async fn request_device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Que
             experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         })
         .await
-        .map_err(|err| {
-            format!(
-                "Unable to request the device with the adapter {:?}, err {:?}",
-                adapter.get_info(),
-                err
-            )
+        .map_err(|err| crate::WgpuInitError::RequestDevice {
+            message: err.to_string(),
         })
-        .unwrap()
 }
 
 pub fn register_wgsl_features(
@@ -67,12 +69,13 @@ pub fn register_wgsl_features(
 }
 
 pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
-    use cubecl_core::ir::{AddressType, ElemType, FloatKind, IntKind, StorageType};
+    use cubecl_core::ir::{AddressType, ElemType, FloatKind, IntKind};
     use cubecl_ir::features::*;
 
     props.register_address_type(AddressType::U32);
 
     let supported_types = [
+        ElemType::Index,
         ElemType::UInt(UIntKind::U32),
         ElemType::Int(IntKind::I32),
         ElemType::Float(FloatKind::F32),
@@ -86,10 +89,18 @@ pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
         props.register_type_usage(ty, TypeUsage::all())
     }
 
+    // Converted through the software polyfill, packed four to a u32. Buffers of fp8 do work at
+    // any multiple of four lanes, but `TypeUsage` is per element type and cannot say "buffer,
+    // but never scalar", and a scalar fp8 has no WGSL type at all. Callers that want fp8 in
+    // memory bind it as `u32` words and reinterpret, which needs no buffer usage.
+    for ty in [FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0] {
+        props.register_type_usage(ElemType::Float(ty), TypeUsage::Conversion);
+    }
+
     for ty in supported_atomic_types {
         props.register_atomic_type_usage(
-            Type::new(StorageType::Atomic(ty)),
-            AtomicUsage::LoadStore | AtomicUsage::Add,
+            Type::atomic(ty),
+            AtomicUsage::LoadStore | AtomicUsage::Exchange | AtomicUsage::Add,
         );
     }
 
@@ -107,8 +118,8 @@ pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
     }
     if feats.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC) {
         props.register_atomic_type_usage(
-            Type::new(StorageType::Atomic(ElemType::Float(FloatKind::F32))),
-            AtomicUsage::LoadStore | AtomicUsage::Add,
+            Type::atomic(ElemType::Float(FloatKind::F32)),
+            AtomicUsage::LoadStore | AtomicUsage::Exchange | AtomicUsage::Add,
         );
     }
 }

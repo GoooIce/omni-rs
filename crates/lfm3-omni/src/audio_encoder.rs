@@ -1,6 +1,6 @@
 //! LFM3 Omni's convolutional audio encoder and language-space projector.
 use crate::text::{RmsNorm, ShortConv, norm};
-use burn::tensor::{Tensor, activation::silu, backend::Backend, module, ops::ConvOptions};
+use burn::tensor::{Device, Tensor, activation::silu, module, ops::ConvOptions};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{
@@ -104,16 +104,16 @@ impl AudioEncoderConfig {
     }
 }
 
-struct Conv2d<B: Backend> {
-    weight: Tensor<B, 4>,
-    bias: Tensor<B, 1>,
+struct Conv2d {
+    weight: Tensor<4>,
+    bias: Tensor<1>,
     stride: usize,
     padding: usize,
     groups: usize,
 }
-impl<B: Backend> Conv2d<B> {
+impl Conv2d {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
@@ -121,7 +121,7 @@ impl<B: Backend> Conv2d<B> {
         stride: usize,
         groups: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self {
             weight: w.tensor(
@@ -136,7 +136,7 @@ impl<B: Backend> Conv2d<B> {
             groups,
         })
     }
-    fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         module::conv2d(
             x,
             self.weight.clone(),
@@ -145,22 +145,17 @@ impl<B: Backend> Conv2d<B> {
         )
     }
 }
-struct Downsample<B: Backend> {
-    input: Conv2d<B>,
-    mid: Conv2d<B>,
-    mid_linear: Conv2d<B>,
-    end: Conv2d<B>,
-    end_linear: Conv2d<B>,
-    output_weight: Tensor<B, 3>,
-    output_bias: Tensor<B, 1>,
+struct Downsample {
+    input: Conv2d,
+    mid: Conv2d,
+    mid_linear: Conv2d,
+    end: Conv2d,
+    end_linear: Conv2d,
+    output_weight: Tensor<3>,
+    output_bias: Tensor<1>,
 }
-impl<B: Backend> Downsample<B> {
-    fn load(
-        w: &impl WeightSource<B>,
-        c: &EncoderConfig,
-        p: Precision,
-        d: &B::Device,
-    ) -> Result<Self> {
+impl Downsample {
+    fn load(w: &impl WeightSource, c: &EncoderConfig, p: Precision, d: &Device) -> Result<Self> {
         let n = c.conv_channels;
         let base = "model.audio_encoder.downsample";
         Ok(Self {
@@ -178,7 +173,7 @@ impl<B: Backend> Downsample<B> {
             output_bias: w.tensor(&format!("{base}.lin_out.bias"), [c.hidden_size], p, d)?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         let x = silu(self.input.forward(x.unsqueeze_dim(1)));
         let x = silu(self.mid_linear.forward(self.mid.forward(x)));
         let x = silu(self.end_linear.forward(self.end.forward(x)));
@@ -193,26 +188,26 @@ impl<B: Backend> Downsample<B> {
     }
 }
 
-struct Attention<B: Backend> {
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    q_norm: RmsNorm<B>,
-    k_norm: RmsNorm<B>,
+struct Attention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    q_norm: RmsNorm,
+    k_norm: RmsNorm,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
     frequencies: Vec<f64>,
     window: usize,
 }
-impl<B: Backend> Attention<B> {
+impl Attention {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         c: &EncoderConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let t = &c.text_config;
         let h = t.hidden_size;
@@ -238,7 +233,7 @@ impl<B: Backend> Attention<B> {
             window: c.sliding_window,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, cache: &mut KvCache<B>, position: usize) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, cache: &mut KvCache, position: usize) -> Tensor<3> {
         let n = x.dims()[1];
         let dtype = tensor::dtype(&x);
         let q = self
@@ -288,29 +283,29 @@ impl<B: Backend> Attention<B> {
         )
     }
 }
-enum Operator<B: Backend> {
-    Conv(ShortConv<B>),
-    Attention(Attention<B>),
+enum Operator {
+    Conv(ShortConv),
+    Attention(Attention),
 }
-enum LayerState<B: Backend> {
-    Conv(Option<Tensor<B, 3>>),
-    Attention(KvCache<B>),
+enum LayerState {
+    Conv(Option<Tensor<3>>),
+    Attention(KvCache),
 }
-struct Layer<B: Backend> {
-    op: Operator<B>,
-    op_norm: RmsNorm<B>,
-    ffn_norm: RmsNorm<B>,
-    w1: Linear<B>,
-    w2: Linear<B>,
-    w3: Linear<B>,
+struct Layer {
+    op: Operator,
+    op_norm: RmsNorm,
+    ffn_norm: RmsNorm,
+    w1: Linear,
+    w2: Linear,
+    w3: Linear,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         c: &EncoderConfig,
         i: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let t = &c.text_config;
         let h = t.hidden_size;
@@ -344,7 +339,7 @@ impl<B: Backend> Layer<B> {
             w3: Linear::load(w, &format!("{name}.feed_forward.w3"), h, m, false, p, d)?,
         })
     }
-    fn forward(&self, x: Tensor<B, 3>, state: &mut LayerState<B>, position: usize) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, state: &mut LayerState, position: usize) -> Tensor<3> {
         let dtype = tensor::dtype(&x);
         let normalized = self.op_norm.forward(x.clone(), dtype);
         let y = match (&self.op, state) {
@@ -363,39 +358,39 @@ impl<B: Backend> Layer<B> {
 }
 
 /// Encodes one unpadded log-mel clip into language-model-width embeddings.
-pub struct AudioEncoder<B: Backend> {
+pub struct AudioEncoder {
     id: u64,
     config: AudioEncoderConfig,
     precision: Precision,
-    downsample: Downsample<B>,
-    layers: Vec<Layer<B>>,
-    final_norm: RmsNorm<B>,
-    projector_norm: Norm<B>,
-    projector_1: Linear<B>,
-    projector_2: Linear<B>,
+    downsample: Downsample,
+    layers: Vec<Layer>,
+    final_norm: RmsNorm,
+    projector_norm: Norm,
+    projector_1: Linear,
+    projector_2: Linear,
 }
 
 /// Request-owned incremental audio encoder state.
-pub struct AudioEncoderStream<B: Backend> {
+pub struct AudioEncoderStream {
     model_id: u64,
-    pending: Option<Tensor<B, 3>>,
+    pending: Option<Tensor<3>>,
     offset: usize,
     num_frames: usize,
     num_tokens: usize,
-    layers: Vec<LayerState<B>>,
+    layers: Vec<LayerState>,
     finished: bool,
 }
-impl<B: Backend> AudioEncoder<B> {
-    pub fn load(directory: &Path, precision: Precision, device: &B::Device) -> Result<Self> {
+impl AudioEncoder {
+    pub fn load(directory: &Path, precision: Precision, device: &Device) -> Result<Self> {
         let config = AudioEncoderConfig::load(directory)?;
         let weights = Weights::open(directory)?;
         Self::from_weights(&weights, config, precision, device)
     }
     pub fn from_weights(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         config: AudioEncoderConfig,
         precision: Precision,
-        device: &B::Device,
+        device: &Device,
     ) -> Result<Self> {
         config.validate()?;
         let c = &config.audio_encoder_config;
@@ -451,7 +446,7 @@ impl<B: Backend> AudioEncoder<B> {
             projector_2,
         })
     }
-    pub fn new_stream(&self) -> AudioEncoderStream<B> {
+    pub fn new_stream(&self) -> AudioEncoderStream {
         let layers = self
             .layers
             .iter()
@@ -470,7 +465,7 @@ impl<B: Backend> AudioEncoder<B> {
             finished: false,
         }
     }
-    pub fn encode(&self, features: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+    pub fn encode(&self, features: Tensor<3>) -> Result<Tensor<3>> {
         let [batch, bins, frames] = features.dims();
         if batch != 1 || bins != self.config.audio_encoder_config.num_mel_bins || frames == 0 {
             return Err(Error::Audio("invalid audio feature shape".into()));
@@ -482,10 +477,10 @@ impl<B: Backend> AudioEncoder<B> {
     /// Emit complete encoded tokens; finalization flushes an incomplete group.
     pub fn encode_stream(
         &self,
-        features: Option<Tensor<B, 3>>,
-        stream: &mut AudioEncoderStream<B>,
+        features: Option<Tensor<3>>,
+        stream: &mut AudioEncoderStream,
         is_final: bool,
-    ) -> Result<Option<Tensor<B, 3>>> {
+    ) -> Result<Option<Tensor<3>>> {
         if stream.model_id != self.id {
             return Err(Error::Inference(
                 "audio stream belongs to a different encoder".into(),
@@ -554,7 +549,7 @@ impl<B: Backend> AudioEncoder<B> {
         stream.finished = is_final;
         Ok(result)
     }
-    fn project(&self, mut x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn project(&self, mut x: Tensor<3>) -> Tensor<3> {
         let dtype = tensor::dtype(&x);
         x = self.final_norm.forward(x, dtype);
         x = self.projector_norm.forward(x, dtype);

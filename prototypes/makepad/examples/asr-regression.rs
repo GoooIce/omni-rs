@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let corpus: Corpus = serde_json::from_slice(&std::fs::read(manifest)?)?;
     gpu::initialize();
     let device = gpu::device();
-    let model = Arc::new(Model::<gpu::Backend>::from_directory(
+    let model = Arc::new(Model::from_directory(
         &directory,
         gpu::default_precision(),
         &device,

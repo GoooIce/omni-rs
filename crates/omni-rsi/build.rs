@@ -302,7 +302,7 @@ pub fn known_cpu_graph(repo: &Path) -> Result<bool, String> {
             "ae43f28673449477f9e34cde9e9f3289ce55b4a352ea059aa357649d9b872701",
         ),
         (
-            "vendor/cubecl-common/Cargo.toml",
+            "vendor/cubecl-environment/Cargo.toml",
             "68c03a500f4eafe809cf3b1beb5a6d348d510bb082bc8ab1c7c6fc316b688150",
         ),
         (
@@ -339,7 +339,6 @@ pub fn backend_roots(repo: &Path, manifest: &Path) -> Result<(Vec<PathBuf>, Vec<
     };
     let known_cpu_graph = known_cpu_graph(repo)?;
     let gpu_only = [
-        "burn-cubecl",
         "burn-fusion",
         "burn-router",
         "cubecl-cpp",

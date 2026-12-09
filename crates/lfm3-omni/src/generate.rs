@@ -1,6 +1,6 @@
 //! Incremental greedy text generation over a request-owned conversation cache.
 use crate::{TextCache, TextModel};
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::Tensor;
 use omni_r2t2::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,10 +22,10 @@ pub struct GenerationResult {
 
 /// Delivers every token to `on_token` as it is committed. Returning false or
 /// setting `cancelled` stops with already-delivered tokens and cache preserved.
-pub fn generate_greedy<B: Backend>(
-    model: &TextModel<B>,
-    prompt: Tensor<B, 3>,
-    cache: &mut TextCache<B>,
+pub fn generate_greedy(
+    model: &TextModel,
+    prompt: Tensor<3>,
+    cache: &mut TextCache,
     options: &GenerationOptions,
     cancelled: &AtomicBool,
     mut on_token: impl FnMut(u32) -> bool,
@@ -65,7 +65,7 @@ pub fn generate_greedy<B: Backend>(
             .argmax(1)
             .into_data()
             .convert::<i32>()
-            .to_vec::<i32>()
+            .try_to_vec::<i32>()
             .map_err(|e| Error::Inference(format!("read argmax: {e}")))?[0]
             as u32;
         let best = if !options.suppress_tokens.contains(&top_id) {
@@ -74,7 +74,7 @@ pub fn generate_greedy<B: Backend>(
             let logits = last_logits
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("read logits: {e}")))?;
             logits
                 .iter()

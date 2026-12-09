@@ -10,7 +10,7 @@ mod radix;
 mod tests;
 
 use crate::{Precision, Result, weights::WeightSource};
-use burn::tensor::{Bool, DType, FloatDType, Tensor, TensorData, backend::Backend, module};
+use burn::tensor::{Bool, DType, Device, FloatDType, Tensor, TensorData, module};
 pub use cache::KvCache;
 use std::cell::Cell;
 mod decode_cache;
@@ -73,7 +73,7 @@ pub fn decode_rows() -> bool {
     DECODE_QUERY_ATTENTION.with(|flag| flag.get()) || decode_row_gemv()
 }
 
-pub fn dtype<B: Backend, const D: usize>(x: &Tensor<B, D>) -> FloatDType {
+pub fn dtype<const D: usize>(x: &Tensor<D>) -> FloatDType {
     if x.dtype() == DType::F16 {
         FloatDType::F16
     } else {
@@ -88,11 +88,11 @@ pub enum GeluApproximation {
 }
 
 /// Evaluate in FP32; elementary erf operations avoid Metal's fused matmul/erf bug.
-pub fn gelu<B: Backend, const D: usize>(
-    x: Tensor<B, D>,
+pub fn gelu<const D: usize>(
+    x: Tensor<D>,
     approximation: GeluApproximation,
     output: FloatDType,
-) -> Tensor<B, D> {
+) -> Tensor<D> {
     let x = x.cast(FloatDType::F32);
     let activation = match approximation {
         GeluApproximation::Tanh => ((x.clone() + x.clone().powf_scalar(3.0) * 0.044715)
@@ -116,12 +116,8 @@ pub fn gelu<B: Backend, const D: usize>(
     (x * 0.5 * (activation + 1.0)).cast(output)
 }
 
-/// FP32 accumulation preserves the Burn 0.21 Metal matmul/residual/norm seam.
-pub fn residual<B: Backend, const D: usize>(
-    x: Tensor<B, D>,
-    y: Tensor<B, D>,
-    output: FloatDType,
-) -> Tensor<B, D> {
+/// FP32 accumulation preserves the Metal matmul/residual/norm seam.
+pub fn residual<const D: usize>(x: Tensor<D>, y: Tensor<D>, output: FloatDType) -> Tensor<D> {
     (x.cast(FloatDType::F32) + y.cast(FloatDType::F32)).cast(output)
 }
 
@@ -131,7 +127,7 @@ pub enum Fp16Range {
     AsrHeadroom,
     Finite,
 }
-pub fn clamp_f16<B: Backend, const D: usize>(x: Tensor<B, D>, range: Fp16Range) -> Tensor<B, D> {
+pub fn clamp_f16<const D: usize>(x: Tensor<D>, range: Fp16Range) -> Tensor<D> {
     let limit = match range {
         Fp16Range::AsrHeadroom => 64504.0,
         Fp16Range::Finite => 65504.0,
@@ -139,26 +135,26 @@ pub fn clamp_f16<B: Backend, const D: usize>(x: Tensor<B, D>, range: Fp16Range) 
     x.clamp(-limit, limit)
 }
 
-pub struct Linear<B: Backend> {
-    weight: Tensor<B, 2>,
-    bias: Option<Tensor<B, 1>>,
+pub struct Linear {
+    weight: Tensor<2>,
+    bias: Option<Tensor<1>>,
 }
-impl<B: Backend> Linear<B> {
+impl Linear {
     /// Checkpoint weights use [output, input]; the executable view is [input, output].
-    pub fn from_parts(weight: Tensor<B, 2>, bias: Option<Tensor<B, 1>>) -> Self {
+    pub fn from_parts(weight: Tensor<2>, bias: Option<Tensor<1>>) -> Self {
         Self {
             weight: weight.transpose(),
             bias,
         }
     }
     pub fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         input: usize,
         output: usize,
         bias: bool,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Ok(Self::from_parts(
             w.tensor(&format!("{name}.weight"), [output, input], p, d)?,
@@ -173,18 +169,18 @@ impl<B: Backend> Linear<B> {
     /// Shape is `[input, output]` — the transposed executable view, not the
     /// checkpoint's `[output, input]`; kernels indexing checkpoint-style rows
     /// must transpose (see docs/cube-dsl-pitfalls.md).
-    pub fn weight(&self) -> &Tensor<B, 2> {
+    pub fn weight(&self) -> &Tensor<2> {
         &self.weight
     }
     pub fn has_bias(&self) -> bool {
         self.bias.is_some()
     }
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         module::linear(x, self.weight.clone(), self.bias.clone())
     }
 
     /// `[1, seq, hidden]` projection. Under [`DecodeRowGemv`], each token is a decode matmul.
-    pub fn forward_sequence(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn forward_sequence(&self, x: Tensor<3>) -> Tensor<3> {
         let seq = x.dims()[1];
         if seq <= 1 || !decode_row_gemv() {
             return self.forward(x);
@@ -198,7 +194,7 @@ impl<B: Backend> Linear<B> {
     }
 
     /// `[rows, hidden]` projection. Under [`DecodeRowGemv`], each row is a decode matmul.
-    pub fn forward_rows(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+    pub fn forward_rows(&self, x: Tensor<2>) -> Tensor<2> {
         let rows_n = x.dims()[0];
         if rows_n <= 1 || !decode_row_gemv() {
             return self.forward(x);
@@ -229,12 +225,7 @@ pub struct AttentionOptions {
 }
 
 /// Grouped-query expansion and offset/window masking shared by every model.
-pub fn attention<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    options: AttentionOptions,
-) -> Tensor<B, 4> {
+pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, options: AttentionOptions) -> Tensor<4> {
     let [b, heads, q_len, width] = q.dims();
     let [kb, kv_heads, k_len, kw] = k.dims();
     assert!(
@@ -243,7 +234,7 @@ pub fn attention<B: Backend>(
     );
     assert_eq!((kb, kw), (b, width));
     assert_eq!(k.dims(), v.dims());
-    let repeat = |x: Tensor<B, 4>| {
+    let repeat = |x: Tensor<4>| {
         if heads == kv_heads {
             x
         } else {
@@ -277,7 +268,7 @@ pub fn attention<B: Backend>(
                 })
             })
             .collect();
-        Some(Tensor::<B, 4, Bool>::from_data(
+        Some(Tensor::<4, Bool>::from_data(
             TensorData::new(values, [1, 1, q_len, k_len]),
             &q.device(),
         ))
@@ -300,12 +291,7 @@ pub enum RotaryLayout {
 }
 
 /// Interleaved image rotary arithmetic stays in FP32; split-half follows activations.
-pub fn rope<B: Backend>(
-    x: Tensor<B, 4>,
-    cos: &Tensor<B, 4>,
-    sin: &Tensor<B, 4>,
-    layout: RotaryLayout,
-) -> Tensor<B, 4> {
+pub fn rope(x: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>, layout: RotaryLayout) -> Tensor<4> {
     let output = dtype(&x);
     let x = if matches!(layout, RotaryLayout::Interleaved) {
         x.cast(FloatDType::F32)
@@ -332,13 +318,13 @@ pub fn rope<B: Backend>(
 
 /// One-dimensional positions with split-half frequencies. Model-specific scaling
 /// and multimodal position assignment are resolved before entering this module.
-pub fn rope_tables<B: Backend>(
+pub fn rope_tables(
     frequencies: &[f64],
     offset: usize,
     count: usize,
     output: FloatDType,
-    device: &B::Device,
-) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    device: &Device,
+) -> (Tensor<4>, Tensor<4>) {
     let width = frequencies.len() * 2;
     let mut cosine = Vec::with_capacity(count * width);
     let mut sine = Vec::with_capacity(count * width);
@@ -350,8 +336,7 @@ pub fn rope_tables<B: Backend>(
         }
     }
     (
-        Tensor::<B, 4>::from_data(TensorData::new(cosine, [1, 1, count, width]), device)
-            .cast(output),
-        Tensor::<B, 4>::from_data(TensorData::new(sine, [1, 1, count, width]), device).cast(output),
+        Tensor::<4>::from_data(TensorData::new(cosine, [1, 1, count, width]), device).cast(output),
+        Tensor::<4>::from_data(TensorData::new(sine, [1, 1, count, width]), device).cast(output),
     )
 }

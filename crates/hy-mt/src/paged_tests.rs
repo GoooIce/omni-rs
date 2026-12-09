@@ -2,14 +2,13 @@ use crate::{
     paged::{self, Batch},
     pages::{CopyPage, PAGE_SIZE},
 };
-use burn::tensor::{FloatDType, Tensor, TensorData, backend::Backend, f16};
+use burn::tensor::{Device, FloatDType, Tensor, TensorData, f16};
 use std::sync::Arc;
 
 fn value(index: usize) -> f32 {
     ((index * 73 % 997) as f32 / 997.0 - 0.5) * 1.4
 }
-fn verify<B: Backend>(dim: usize, dtype: FloatDType, split_offset: usize) {
-    let device = Default::default();
+fn verify(device: &Device, dim: usize, dtype: FloatDType, split_offset: usize) {
     let long_pages = (split_offset + 2).div_ceil(PAGE_SIZE);
     let (pages, heads, kv_heads) = (long_pages + 40, 4, 2);
     let destination = long_pages + 30;
@@ -96,25 +95,25 @@ fn verify<B: Backend>(dim: usize, dtype: FloatDType, split_offset: usize) {
             }
         }
     }
-    let atlas = Tensor::<B, 5>::from_data(
+    let atlas = Tensor::<5>::from_data(
         TensorData::new(original, [pages, 2, 16, kv_heads, dim]),
-        &device,
+        device,
     )
     .cast(dtype);
-    let k = Tensor::<B, 3>::from_data(TensorData::new(kdata, [kv_heads, n, dim]), &device)
+    let k = Tensor::<3>::from_data(TensorData::new(kdata, [kv_heads, n, dim]), device)
         .cast(dtype)
         .swap_dims(0, 1);
-    let v = Tensor::<B, 3>::from_data(TensorData::new(vdata, [kv_heads, n, dim]), &device)
+    let v = Tensor::<3>::from_data(TensorData::new(vdata, [kv_heads, n, dim]), device)
         .cast(dtype)
         .swap_dims(0, 1);
-    let q = Tensor::<B, 3>::from_data(TensorData::new(qdata, [heads, n, dim]), &device)
+    let q = Tensor::<3>::from_data(TensorData::new(qdata, [heads, n, dim]), device)
         .cast(dtype)
         .swap_dims(0, 1);
     let atlas = paged::write(atlas, k, v, &batch);
     let actual = paged::attend(q, &atlas, &batch)
         .into_data()
         .convert::<f32>()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let error = actual
         .iter()
@@ -132,30 +131,34 @@ fn verify<B: Backend>(dim: usize, dtype: FloatDType, split_offset: usize) {
         "dim={dim}, {dtype:?}: {error}"
     );
     assert_eq!(
-        atlas.into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+        atlas
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap(),
         expected,
         "only designated KV slots may change"
     );
 }
 #[test]
 fn cpu_paged_attention_matches_scalar_oracle() {
-    verify::<burn::backend::NdArray>(8, FloatDType::F32, 257);
+    verify(&Device::flex(), 8, FloatDType::F32, 257);
 }
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn metal_paged_attention_handles_gqa_strides_tails_cow_and_split_context() {
-    crate::test_model::init_metal();
+    let device = crate::test_model::metal_device();
     for dim in [8, 64, 128] {
         for dtype in [FloatDType::F32, FloatDType::F16] {
-            verify::<burn::backend::wgpu::Metal>(dim, dtype, 257);
+            verify(&device, dim, dtype, 257);
         }
     }
 }
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn metal_paged_attention_handles_8192_token_contexts() {
-    crate::test_model::init_metal();
+    let device = crate::test_model::metal_device();
     for dtype in [FloatDType::F32, FloatDType::F16] {
-        verify::<burn::backend::wgpu::Metal>(128, dtype, 8190);
+        verify(&device, 128, dtype, 8190);
     }
 }

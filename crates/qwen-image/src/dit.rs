@@ -1,12 +1,12 @@
 //! Single-stream DiT with a causal, step-independent conditioning prefix.
 use crate::{Error, Precision, Progress, Result, check_cancel, config::DitConfig, ops::*};
-use burn::tensor::{Tensor, TensorData, activation::silu, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData, activation::silu};
 use omni_r2t2::weights::Weights;
 use omni_r2t2::{loading::CancellableWeights, weights::WeightSource};
 use std::{path::Path, sync::atomic::AtomicBool};
 
-pub struct ReferenceLatent<B: Backend> {
-    pub latents: Tensor<B, 3>,
+pub struct ReferenceLatent {
+    pub latents: Tensor<3>,
     pub height: usize,
     pub width: usize,
 }
@@ -92,11 +92,11 @@ fn positions_and_segments(
     Ok((positions, segments, prefix))
 }
 
-type LayerCache<B> = omni_r2t2::tensor::KvCache<B>;
-pub struct Cache<B: Backend> {
-    layers: Vec<Option<LayerCache<B>>>,
+type LayerCache = omni_r2t2::tensor::KvCache;
+pub struct Cache {
+    layers: Vec<Option<LayerCache>>,
 }
-impl<B: Backend> Cache<B> {
+impl Cache {
     pub fn new(layers: usize) -> Self {
         Self {
             layers: (0..layers).map(|_| None).collect(),
@@ -104,12 +104,12 @@ impl<B: Backend> Cache<B> {
     }
 }
 
-enum Proj<B: Backend> {
-    Dense(Linear<B>),
-    Int8(crate::convrot::Int8Linear<B>),
+enum Proj {
+    Dense(Linear),
+    Int8(crate::convrot::Int8Linear),
 }
-impl<B: Backend> Proj<B> {
-    fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+impl Proj {
+    fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         match self {
             Self::Dense(linear) => linear.forward(x),
             Self::Int8(linear) => linear.forward(x),
@@ -117,29 +117,29 @@ impl<B: Backend> Proj<B> {
     }
 }
 
-struct Block<B: Backend> {
-    q: Proj<B>,
-    k: Proj<B>,
-    v: Proj<B>,
-    out: Proj<B>,
-    q_norm: Norm<B>,
-    k_norm: Norm<B>,
-    gate: Proj<B>,
-    up: Proj<B>,
-    down: Proj<B>,
+struct Block {
+    q: Proj,
+    k: Proj,
+    v: Proj,
+    out: Proj,
+    q_norm: Norm,
+    k_norm: Norm,
+    gate: Proj,
+    up: Proj,
+    down: Proj,
 }
-impl<B: Backend> Block<B> {
+impl Block {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         convrot: Option<&crate::convrot::ConvRotFile>,
-        hadamard: Option<&Tensor<B, 2>>,
+        hadamard: Option<&Tensor<2>>,
         c: &DitConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let h = c.width();
-        let linear = |s: &str, i, o| -> Result<Proj<B>> {
+        let linear = |s: &str, i, o| -> Result<Proj> {
             let full = format!("{name}.{s}");
             if let Some(file) = convrot {
                 return Ok(Proj::Int8(file.linear(
@@ -185,13 +185,13 @@ impl<B: Backend> Block<B> {
     }
     fn cached_attention(
         &self,
-        qkv: [Tensor<B, 4>; 3],
+        qkv: [Tensor<4>; 3],
         prefix: usize,
         segments: &[Segment],
-        cache: &mut Option<LayerCache<B>>,
+        cache: &mut Option<LayerCache>,
         c: &DitConfig,
         decoding: bool,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let [q, k, v] = qkv;
         let [b, _, n, _] = q.dims();
         let h = c.width();
@@ -239,20 +239,19 @@ impl<B: Backend> Block<B> {
     }
     fn forward(
         &self,
-        x: Tensor<B, 3>,
-        modulation: &[Tensor<B, 3>; 4],
-        rope: &Rotary<B>,
+        x: Tensor<3>,
+        modulation: &[Tensor<3>; 4],
+        rope: &Rotary,
         prefix: usize,
         segments: &[Segment],
-        cache: &mut Option<LayerCache<B>>,
+        cache: &mut Option<LayerCache>,
         c: &DitConfig,
         p: Precision,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let [b, n, _] = x.dims();
         let decoding = cache.is_some();
         let y = layer_norm(x.clone(), c.eps, p) * (modulation[0].clone() + 1.0);
-        let reshape =
-            |y: Tensor<B, 3>| y.reshape([b, n, c.num_attention_heads, c.attention_head_dim]);
+        let reshape = |y: Tensor<3>| y.reshape([b, n, c.num_attention_heads, c.attention_head_dim]);
         let q = self
             .q_norm
             .forward(reshape(self.q.forward(y.clone())), p)
@@ -277,8 +276,8 @@ impl<B: Backend> Block<B> {
     }
     fn forward_many(
         &self,
-        frames: &mut [Prepared<B>],
-        histories: &mut [&mut Cache<B>],
+        frames: &mut [Prepared],
+        histories: &mut [&mut Cache],
         layer: usize,
         c: &DitConfig,
         p: Precision,
@@ -286,7 +285,7 @@ impl<B: Backend> Block<B> {
         let h = c.width();
         let n: usize = frames.iter().map(|f| f.x.dims()[1]).sum();
         let x = Tensor::cat(frames.iter().map(|f| f.x.clone()).collect(), 1);
-        let mods: [Tensor<B, 3>; 4] = std::array::from_fn(|i| {
+        let mods: [Tensor<3>; 4] = std::array::from_fn(|i| {
             Tensor::cat(
                 frames
                     .iter()
@@ -303,8 +302,7 @@ impl<B: Backend> Block<B> {
             )
         });
         let y = layer_norm(x.clone(), c.eps, p) * (mods[0].clone() + 1.0);
-        let reshape =
-            |y: Tensor<B, 3>| y.reshape([1, n, c.num_attention_heads, c.attention_head_dim]);
+        let reshape = |y: Tensor<3>| y.reshape([1, n, c.num_attention_heads, c.attention_head_dim]);
         let q = self
             .q_norm
             .forward(reshape(self.q.forward(y.clone())), p)
@@ -356,27 +354,27 @@ impl<B: Backend> Block<B> {
     }
 }
 
-pub struct Dit<B: Backend> {
+pub struct Dit {
     config: DitConfig,
-    text_norm: Norm<B>,
-    text_in: Linear<B>,
-    text_out: Linear<B>,
-    image_in: Linear<B>,
-    time_in: Linear<B>,
-    time_out: Linear<B>,
-    modulation: Linear<B>,
-    final_modulation: Linear<B>,
-    out: Linear<B>,
-    layers: Vec<Block<B>>,
+    text_norm: Norm,
+    text_in: Linear,
+    text_out: Linear,
+    image_in: Linear,
+    time_in: Linear,
+    time_out: Linear,
+    modulation: Linear,
+    final_modulation: Linear,
+    out: Linear,
+    layers: Vec<Block>,
     p: Precision,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Dit<B> {
+impl Dit {
     pub fn load(
         root: &Path,
         c: DitConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
     ) -> Result<Self> {
@@ -384,9 +382,7 @@ impl<B: Backend> Dit<B> {
         let weights = Weights::open_named(&root.join("transformer"), "diffusion_pytorch_model")?;
         let w = CancellableWeights::new(&weights, cancel, |_: &str| {});
         let convrot = crate::convrot::ConvRotFile::open(root)?;
-        let hadamard = convrot
-            .as_ref()
-            .map(|_| crate::convrot::hadamard_tensor::<B>(d));
+        let hadamard = convrot.as_ref().map(|_| crate::convrot::hadamard_tensor(d));
         let h = c.width();
         let linear = |s: &str, i, o| Linear::load(&w, s, i, o, false, p, d);
         let text_norm = Norm::load(
@@ -418,7 +414,7 @@ impl<B: Backend> Dit<B> {
                 p,
                 d,
             )?);
-            B::sync(d).map_err(|e| Error::Config(e.to_string()))?;
+            d.sync().map_err(|e| Error::Config(e.to_string()))?;
             progress(Progress {
                 stage: "load_dit",
                 current: i + 1,
@@ -442,7 +438,7 @@ impl<B: Backend> Dit<B> {
         })
     }
 
-    fn time_embedding(&self, sigma: f32) -> Tensor<B, 2> {
+    fn time_embedding(&self, sigma: f32) -> Tensor<2> {
         // Mirror the pipeline's timestep -> model dtype -> /1000 boundary.
         let t = if self.p == Precision::F16 {
             burn::tensor::f16::from_f32(
@@ -465,18 +461,18 @@ impl<B: Backend> Dit<B> {
                 }
             }
         }
-        let x = Tensor::<B, 2>::from_data(TensorData::new(values, [2, 256]), &self.device)
+        let x = Tensor::<2>::from_data(TensorData::new(values, [2, 256]), &self.device)
             .cast(self.p.dtype());
         self.time_out.forward(silu(self.time_in.forward(x)))
     }
 
     fn select_modulation(
         &self,
-        x: Tensor<B, 2>,
+        x: Tensor<2>,
         prefix: usize,
         target: usize,
         decoding: bool,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let width = x.dims()[1];
         let real = x.clone().slice([0..1, 0..width]).reshape([1, 1, width]);
         if decoding {
@@ -491,15 +487,15 @@ impl<B: Backend> Dit<B> {
 
     pub fn predict(
         &self,
-        latents: Tensor<B, 3>,
-        text: Tensor<B, 3>,
+        latents: Tensor<3>,
+        text: Tensor<3>,
         sigma: f32,
         height: usize,
         width: usize,
-        cache: &mut Cache<B>,
+        cache: &mut Cache,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         self.predict_with_images(
             latents,
             text,
@@ -516,17 +512,17 @@ impl<B: Backend> Dit<B> {
 
     pub fn predict_with_images(
         &self,
-        latents: Tensor<B, 3>,
-        text: Tensor<B, 3>,
-        references: &[ReferenceLatent<B>],
+        latents: Tensor<3>,
+        text: Tensor<3>,
+        references: &[ReferenceLatent],
         spans: &[crate::text::ImageSpan],
         sigma: f32,
         height: usize,
         width: usize,
-        cache: &mut Cache<B>,
+        cache: &mut Cache,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         let mut frame = self.prepare(&Prediction {
             latents,
             text,
@@ -551,7 +547,9 @@ impl<B: Backend> Dit<B> {
                 self.p,
             );
             if (i + 1) % 4 == 0 || i + 1 == self.layers.len() {
-                B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+                self.device
+                    .sync()
+                    .map_err(|e| Error::Config(e.to_string()))?;
                 progress(Progress {
                     stage: "denoise_layer",
                     current: i + 1,
@@ -561,7 +559,7 @@ impl<B: Backend> Dit<B> {
         }
         Ok(self.finish(frame))
     }
-    fn prepare(&self, item: &Prediction<'_, B>) -> Result<Prepared<B>> {
+    fn prepare(&self, item: &Prediction<'_>) -> Result<Prepared> {
         let latents = item.latents.clone();
         let text = item.text.clone();
         let (references, spans) = (item.references, item.spans);
@@ -622,7 +620,7 @@ impl<B: Backend> Dit<B> {
         );
         let temb = self.time_embedding(sigma);
         let modulation = self.modulation.forward(silu(temb.clone()));
-        let mods: [Tensor<B, 3>; 4] = std::array::from_fn(|i| {
+        let mods: [Tensor<3>; 4] = std::array::from_fn(|i| {
             self.select_modulation(
                 modulation.clone().slice([0..2, i * h..(i + 1) * h]),
                 prefix,
@@ -646,7 +644,7 @@ impl<B: Backend> Dit<B> {
             scale,
         })
     }
-    fn finish(&self, mut frame: Prepared<B>) -> Tensor<B, 3> {
+    fn finish(&self, mut frame: Prepared) -> Tensor<3> {
         if !frame.decoding {
             frame.x = frame.x.slice([
                 0..1,
@@ -659,9 +657,9 @@ impl<B: Backend> Dit<B> {
     }
     pub(crate) fn predict_many(
         &self,
-        items: &mut [Prediction<'_, B>],
+        items: &mut [Prediction<'_>],
         progress: &mut impl FnMut(Progress),
-    ) -> Result<Vec<Tensor<B, 3>>> {
+    ) -> Result<Vec<Tensor<3>>> {
         if items.len() == 1 {
             let item = &mut items[0];
             return self
@@ -696,7 +694,9 @@ impl<B: Backend> Dit<B> {
             let mut caches: Vec<_> = items.iter_mut().map(|item| &mut *item.cache).collect();
             layer.forward_many(&mut frames, &mut caches, i, &self.config, self.p);
             if (i + 1) % 4 == 0 || i + 1 == self.layers.len() {
-                B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+                self.device
+                    .sync()
+                    .map_err(|e| Error::Config(e.to_string()))?;
                 progress(Progress {
                     stage: "denoise_layer",
                     current: i + 1,
@@ -708,25 +708,25 @@ impl<B: Backend> Dit<B> {
     }
 }
 
-struct Prepared<B: Backend> {
-    x: Tensor<B, 3>,
-    mods: [Tensor<B, 3>; 4],
-    rope: Rotary<B>,
+struct Prepared {
+    x: Tensor<3>,
+    mods: [Tensor<3>; 4],
+    rope: Rotary,
     prefix: usize,
     segments: Vec<Segment>,
     decoding: bool,
     target: usize,
-    scale: Tensor<B, 3>,
+    scale: Tensor<3>,
 }
-pub(crate) struct Prediction<'a, B: Backend> {
-    pub latents: Tensor<B, 3>,
-    pub text: Tensor<B, 3>,
-    pub references: &'a [ReferenceLatent<B>],
+pub(crate) struct Prediction<'a> {
+    pub latents: Tensor<3>,
+    pub text: Tensor<3>,
+    pub references: &'a [ReferenceLatent],
     pub spans: &'a [crate::text::ImageSpan],
     pub sigma: f32,
     pub height: usize,
     pub width: usize,
-    pub cache: &'a mut Cache<B>,
+    pub cache: &'a mut Cache,
     pub cancel: &'a AtomicBool,
 }
 

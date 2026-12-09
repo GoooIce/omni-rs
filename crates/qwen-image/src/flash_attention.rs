@@ -3,10 +3,7 @@
 //! (also used by MLX). See ../THIRD_PARTY.md for source attribution and license.
 //! No MLX shader source or runtime is compiled or called.
 use burn::tensor::f16;
-use cubecl::{
-    ir::{CoopMma, Instruction, Matrix, MatrixIdent, MatrixLayout},
-    prelude::*,
-};
+use cubecl::prelude::*;
 
 /// A narrowly typed compiler intrinsic for a 16x32x16 M5 TensorOps instruction.
 /// Each SIMD lane owns 8 half A, 16 half B and 16 float accumulator elements.
@@ -14,26 +11,29 @@ use cubecl::{
 #[allow(unused_variables)]
 fn m5_mma(a: &Array<f16>, b: &Array<f16>, c: &mut Array<f32>, #[comptime] transpose_b: bool) {
     intrinsic!(|scope| {
-        scope.register(Instruction::new(
-            CoopMma::ExecuteManual {
-                matrix: Matrix {
-                    ident: MatrixIdent::B,
-                    m: 16,
-                    n: 32,
-                    k: 16,
-                    storage: f16::as_type(scope).storage_type(),
-                    layout: if transpose_b {
-                        MatrixLayout::ColMajor
-                    } else {
-                        MatrixLayout::RowMajor
-                    },
-                },
-                registers_a: *a.expand,
-                registers_b: *b.expand,
-                registers_c: *c.expand,
+        use cubecl::cmma::MatrixShape;
+        use cubecl::frontend::ReadValue;
+        use cubecl::ir::dialect::matrix::MmaManualOp;
+        let registers_d = c.__extract_list(scope);
+        let registers_a = a.read_value(scope);
+        let registers_b = b.read_value(scope);
+        let registers_c = c.read_value(scope);
+        let op = MmaManualOp::new(
+            scope.ctx_mut(),
+            registers_a,
+            registers_b,
+            registers_c,
+            registers_d,
+            MatrixShape {
+                m: 16,
+                n: 32,
+                k: 16,
             },
-            *c.expand,
-        ));
+        );
+        if transpose_b {
+            cubecl_cpp::metal::mma::set_transpose_b(scope.ctx_mut(), &op);
+        }
+        scope.register(&op);
     });
 }
 
@@ -112,9 +112,9 @@ pub(crate) fn flash_attention(
                 }
                 #[unroll]
                 for j in 0usize..4usize {
-                    a[r * 4 + j] = q4[j];
-                    b[r * 4 + j] = k0[j];
-                    b[8 + r * 4 + j] = k1[j];
+                    a[r * 4 + j] = q4.extract(j);
+                    b[r * 4 + j] = k0.extract(j);
+                    b[8 + r * 4 + j] = k1.extract(j);
                 }
             }
             m5_mma(&a, &b, &mut scores, true);
@@ -195,8 +195,8 @@ pub(crate) fn flash_attention(
                     #[unroll]
                     for j in 0usize..4usize {
                         a[r * 4 + j] = probabilities[t * 8 + r * 4 + j];
-                        b[r * 4 + j] = v0[j];
-                        b[r * 4 + j + 8] = v1[j];
+                        b[r * 4 + j] = v0.extract(j);
+                        b[r * 4 + j + 8] = v1.extract(j);
                     }
                 }
                 m5_mma(&a, &b, &mut c, false);

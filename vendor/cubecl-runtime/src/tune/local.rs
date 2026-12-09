@@ -1,5 +1,7 @@
 use super::{AutotuneKey, AutotuneOutput, TunableSet, TuneInputs, Tuner};
-use crate::{client::ComputeClient, runtime::Runtime, tune::TuneCacheResult};
+#[cfg(feature = "autotune-checks")]
+use crate::tune::AutotuneLoggerExt;
+use crate::{client::Client, tune::TuneCacheResult};
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use core::{
@@ -7,22 +9,28 @@ use core::{
     fmt::Display,
     hash::Hash,
 };
-use hashbrown::HashMap;
-use spin::Mutex;
+use cubecl_environment::collections::HashMap;
+use cubecl_environment::sync::{Mutex, RwLock};
+
+/// The tunable sets a [`LocalTuner`] has built, keyed by device as well as by
+/// initializer: a set is built from the device it will run on — its client, its
+/// hardware properties — so one device's set cannot answer for another's. See
+/// [`LocalTuner::init`].
+type Sets<ID> = RwLock<Option<HashMap<(TypeId, ID), Arc<dyn Any + Send + Sync>>>>;
 
 /// A local tuner allows to create a tuner for a specific key that can be different from the server
 /// key.
 pub struct LocalTuner<AK: AutotuneKey, ID> {
     state: Mutex<Option<HashMap<ID, Arc<Tuner<AK>>>>>,
     name: &'static str,
-    sets: spin::RwLock<Option<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
+    sets: Sets<ID>,
 }
 
 /// Create a local tuner with the provided name.
 #[macro_export]
 macro_rules! local_tuner {
     ($name:expr) => {
-        LocalTuner::new(concat!(module_path!(), "-", $name));
+        LocalTuner::new(concat!(module_path!(), "-", $name))
     };
     () => {
         LocalTuner::new(module_path!());
@@ -41,27 +49,38 @@ where
         Self {
             state: Mutex::new(None),
             name,
-            sets: spin::RwLock::new(None),
+            sets: RwLock::new(None),
         }
     }
 
-    /// Get or initialize the [`TunableSet`] for this tuner.
+    /// Get or initialize the [`TunableSet`] for `id`.
     ///
-    /// Returns a cached `Arc<TunableSet>` keyed by the `TypeId` of `init_set`. The
-    /// initializer runs at most once per process.
-    pub fn init<I, Out, F>(&self, init_set: F) -> Arc<TunableSet<AK, I, Out>>
+    /// Returns a cached `Arc<TunableSet>` keyed by the `TypeId` of `init_set`
+    /// *and* by `id`, so the initializer runs once per device rather than once
+    /// per process.
+    ///
+    /// The device is part of the key because a set is routinely built from the
+    /// device it will run on: a closure captures that device's
+    /// [`Client`] to ask what it supports, or reads its hardware
+    /// properties to decide which tunables are worth offering at all. Keyed by
+    /// the initializer alone, whichever device tuned first would answer those
+    /// questions for every device that followed — promoting kernels onto
+    /// hardware that cannot run them, or withholding kernels from hardware
+    /// that can.
+    pub fn init<I, Out, Id, F>(&self, id: &ID, init_set: F) -> Arc<TunableSet<AK, I, Out, Id>>
     where
-        F: Fn() -> TunableSet<AK, I, Out> + 'static + Send + Sync,
+        F: Fn() -> TunableSet<AK, I, Out, Id> + 'static + Send + Sync,
+        Id: Send + Sync + 'static,
         I: TuneInputs,
         Out: AutotuneOutput,
     {
+        let key = (TypeId::of::<F>(), id.clone());
         let sets = self.sets.read();
-        let type_id = TypeId::of::<F>();
 
         static DOWNCAST_ERROR: &str = "Local tuner only support one set of tunable that must work on the same input and output declared with the init function.";
 
         if let Some(sets) = sets.as_ref()
-            && let Some(set) = sets.get(&type_id)
+            && let Some(set) = sets.get(&key)
         {
             return set.clone().downcast().expect(DOWNCAST_ERROR);
         };
@@ -71,7 +90,7 @@ where
         let mut sets = self.sets.write();
 
         if let Some(sets) = sets.as_ref()
-            && let Some(set) = sets.get(&type_id)
+            && let Some(set) = sets.get(&key)
         {
             return set.clone().downcast().expect(DOWNCAST_ERROR);
         };
@@ -79,14 +98,42 @@ where
         let content = Arc::new(init_set());
 
         if let Some(sets) = sets.as_mut() {
-            sets.insert(type_id, content.clone());
+            sets.insert(key, content.clone());
         } else {
-            let mut map = HashMap::<TypeId, Arc<dyn Any + Send + Sync>>::new();
-            map.insert(type_id, content.clone());
+            let mut map = HashMap::<(TypeId, ID), Arc<dyn Any + Send + Sync>>::new();
+            map.insert(key, content.clone());
             *sets = Some(map);
         };
 
         content
+    }
+
+    /// What the fastest tunable in `operations` for `key` on `id` is
+    /// [identified](super::Tunable::identified) by: `None` until a result for the key is
+    /// settled — tuned by a round in this process, or read back from disk and validated by an
+    /// [`execute`](Self::execute).
+    ///
+    /// `operations` must be the set `id` executes, as [`init`](Self::init) returns it for the
+    /// initializer `execute` is handed: a result is an index into that set, and results are kept
+    /// per `id` alone, so a set another initializer built under the same `id` would map it onto
+    /// another tunable.
+    ///
+    /// It reads results and never produces one: it never starts a round, never waits on one in
+    /// flight, never validates a persisted result, and never resets the tuner's cache after an
+    /// environment switch — it reports nothing settled there until the next `execute`.
+    pub fn fastest_identity<I, Out, Id>(
+        &self,
+        id: &ID,
+        operations: &TunableSet<AK, I, Out, Id>,
+        key: &AK,
+    ) -> Option<Id>
+    where
+        I: TuneInputs,
+        Id: Clone,
+    {
+        let tuner = self.state.lock().as_ref()?.get(id)?.clone();
+        let fastest_index = tuner.settled(key)?;
+        Some(operations.identity(fastest_index).clone())
     }
 
     /// Clear the autotune state.
@@ -97,11 +144,12 @@ where
     }
 
     #[cfg(feature = "autotune-checks")]
-    fn checks<'a, I: TuneInputs, Out: AutotuneOutput>(
+    fn checks<'a, I: TuneInputs, Out: AutotuneOutput, Id>(
         &self,
-        operations: &TunableSet<AK, I, Out>,
+        operations: &TunableSet<AK, I, Out, Id>,
         inputs: &<I as TuneInputs>::At<'a>,
-    ) where
+    ) -> alloc::vec::Vec<crate::tune::log::CheckResult>
+    where
         <I as TuneInputs>::At<'a>: Clone + Send,
     {
         use alloc::vec::Vec;
@@ -110,19 +158,31 @@ where
         for i in 0..operations.len() {
             let op = operations.fastest(i);
             let result = op.execute(inputs.clone());
-            checks_outputs.push(result);
+            checks_outputs.push((op.name.to_string(), result));
         }
-        super::check_autotune_outputs(checks_outputs);
+        super::check_autotune_outputs(checks_outputs)
     }
 
-    fn execute_with_fallback<'a, I: TuneInputs, Out: AutotuneOutput>(
-        operations: &TunableSet<AK, I, Out>,
+    fn execute_selected<'a, I: TuneInputs, Out: AutotuneOutput, Id>(
+        &self,
+        operations: &TunableSet<AK, I, Out, Id>,
         fastest_index: usize,
         inputs: <I as TuneInputs>::At<'a>,
     ) -> Out
     where
         <I as TuneInputs>::At<'a>: Clone + Send,
     {
+        // Only attention's bucketed `AttentionAutotuneKey` can select a cached flash
+        // candidate that rejects an unaligned runtime shape, and its inputs are cheap
+        // tensor handles. Fusion tuners wrap `&mut Context` in `TuneInput`, where
+        // `Clone` forks the entire fusion context and breaks in-place handle reuse,
+        // so all non-attention tuners must execute `inputs` directly by value.
+        if self.name != "burn_cubecl::kernel::attention::tune" {
+            return operations
+                .fastest(fastest_index)
+                .execute(inputs)
+                .expect("Should run when selected by autotune.");
+        }
         match operations.fastest(fastest_index).execute(inputs.clone()) {
             Ok(output) => output,
             Err(first_err) => {
@@ -141,16 +201,17 @@ where
 
     /// Execute the fastest operation in a [`TunableSet`], triggering a tuning pass on
     /// the first call for a given key.
-    pub fn execute<'a, R: Runtime, I: TuneInputs, Out>(
+    pub fn execute<'a, I: TuneInputs, Out, Id>(
         &self,
         id: &ID,
-        client: &ComputeClient<R>,
-        operations: Arc<TunableSet<AK, I, Out>>,
+        client: &Client,
+        operations: Arc<TunableSet<AK, I, Out, Id>>,
         inputs: <I as TuneInputs>::At<'a>,
     ) -> Out
     where
         <I as TuneInputs>::At<'a>: Clone + Send,
         Out: AutotuneOutput,
+        Id: Send + Sync,
     {
         let key = operations.generate_key(&inputs);
 
@@ -166,28 +227,32 @@ where
                 .clone()
         };
 
-        // First, check for a cache hit under a read lock.
+        #[allow(unused_mut)]
+        let mut log_context = crate::tune::AutotuneLogContext::new(&mut tuner.logger().lock());
+
+        #[cfg(feature = "autotune-checks")]
+        log_context.set_checks(|| self.checks::<I, Out, Id>(&operations, &inputs));
+
+        // Fast path: a cached hit skips straight to the fastest operation.
+        // `fastest` also resets the tuner cache if the environment switched, so
+        // a miss here falls through to `check_tune`, which re-hydrates.
         if let TuneCacheResult::Hit { fastest_index } = tuner.fastest(&key) {
-            #[cfg(feature = "autotune-checks")]
-            self.checks::<I, Out>(&operations, &inputs);
-            return Self::execute_with_fallback(&operations, fastest_index, inputs);
+            return self.execute_selected(&operations, fastest_index, inputs);
         }
 
-        let fastest = tuner.check_tune::<R, I, Out>(
+        let fastest = tuner.check_tune::<I, Out, Id>(
             &key,
             &inputs,
             &operations,
             || operations.compute_checksum(),
             client,
+            log_context,
         );
 
         // Run the execution depending on the cache state.
         match fastest {
             TuneCacheResult::Hit { fastest_index } => {
-                #[cfg(feature = "autotune-checks")]
-                self.checks::<I, Out>(&operations, &inputs);
-
-                Self::execute_with_fallback(&operations, fastest_index, inputs)
+                self.execute_selected(&operations, fastest_index, inputs)
             }
             TuneCacheResult::Unchecked | TuneCacheResult::Miss => {
                 panic!(

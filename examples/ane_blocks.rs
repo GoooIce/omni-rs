@@ -1,10 +1,9 @@
 //! Reproducible, model-independent FFN / attention-block benchmark and parity check.
 use burn::{
     backend::{
-        Ane, AneDevice, AneOptions, AneRuntime, FallbackPolicy, Metal, NdArray,
-        wgpu::{graphics, init_setup},
+        AneDevice, AneOptions, AneRuntime, CubeDevice, FallbackPolicy, WgpuBackend, WgpuDevice,
     },
-    tensor::{Tensor, TensorData, backend::Backend, module},
+    tensor::{Device, Tensor, TensorData, module},
 };
 use clap::Parser;
 use std::{path::PathBuf, time::Instant};
@@ -76,16 +75,16 @@ struct Args {
     collect_failures: bool,
 }
 
-struct Block<B: Backend> {
-    q: Tensor<B, 2>,
-    k: Tensor<B, 2>,
-    v: Tensor<B, 2>,
-    out: Tensor<B, 2>,
-    up: Tensor<B, 2>,
-    down: Tensor<B, 2>,
+struct Block {
+    q: Tensor<2>,
+    k: Tensor<2>,
+    v: Tensor<2>,
+    out: Tensor<2>,
+    up: Tensor<2>,
+    down: Tensor<2>,
 }
-impl<B: Backend> Block<B> {
-    fn new(a: &Args, device: &B::Device) -> Self {
+impl Block {
+    fn new(a: &Args, device: &Device) -> Self {
         let w = |rows: usize, cols: usize, phase: f32| {
             Tensor::from_data(
                 TensorData::new(
@@ -109,10 +108,10 @@ impl<B: Backend> Block<B> {
             down: w(a.hidden, a.width, 1.5),
         }
     }
-    fn forward(&self, a: &Args, mut x: Tensor<B, 2>) -> Tensor<B, 2> {
+    fn forward(&self, a: &Args, mut x: Tensor<2>) -> Tensor<2> {
         if a.case == "block" {
             let h = norm(x.clone());
-            let split = |t: Tensor<B, 2>| {
+            let split = |t: Tensor<2>| {
                 t.reshape([1, a.rows, a.heads, a.width / a.heads])
                     .swap_dims(1, 2)
             };
@@ -133,11 +132,11 @@ impl<B: Backend> Block<B> {
         x + gelu(h).matmul(self.down.clone())
     }
 }
-fn norm<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+fn norm(x: Tensor<2>) -> Tensor<2> {
     let h = x.clone() - x.mean_dim(1);
     h.clone() / (h.square().mean_dim(1) + 1e-5).sqrt()
 }
-fn gelu<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+fn gelu(x: Tensor<2>) -> Tensor<2> {
     // Same elementary formulation used to avoid Burn Metal's fused erf issue.
     let scaled = x.clone() / std::f64::consts::SQRT_2;
     let negative = scaled.clone().lower_elem(0.);
@@ -154,11 +153,11 @@ fn gelu<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     x * 0.5 * (erf + 1.)
 }
 
-fn run<B: Backend>(a: &Args, device: &B::Device) -> serde_json::Value {
-    let block = Block::<B>::new(a, device);
-    let cpu = Default::default();
-    let reference = Block::<NdArray>::new(a, &cpu);
-    B::sync(device).unwrap();
+fn run(a: &Args, device: &Device) -> serde_json::Value {
+    let block = Block::new(a, device);
+    let cpu = Device::flex();
+    let reference = Block::new(a, &cpu);
+    device.sync().unwrap();
     let mut times = Vec::new();
     let mut max_error = 0f32;
     let mut max_relative_rmse = 0f64;
@@ -169,21 +168,21 @@ fn run<B: Backend>(a: &Args, device: &B::Device) -> serde_json::Value {
                 .collect::<Vec<_>>(),
             [a.rows, a.width],
         );
-        let input = Tensor::<B, 2>::from_data(data.clone(), device);
-        B::sync(device).unwrap();
+        let input = Tensor::<2>::from_data(data.clone(), device);
+        device.sync().unwrap();
         let start = Instant::now();
         let out = block
             .forward(a, input)
             .into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         times.push(start.elapsed().as_secs_f64() * 1000.);
         // Numerical comparison is outside the timed region.
         let expected = reference
             .forward(a, Tensor::from_data(data, &cpu))
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         let mut error = 0.;
         let mut magnitude = 0.;
@@ -199,7 +198,7 @@ fn run<B: Backend>(a: &Args, device: &B::Device) -> serde_json::Value {
         max_error < 0.015 && max_relative_rmse < 0.01,
         "max abs {max_error}, relative RMSE {max_relative_rmse}"
     );
-    serde_json::json!({"backend": B::name(device), "case": a.case, "rows": a.rows, "width": a.width, "hidden": a.hidden,
+    serde_json::json!({"backend": format!("{device:?}"), "case": a.case, "rows": a.rows, "width": a.width, "hidden": a.hidden,
         "times_ms_cold_then_warm": times, "max_absolute_error": max_error, "max_relative_rmse": max_relative_rmse})
 }
 fn main() {
@@ -219,8 +218,8 @@ fn main() {
     assert!(matches!(a.case.as_str(), "ffn" | "block"));
     let result = match a.backend.as_str() {
         "ane" => {
-            let device = AneDevice::<Metal>::new(
-                Default::default(),
+            let ane = AneDevice::new(
+                CubeDevice::Wgpu(WgpuDevice::default().on(WgpuBackend::Metal)),
                 AneOptions {
                     trace: a.trace,
                     program_cache_policy: a.program_cache_policy,
@@ -246,22 +245,21 @@ fn main() {
                     ..Default::default()
                 },
             );
-            init_setup::<graphics::Metal>(device.fallback_device(), Default::default());
-            let mut result = run::<Ane<Metal>>(&a, &device);
-            let stats = device.stats();
+            let device = Device::new(ane.clone());
+            let mut result = run(&a, &device);
+            let stats = ane.stats();
             // A CPU/Metal fallback-only run must never masquerade as an ANE benchmark.
             assert!(
                 stats.ane_compute_operations_planned > 0 || stats.direct_ane_graph_executions > 0,
                 "{stats:?}"
             );
             result["stats"] = serde_json::to_value(stats).unwrap();
-            device.clear_cache();
+            ane.clear_cache();
             result
         }
         "metal" => {
-            let device = Default::default();
-            init_setup::<graphics::Metal>(&device, Default::default());
-            run::<Metal>(&a, &device)
+            let device = Device::metal(Default::default());
+            run(&a, &device)
         }
         _ => panic!("backend must be ane or metal"),
     };
@@ -274,9 +272,8 @@ fn probe_model(a: &Args, path: &std::path::Path) {
         audio::MelFrontend,
         model::{decoder::DecoderCache, encoder::EncoderCache},
     };
-    type B = Ane<Metal>;
-    let device = AneDevice::<Metal>::new(
-        Default::default(),
+    let ane_device = AneDevice::new(
+        CubeDevice::Wgpu(WgpuDevice::default().on(WgpuBackend::Metal)),
         AneOptions {
             trace: a.trace,
             program_cache_policy: a.program_cache_policy,
@@ -303,19 +300,19 @@ fn probe_model(a: &Args, path: &std::path::Path) {
             ..Default::default()
         },
     );
-    let gpu = device.fallback_device().clone();
-    init_setup::<graphics::Metal>(&gpu, Default::default());
+    let device = Device::new(ane_device.clone());
+    let gpu = Device::new(ane_device.fallback_device().clone());
     eprintln!("Loading both Burn backends for numerical comparison...");
-    let ane = Model::<B>::from_directory(path, Precision::F16, &device).unwrap();
-    B::sync(&device).unwrap();
-    let metal = Model::<Metal>::from_directory(path, Precision::F16, &gpu).unwrap();
-    <Metal as Backend>::sync(&gpu).unwrap();
+    let ane = Model::from_directory(path, Precision::F16, &device).unwrap();
+    device.sync().unwrap();
+    let metal = Model::from_directory(path, Precision::F16, &gpu).unwrap();
+    gpu.sync().unwrap();
     if a.encoder_cache_probe {
-        probe_encoder_cache(a, &ane, &metal, &device);
+        probe_encoder_cache(a, &ane, &metal, &ane_device);
         return;
     }
-    let initialization_fallbacks = device.stats().fallback_operations;
-    let mut previous_stats = device.stats();
+    let initialization_fallbacks = ane_device.stats().fallback_operations;
+    let mut previous_stats = ane_device.stats();
     let mut violations = Vec::new();
     let mut compare = |name: &str, actual: Vec<f32>, expected: Vec<f32>, elapsed_ms: f64| {
         assert_eq!(actual.len(), expected.len());
@@ -343,7 +340,7 @@ fn probe_model(a: &Args, path: &std::path::Path) {
                 .unwrap()
                 .0
         };
-        let stats = device.stats();
+        let stats = ane_device.stats();
         let delta = serde_json::json!({
             "compiled_graphs":stats.compiled_graphs-previous_stats.compiled_graphs,
             "cache_hits":stats.cache_hits-previous_stats.cache_hits,
@@ -408,7 +405,7 @@ fn probe_model(a: &Args, path: &std::path::Path) {
             .embeddings
             .into_data()
             .convert::<f32>()
-            .to_vec()
+            .try_to_vec()
             .unwrap();
         eprintln!("Comparing encoder at {} frames", mel.frames);
         let start = Instant::now();
@@ -420,7 +417,7 @@ fn probe_model(a: &Args, path: &std::path::Path) {
             .embeddings
             .into_data()
             .convert::<f32>()
-            .to_vec()
+            .try_to_vec()
             .unwrap();
         compare(
             "encoder",
@@ -470,7 +467,7 @@ fn probe_model(a: &Args, path: &std::path::Path) {
             .unwrap()
             .into_data()
             .convert::<f32>()
-            .to_vec()
+            .try_to_vec()
             .unwrap();
             eprintln!("Comparing {stage}");
             let start = Instant::now();
@@ -493,7 +490,7 @@ fn probe_model(a: &Args, path: &std::path::Path) {
             .unwrap()
             .into_data()
             .convert::<f32>()
-            .to_vec()
+            .try_to_vec()
             .unwrap();
             compare(
                 &stage,
@@ -504,8 +501,8 @@ fn probe_model(a: &Args, path: &std::path::Path) {
             for (i, (actual, expected)) in ane_layers.into_iter().zip(metal_layers).enumerate() {
                 compare(
                     &format!("{stage}-layer-{:02}", i + 1),
-                    actual.into_data().convert::<f32>().to_vec().unwrap(),
-                    expected.into_data().convert::<f32>().to_vec().unwrap(),
+                    actual.into_data().convert::<f32>().try_to_vec().unwrap(),
+                    expected.into_data().convert::<f32>().try_to_vec().unwrap(),
                     0.,
                 );
             }
@@ -515,14 +512,14 @@ fn probe_model(a: &Args, path: &std::path::Path) {
                 assert_eq!(name, expected_name);
                 compare(
                     &format!("{stage}-activation-{name}"),
-                    actual.into_data().convert::<f32>().to_vec().unwrap(),
-                    expected.into_data().convert::<f32>().to_vec().unwrap(),
+                    actual.into_data().convert::<f32>().try_to_vec().unwrap(),
+                    expected.into_data().convert::<f32>().try_to_vec().unwrap(),
                     0.,
                 );
             }
         }
     }
-    device.clear_cache();
+    ane_device.clear_cache();
     assert!(
         violations.is_empty(),
         "numerical guard failures: {violations:?}"
@@ -531,14 +528,14 @@ fn probe_model(a: &Args, path: &std::path::Path) {
 
 fn probe_encoder_cache(
     a: &Args,
-    ane: &omni_r2t2::Model<Ane<Metal>>,
-    metal: &omni_r2t2::Model<Metal>,
-    device: &AneDevice<Metal>,
+    ane: &omni_r2t2::Model,
+    metal: &omni_r2t2::Model,
+    device: &AneDevice,
 ) {
     use omni_r2t2::{audio::MelFrontend, model::encoder::EncoderCache};
 
-    fn read<B: Backend>(tensor: Tensor<B, 2>) -> Vec<f32> {
-        tensor.into_data().convert::<f32>().to_vec().unwrap()
+    fn read(tensor: Tensor<2>) -> Vec<f32> {
+        tensor.into_data().convert::<f32>().try_to_vec().unwrap()
     }
     fn compare(actual: &[f32], expected: &[f32]) -> serde_json::Value {
         assert_eq!(actual.len(), expected.len());

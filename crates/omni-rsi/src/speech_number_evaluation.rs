@@ -5,8 +5,9 @@ use crate::{
     speech_audio_data::AudioDataset,
     speech_data::file_hash,
     speech_ingest::write_pcm,
+    speech_training::backend_name,
 };
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     generate::{EndReason, OmniOptions, OutputMode},
@@ -171,9 +172,9 @@ fn checkpoint_id(state: &Path) -> Result<String, String> {
 
 /// Run the fixed development comparison on the real local LFM3 model and its
 /// protocol-bound audio checkpoint. It never publishes or activates a candidate.
-pub fn evaluate_development<B: AutodiffBackend>(
+pub fn evaluate_development(
     options: &DevelopmentOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     let started = SystemTime::now()
@@ -212,7 +213,8 @@ pub fn evaluate_development<B: AutodiffBackend>(
     } else {
         None
     };
-    let protocol = AudioProtocol::for_dataset(options.model, &training, B::name(device), stop)?;
+    let protocol =
+        AudioProtocol::for_dataset(options.model, &training, backend_name(device), stop)?;
     let base_hash = protocol.base_hash.clone();
     let codec_hash = protocol.codec_hash.clone();
     let candidate = checkpoint_id(options.state)?;
@@ -221,10 +223,10 @@ pub fn evaluate_development<B: AutodiffBackend>(
     if checkpoint.progress().updates == 0 {
         return Err("audio checkpoint has no training updates".into());
     }
-    let optimizer = checkpoint.restore::<B>(device)?;
+    let optimizer = checkpoint.restore(device)?;
     let (a, b) = optimizer.export()?;
     drop(optimizer);
-    let mut model = OmniModel::<B>::load(options.model, Precision::F32, device)
+    let mut model = OmniModel::load(options.model, Precision::F32, device)
         .map_err(|error| error.to_string())?;
     if model.text.hidden_size() != protocol.width {
         return Err("loaded audio model width changed".into());

@@ -2,6 +2,7 @@
 
 #[cfg(any(feature = "cpu", feature = "metal"))]
 mod runner {
+    use burn::tensor::Device;
     use omni_lfm3::{
         Precision,
         codec::{Codec, CodecEncoder},
@@ -21,10 +22,16 @@ mod runner {
         sync::atomic::AtomicBool,
     };
 
-    #[cfg(feature = "metal")]
-    type RunBackend = omni_lfm3::NativeGpu;
-    #[cfg(all(feature = "cpu", not(feature = "metal")))]
-    type RunBackend = burn::backend::NdArray<f32>;
+    fn run_device() -> Device {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            Device::metal(Default::default())
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            Device::flex()
+        }
+    }
 
     fn hash_bytes(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
@@ -49,7 +56,7 @@ mod runner {
             ("codec.rs", include_bytes!("../../lfm3-omni/src/codec.rs")),
             ("text.rs", include_bytes!("../../lfm3-omni/src/text.rs")),
             ("humming_codec.rs", include_bytes!("humming_codec.rs")),
-            ("Cargo.lock", include_bytes!("../Cargo.lock")),
+            ("Cargo.lock", include_bytes!("../../../Cargo.lock")),
         ];
         let mut hash = Sha256::new();
         hash.update(b"omni-rsi-humming-codec-sources-v1\0");
@@ -100,9 +107,9 @@ mod runner {
         };
         let stop = AtomicBool::new(false);
         let model_hash = codec_fingerprint(&directory, &stop)?;
-        let device = Default::default();
-        let encoder = CodecEncoder::<RunBackend>::load(&directory, Precision::F32, &device)?;
-        let decoder = Codec::<RunBackend>::load(&directory, Precision::F32, &device)?;
+        let device = run_device();
+        let encoder = CodecEncoder::load(&directory, Precision::F32, &device)?;
+        let decoder = Codec::load(&directory, Precision::F32, &device)?;
         let melody = synthetic_melody();
         let config = PitchConfig::default();
         let clock = Clock {

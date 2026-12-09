@@ -7,7 +7,6 @@ use crate::{
     ScriptOptions, ScriptReport, ScriptRun, SynthesisBatch, SynthesisOptions, SynthesisReport,
     reference::ReferenceEncoder,
 };
-use burn::tensor::backend::Backend;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -45,14 +44,14 @@ pub trait ScriptEngine {
 
 /// Production [`ScriptEngine`] adapter backed by [`SynthesisBatch`] and a lazily
 /// loaded [`ReferenceEncoder`].
-pub struct ModelScriptEngine<B: Backend> {
-    batch: SynthesisBatch<B>,
+pub struct ModelScriptEngine {
+    batch: SynthesisBatch,
     model_dir: PathBuf,
-    encoder: Option<ReferenceEncoder<B>>,
+    encoder: Option<ReferenceEncoder>,
 }
 
-impl<B: Backend> ModelScriptEngine<B> {
-    pub fn new(model: Model<B>, model_dir: PathBuf, capacity: usize) -> Result<Self> {
+impl ModelScriptEngine {
+    pub fn new(model: Model, model_dir: PathBuf, capacity: usize) -> Result<Self> {
         Ok(Self {
             batch: SynthesisBatch::new(model, capacity)?,
             model_dir,
@@ -61,7 +60,7 @@ impl<B: Backend> ModelScriptEngine<B> {
     }
 }
 
-impl<B: Backend> ScriptEngine for ModelScriptEngine<B> {
+impl ScriptEngine for ModelScriptEngine {
     fn is_full(&self) -> bool {
         self.batch.is_full()
     }
@@ -82,7 +81,7 @@ impl<B: Backend> ScriptEngine for ModelScriptEngine<B> {
         on_load();
         self.encoder = Some(ReferenceEncoder::load_cancellable(
             &self.model_dir.join("audio_tokenizer"),
-            &Default::default(),
+            self.batch.model().device(),
             cancel,
         )?);
         Ok(())
@@ -154,11 +153,11 @@ pub struct ScriptBatch<E: ScriptEngine> {
     next_id: RequestId,
 }
 
-/// Production [`ScriptBatch`] bound to a Burn backend.
-pub type ModelScriptBatch<B> = ScriptBatch<ModelScriptEngine<B>>;
+/// Production [`ScriptBatch`] bound to a Breeze-TTS model.
+pub type ModelScriptBatch = ScriptBatch<ModelScriptEngine>;
 
-impl<B: Backend> ModelScriptBatch<B> {
-    pub fn from_model(model: Model<B>, model_dir: PathBuf, capacity: usize) -> Result<Self> {
+impl ModelScriptBatch {
+    pub fn from_model(model: Model, model_dir: PathBuf, capacity: usize) -> Result<Self> {
         Ok(Self::with_engine(ModelScriptEngine::new(
             model, model_dir, capacity,
         )?))

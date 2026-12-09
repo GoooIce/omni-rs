@@ -120,22 +120,19 @@
     "training_manifests": [
       "crates/omni-rsi/Cargo.toml"
     ],
-    "ndarray_fallbacks": {
-      "crates/burn-ane/Cargo.toml": "Experimental ANE host operations retain their supported NdArray fallback"
-    },
     "aligned_versions": {
-      "serde_json": "1.0.154"
+      "serde_json": "1.0.157"
     },
     "vendored_paths": {
       "burn": "vendor/burn",
-      "burn-cubecl": "vendor/burn-cubecl",
+      "burn-backend-extension": "vendor/burn-backend-extension",
+      "burn-dispatch": "vendor/burn-dispatch",
       "burn-fusion": "vendor/burn-fusion",
       "burn-router": "vendor/burn-router",
-      "cubecl-common": "vendor/cubecl-common",
       "cubecl-cpp": "vendor/cubecl-cpp",
+      "cubecl-environment": "vendor/cubecl-environment",
       "cubecl-runtime": "vendor/cubecl-runtime",
-      "cubecl-wgpu": "vendor/cubecl-wgpu",
-      "cubek-matmul": "vendor/cubek-matmul"
+      "cubecl-wgpu": "vendor/cubecl-wgpu"
     },
     "unsupported_features": [
       "wasm",

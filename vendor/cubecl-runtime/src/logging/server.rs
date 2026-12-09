@@ -6,9 +6,9 @@ use crate::config::{Logger, compilation::CompilationLogLevel, profiling::Profili
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
-use async_channel::{Receiver, Sender};
-use cubecl_common::future::spawn_detached_fut;
 use cubecl_common::profile::ProfileDuration;
+use cubecl_environment::future::channel::{Receiver, Sender};
+use cubecl_environment::future::spawn_detached;
 
 use super::{ProfileLevel, Profiled};
 
@@ -26,6 +26,7 @@ enum LogMessage {
 pub struct ServerLogger {
     profile_level: Option<ProfileLevel>,
     log_compile_info: bool,
+    log_compile_source: bool,
     log_streaming: StreamingLogLevel,
     log_channel: Option<Sender<LogMessage>>,
     log_memory: MemoryLogLevel,
@@ -51,6 +52,7 @@ impl Default for ServerLogger {
             return Self {
                 profile_level: None,
                 log_compile_info: false,
+                log_compile_source: false,
                 log_streaming: StreamingLogLevel::Disabled,
                 log_channel: None,
                 log_memory: MemoryLogLevel::Disabled,
@@ -69,10 +71,14 @@ impl Default for ServerLogger {
             CompilationLogLevel::Basic => true,
             CompilationLogLevel::Full => true,
         };
+        let log_compile_source = matches!(
+            logger.config.compilation.logger.level,
+            CompilationLogLevel::Full
+        );
         let log_streaming = logger.config.streaming.logger.level;
         let log_memory = logger.config.memory.logger.level;
 
-        let (send, rec) = async_channel::unbounded();
+        let (send, rec) = cubecl_environment::future::channel::unbounded();
 
         // Spawn the logger as a detached task.
         let async_logger = AsyncLogger {
@@ -81,11 +87,12 @@ impl Default for ServerLogger {
             profiled: Default::default(),
         };
         // Spawn the future in the background to logs messages / durations.
-        spawn_detached_fut(async_logger.process());
+        spawn_detached(async_logger.process());
 
         Self {
             profile_level,
             log_compile_info,
+            log_compile_source,
             log_streaming,
             log_memory,
             log_channel: Some(send),
@@ -102,6 +109,15 @@ impl ServerLogger {
     /// Returns true if compilation info should be logged.
     pub fn compilation_activated(&self) -> bool {
         self.log_compile_info
+    }
+
+    /// Returns true if compilation logging includes kernel sources
+    /// ([`CompilationLogLevel::Full`]) — the only level where attaching debug
+    /// info and formatting the source pays off. `Basic` prints a name-only
+    /// line, so runtimes must not spend a `clang-format` subprocess per fresh
+    /// kernel on it.
+    pub fn compilation_source_activated(&self) -> bool {
+        self.log_compile_source
     }
 
     /// Log the argument to a file when the compilation logger is activated.
@@ -143,6 +159,18 @@ impl ServerLogger {
             // Channel will never be full, don't care if it's closed.
             let _ = channel.try_send(LogMessage::Memory(format()));
         }
+    }
+
+    /// Log a failure at the moment it happens — the backstop of the lazy
+    /// model, for the failure nobody ever observes through a side effect.
+    ///
+    /// Always on, unlike the opt-in channels above: a kernel that will not
+    /// compile is a programming error, and a line at the failure site beats a
+    /// `Result` handed over some arbitrary distance later. Reads, syncs and
+    /// profiles still fail loudly on the buffers a failure claimed; this line
+    /// is for the launch whose output nobody ever asks about.
+    pub fn log_failure(&self, error: &impl Display) {
+        log::warn!("{error}");
     }
 
     /// Register a profiled task without timing.
@@ -195,12 +223,20 @@ impl AsyncLogger {
                 LogMessage::Memory(msg) => {
                     self.logger.log_memory(&msg);
                 }
-                LogMessage::Profile(name, profile) => {
-                    let duration = profile.resolve().await.duration();
-                    self.profiled.update(&name, duration);
-                    self.logger
-                        .log_profiling(&format!("| {duration:<10?} | {name}"));
-                }
+                LogMessage::Profile(name, profile) => match profile.resolve().await {
+                    Some(ticks) => {
+                        let duration = ticks.duration();
+                        self.profiled.update(&name, duration);
+                        self.logger
+                            .log_profiling(&format!("| {duration:<10?} | {name}"));
+                    }
+                    // Named but not counted. Folding an absence into the
+                    // summary as a zero would drag every average it joins down
+                    // towards a speed nothing achieved.
+                    None => self
+                        .logger
+                        .log_profiling(&format!("| {:<10} | {name}", "not measured")),
+                },
                 LogMessage::Execution(name) => {
                     self.logger.log_profiling(&format!("Executing {name}"));
                 }

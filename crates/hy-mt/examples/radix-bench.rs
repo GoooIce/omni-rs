@@ -2,16 +2,10 @@
 use omni_hy_mt::{Model, Options, Precision, Request, Translator};
 use std::sync::atomic::AtomicBool;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    type B = burn::backend::wgpu::Metal;
+    let device = burn::tensor::Device::metal(Default::default());
     let cancel = AtomicBool::new(false);
     let path = std::env::args().nth(1).unwrap_or("models/Hy-MT2-7B".into());
-    let model = Model::<B>::from_directory(
-        path,
-        Precision::F16,
-        &Default::default(),
-        &cancel,
-        |_, _| {},
-    )?;
+    let model = Model::from_directory(path, Precision::F16, &device, &cancel, |_, _| {})?;
     let mut translator = Translator::new(model, 4096);
     let mut request = Request {
         text: "今天天气很好，我们一起去公园散步吧。".into(),

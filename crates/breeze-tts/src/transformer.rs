@@ -1,5 +1,5 @@
 use crate::{Precision, Result, config::TransformerConfig, ops::*};
-use burn::tensor::{FloatDType, Tensor, activation::silu, backend::Backend};
+use burn::tensor::{Device, FloatDType, Tensor, activation::silu};
 use omni_r2t2::{
     tensor::{AttentionOptions, DecodeCache, KvCache},
     weights::WeightSource,
@@ -15,12 +15,12 @@ pub enum Architecture {
     Mimi,
 }
 
-pub struct TransformerCache<B: Backend> {
-    layers: Vec<Option<KvCache<B>>>,
+pub struct TransformerCache {
+    layers: Vec<Option<KvCache>>,
     pub position: usize,
-    paged_layers: Option<Vec<DecodeCache<B>>>,
+    paged_layers: Option<Vec<DecodeCache>>,
 }
-impl<B: Backend> TransformerCache<B> {
+impl TransformerCache {
     /// Reuse the small layer-slot allocation, with no history crossing frames.
     pub fn reset(&mut self) {
         self.position = 0;
@@ -42,36 +42,36 @@ impl<B: Backend> TransformerCache<B> {
     }
 }
 
-struct Layer<B: Backend> {
-    norm1: Norm<B>,
-    norm2: Norm<B>,
-    post1: Option<Norm<B>>,
-    post2: Option<Norm<B>>,
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    q_norm: Option<Norm<B>>,
-    k_norm: Option<Norm<B>>,
-    gate: Linear<B>,
-    up: Option<Linear<B>>,
-    down: Linear<B>,
-    scale1: Option<Tensor<B, 1>>,
-    scale2: Option<Tensor<B, 1>>,
+struct Layer {
+    norm1: Norm,
+    norm2: Norm,
+    post1: Option<Norm>,
+    post2: Option<Norm>,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    q_norm: Option<Norm>,
+    k_norm: Option<Norm>,
+    gate: Linear,
+    up: Option<Linear>,
+    down: Linear,
+    scale1: Option<Tensor<1>>,
+    scale2: Option<Tensor<1>>,
     config: TransformerConfig,
     architecture: Architecture,
     rope_kind: usize,
     window: Option<usize>,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         base: &str,
         c: &TransformerConfig,
         kind: Architecture,
         index: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let gemma = kind == Architecture::Gemma;
         let width = c.hidden_size;
@@ -221,11 +221,11 @@ impl<B: Backend> Layer<B> {
     }
     fn forward(
         &self,
-        x: Tensor<B, 3>,
-        cache: &mut Option<KvCache<B>>,
-        paged: Option<&mut DecodeCache<B>>,
-        tables: &(Tensor<B, 4>, Tensor<B, 4>),
-    ) -> Tensor<B, 3> {
+        x: Tensor<3>,
+        cache: &mut Option<KvCache>,
+        paged: Option<&mut DecodeCache>,
+        tables: &(Tensor<4>, Tensor<4>),
+    ) -> Tensor<3> {
         let c = &self.config;
         let [b, n, _] = x.dims();
         let precision = dtype(self.q.weight());
@@ -338,14 +338,14 @@ impl<B: Backend> Layer<B> {
     }
 }
 
-pub struct Transformer<B: Backend> {
-    layers: Vec<Layer<B>>,
-    norm: Option<Norm<B>>,
+pub struct Transformer {
+    layers: Vec<Layer>,
+    norm: Option<Norm>,
     ropes: Vec<Rope>,
-    tables: Vec<(Tensor<B, 4>, Tensor<B, 4>)>,
+    tables: Vec<(Tensor<4>, Tensor<4>)>,
     residual_scale: f64,
 }
-impl<B: Backend> Transformer<B> {
+impl Transformer {
     pub fn set_kernel_mode(&mut self, mode: crate::DepthKernelMode) {
         let fused = matches!(
             mode,
@@ -373,12 +373,12 @@ impl<B: Backend> Transformer<B> {
         }
     }
     pub fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         base: &str,
         c: &TransformerConfig,
         kind: Architecture,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         progress: &mut impl FnMut(usize),
     ) -> Result<Self> {
         let mut layers = Vec::new();
@@ -438,10 +438,10 @@ impl<B: Backend> Transformer<B> {
             },
         })
     }
-    pub fn cache(&self) -> TransformerCache<B> {
+    pub fn cache(&self) -> TransformerCache {
         TransformerCache::new(self.layers.len())
     }
-    pub fn cache_with_paging(&self, enabled: bool) -> TransformerCache<B> {
+    pub fn cache_with_paging(&self, enabled: bool) -> TransformerCache {
         let mut cache = self.cache();
         if enabled {
             cache.paged_layers = Some(
@@ -452,10 +452,10 @@ impl<B: Backend> Transformer<B> {
         }
         cache
     }
-    pub fn forward(&self, x: Tensor<B, 3>, cache: &mut TransformerCache<B>) -> Tensor<B, 3> {
+    pub fn forward(&self, x: Tensor<3>, cache: &mut TransformerCache) -> Tensor<3> {
         self.forward_inner(x, cache, None, None).unwrap()
     }
-    pub(crate) fn trace_layers(&self, x: Tensor<B, 3>) -> Vec<Tensor<B, 3>> {
+    pub(crate) fn trace_layers(&self, x: Tensor<3>) -> Vec<Tensor<3>> {
         let mut snapshots = vec![x.clone()];
         let y = self
             .forward_inner(x, &mut self.cache(), None, Some(&mut snapshots))
@@ -465,23 +465,23 @@ impl<B: Backend> Transformer<B> {
     }
     pub fn forward_cancellable(
         &self,
-        x: Tensor<B, 3>,
-        cache: &mut TransformerCache<B>,
+        x: Tensor<3>,
+        cache: &mut TransformerCache,
         cancel: &AtomicBool,
-    ) -> Option<Tensor<B, 3>> {
+    ) -> Option<Tensor<3>> {
         self.forward_inner(x, cache, Some(cancel), None)
     }
     fn forward_inner(
         &self,
-        mut x: Tensor<B, 3>,
-        cache: &mut TransformerCache<B>,
+        mut x: Tensor<3>,
+        cache: &mut TransformerCache,
         cancel: Option<&AtomicBool>,
-        mut snapshots: Option<&mut Vec<Tensor<B, 3>>>,
-    ) -> Option<Tensor<B, 3>> {
+        mut snapshots: Option<&mut Vec<Tensor<3>>>,
+    ) -> Option<Tensor<3>> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return None;
         }
-        let _routing = crate::routing::metal_phase::<B>(&x.device());
+        let _routing = crate::routing::metal_phase(&x.device());
         let precision = dtype(&x);
         if self.residual_scale != 1.0 {
             x = x.cast(FloatDType::F32) * self.residual_scale;

@@ -1,10 +1,7 @@
 //! Compare the real checkpoint's ANE and Metal encoders at streaming boundaries.
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use burn::{
-        backend::wgpu::{Metal, WgpuDevice, graphics, init_setup},
-        tensor::Tensor,
-    };
+    use burn::tensor::{Device, Tensor};
     use omni_r2t2::{
         ModelConfig, Precision,
         audio::MelFrontend,
@@ -14,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     use std::{path::PathBuf, time::Instant};
 
-    fn read(tensor: Tensor<Metal, 2>) -> Vec<f32> {
+    fn read(tensor: Tensor<2>) -> Vec<f32> {
         pollster::block_on(tensor.into_data_async())
             .unwrap()
             .convert::<f32>()
@@ -48,17 +45,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let config = ModelConfig::from_json(&std::fs::read(root.join("config.json"))?)?;
     let config = config.thinker_config.audio_config;
-    let device = WgpuDevice::default();
-    init_setup::<graphics::Metal>(&device, Default::default());
+    let device = Device::metal(Default::default());
     let weights = Weights::open(&root)?;
-    let burn = Encoder::<Metal>::load(&weights, &config, Precision::F16, &device)?;
+    let burn = Encoder::load(&weights, &config, Precision::F16, &device)?;
     let coreml = CoreMlEncoder::open(
         &root.join("coreml"),
         &root.join("model.safetensors"),
         &config,
     )?;
     let ane_operations = coreml.ane_operations();
-    let ane = Encoder::<Metal>::load_coreml(&weights, &config, Precision::F16, &device, coreml)?;
+    let ane = Encoder::load_coreml(&weights, &config, Precision::F16, &device, coreml)?;
     let mut cases = Vec::new();
     for frames in [1, 8, 32, 99, 100, 101, 240, 674, 800, 802, 1602] {
         let audio: Vec<_> = pcm.iter().copied().cycle().take(frames * 160).collect();

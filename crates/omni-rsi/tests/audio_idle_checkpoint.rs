@@ -1,9 +1,5 @@
 #![cfg(feature = "cpu")]
 
-use burn::{
-    backend::{Autodiff, NdArray},
-    tensor::backend::Backend,
-};
 use omni_rsi::{
     speech_audio_checkpoint::{
         AudioCheckpoint, AudioProgress, AudioProtocol, audio_implementation_hash,
@@ -12,20 +8,18 @@ use omni_rsi::{
 };
 use std::fs;
 
-type Cpu = Autodiff<NdArray<f32>>;
-
 #[test]
 fn preflight_does_not_authorize_a_different_model_data_or_implementation() {
     let root = tempfile::tempdir().unwrap();
-    let device = Default::default();
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     let protocol = AudioProtocol {
         version: 1,
         base_hash: "1".repeat(64),
         codec_hash: "2".repeat(64),
         dataset_hash: "3".repeat(64),
         implementation_hash: audio_implementation_hash().unwrap(),
-        backend: Cpu::name(&device),
+        backend: omni_rsi::speech_training::backend_name(&device),
         width: 16,
         train_records: 1,
         mask_seed: 159,
@@ -97,9 +91,9 @@ fn pre_idle_speech_checkpoint_is_rejected_before_model_or_data_access() {
         epochs: 1,
         max_updates: 1,
     };
-    let error = train_round::<Cpu, _>(
+    let error = train_round(
         &options,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &AtomicBool::new(false),
         |_, _, _, _, _| panic!("no inference may run"),
     )

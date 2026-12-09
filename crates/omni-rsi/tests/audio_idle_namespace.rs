@@ -1,10 +1,7 @@
 #![cfg(all(unix, feature = "native", feature = "cpu"))]
 
-use burn::backend::{Autodiff, NdArray};
 use omni_rsi::speech_audio_round::{AudioRoundOptions, train_audio_round, train_v3_audio_round};
 use std::{fs, path::Path, process::Command, sync::atomic::AtomicBool};
-
-type Cpu = Autodiff<NdArray<f32>>;
 
 fn setup(root: &Path, v3: bool, alias: bool) -> (std::path::PathBuf, std::path::PathBuf) {
     let state = root.join("state");
@@ -43,9 +40,17 @@ fn review_public_training_fresh_rejects_idle_reservations_before_reading_data() 
             resume: false,
         };
         let error = if v3 {
-            train_v3_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
+            train_v3_audio_round(
+                &options,
+                &burn::tensor::Device::flex().autodiff(),
+                &AtomicBool::new(false),
+            )
         } else {
-            train_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false))
+            train_audio_round(
+                &options,
+                &burn::tensor::Device::flex().autodiff(),
+                &AtomicBool::new(false),
+            )
         }
         .err()
         .expect("reserved state accepted");
@@ -175,9 +180,9 @@ fn check_supervised_resume_scope(test: &str, mode: &str) {
         max_updates: 1,
         resume: true,
     };
-    let error = train_supervised_audio_round::<Cpu>(
+    let error = train_supervised_audio_round(
         &options,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
         &AtomicBool::new(false),
         false,
         &supervision,

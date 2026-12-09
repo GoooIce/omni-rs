@@ -27,10 +27,8 @@ fn compare(actual: &GeneratedImage, expected: &GeneratedImage) -> (f64, f64) {
     (mae, rms)
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use burn::backend::wgpu::{Metal, graphics, init_setup};
-    let device = Default::default();
-    init_setup::<graphics::Metal>(&device, Default::default());
-    let model = Model::<Metal>::load(
+    let device = burn::tensor::Device::metal(Default::default());
+    let model = Model::load(
         std::path::Path::new("models/Qwen-Image-2.1-Turbo"),
         Precision::F16,
         &device,

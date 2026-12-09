@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use burn::tensor::{DType, FloatDType, backend::Backend};
+use burn::tensor::{DType, Device, FloatDType};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -19,13 +19,13 @@ impl Precision {
     }
 
     /// Check before allocating model parameters, including FP32 normalization.
-    pub fn validate_device<B: Backend>(self, device: &B::Device) -> Result<()> {
-        if !B::supports_dtype(device, DType::F32) {
+    pub fn validate_device(self, device: &Device) -> Result<()> {
+        if !device.supports_dtype(DType::F32) {
             return Err(Error::Config(
                 "backend does not support FP32 normalization".into(),
             ));
         }
-        if !B::supports_dtype(device, self.dtype().into()) {
+        if !device.supports_dtype(self.dtype()) {
             return Err(Error::Config(format!(
                 "backend does not support {self:?}; select f32 precision on this device"
             )));

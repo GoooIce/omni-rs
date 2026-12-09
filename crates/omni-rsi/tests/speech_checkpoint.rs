@@ -1,6 +1,5 @@
 #![cfg(feature = "cpu")]
 
-use burn::backend::{Autodiff, NdArray};
 use omni_rsi::{
     speech_checkpoint::{SpeechCheckpoint, SpeechProgress, SpeechProtocol},
     speech_data::OnlinePlan,
@@ -8,10 +7,9 @@ use omni_rsi::{
 };
 use sha2::{Digest, Sha256};
 
-type CpuTraining = Autodiff<NdArray<f32>>;
-
 fn checkpoint() -> SpeechCheckpoint {
-    let optimizer = SpeechOptimizer::<CpuTraining>::new(16, 4, 761, &Default::default()).unwrap();
+    let optimizer =
+        SpeechOptimizer::new(16, 4, 761, &burn::tensor::Device::flex().autodiff()).unwrap();
     SpeechCheckpoint {
         protocol: SpeechProtocol {
             version: 1,
@@ -44,7 +42,7 @@ fn checkpoint_roundtrip_and_failed_publication_keep_last_complete_state() {
     let id = first.save(directory.path()).unwrap();
     let restored = SpeechCheckpoint::load(directory.path()).unwrap().unwrap();
     assert_eq!(restored.protocol, first.protocol);
-    SpeechOptimizer::<CpuTraining>::restore(restored.optimizer, &Default::default()).unwrap();
+    SpeechOptimizer::restore(restored.optimizer, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut next = first.clone();
     next.progress.updates = 1;
     let bytes = serde_json::to_vec(&next).unwrap();

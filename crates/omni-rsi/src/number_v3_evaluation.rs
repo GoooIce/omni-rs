@@ -19,7 +19,7 @@ use crate::{
     speech_audio_checkpoint::{AudioCheckpoint, AudioProtocol},
     speech_number_evaluation::{answer_number, character_error_rate, mentions_number},
 };
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     generate::{EndReason, GenerationOptions, OmniEvent, generate_greedy},
@@ -188,9 +188,9 @@ fn text_parameters(
     Ok((parameters, options))
 }
 
-fn prepare<B: AutodiffBackend>(
+fn prepare(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     asr_mode: V3AsrMode,
     chinese_state: Option<&ChineseState>,
@@ -210,10 +210,10 @@ fn prepare<B: AutodiffBackend>(
     {
         return Err("speech comparison exceeds the observation limit".into());
     }
-    let backend = B::name(device);
+    let backend = crate::speech_training::backend_name(device);
     let protocol = AudioProtocol::for_v3(options.model, &dataset, backend.clone(), stop)?;
     let (candidate, checkpoint, candidate_file) = if let Some(state) = chinese_state {
-        state.checkpoint::<B>(&protocol, device, stop)?
+        state.checkpoint(&protocol, device, stop)?
     } else {
         let checkpoint_state =
             crate::number_development::resolve_selected_path(options.state, false)?
@@ -344,38 +344,38 @@ fn write_noclobber(path: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<(), S
 }
 
 /// Freeze the actual training checkpoint, current executable, data and parameters.
-pub fn preregister_v3<B: AutodiffBackend>(
+pub fn preregister_v3(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
-    preregister_with_mode::<B>(options, device, stop, V3AsrMode::MetalF16, false, None)
+    preregister_with_mode(options, device, stop, V3AsrMode::MetalF16, false, None)
 }
 
 /// Register an explicitly selected local R2T2 backend and precision.
-pub fn preregister_v3_with_asr<B: AutodiffBackend>(
+pub fn preregister_v3_with_asr(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     mode: V3AsrMode,
 ) -> Result<serde_json::Value, String> {
     if options.r2t2.is_none() {
         return Err("ASR mode requires a local R2T2 model and executable".into());
     }
-    preregister_with_mode::<B>(options, device, stop, mode, false, None)
+    preregister_with_mode(options, device, stop, mode, false, None)
 }
 
 /// Freeze a new, separately scoped Chinese text policy before any observations.
-pub fn preregister_chinese_v3<B: AutodiffBackend>(
+pub fn preregister_chinese_v3(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     interrupted(stop)?;
     let roots = SelectedChinesePaths::resolve(options, false)?;
     let options = roots.options();
     chinese_paths(&options, false)?;
-    preregister_with_mode::<B>(
+    preregister_with_mode(
         &options,
         device,
         stop,
@@ -385,9 +385,9 @@ pub fn preregister_chinese_v3<B: AutodiffBackend>(
     )
 }
 
-fn preregister_with_mode<B: AutodiffBackend>(
+fn preregister_with_mode(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     mode: V3AsrMode,
     chinese: bool,
@@ -417,12 +417,12 @@ fn preregister_with_mode<B: AutodiffBackend>(
     } else {
         None
     };
-    let before = prepare::<B>(options, device, stop, mode, chinese_state.as_ref())?;
+    let before = prepare(options, device, stop, mode, chinese_state.as_ref())?;
     if chinese {
         number_regression::check_stops(&before.text_options.stop_tokens)?;
     }
     // Validate the actual optimizer snapshot before a registration can be frozen.
-    drop(before.checkpoint.restore::<B>(device)?);
+    drop(before.checkpoint.restore(device)?);
     if let Some(initial) = &initial_chinese {
         if chinese_registration::current(options.data, stop)?.sha256() != initial.sha256() {
             return Err("Chinese regression changed before registration".into());
@@ -445,7 +445,7 @@ fn preregister_with_mode<B: AutodiffBackend>(
         chinese_registration::current(options.data, stop)?;
         chinese_registration::preflight_protocol(options.registration, stop)?;
     }
-    let after = prepare::<B>(options, device, stop, mode, chinese_state.as_ref())?;
+    let after = prepare(options, device, stop, mode, chinese_state.as_ref())?;
     if !before.matches(&after) {
         return Err("v3 inputs changed during registration".into());
     }
@@ -734,10 +734,10 @@ impl ChineseState {
         Ok(())
     }
 
-    fn checkpoint<B: AutodiffBackend>(
+    fn checkpoint(
         &self,
         expected: &AudioProtocol,
-        device: &B::Device,
+        device: &Device,
         stop: &AtomicBool,
     ) -> Result<(String, AudioCheckpoint, PathBuf), String> {
         self.verify(stop)?;
@@ -783,7 +783,7 @@ impl ChineseState {
         if format!("{:x}", Sha256::digest(&normalized)) != id {
             return Err("loaded checkpoint identity differs from the candidate pointer".into());
         }
-        drop(checkpoint.restore::<B>(device)?);
+        drop(checkpoint.restore(device)?);
         self.verify(stop)?;
         let path = self
             .path
@@ -1001,9 +1001,9 @@ impl ChineseSession {
         self.roots.options()
     }
 
-    fn verify_snapshot<B: AutodiffBackend>(
+    fn verify_snapshot(
         &self,
-        device: &B::Device,
+        device: &Device,
         stop: &AtomicBool,
     ) -> Result<VerifiedChineseSnapshot, String> {
         let options = self.options();
@@ -1012,7 +1012,7 @@ impl ChineseSession {
         self.state.verify(stop)?;
         chinese_registration::current(options.data, stop)?;
         chinese_registration::preflight_protocol(options.registration, stop)?;
-        let prepared = prepare::<B>(
+        let prepared = prepare(
             &options,
             device,
             stop,
@@ -1039,15 +1039,15 @@ impl ChineseSession {
         })
     }
 
-    fn postcheck<B: AutodiffBackend>(
+    fn postcheck(
         &self,
         before: &VerifiedChineseSnapshot,
         report: &ChineseRunReport,
-        device: &B::Device,
+        device: &Device,
         stop: &AtomicBool,
         changed_message: &str,
     ) -> Result<(), String> {
-        let after = self.verify_snapshot::<B>(device, stop)?;
+        let after = self.verify_snapshot(device, stop)?;
         if !before.prepared.matches(&after.prepared) {
             return Err(changed_message.into());
         }
@@ -1105,9 +1105,9 @@ fn chinese_run_error(
     .to_string()
 }
 
-fn run_chinese_v3<B: AutodiffBackend>(
+fn run_chinese_v3(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     run: impl FnOnce(&V3Options<'_>, &Prepared, &ChineseManifest) -> Result<serde_json::Value, String>,
 ) -> Result<serde_json::Value, String> {
@@ -1118,7 +1118,7 @@ fn run_chinese_v3<B: AutodiffBackend>(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    let before = session.verify_snapshot::<B>(device, stop)?;
+    let before = session.verify_snapshot(device, stop)?;
     let result = run(&options, &before.prepared, &before.manifest).map_err(|error| {
         let detail = serde_json::from_str(&error)
             .unwrap_or_else(|_| serde_json::Value::String(error.chars().take(1024).collect()));
@@ -1146,7 +1146,7 @@ fn run_chinese_v3<B: AutodiffBackend>(
         &before.manifest,
         &before.policy_sha256,
     )?;
-    if let Err(error) = session.postcheck::<B>(
+    if let Err(error) = session.postcheck(
         &before,
         &report,
         device,
@@ -1181,26 +1181,26 @@ fn run_chinese_v3<B: AutodiffBackend>(
 }
 
 /// The injected seam is for tests and cannot mark the run as real inference.
-pub fn evaluate_chinese_v3_with<B: AutodiffBackend>(
+pub fn evaluate_chinese_v3_with(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     infer: impl FnMut(Arm, &str, &str) -> Result<DecodedText, String>,
 ) -> Result<serde_json::Value, String> {
-    run_chinese_v3::<B>(options, device, stop, |_, prepared, manifest| {
+    run_chinese_v3(options, device, stop, |_, prepared, manifest| {
         number_regression::compare_with(manifest, &prepared.text_options.stop_tokens, stop, infer)
     })
 }
 
 /// Verify a published report and recompute every row without running a model.
-pub fn recheck_chinese_v3<B: AutodiffBackend>(
+pub fn recheck_chinese_v3(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     let session = ChineseSession::open(options, true, stop)?;
     let options = session.options();
-    let before = session.verify_snapshot::<B>(device, stop)?;
+    let before = session.verify_snapshot(device, stop)?;
     let parent = options
         .output
         .parent()
@@ -1227,7 +1227,7 @@ pub fn recheck_chinese_v3<B: AutodiffBackend>(
         &before.manifest,
         &before.policy_sha256,
     )?;
-    session.postcheck::<B>(
+    session.postcheck(
         &before,
         &report,
         device,
@@ -1238,17 +1238,17 @@ pub fn recheck_chinese_v3<B: AutodiffBackend>(
 }
 
 /// Execute only text prompts, with a fresh cache for each arm and case.
-pub fn evaluate_chinese_v3<B: AutodiffBackend>(
+pub fn evaluate_chinese_v3(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
-    run_chinese_v3::<B>(options, device, stop, |options, prepared, manifest| {
-        let optimizer = prepared.checkpoint.restore::<B>(device)?;
+    run_chinese_v3(options, device, stop, |options, prepared, manifest| {
+        let optimizer = prepared.checkpoint.restore(device)?;
         let (a, b) = optimizer.export()?;
         drop(optimizer);
-        let mut model = OmniModel::<B>::load(options.model, Precision::F32, device)
-            .map_err(|e| e.to_string())?;
+        let mut model =
+            OmniModel::load(options.model, Precision::F32, device).map_err(|e| e.to_string())?;
         if model.text.hidden_size() != prepared.protocol.width {
             return Err("loaded v3 model width changed".into());
         }
@@ -1295,9 +1295,9 @@ pub fn evaluate_chinese_v3<B: AutodiffBackend>(
     })
 }
 
-fn run_v3<B: AutodiffBackend>(
+fn run_v3(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     mode: V3AsrMode,
     run: impl FnOnce(&Prepared, &RegisteredDevelopment) -> Result<serde_json::Value, String>,
@@ -1309,7 +1309,7 @@ fn run_v3<B: AutodiffBackend>(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    let before = prepare::<B>(options, device, stop, mode, None)?;
+    let before = prepare(options, device, stop, mode, None)?;
     let registered = verify_registration(
         &registration_options(options, &before),
         options.registration,
@@ -1320,7 +1320,7 @@ fn run_v3<B: AutodiffBackend>(
     validate_frozen_mapping(&registered)?;
     let mut report = run(&before, &registered)?;
     interrupted(stop)?;
-    let after = prepare::<B>(options, device, stop, mode, None)?;
+    let after = prepare(options, device, stop, mode, None)?;
     if !before.matches(&after) {
         return Err("v3 inputs changed during evaluation".into());
     }
@@ -1358,13 +1358,13 @@ fn run_v3<B: AutodiffBackend>(
 }
 
 /// Test/integration seam: injected outputs remain explicitly unverified.
-pub fn evaluate_v3_with<B: AutodiffBackend>(
+pub fn evaluate_v3_with(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     infer: impl FnMut(&str, &str, &[f32]) -> Result<DecodedText, String>,
 ) -> Result<serde_json::Value, String> {
-    run_v3::<B>(
+    run_v3(
         options,
         device,
         stop,
@@ -1374,10 +1374,10 @@ pub fn evaluate_v3_with<B: AutodiffBackend>(
 }
 
 /// Injected speech and ASR are explicitly unverified, including when paths are registered.
-pub fn evaluate_v3_voice_with<B: AutodiffBackend>(
+pub fn evaluate_v3_voice_with(
     options: &V3Options<'_>,
     voice_dir: &Path,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     mode: V3AsrMode,
     mut infer: impl FnMut(&str, &str, &[f32]) -> Result<(DecodedText, DecodedSpeech), String>,
@@ -1386,7 +1386,7 @@ pub fn evaluate_v3_voice_with<B: AutodiffBackend>(
     if options.r2t2.is_none() {
         return Err("speech comparison requires a registered local R2T2".into());
     }
-    run_v3::<B>(options, device, stop, mode, |prepared, registered| {
+    run_v3(options, device, stop, mode, |prepared, registered| {
         compare_voice(
             registered,
             prepared,
@@ -1526,24 +1526,24 @@ fn compare_voice(
 }
 
 /// Run real local Rust/Burn base and candidate inference; no candidate is activated.
-pub fn evaluate_v3<B: AutodiffBackend>(
+pub fn evaluate_v3(
     options: &V3Options<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     if options.r2t2.is_some() {
         return Err("registered R2T2 requires the explicit v3 speech output directory".into());
     }
-    run_v3::<B>(
+    run_v3(
         options,
         device,
         stop,
         V3AsrMode::MetalF16,
         |prepared, registered| {
-            let optimizer = prepared.checkpoint.restore::<B>(device)?;
+            let optimizer = prepared.checkpoint.restore(device)?;
             let (a, b) = optimizer.export()?;
             drop(optimizer);
-            let mut model = OmniModel::<B>::load(options.model, Precision::F32, device)
+            let mut model = OmniModel::load(options.model, Precision::F32, device)
                 .map_err(|e| e.to_string())?;
             if model.text.hidden_size() != prepared.protocol.width {
                 return Err("loaded v3 model width changed".into());
@@ -1614,23 +1614,23 @@ fn run_bounded_speech<T>(
 }
 
 /// Compare real local model speech and transcribe it using the registered R2T2.
-pub fn evaluate_v3_voice<B: AutodiffBackend>(
+pub fn evaluate_v3_voice(
     options: &V3Options<'_>,
     voice_dir: &Path,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
     mode: V3AsrMode,
 ) -> Result<serde_json::Value, String> {
     let (asr_model, asr_binary) = options
         .r2t2
         .ok_or("speech comparison requires local R2T2")?;
-    run_v3::<B>(options, device, stop, mode, |prepared, registered| {
+    run_v3(options, device, stop, mode, |prepared, registered| {
         let format = prepared.voice.as_ref().ok_or("speech was not registered")?;
-        let optimizer = prepared.checkpoint.restore::<B>(device)?;
+        let optimizer = prepared.checkpoint.restore(device)?;
         let (a, b) = optimizer.export()?;
         drop(optimizer);
-        let mut model = OmniModel::<B>::load(options.model, Precision::F32, device)
-            .map_err(|e| e.to_string())?;
+        let mut model =
+            OmniModel::load(options.model, Precision::F32, device).map_err(|e| e.to_string())?;
         let speech_options = voice::omni_options();
         let sampling = speech_options
             .effective_audio_sampling(model.audio_sampling_defaults())

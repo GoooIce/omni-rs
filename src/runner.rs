@@ -3,7 +3,6 @@
 //! transcript consistency and timing statistics live here.
 use crate::stream::{Advance, Phase};
 use crate::{Error, Model, Result, Session, StreamConfig, StreamEvent, audio::Resampler};
-use burn::tensor::backend::Backend;
 use serde::Serialize;
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -30,8 +29,8 @@ pub struct RunStatistics {
 /// Accepts sequential mono PCM packets at one input rate. Normal EOF flushes the
 /// resampler and decodes the final tail; interruption discards pending audio and
 /// preserves only committed text. Neither path includes model loading in timings.
-pub struct Transcription<B: Backend> {
-    session: Session<B>,
+pub struct Transcription {
+    session: Session,
     resampler: Resampler,
     input_ended: bool,
     committed: String,
@@ -41,8 +40,8 @@ pub struct Transcription<B: Backend> {
     terminal: Option<TranscriptionEvent>,
 }
 
-impl<B: Backend> Transcription<B> {
-    pub fn new(model: Arc<Model<B>>, config: StreamConfig, input_rate: u32) -> Result<Self> {
+impl Transcription {
+    pub fn new(model: Arc<Model>, config: StreamConfig, input_rate: u32) -> Result<Self> {
         let resampler = Resampler::new(input_rate, crate::audio::SAMPLE_RATE as u32)
             .map_err(|e| Error::Audio(e.into()))?;
         Ok(Self {

@@ -342,9 +342,9 @@ pub(super) fn work(
         max_updates: job.updates_per_round,
         resume: job.start.resume,
     };
-    let result = train_supervised_audio_round::<super::TrainingBackend>(
+    let result = train_supervised_audio_round(
         &options,
-        &Default::default(),
+        &super::training_device(),
         &stop,
         job.number_v3,
         &supervision,

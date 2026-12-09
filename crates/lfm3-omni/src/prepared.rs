@@ -1,22 +1,22 @@
 //! Bind encoded media to exactly the placeholder tokens that name it.
 use crate::media::{MediaSpec, Segment, SegmentKind};
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::Tensor;
 use omni_r2t2::{Error, Result};
 use serde::Deserialize;
 use std::path::Path;
 
-pub enum PreparedMedia<B: Backend> {
-    Image(Tensor<B, 2>),
-    Audio(Tensor<B, 2>),
+pub enum PreparedMedia {
+    Image(Tensor<2>),
+    Audio(Tensor<2>),
     Video {
-        frames: Vec<Tensor<B, 2>>,
-        soundtrack: Option<Tensor<B, 2>>,
+        frames: Vec<Tensor<2>>,
+        soundtrack: Option<Tensor<2>>,
         frame_indices: Vec<usize>,
         fps: f64,
         temporal_patch_size: usize,
     },
 }
-impl<B: Backend> PreparedMedia<B> {
+impl PreparedMedia {
     pub fn spec(&self) -> Result<MediaSpec> {
         match self {
             Self::Image(x) => Ok(MediaSpec::Image {
@@ -71,13 +71,13 @@ impl MediaIds {
     }
 }
 /// Replace only placeholder rows, preserving every text embedding and media ordering.
-pub fn bind_embeddings<B: Backend>(
+pub fn bind_embeddings(
     ids: &[u32],
-    mut embeddings: Tensor<B, 3>,
+    mut embeddings: Tensor<3>,
     segments: &[Segment],
-    media: &[PreparedMedia<B>],
+    media: &[PreparedMedia],
     tokens: MediaIds,
-) -> Result<Tensor<B, 3>> {
+) -> Result<Tensor<3>> {
     let [batch, n, width] = embeddings.dims();
     if batch != 1
         || n != ids.len()
@@ -164,12 +164,12 @@ pub fn bind_embeddings<B: Backend>(
 }
 
 /// Restore generated assistant speech from its original codebook embeddings.
-pub fn bind_speech_frames<B: Backend>(
+pub fn bind_speech_frames(
     ids: &[u32],
-    mut embeddings: Tensor<B, 3>,
+    mut embeddings: Tensor<3>,
     token: u32,
-    frames: &[Tensor<B, 3>],
-) -> Result<Tensor<B, 3>> {
+    frames: &[Tensor<3>],
+) -> Result<Tensor<3>> {
     let [batch, length, width] = embeddings.dims();
     let positions: Vec<_> = ids
         .iter()

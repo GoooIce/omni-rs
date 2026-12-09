@@ -1,7 +1,5 @@
 #![cfg(feature = "cpu")]
 
-use burn::backend::{Autodiff, NdArray};
-use burn::tensor::backend::Backend;
 use omni_rsi::speech_audio_round::{AudioRoundOptions, train_audio_round};
 use omni_rsi::{
     speech_audio_checkpoint::{
@@ -13,8 +11,6 @@ use omni_rsi::{
 };
 use sha2::{Digest, Sha256};
 use std::{fs, sync::atomic::AtomicBool};
-
-type Cpu = Autodiff<NdArray<f32>>;
 
 #[test]
 fn starting_a_new_run_never_overwrites_existing_audio_state() {
@@ -31,7 +27,11 @@ fn starting_a_new_run_never_overwrites_existing_audio_state() {
         max_updates: 1,
         resume: false,
     };
-    let result = train_audio_round::<Cpu>(&options, &Default::default(), &AtomicBool::new(false));
+    let result = train_audio_round(
+        &options,
+        &burn::tensor::Device::flex().autodiff(),
+        &AtomicBool::new(false),
+    );
     assert!(result.err().unwrap().contains("already exists"));
     assert_eq!(
         fs::read(previous.join("latest.json")).unwrap(),
@@ -88,23 +88,29 @@ fn resume_rejects_changed_data_before_loading_or_replacing_state() {
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let stop = AtomicBool::new(false);
     let dataset = AudioDataset::load(&data, &stop).unwrap();
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let protocol = AudioProtocol {
         version: 1,
         base_hash: omni_lfm3::speech_adapter::source_fingerprint(&model).unwrap(),
         codec_hash: file_hash(&codec.join("model.safetensors")).unwrap(),
         dataset_hash: dataset.digest().into(),
         implementation_hash: audio_implementation_hash().unwrap(),
-        backend: Cpu::name(&device),
+        backend: omni_rsi::speech_training::backend_name(&device),
         width: 16,
         train_records: 1,
         mask_seed: 159,
     };
     assert_eq!(
-        AudioProtocol::for_dataset(&model, &dataset, Cpu::name(&device), &stop).unwrap(),
+        AudioProtocol::for_dataset(
+            &model,
+            &dataset,
+            omni_rsi::speech_training::backend_name(&device),
+            &stop
+        )
+        .unwrap(),
         protocol
     );
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     AudioCheckpoint::new(protocol, AudioProgress::default(), &optimizer)
         .unwrap()
         .save(&state)
@@ -121,7 +127,7 @@ fn resume_rejects_changed_data_before_loading_or_replacing_state() {
         max_updates: 1,
         resume: true,
     };
-    let error = match train_audio_round::<Cpu>(&options, &device, &stop) {
+    let error = match train_audio_round(&options, &device, &stop) {
         Ok(_) => panic!("accepted modified data"),
         Err(error) => error,
     };
@@ -134,14 +140,14 @@ fn audio_checkpoints_leave_legacy_speech_state_untouched() {
     let root = tempfile::tempdir().unwrap();
     let legacy = root.path().join("latest.json");
     fs::write(&legacy, b"legacy speech checkpoint pointer").unwrap();
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let protocol = AudioProtocol {
         version: 1,
         base_hash: "1".repeat(64),
         codec_hash: "2".repeat(64),
         dataset_hash: "3".repeat(64),
         implementation_hash: audio_implementation_hash().unwrap(),
-        backend: Cpu::name(&device),
+        backend: omni_rsi::speech_training::backend_name(&device),
         width: 16,
         train_records: 1,
         mask_seed: 159,
@@ -151,7 +157,7 @@ fn audio_checkpoints_leave_legacy_speech_state_untouched() {
             .unwrap()
             .is_none()
     );
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     AudioCheckpoint::new(protocol, AudioProgress::default(), &optimizer)
         .unwrap()
         .save(root.path())
@@ -221,19 +227,19 @@ fn indexed_codec_is_accepted_and_its_shards_bind_the_checkpoint_and_targets() {
     )
     .unwrap();
     let dataset = AudioDataset::load(&data, &stop).unwrap();
-    let device = Default::default();
+    let device = burn::tensor::Device::flex().autodiff();
     let protocol = AudioProtocol {
         version: 1,
         base_hash: omni_lfm3::speech_adapter::source_fingerprint(&model).unwrap(),
         codec_hash,
         dataset_hash: dataset.digest().into(),
         implementation_hash: audio_implementation_hash().unwrap(),
-        backend: Cpu::name(&device),
+        backend: omni_rsi::speech_training::backend_name(&device),
         width: 16,
         train_records: 1,
         mask_seed: 159,
     };
-    let optimizer = SpeechOptimizer::<Cpu>::new(16, 4, 761, &device).unwrap();
+    let optimizer = SpeechOptimizer::new(16, 4, 761, &device).unwrap();
     AudioCheckpoint::new(protocol, AudioProgress::default(), &optimizer)
         .unwrap()
         .save(&state)
@@ -248,9 +254,7 @@ fn indexed_codec_is_accepted_and_its_shards_bind_the_checkpoint_and_targets() {
         max_updates: 1,
         resume: true,
     };
-    let error = train_audio_round::<Cpu>(&options, &device, &stop)
-        .err()
-        .unwrap();
+    let error = train_audio_round(&options, &device, &stop).err().unwrap();
     assert!(
         !error.contains("No such file"),
         "indexed codec was not admitted: {error}"
@@ -264,9 +268,7 @@ fn indexed_codec_is_accepted_and_its_shards_bind_the_checkpoint_and_targets() {
         "did not reach model loading: {error}"
     );
     fs::write(codec.join("part.safetensors"), b"changed codec shard").unwrap();
-    let error = train_audio_round::<Cpu>(&options, &device, &stop)
-        .err()
-        .unwrap();
+    let error = train_audio_round(&options, &device, &stop).err().unwrap();
     assert!(
         error.contains("codec") || error.contains("does not match"),
         "{error}"
@@ -277,9 +279,7 @@ fn indexed_codec_is_accepted_and_its_shards_bind_the_checkpoint_and_targets() {
         br#"{ "weight_map":{"a":"part.safetensors"}}"#,
     )
     .unwrap();
-    let error = train_audio_round::<Cpu>(&options, &device, &stop)
-        .err()
-        .unwrap();
+    let error = train_audio_round(&options, &device, &stop).err().unwrap();
     assert!(
         error.contains("codec") || error.contains("does not match"),
         "{error}"
@@ -332,21 +332,23 @@ fn audio_training_resumes_with_the_same_optimizer_and_data() {
         max_updates: 1,
         resume: false,
     };
-    let first = train_audio_round::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    let first =
+        train_audio_round(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     assert_eq!(first.progress.updates, 1);
     options.resume = true;
     let pointer = state.join("audio-conditioned-v1/latest.json");
     let before_cancel = fs::read(&pointer).unwrap();
     stop.store(true, std::sync::atomic::Ordering::Release);
-    assert!(train_audio_round::<Cpu>(&options, &Default::default(), &stop).is_err());
+    assert!(train_audio_round(&options, &burn::tensor::Device::flex().autodiff(), &stop).is_err());
     assert_eq!(fs::read(&pointer).unwrap(), before_cancel);
     stop.store(false, std::sync::atomic::Ordering::Release);
-    let resumed = train_audio_round::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    let resumed =
+        train_audio_round(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     assert_eq!(resumed.progress.updates, 2);
     let resumed_weights = AudioCheckpoint::load(&state, &resumed.protocol)
         .unwrap()
         .unwrap()
-        .restore::<Cpu>(&Default::default())
+        .restore(&burn::tensor::Device::flex().autodiff())
         .unwrap()
         .export()
         .unwrap();
@@ -354,12 +356,13 @@ fn audio_training_resumes_with_the_same_optimizer_and_data() {
     options.state = &uninterrupted_state;
     options.resume = false;
     options.max_updates = 2;
-    let uninterrupted = train_audio_round::<Cpu>(&options, &Default::default(), &stop).unwrap();
+    let uninterrupted =
+        train_audio_round(&options, &burn::tensor::Device::flex().autodiff(), &stop).unwrap();
     let uninterrupted_weights =
         AudioCheckpoint::load(&uninterrupted_state, &uninterrupted.protocol)
             .unwrap()
             .unwrap()
-            .restore::<Cpu>(&Default::default())
+            .restore(&burn::tensor::Device::flex().autodiff())
             .unwrap()
             .export()
             .unwrap();

@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 mod packed;
 mod serial;
 
-pub(crate) enum Started<B: Backend> {
-    Running(Box<Synthesis<B>>),
+pub(crate) enum Started {
+    Running(Box<Synthesis>),
     Stopped(SynthesisReport),
 }
-pub(crate) struct Member<'a, B: Backend> {
-    pub request: &'a mut Synthesis<B>,
+pub(crate) struct Member<'a> {
+    pub request: &'a mut Synthesis,
     pub cancel: &'a AtomicBool,
 }
 pub(crate) struct BatchStep {
@@ -24,16 +24,16 @@ enum End {
     Interrupted,
 }
 
-pub(crate) struct Synthesis<B: Backend> {
+pub(crate) struct Synthesis {
     options: SynthesisOptions,
     sampler: sampling::Sampler,
-    cond: Tensor<B, 3>,
-    uncond: Option<Tensor<B, 3>>,
-    cond_cache: TransformerCache<B>,
-    uncond_cache: TransformerCache<B>,
-    codec: codec::CodecState<B>,
-    codes: Vec<Tensor<B, 2, Int>>,
-    pending: Vec<Tensor<B, 2, Int>>,
+    cond: Tensor<3>,
+    uncond: Option<Tensor<3>>,
+    cond_cache: TransformerCache,
+    uncond_cache: TransformerCache,
+    codec: codec::CodecState,
+    codes: Vec<Tensor<2, Int>>,
+    pending: Vec<Tensor<2, Int>>,
     delivery: Delivery,
     limit: usize,
     profiler: Option<profile::Profiler>,
@@ -86,17 +86,17 @@ impl Delivery {
     }
 }
 
-impl<B: Backend> Synthesis<B> {
+impl Synthesis {
     pub(crate) fn prepare(
-        model: &Model<B>,
+        model: &Model,
         options: &SynthesisOptions,
         cancel: &AtomicBool,
         profile: bool,
-    ) -> Result<Started<B>> {
+    ) -> Result<Started> {
         options.validate()?;
         let delivery = Delivery::new(Instant::now());
         let mut profiler = if profile {
-            Some(profile::Profiler::new::<B>(&model.device)?)
+            Some(profile::Profiler::new(&model.device)?)
         } else {
             None
         };
@@ -113,7 +113,7 @@ impl<B: Backend> Synthesis<B> {
         let mut cond_cache = model.backbone.cache_with_paging(options.paged_attention);
         let mut uncond_cache = model.backbone.cache_with_paging(options.paged_attention);
         if let Some(profiler) = &mut profiler {
-            profiler.mark::<B>("prepare", &model.device)?;
+            profiler.mark("prepare", &model.device)?;
         }
         let Some(cond) =
             model.prefill(&prompt, options.reference.as_ref(), &mut cond_cache, cancel)?
@@ -154,30 +154,30 @@ impl<B: Backend> Synthesis<B> {
             completed: false,
         })))
     }
-    fn mark(&mut self, model: &Model<B>, name: &'static str) -> Result<()> {
+    fn mark(&mut self, model: &Model, name: &'static str) -> Result<()> {
         if let Some(profiler) = &mut self.profiler {
-            profiler.mark::<B>(name, &model.device)?;
+            profiler.mark(name, &model.device)?;
         }
         Ok(())
     }
-    fn hidden(&self) -> Tensor<B, 3> {
+    fn hidden(&self) -> Tensor<3> {
         match &self.uncond {
             Some(u) => Tensor::cat(vec![self.cond.clone(), u.clone()], 0),
             None => self.cond.clone(),
         }
     }
-    fn guided(&self, scores: Tensor<B, 3>) -> Tensor<B, 3> {
-        Model::<B>::guided_logits(scores, self.options.guidance_scale)
+    fn guided(&self, scores: Tensor<3>) -> Tensor<3> {
+        Model::guided_logits(scores, self.options.guidance_scale)
     }
     fn device_sampling(&self) -> bool {
         !self.options.cpu_depth_sampling && self.options.sampling.top_p == 1.0
     }
     fn begin_frame(
         &mut self,
-        model: &Model<B>,
+        model: &Model,
         scores: &[f32],
-        hidden: Tensor<B, 3>,
-    ) -> Result<Option<Frame<B>>> {
+        hidden: Tensor<3>,
+    ) -> Result<Option<Frame>> {
         let first = self.sampler.sample(scores, true)?;
         self.mark(model, "semantic_sample")?;
         if first == model.config.vocab_size as u32 {
@@ -187,8 +187,7 @@ impl<B: Backend> Synthesis<B> {
         let embedding = model.codebook_embedding(0, token.clone());
         let lanes = hidden.dims()[0];
         let noise = if self.device_sampling() {
-            self.sampler
-                .prepare_noise::<B>(CODEBOOKS - 1, &model.device)
+            self.sampler.prepare_noise(CODEBOOKS - 1, &model.device)
         } else {
             None
         };
@@ -202,10 +201,10 @@ impl<B: Backend> Synthesis<B> {
     }
     fn sample_depth(
         &mut self,
-        model: &Model<B>,
-        frame: &mut Frame<B>,
+        model: &Model,
+        frame: &mut Frame,
         codebook: usize,
-        scores: Tensor<B, 3>,
+        scores: Tensor<3>,
     ) -> Result<()> {
         let token = if self.device_sampling() {
             self.sampler.sample_device_with_noise(
@@ -216,10 +215,10 @@ impl<B: Backend> Synthesis<B> {
                     .map(|n| n.clone().slice([codebook - 1..codebook, 0..1, 0..2048])),
             )
         } else {
-            model.token(self.sampler.sample(
-                &Model::<B>::logits(scores, self.options.guidance_scale)?,
-                false,
-            )?)
+            model.token(
+                self.sampler
+                    .sample(&Model::logits(scores, self.options.guidance_scale)?, false)?,
+            )
         };
         let embedding = model.codebook_embedding(codebook, token.clone());
         frame.input = embedding.clone().repeat_dim(0, frame.lanes);
@@ -229,7 +228,7 @@ impl<B: Backend> Synthesis<B> {
     }
     fn emit_pending(
         &mut self,
-        model: &Model<B>,
+        model: &Model,
         cancel: &AtomicBool,
         emit: &mut impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<bool> {
@@ -248,8 +247,8 @@ impl<B: Backend> Synthesis<B> {
     }
     fn accept_frame(
         &mut self,
-        model: &Model<B>,
-        frame: Frame<B>,
+        model: &Model,
+        frame: Frame,
         cancel: &AtomicBool,
         emit: &mut impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<Option<End>> {
@@ -277,13 +276,13 @@ impl<B: Backend> Synthesis<B> {
             .sum_dim(1)
             .cast(model.precision.dtype());
         self.mark(model, "audio_embedding")?;
-        self.cond = Model::<B>::last(
+        self.cond = Model::last(
             model
                 .backbone
                 .forward(embedding.clone(), &mut self.cond_cache),
         );
         if self.uncond.is_some() {
-            self.uncond = Some(Model::<B>::last(
+            self.uncond = Some(Model::last(
                 model.backbone.forward(embedding, &mut self.uncond_cache),
             ));
         }
@@ -292,7 +291,7 @@ impl<B: Backend> Synthesis<B> {
     }
     fn finish(
         &mut self,
-        model: &Model<B>,
+        model: &Model,
         mut end: End,
         cancel: &AtomicBool,
         emit: &mut impl FnMut(&[f32]) -> Result<()>,
@@ -320,7 +319,7 @@ impl<B: Backend> Synthesis<B> {
             pollster::block_on(Tensor::cat(std::mem::take(&mut self.codes), 0).into_data_async())
                 .map_err(|e| Error::Inference(e.to_string()))?
                 .convert::<i32>()
-                .to_vec::<i32>()
+                .try_to_vec::<i32>()
                 .map_err(|e| Error::Inference(e.to_string()))?
                 .as_chunks::<CODEBOOKS>()
                 .0
@@ -337,7 +336,7 @@ impl<B: Backend> Synthesis<B> {
     }
     pub(crate) fn run_serial(
         mut self,
-        model: &Model<B>,
+        model: &Model,
         cancel: &AtomicBool,
         emit: &mut impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<SynthesisReport> {
@@ -354,8 +353,8 @@ impl<B: Backend> Synthesis<B> {
         self.finish(model, end, cancel, emit)
     }
     pub(crate) fn advance_batch(
-        model: &Model<B>,
-        members: &mut [Member<'_, B>],
+        model: &Model,
+        members: &mut [Member<'_>],
         emit: &mut impl FnMut(usize, &[f32]) -> Result<()>,
     ) -> BatchStep {
         let mut completed = BTreeMap::new();
@@ -377,9 +376,9 @@ impl<B: Backend> Synthesis<B> {
         let computed = ready.len();
         if !ready.is_empty() {
             #[allow(clippy::let_unit_value)]
-            let _routing = crate::routing::metal_phase::<B>(&model.device);
+            let _routing = crate::routing::metal_phase(&model.device);
             if let Err(error) = packed::advance(model, members, &ready, emit, &mut completed) {
-                let _ = B::sync(&model.device);
+                let _ = model.device.sync();
                 let message = error.to_string();
                 for i in ready {
                     completed
@@ -394,20 +393,20 @@ impl<B: Backend> Synthesis<B> {
         }
     }
 }
-struct Frame<B: Backend> {
+struct Frame {
     lanes: usize,
-    input: Tensor<B, 3>,
-    embeddings: Vec<Tensor<B, 3>>,
-    tokens: Vec<Tensor<B, 1, Int>>,
-    noise: Option<Tensor<B, 3>>,
+    input: Tensor<3>,
+    embeddings: Vec<Tensor<3>>,
+    tokens: Vec<Tensor<1, Int>>,
+    noise: Option<Tensor<3>>,
 }
-fn depth_logits<B: Backend>(
-    model: &Model<B>,
-    input: Tensor<B, 3>,
-    cache: &mut TransformerCache<B>,
+fn depth_logits(
+    model: &Model,
+    input: Tensor<3>,
+    cache: &mut TransformerCache,
     book: usize,
-) -> Tensor<B, 3> {
-    let output = Model::<B>::last(
+) -> Tensor<3> {
+    let output = Model::last(
         model
             .depth
             .forward(model.depth_projection.forward(input), cache),

@@ -4,7 +4,7 @@
 //! Requires no `training` / `AutodiffBackend` feature and never reads private
 //! blind holdout secrets or activates any candidate.
 
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use omni_lfm3::LoopCdRef;
 use omni_rsi::{
     number_candidate_gate::{
@@ -13,6 +13,7 @@ use omni_rsi::{
         verify_candidate_registration,
     },
     number_development::ToolPaths,
+    speech_training::backend_name,
 };
 use std::{
     path::PathBuf,
@@ -22,12 +23,19 @@ use std::{
     },
 };
 
-#[cfg(feature = "metal")]
-type EvalBackend = omni_lfm3::NativeGpu;
-#[cfg(all(not(feature = "metal"), feature = "cpu"))]
-type EvalBackend = burn::backend::NdArray<f32>;
 #[cfg(not(any(feature = "metal", feature = "cpu")))]
 compile_error!("select the cpu or metal feature");
+
+fn eval_device() -> Device {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        Device::metal(Default::default())
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        Device::flex()
+    }
+}
 
 const USAGE: &str = "\
 Usage:
@@ -202,8 +210,8 @@ fn execute() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
-    let device = Default::default();
-    let backend = EvalBackend::name(&device);
+    let device = eval_device();
+    let backend = backend_name(&device);
     let evaluator = std::env::current_exe().map_err(|e| e.to_string())?;
     let options = GateOptions {
         data_root: &data,
@@ -249,13 +257,7 @@ fn execute() -> Result<(), String> {
         }
         "dev" => {
             let report_dir = cli.report_dir.ok_or("dev requires --report-dir")?;
-            evaluate_development_native::<EvalBackend>(
-                &options,
-                &registration,
-                &report_dir,
-                &device,
-                &stop,
-            )?
+            evaluate_development_native(&options, &registration, &report_dir, &device, &stop)?
         }
         "recheck" => {
             let report_dir = cli.report_dir.ok_or("recheck requires --report-dir")?;
@@ -266,7 +268,7 @@ fn execute() -> Result<(), String> {
             let report_dir = cli
                 .report_dir
                 .ok_or("chinese-regression requires --report-dir")?;
-            evaluate_chinese_regression_native::<EvalBackend>(
+            evaluate_chinese_regression_native(
                 &options,
                 &registration,
                 &report_dir,

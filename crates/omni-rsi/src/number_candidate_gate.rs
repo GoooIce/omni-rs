@@ -35,7 +35,7 @@ use crate::{
     safe_fs::{AnchoredDir, read_single_link_child as anchored_single_link_child},
     speech_number_evaluation::{answer_number, mentions_number},
 };
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use omni_lfm3::{
     LoopAdapterConfig, LoopCdRef, LoopRuntimeOptions, Precision,
     config::Config as Lfm3Config,
@@ -1068,8 +1068,8 @@ fn build_gate_summary(
     (gate, missing, failures)
 }
 
-fn infer_lfm3_audio_streaming<B: Backend>(
-    model: &OmniModel<B>,
+fn infer_lfm3_audio_streaming(
+    model: &OmniModel,
     instruction: &str,
     samples: &[f32],
     options: &GenerationOptions,
@@ -1147,23 +1147,23 @@ fn infer_lfm3_audio_streaming<B: Backend>(
 
 /// Reusable arm-by-arm native `lfm3-omni` model lifecycle (`baseline` then
 /// `candidate`) supporting `StockBase`, `StandaloneWeights`, and `LoopAdapter`.
-struct NativeArmModel<B: Backend> {
+struct NativeArmModel {
     base_model_dir: PathBuf,
     candidate: CandidateArtifact,
     precision: Precision,
-    device: B::Device,
+    device: Device,
     options: GenerationOptions,
     instruction: String,
     active_arm: Option<String>,
-    model: Option<OmniModel<B>>,
+    model: Option<OmniModel>,
 }
 
-impl<B: Backend> NativeArmModel<B> {
+impl NativeArmModel {
     fn new(
         base_model_dir: PathBuf,
         candidate: CandidateArtifact,
         precision: CandidatePrecision,
-        device: B::Device,
+        device: Device,
         options: GenerationOptions,
     ) -> Self {
         Self {
@@ -1178,7 +1178,7 @@ impl<B: Backend> NativeArmModel<B> {
         }
     }
 
-    fn ensure_arm(&mut self, arm: &str) -> Result<&OmniModel<B>, String> {
+    fn ensure_arm(&mut self, arm: &str) -> Result<&OmniModel, String> {
         if self.active_arm.as_deref() == Some(arm) {
             return self
                 .model
@@ -1187,9 +1187,8 @@ impl<B: Backend> NativeArmModel<B> {
         }
         match (self.active_arm.as_deref(), arm) {
             (None, "baseline") => {
-                let mut model =
-                    OmniModel::<B>::load(&self.base_model_dir, self.precision, &self.device)
-                        .map_err(|e| e.to_string())?;
+                let mut model = OmniModel::load(&self.base_model_dir, self.precision, &self.device)
+                    .map_err(|e| e.to_string())?;
                 model.text.clear_loop_adapter();
                 self.model = Some(model);
                 self.active_arm = Some("baseline".into());
@@ -1197,12 +1196,9 @@ impl<B: Backend> NativeArmModel<B> {
             (Some("baseline") | None, "candidate") => match &self.candidate {
                 CandidateArtifact::StockBase => {
                     if self.model.is_none() {
-                        let mut model = OmniModel::<B>::load(
-                            &self.base_model_dir,
-                            self.precision,
-                            &self.device,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let mut model =
+                            OmniModel::load(&self.base_model_dir, self.precision, &self.device)
+                                .map_err(|e| e.to_string())?;
                         model.text.clear_loop_adapter();
                         self.model = Some(model);
                     }
@@ -1213,12 +1209,9 @@ impl<B: Backend> NativeArmModel<B> {
                     runtime,
                 } => {
                     if self.model.is_none() {
-                        let model = OmniModel::<B>::load(
-                            &self.base_model_dir,
-                            self.precision,
-                            &self.device,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let model =
+                            OmniModel::load(&self.base_model_dir, self.precision, &self.device)
+                                .map_err(|e| e.to_string())?;
                         self.model = Some(model);
                     }
                     let model = self
@@ -1235,7 +1228,7 @@ impl<B: Backend> NativeArmModel<B> {
                     // Release base weights before loading standalone candidate weights
                     // to avoid holding two 2B models in device memory simultaneously.
                     self.model = None;
-                    let model = OmniModel::<B>::load(model_dir, self.precision, &self.device)
+                    let model = OmniModel::load(model_dir, self.precision, &self.device)
                         .map_err(|e| e.to_string())?;
                     self.model = Some(model);
                     self.active_arm = Some("candidate".into());
@@ -1269,17 +1262,17 @@ impl<B: Backend> NativeArmModel<B> {
 /// Native `lfm3-omni` holdout executor implementing `number_formal_holdout::HoldoutInference`.
 /// Can only be paired with an internally issued `VerifiedDevelopment` permit.
 #[allow(dead_code)]
-pub(crate) struct NativeHoldoutRunner<B: Backend> {
-    runner: NativeArmModel<B>,
+pub(crate) struct NativeHoldoutRunner {
+    runner: NativeArmModel,
 }
 
 #[allow(dead_code)]
-impl<B: Backend> NativeHoldoutRunner<B> {
+impl NativeHoldoutRunner {
     pub(crate) fn new(
         base_model_dir: PathBuf,
         candidate: CandidateArtifact,
         precision: CandidatePrecision,
-        device: B::Device,
+        device: Device,
         options: GenerationOptions,
     ) -> Self {
         Self {
@@ -1288,7 +1281,7 @@ impl<B: Backend> NativeHoldoutRunner<B> {
     }
 }
 
-impl<B: Backend> HoldoutInference for NativeHoldoutRunner<B> {
+impl HoldoutInference for NativeHoldoutRunner {
     fn infer(
         &mut self,
         arm: &str,
@@ -1523,15 +1516,15 @@ fn run_development_core(
 ///
 /// Works with any `B: Backend` (CPU or Metal, no `AutodiffBackend` / training).
 /// Never opens private holdout answers or activates any candidate.
-pub fn evaluate_development_native<B: Backend>(
+pub fn evaluate_development_native(
     options: &GateOptions<'_>,
     registration_dir: &Path,
     report_dir: &Path,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     let registered = verify_candidate_registration(options, registration_dir, stop)?;
-    let mut native = NativeArmModel::<B>::new(
+    let mut native = NativeArmModel::new(
         options.base_model_dir.to_path_buf(),
         options.candidate.clone(),
         options.precision,
@@ -1887,11 +1880,11 @@ pub fn recheck_candidate_report(
 
 /// Run the frozen Chinese text regression for any `CandidateArtifact` using
 /// native `lfm3-omni` (no `AutodiffBackend` / Burn training required).
-pub fn evaluate_chinese_regression_native<B: Backend>(
+pub fn evaluate_chinese_regression_native(
     options: &GateOptions<'_>,
     registration_dir: &Path,
     report_dir: &Path,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     let registered = verify_candidate_registration(options, registration_dir, stop)?;
@@ -1917,7 +1910,7 @@ pub fn evaluate_chinese_regression_native<B: Backend>(
     let gen_options = registered.generation_options();
 
     reserve_report_directory(report_dir)?;
-    let mut native = NativeArmModel::<B>::new(
+    let mut native = NativeArmModel::new(
         options.base_model_dir.to_path_buf(),
         options.candidate.clone(),
         options.precision,

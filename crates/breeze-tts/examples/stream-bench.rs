@@ -27,7 +27,6 @@ fn seed() -> u64 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use burn::backend::wgpu::{Metal, WgpuDevice, graphics, init_setup};
     let args: Vec<_> = std::env::args().collect();
     let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(&args[1])?)?;
     let output = PathBuf::from(&args[2]);
@@ -37,10 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("provide at least one case, one run and one frame".into());
     }
     std::fs::create_dir_all(&output)?;
-    let device = WgpuDevice::default();
-    let setup = init_setup::<graphics::Metal>(&device, Default::default());
-    eprintln!("{:?}", setup.adapter.get_info());
-    let mut model = Model::<Metal>::load(
+    let device = burn::tensor::Device::metal(Default::default());
+    eprintln!("{device:?}");
+    let mut model = Model::load(
         std::path::Path::new("models/Breeze-TTS-2"),
         Precision::F16,
         &device,

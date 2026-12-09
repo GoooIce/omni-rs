@@ -4,7 +4,6 @@ use crate::{
     speech_checkpoint::SpeechProtocol, speech_evaluation::SpeechEvaluation,
     speech_training::SpeechOptimizer,
 };
-use burn::tensor::backend::AutodiffBackend;
 use omni_lfm3::speech_adapter::{SpeechObservation, VerifiedAdapter};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,10 +12,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn publish<B: AutodiffBackend>(
+pub fn publish(
     state: &Path,
     protocol: &SpeechProtocol,
-    optimizer: &SpeechOptimizer<B>,
+    optimizer: &SpeechOptimizer,
     results: &[SpeechObservation],
 ) -> Result<Option<PathBuf>, String> {
     let evaluation = SpeechEvaluation::fixed()?;

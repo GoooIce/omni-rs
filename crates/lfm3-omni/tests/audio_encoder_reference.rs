@@ -1,7 +1,4 @@
-use burn::{
-    backend::NdArray,
-    tensor::{Tensor, TensorData},
-};
+use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{
     Precision,
     audio_encoder::{AudioEncoder, AudioEncoderConfig},
@@ -10,7 +7,6 @@ use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::path::PathBuf;
 
-type Cpu = NdArray<f32>;
 #[derive(Deserialize)]
 struct Reference {
     features: Vec<Vec<f32>>,
@@ -25,19 +21,15 @@ fn encoded_audio_embeddings_match_official_encoder_and_projector() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let config = AudioEncoderConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let model =
-        AudioEncoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+    let device = Device::flex();
+    let model = AudioEncoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let bins = reference.features.len();
     let frames = reference.features[0].len();
     let data: Vec<_> = reference.features.into_iter().flatten().collect();
-    let input = Tensor::from_data(
-        TensorData::new(data, [1, bins, frames]),
-        &Default::default(),
-    );
+    let input = Tensor::from_data(TensorData::new(data, [1, bins, frames]), &device);
     let actual = model.encode(input).unwrap();
     assert_eq!(actual.dims(), [1, reference.length, 24]);
-    let actual = actual.into_data().to_vec::<f32>().unwrap();
+    let actual = actual.into_data().try_to_vec::<f32>().unwrap();
     let expected: Vec<_> = reference.projected.into_iter().flatten().collect();
     let max = actual
         .iter()
@@ -57,9 +49,8 @@ fn streaming_encoder_emits_completed_audio_tokens_and_flushes_tail() {
         serde_json::from_slice(&std::fs::read(fixture.join("expected.json")).unwrap()).unwrap();
     let config = AudioEncoderConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let model =
-        AudioEncoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+    let device = Device::flex();
+    let model = AudioEncoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let bins = reference.features.len();
     let mut stream = model.new_stream();
     let mut actual = Vec::new();
@@ -69,15 +60,12 @@ fn streaming_encoder_emits_completed_audio_tokens_and_flushes_tail() {
             .iter()
             .flat_map(|row| row[start..end].iter().copied())
             .collect();
-        let input = Tensor::from_data(
-            TensorData::new(data, [1, bins, end - start]),
-            &Default::default(),
-        );
+        let input = Tensor::from_data(TensorData::new(data, [1, bins, end - start]), &device);
         if let Some(output) = model
             .encode_stream(Some(input), &mut stream, false)
             .unwrap()
         {
-            actual.extend(output.into_data().to_vec::<f32>().unwrap());
+            actual.extend(output.into_data().try_to_vec::<f32>().unwrap());
         }
     }
     assert!(
@@ -85,7 +73,7 @@ fn streaming_encoder_emits_completed_audio_tokens_and_flushes_tail() {
         "completed tokens must arrive before finalization"
     );
     if let Some(output) = model.encode_stream(None, &mut stream, true).unwrap() {
-        actual.extend(output.into_data().to_vec::<f32>().unwrap());
+        actual.extend(output.into_data().try_to_vec::<f32>().unwrap());
     }
     assert!(model.encode_stream(None, &mut stream, true).is_err());
     let expected: Vec<_> = reference.projected.into_iter().flatten().collect();
@@ -106,9 +94,8 @@ fn pcm_stream_flushes_matches_offline_and_keeps_sessions_isolated() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio_encoder_128");
     let config = AudioEncoderConfig::load(&fixture).unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let device = Default::default();
-    let model =
-        AudioEncoder::<Cpu>::from_weights(&weights, config, Precision::F32, &device).unwrap();
+    let device = Device::flex();
+    let model = AudioEncoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let pcm: Vec<f32> = (0..6503)
         .map(|n| ((n as f32) * 0.013).sin() * 0.1)
         .collect();
@@ -121,7 +108,7 @@ fn pcm_stream_flushes_matches_offline_and_keeps_sessions_isolated() {
         .encode(input)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let stop = AtomicBool::new(false);
     let mut stream = AudioInputStream::new(&model, &device);
@@ -134,7 +121,7 @@ fn pcm_stream_flushes_matches_offline_and_keeps_sessions_isolated() {
         panic!("expected an audio snapshot before input ends")
     };
     assert_eq!(snapshot.dims()[0], emitted);
-    let snapshot = snapshot.into_data().to_vec::<f32>().unwrap();
+    let snapshot = snapshot.into_data().try_to_vec::<f32>().unwrap();
     stream
         .push(&model, &pcm[3200..5000], 16_000, false, &stop)
         .unwrap();
@@ -145,7 +132,7 @@ fn pcm_stream_flushes_matches_offline_and_keeps_sessions_isolated() {
     let PreparedMedia::Audio(actual) = stream.finish().unwrap() else {
         panic!("expected audio")
     };
-    let actual = actual.into_data().to_vec::<f32>().unwrap();
+    let actual = actual.into_data().try_to_vec::<f32>().unwrap();
     assert_eq!(actual.len(), expected.len());
     assert!(
         snapshot

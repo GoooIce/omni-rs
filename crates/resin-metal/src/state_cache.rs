@@ -33,7 +33,7 @@
 //!
 //! The namespace fingerprints the weights, not the compute backend: entries
 //! written by one backend/precision (e.g. the F16 Metal runner) are meant to
-//! be read by the same one, not by the F32 NdArray runner. The stored dtype is
+//! be read by the same one, not by the F32 Flex runner. The stored dtype is
 //! part of every entry, but a backend that cannot represent it is out of scope
 //! here; use separate cache roots when switching backends.
 //!
@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::UNIX_EPOCH;
 
-use burn::tensor::{DType, Tensor, TensorData, backend::Backend};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -300,11 +300,7 @@ impl CheckpointPayload {
 
     /// Read `tensor` back from the device and append it under `name`. Must run
     /// on the thread that owns the device (the session's idle boundary).
-    pub fn push<B: Backend, const D: usize>(
-        &mut self,
-        name: impl Into<String>,
-        tensor: &Tensor<B, D>,
-    ) {
+    pub fn push<const D: usize>(&mut self, name: impl Into<String>, tensor: &Tensor<D>) {
         self.tensors.push(CheckpointTensor {
             name: name.into(),
             data: tensor.clone().into_data(),
@@ -337,11 +333,8 @@ impl CheckpointPayload {
 
 /// Rebuild a typed tensor from stored data, refusing a wrong rank instead of
 /// panicking on a corrupted entry.
-pub fn tensor_from<B: Backend, const D: usize>(
-    data: TensorData,
-    device: &B::Device,
-) -> Option<Tensor<B, D>> {
-    if data.shape.rank() != D {
+pub fn tensor_from<const D: usize>(data: TensorData, device: &Device) -> Option<Tensor<D>> {
+    if data.shape().rank() != D {
         return None;
     }
     Some(Tensor::from_data(data, device))
@@ -721,21 +714,22 @@ fn encode_file(
         if !names.insert(tensor.name.as_str()) {
             return Err(format!("duplicate checkpoint tensor {:?}", tensor.name));
         }
-        let Some(dtype) = dtype_name(tensor.data.dtype) else {
+        let Some(dtype) = dtype_name(tensor.data.dtype()) else {
             return Err(format!(
                 "checkpoint tensor {:?} has unsupported dtype {:?}",
-                tensor.name, tensor.data.dtype
+                tensor.name,
+                tensor.data.dtype()
             ));
         };
-        let shape = tensor.data.shape.to_vec();
+        let shape = tensor.data.shape().to_vec();
         if shape.is_empty() {
             return Err(format!("checkpoint tensor {:?} has rank 0", tensor.name));
         }
-        let bytes = tensor.data.bytes.to_vec();
+        let bytes = tensor.data.as_bytes();
         let expected = shape
             .iter()
             .try_fold(1usize, |total, &dim| total.checked_mul(dim))
-            .map(|elements| elements.saturating_mul(tensor.data.dtype.size()))
+            .map(|elements| elements.saturating_mul(tensor.data.dtype().size()))
             .ok_or_else(|| format!("checkpoint tensor {:?} shape overflows", tensor.name))?;
         if bytes.len() != expected {
             return Err(format!(
@@ -1099,16 +1093,16 @@ mod tests {
         );
         assert_eq!(stored.payload.tensors.len(), 2);
         assert_eq!(stored.payload.tensors[0].name, "kv.0.k");
-        assert_eq!(stored.payload.tensors[0].data.dtype, DType::F32);
-        assert_eq!(stored.payload.tensors[0].data.shape.as_slice(), &[2, 2]);
+        assert_eq!(stored.payload.tensors[0].data.dtype(), DType::F32);
+        assert_eq!(stored.payload.tensors[0].data.shape().as_slice(), &[2, 2]);
         assert_eq!(
-            stored.payload.tensors[0].data.bytes.to_vec(),
-            original.tensors[0].data.bytes.to_vec()
+            stored.payload.tensors[0].data.as_bytes(),
+            original.tensors[0].data.as_bytes()
         );
-        assert_eq!(stored.payload.tensors[1].data.dtype, DType::F16);
+        assert_eq!(stored.payload.tensors[1].data.dtype(), DType::F16);
         assert_eq!(
-            stored.payload.tensors[1].data.bytes.to_vec(),
-            vec![0x00, 0x3c, 0x00, 0xbc]
+            stored.payload.tensors[1].data.as_bytes(),
+            &[0x00, 0x3c, 0x00, 0xbc]
         );
 
         // A fresh open rebuilds the index from the directory scan.

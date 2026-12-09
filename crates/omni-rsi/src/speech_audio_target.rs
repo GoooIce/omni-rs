@@ -8,7 +8,8 @@ use crate::fingerprint::{
     target_codec_hash_for_encoding,
 };
 use crate::speech_target_format::{MAX_TARGET_CODEBOOKS, TARGET_SAMPLE_RATE, TargetCodeFormat};
-use burn::tensor::backend::Backend;
+use crate::speech_training::backend_name;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     codec::{CodecConfig, CodecEncoder},
@@ -134,8 +135,12 @@ fn preparation_sources() -> Vec<(&'static str, &'static [u8])> {
         ),
         source!("vendor/burn/lib.rs", "../../../vendor/burn/src/lib.rs"),
         source!(
-            "vendor/burn/backend.rs",
-            "../../../vendor/burn/src/backend.rs"
+            "vendor/burn-dispatch/backend.rs",
+            "../../../vendor/burn-dispatch/src/backend.rs"
+        ),
+        source!(
+            "vendor/burn-dispatch/device.rs",
+            "../../../vendor/burn-dispatch/src/device.rs"
         ),
         source!("vendor/burn/Cargo.toml", "../../../vendor/burn/Cargo.toml"),
         source!("Cargo.toml", "../Cargo.toml"),
@@ -263,13 +268,13 @@ fn encode_target_impl(
 }
 
 /// Load the exact local LiquidCodec encoder and emit validated target frames.
-pub fn encode_target<B: Backend>(
+pub fn encode_target(
     model: &Path,
     wav: &Path,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<EncodedTarget, String> {
-    let mut encoder: Option<CodecEncoder<B>> = None;
+    let mut encoder: Option<CodecEncoder> = None;
     let mut result = encode_target_impl(
         model,
         wav,
@@ -290,7 +295,7 @@ pub fn encode_target<B: Backend>(
                     CodecConfig::from_bytes(&captured_config).map_err(|error| error.to_string())?;
                 let weights = Weights::from_bytes(shards).map_err(|error| error.to_string())?;
                 encoder = Some(
-                    CodecEncoder::<B>::from_weights(&weights, config, Precision::F32, device)
+                    CodecEncoder::from_weights(&weights, config, Precision::F32, device)
                         .map_err(|error| error.to_string())?,
                 );
             }
@@ -302,7 +307,7 @@ pub fn encode_target<B: Backend>(
         },
     )?;
     result.encoding = "local_liquidcodec_f32";
-    result.runtime_backend = B::name(device);
+    result.runtime_backend = backend_name(device);
     Ok(result)
 }
 

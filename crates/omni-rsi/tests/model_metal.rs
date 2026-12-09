@@ -1,6 +1,6 @@
 #![cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 
-use burn::backend::wgpu::WgpuDevice;
+use burn::tensor::Device;
 use omni_rsi::{
     chart::{ChartSpec, Question, render, verify},
     model::FrozenReader,
@@ -11,10 +11,10 @@ use std::{path::PathBuf, sync::atomic::AtomicBool};
 #[ignore = "requires the official LFM3 Omni checkpoint and Apple Metal"]
 fn real_model_writes_a_verified_chart_and_extracts_image_conditioned_features() {
     let directory = PathBuf::from(std::env::var("LFM3_MODEL_DIR").expect("LFM3_MODEL_DIR"));
-    let reader = FrozenReader::<omni_lfm3::NativeGpu>::load(
+    let reader = FrozenReader::load(
         &directory,
         omni_lfm3::Precision::F16,
-        &WgpuDevice::default(),
+        &Device::metal(Default::default()),
     )
     .unwrap();
     let stop = AtomicBool::new(false);
@@ -55,10 +55,10 @@ fn real_round_updates_a_reader_and_publishes_only_after_dev_validation() {
     let directory = PathBuf::from(std::env::var("LFM3_MODEL_DIR").expect("LFM3_MODEL_DIR"));
     let stop = AtomicBool::new(false);
     let fingerprint = model_fingerprint(&directory, &stop).unwrap();
-    let reader = FrozenReader::<omni_lfm3::NativeGpu>::load(
+    let reader = FrozenReader::load(
         &directory,
         omni_lfm3::Precision::F16,
-        &WgpuDevice::default(),
+        &Device::metal(Default::default()),
     )
     .unwrap();
     let root = tempfile::tempdir().unwrap();

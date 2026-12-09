@@ -1,4 +1,4 @@
-use burn::backend::NdArray;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     codec::{Codec, CodecConfig, CodecEncoder},
@@ -8,7 +8,6 @@ use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::path::PathBuf;
 
-type Cpu = NdArray<f32>;
 #[derive(Deserialize)]
 struct Reference {
     frames: Vec<Vec<u32>>,
@@ -41,8 +40,7 @@ fn pcm_to_codes_matches_the_official_liquid_codec_encoder() {
         .unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
     let encoder =
-        CodecEncoder::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default())
-            .unwrap();
+        CodecEncoder::from_weights(&weights, config, Precision::F32, &Device::flex()).unwrap();
     for case in reference.cases {
         assert_eq!(encoder.encode(&case.samples).unwrap(), case.frames);
     }
@@ -62,8 +60,7 @@ fn speech_waveform_and_streamed_tail_match_official_codec() {
         .with_backbone(backbone)
         .unwrap();
     let weights = Weights::open_file(&fixture.join("synthetic.bin")).unwrap();
-    let codec =
-        Codec::<Cpu>::from_weights(&weights, config, Precision::F32, &Default::default()).unwrap();
+    let codec = Codec::from_weights(&weights, config, Precision::F32, &Device::flex()).unwrap();
     assert_eq!(codec.sample_rate(), 24_000);
     let result = codec.decode(&reference.frames).unwrap();
     let max = result

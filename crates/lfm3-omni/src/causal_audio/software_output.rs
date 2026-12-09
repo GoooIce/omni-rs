@@ -10,8 +10,6 @@ use std::{
     time::Duration,
 };
 
-use burn::tensor::backend::Backend;
-
 use super::{
     AudioSession, AudioSnapshot, AudioTurn, Cancellation, Error as SessionError, TurnEvent,
 };
@@ -45,22 +43,22 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// A failed start retains the original snapshot so the caller can retry it.
-pub struct StartError<B: Backend> {
+pub struct StartError {
     error: Error,
-    snapshot: Box<AudioSnapshot<B>>,
+    snapshot: Box<AudioSnapshot>,
 }
 
-impl<B: Backend> StartError<B> {
+impl StartError {
     pub fn error(&self) -> &Error {
         &self.error
     }
 
-    pub fn into_parts(self) -> (Error, AudioSnapshot<B>) {
+    pub fn into_parts(self) -> (Error, AudioSnapshot) {
         (self.error, *self.snapshot)
     }
 }
 
-impl<B: Backend> fmt::Debug for StartError<B> {
+impl fmt::Debug for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StartError")
             .field("error", &self.error)
@@ -134,8 +132,8 @@ struct OutstandingLoan {
     len: usize,
 }
 
-struct Active<B: Backend> {
-    turn: AudioTurn<B>,
+struct Active {
+    turn: AudioTurn,
     producer: Arc<ProducerIdentity>,
     generated: u64,
     queued: u64,
@@ -147,17 +145,17 @@ struct Active<B: Backend> {
 }
 
 /// Owns the session and serializes its output events with the bounded queue.
-pub struct StopBarrier<'a, B: Backend> {
-    session: AudioSession<'a, B>,
+pub struct StopBarrier<'a> {
+    session: AudioSession<'a>,
     identity: Arc<()>,
-    active: Option<Active<B>>,
+    active: Option<Active>,
     pending: VecDeque<f32>,
     capacity: usize,
     last_at: Duration,
 }
 
-impl<'a, B: Backend> StopBarrier<'a, B> {
-    pub fn new(session: AudioSession<'a, B>, capacity: usize) -> Result<Self, Error> {
+impl<'a> StopBarrier<'a> {
+    pub fn new(session: AudioSession<'a>, capacity: usize) -> Result<Self, Error> {
         if capacity == 0 || capacity > MAX_OUTPUT_SAMPLES {
             return Err(Error::InvalidCapacity);
         }
@@ -214,7 +212,7 @@ impl<'a, B: Backend> StopBarrier<'a, B> {
         Ok(tokens)
     }
 
-    pub fn snapshot(&self) -> Result<Option<AudioSnapshot<B>>, Error> {
+    pub fn snapshot(&self) -> Result<Option<AudioSnapshot>, Error> {
         self.session.snapshot().map_err(Error::Session)
     }
 
@@ -247,9 +245,9 @@ impl<'a, B: Backend> StopBarrier<'a, B> {
     pub fn start(
         &mut self,
         at: Duration,
-        snapshot: AudioSnapshot<B>,
+        snapshot: AudioSnapshot,
         rate: u32,
-    ) -> Result<Producer, StartError<B>> {
+    ) -> Result<Producer, StartError> {
         if let Err(error) = self.check_time(at) {
             return Err(StartError {
                 error,
@@ -289,7 +287,7 @@ impl<'a, B: Backend> StopBarrier<'a, B> {
 
     /// Borrow exactly the snapshot that started this producer's turn. Existing
     /// external clones cannot be revoked; producer quiescence remains required.
-    pub fn media(&self, producer: &Producer) -> Result<&PreparedMedia<B>, Error> {
+    pub fn media(&self, producer: &Producer) -> Result<&PreparedMedia, Error> {
         let active = self.active.as_ref().ok_or(Error::InvalidState)?;
         if !Arc::ptr_eq(&active.producer, &producer.identity) {
             return Err(Error::WrongProducer);
@@ -408,8 +406,8 @@ impl<'a, B: Backend> StopBarrier<'a, B> {
     }
 
     fn enter_stopping(
-        session: &mut AudioSession<'a, B>,
-        active: &mut Active<B>,
+        session: &mut AudioSession<'a>,
+        active: &mut Active,
         pending: &mut VecDeque<f32>,
         at: Duration,
         reason: StopReason,

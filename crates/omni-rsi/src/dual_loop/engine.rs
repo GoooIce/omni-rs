@@ -50,7 +50,7 @@ use crate::dual_loop::{
         verify_authored_script,
     },
 };
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::{Device, Tensor};
 use omni_lfm3::{
     DepthInplacePatch, DepthLayerPatch, LoopCdRef, Precision, ReKeyBankHost, ReKeyConfig,
     ReKeyStepHost,
@@ -167,10 +167,10 @@ struct PlainTtsForDepth {
 }
 
 /// Top-level entry point for running `cfg.rounds` of the dual-loop engine on `LoopLFM3`.
-pub fn run_dual_loop<B: Backend>(
+pub fn run_dual_loop(
     cfg: &DualLoopConfig,
     precision: Precision,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<DualLoopLedger, String> {
     std::fs::create_dir_all(&cfg.state_dir).map_err(|e| e.to_string())?;
@@ -185,7 +185,7 @@ pub fn run_dual_loop<B: Backend>(
         "[dual-loop] Loading LoopLFM3 base M_0 from {} (precision={precision:?})...",
         cfg.model_dir.display()
     );
-    let mut model = OmniModel::<B>::load(&cfg.model_dir, precision, device)
+    let mut model = OmniModel::load(&cfg.model_dir, precision, device)
         .map_err(|e| format!("load LFM3-Omni-2B: {e}"))?;
     if let Some(ref ad_dir) = cfg.loop_adapter_dir {
         model
@@ -288,7 +288,7 @@ pub fn run_dual_loop<B: Backend>(
 
     // Load persistent in-process Confucius4-R2T2 verifier once (reused across all rounds)
     let r2t2_verifier =
-        R2T2Verifier::<B>::load_or_fallback(cfg.r2t2_bin.clone(), cfg.r2t2_model.clone(), device);
+        R2T2Verifier::load_or_fallback(cfg.r2t2_bin.clone(), cfg.r2t2_model.clone(), device);
 
     // Build unified HarnessProviders
     let forma_truth_harness = DeterministicContextHarness {
@@ -608,16 +608,16 @@ pub fn export_promoted_artifacts(
 
 /// In-memory zero-copy switcher between active student `M_t` and frozen base `M_0` during
 /// diagnostics (loads disk artifacts ONCE per round instead of 72+ times per round).
-struct ActiveSnapshotCache<B: Backend> {
-    base_depth: Vec<SwiGluBackup<B>>,
-    active_depth: Option<Vec<SwiGluBackup<B>>>,
+struct ActiveSnapshotCache {
+    base_depth: Vec<SwiGluBackup>,
+    active_depth: Option<Vec<SwiGluBackup>>,
     active_rekey_gamma: f32,
 }
 
-impl<B: Backend> ActiveSnapshotCache<B> {
+impl ActiveSnapshotCache {
     fn prepare(
-        model: &mut OmniModel<B>,
-        base_depth: &[SwiGluBackup<B>],
+        model: &mut OmniModel,
+        base_depth: &[SwiGluBackup],
         ledger: &DualLoopLedger,
     ) -> Result<Self, String> {
         apply_active_snapshot(model, base_depth, ledger)?;
@@ -636,7 +636,7 @@ impl<B: Backend> ActiveSnapshotCache<B> {
         })
     }
 
-    fn activate_student(&self, model: &mut OmniModel<B>) -> Result<(), String> {
+    fn activate_student(&self, model: &mut OmniModel) -> Result<(), String> {
         if let Some(ref ad) = self.active_depth {
             model
                 .depth
@@ -657,7 +657,7 @@ impl<B: Backend> ActiveSnapshotCache<B> {
         Ok(())
     }
 
-    fn activate_frozen_m0(&self, model: &mut OmniModel<B>) -> Result<(), String> {
+    fn activate_frozen_m0(&self, model: &mut OmniModel) -> Result<(), String> {
         model
             .depth
             .restore_weights(&self.base_depth)
@@ -672,10 +672,7 @@ impl<B: Backend> ActiveSnapshotCache<B> {
     }
 }
 
-fn reset_to_frozen_m0<B: Backend>(
-    model: &mut OmniModel<B>,
-    base_depth: &[SwiGluBackup<B>],
-) -> Result<(), String> {
+fn reset_to_frozen_m0(model: &mut OmniModel, base_depth: &[SwiGluBackup]) -> Result<(), String> {
     model.text.clear_rekey_bank();
     model
         .depth
@@ -684,9 +681,9 @@ fn reset_to_frozen_m0<B: Backend>(
     Ok(())
 }
 
-fn apply_active_snapshot<B: Backend>(
-    model: &mut OmniModel<B>,
-    base_depth: &[SwiGluBackup<B>],
+fn apply_active_snapshot(
+    model: &mut OmniModel,
+    base_depth: &[SwiGluBackup],
     ledger: &DualLoopLedger,
 ) -> Result<(), String> {
     reset_to_frozen_m0(model, base_depth)?;
@@ -785,8 +782,8 @@ fn prepare_external_assets(
     Ok(())
 }
 
-fn generate_text_reply<B: Backend>(
-    model: &OmniModel<B>,
+fn generate_text_reply(
+    model: &OmniModel,
     system: Option<&str>,
     parts: &[InputPart],
     max_tokens: usize,
@@ -820,8 +817,8 @@ fn generate_text_reply<B: Backend>(
     Ok((text, res.tokens))
 }
 
-fn generate_tts_reply<B: Backend>(
-    model: &OmniModel<B>,
+fn generate_tts_reply(
+    model: &OmniModel,
     system: &str,
     user_text: &str,
     max_frames: usize,
@@ -869,9 +866,9 @@ fn select_round_items<T>(items: &[T], round: usize, count: usize) -> Vec<(usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn diagnose_speech_families<B: Backend>(
-    model: &mut OmniModel<B>,
-    active_cache: &ActiveSnapshotCache<B>,
+fn diagnose_speech_families(
+    model: &mut OmniModel,
+    active_cache: &ActiveSnapshotCache,
     cfg: &DualLoopConfig,
     round: usize,
     budgets: &std::collections::BTreeMap<String, usize>,
@@ -881,7 +878,7 @@ fn diagnose_speech_families<B: Backend>(
     asr_pause_all: &[AsrPauseItem],
     ext_audio_dir: &Path,
     round_dir: &Path,
-    r2t2: &R2T2Verifier<B>,
+    r2t2: &R2T2Verifier,
     outcomes: &mut Vec<PairedDiagnosticOutcome>,
     controlled_replay: &mut Vec<ControlledReplayEntry>,
     stop: &AtomicBool,
@@ -1243,9 +1240,9 @@ fn diagnose_speech_families<B: Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn diagnose_visual_families<B: Backend>(
-    model: &mut OmniModel<B>,
-    active_cache: &ActiveSnapshotCache<B>,
+fn diagnose_visual_families(
+    model: &mut OmniModel,
+    active_cache: &ActiveSnapshotCache,
     _cfg: &DualLoopConfig,
     renderer: &FormaSandboxRenderer,
     round: usize,
@@ -1450,9 +1447,9 @@ fn diagnose_visual_families<B: Backend>(
 
 /// Channel A: Sequential 3-layer `DepthDecoder` In-Place SwiGLU neuron rewrite from frozen `M_0`.
 #[allow(clippy::too_many_arguments)]
-fn fit_depth_channel_from_m0<B: Backend>(
-    model: &mut OmniModel<B>,
-    base_depth: &[SwiGluBackup<B>],
+fn fit_depth_channel_from_m0(
+    model: &mut OmniModel,
+    base_depth: &[SwiGluBackup],
     cfg: &DualLoopConfig,
     ledger: &DualLoopLedger,
     tts_prosody_all: &[TtsProsodyItem],
@@ -1565,7 +1562,7 @@ fn fit_depth_channel_from_m0<B: Backend>(
     // Disjoint Val set for exact 12-codebook KL line search (cached on disk across rounds since M_0 is frozen!)
     let dd_cache_dir = cfg.state_dir.join("dd_frozen_cache");
     std::fs::create_dir_all(&dd_cache_dir).map_err(|e| e.to_string())?;
-    let load_or_gen_codes = |m: &OmniModel<B>,
+    let load_or_gen_codes = |m: &OmniModel,
                              cache_name: &str,
                              sys: &str,
                              txt: &str,
@@ -1678,11 +1675,11 @@ fn fit_depth_channel_from_m0<B: Backend>(
 
     // Precompute batched frozen backbone hidden states `[F, 2048]` per utterance (runs all F frames
     // through DepthDecoder in ONE batched GPU forward per MaskGIT pass instead of F single-frame syncs!).
-    let extract_frames_batch = |m: &OmniModel<B>,
+    let extract_frames_batch = |m: &OmniModel,
                                 msgs: &[serde_json::Value],
                                 codes: &[Vec<u32>],
                                 max_f: usize|
-     -> Result<(Tensor<B, 2>, Vec<Vec<u32>>), String> {
+     -> Result<(Tensor<2>, Vec<Vec<u32>>), String> {
         let h_all = m
             .teacher_forced_speech_states(msgs, codes)
             .map_err(|e| format!("teacher_forced_speech_states: {e}"))?;
@@ -1771,7 +1768,7 @@ fn fit_depth_channel_from_m0<B: Backend>(
     }
 
     // 2. Precompute unmodified teacher GPU log-probs on val + plain_val & batched per-layer fit I/O
-    let mut val_t_lps: Vec<Tensor<B, 2>> = Vec::with_capacity(val_ht.len());
+    let mut val_t_lps: Vec<Tensor<2>> = Vec::with_capacity(val_ht.len());
     for (hf, codes) in &val_ht {
         val_t_lps.push(
             model
@@ -1780,7 +1777,7 @@ fn fit_depth_channel_from_m0<B: Backend>(
                 .map_err(|e| format!("eval_3pass_logp_gpu val teacher: {e}"))?,
         );
     }
-    let mut plain_base_lps: Vec<Tensor<B, 2>> = Vec::with_capacity(plain_h.len());
+    let mut plain_base_lps: Vec<Tensor<2>> = Vec::with_capacity(plain_h.len());
     for (hf, codes) in &plain_h {
         plain_base_lps.push(
             model
@@ -1809,7 +1806,7 @@ fn fit_depth_channel_from_m0<B: Backend>(
     }
 
     // All 3 MaskGIT passes + KL(teacher || student) stay 100% on GPU; reads back ONLY 1 f32 scalar per utt!
-    let eval_dd_val = |m: &OmniModel<B>| -> Result<(f64, f64), String> {
+    let eval_dd_val = |m: &OmniModel| -> Result<(f64, f64), String> {
         let mut k_vals = Vec::with_capacity(val_hs.len());
         for (i, (hf, codes)) in val_hs.iter().enumerate() {
             let s_lp = m
@@ -2065,11 +2062,11 @@ fn fit_depth_channel_from_m0<B: Backend>(
 
 /// Channel B: 36-step `LoopLFM3` post-`post_ffn_norm` `ReKeyBank` (`rekey-lfm3-v1`) fitted from `M_0`.
 #[allow(clippy::too_many_arguments)]
-fn fit_rekey_channel_from_m0<B: Backend>(
-    model: &mut OmniModel<B>,
+fn fit_rekey_channel_from_m0(
+    model: &mut OmniModel,
     cfg: &DualLoopConfig,
     ledger: &DualLoopLedger,
-    r2t2: &R2T2Verifier<B>,
+    r2t2: &R2T2Verifier,
     asr_num_all: &[AsrNumberItem],
     asr_pause_all: &[AsrPauseItem],
     vis_script_all: &[ScriptAuthoringItem],
@@ -2285,7 +2282,7 @@ fn fit_rekey_channel_from_m0<B: Backend>(
     }
 
     // 3. Capture unrouted protection stream (class 2: general text QA + general visual QA)
-    let mut prot_val_items: Vec<(Tensor<B, 3>, usize)> = Vec::new();
+    let mut prot_val_items: Vec<(Tensor<3>, usize)> = Vec::new();
     for &(id, q, ans_list) in TEXT_PROTECTION_QA {
         let msgs = vec![json!({"role": "user", "content": [{"type": "text", "text": q}]})];
         let prompt = model
@@ -2469,7 +2466,7 @@ fn fit_rekey_channel_from_m0<B: Backend>(
 
     // 5. Build disjoint Val KL pairs with GPU-resident teacher log-probs (zero multi-MB vocab downloads!)
     let kl_t0 = Instant::now();
-    let mut val_kl_items: Vec<(&'static str, Tensor<B, 3>, usize, Tensor<B, 2>)> = Vec::new();
+    let mut val_kl_items: Vec<(&'static str, Tensor<3>, usize, Tensor<2>)> = Vec::new();
     // Add disjoint visual reading Val items if visual gaps exist
     if verified_text_gaps
         .iter()
@@ -2730,7 +2727,7 @@ fn fit_rekey_channel_from_m0<B: Backend>(
     }
 
     // Precompute unmodified protection GPU log-probs
-    let mut prot_base_lps: Vec<Tensor<B, 2>> = Vec::with_capacity(prot_val_items.len());
+    let mut prot_base_lps: Vec<Tensor<2>> = Vec::with_capacity(prot_val_items.len());
     for (emb, start) in &prot_val_items {
         let lp = model
             .text
@@ -2971,11 +2968,11 @@ fn subsample_route_rows(
 
 /// Strictly isolated bare evaluation (NO teacher harnesses!) on external holdout + dual counterfactuals + protection streams.
 #[allow(clippy::too_many_arguments)]
-fn evaluate_full_holdout<B: Backend>(
-    model: &OmniModel<B>,
+fn evaluate_full_holdout(
+    model: &OmniModel,
     cfg: &DualLoopConfig,
     renderer: &FormaSandboxRenderer,
-    r2t2: &R2T2Verifier<B>,
+    r2t2: &R2T2Verifier,
     tts_norm_all: &[TtsNormItem],
     tts_prosody_all: &[TtsProsodyItem],
     asr_num_all: &[AsrNumberItem],

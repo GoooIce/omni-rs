@@ -207,10 +207,10 @@ impl DecodeAdapter for ScriptedAdapter {
         let (_, _, pending, meta, mut tensors) = payload.into_parts();
         let origin = usize::try_from(meta?.get("origin")?.as_u64()?).ok()?;
         let data: TensorData = tensors.remove("origin")?;
-        if data.dtype != DType::F32 {
+        if data.dtype() != DType::F32 {
             return None;
         }
-        let bytes: [u8; 4] = data.bytes.to_vec().try_into().ok()?;
+        let bytes: [u8; 4] = data.as_bytes().try_into().ok()?;
         let stored = f32::from_le_bytes(bytes);
         if stored != origin as f32 {
             return None;

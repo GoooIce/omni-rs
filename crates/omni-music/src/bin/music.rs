@@ -7,12 +7,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-#[cfg(feature = "metal")]
-type Backend = burn::backend::wgpu::Metal;
-#[cfg(all(not(feature = "metal"), feature = "wgpu"))]
-type Backend = burn::backend::wgpu::Wgpu;
-#[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
-type Backend = burn::backend::NdArray;
+fn default_device() -> burn::tensor::Device {
+    #[cfg(feature = "metal")]
+    return burn::tensor::Device::metal(Default::default());
+    #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
+    return burn::tensor::Device::wgpu(Default::default());
+    #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
+    return burn::tensor::Device::flex();
+}
 #[derive(Parser)]
 struct Args {
     #[arg(long, default_value = "models")]
@@ -69,7 +71,7 @@ fn main() -> Result<()> {
             ));
         }
     };
-    let d = Default::default();
+    let d = default_device();
     let stop = Arc::new(AtomicBool::new(false));
     let cancel = stop.clone();
     ctrlc::set_handler(move || cancel.store(true, Ordering::Release))
@@ -81,7 +83,7 @@ fn main() -> Result<()> {
             frames,
         } => {
             let pcm = omni_music::audio::read_wav(std::fs::File::open(audio)?, 360)?;
-            let model = omni_music::mert::Model::<Backend>::load(
+            let model = omni_music::mert::Model::load(
                 &args.models.join("MERT-v2-FullSong"),
                 p,
                 &d,
@@ -94,7 +96,7 @@ fn main() -> Result<()> {
                 let values = x
                     .cast(burn::tensor::FloatDType::F32)
                     .into_data()
-                    .to_vec::<f32>()
+                    .try_to_vec::<f32>()
                     .map_err(|e| omni_music::Error::Inference(e.to_string()))?;
                 std::fs::write(
                     output,
@@ -112,7 +114,7 @@ fn main() -> Result<()> {
         } => {
             let pcm = omni_music::audio::read_wav(std::fs::File::open(audio)?, 300)?;
             std::fs::create_dir(&output)?;
-            let model = omni_music::sheet::Model::<Backend>::load(
+            let model = omni_music::sheet::Model::load(
                 &args.models.join("SheetSage2"),
                 &args.models.join("MERT-v2-FullSong"),
                 p,
@@ -148,13 +150,8 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|v| f32::from_le_bytes(*v))
                 .collect();
-            let model = omni_music::yue::Model::<Backend>::load(
-                &args.models.join("YuE2-3B"),
-                p,
-                &d,
-                &stop,
-                progress,
-            )?;
+            let model =
+                omni_music::yue::Model::load(&args.models.join("YuE2-3B"), p, &d, &stop, progress)?;
             let latents = model.synthesize_with_noise(&semantic, &noise, &stop, progress)?;
             std::fs::write(
                 output,
@@ -175,12 +172,8 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|v| f32::from_le_bytes(*v))
                 .collect();
-            let vae = omni_music::vae::Decoder::<Backend>::load(
-                &args.models.join("YuE2-Vae"),
-                &d,
-                &stop,
-                progress,
-            )?;
+            let vae =
+                omni_music::vae::Decoder::load(&args.models.join("YuE2-Vae"), &d, &stop, progress)?;
             let audio = vae.audio(&latents, &stop, progress)?;
             omni_music::audio::write_wav(&output, &audio, 48000, 2)?;
         }
@@ -188,13 +181,8 @@ fn main() -> Result<()> {
             let request: SongRequest = serde_json::from_slice(&std::fs::read(request)?)?;
             request.validate()?;
             std::fs::create_dir(&output)?;
-            let model = omni_music::yue::Model::<Backend>::load(
-                &args.models.join("YuE2-3B"),
-                p,
-                &d,
-                &stop,
-                progress,
-            )?;
+            let model =
+                omni_music::yue::Model::load(&args.models.join("YuE2-3B"), p, &d, &stop, progress)?;
             let plan = model.plan(&request, &stop, progress)?;
             if let Some(abc) = &plan.abc {
                 std::fs::write(output.join("score.abc"), abc)?;
@@ -209,12 +197,8 @@ fn main() -> Result<()> {
             let raw: Vec<u8> = latents.iter().flat_map(|v| v.to_le_bytes()).collect();
             std::fs::write(output.join("latents.f32"), raw)?;
             drop(model);
-            let vae = omni_music::vae::Decoder::<Backend>::load(
-                &args.models.join("YuE2-Vae"),
-                &d,
-                &stop,
-                progress,
-            )?;
+            let vae =
+                omni_music::vae::Decoder::load(&args.models.join("YuE2-Vae"), &d, &stop, progress)?;
             let audio = vae.audio(&latents, &stop, progress)?;
             omni_music::audio::write_wav(&output.join("audio.wav"), &audio, 48000, 2)?;
             std::fs::write(

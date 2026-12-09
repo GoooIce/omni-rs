@@ -2,16 +2,16 @@
 name = "omni-qwen-image"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 license = "Apache-2.0"
 description = "Qwen-Image-2.1-Turbo local image inference in Rust and Burn"
 
 [features]
 default = ["metal"]
-wgpu = ["burn/wgpu", "burn/fusion", "burn/autotune", "omni-r2t2/wgpu", "omni-kernel/wgpu", "dep:burn-cubecl", "dep:cubecl"]
-metal = ["wgpu", "burn/metal", "omni-r2t2/metal", "omni-kernel/metal", "dep:cubek-attention", "dep:cubecl-cpp", "dep:cubecl-runtime", "dep:objc2-metal", "dep:wgpu"]
+wgpu = ["burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence", "omni-r2t2/wgpu", "omni-kernel/wgpu", "dep:burn-cubecl", "dep:cubecl"]
+metal = ["wgpu", "burn/metal", "omni-r2t2/metal", "omni-kernel/metal", "dep:cubek-attention", "dep:cubecl-common", "dep:cubecl-cpp", "dep:cubecl-runtime", "dep:cubecl-wgpu", "dep:objc2-metal", "dep:wgpu"]
 ane = ["metal", "burn/ane", "omni-kernel/ane"]
-cpu = ["burn/ndarray", "omni-r2t2/cpu"]
+cpu = ["burn/flex", "omni-r2t2/cpu"]
 # Prompt-rewrite support (prompt assets, parser, OpenAI-compatible backend).
 rewrite = ["dep:omni-hub", "dep:base64"]
 
@@ -20,9 +20,9 @@ omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
 omni-kernel = { path = "../omni-kernel", default-features = false }
 omni-hub = { path = "../omni-hub", default-features = false, optional = true }
 base64 = { version = "0.22", optional = true }
-burn = { version = "=0.21.0", default-features = false, features = ["std"] }
-burn-cubecl = { version = "=0.21.0", default-features = false, features = ["std"], optional = true }
-cubecl = { version = "=0.10.0", default-features = false, features = ["std", "wgpu"], optional = true }
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
+burn-cubecl = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
+cubecl = { version = "=0.11.4", default-features = false, features = ["std", "wgpu"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -32,11 +32,13 @@ clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-cubek-attention = { version = "=0.2.0", default-features = false, features = ["std"], optional = true }
-cubecl-cpp = { version = "=0.10.0", default-features = false, features = ["metal"], optional = true }
-cubecl-runtime = { version = "=0.10.0", default-features = false, features = ["std"], optional = true }
+cubek-attention = { version = "=0.3.1", default-features = false, features = ["std"], optional = true }
+cubecl-common = { version = "=0.11.4", default-features = false, features = ["std"], optional = true }
+cubecl-cpp = { version = "=0.11.4", default-features = false, features = ["metal"], optional = true }
+cubecl-runtime = { version = "=0.11.4", default-features = false, features = ["std"], optional = true }
+cubecl-wgpu = { version = "=0.11.4", default-features = false, features = ["std", "msl"], optional = true }
 objc2-metal = { version = "0.3", optional = true }
-wgpu = { version = "=29.0.4", default-features = false, features = ["metal", "std"], optional = true }
+wgpu = { version = "=30.0.0", default-features = false, features = ["metal", "std"], optional = true }
 
 [[example]]
 name = "batch-bench"
@@ -55,6 +57,6 @@ name = "attention-bench"
 required-features = ["metal"]
 
 [dev-dependencies]
-burn = { version = "=0.21.0", default-features = false, features = ["std", "ndarray"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
 half = "=2.7.1"
 tempfile = "3"

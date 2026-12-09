@@ -2,15 +2,17 @@
 //! causal ragged queries and split-K online softmax with FP32 accumulation.
 //! Callers own page lifetimes and serialize atlas writes after earlier readers,
 //! either by completing a scheduler step or supplying its reader dependency.
-use burn::tensor::{DType, backend::Backend};
+use burn::tensor::{DType, Device};
 #[cfg(feature = "wgpu")]
 const PAGE_SIZE: usize = 16;
 #[cfg(feature = "wgpu")]
 use crate::RawTensor;
 #[cfg(feature = "wgpu")]
-use burn::tensor::{Shape, Tensor as BurnTensor, TensorPrimitive, f16};
+use burn::tensor::{Shape, Tensor as BurnTensor, f16};
 #[cfg(feature = "wgpu")]
-use cubecl::{prelude::*, wgpu::WgpuRuntime};
+use burn_cubecl::CubeDevice;
+#[cfg(feature = "wgpu")]
+use cubecl::prelude::*;
 
 #[cfg(feature = "wgpu")]
 const PARTITION_SIZE: usize = 256;
@@ -196,7 +198,7 @@ mod gpu {
             if !copies.is_empty() {
                 let copy_data = metadata(&atlas, copies);
                 let width = 2 * PAGE_SIZE * heads * dim;
-                copy_pages::launch_unchecked::<F, WgpuRuntime>(
+                copy_pages::launch_unchecked::<F>(
                     &atlas.client,
                     CubeCount::Static((copies.len() / 2 * width).div_ceil(256) as u32, 1, 1),
                     CubeDim::new_1d(256),
@@ -205,7 +207,7 @@ mod gpu {
                     width,
                 );
             }
-            store_kv::launch_unchecked::<F, WgpuRuntime>(
+            store_kv::launch_unchecked::<F>(
                 &atlas.client,
                 CubeCount::Static((k.meta.shape()[0] * heads * dim).div_ceil(256) as u32, 1, 1),
                 CubeDim::new_1d(256),
@@ -247,7 +249,7 @@ mod gpu {
         // SAFETY: the caller supplies valid nonempty causal ranges, block tables
         // and GQA shapes. One 32-lane SIMD group owns each output partition.
         unsafe {
-            attention_parts::launch_unchecked::<F, WgpuRuntime>(
+            attention_parts::launch_unchecked::<F>(
                 &q.client,
                 CubeCount::Static(n as u32, heads as u32, parts as u32),
                 CubeDim::new_1d(32),
@@ -261,7 +263,7 @@ mod gpu {
                 dim,
                 parts,
             );
-            reduce_parts::launch_unchecked::<F, WgpuRuntime>(
+            reduce_parts::launch_unchecked::<F>(
                 &q.client,
                 CubeCount::Static(n as u32, heads as u32, 1),
                 CubeDim::new_1d(32),
@@ -276,13 +278,13 @@ mod gpu {
     }
 }
 
-pub fn supported<B: Backend>(device: &B::Device, dtype: DType) -> bool {
+pub fn supported(device: &Device, dtype: DType) -> bool {
     #[cfg(feature = "wgpu")]
     {
-        let Some(device) = crate::device::<B>(device) else {
+        let Some(device) = crate::device(device) else {
             return false;
         };
-        let client = <WgpuRuntime as cubecl::Runtime>::client(device);
+        let client = CubeDevice::Wgpu(device.clone()).client();
         let hardware = &client.properties().hardware;
         hardware.plane_size_min == 32
             && hardware.plane_size_max == 32
@@ -305,14 +307,14 @@ pub fn supported<B: Backend>(device: &B::Device, dtype: DType) -> bool {
 /// and all earlier atlas readers must finish before this operation. Retain the
 /// previous attention tensor as `reader` when building successive lazy graphs.
 #[cfg(feature = "wgpu")]
-pub unsafe fn write<B: Backend>(
-    atlas: BurnTensor<B, 5>,
-    k: BurnTensor<B, 3>,
-    v: BurnTensor<B, 3>,
+pub unsafe fn write(
+    atlas: BurnTensor<5>,
+    k: BurnTensor<3>,
+    v: BurnTensor<3>,
     rows: Vec<u32>,
     copies: Vec<u32>,
-    reader: Option<BurnTensor<B, 3>>,
-) -> BurnTensor<B, 5> {
+    reader: Option<BurnTensor<3>>,
+) -> BurnTensor<5> {
     let shape = Shape::new(atlas.dims());
     let run = move |atlas: RawTensor, k: RawTensor, v: RawTensor| match atlas.dtype {
         DType::F16 => gpu::raw_write::<f16>(atlas, k, v, &rows, &copies),
@@ -320,31 +322,27 @@ pub unsafe fn write<B: Backend>(
         _ => unreachable!(),
     };
     let output = if let Some(reader) = reader {
-        crate::dispatch::<B, 4>(
+        crate::dispatch(
             "paged_kv_store_after_reader",
             [
-                atlas.into_primitive().tensor(),
-                k.into_primitive().tensor(),
-                v.into_primitive().tensor(),
-                reader.into_primitive().tensor(),
+                atlas.into_dispatch(),
+                k.into_dispatch(),
+                v.into_dispatch(),
+                reader.into_dispatch(),
             ],
             shape,
             move |[atlas, k, v, _]| run(atlas, k, v),
         )
     } else {
-        crate::dispatch::<B, 3>(
+        crate::dispatch(
             "paged_kv_store",
-            [
-                atlas.into_primitive().tensor(),
-                k.into_primitive().tensor(),
-                v.into_primitive().tensor(),
-            ],
+            [atlas.into_dispatch(), k.into_dispatch(), v.into_dispatch()],
             shape,
             move |[atlas, k, v]| run(atlas, k, v),
         )
     }
     .expect("supported paging backend");
-    BurnTensor::from_primitive(TensorPrimitive::Float(output))
+    BurnTensor::from_dispatch(output)
 }
 /// Read causal attention directly from the physical page table.
 ///
@@ -356,21 +354,25 @@ pub unsafe fn write<B: Backend>(
 /// pages must be initialized and in bounds. Shapes/dtypes must implement GQA.
 /// No writer may mutate this atlas until this operation completes.
 #[cfg(feature = "wgpu")]
-pub unsafe fn attend<B: Backend>(
-    q: BurnTensor<B, 3>,
-    atlas: &BurnTensor<B, 5>,
+pub unsafe fn attend(
+    q: BurnTensor<3>,
+    atlas: &BurnTensor<5>,
     rows: Vec<u32>,
     table: Vec<u32>,
-) -> BurnTensor<B, 3> {
+) -> BurnTensor<3> {
     let shape = Shape::new(q.dims());
-    let parts =
-        (rows.chunks_exact(3).map(|r| r[0] as usize).max().unwrap() + 1).div_ceil(PARTITION_SIZE);
-    let output = crate::dispatch::<B, 2>(
+    let parts = (rows
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|r| r[0] as usize)
+        .max()
+        .unwrap()
+        + 1)
+    .div_ceil(PARTITION_SIZE);
+    let output = crate::dispatch(
         "paged_attention",
-        [
-            q.into_primitive().tensor(),
-            atlas.clone().into_primitive().tensor(),
-        ],
+        [q.into_dispatch(), atlas.clone().into_dispatch()],
         shape,
         move |[q, atlas]| match q.dtype {
             DType::F16 => gpu::raw_attention::<f16>(q, atlas, &rows, &table, parts),
@@ -379,5 +381,5 @@ pub unsafe fn attend<B: Backend>(
         },
     )
     .expect("supported paging backend");
-    BurnTensor::from_primitive(TensorPrimitive::Float(output))
+    BurnTensor::from_dispatch(output)
 }

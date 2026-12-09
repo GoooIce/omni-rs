@@ -8,27 +8,27 @@ use crate::{
         layout::{EncoderLayerLayout, EncoderLayout},
     },
 };
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData};
 
-struct Layer<B: Backend> {
-    norm1: Norm<B>,
-    norm2: Norm<B>,
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    fc1: Linear<B>,
-    fc2: Linear<B>,
+struct Layer {
+    norm1: Norm,
+    norm2: Norm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    fc1: Linear,
+    fc2: Linear,
     heads: usize,
     precision: Precision,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         names: &EncoderLayerLayout,
         c: &AudioConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let width = c.d_model;
         Ok(Self {
@@ -44,10 +44,10 @@ impl<B: Backend> Layer<B> {
             precision: p,
         })
     }
-    fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let [n, width] = x.dims();
         let norm = self.norm1.forward(x.clone());
-        let split = |x: Tensor<B, 2>| {
+        let split = |x: Tensor<2>| {
             x.reshape([1, n, self.heads, width / self.heads])
                 .swap_dims(1, 2)
         };
@@ -74,24 +74,24 @@ impl<B: Backend> Layer<B> {
     }
 }
 
-pub struct Encoder<B: Backend> {
-    conv1: Conv2d<B>,
-    conv2: Conv2d<B>,
-    conv3: Conv2d<B>,
-    conv_out: Linear<B>,
-    transformer: Transformer<B>,
-    positions: Tensor<B, 2>,
+pub struct Encoder {
+    conv1: Conv2d,
+    conv2: Conv2d,
+    conv3: Conv2d,
+    conv_out: Linear,
+    transformer: Transformer,
+    positions: Tensor<2>,
     config: AudioConfig,
     precision: Precision,
-    device: B::Device,
+    device: Device,
 }
 
-enum Transformer<B: Backend> {
+enum Transformer {
     Burn {
-        layers: Vec<Layer<B>>,
-        norm: Norm<B>,
-        proj1: Linear<B>,
-        proj2: Linear<B>,
+        layers: Vec<Layer>,
+        norm: Norm,
+        proj1: Linear,
+        proj2: Linear,
     },
     #[cfg(all(feature = "coreml", target_os = "macos"))]
     CoreMl(crate::coreml::CoreMlEncoder),
@@ -100,25 +100,15 @@ enum Transformer<B: Backend> {
 /// Reuse stable convolution blocks and complete bidirectional windows.
 /// The caller must clear this cache when replacing the input prefix. Changes
 /// to global log-mel clipping and shrinking inputs also invalidate it.
-pub struct EncoderCache<B: Backend> {
-    complete: Vec<Tensor<B, 2>>,
-    convolution: Vec<Tensor<B, 2>>,
+#[derive(Default)]
+pub struct EncoderCache {
+    complete: Vec<Tensor<2>>,
+    convolution: Vec<Tensor<2>>,
     convolution_start: usize,
     log_max_bits: Option<u32>,
     frames: usize,
 }
-impl<B: Backend> Default for EncoderCache<B> {
-    fn default() -> Self {
-        Self {
-            complete: Vec::new(),
-            convolution: Vec::new(),
-            convolution_start: 0,
-            log_max_bits: None,
-            frames: 0,
-        }
-    }
-}
-impl<B: Backend> EncoderCache<B> {
+impl EncoderCache {
     pub fn clear(&mut self) {
         self.complete.clear();
         self.convolution.clear();
@@ -128,8 +118,8 @@ impl<B: Backend> EncoderCache<B> {
     }
 }
 
-pub struct EncodedAudio<B: Backend> {
-    pub embeddings: Tensor<B, 2>,
+pub struct EncodedAudio {
+    pub embeddings: Tensor<2>,
     /// Prefix already present unchanged in the preceding call's embeddings.
     pub reused_tokens: usize,
     /// Reused 100-frame convolution blocks inside recomputed attention windows.
@@ -137,13 +127,8 @@ pub struct EncodedAudio<B: Backend> {
     pub reused_convolution_blocks: usize,
 }
 
-impl<B: Backend> Encoder<B> {
-    pub fn load(
-        w: &impl WeightSource<B>,
-        c: &AudioConfig,
-        p: Precision,
-        d: &B::Device,
-    ) -> Result<Self> {
+impl Encoder {
+    pub fn load(w: &impl WeightSource, c: &AudioConfig, p: Precision, d: &Device) -> Result<Self> {
         let names = EncoderLayout::new(c);
         let width = c.d_model;
         let transformer = Transformer::Burn {
@@ -161,10 +146,10 @@ impl<B: Backend> Encoder<B> {
 
     #[cfg(all(feature = "coreml", target_os = "macos"))]
     pub fn load_coreml(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         c: &AudioConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         encoder: crate::coreml::CoreMlEncoder,
     ) -> Result<Self> {
         Self::load_frontend(w, c, p, d, Transformer::CoreMl(encoder))
@@ -179,11 +164,11 @@ impl<B: Backend> Encoder<B> {
     }
 
     fn load_frontend(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         c: &AudioConfig,
         p: Precision,
-        d: &B::Device,
-        transformer: Transformer<B>,
+        d: &Device,
+        transformer: Transformer,
     ) -> Result<Self> {
         let names = EncoderLayout::new(c);
         let width = c.d_model;
@@ -214,7 +199,7 @@ impl<B: Backend> Encoder<B> {
                 d,
             )?,
             transformer,
-            positions: Tensor::<B, 2>::from_data(TensorData::new(positions, [13, width]), d)
+            positions: Tensor::<2>::from_data(TensorData::new(positions, [13, width]), d)
                 .cast(p.dtype()),
             config: c.clone(),
             precision: p,
@@ -222,7 +207,7 @@ impl<B: Backend> Encoder<B> {
         })
     }
 
-    fn convolution(&self, mel: &MelFeatures, start: usize, end: usize) -> Vec<Tensor<B, 2>> {
+    fn convolution(&self, mel: &MelFeatures, start: usize, end: usize) -> Vec<Tensor<2>> {
         // The final convolution block is padded to the same width as the other
         // blocks in the utterance, not to its own width. Biases make this matter.
         let padded_frames = mel.frames.min(100);
@@ -238,7 +223,7 @@ impl<B: Backend> Encoder<B> {
                 );
             }
         }
-        let x = Tensor::<B, 4>::from_data(
+        let x = Tensor::<4>::from_data(
             TensorData::new(input, [blocks, 1, 128, padded_frames]),
             &self.device,
         )
@@ -272,9 +257,9 @@ impl<B: Backend> Encoder<B> {
         mel: &MelFeatures,
         start: usize,
         end: usize,
-        cache: &mut EncoderCache<B>,
+        cache: &mut EncoderCache,
         reuse: bool,
-    ) -> Result<(Tensor<B, 2>, usize)> {
+    ) -> Result<(Tensor<2>, usize)> {
         // Each convolution block is independent, with positions restarting at
         // zero. Cache only full blocks whose mel frames are already stable.
         // Attention remains bidirectional over the complete current window.
@@ -332,7 +317,7 @@ impl<B: Backend> Encoder<B> {
                     .map_err(|e| crate::Error::Inference(format!("Core ML input data: {e:?}")))?;
                 let output = encoder.predict(values, tokens)?;
                 Ok((
-                    Tensor::<B, 2>::from_data(
+                    Tensor::<2>::from_data(
                         TensorData::new(output, [tokens, self.config.output_dim]),
                         &self.device,
                     )
@@ -346,9 +331,9 @@ impl<B: Backend> Encoder<B> {
     pub fn forward(
         &self,
         mel: &MelFeatures,
-        cache: &mut EncoderCache<B>,
+        cache: &mut EncoderCache,
         reuse: bool,
-    ) -> Result<EncodedAudio<B>> {
+    ) -> Result<EncodedAudio> {
         assert!(mel.frames > 0);
         let window = self.config.n_window_infer;
         if !reuse || cache.log_max_bits != Some(mel.log_max.to_bits()) || mel.frames < cache.frames

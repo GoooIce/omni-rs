@@ -20,14 +20,11 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     #[cfg(feature = "metal")]
-    type B = burn::backend::wgpu::Metal;
-    #[cfg(all(not(feature = "metal"), feature = "cpu"))]
-    type B = burn::backend::NdArray;
-    #[cfg(feature = "metal")]
-    burn::backend::wgpu::init_setup::<burn::backend::wgpu::graphics::Metal>(
-        &Default::default(),
-        Default::default(),
-    );
+    let device = burn::tensor::Device::metal(Default::default());
+    #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
+    let device = burn::tensor::Device::wgpu(Default::default());
+    #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]
+    let device = burn::tensor::Device::flex();
     let precision = if cfg!(feature = "cpu") && !cfg!(feature = "metal") {
         Precision::F32
     } else {
@@ -35,13 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let stop = AtomicBool::new(false);
     let load = Instant::now();
-    let model = Model::<B>::from_directory(
-        &args.model,
-        precision,
-        &Default::default(),
-        &stop,
-        |_, _| {},
-    )?;
+    let model = Model::from_directory(&args.model, precision, &device, &stop, |_, _| {})?;
     let load_ms = load.elapsed().as_secs_f64() * 1000.0;
     let mut translator = Translator::with_config(model, 4096, BatchConfig::default())?;
     let requests:Vec<_>=[

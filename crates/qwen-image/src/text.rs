@@ -1,5 +1,5 @@
 use crate::{Error, Precision, Progress, Result, check_cancel, config::TextConfig, ops::*};
-use burn::tensor::{Tensor, activation::silu, backend::Backend};
+use burn::tensor::{Device, Tensor, activation::silu};
 use omni_r2t2::{loading::CancellableWeights, weights::WeightSource};
 use omni_r2t2::{tensor::Embedding, weights::Weights};
 use std::{path::Path, sync::atomic::AtomicBool};
@@ -36,26 +36,26 @@ impl PromptLayout {
     }
 }
 
-struct Layer<B: Backend> {
-    norm1: Norm<B>,
-    norm2: Norm<B>,
-    q_norm: Norm<B>,
-    k_norm: Norm<B>,
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
-    out: Linear<B>,
-    gate: Linear<B>,
-    up: Linear<B>,
-    down: Linear<B>,
+struct Layer {
+    norm1: Norm,
+    norm2: Norm,
+    q_norm: Norm,
+    k_norm: Norm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
 }
-impl<B: Backend> Layer<B> {
+impl Layer {
     fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         c: &TextConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         let linear = |s: &str, i, o| Linear::load(w, &format!("{name}.{s}"), i, o, false, p, d);
         let norm = |s: &str, n| {
@@ -86,12 +86,12 @@ impl<B: Backend> Layer<B> {
     }
     fn forward(
         &self,
-        x: Tensor<B, 3>,
-        rope: &Rotary<B>,
+        x: Tensor<3>,
+        rope: &Rotary,
         c: &TextConfig,
         p: Precision,
-        trace: &mut impl FnMut(&str, Tensor<B, 3>) -> Result<()>,
-    ) -> Result<Tensor<B, 3>> {
+        trace: &mut impl FnMut(&str, Tensor<3>) -> Result<()>,
+    ) -> Result<Tensor<3>> {
         let [b, n, h] = x.dims();
         let y = self.norm1.forward(x.clone(), p);
         trace("norm1", y.clone())?;
@@ -121,21 +121,21 @@ impl<B: Backend> Layer<B> {
     }
 }
 
-pub struct TextEncoder<B: Backend> {
+pub struct TextEncoder {
     config: TextConfig,
-    embeddings: Embedding<B>,
-    layers: Vec<Layer<B>>,
+    embeddings: Embedding,
+    layers: Vec<Layer>,
     tokenizer: tokenizers::Tokenizer,
     drop_tokens: usize,
     p: Precision,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> TextEncoder<B> {
+impl TextEncoder {
     pub fn load(
         root: &Path,
         c: TextConfig,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
     ) -> Result<Self> {
@@ -156,7 +156,7 @@ impl<B: Backend> TextEncoder<B> {
         for i in 0..c.num_hidden_layers {
             check_cancel(cancel)?;
             layers.push(Layer::load(&w, &format!("{base}.layers.{i}"), &c, p, d)?);
-            B::sync(d).map_err(|e| Error::Config(e.to_string()))?;
+            d.sync().map_err(|e| Error::Config(e.to_string()))?;
             progress(Progress {
                 stage: "load_text",
                 current: i + 1,
@@ -300,7 +300,7 @@ impl<B: Backend> TextEncoder<B> {
         prompt: &str,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-    ) -> Result<Tensor<B, 3>> {
+    ) -> Result<Tensor<3>> {
         self.encode_with_trace(prompt, cancel, progress, &mut |_, _| Ok(()))
     }
 
@@ -309,8 +309,8 @@ impl<B: Backend> TextEncoder<B> {
         prompt: &str,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-        trace: &mut impl FnMut(&str, Tensor<B, 3>) -> Result<()>,
-    ) -> Result<Tensor<B, 3>> {
+        trace: &mut impl FnMut(&str, Tensor<3>) -> Result<()>,
+    ) -> Result<Tensor<3>> {
         let layout = self.layout(prompt, &[])?;
         self.encode_multimodal(&layout, &[], cancel, progress, trace)
     }
@@ -318,11 +318,11 @@ impl<B: Backend> TextEncoder<B> {
     pub fn encode_multimodal(
         &self,
         layout: &PromptLayout,
-        images: &[crate::vision::Features<B>],
+        images: &[crate::vision::Features],
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
-        trace: &mut impl FnMut(&str, Tensor<B, 3>) -> Result<()>,
-    ) -> Result<Tensor<B, 3>> {
+        trace: &mut impl FnMut(&str, Tensor<3>) -> Result<()>,
+    ) -> Result<Tensor<3>> {
         let n = layout.tokens.len();
         let h = self.config.hidden_size;
         if images.len() != layout.images.len() {
@@ -332,7 +332,9 @@ impl<B: Backend> TextEncoder<B> {
         // Burn 0.21's fusion codegen can misindex the outputs when this variable
         // length shard gather/cat is fused with the first RMS reduction. Flush
         // once here; all transformer blocks still use GPU fusion normally.
-        B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+        self.device
+            .sync()
+            .map_err(|e| Error::Config(e.to_string()))?;
         for (span, image) in layout.images.iter().zip(images) {
             if image.embedding.dims() != [1, span.end - span.start, h] || image.deepstack.len() != 3
             {
@@ -367,7 +369,9 @@ impl<B: Backend> TextEncoder<B> {
                 }
             }
             if (i + 1) % 4 == 0 || i + 1 == self.layers.len() {
-                B::sync(&self.device).map_err(|e| Error::Config(e.to_string()))?;
+                self.device
+                    .sync()
+                    .map_err(|e| Error::Config(e.to_string()))?;
                 progress(Progress {
                     stage: "text",
                     current: i + 1,

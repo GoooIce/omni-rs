@@ -1,9 +1,6 @@
 #![cfg(feature = "cpu")]
 
-use burn::{
-    backend::{Autodiff, NdArray},
-    tensor::Tensor,
-};
+use burn::tensor::Tensor;
 use omni_lfm3::{Precision, model::OmniModel};
 use omni_rsi::{
     speech_audio::{AudioAnswer, train_step},
@@ -12,8 +9,6 @@ use omni_rsi::{
 };
 use serde::Deserialize;
 use std::{path::PathBuf, sync::atomic::AtomicBool};
-
-type CpuTraining = Autodiff<NdArray<f32>>;
 
 #[derive(Deserialize)]
 struct Reference {
@@ -192,18 +187,18 @@ fn compare_audio_reference(
 }
 
 fn production_training_metrics(
-    model: &mut OmniModel<CpuTraining>,
+    model: &mut OmniModel,
     reference: &AudioReference,
     samples: &[f32],
     a: &[f32],
     b: &[f32],
 ) -> TrainingMetrics {
-    let optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let optimizer = SpeechOptimizer::from_values(
         model.text.hidden_size(),
         4,
         a.to_vec(),
         b.to_vec(),
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
     )
     .unwrap();
     optimizer.adapter().install(&mut model.text, 23).unwrap();
@@ -227,8 +222,18 @@ fn production_training_metrics(
         text: text_value,
         speech: speech_value,
         end: end_value,
-        gradient_a: a.grad(&gradients).unwrap().into_data().to_vec().unwrap(),
-        gradient_b: b.grad(&gradients).unwrap().into_data().to_vec().unwrap(),
+        gradient_a: a
+            .grad(&gradients)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap(),
+        gradient_b: b
+            .grad(&gradients)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap(),
     }
 }
 
@@ -313,9 +318,9 @@ fn real_teacher_forced_speech_gradients_match_the_official_model() {
     let reference =
         PathBuf::from(std::env::var("LFM3_TRAIN_REFERENCE").expect("set LFM3_TRAIN_REFERENCE"));
     let reference: Reference = serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
-    let device = Default::default();
-    let mut model = OmniModel::<CpuTraining>::load(&source, Precision::F32, &device).unwrap();
-    let optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let device = burn::tensor::Device::flex().autodiff();
+    let mut model = OmniModel::load(&source, Precision::F32, &device).unwrap();
+    let optimizer = SpeechOptimizer::from_values(
         model.text.hidden_size(),
         4,
         reference.a,
@@ -335,7 +340,7 @@ fn real_teacher_forced_speech_gradients_match_the_official_model() {
         .teacher_forced_speech_states(&reference.messages, &reference.frames)
         .unwrap();
     let width = states.dims()[2];
-    let mut content: Option<Tensor<CpuTraining, 1>> = None;
+    let mut content: Option<Tensor<1>> = None;
     let mut count = 0;
     for (index, mask) in reference.masks.iter().enumerate() {
         let hidden = states
@@ -366,16 +371,24 @@ fn real_teacher_forced_speech_gradients_match_the_official_model() {
         )
         .unwrap();
     let end = end / masked as f32;
-    assert!((content.clone().into_scalar() - reference.content).abs() < 0.02);
-    assert!((end.clone().into_scalar() - reference.end).abs() < 0.02);
+    assert!((content.clone().into_scalar::<f32>() - reference.content).abs() < 0.02);
+    assert!((end.clone().into_scalar::<f32>() - reference.end).abs() < 0.02);
     let gradients = (content + end * 0.01).backward();
     let (a, b) = optimizer.adapter().weights();
     close(
-        a.grad(&gradients).unwrap().into_data().to_vec().unwrap(),
+        a.grad(&gradients)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap(),
         &reference.gradient_a,
     );
     close(
-        b.grad(&gradients).unwrap().into_data().to_vec().unwrap(),
+        b.grad(&gradients)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap(),
         &reference.gradient_b,
     );
 }
@@ -389,9 +402,9 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
     );
     let reference: AudioReference =
         serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
-    let device = Default::default();
-    let mut model = OmniModel::<CpuTraining>::load(&source, Precision::F32, &device).unwrap();
-    let mut optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let device = burn::tensor::Device::flex().autodiff();
+    let mut model = OmniModel::load(&source, Precision::F32, &device).unwrap();
+    let mut optimizer = SpeechOptimizer::from_values(
         model.text.hidden_size(),
         4,
         reference.a.clone(),
@@ -410,7 +423,7 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
         .embed_tokens(&[1, 2, 3])
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let mut actual_targets = model.tokenizer.encode(&reference.answer).unwrap();
     actual_targets.extend(model.tokenizer.encode("<|im_end|>").unwrap());
@@ -466,12 +479,12 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
     let silent_loss =
         text_loss_with_media(&model, &reference.messages, &silence, &reference.target_ids)
             .unwrap()
-            .into_scalar();
+            .into_scalar::<f32>();
     assert!((text_value - silent_loss).abs() > 1e-5);
 
     // Backward consumes Burn's graph, so each independent objective starts
     // from fresh LoRA tensors with the exact same values and fresh audio media.
-    let text_optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let text_optimizer = SpeechOptimizer::from_values(
         model.text.hidden_size(),
         4,
         reference.a.clone(),
@@ -497,7 +510,7 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
         .grad(&text_gradients)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert!(text_gradient.iter().all(|value| value.is_finite()));
     assert!(
@@ -505,7 +518,7 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
             .iter()
             .any(|value| value.is_finite() && value.abs() > 1e-10)
     );
-    let speech_optimizer = SpeechOptimizer::<CpuTraining>::from_values(
+    let speech_optimizer = SpeechOptimizer::from_values(
         model.text.hidden_size(),
         4,
         reference.a.clone(),
@@ -532,7 +545,7 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
         .grad(&speech_gradients)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert!(speech_gradient.iter().all(|value| value.is_finite()));
     assert!(
@@ -545,7 +558,7 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
     let base_loss =
         text_loss_with_media(&model, &reference.messages, &media, &reference.target_ids)
             .unwrap()
-            .into_scalar();
+            .into_scalar::<f32>();
     optimizer.adapter().install(&mut model.text, 23).unwrap();
 
     let before = optimizer.export().unwrap();
@@ -573,7 +586,7 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
     let base_loss_after =
         text_loss_with_media(&model, &reference.messages, &media, &reference.target_ids)
             .unwrap()
-            .into_scalar();
+            .into_scalar::<f32>();
     assert!((base_loss_after - base_loss).abs() < 1e-6);
     assert_eq!(
         base_embeddings,
@@ -582,7 +595,7 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
             .embed_tokens(&[1, 2, 3])
             .unwrap()
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap()
     );
 }
@@ -591,10 +604,9 @@ fn real_audio_conditioned_losses_gradients_and_burn_update() {
 #[ignore = "requires the official LFM3 checkpoint"]
 fn text_only_audio_answer_can_update_the_adapter() {
     let source = PathBuf::from(std::env::var("LFM3_MODEL").expect("set LFM3_MODEL"));
-    let device = Default::default();
-    let mut model = OmniModel::<CpuTraining>::load(&source, Precision::F32, &device).unwrap();
-    let mut optimizer =
-        SpeechOptimizer::<CpuTraining>::new(model.text.hidden_size(), 4, 761, &device).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    let mut model = OmniModel::load(&source, Precision::F32, &device).unwrap();
+    let mut optimizer = SpeechOptimizer::new(model.text.hidden_size(), 4, 761, &device).unwrap();
     let before = optimizer.export().unwrap();
     let samples = vec![0.0; 6400];
     let example =

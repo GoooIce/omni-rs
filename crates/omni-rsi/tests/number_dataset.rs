@@ -3,10 +3,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, sync::atomic::AtomicBool};
 
-#[cfg(feature = "metal")]
-type EvaluationBackend = burn::backend::Autodiff<omni_lfm3::NativeGpu>;
-#[cfg(all(not(feature = "metal"), feature = "cpu"))]
-type EvaluationBackend = burn::backend::Autodiff<burn::backend::NdArray<f32>>;
+fn evaluation_device() -> burn::tensor::Device {
+    #[cfg(feature = "metal")]
+    {
+        burn::tensor::Device::metal(Default::default()).autodiff()
+    }
+    #[cfg(all(not(feature = "metal"), feature = "cpu"))]
+    {
+        burn::tensor::Device::flex().autodiff()
+    }
+}
 
 fn fixture() -> (tempfile::TempDir, Value) {
     let root = tempfile::tempdir().unwrap();
@@ -543,13 +549,9 @@ fn development_comparison_rejects_generic_training_data_before_loading_a_model()
         asr_model: None,
         asr_binary: None,
     };
-    let error = evaluate_development::<EvaluationBackend>(
-        &options,
-        &Default::default(),
-        &AtomicBool::new(false),
-    )
-    .err()
-    .expect("accepted a generic training manifest for rule evaluation");
+    let error = evaluate_development(&options, &evaluation_device(), &AtomicBool::new(false))
+        .err()
+        .expect("accepted a generic training manifest for rule evaluation");
     assert!(error.contains("rule"), "{error}");
 }
 
@@ -567,13 +569,9 @@ fn speech_comparison_requires_both_local_asr_model_and_binary() {
         asr_model: Some(root.path()),
         asr_binary: None,
     };
-    let error = evaluate_development::<EvaluationBackend>(
-        &options,
-        &Default::default(),
-        &AtomicBool::new(false),
-    )
-    .err()
-    .expect("accepted an incomplete R2T2 configuration");
+    let error = evaluate_development(&options, &evaluation_device(), &AtomicBool::new(false))
+        .err()
+        .expect("accepted an incomplete R2T2 configuration");
     assert!(error.contains("R2T2"), "{error}");
 }
 

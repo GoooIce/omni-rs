@@ -1,7 +1,4 @@
-use burn::{
-    backend::{Autodiff, NdArray},
-    tensor::{Int, Tensor, TensorData, activation::log_softmax},
-};
+use burn::tensor::{Device, Int, Tensor, TensorData, activation::log_softmax};
 use omni_lfm3::{
     Precision, TextModel,
     config::Config,
@@ -12,8 +9,6 @@ use omni_lfm3::{
 use omni_r2t2::weights::Weights;
 use serde::Deserialize;
 use std::path::PathBuf;
-
-type TrainingBackend = Autodiff<NdArray<f32>>;
 
 #[derive(Deserialize)]
 struct AdapterReference {
@@ -59,16 +54,14 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text")
 }
 
-fn model() -> TextModel<TrainingBackend> {
+fn training_device() -> Device {
+    Device::flex().autodiff()
+}
+
+fn model(device: &Device) -> TextModel {
     let config = Config::load(&fixture()).unwrap();
     let weights = Weights::open_file(&fixture().join("synthetic.bin")).unwrap();
-    TextModel::from_weights(
-        &weights,
-        config.text_config,
-        Precision::F32,
-        &Default::default(),
-    )
-    .unwrap()
+    TextModel::from_weights(&weights, config.text_config, Precision::F32, device).unwrap()
 }
 
 fn close(actual: Vec<f32>, expected: &[f32], tolerance: f32) {
@@ -108,19 +101,13 @@ fn lora_gradients_through_real_text_backbone_match_official_model() {
         &std::fs::read(fixture().join("expected-lora-gradient.json")).unwrap(),
     )
     .unwrap();
-    let device = Default::default();
-    let mut model = model();
+    let device = training_device();
+    let mut model = model(&device);
     let width = model.hidden_size();
-    let a = Tensor::<TrainingBackend, 2>::from_data(
-        TensorData::new(adapter.a, [adapter.rank, width]),
-        &device,
-    )
-    .require_grad();
-    let b = Tensor::<TrainingBackend, 2>::from_data(
-        TensorData::new(adapter.b, [width, adapter.rank]),
-        &device,
-    )
-    .require_grad();
+    let a = Tensor::<2>::from_data(TensorData::new(adapter.a, [adapter.rank, width]), &device)
+        .require_grad();
+    let b = Tensor::<2>::from_data(TensorData::new(adapter.b, [width, adapter.rank]), &device)
+        .require_grad();
     model
         .install_conv_lora_tensors(adapter.layer, a.clone(), b.clone())
         .unwrap();
@@ -128,20 +115,20 @@ fn lora_gradients_through_real_text_backbone_match_official_model() {
         .forward(&adapter.input_ids, &mut model.new_cache())
         .unwrap();
     let loss = model.logits(hidden).square().mean();
-    let actual_loss = loss.clone().into_scalar();
+    let actual_loss = loss.clone().into_scalar::<f32>();
     assert!((actual_loss - expected.loss).abs() < 1e-6);
     let gradients = loss.backward();
     let actual_a = a
         .grad(&gradients)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     let actual_b = b
         .grad(&gradients)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     close(actual_a, &expected.gradient_a, 1e-8);
     close(actual_b, &expected.gradient_b, 1e-8);
@@ -156,19 +143,13 @@ fn audio_conditioned_text_logits_and_lora_gradients_match_official_model() {
     let adapter: AdapterReference =
         serde_json::from_slice(&std::fs::read(fixture().join("expected-lora.json")).unwrap())
             .unwrap();
-    let device = Default::default();
-    let mut model = model();
+    let device = training_device();
+    let mut model = model(&device);
     let width = model.hidden_size();
-    let a = Tensor::<TrainingBackend, 2>::from_data(
-        TensorData::new(adapter.a, [adapter.rank, width]),
-        &device,
-    )
-    .require_grad();
-    let b = Tensor::<TrainingBackend, 2>::from_data(
-        TensorData::new(adapter.b, [width, adapter.rank]),
-        &device,
-    )
-    .require_grad();
+    let a = Tensor::<2>::from_data(TensorData::new(adapter.a, [adapter.rank, width]), &device)
+        .require_grad();
+    let b = Tensor::<2>::from_data(TensorData::new(adapter.b, [width, adapter.rank]), &device)
+        .require_grad();
     model
         .install_conv_lora_tensors(adapter.layer, a.clone(), b.clone())
         .unwrap();
@@ -196,12 +177,12 @@ fn audio_conditioned_text_logits_and_lora_gradients_match_official_model() {
         .teacher_forced_logits(prompt, &reference.target_ids)
         .unwrap();
     close(
-        logits.clone().into_data().to_vec().unwrap(),
+        logits.clone().into_data().try_to_vec().unwrap(),
         &reference.logits,
         1e-5,
     );
     let count = reference.target_ids.len();
-    let targets = Tensor::<TrainingBackend, 2, Int>::from_data(
+    let targets = Tensor::<2, Int>::from_data(
         TensorData::new(
             reference
                 .target_ids
@@ -215,15 +196,23 @@ fn audio_conditioned_text_logits_and_lora_gradients_match_official_model() {
     let loss = -log_softmax(logits.reshape([count, model.vocab_size()]), 1)
         .gather(1, targets)
         .mean();
-    assert!((loss.clone().into_scalar() - reference.loss).abs() < 1e-5);
+    assert!((loss.clone().into_scalar::<f32>() - reference.loss).abs() < 1e-5);
     let gradients = loss.backward();
     close(
-        a.grad(&gradients).unwrap().into_data().to_vec().unwrap(),
+        a.grad(&gradients)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap(),
         &reference.gradient_a,
         1e-7,
     );
     close(
-        b.grad(&gradients).unwrap().into_data().to_vec().unwrap(),
+        b.grad(&gradients)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap(),
         &reference.gradient_b,
         1e-7,
     );
@@ -231,7 +220,8 @@ fn audio_conditioned_text_logits_and_lora_gradients_match_official_model() {
 
 #[test]
 fn text_training_rejects_invalid_targets_and_does_not_see_future_tokens() {
-    let model = model();
+    let device = training_device();
+    let model = model(&device);
     let prompt = model.embed_tokens(&[1, 2, 3]).unwrap();
     assert!(model.teacher_forced_logits(prompt.clone(), &[]).is_err());
     assert!(
@@ -251,14 +241,14 @@ fn text_training_rejects_invalid_targets_and_does_not_see_future_tokens() {
         .teacher_forced_logits(prompt.clone(), &[4, 5, 7])
         .unwrap();
     close(
-        original.clone().into_data().to_vec().unwrap(),
-        &changed.into_data().to_vec::<f32>().unwrap(),
+        original.clone().into_data().try_to_vec().unwrap(),
+        &changed.into_data().try_to_vec::<f32>().unwrap(),
         1e-7,
     );
     let changed = model.teacher_forced_logits(prompt, &[4, 7, 6]).unwrap();
     let vocabulary = model.vocab_size();
-    let original = original.into_data().to_vec::<f32>().unwrap();
-    let changed = changed.into_data().to_vec::<f32>().unwrap();
+    let original = original.into_data().try_to_vec::<f32>().unwrap();
+    let changed = changed.into_data().try_to_vec::<f32>().unwrap();
     close(
         original[..2 * vocabulary].to_vec(),
         &changed[..2 * vocabulary],
@@ -274,11 +264,11 @@ fn text_training_rejects_invalid_targets_and_does_not_see_future_tokens() {
 
 #[test]
 fn invalid_training_adapter_does_not_invalidate_existing_cache() {
-    let mut model = model();
-    let device = Default::default();
+    let device = training_device();
+    let mut model = model(&device);
     let mut cache = model.new_cache();
-    let a = Tensor::<TrainingBackend, 2>::zeros([2, 16], &device);
-    let b = Tensor::<TrainingBackend, 2>::zeros([16, 3], &device);
+    let a = Tensor::<2>::zeros([2, 16], &device);
+    let b = Tensor::<2>::zeros([16, 3], &device);
     assert!(model.install_conv_lora_tensors(2, a, b).is_err());
     assert!(model.forward(&[1], &mut cache).is_ok());
 }
@@ -293,27 +283,24 @@ fn masked_speech_loss_and_hidden_gradient_match_official_depth_decoder() {
             .unwrap();
     let config = DepthConfig::load(&directory).unwrap();
     let weights = Weights::open_file(&directory.join("synthetic.bin")).unwrap();
-    let device = Default::default();
-    let decoder =
-        DepthDecoder::<TrainingBackend>::from_weights(&weights, config, Precision::F32, &device)
-            .unwrap();
+    let device = training_device();
+    let decoder = DepthDecoder::from_weights(&weights, config, Precision::F32, &device).unwrap();
     let width = input.hidden.len();
     let hidden =
-        Tensor::<TrainingBackend, 2>::from_data(TensorData::new(input.hidden, [1, width]), &device)
-            .require_grad();
+        Tensor::<2>::from_data(TensorData::new(input.hidden, [1, width]), &device).require_grad();
     let (sum, count) = decoder
         .masked_loss(hidden.clone(), &input.codes, &input.masked)
         .unwrap();
     assert_eq!(count, 2);
     let loss = sum / count as f32;
-    let actual_loss = loss.clone().into_scalar();
+    let actual_loss = loss.clone().into_scalar::<f32>();
     assert!((actual_loss - expected.loss).abs() < 0.0001);
     let gradients = loss.backward();
     let actual = hidden
         .grad(&gradients)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     close(actual, &expected.gradient_hidden, 0.0001);
     assert!(

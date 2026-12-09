@@ -1,34 +1,34 @@
 use crate::{Error, Precision, Result, weights::WeightSource};
-use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 
 /// Bounded resident vocabulary shards shared by all text towers.
 #[derive(Clone)]
-pub struct Embedding<B: Backend> {
-    shards: Vec<Tensor<B, 2>>,
+pub struct Embedding {
+    shards: Vec<Tensor<2>>,
     width: usize,
     size: usize,
-    device: B::Device,
+    device: Device,
 }
-impl<B: Backend> Embedding<B> {
+impl Embedding {
     pub const SHARD_ROWS: usize = 8192;
     pub fn load(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         size: usize,
         width: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
     ) -> Result<Self> {
         Self::load_with(w, name, size, width, p, d, || Ok(()))
     }
     /// Called before each bounded upload, allowing model loading to be cancelled.
     pub fn load_with<E: From<Error>>(
-        w: &impl WeightSource<B>,
+        w: &impl WeightSource,
         name: &str,
         size: usize,
         width: usize,
         p: Precision,
-        d: &B::Device,
+        d: &Device,
         mut before_shard: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<Self, E> {
         if size == 0 || width == 0 {
@@ -53,7 +53,7 @@ impl<B: Backend> Embedding<B> {
             device: d.clone(),
         })
     }
-    pub fn embed(&self, ids: &[u32]) -> Result<Tensor<B, 2>> {
+    pub fn embed(&self, ids: &[u32]) -> Result<Tensor<2>> {
         if ids.is_empty() || ids.iter().any(|&id| id as usize >= self.size) {
             return Err(Error::Inference(
                 "empty or invalid embedding token IDs".into(),
@@ -71,22 +71,20 @@ impl<B: Backend> Embedding<B> {
                 .iter()
                 .map(|&id| (id as usize % Self::SHARD_ROWS) as i32)
                 .collect();
-            let indices = Tensor::<B, 1, Int>::from_data(
-                TensorData::new(indices, [end - start]),
-                &self.device,
-            );
+            let indices =
+                Tensor::<1, Int>::from_data(TensorData::new(indices, [end - start]), &self.device);
             output.push(self.shards[shard].clone().select(0, indices));
             start = end;
         }
         Ok(Tensor::cat(output, 0))
     }
-    pub fn forward(&self, ids: &[u32]) -> Result<Tensor<B, 3>> {
+    pub fn forward(&self, ids: &[u32]) -> Result<Tensor<3>> {
         Ok(self.embed(ids)?.reshape([1, ids.len(), self.width]))
     }
-    pub fn shards(&self) -> &[Tensor<B, 2>] {
+    pub fn shards(&self) -> &[Tensor<2>] {
         &self.shards
     }
-    pub fn logits(&self, hidden: Tensor<B, 2>) -> Tensor<B, 2> {
+    pub fn logits(&self, hidden: Tensor<2>) -> Tensor<2> {
         assert_eq!(hidden.dims()[1], self.width);
         assert!(
             hidden.dims()[0] > 0,

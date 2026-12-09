@@ -1,13 +1,10 @@
 #![cfg(feature = "cpu")]
 
-use burn::backend::{Autodiff, NdArray};
 use omni_lfm3::speech_adapter::{SpeechObservation, VerifiedAdapter};
 use omni_rsi::{
     speech_checkpoint::SpeechProtocol, speech_data::OnlinePlan,
     speech_evaluation::SpeechEvaluation, speech_publish::publish, speech_training::SpeechOptimizer,
 };
-
-type CpuTraining = Autodiff<NdArray<f32>>;
 
 #[test]
 fn publication_requires_fixed_gate_and_loads_through_the_native_loader() {
@@ -32,7 +29,8 @@ fn publication_requires_fixed_gate_and_loads_through_the_native_loader() {
         learning_rate: 0.0001,
         eos_weight: 0.01,
     };
-    let optimizer = SpeechOptimizer::<CpuTraining>::new(16, 4, 761, &Default::default()).unwrap();
+    let optimizer =
+        SpeechOptimizer::new(16, 4, 761, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut results = Vec::new();
     for case in &evaluation.dev {
         for (kind, transcript) in [

@@ -9,7 +9,7 @@ use crate::{
     speech_evaluation::SpeechEvaluation,
     speech_ingest::{read_pcm, write_pcm},
 };
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use omni_lfm3::{
     Precision,
     codec::{Codec, CodecEncoder},
@@ -254,9 +254,9 @@ fn check_sources(
 }
 
 /// Create each record in a private temporary directory and atomically publish it.
-pub fn prepare<B: Backend>(
+pub fn prepare(
     options: &SeedOptions<'_>,
-    device: &B::Device,
+    device: &Device,
     stop: &AtomicBool,
 ) -> Result<Vec<SeedResult>, String> {
     if options
@@ -303,9 +303,9 @@ pub fn prepare<B: Backend>(
     let model_hash = file_hash(&options.model.join("model.safetensors"))?;
     let codec_hash = file_hash(&options.model.join("audio_tokenizer/model.safetensors"))?;
     let evaluation = SpeechEvaluation::fixed()?;
-    let mut language_model: Option<OmniModel<B>> = None;
-    let mut encoder: Option<CodecEncoder<B>> = None;
-    let mut decoder: Option<Codec<B>> = None;
+    let mut language_model: Option<OmniModel> = None;
+    let mut encoder: Option<CodecEncoder> = None;
+    let mut decoder: Option<Codec> = None;
     let mut results = Vec::new();
     for &(split, id, question) in PLAN {
         if options.only.is_some_and(|only| only != id) {
@@ -403,7 +403,7 @@ pub fn prepare<B: Backend>(
         } else {
             if language_model.is_none() {
                 language_model = Some(
-                    OmniModel::<B>::load(options.model, Precision::F32, device)
+                    OmniModel::load(options.model, Precision::F32, device)
                         .map_err(|error| error.to_string())?,
                 );
             }
@@ -470,7 +470,7 @@ pub fn prepare<B: Backend>(
         }
         if encoder.is_none() {
             encoder = Some(
-                CodecEncoder::<B>::load(
+                CodecEncoder::load(
                     &options.model.join("audio_tokenizer"),
                     Precision::F32,
                     device,
@@ -490,7 +490,7 @@ pub fn prepare<B: Backend>(
         }
         if decoder.is_none() {
             decoder = Some(
-                Codec::<B>::load(
+                Codec::load(
                     &options.model.join("audio_tokenizer"),
                     Precision::F32,
                     device,

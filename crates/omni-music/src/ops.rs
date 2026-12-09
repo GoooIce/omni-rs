@@ -1,26 +1,26 @@
 use crate::{Precision, Result};
-use burn::tensor::{FloatDType, Tensor, TensorData, backend::Backend, module, ops::ConvOptions};
+use burn::tensor::{Device, FloatDType, Tensor, TensorData, module, ops::ConvOptions};
 use omni_r2t2::{
     tensor::{self, Linear, Norm, NormKind, NormReduction},
     weights::Weights,
 };
 
-pub(crate) struct Load<'a, B: Backend> {
+pub(crate) struct Load<'a> {
     pub w: &'a Weights,
     pub p: Precision,
-    pub d: &'a B::Device,
+    pub d: &'a Device,
 }
-impl<B: Backend> Load<'_, B> {
-    pub fn tensor<const D: usize>(&self, name: &str, shape: [usize; D]) -> Result<Tensor<B, D>> {
+impl Load<'_> {
+    pub fn tensor<const D: usize>(&self, name: &str, shape: [usize; D]) -> Result<Tensor<D>> {
         self.w.tensor(name, shape, self.p, self.d)
     }
-    pub fn fp32<const D: usize>(&self, name: &str, shape: [usize; D]) -> Result<Tensor<B, D>> {
+    pub fn fp32<const D: usize>(&self, name: &str, shape: [usize; D]) -> Result<Tensor<D>> {
         self.w.tensor(name, shape, Precision::F32, self.d)
     }
-    pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear<B>> {
+    pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         Linear::load(self.w, name, input, output, bias, self.p, self.d)
     }
-    pub fn norm(&self, name: &str, width: usize, eps: f64) -> Result<Norm<B>> {
+    pub fn norm(&self, name: &str, width: usize, eps: f64) -> Result<Norm> {
         Norm::load(
             self.w,
             name,
@@ -33,18 +33,18 @@ impl<B: Backend> Load<'_, B> {
     }
 }
 
-pub(crate) struct Conv<B: Backend> {
-    pub weight: Tensor<B, 3>,
-    bias: Option<Tensor<B, 1>>,
+pub(crate) struct Conv {
+    pub weight: Tensor<3>,
+    bias: Option<Tensor<1>>,
     stride: usize,
     padding: usize,
     dilation: usize,
     groups: usize,
 }
-impl<B: Backend> Conv<B> {
+impl Conv {
     #[allow(clippy::too_many_arguments)] // Checkpoint convolution dimensions and layout.
     pub fn load(
-        l: &Load<B>,
+        l: &Load,
         name: &str,
         input: usize,
         output: usize,
@@ -67,7 +67,7 @@ impl<B: Backend> Conv<B> {
             groups,
         })
     }
-    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         module::conv1d(
             x,
             self.weight.clone(),
@@ -75,28 +75,28 @@ impl<B: Backend> Conv<B> {
             ConvOptions::new([self.stride], [self.padding], [self.dilation], self.groups),
         )
     }
-    pub fn sequence(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn sequence(&self, x: Tensor<3>) -> Tensor<3> {
         self.forward(x.swap_dims(1, 2)).swap_dims(1, 2)
     }
 }
-pub(crate) fn values<B: Backend, const D: usize>(x: Tensor<B, D>) -> Result<Vec<f32>> {
+pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
     x.cast(FloatDType::F32)
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|e| crate::invalid(format!("tensor readback: {e}")))
 }
-pub(crate) fn gelu<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
+pub(crate) fn gelu<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     let dtype = tensor::dtype(&x);
     tensor::gelu(x, tensor::GeluApproximation::Erf, dtype)
 }
 /// Bound fallback score storage without changing the visible key set.
-pub(crate) fn attend<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
+pub(crate) fn attend(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
     causal: bool,
     offset: usize,
-) -> Tensor<B, 4> {
+) -> Tensor<4> {
     let [b, h, n, d] = q.dims();
     let mut parts = Vec::new();
     for start in (0..n).step_by(256) {
@@ -115,27 +115,27 @@ pub(crate) fn attend<B: Backend>(
     }
     Tensor::cat(parts, 2)
 }
-pub(crate) fn rotary<B: Backend>(
+pub(crate) fn rotary(
     offset: usize,
     count: usize,
     width: usize,
     base: f64,
     p: FloatDType,
-    d: &B::Device,
-) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    d: &Device,
+) -> (Tensor<4>, Tensor<4>) {
     let frequencies: Vec<_> = (0..width / 2)
         .map(|i| base.powf(-2.0 * i as f64 / width as f64))
         .collect();
     tensor::rope_tables(&frequencies, offset, count, p, d)
 }
-pub(crate) fn rope<B: Backend>(x: Tensor<B, 4>, r: &(Tensor<B, 4>, Tensor<B, 4>)) -> Tensor<B, 4> {
+pub(crate) fn rope(x: Tensor<4>, r: &(Tensor<4>, Tensor<4>)) -> Tensor<4> {
     tensor::rope(x, &r.0, &r.1, tensor::RotaryLayout::SplitHalf)
 }
-pub(crate) fn data<B: Backend, const D: usize>(
+pub(crate) fn data<const D: usize>(
     v: Vec<f32>,
     shape: [usize; D],
     p: Precision,
-    d: &B::Device,
-) -> Tensor<B, D> {
-    Tensor::<B, D>::from_data(TensorData::new(v, shape), d).cast(p.dtype())
+    d: &Device,
+) -> Tensor<D> {
+    Tensor::<D>::from_data(TensorData::new(v, shape), d).cast(p.dtype())
 }

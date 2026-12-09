@@ -95,7 +95,7 @@ impl Fixture {
             "crates/lfm3-omni/Cargo.toml",
             "crates/lfm3-omni/Cargo.lock",
             "vendor/burn/Cargo.toml",
-            "vendor/cubecl-common/Cargo.toml",
+            "vendor/cubecl-environment/Cargo.toml",
             "crates/burn-ane/Cargo.toml",
         ] {
             let path = repo.join(name);

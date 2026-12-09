@@ -91,7 +91,8 @@ fn pre_fix_audio_checkpoints_are_rejected_without_mutation() {
     let stop = AtomicBool::new(false);
     let model = root.path().join("model");
     let data = NumberAudioV3::load(root.path(), &model, &stop).unwrap();
-    let v3 = AudioProtocol::for_v3(&model, &data, "autodiff<ndarray>".into(), &stop).unwrap();
+    let v3 =
+        AudioProtocol::for_v3(&model, &data, "dispatch<autodiff<flex>>".into(), &stop).unwrap();
     let states: [(&str, &[u8], String); 2] = [
         (
             "legacy",

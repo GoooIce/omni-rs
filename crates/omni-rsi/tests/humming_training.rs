@@ -27,8 +27,8 @@ fn fixed_prefix_prompt_contains_only_the_instruction_and_audio() {
 #[test]
 fn speech_only_step_uses_audio_and_updates_lora_with_end_supervision() {
     let (_fixture, model) = humming_model::model();
-    let device = Default::default();
-    let trainer = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &device).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    let trainer = Trainer::new(16, 2, 0, 77, &device).unwrap();
     let before = trainer.weights().unwrap();
     let mut trainer = trainer.bind(model).unwrap();
     let samples: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
@@ -50,9 +50,9 @@ fn speech_only_step_uses_audio_and_updates_lora_with_end_supervision() {
 fn changing_only_the_fixed_prefix_changes_speech_loss_or_gradient() {
     let (_fixture, model) = humming_model::model();
     let (_other_fixture, other_model) = humming_model::model();
-    let device = Default::default();
-    let first = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &device).unwrap();
-    let second = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &device).unwrap();
+    let device = burn::tensor::Device::flex().autodiff();
+    let first = Trainer::new(16, 2, 0, 77, &device).unwrap();
+    let second = Trainer::new(16, 2, 0, 77, &device).unwrap();
     let mut first = first.bind(model).unwrap();
     let mut second = second.bind(other_model).unwrap();
     let a: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
@@ -75,8 +75,8 @@ fn changing_only_the_fixed_prefix_changes_speech_loss_or_gradient() {
 fn same_supplied_prefix_ignores_different_future_samples() {
     let (_fixture, model) = humming_model::model();
     let (_other_fixture, other_model) = humming_model::model();
-    let first = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
-    let second = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let first = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
+    let second = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut first = first.bind(model).unwrap();
     let mut second = second.bind(other_model).unwrap();
     let prefix: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
@@ -100,7 +100,7 @@ fn same_supplied_prefix_ignores_different_future_samples() {
 #[test]
 fn invalid_pcm_and_speech_frames_fail_before_lora_changes() {
     let (_fixture, model) = humming_model::model();
-    let trainer = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let trainer = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut trainer = trainer.bind(model).unwrap();
     let before = trainer.weights().unwrap();
     let samples = [0.1, -0.1];
@@ -137,30 +137,30 @@ fn invalid_pcm_and_speech_frames_fail_before_lora_changes() {
 fn returned_model_uses_updated_lora_and_rejections_preserve_it() {
     let (_fixture, model) = humming_model::model();
     let (_reference_fixture, mut reference_model) = humming_model::model();
-    let trainer = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let trainer = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut trainer = trainer.bind(model).unwrap();
     let samples: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
     let mut frames = vec![vec![1; 4]; 4];
     frames.push(vec![10; 4]);
     let sample = FixedPrefix::new(&samples, 16_000, "hum", &frames).unwrap();
     trainer.step(&sample, 19, &AtomicBool::new(false)).unwrap();
-    let states = |model: &omni_lfm3::model::OmniModel<humming_model::Cpu>| {
+    let states = |model: &omni_lfm3::model::OmniModel| {
         let media = [model.prepare_audio(&samples, 16_000).unwrap()];
         model
             .teacher_forced_speech_states_with_media(&sample.messages(), &media, &frames)
             .unwrap()
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap()
     };
     let returned = states(trainer.model().unwrap());
     let weights = trainer.weights().unwrap();
-    let reference = SpeechOptimizer::<humming_model::Cpu>::from_values(
+    let reference = SpeechOptimizer::from_values(
         16,
         2,
         weights.0.clone(),
         weights.1.clone(),
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
     )
     .unwrap();
     reference
@@ -192,19 +192,19 @@ fn returned_model_uses_updated_lora_and_rejections_preserve_it() {
     let continued = trainer.weights().unwrap();
     assert_ne!(continued, weights);
     let (_control_fixture, control_model) = humming_model::model();
-    let control = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let control = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut control = control.bind(control_model).unwrap();
     for _ in 0..2 {
         control.step(&sample, 19, &AtomicBool::new(false)).unwrap();
     }
     assert_eq!(continued, control.weights().unwrap());
     let actual = states(trainer.model().unwrap());
-    let reference = SpeechOptimizer::<humming_model::Cpu>::from_values(
+    let reference = SpeechOptimizer::from_values(
         16,
         2,
         continued.0,
         continued.1,
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
     )
     .unwrap();
     reference
@@ -218,7 +218,7 @@ fn returned_model_uses_updated_lora_and_rejections_preserve_it() {
 fn existing_audio_answer_training_still_uses_text_and_speech_objectives() {
     let (_fixture, mut model) = humming_model::answer_model();
     let mut optimizer =
-        SpeechOptimizer::<humming_model::Cpu>::new(16, 2, 77, &Default::default()).unwrap();
+        SpeechOptimizer::new(16, 2, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let before = optimizer.export().unwrap();
     let samples: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
     let mut frames = vec![vec![1; 4]; 4];
@@ -251,7 +251,7 @@ fn bound_session_preserves_cache_on_rejected_step_and_continues() {
         .forward(&[1, 2], &mut cache_before_binding)
         .unwrap();
 
-    let trainer = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let trainer = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut session = trainer.bind(model).unwrap();
     assert!(
         session
@@ -272,13 +272,13 @@ fn bound_session_preserves_cache_on_rejected_step_and_continues() {
     let first = session.step(&valid, 19, &AtomicBool::new(false)).unwrap();
     assert!(first.speech_loss.is_finite() && first.gradient_norm > 0.0);
     let after_first = session.weights().unwrap();
-    let states = |model: &omni_lfm3::model::OmniModel<humming_model::Cpu>| {
+    let states = |model: &omni_lfm3::model::OmniModel| {
         model
             .text
             .forward(&[1, 2], &mut model.new_text_cache())
             .unwrap()
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap()
     };
     let first_output = states(session.model().unwrap());
@@ -324,7 +324,7 @@ fn bound_session_preserves_cache_on_rejected_step_and_continues() {
     );
 
     let (_control_fixture, control_model) = humming_model::model();
-    let control = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let control = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut control = control.bind(control_model).unwrap();
     for _ in 0..2 {
         control.step(&valid, 19, &AtomicBool::new(false)).unwrap();
@@ -342,20 +342,26 @@ fn failed_bind_returns_previous_model_and_usable_cache() {
     let old_a: Vec<_> = (0..32).map(|i| ((i as f32) * 0.37).sin() * 0.7).collect();
     let old_b: Vec<_> = (0..32).map(|i| ((i as f32) * 0.21).cos() * 0.6).collect();
     model.text.install_conv_lora(0, 2, &old_a, &old_b).unwrap();
-    let states = |model: &omni_lfm3::model::OmniModel<humming_model::Cpu>| {
+    let states = |model: &omni_lfm3::model::OmniModel| {
         model
             .text
             .forward(&[1, 2], &mut model.new_text_cache())
             .unwrap()
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap()
     };
     let before = states(&model);
     let mut cache = model.new_text_cache();
     model.text.forward(&[1, 2], &mut cache).unwrap();
-    let trainer =
-        Trainer::<humming_model::Cpu>::new(16, 2, usize::MAX, 77, &Default::default()).unwrap();
+    let trainer = Trainer::new(
+        16,
+        2,
+        usize::MAX,
+        77,
+        &burn::tensor::Device::flex().autodiff(),
+    )
+    .unwrap();
     let weights = trainer.weights().unwrap();
     let error = match trainer.bind(model) {
         Ok(_) => panic!("nonexistent layer must not bind"),
@@ -372,7 +378,7 @@ fn failed_bind_returns_previous_model_and_usable_cache() {
 fn into_parts_returns_trained_model_with_usable_cache() {
     let (_fixture, model) = humming_model::model();
     let (_reference_fixture, mut reference_model) = humming_model::model();
-    let trainer = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let trainer = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let initial = trainer.weights().unwrap();
     let mut session = trainer.bind(model).unwrap();
     let samples: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
@@ -404,24 +410,24 @@ fn into_parts_returns_trained_model_with_usable_cache() {
         .forward(&[2], &mut control_cache)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
-    let states = |model: &omni_lfm3::model::OmniModel<humming_model::Cpu>| {
+    let states = |model: &omni_lfm3::model::OmniModel| {
         model
             .text
             .forward(&[1, 2], &mut model.new_text_cache())
             .unwrap()
             .into_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap()
     };
     let session_output = states(session.model().unwrap());
-    let reference = SpeechOptimizer::<humming_model::Cpu>::from_values(
+    let reference = SpeechOptimizer::from_values(
         16,
         2,
         weights.0.clone(),
         weights.1.clone(),
-        &Default::default(),
+        &burn::tensor::Device::flex().autodiff(),
     )
     .unwrap();
     reference
@@ -459,7 +465,7 @@ fn into_parts_returns_trained_model_with_usable_cache() {
         .forward(&[2], &mut cache)
         .unwrap()
         .into_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .unwrap();
     assert_eq!(continuation, expected_continuation);
 
@@ -479,8 +485,8 @@ fn into_parts_returns_trained_model_with_usable_cache() {
 fn external_backward_causes_reported_rollback_and_retry() {
     let (_fixture, model) = humming_model::model();
     let (_control_fixture, control_model) = humming_model::model();
-    let trainer = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
-    let control = Trainer::<humming_model::Cpu>::new(16, 2, 0, 77, &Default::default()).unwrap();
+    let trainer = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
+    let control = Trainer::new(16, 2, 0, 77, &burn::tensor::Device::flex().autodiff()).unwrap();
     let mut session = trainer.bind(model).unwrap();
     let mut control = control.bind(control_model).unwrap();
     let samples: Vec<_> = (0..3200).map(|i| ((i as f32) * 0.08).sin() * 0.3).collect();
@@ -498,7 +504,7 @@ fn external_backward_causes_reported_rollback_and_retry() {
         .text
         .forward(&[1, 2], &mut inference_cache)
         .unwrap();
-    let text = text.into_data().to_vec::<f32>().unwrap();
+    let text = text.into_data().try_to_vec::<f32>().unwrap();
     assert!(!text.is_empty() && text.iter().all(|v| v.is_finite()));
     let media = [session
         .model()
@@ -510,7 +516,7 @@ fn external_backward_causes_reported_rollback_and_retry() {
         .unwrap()
         .teacher_forced_speech_states_with_media(&sample.messages(), &media, &frames)
         .unwrap();
-    let audio = audio.into_data().to_vec::<f32>().unwrap();
+    let audio = audio.into_data().try_to_vec::<f32>().unwrap();
     assert!(!audio.is_empty() && audio.iter().all(|v| v.is_finite()));
     session.step(&sample, 19, &stop).unwrap();
     control.step(&sample, 19, &stop).unwrap();

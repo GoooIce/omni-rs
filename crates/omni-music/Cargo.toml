@@ -2,19 +2,19 @@
 name = "omni-music"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 license = "Apache-2.0"
 description = "MERT2, SheetSage2 and YuE2 music inference in Rust and Burn"
 
 [features]
 default = ["metal"]
-wgpu = ["omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune"]
+wgpu = ["omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence"]
 metal = ["wgpu", "omni-r2t2/metal", "burn/metal"]
-cpu = ["burn/ndarray"]
+cpu = ["burn/flex"]
 
 [dependencies]
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
-burn = { version = "=0.21.0", default-features = false, features = ["std"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pollster = "0.4"
@@ -28,4 +28,4 @@ rand = "0.9"
 rand_distr = "0.5"
 
 [dev-dependencies]
-burn = { version = "=0.21.0", default-features = false, features = ["std", "ndarray"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }

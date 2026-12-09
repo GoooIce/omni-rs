@@ -1,5 +1,5 @@
 use crate::{Options, Precision, scheduler::*, test_model};
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -21,8 +21,8 @@ fn request(text: &str, length: usize) -> Request {
         },
     }
 }
-fn logits_parity<B: Backend>(precision: Precision) {
-    let model = test_model::model::<B>(precision);
+fn logits_parity(device: &Device, precision: Precision) {
+    let model = test_model::model(device, precision);
     let mut atlas = (0..model.config().num_hidden_layers)
         .map(|_| None)
         .collect::<Vec<_>>();
@@ -57,7 +57,7 @@ fn logits_parity<B: Backend>(precision: Precision) {
                     .unwrap()
                     .into_data()
                     .convert::<f32>()
-                    .to_vec::<f32>()
+                    .try_to_vec::<f32>()
                     .unwrap(),
             );
         }
@@ -66,7 +66,7 @@ fn logits_parity<B: Backend>(precision: Precision) {
             .unwrap()
             .into_data()
             .convert::<f32>()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .unwrap();
         let error = actual
             .iter()
@@ -100,9 +100,9 @@ fn logits_parity<B: Backend>(precision: Precision) {
         }
     }
 }
-fn scheduling<B: Backend>(precision: Precision) {
+fn scheduling(device: &Device, precision: Precision) {
     let mut translator = Translator::with_config(
-        test_model::model::<B>(precision),
+        test_model::model(device, precision),
         64,
         BatchConfig {
             max_batch_size: 2,
@@ -175,7 +175,7 @@ fn scheduling<B: Backend>(precision: Precision) {
     // Budget pressure prevents a second admission until the reserved request
     // leaves; cancellation releases its reservation and every physical page.
     let mut small = Translator::with_config(
-        test_model::model::<B>(precision),
+        test_model::model(device, precision),
         0,
         BatchConfig {
             max_batch_size: 4,
@@ -213,17 +213,17 @@ fn scheduling<B: Backend>(precision: Precision) {
 }
 #[test]
 fn cpu_ragged_model_logits_match_independent_dense_histories() {
-    logits_parity::<burn::backend::NdArray>(Precision::F32);
+    logits_parity(&Device::flex(), Precision::F32);
 }
 #[test]
 fn cpu_continuous_admission_cancellation_backpressure_and_retry() {
-    scheduling::<burn::backend::NdArray>(Precision::F32);
+    scheduling(&Device::flex(), Precision::F32);
 }
 
 #[test]
 fn sampling_rng_is_independent_of_batch_neighbors_and_admission_order() {
     let mut translator = Translator::with_config(
-        test_model::model::<burn::backend::NdArray>(Precision::F32),
+        test_model::model(&Device::flex(), Precision::F32),
         0,
         BatchConfig {
             max_batch_size: 3,
@@ -275,21 +275,20 @@ fn sampling_rng_is_independent_of_batch_neighbors_and_admission_order() {
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn metal_ragged_model_and_continuous_scheduler() {
-    test_model::init_metal();
+    let device = test_model::metal_device();
     for precision in [Precision::F32, Precision::F16] {
-        logits_parity::<burn::backend::wgpu::Metal>(precision);
-        scheduling::<burn::backend::wgpu::Metal>(precision);
+        logits_parity(&device, precision);
+        scheduling(&device, precision);
     }
 }
 
-fn official_reference<B: Backend>(precision: Precision) {
+fn official_reference(device: &Device, precision: Precision) {
     use omni_r2t2::weights::Weights;
     #[derive(serde::Deserialize)]
     struct Case {
         name: String,
         steps: Vec<Vec<u32>>,
     }
-    let device = Default::default();
     let weights = Weights::from_bytes(vec![
         include_bytes!("../tests/fixtures/hunyuan/model.safetensors").to_vec(),
     ])
@@ -300,12 +299,12 @@ fn official_reference<B: Backend>(precision: Precision) {
     .unwrap();
     let config =
         crate::Config::from_json(include_bytes!("../tests/fixtures/hunyuan/config.json")).unwrap();
-    let model = Model::<B>::load(
+    let model = Model::load(
         config,
         include_bytes!("../tests/fixtures/hunyuan/tokenizer.json"),
         &weights,
         precision,
-        &device,
+        device,
         &AtomicBool::new(false),
         |_, _| {},
     )
@@ -331,19 +330,19 @@ fn official_reference<B: Backend>(precision: Precision) {
                 .unwrap()
                 .into_data()
                 .convert::<f32>()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .unwrap();
             history.len += ids.len();
             let expected = reference
-                .tensor::<B, 2>(
+                .tensor::<2>(
                     &format!("{}.{step}", case.name),
                     [1, 128],
                     Precision::F32,
-                    &device,
+                    device,
                 )
                 .unwrap()
                 .into_data()
-                .to_vec::<f32>()
+                .try_to_vec::<f32>()
                 .unwrap();
             let error = actual
                 .iter()
@@ -377,13 +376,13 @@ fn official_reference<B: Backend>(precision: Precision) {
 }
 #[test]
 fn cpu_paged_logits_match_official_transformers_reference() {
-    official_reference::<burn::backend::NdArray>(Precision::F32);
+    official_reference(&Device::flex(), Precision::F32);
 }
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn metal_paged_logits_match_official_transformers_reference() {
-    test_model::init_metal();
+    let device = test_model::metal_device();
     for precision in [Precision::F32, Precision::F16] {
-        official_reference::<burn::backend::wgpu::Metal>(precision);
+        official_reference(&device, precision);
     }
 }

@@ -1,6 +1,6 @@
 #![cfg(any(feature = "cpu", feature = "metal"))]
 
-use burn::{backend::Autodiff, tensor::backend::AutodiffBackend};
+use burn::tensor::Device;
 use omni_rsi::{
     idle::IdlePolicy,
     lease::Lease,
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-fn real_burn_training_updates_and_resumes<B: AutodiffBackend>(require_idle: bool) {
+fn real_burn_training_updates_and_resumes(device: &Device, require_idle: bool) {
     let path = |name| PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("set {name}")));
     let model = path("LFM3_MODEL");
     let data = path("LFM3_SPEECH_DATA");
@@ -60,14 +60,13 @@ fn real_burn_training_updates_and_resumes<B: AutodiffBackend>(require_idle: bool
         epochs: 5,
         max_updates: 1,
     };
-    let first = train_round::<B, _>(&options, &Default::default(), &stop, |_, _, _, _, _| {
+    let first = train_round(&options, device, &stop, |_, _, _, _, _| {
         panic!("generation gate must wait until the epoch ends")
     })
     .unwrap();
     assert_eq!((first.progress.updates, first.progress.next_index), (1, 1));
     let checkpoint = SpeechCheckpoint::load(state.path()).unwrap().unwrap();
-    let optimizer =
-        SpeechOptimizer::<B>::restore(checkpoint.optimizer, &Default::default()).unwrap();
+    let optimizer = SpeechOptimizer::restore(checkpoint.optimizer, device).unwrap();
     assert!(
         optimizer
             .export()
@@ -76,7 +75,7 @@ fn real_burn_training_updates_and_resumes<B: AutodiffBackend>(require_idle: bool
             .iter()
             .any(|value| *value != 0.0)
     );
-    let second = train_round::<B, _>(&options, &Default::default(), &stop, |_, _, _, _, _| {
+    let second = train_round(&options, device, &stop, |_, _, _, _, _| {
         panic!("generation gate must wait until the epoch ends")
     })
     .unwrap();
@@ -91,12 +90,12 @@ fn real_burn_training_updates_and_resumes<B: AutodiffBackend>(require_idle: bool
 #[test]
 #[ignore = "requires the local LFM3 checkpoint and verified speech data"]
 fn cpu_training_updates_and_resumes_without_python() {
-    real_burn_training_updates_and_resumes::<Autodiff<burn::backend::NdArray<f32>>>(false);
+    real_burn_training_updates_and_resumes(&Device::flex().autodiff(), false);
 }
 
 #[cfg(feature = "metal")]
 #[test]
 #[ignore = "requires the local LFM3 checkpoint, verified data and an idle Metal device"]
 fn metal_training_updates_and_resumes_without_python() {
-    real_burn_training_updates_and_resumes::<Autodiff<omni_lfm3::NativeGpu>>(true);
+    real_burn_training_updates_and_resumes(&Device::metal(Default::default()).autodiff(), true);
 }

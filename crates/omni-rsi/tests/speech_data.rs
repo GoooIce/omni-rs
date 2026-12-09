@@ -360,7 +360,6 @@ fn real_verified_dataset_passes_native_admission() {
 #[test]
 #[ignore = "requires the local LFM3 checkpoint; R2T2 is a deterministic fixture"]
 fn real_codec_and_native_queue_admit_speech_without_python() {
-    use burn::backend::NdArray;
     use omni_lfm3::Precision;
     use omni_rsi::speech_ingest::LocalVerifier;
     use std::os::unix::fs::PermissionsExt;
@@ -403,12 +402,12 @@ fn real_codec_and_native_queue_admit_speech_without_python() {
         state.path(),
         data.path(),
         || {
-            LocalVerifier::<NdArray<f32>>::new(
+            LocalVerifier::new(
                 &model,
                 &asr,
                 &binary,
                 Precision::F32,
-                &Default::default(),
+                &burn::tensor::Device::flex(),
             )
         },
         &AtomicBool::new(false),

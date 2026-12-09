@@ -1,6 +1,6 @@
 use crate::{Error, Precision, Result};
 pub(crate) mod layout;
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Tensor, TensorData};
 use half::{bf16, f16};
 pub use layout::{CheckpointLayout, CheckpointStage, TensorSpec};
 use safetensors::{Dtype, SafeTensors};
@@ -8,7 +8,7 @@ use safetensors::{Dtype, SafeTensors};
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
-pub trait WeightSource<B: Backend> {
+pub trait WeightSource {
     fn contains(&self, name: &str) -> bool;
     /// Raw safetensors payload of one tensor (packed int4 bytes, bf16 scales).
     /// Only pack-quantized loading needs it; other sources keep the default.
@@ -20,8 +20,8 @@ pub trait WeightSource<B: Backend> {
         name: &str,
         shape: [usize; D],
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, D>>;
+        device: &Device,
+    ) -> Result<Tensor<D>>;
     fn rows(
         &self,
         name: &str,
@@ -29,11 +29,11 @@ pub trait WeightSource<B: Backend> {
         start: usize,
         end: usize,
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, 2>>;
+        device: &Device,
+    ) -> Result<Tensor<2>>;
 }
 
-impl<B: Backend> WeightSource<B> for Weights {
+impl WeightSource for Weights {
     fn contains(&self, name: &str) -> bool {
         Weights::contains(self, name)
     }
@@ -45,8 +45,8 @@ impl<B: Backend> WeightSource<B> for Weights {
         name: &str,
         shape: [usize; D],
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, D>> {
+        device: &Device,
+    ) -> Result<Tensor<D>> {
         Weights::tensor(self, name, shape, precision, device)
     }
     fn rows(
@@ -56,8 +56,8 @@ impl<B: Backend> WeightSource<B> for Weights {
         start: usize,
         end: usize,
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, 2>> {
+        device: &Device,
+    ) -> Result<Tensor<2>> {
         Weights::rows(self, name, shape, start, end, precision, device)
     }
 }
@@ -68,22 +68,22 @@ enum Storage {
     Mapped(memmap2::Mmap),
 }
 
-struct PreparedTensor<B: Backend> {
+struct PreparedTensor {
     shape: Vec<usize>,
-    chunks: Vec<Tensor<B, 1>>,
+    chunks: Vec<Tensor<1>>,
     elements: usize,
 }
 
 /// Browser loader: upload bounded pieces immediately, then discard their CPU bytes.
 /// The complete 4 GB checkpoint is never held in WebAssembly linear memory.
-pub struct DeviceWeights<B: Backend> {
-    tensors: HashMap<String, PreparedTensor<B>>,
+pub struct DeviceWeights {
+    tensors: HashMap<String, PreparedTensor>,
     precision: Precision,
-    device: B::Device,
+    device: Device,
 }
 
-impl<B: Backend> DeviceWeights<B> {
-    pub fn new(precision: Precision, device: &B::Device) -> Self {
+impl DeviceWeights {
+    pub fn new(precision: Precision, device: &Device) -> Self {
         Self {
             tensors: HashMap::new(),
             precision,
@@ -143,7 +143,7 @@ impl<B: Backend> DeviceWeights<B> {
         Ok(())
     }
 
-    fn get(&self, name: &str, shape: &[usize]) -> Result<&PreparedTensor<B>> {
+    fn get(&self, name: &str, shape: &[usize]) -> Result<&PreparedTensor> {
         let tensor = self
             .tensors
             .get(name)
@@ -157,7 +157,7 @@ impl<B: Backend> DeviceWeights<B> {
     }
 }
 
-impl<B: Backend> WeightSource<B> for DeviceWeights<B> {
+impl WeightSource for DeviceWeights {
     fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
@@ -171,8 +171,8 @@ impl<B: Backend> WeightSource<B> for DeviceWeights<B> {
         name: &str,
         shape: [usize; D],
         precision: Precision,
-        _: &B::Device,
-    ) -> Result<Tensor<B, D>> {
+        _: &Device,
+    ) -> Result<Tensor<D>> {
         let tensor = self.get(name, &shape)?;
         Ok(Tensor::cat(tensor.chunks.clone(), 0)
             .reshape(shape)
@@ -185,8 +185,8 @@ impl<B: Backend> WeightSource<B> for DeviceWeights<B> {
         start: usize,
         end: usize,
         precision: Precision,
-        _: &B::Device,
-    ) -> Result<Tensor<B, 2>> {
+        _: &Device,
+    ) -> Result<Tensor<2>> {
         let tensor = self.get(name, &shape)?;
         if start >= end || end > shape[0] {
             return Err(Error::Checkpoint(format!("invalid row slice: {name}")));
@@ -335,13 +335,13 @@ impl Weights {
             .map_err(|e| Error::Checkpoint(e.to_string()))
     }
 
-    pub fn tensor<B: Backend, const D: usize>(
+    pub fn tensor<const D: usize>(
         &self,
         name: &str,
         shape: [usize; D],
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, D>> {
+        device: &Device,
+    ) -> Result<Tensor<D>> {
         let view = self.view(name)?;
         if view.shape() != shape {
             return Err(Error::Checkpoint(format!(
@@ -354,15 +354,15 @@ impl Weights {
 
     /// Slice on the host before uploading: even the embedding table fits WebGPU's
     /// storage-buffer limits, and loading never allocates a whole FP32 vocabulary.
-    pub fn rows<B: Backend>(
+    pub fn rows(
         &self,
         name: &str,
         shape: [usize; 2],
         start: usize,
         end: usize,
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, 2>> {
+        device: &Device,
+    ) -> Result<Tensor<2>> {
         let view = self.view(name)?;
         if view.shape() != shape || start >= end || end > shape[0] {
             return Err(Error::Checkpoint(format!(
@@ -388,13 +388,13 @@ impl Weights {
         )
     }
 
-    fn upload<B: Backend, const D: usize>(
+    fn upload<const D: usize>(
         bytes: &[u8],
         dtype: Dtype,
         shape: [usize; D],
         precision: Precision,
-        device: &B::Device,
-    ) -> Result<Tensor<B, D>> {
+        device: &Device,
+    ) -> Result<Tensor<D>> {
         let floats: Box<dyn Iterator<Item = f32> + '_> = match dtype {
             Dtype::BF16 => Box::new(
                 bytes
