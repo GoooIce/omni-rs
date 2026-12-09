@@ -1,5 +1,7 @@
 # 引擎页接管投机回滚时,模型侧回滚退役
 
+> Status: **Superseded / Retired** by [ADR-0013](0013-architecture-subtraction-and-deep-seams.md) (2026-12-09). `crates/minicpm-v` was removed in `8b401a4`, leaving zero production `DecodeAdapter` implementations; `crates/resin-metal` and `vendor/resin-core` were retired in `7a199f4`.
+
 decode history(见 GLOSSARY.md)的投机回滚今天有两套并存的概念实现:
 
 - **模型侧**(`crates/minicpm-v/src/model.rs`):`retain_accepted` / `retain_path` 用 GPU 拷贝(`copy_range` / `copy_selected`)重建接受前缀的 KV,线性层状态取接受步的快照。每个 runner/循环自己调用。

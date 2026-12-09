@@ -1,3 +1,9 @@
+## 2026-12-09 architecture subtraction & deepening (C1–C7, ADR-0013)
+
+Executed Candidates C1–C7 on branch `refactor/arch-c1-c7` (net -171K lines across 6 commits `cd73194..3a0c3ec`, recorded in `docs/adr/0013-architecture-subtraction-and-deep-seams.md`): slimmed `crates/omni-rsi` (-42K frozen lines, removed `build.rs` SHA-256 lock and production `burn/autodiff`), retired `crates/resin-metal` + `vendor/resin-core` (retiring ADR-0004), removed stale spikes (`mtl4`, `int8-gemm`, `tts-gemv`), retired WASM/Web & legacy `coreml`, retired `crates/burn-ane` + all 5 Burn `vendor/` crates (reopening ADR-0012 §3 / ADR-0007 §1 onto stock `burn =0.22.1`), unified `omni-kernel` Metal device / `apple10` / `PrecompiledSource` MSL seam and eliminated `vendor/cubecl-cpp` (M5 `dit_1024` attention 1.26–1.49× faster, `int8_tile64` up to 23% faster with CPU f64 oracle parity), added zero-dep `omni-hub` CLI replacing 7 Python download scripts and wired `omni-api` readiness, and unified `prototypes/makepad` config/readiness onto `omni-hub` with narrowed `models_state` and Edition 2024. Workspace shrunk from 16 → 11 members and `vendor/` from 10 → 3 minimal CubeCL patches. Product design findings F1–F10 are tracked in GitHub issue #101 (`needs-triage`).
+
+Current checkpoint: `artifacts/task-checkpoint.json`.
+
 # TTS long-form: segmentation, aligned limits and two-step playback
 
 Scope (approved 2026-11-24, settled 2026-11-25): lift the hard caps that stop long speech text by splitting a speech script into speech texts, align the per-synthesis limits with upstream `breezeblue-ai/breeze-tts` (at most 1500 frames, prompt plus generated frames within 2048 positions), wire it into the Makepad UI, the CLI and the HTTP API, and commit everything. A validation ticket for single-generation long audio is GitHub issue #91.

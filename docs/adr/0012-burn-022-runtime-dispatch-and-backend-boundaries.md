@@ -1,5 +1,7 @@
 # Burn 0.22 运行时分发、后端与 Vendor 补丁边界
 
+> Status: **Partially superseded** by [ADR-0013](0013-architecture-subtraction-and-deep-seams.md) (2026-12-09): §3（保留 `burn-ane` 及 5 个 Burn vendor 补丁）与 §7（`vendor/cubecl-cpp` 与 ANE 相关补丁清单）已被退场并替换为 stock upstream `burn =0.22.1` 与单一 `PrecompiledSource` MSL 路径；§1–§2、§4–§6 仍有效。
+
 2026-12-09：承接 [ADR-0003](0003-faster-implementation-wins.md)、[ADR-0005](0005-burn-dependency-boundaries.md)、[ADR-0006](0006-unified-cargo-workspace-and-artifact-lifecycle.md) 与 [ADR-0007](0007-platform-backend-and-provider-boundaries.md)，定稿全仓 16 个成员从 Burn `0.21.0` 升级至 Burn `0.22` 无泛型运行时分发架构的依赖、后端、算子缝与补丁边界。代码迁移完成后，本决定取代 ADR-0005 中 `0.21.0` / `0.10.0` / `29.0.4` 版本锁、`NdArray` CPU 后端、`Autodiff<B>` 类型包装表述及 `burn-ane` 的 `ndarray_fallbacks` 生产例外；继续保留默认 GPU 推理、显式 `cpu` / `training` feature、macOS WGPU 裁剪及 `Compute backend` 与 `Apple accelerator layer` 分离等核心约束。
 
 ## 决定

@@ -163,7 +163,7 @@ The portable Burn execution target (`wgpu` or `cpu`) that runs model graphs with
 _Avoid_: platform backend, Metal-only backend
 
 **Apple accelerator layer**:
-Optional Apple Silicon acceleration (Metal MSL passthrough, TensorOps, `ane`, `mtl4`, CoreML) layered alongside the compute backend behind explicit features and fallback guards.
+Optional Apple Silicon acceleration (Metal MSL passthrough and Neural Accelerator TensorOps) layered alongside the compute backend behind explicit features and fallback guards.
 _Avoid_: default backend, mandatory Metal
 
 **Neural Accelerator**:
@@ -171,7 +171,7 @@ GPU 每个着色器核心里的矩阵单元，经 Metal 张量运算使用。
 _Avoid_: Apple Neural Engine, ANE, NAX
 
 **Apple Neural Engine**:
-独立的神经引擎，实验性 ANE 后端走它。
+独立的神经引擎；历史实验性 ANE 后端曾走该硬件，现已按 ADR-0013 退场，不再与 GPU 内的 Neural Accelerator 混称。
 _Avoid_: Neural Accelerator, NAX
 
 ## 模型获取与外部提供方
