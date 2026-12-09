@@ -11,7 +11,6 @@ pub fn set_progress(ui: &WidgetRef, cx: &mut Cx, track: &[LiveId], fill: &[LiveI
     ui.view(cx, track).redraw(cx);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn choose_directory(cx: &mut Cx, current: &std::path::Path, title: &str) {
     let mut dialog = FileDialog::new().set_title(title.into());
     if let Some(parent) = current.ancestors().find(|p| p.is_dir()) {

@@ -74,30 +74,6 @@
       "cpu_features": "cpu",
       "target": "target",
       "metal": true
-    },
-    {
-      "path": "prototypes/tts-gemv/Cargo.toml",
-      "target": "target",
-      "metal": false,
-      "experimental": true
-    },
-    {
-      "path": "prototypes/int8-gemm/Cargo.toml",
-      "target": "target",
-      "metal": false,
-      "experimental": true
-    },
-    {
-      "path": "crates/mtl4/Cargo.toml",
-      "cpu_features": "",
-      "target": "target",
-      "metal": true
-    },
-    {
-      "path": "crates/resin-metal/Cargo.toml",
-      "cpu_features": "cpu",
-      "target": "target",
-      "metal": true
     }
   ],
   "profiles": {
@@ -140,13 +116,11 @@
     "apple_only_packages": [
       "burn-ane",
       "objc2-metal",
-      "mtl4",
       "cubecl-cpp"
     ],
     "apple_only_features": [
       "metal",
       "ane",
-      "coreml",
       "metal-shared"
     ],
     "portable_manifests": {
@@ -189,10 +163,6 @@
       "crates/omni-rsi/Cargo.toml": {
         "cpu": ["native", "cpu"],
         "wgpu": ["native", "wgpu"]
-      },
-      "crates/resin-metal/Cargo.toml": {
-        "cpu": ["cpu"],
-        "wgpu": ["wgpu"]
       }
     }
   },

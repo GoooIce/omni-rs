@@ -1,6 +1,6 @@
 # Checks and recovery
 
-Use a login shell with `cargo`, `rustc` and `uv` on PATH. `./scripts/check` selects Python 3.12 via uv and `.python-version`. Python dependencies for official model comparisons remain separate from the production runtime. Routine validation and default builds target Apple Silicon macOS with native Metal/ANE, while portable compute backends (`wgpu` / `cpu`) stay decoupled from Apple-only acceleration layers (`metal` / `ane` / `mtl4` / `coreml`) per [ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md). WASM and browser WebGPU remain retired.
+Use a login shell with `cargo`, `rustc` and `uv` on PATH. `./scripts/check` selects Python 3.12 via uv and `.python-version`. Python dependencies for official model comparisons remain separate from the production runtime. Routine validation and default builds target Apple Silicon macOS with native Metal/ANE, while portable compute backends (`wgpu` / `cpu`) stay decoupled from Apple-only acceleration layers (`metal` / `ane`) per [ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md). WASM and browser WebGPU remain retired.
 
 | Command | Coverage | Requirements |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ Use a login shell with `cargo`, `rustc` and `uv` on PATH. `./scripts/check` sele
 | `./scripts/check cpu` | Optional CPU diagnostics: quick checks, Clippy and library/integration tests for registered CPU-capable manifests | Rust with rustfmt and clippy; no weights |
 | `./scripts/check status` | Latest five check reports and their resume commands | Existing reports |
 
-Use `--list` to inspect a profile without executing it. The coverage source is `scripts/checks.json`; adding a crate without registering it fails the quick check. Remote CI is disabled; the repository gate rejects GitHub workflow YAML files. Run `metal` locally for routine GPU acceptance, and the affected `native` harness for desktop behavior. CPU checks remain an explicit diagnostic. The experimental `tts-gemv` prototype is formatted but is not part of the supported CPU/runtime matrix.
+Use `--list` to inspect a profile without executing it. The coverage source is `scripts/checks.json`; adding a crate without registering it fails the quick check. Remote CI is disabled; the repository gate rejects GitHub workflow YAML files. Run `metal` locally for routine GPU acceptance, and the affected `native` harness for desktop behavior. CPU checks remain an explicit diagnostic.
 
 Install local commit checks with `./scripts/install-hooks.py`, then verify them with `./scripts/install-hooks.py --check`. The installer preserves an existing hook under `artifacts/hooks/` and installs a forwarder that resolves the current checkout at invocation time, honoring `core.hooksPath`. Updates to `scripts/pre-commit` take effect immediately in every checkout using that hook. The Metal profile checks this wiring before running. Before compiling, the hook checks the live layout and repository policy. It then uses `./scripts/cargo check --locked` for staged source owners and their transitive dependents, followed by quick. The root manifest optionally depends on `omni-kernel`, so a dependency change in `crates/omni-kernel/Cargo.toml` refreshes both `crates/omni-kernel/Cargo.lock` and the root `Cargo.lock` in the same commit. The root `--locked` check fails until that root lock is current.
 
@@ -33,7 +33,7 @@ Records live in the primary checkout's `artifacts/storage-retention.json`; `--ke
 
 ## Compilation directories
 
-All 17 manifests in `scripts/checks.json` belong to the unified root Cargo workspace (`resolver = "3"`, see [ADR-0006](adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)) and share one workspace `Cargo.lock`, one `[patch.crates-io]`, one `[profile.*]` and one checkout-local `target/`. Linked worktrees keep their own local `target/` instead of symlinking into the primary checkout so Cargo's absolute-path hashing never pollutes the primary `target/`.
+All 12 manifests in `scripts/checks.json` belong to the unified root Cargo workspace (`resolver = "3"`, see [ADR-0006](adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)) and share one workspace `Cargo.lock`, one `[patch.crates-io]`, one `[profile.*]` and one checkout-local `target/`. Linked worktrees keep their own local `target/` instead of symlinking into the primary checkout so Cargo's absolute-path hashing never pollutes the primary `target/`.
 
 `./scripts/check` and `./scripts/cargo` resolve output paths from `scripts/checks.json`. Use `./scripts/cargo` for builds, tests and runs; it checks the live layout before launching Cargo and keeps program arguments after `--` intact. Run `uv run --no-project --python 3.12 python scripts/share-target.py` to remove any obsolete member or cross-worktree `target` symlinks (`--check` is read-only and is the first step of each check profile and the commit hook). Setup rejects real member `target/` directories so their contents are reconciled before removal.
 
@@ -62,7 +62,7 @@ Burn backend, training, and platform-decoupling dependency rules are recorded in
 [ADR-0007](adr/0007-platform-backend-and-provider-boundaries.md). Quick checks
 validate direct versions, explicit features, aliases, target-specific
 declarations, and locked portable (`cpu` / `wgpu`) `cargo tree --offline --locked`
-graphs for every decoupled manifest (ensuring `burn-ane`, `objc2-metal`, `mtl4`,
+graphs for every decoupled manifest (ensuring `burn-ane`, `objc2-metal`,
 and `cubecl-cpp` stay out of portable closures) alongside portable unit tests for
 `omni-kernel`, `omni-qwen-image`, and `r2t2-makepad`. Metal checks also inspect
 locked normal/build dependency graphs for every registered manifest on Apple
@@ -133,40 +133,19 @@ unset when the harness owns that arm.
 | `MINICPM_DSPARK_TREE` | off | full-binary markov tree (adaptive runs only) |
 | `MINICPM_DSPARK_TREE_BEST` | off | best-first tree with the confidence prefix; implies tree mode |
 | `MINICPM_DSPARK_LEDGER` | off | calibrated verify-size ledger (`MINICPM_DSPARK_LEDGER_PATH`, `MINICPM_DSPARK_CHIP`) |
-| `RESIN_MULTI_SEQUENCE_BATCH=1` | off | chain co-batch one plan's decode rows (`ResinConfig.multi_sequence_batch`) |
-| `RESIN_CONVERSATION_SLOTS=1` | off | conversation slot checkpoints (`ResinConfig.conversation_slots`) |
-| `RESIN_STATE_CACHE=1` | off | SSD checkpoint persistence (`ResinConfig.state_cache`) |
-| `RESIN_KV_BUDGET_MB=<MiB>` | none | KV budget and the #65 release order (`ResinConfig.kv_budget_mb`) |
 
-The composite `RESIN_TREE_BATCH` switch was removed by #67; do not look for it. The existing
-`MINICPM_DSPARK_BLOCK`, `MINICPM_DSPARK_LAYERS`, `MINICPM_DSPARK_MARKOV_QUANT` and
-`MINICPM_DSPARK_TRACE` switches are unchanged. Weight gates are `#[ignore]`d and skip when their
-checkpoint is absent; run them one at a time on an idle machine.
+The resin engine integration (`crates/resin-metal` and `vendor/resin-core`) and its `RESIN_*`
+switches have been removed from the workspace. The existing `MINICPM_DSPARK_BLOCK`,
+`MINICPM_DSPARK_LAYERS`, `MINICPM_DSPARK_MARKOV_QUANT` and `MINICPM_DSPARK_TRACE` switches are
+unchanged. Weight gates are `#[ignore]`d and skip when their checkpoint is absent; run them one at a
+time on an idle machine.
 
-```sh
-# Model-side parity gates (run from crates/minicpm-v; 1B CPU, then 35B Metal).
+```text
+# Model-side parity gates (historical; run from crates/minicpm-v if present).
 cargo test --no-default-features --features native,cpu --test multi_verify_parity -- --ignored --nocapture
 cargo test --release --features metal --test multi_verify_parity -- --ignored --nocapture
 cargo test --no-default-features --features native,cpu --test tree_best_parity -- --ignored --nocapture
 cargo test --release --features metal --test tree_best_parity -- --ignored --nocapture
-
-# State protocols (#66); each prints gate=pass|fail|skip.
-scripts/state-cache-cold-start.sh
-scripts/state-reuse-two-turn.sh
-scripts/state-reuse-quota-batch.sh --prefix 128 --suffix 16 --tokens 32
-
-# Greedy 1B co-batch (stream parity + printed batched/per-row ratio) and the
-# DSpark two-turn checkpoint gate (35B Metal, suffix prefill + parity).
-cargo test --manifest-path crates/resin-metal/Cargo.toml --no-default-features \
-  --features cpu --test minicpm_greedy_batch -- --ignored --nocapture
-cargo test --manifest-path crates/resin-metal/Cargo.toml --release --features metal \
-  --test minicpm_dspark_conversation -- --ignored --nocapture
-
-# Two-arm A/B: chain co-batch vs solo best-first tree (35B arguments shown).
-MINICPM_DSPARK_TRACE=1 MINICPM_DSPARK_TREE_BEST=1 \
-cargo run --manifest-path crates/resin-metal/Cargo.toml --release --features metal \
-  --example resin_batch_ab -- models/MiniCPM-V-4.7-35B-A3B-int4 \
-  models/MiniCPM-V-4.7-35B-A3B-DSpark 2 24 256 16 3
 ```
 
 ## GPU reproduction and gates

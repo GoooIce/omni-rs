@@ -14,8 +14,8 @@ VULKAN_PACKAGES = {
     "ash", "gpu-allocator", "gpu-descriptor", "gpu-descriptor-types",
     "presser", "renderdoc-sys", "spirv",
 }
-DEFAULT_APPLE_PACKAGES = {"burn-ane", "objc2-metal", "mtl4", "cubecl-cpp"}
-DEFAULT_APPLE_FEATURES = {"metal", "ane", "coreml", "metal-shared"}
+DEFAULT_APPLE_PACKAGES = {"burn-ane", "objc2-metal", "cubecl-cpp"}
+DEFAULT_APPLE_FEATURES = {"metal", "ane", "metal-shared"}
 PORTABLE_NON_APPLE_TARGET = "x86_64-unknown-linux-gnu"
 
 
@@ -105,7 +105,7 @@ def portable_graph_failures(root, packages, policy, *, mode, target):
             failures.append("portable wgpu graph includes burn-autodiff")
         # On macOS hosts, wgpu-hal uses objc2-metal as wgpu's native macOS driver.
         # Non-Apple targets must pull zero Apple packages (including objc2-metal);
-        # macOS host wgpu graphs must still exclude burn-ane, mtl4 and cubecl-cpp.
+        # macOS host wgpu graphs must still exclude burn-ane and cubecl-cpp.
         forbidden = (apple_packages - {"objc2-metal"}) if is_apple_target else (
             apple_packages | {"objc2", "objc2-quartz-core"}
         )

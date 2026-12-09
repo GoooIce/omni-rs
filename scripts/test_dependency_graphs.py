@@ -78,8 +78,8 @@ class DependencyGraphTests(unittest.TestCase):
     def test_portable_cpu_graph_rejects_apple_and_gpu_packages_and_features(self):
         root = Path("/repo")
         policy = {
-            "apple_only_packages": ["burn-ane", "objc2-metal", "mtl4", "cubecl-cpp"],
-            "apple_only_features": ["metal", "ane", "coreml", "metal-shared"],
+            "apple_only_packages": ["burn-ane", "objc2-metal", "cubecl-cpp"],
+            "apple_only_features": ["metal", "ane", "metal-shared"],
         }
         clean = parse_tree("omni-qwen-image v0.1.0 (/repo/crates/qwen-image)|cpu\n"
                            "burn-flex v0.22.1|std\n")
@@ -88,7 +88,6 @@ class DependencyGraphTests(unittest.TestCase):
         for bad in ("burn-ane v0.22.1 (/repo/crates/burn-ane)|\n",
                     "burn-ndarray v0.22.1|std\n",
                     "objc2-metal v0.3.2|std\n",
-                    "mtl4 v0.1.0 (/repo/crates/mtl4)|\n",
                     "wgpu v30.0.0|std,wgsl\n"):
             with self.subTest(bad=bad):
                 errors = portable_graph_failures(
@@ -101,8 +100,8 @@ class DependencyGraphTests(unittest.TestCase):
     def test_portable_wgpu_graph_enforces_non_apple_and_host_boundaries(self):
         root = Path("/repo")
         policy = {
-            "apple_only_packages": ["burn-ane", "objc2-metal", "mtl4", "cubecl-cpp"],
-            "apple_only_features": ["metal", "ane", "coreml", "metal-shared"],
+            "apple_only_packages": ["burn-ane", "objc2-metal", "cubecl-cpp"],
+            "apple_only_features": ["metal", "ane", "metal-shared"],
         }
         clean = parse_tree("omni-kernel v0.1.0 (/repo/crates/omni-kernel)|wgpu\n"
                            "wgpu v30.0.0|std,wgsl\n")
@@ -112,7 +111,7 @@ class DependencyGraphTests(unittest.TestCase):
         with_objc2 = clean + parse_tree("objc2-metal v0.3.2|std\n")
         self.assertTrue(any("objc2-metal" in err for err in portable_graph_failures(
             root, with_objc2, policy, mode="wgpu", target="x86_64-unknown-linux-gnu")))
-        # On macOS hosts wgpu-hal pulls objc2-metal, but burn-ane / mtl4 / cubecl-cpp remain forbidden.
+        # On macOS hosts wgpu-hal pulls objc2-metal, but burn-ane / cubecl-cpp remain forbidden.
         self.assertEqual(portable_graph_failures(
             root, with_objc2, policy, mode="wgpu", target="aarch64-apple-darwin"), [])
         for bad in ("burn-ane v0.22.1 (/repo/crates/burn-ane)|\n",

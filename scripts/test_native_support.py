@@ -21,14 +21,6 @@ def load_builder(name):
 
 
 class NativeSupportTests(unittest.TestCase):
-    def test_retired_web_builder_fails_without_launching_cargo(self):
-        builder = load_builder("build-web")
-        with patch("subprocess.run") as run, contextlib.redirect_stderr(io.StringIO()) as output:
-            self.assertEqual(builder.main(), 2)
-        self.assertIn("no longer supported", output.getvalue())
-        self.assertIn("build-native.py", output.getvalue())
-        run.assert_not_called()
-
     def test_native_builder_rejects_unsupported_hosts_before_resolving_output(self):
         builder = load_builder("build-native")
         for system, machine in (("Linux", "aarch64"), ("Windows", "ARM64"), ("Darwin", "x86_64")):

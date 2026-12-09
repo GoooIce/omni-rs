@@ -454,8 +454,8 @@ burn = {{ path = "vendor/burn" }}
 
     def test_portable_manifests_reject_apple_only_packages_and_features(self):
         self.config["dependency_policy"].update({
-            "apple_only_packages": ["burn-ane", "objc2-metal", "mtl4", "cubecl-cpp"],
-            "apple_only_features": ["metal", "ane", "coreml", "metal-shared"],
+            "apple_only_packages": ["burn-ane", "objc2-metal", "cubecl-cpp"],
+            "apple_only_features": ["metal", "ane", "metal-shared"],
             "portable_manifests": {"Cargo.toml": {"cpu": ["cpu"], "wgpu": ["wgpu"]}},
         })
         self.write(f"""

@@ -154,11 +154,14 @@ Two numeric facts bound what the gates can claim:
 
 ## Reproduction
 
+> Historical record: `crates/minicpm-v` and `crates/resin-metal` have since been removed from the
+> workspace. The commands below are preserved for reference only.
+
 Weight gates are `#[ignore]`d and skip when their checkpoint is absent. Run them one at a time on an
-idle machine. The model-side manifest is not a root workspace member, so run its commands from
+idle machine. The model-side manifest was not a root workspace member, so its commands ran from
 `crates/minicpm-v`.
 
-```sh
+```text
 # Model side (crates/minicpm-v). multi_verify_parity also runs the tree-block
 # multi gate (2 sequences, per-node sequential-path reference).
 cargo test --no-default-features --features native,cpu --test multi_verify_parity -- --ignored --nocapture

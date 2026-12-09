@@ -6,8 +6,6 @@
 
 pub mod audio;
 pub mod config;
-#[cfg(all(feature = "coreml", target_os = "macos"))]
-pub mod coreml;
 pub mod error;
 #[cfg(feature = "native")]
 pub mod input;

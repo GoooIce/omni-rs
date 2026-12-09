@@ -1,55 +1,20 @@
 use serde::{Deserialize, Serialize};
 
-// Wasm still sends this three-mode table as DecodeOptions, and its hints stay
-// beside that table. Native millisecond numbers come from `transcription_start`.
-// Labels and help stay here and describe the parameters each target actually sends.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct DecodeOptions {
-    pub chunk_ms: usize,
-    pub lookahead_ms: usize,
-    pub max_new_tokens: usize,
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn decode_options(mode: usize) -> DecodeOptions {
-    let (chunk_ms, lookahead_ms, max_new_tokens) = match mode {
-        1 => (960, 0, 8),
-        2 => (1280, 0, 12),
-        _ => (160, 160, 4),
-    };
-    DecodeOptions {
-        chunk_ms,
-        lookahead_ms,
-        max_new_tokens,
-    }
-}
-
+// Millisecond numbers come from `transcription_start`.
+// Labels and help stay here and describe the parameters each mode sends.
 pub fn mode_label(mode: usize) -> &'static str {
-    #[cfg(not(target_arch = "wasm32"))]
-    return match mode {
+    match mode {
         1 => "低延迟",
         2 => "快速",
         3 => "省算力",
         _ => "均衡",
-    };
-    #[cfg(target_arch = "wasm32")]
-    match mode {
-        1 => "快速",
-        2 => "省算力",
-        _ => "低延迟",
     }
 }
 
 pub fn mode_count() -> usize {
-    if cfg!(target_arch = "wasm32") {
-        3
-    } else {
-        4
-    }
+    4
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn mode_hint(mode: usize) -> String {
     let (chunk_ms, lookahead_ms, _) = crate::transcription_start::mode_timing(mode);
     match mode {
@@ -57,15 +22,6 @@ pub fn mode_hint(mode: usize) -> String {
         2 => format!("快速：{chunk_ms} ms 一块，下次生效。"),
         3 => format!("省算力：{chunk_ms} ms 一块，下次生效。"),
         _ => format!("均衡：{chunk_ms} ms 一块，前瞻 {lookahead_ms} ms，下次生效。"),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn mode_hint(mode: usize) -> &'static str {
-    match mode {
-        1 => "快速模式 · 每 0.96 秒更新，适合浏览器持续录音",
-        2 => "省算力模式 · 每 1.28 秒更新，适合较慢的设备",
-        _ => "低延迟模式 · 每 0.16 秒更新，算力需求较高",
     }
 }
 

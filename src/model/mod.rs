@@ -188,46 +188,4 @@ impl Model {
     ) -> Result<Self> {
         Self::from_directory(path, precision, device)
     }
-
-    /// Legacy model-specific experiment, separate from the generic burn-ane backend.
-    /// Load the audio transformer onto ANE; the frontend and decoder use `device`.
-    /// Requires a compiled export paired with this exact checkpoint.
-    #[cfg(all(feature = "coreml", target_os = "macos"))]
-    pub fn from_directory_coreml(
-        path: impl AsRef<std::path::Path>,
-        coreml: impl AsRef<std::path::Path>,
-        precision: Precision,
-        device: &Device,
-    ) -> Result<Self> {
-        let path = path.as_ref();
-        let config = ModelConfig::from_json(&std::fs::read(path.join("config.json"))?)?;
-        config.validate()?;
-        precision.validate_device(device)?;
-        let audio = &config.thinker_config.audio_config;
-        let ane = crate::coreml::CoreMlEncoder::open(
-            coreml.as_ref(),
-            &path.join("model.safetensors"),
-            audio,
-        )?;
-        eprintln!(
-            "Core ML: {} operations assigned to ANE; GPU disabled for this graph",
-            ane.ane_operations()
-        );
-        let weights = Weights::open(path)?;
-        let encoder = Encoder::load_coreml(&weights, audio, precision, device, ane)?;
-        let decoder = Decoder::load(
-            &weights,
-            &config.thinker_config.text_config,
-            precision,
-            device,
-        )?;
-        let text = TextProcessor::new(&std::fs::read(path.join("tokenizer.json"))?, &config)?;
-        Ok(Self {
-            config,
-            encoder,
-            decoder,
-            text,
-            precision,
-        })
-    }
 }

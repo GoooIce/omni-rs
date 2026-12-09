@@ -79,22 +79,14 @@ pub struct Encoder {
     conv2: Conv2d,
     conv3: Conv2d,
     conv_out: Linear,
-    transformer: Transformer,
+    layers: Vec<Layer>,
+    norm: Norm,
+    proj1: Linear,
+    proj2: Linear,
     positions: Tensor<2>,
     config: AudioConfig,
     precision: Precision,
     device: Device,
-}
-
-enum Transformer {
-    Burn {
-        layers: Vec<Layer>,
-        norm: Norm,
-        proj1: Linear,
-        proj2: Linear,
-    },
-    #[cfg(all(feature = "coreml", target_os = "macos"))]
-    CoreMl(crate::coreml::CoreMlEncoder),
 }
 
 /// Reuse stable convolution blocks and complete bidirectional windows.
@@ -131,48 +123,15 @@ impl Encoder {
     pub fn load(w: &impl WeightSource, c: &AudioConfig, p: Precision, d: &Device) -> Result<Self> {
         let names = EncoderLayout::new(c);
         let width = c.d_model;
-        let transformer = Transformer::Burn {
-            layers: names
-                .layers
-                .iter()
-                .map(|layer| Layer::load(w, layer, c, p, d))
-                .collect::<Result<_>>()?,
-            norm: Norm::load(w, &names.norm, width, true, 1e-5, p, d)?,
-            proj1: Linear::load(w, &names.proj1, width, width, true, p, d)?,
-            proj2: Linear::load(w, &names.proj2, width, c.output_dim, true, p, d)?,
-        };
-        Self::load_frontend(w, c, p, d, transformer)
-    }
-
-    #[cfg(all(feature = "coreml", target_os = "macos"))]
-    pub fn load_coreml(
-        w: &impl WeightSource,
-        c: &AudioConfig,
-        p: Precision,
-        d: &Device,
-        encoder: crate::coreml::CoreMlEncoder,
-    ) -> Result<Self> {
-        Self::load_frontend(w, c, p, d, Transformer::CoreMl(encoder))
-    }
-
-    pub fn backend_name(&self) -> &'static str {
-        match &self.transformer {
-            Transformer::Burn { .. } => "Burn",
-            #[cfg(all(feature = "coreml", target_os = "macos"))]
-            Transformer::CoreMl(_) => "ANE",
-        }
-    }
-
-    fn load_frontend(
-        w: &impl WeightSource,
-        c: &AudioConfig,
-        p: Precision,
-        d: &Device,
-        transformer: Transformer,
-    ) -> Result<Self> {
-        let names = EncoderLayout::new(c);
-        let width = c.d_model;
         let channels = c.downsample_hidden_size;
+        let layers = names
+            .layers
+            .iter()
+            .map(|layer| Layer::load(w, layer, c, p, d))
+            .collect::<Result<_>>()?;
+        let norm = Norm::load(w, &names.norm, width, true, 1e-5, p, d)?;
+        let proj1 = Linear::load(w, &names.proj1, width, width, true, p, d)?;
+        let proj2 = Linear::load(w, &names.proj2, width, c.output_dim, true, p, d)?;
         let mut positions = Vec::with_capacity(13 * width);
         for t in 0..13 {
             for i in 0..width {
@@ -198,13 +157,20 @@ impl Encoder {
                 p,
                 d,
             )?,
-            transformer,
+            layers,
+            norm,
+            proj1,
+            proj2,
             positions: Tensor::<2>::from_data(TensorData::new(positions, [13, width]), d)
                 .cast(p.dtype()),
             config: c.clone(),
             precision: p,
             device: d.clone(),
         })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        "Burn"
     }
 
     fn convolution(&self, mel: &MelFeatures, start: usize, end: usize) -> Vec<Tensor<2>> {
@@ -290,42 +256,13 @@ impl Encoder {
                 pieces.push(block);
             }
         }
-        let x = Tensor::cat(pieces, 0);
-        match &self.transformer {
-            Transformer::Burn {
-                layers,
-                norm,
-                proj1,
-                proj2,
-            } => {
-                let mut x = x;
-                for layer in layers {
-                    x = layer.forward(x);
-                }
-                let x = norm.forward(x);
-                let x = gelu(proj1.forward(x));
-                Ok((proj2.forward(x), reused))
-            }
-            #[cfg(all(feature = "coreml", target_os = "macos"))]
-            Transformer::CoreMl(encoder) => {
-                let tokens = x.dims()[0];
-                let data = pollster::block_on(x.into_data_async())
-                    .map_err(|e| crate::Error::Inference(format!("Core ML input readback: {e:?}")))?
-                    .convert::<f32>();
-                let values = data
-                    .as_slice::<f32>()
-                    .map_err(|e| crate::Error::Inference(format!("Core ML input data: {e:?}")))?;
-                let output = encoder.predict(values, tokens)?;
-                Ok((
-                    Tensor::<2>::from_data(
-                        TensorData::new(output, [tokens, self.config.output_dim]),
-                        &self.device,
-                    )
-                    .cast(self.precision.dtype()),
-                    reused,
-                ))
-            }
+        let mut x = Tensor::cat(pieces, 0);
+        for layer in &self.layers {
+            x = layer.forward(x);
         }
+        let x = self.norm.forward(x);
+        let x = gelu(self.proj1.forward(x));
+        Ok((self.proj2.forward(x), reused))
     }
 
     pub fn forward(
