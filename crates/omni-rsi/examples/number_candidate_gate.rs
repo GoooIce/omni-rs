@@ -6,14 +6,10 @@
 
 use burn::tensor::Device;
 use omni_lfm3::LoopCdRef;
-use omni_rsi::{
-    number_candidate_gate::{
-        CandidateArtifact, CandidatePrecision, GateOptions, evaluate_chinese_regression_native,
-        evaluate_development_native, preregister_candidate, recheck_candidate_report,
-        verify_candidate_registration,
-    },
-    number_development::ToolPaths,
-    speech_training::backend_name,
+use omni_rsi::number_candidate_gate::{
+    CandidateArtifact, CandidatePrecision, GateOptions, ToolPaths,
+    evaluate_chinese_regression_native, evaluate_development_native, preregister_candidate,
+    recheck_candidate_report, verify_candidate_registration,
 };
 use std::{
     path::PathBuf,
@@ -34,6 +30,16 @@ fn eval_device() -> Device {
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
         Device::flex()
+    }
+}
+
+fn backend_name() -> &'static str {
+    if cfg!(all(feature = "metal", target_os = "macos")) {
+        "metal"
+    } else if cfg!(feature = "wgpu") {
+        "wgpu"
+    } else {
+        "flex"
     }
 }
 
@@ -211,14 +217,14 @@ fn execute() -> Result<(), String> {
     }
 
     let device = eval_device();
-    let backend = backend_name(&device);
+    let backend = backend_name();
     let evaluator = std::env::current_exe().map_err(|e| e.to_string())?;
     let options = GateOptions {
         data_root: &data,
         base_model_dir: &model,
         candidate: &candidate,
         evaluator_file: &evaluator,
-        backend: &backend,
+        backend,
         precision,
         r2t2: cli.r2t2_model.zip(cli.r2t2_binary).map(|(m, b)| ToolPaths {
             model: m,

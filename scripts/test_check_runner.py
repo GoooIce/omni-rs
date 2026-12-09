@@ -83,7 +83,6 @@ class CheckRunnerTests(unittest.TestCase):
                     self.assertIn(manifest["path"], step["command"])
                     self.assertNotIn("--no-default-features", step["command"])
         self.assertLess(names.index("test-root"), names.index("attention-oracle"))
-        self.assertNotIn("verify-audio-cpu-context", names)
 
     def test_metal_plan_keeps_full_weight_ndarray_integrations_in_explicit_cpu_diagnostics(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,7 +107,7 @@ class CheckRunnerTests(unittest.TestCase):
                     },
                     {
                         "path": "crates/omni-rsi/Cargo.toml",
-                        "cpu_features": "native,cpu,training",
+                        "cpu_features": "native,cpu",
                         "target": "target",
                         "metal": True,
                     },
@@ -134,7 +133,7 @@ class CheckRunnerTests(unittest.TestCase):
                 patch("check.shutil.which", return_value=None):
             root = Path(tmp)
             command = [sys.executable, "-c", "import os; print(os.environ['CFLAGS'])"]
-            steps = [dict(id="verify-audio-cpu-context", command=command, timeout=2),
+            steps = [dict(id="clippy-omni-rsi", command=command, timeout=2),
                      dict(id="test-omni-rsi", command=command, timeout=2)]
             first = root / "artifacts/first"
             second = root / "artifacts/second"
@@ -166,21 +165,18 @@ class CheckRunnerTests(unittest.TestCase):
             self.assertNotIn("reused_from", resumed)
             self.assertEqual(Path(resumed["log"]).read_text().strip(), "config-b")
 
-    def test_cpu_plan_checks_real_audio_identity_before_the_audio_suite(self):
+    def test_cpu_plan_tests_omni_rsi_without_legacy_training_features(self):
         root = Path(__file__).resolve().parents[1]
         steps = plan(root, "cpu", root / "artifacts/unused-plan")
-        names = [step["id"] for step in steps]
-        guard = next(step for step in steps if step["id"] == "verify-audio-cpu-context")
-        self.assertLess(names.index(guard["id"]), names.index("test-omni-rsi"))
-        self.assertIn("crates/omni-rsi/Cargo.toml", guard["command"])
-        self.assertIn("audio_backend_fingerprint", guard["command"])
-        self.assertIn("prior_audio_checkpoints_without_patched_backend_identity_are_rejected",
-                      guard["command"])
+        step = next(step for step in steps if step["id"] == "test-omni-rsi")
+        self.assertIn("crates/omni-rsi/Cargo.toml", step["command"])
+        self.assertIn("native,cpu", step["command"])
+        self.assertNotIn("training", " ".join(step["command"]))
 
-    def test_resuming_cpu_checks_revalidates_audio_context(self):
+    def test_resuming_cpu_checks_reruns_all_steps(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
-            steps = [dict(id="verify-audio-cpu-context", command=[sys.executable, "-c", "print('verified')"], timeout=2),
+            steps = [dict(id="clippy-omni-rsi", command=[sys.executable, "-c", "print('verified')"], timeout=2),
                      dict(id="other", command=[sys.executable, "-c", "print('other')"], timeout=2)]
             first = root / "artifacts/first"
             second = root / "artifacts/second"

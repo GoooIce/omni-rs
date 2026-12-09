@@ -1,27 +1,117 @@
-//! Isolated train/development inputs and pre-registration; no holdout reader.
+//! Isolated v3 train/development dataset admission, file-identity helpers, and
+//! strict JSON validation for the `#90` method-agnostic candidate gate.
+//!
+//! No holdout secrets are read here, and no model or training code is invoked.
 
-use crate::{
-    number_blind_holdout::{BlindSource, PublicMetadata},
-    speech_audio_data::ValidatedWavPcm,
-    speech_target_format::{TARGET_SAMPLE_RATE, TargetCodeFormat},
-};
-use serde::{Deserialize, Serialize};
+use crate::number_blind_holdout::{BlindSource, PublicMetadata};
+use omni_lfm3::media_io::decode_wav;
+use serde::{Deserialize, Serialize, de::DeserializeSeed};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    fs::File,
-    io::Read,
-    io::Write,
-    path::{Path, PathBuf},
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File},
+    io::{BufReader, Cursor, Read},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 const LAYOUT: &[u8] = b"omni-rsi-number-train-dev-v3\n";
+const TARGET_SAMPLE_RATE: u32 = 24_000;
+const MAX_TARGET_CODEBOOKS: usize = 128;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 const MAX_REGRESSION_MANIFEST: usize = 256 * 1024;
 const MAX_MEDIA: usize = 32 * 1024 * 1024;
+const MAX_WAV: u64 = 32 * 1024 * 1024;
+const MAX_SAMPLES: usize = 16_000 * 20;
 const MAX_TOTAL_MEDIA: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_SAMPLES: usize = 16_000 * 1_200;
+const MAX_JSON_OBSERVATIONS: usize = 6_000;
+const NATIVE_TEACHER: &str = "breeze-rust-mandarin-v1";
+const TEACHER_INSTRUCTION: &str = "用自然流畅的普通话说话。";
+
+struct ValidatedWavPcm(Vec<f32>);
+
+impl ValidatedWavPcm {
+    fn decode(bytes: &[u8], stop: &AtomicBool) -> Result<Self, String> {
+        if bytes.is_empty() || bytes.len() as u64 > MAX_WAV {
+            return Err("invalid or oversized WAV input".into());
+        }
+        let mut wav = hound::WavReader::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        if wav.spec().sample_format == hound::SampleFormat::Float {
+            for (index, sample) in wav.samples::<f32>().enumerate() {
+                if index % 4096 == 0 && stop.load(Ordering::Acquire) {
+                    return Err("interrupted".into());
+                }
+                let sample = sample.map_err(|e| e.to_string())?;
+                if !sample.is_finite() || sample.abs() > 1.0 {
+                    return Err("invalid source WAV sample".into());
+                }
+            }
+        }
+        let samples = decode_wav(bytes, stop).map_err(|e| e.to_string())?;
+        if samples.is_empty()
+            || samples.len() > MAX_SAMPLES
+            || samples.iter().any(|sample| !sample.is_finite())
+        {
+            return Err("invalid decoded WAV samples".into());
+        }
+        Ok(Self(samples))
+    }
+
+    fn samples(&self) -> &[f32] {
+        &self.0
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelFormat {
+    num_codebooks: usize,
+    codebook_size: usize,
+    audio_eos_code: u32,
+}
+
+#[derive(Deserialize)]
+struct CodecFormat {
+    n_q: usize,
+    fsq_levels: Vec<u32>,
+    sampling_rate: u32,
+}
+
+struct TargetCodeFormat {
+    num_codebooks: usize,
+    code_count: u32,
+    eos_code: u32,
+}
+
+impl TargetCodeFormat {
+    fn from_bytes(model: &[u8], codec: &[u8]) -> Result<Self, String> {
+        let model: ModelFormat = serde_json::from_slice(model).map_err(|e| e.to_string())?;
+        let codec: CodecFormat = serde_json::from_slice(codec).map_err(|e| e.to_string())?;
+        let code_count = codec
+            .fsq_levels
+            .iter()
+            .try_fold(1_u32, |product, &level| {
+                (level >= 2).then(|| product.checked_mul(level)).flatten()
+            })
+            .ok_or("invalid codec levels")?;
+        if codec.fsq_levels.is_empty()
+            || codec.sampling_rate != TARGET_SAMPLE_RATE
+            || !(1..=MAX_TARGET_CODEBOOKS).contains(&codec.n_q)
+            || codec.n_q != model.num_codebooks
+            || model.audio_eos_code < code_count
+            || model.audio_eos_code as usize >= model.codebook_size
+        {
+            return Err("model and codec codebook formats do not match".into());
+        }
+        Ok(Self {
+            num_codebooks: model.num_codebooks,
+            code_count,
+            eos_code: model.audio_eos_code,
+        })
+    }
+}
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -32,16 +122,14 @@ struct ManifestRecord {
     spoken_number: u32,
     answer: u32,
     source: BlindSource,
-    declaration: serde_json::Map<String, serde_json::Value>,
+    declaration: serde_json::Map<String, Value>,
     #[serde(default)]
     speech_target: Option<SpeechTarget>,
 }
 
-/// A preserved target and its declared origin. Its metadata is not proof that
-/// the encoder ran, the source is authorized, or the speech matches the answer.
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SpeechTarget {
+struct SpeechTarget {
     frames: Vec<Vec<u32>>,
     target_codec_sha256: String,
     target_audio_sha256: String,
@@ -53,38 +141,8 @@ pub struct SpeechTarget {
     runtime_backend: String,
     preparation_sha256: String,
     audio_file: String,
-    source: serde_json::Map<String, serde_json::Value>,
+    source: serde_json::Map<String, Value>,
     source_group: BlindSource,
-}
-
-impl SpeechTarget {
-    pub fn frames(&self) -> &[Vec<u32>] {
-        &self.frames
-    }
-    pub fn target_codec_sha256(&self) -> &str {
-        &self.target_codec_sha256
-    }
-    pub fn target_audio_sha256(&self) -> &str {
-        &self.target_audio_sha256
-    }
-    pub(crate) fn encoding(&self) -> &str {
-        &self.encoding
-    }
-    pub(crate) fn runtime_backend(&self) -> &str {
-        &self.runtime_backend
-    }
-    pub(crate) fn codec_fingerprint_sha256(&self) -> &str {
-        &self.codec_fingerprint_sha256
-    }
-    pub(crate) fn model_config_sha256(&self) -> &str {
-        &self.model_config_sha256
-    }
-    pub fn source(&self) -> &serde_json::Map<String, serde_json::Value> {
-        &self.source
-    }
-    pub fn source_group(&self) -> &BlindSource {
-        &self.source_group
-    }
 }
 
 #[derive(Deserialize)]
@@ -123,17 +181,11 @@ impl DevelopmentRecord {
     pub fn id(&self) -> &str {
         &self.record.id
     }
-    pub fn spoken_number(&self) -> u32 {
-        self.record.spoken_number
-    }
     pub fn answer(&self) -> u32 {
         self.record.answer
     }
     pub fn samples(&self) -> &[f32] {
         self.samples.samples()
-    }
-    pub(crate) fn validated_wav(&self) -> &ValidatedWavPcm {
-        &self.samples
     }
     pub fn source(&self) -> &BlindSource {
         &self.record.source
@@ -141,16 +193,11 @@ impl DevelopmentRecord {
     pub(crate) fn pcm_sha256(&self) -> &str {
         &self.pcm_sha256
     }
-    pub fn declaration(&self) -> &serde_json::Map<String, serde_json::Value> {
-        &self.record.declaration
-    }
-    /// Published or caller-provided reference text has not been independently verified.
-    pub fn reference_status(&self) -> &'static str {
-        "unverified"
-    }
-    pub fn speech_target(&self) -> Option<&SpeechTarget> {
-        self.record.speech_target.as_ref()
-    }
+}
+
+struct TargetBinding {
+    base_model_sha256: String,
+    codec_sha256: String,
 }
 
 pub struct DevelopmentData {
@@ -162,66 +209,10 @@ pub struct DevelopmentData {
     dev_groups_sha256: String,
     blind: PublicMetadata,
     target_binding: Option<TargetBinding>,
-    media_budget: MediaBudget,
-}
-
-/// Usage accumulated from the same admitted train/dev media snapshot.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct MediaBudget {
-    bytes: usize,
-    samples: usize,
-}
-
-impl MediaBudget {
-    #[cfg(all(test, unix, feature = "cpu"))]
-    pub(crate) fn test_remaining_bytes(&mut self, remaining: usize) {
-        self.bytes = MAX_TOTAL_MEDIA.checked_sub(remaining).unwrap();
-    }
-
-    #[cfg(all(test, unix, feature = "cpu"))]
-    pub(crate) fn test_remaining_samples(&mut self, remaining: usize) {
-        self.samples = MAX_TOTAL_SAMPLES.checked_sub(remaining).unwrap();
-    }
-
-    /// Charge a further target decode before allocating its samples.
-    pub(crate) fn reserve_target_decode(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let wav = hound::WavReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
-        let spec = wav.spec();
-        if spec.channels != 1
-            || spec.sample_rate != TARGET_SAMPLE_RATE
-            || wav.duration() == 0
-            || wav.duration() > TARGET_SAMPLE_RATE * 20
-            || !matches!(
-                (spec.sample_format, spec.bits_per_sample),
-                (hound::SampleFormat::Int, 16) | (hound::SampleFormat::Float, 32)
-            )
-        {
-            return Err("target WAV must be bounded mono 24 kHz PCM".into());
-        }
-        let predicted = normalized_samples(wav.duration(), spec.sample_rate)?;
-        self.samples = check_sample_budget(self.samples, predicted)?;
-        Ok(())
-    }
-}
-
-struct TargetBinding {
-    base_model_sha256: String,
-    codec_sha256: String,
 }
 
 impl DevelopmentData {
-    /// Read only the fixed v3 train/dev files and the public holdout metadata.
-    /// The old combined v2 manifest is never opened by this entry point.
-    pub fn load(root: &Path, stop: &AtomicBool) -> Result<Self, String> {
-        Self::load_inner(root, None, stop)
-    }
-
-    /// Load targets only with the actual local model and codec checked.
     pub fn load_with_model(root: &Path, model: &Path, stop: &AtomicBool) -> Result<Self, String> {
-        Self::load_inner(root, Some(model), stop)
-    }
-
-    fn load_inner(root: &Path, model: Option<&Path>, stop: &AtomicBool) -> Result<Self, String> {
         check_stop(stop)?;
         let root = open_root(root)?;
         let marker = read_child(&root, "layout.v3", 128, stop)
@@ -230,13 +221,9 @@ impl DevelopmentData {
             return Err("requires an isolated v3 train/dev dataset".into());
         }
         let blind_bytes = read_child(&root, "holdout-public.json", 4 * 1024 * 1024, stop)?;
-        let public_value: serde_json::Value =
+        let public_value: Value =
             serde_json::from_slice(&blind_bytes).map_err(|e| e.to_string())?;
-        if public_value
-            .get("version")
-            .and_then(serde_json::Value::as_u64)
-            != Some(2)
-        {
+        if public_value.get("version").and_then(Value::as_u64) != Some(2) {
             return Err("formal holdout requires v2 public metadata".into());
         }
         let blind = PublicMetadata::from_json(&blind_bytes)?;
@@ -255,9 +242,6 @@ impl DevelopmentData {
             .iter()
             .chain(&dev)
             .any(|record| record.speech_target.is_some());
-        if has_targets && model.is_none() {
-            return Err("speech targets require the model-bound v3 loader".into());
-        }
         let train_target_dir = if train.iter().any(|record| record.speech_target.is_some()) {
             Some(open_child(&root, "train-target-media", true)?)
         } else {
@@ -336,12 +320,7 @@ impl DevelopmentData {
             }
         }
         let target_binding = if has_targets {
-            Some(validate_target_model(
-                &train,
-                &dev,
-                model.ok_or("missing target model")?,
-                stop,
-            )?)
+            Some(validate_target_model(&train, &dev, model, stop)?)
         } else {
             None
         };
@@ -354,10 +333,6 @@ impl DevelopmentData {
             dev_groups_sha256: format!("{:x}", Sha256::digest(&dev_group_bytes)),
             blind,
             target_binding,
-            media_budget: MediaBudget {
-                bytes: total_bytes,
-                samples: total_samples,
-            },
         })
     }
 
@@ -375,8 +350,6 @@ impl DevelopmentData {
     pub(crate) fn blind(&self) -> &PublicMetadata {
         &self.blind
     }
-
-    /// Identities of the already validated train/dev case and group manifests.
     pub fn manifest_fingerprints(&self) -> [&str; 4] {
         [
             &self.train_manifest_sha256,
@@ -385,8 +358,6 @@ impl DevelopmentData {
             &self.dev_groups_sha256,
         ]
     }
-
-    /// The model and full codec identities checked for any loaded speech targets.
     pub fn target_model_fingerprints(&self) -> Option<(&str, &str)> {
         self.target_binding.as_ref().map(|binding| {
             (
@@ -394,10 +365,6 @@ impl DevelopmentData {
                 binding.codec_sha256.as_str(),
             )
         })
-    }
-
-    pub(crate) fn media_budget(&self) -> MediaBudget {
-        self.media_budget
     }
 }
 
@@ -526,7 +493,7 @@ fn check_group_manifest(records: &[ManifestRecord], groups: &[GroupCase]) -> Res
 
 fn valid_file_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
-    matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+    matches!(parts.next(), Some(Component::Normal(part)) if part == name)
         && parts.next().is_none()
         && name.len() <= 255
         && !name.contains('\\')
@@ -588,7 +555,7 @@ fn valid_target_metadata(target: &SpeechTarget) -> bool {
         target
             .source
             .get(key)
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .is_some_and(text)
     };
     valid_file_name(&target.audio_file)
@@ -610,11 +577,7 @@ fn valid_target_metadata(target: &SpeechTarget) -> bool {
         && text(&target.runtime_backend)
         && (5..=200).contains(&target.frames.len())
         && source_text("source")
-        && match target
-            .source
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-        {
+        && match target.source.get("kind").and_then(Value::as_str) {
             Some("licensed-synthetic") => source_text("license"),
             Some("licensed-human") => {
                 source_text("license") && unverified_reference(&target.source)
@@ -624,7 +587,7 @@ fn valid_target_metadata(target: &SpeechTarget) -> bool {
         }
 }
 
-fn unverified_reference(value: &serde_json::Map<String, serde_json::Value>) -> bool {
+fn unverified_reference(value: &serde_json::Map<String, Value>) -> bool {
     value
         .get("reference_status")
         .is_none_or(|status| status.as_str() == Some("unverified"))
@@ -640,27 +603,24 @@ fn valid_declaration(record: &ManifestRecord) -> bool {
     let valid_text = |key: &str| {
         value
             .get(key)
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .is_some_and(|text| !text.trim().is_empty() && text.len() <= 2048)
     };
     if !valid_text("source") {
         return false;
     }
-    match value.get("kind").and_then(serde_json::Value::as_str) {
+    match value.get("kind").and_then(Value::as_str) {
         Some("licensed-synthetic") => valid_text("license"),
         Some("licensed-human") => valid_text("license") && unverified_reference(value),
         Some("user-provided") => {
             valid_text("consent")
                 && value.get("human_reference").is_some_and(|reference| {
-                    reference.get("method").and_then(serde_json::Value::as_str)
-                        == Some("human-listening")
+                    reference.get("method").and_then(Value::as_str) == Some("human-listening")
                         && reference
                             .get("labeler")
-                            .and_then(serde_json::Value::as_str)
+                            .and_then(Value::as_str)
                             .is_some_and(|text| !text.trim().is_empty() && text.len() <= 256)
-                        && reference
-                            .get("spoken_number")
-                            .and_then(serde_json::Value::as_u64)
+                        && reference.get("spoken_number").and_then(Value::as_u64)
                             == Some(u64::from(record.spoken_number))
                 })
         }
@@ -710,7 +670,7 @@ fn load_media(
         if format!("{:x}", Sha256::digest(&bytes)) != record.audio_sha256 {
             return Err("v3 media hash mismatch".into());
         }
-        let wav = hound::WavReader::new(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+        let wav = hound::WavReader::new(Cursor::new(&bytes)).map_err(|e| e.to_string())?;
         let rate = wav.spec().sample_rate;
         if rate == 0 || u64::from(wav.duration()) > u64::from(rate) * 20 {
             return Err("v3 WAV duration exceeds the per-file limit".into());
@@ -793,7 +753,7 @@ fn validate_target_wav(
     cached: Option<&TargetPcmIdentities>,
     stop: &AtomicBool,
 ) -> Result<TargetPcmIdentities, String> {
-    let mut wav = hound::WavReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let mut wav = hound::WavReader::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let spec = wav.spec();
     if spec.channels != 1
         || spec.sample_rate != TARGET_SAMPLE_RATE
@@ -841,7 +801,7 @@ fn validate_target_wav(
         }
         _ => return Err("target WAV must be PCM16 or float32".into()),
     }
-    let samples = omni_lfm3::media_io::decode_wav(bytes, stop).map_err(|e| e.to_string())?;
+    let samples = decode_wav(bytes, stop).map_err(|e| e.to_string())?;
     if samples.is_empty() || samples.len() > predicted || samples.iter().any(|v| !v.is_finite()) {
         return Err("invalid resampled target PCM".into());
     }
@@ -855,10 +815,6 @@ pub(crate) fn open_root(path: &Path) -> Result<File, String> {
     crate::safe_fs::AnchoredDir::open_selected(path)
         .map(crate::safe_fs::AnchoredDir::into_file)
         .map_err(|e| format!("v3 dataset root: {e}"))
-}
-
-pub(crate) fn resolve_selected_path(path: &Path, missing_final: bool) -> Result<PathBuf, String> {
-    crate::safe_fs::resolve_selected_path(path, missing_final)
 }
 
 fn open_child(directory: &File, name: &str, is_directory: bool) -> Result<File, String> {
@@ -892,86 +848,6 @@ pub(crate) fn read_single_link_child(
         None,
         stop,
     )
-}
-
-/// Reopen a previously admitted target through no-follow directory handles.
-/// The bytes checked here are the same owned bytes the verifier decodes.
-pub(crate) fn read_target_snapshot(
-    root: &Path,
-    partition: &str,
-    target: &SpeechTarget,
-    budget: &mut MediaBudget,
-    stop: &AtomicBool,
-) -> Result<Vec<u8>, String> {
-    let directory = match partition {
-        "train" => "train-target-media",
-        "dev" => "dev-target-media",
-        _ => return Err("invalid target partition".into()),
-    };
-    let root = open_root(root)?;
-    let directory = open_child(&root, directory, true)?;
-    let bytes = read_media(&directory, &target.audio_file, &mut budget.bytes, stop)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != target.target_audio_sha256 {
-        return Err("target WAV changed after data loading".into());
-    }
-    Ok(bytes)
-}
-
-pub(crate) fn read_model_config(path: &Path, stop: &AtomicBool) -> Result<Vec<u8>, String> {
-    read_child(&open_root(path)?, "config.json", MAX_MANIFEST, stop)
-}
-
-#[cfg(all(test, unix))]
-mod media_budget_tests {
-    use super::*;
-
-    #[test]
-    fn repeated_reads_and_decodes_accept_the_exact_remaining_budget() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("sample.wav"), b"12345").unwrap();
-        let directory = open_root(root.path()).unwrap();
-        let stop = AtomicBool::new(false);
-        let mut bytes = MAX_TOTAL_MEDIA - 5;
-        assert_eq!(
-            read_media(&directory, "sample.wav", &mut bytes, &stop).unwrap(),
-            b"12345"
-        );
-        assert_eq!(bytes, MAX_TOTAL_MEDIA);
-        assert!(
-            read_media(&directory, "sample.wav", &mut bytes, &stop)
-                .unwrap_err()
-                .contains("media byte limit")
-        );
-
-        let wav_path = root.path().join("target.wav");
-        let mut writer = hound::WavWriter::create(
-            &wav_path,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 24_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )
-        .unwrap();
-        for sample in [0_i16, 4, -4] {
-            writer.write_sample(sample).unwrap();
-        }
-        writer.finalize().unwrap();
-        let wav = std::fs::read(wav_path).unwrap();
-        let mut budget = MediaBudget {
-            bytes: 0,
-            samples: MAX_TOTAL_SAMPLES - 2,
-        };
-        budget.reserve_target_decode(&wav).unwrap();
-        assert_eq!(budget.samples, MAX_TOTAL_SAMPLES);
-        assert!(
-            budget
-                .reserve_target_decode(&wav)
-                .unwrap_err()
-                .contains("sample limit")
-        );
-    }
 }
 
 fn read_open_file(mut file: File, limit: usize, stop: &AtomicBool) -> Result<Vec<u8>, String> {
@@ -1012,16 +888,6 @@ fn read_open_file(mut file: File, limit: usize, stop: &AtomicBool) -> Result<Vec
 pub struct ToolPaths {
     pub model: PathBuf,
     pub binary: PathBuf,
-}
-
-pub struct RegistrationOptions<'a> {
-    pub data_root: &'a Path,
-    pub model_dir: PathBuf,
-    pub candidate_file: PathBuf,
-    pub evaluator_file: PathBuf,
-    pub backend: String,
-    pub r2t2: Option<ToolPaths>,
-    pub breeze: Option<ToolPaths>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -1069,127 +935,12 @@ impl FrozenSwap {
     }
 }
 
-/// The frozen mapping and the protocol hash that binds it, borrowed together.
-///
-/// ```compile_fail
-/// use omni_rsi::number_development::RegisteredDevelopment;
-/// fn change_mapping(registration: &RegisteredDevelopment) {
-///     registration.swaps().entries()[0].audio_case_id = "different".into();
-/// }
-/// ```
-pub struct FrozenSwaps<'a> {
-    protocol_sha256: &'a str,
-    entries: &'a [FrozenSwap],
-}
-
-impl<'a> FrozenSwaps<'a> {
-    pub fn protocol_sha256(&self) -> &'a str {
-        self.protocol_sha256
-    }
-    pub fn entries(&self) -> &'a [FrozenSwap] {
-        self.entries
-    }
-}
-
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegressionIdentity {
     pub(crate) name: String,
     pub(crate) manifest_file: String,
     pub(crate) sha256: String,
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FrozenProtocol {
-    pub(crate) version: u32,
-    pub(crate) policy: serde_json::Value,
-    pub(crate) train_manifest_sha256: String,
-    pub(crate) dev_manifest_sha256: String,
-    pub(crate) train_groups_sha256: String,
-    pub(crate) dev_groups_sha256: String,
-    pub(crate) train_cases: Vec<CaseIdentity>,
-    pub(crate) dev_cases: Vec<CaseIdentity>,
-    pub(crate) swaps: Vec<FrozenSwap>,
-    pub(crate) blind_public_fingerprint: String,
-    pub(crate) base_model_sha256: String,
-    pub(crate) codec_sha256: String,
-    pub(crate) candidate_sha256: String,
-    pub(crate) evaluator_sha256: String,
-    pub(crate) r2t2_sha256: Option<String>,
-    pub(crate) breeze_sha256: Option<String>,
-    pub(crate) regression_plan_sha256: String,
-    pub(crate) regression_inputs: Vec<RegressionIdentity>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Envelope {
-    pub(crate) version: u32,
-    pub(crate) status: String,
-    pub(crate) candidate_eligible: bool,
-    pub(crate) protocol_sha256: String,
-    pub(crate) protocol: FrozenProtocol,
-}
-
-pub struct RegisteredDevelopment {
-    data: DevelopmentData,
-    protocol_sha256: String,
-    swaps: Vec<FrozenSwap>,
-}
-
-// A borrowed view is only used by read-only diagnostics. It is not a
-// RegisteredDevelopment and cannot be used to obtain a holdout credential.
-#[derive(Clone, Copy)]
-pub(crate) struct DevelopmentView<'a> {
-    pub(crate) cases: &'a [DevelopmentRecord],
-    pub(crate) protocol_sha256: &'a str,
-    pub(crate) swaps: &'a [FrozenSwap],
-}
-
-pub(crate) struct DevelopmentRecheck {
-    dev: Vec<DevelopmentRecord>,
-    protocol_sha256: String,
-    swaps: Vec<FrozenSwap>,
-}
-
-impl DevelopmentRecheck {
-    pub(crate) fn view(&self) -> DevelopmentView<'_> {
-        DevelopmentView {
-            cases: &self.dev,
-            protocol_sha256: &self.protocol_sha256,
-            swaps: &self.swaps,
-        }
-    }
-}
-
-impl RegisteredDevelopment {
-    pub(crate) fn recheck_view(&self) -> DevelopmentView<'_> {
-        DevelopmentView {
-            cases: &self.data.dev,
-            protocol_sha256: &self.protocol_sha256,
-            swaps: &self.swaps,
-        }
-    }
-    pub fn data(&self) -> &DevelopmentData {
-        &self.data
-    }
-    pub fn protocol_sha256(&self) -> &str {
-        &self.protocol_sha256
-    }
-    /// Reuse this mapping in evaluation; it grants no holdout access.
-    pub fn swaps(&self) -> FrozenSwaps<'_> {
-        FrozenSwaps {
-            protocol_sha256: &self.protocol_sha256,
-            entries: &self.swaps,
-        }
-    }
-    pub fn status(&self) -> &'static str {
-        "insufficient_evidence"
-    }
-    pub fn candidate_eligible(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Deserialize)]
@@ -1266,8 +1017,8 @@ fn valid_timestamp(text: &str) -> bool {
     }
 }
 
-fn source_provenance(declaration: &serde_json::Map<String, serde_json::Value>) -> SourceProvenance {
-    let value = |key: &str| declaration.get(key).and_then(serde_json::Value::as_str);
+fn source_provenance(declaration: &serde_json::Map<String, Value>) -> SourceProvenance {
+    let value = |key: &str| declaration.get(key).and_then(Value::as_str);
     let created_at = value("created_at")
         .filter(|text| valid_timestamp(text))
         .map(str::to_owned);
@@ -1380,7 +1131,7 @@ pub(crate) fn swap_mapping(dev: &[DevelopmentRecord]) -> Result<Vec<FrozenSwap>,
 
 fn valid_json_file(name: &str) -> bool {
     let mut parts = Path::new(name).components();
-    matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+    matches!(parts.next(), Some(Component::Normal(part)) if part == name)
         && parts.next().is_none()
         && name.len() <= 255
         && !name.contains('\\')
@@ -1422,7 +1173,7 @@ pub(crate) fn regression_identities(
             MAX_REGRESSION_MANIFEST,
             stop,
         )?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
+        let value: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("invalid regression manifest: {e}"))?;
         if !value.is_object() {
             return Err("regression manifest must be a JSON object".into());
@@ -1443,7 +1194,6 @@ pub(crate) fn hash_regular_path(
     limit: u64,
     stop: &AtomicBool,
 ) -> Result<String, String> {
-    use std::path::Component;
     check_stop(stop)?;
     let parent = path
         .parent()
@@ -1453,8 +1203,6 @@ pub(crate) fn hash_regular_path(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("invalid artifact filename")?;
-    // The selected root's ancestors may contain aliases. Descendants may not:
-    // walk them from the root descriptor instead of resolving their parent.
     let directory = if let Some(anchor) = anchor {
         let relative = parent.strip_prefix(anchor).map_err(|e| e.to_string())?;
         let mut directory = open_root(anchor)?;
@@ -1470,9 +1218,6 @@ pub(crate) fn hash_regular_path(
         }
         directory
     } else {
-        // Unknown external artifacts have no supplied root to anchor against.
-        // Require a physical path so an alternate spelling cannot turn a
-        // descendant symlink into a trusted artifact parent.
         crate::safe_fs::AnchoredDir::open(parent)?.into_file()
     };
     let file = open_child(&directory, name, false)?;
@@ -1521,8 +1266,6 @@ fn hash_open_regular(mut file: File, limit: u64, stop: &AtomicBool) -> Result<St
     Ok(format!("{:x}", hash.finalize()))
 }
 
-// Match the project's fingerprint domains and framing, but open each file
-// relative to the selected directory without following symlinks.
 fn fingerprint_files(
     directory: &File,
     names: &[String],
@@ -1540,13 +1283,13 @@ fn fingerprint_files(
             return Err("empty fingerprint path".into());
         }
         for part in &components[..components.len() - 1] {
-            let std::path::Component::Normal(part) = part else {
+            let Component::Normal(part) = part else {
                 return Err("invalid fingerprint path".into());
             };
             let part = part.to_str().ok_or("non-UTF8 fingerprint path")?;
             parent = open_child(&parent, part, true)?;
         }
-        let std::path::Component::Normal(part) = components[components.len() - 1] else {
+        let Component::Normal(part) = components[components.len() - 1] else {
             return Err("invalid fingerprint path".into());
         };
         let mut file = open_child(
@@ -1584,11 +1327,8 @@ fn fingerprint_files(
     Ok(format!("{:x}", hash.finalize()))
 }
 
-// Existing training/tool fingerprint functions use path-based opens. Only
-// admit a stable, locally controlled tree containing ordinary files and
-// directories; symlinked artifacts cannot redirect them to other inputs.
 pub(crate) fn check_artifact_tree(path: &Path, stop: &AtomicBool) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err("artifact root must be a real directory".into());
     }
@@ -1599,7 +1339,7 @@ pub(crate) fn check_artifact_tree(path: &Path, stop: &AtomicBool) -> Result<(), 
         if depth > 64 {
             return Err("artifact directory nesting exceeds limit".into());
         }
-        for entry in std::fs::read_dir(directory).map_err(|e| e.to_string())? {
+        for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
             check_stop(stop)?;
             let entry = entry.map_err(|e| e.to_string())?;
             count += 1;
@@ -1618,7 +1358,7 @@ pub(crate) fn check_artifact_tree(path: &Path, stop: &AtomicBool) -> Result<(), 
 }
 
 pub(crate) fn check_tool_binary(path: &Path) -> Result<(), String> {
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
@@ -1641,9 +1381,6 @@ pub(crate) fn model_and_codec_fingerprints(
     path: &Path,
     stop: &AtomicBool,
 ) -> Result<(String, String), String> {
-    // The general codec fingerprint opens paths directly. Keep this v3
-    // descriptor-relative reader until that shared API can accept a nofollow
-    // opener; replacing it with path opens would weaken the artifact boundary.
     let model = open_root(path)?;
     check_artifact_tree(path, stop)?;
     check_stop(stop)?;
@@ -1653,10 +1390,10 @@ pub(crate) fn model_and_codec_fingerprints(
 
     #[derive(Deserialize)]
     struct Index {
-        weight_map: std::collections::BTreeMap<String, String>,
+        weight_map: BTreeMap<String, String>,
     }
     let codec = open_child(&model, "audio_tokenizer", true)?;
-    let mut codec_names = std::collections::BTreeSet::from(["config.json".to_owned()]);
+    let mut codec_names = BTreeSet::from(["config.json".to_owned()]);
     match open_child_io(&codec, "model.safetensors.index.json", false) {
         Ok(file) => {
             let bytes = read_open_file(file, MAX_MANIFEST, stop)?;
@@ -1670,7 +1407,7 @@ pub(crate) fn model_and_codec_fingerprints(
                     || Path::new(&name).is_absolute()
                     || Path::new(&name)
                         .components()
-                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                        .any(|part| !matches!(part, Component::Normal(_)))
                 {
                     return Err("invalid codec shard path".into());
                 }
@@ -1721,7 +1458,7 @@ fn validate_target_model(
     for target in train
         .iter()
         .chain(dev)
-        .filter_map(|record| record.speech_target())
+        .filter_map(|record| record.record.speech_target.as_ref())
     {
         check_stop(stop)?;
         if target.target_codec_sha256 != target_codec_sha256
@@ -1752,374 +1489,252 @@ fn validate_target_model(
     })
 }
 
-struct CommonIdentities {
-    policy: serde_json::Value,
-    base_model_sha256: String,
-    codec_sha256: String,
-    candidate_sha256: String,
-    evaluator_sha256: String,
-    r2t2_sha256: Option<String>,
-    breeze_sha256: Option<String>,
-    regression_plan_sha256: String,
-    regression_inputs: Vec<RegressionIdentity>,
-}
-
-fn common_identities(
-    options: &RegistrationOptions<'_>,
-    dev: &[DevelopmentRecord],
-    target_binding: Option<&TargetBinding>,
-    stop: &AtomicBool,
-) -> Result<CommonIdentities, String> {
-    check_stop(stop)?;
-    if options.backend.trim().is_empty()
-        || options.backend.trim() != options.backend
-        || options.backend.len() > 256
-        || options.backend.chars().any(char::is_control)
-    {
-        return Err("invalid preregistered backend".into());
-    }
-    let distinct_swap_pcm = dev
-        .iter()
-        .map(|row| &row.pcm_sha256)
-        .collect::<HashSet<_>>()
-        .len();
-    let (regression_plan_sha256, regression_inputs) =
-        regression_identities(options.data_root, stop)?;
-    let (base_model_sha256, codec_sha256) = model_and_codec_fingerprints(&options.model_dir, stop)?;
-    if target_binding.is_some_and(|binding| {
-        binding.base_model_sha256 != base_model_sha256 || binding.codec_sha256 != codec_sha256
-    }) {
-        return Err("target model or codec changed during loading".into());
-    }
-    let root_for = |path: &Path| {
-        if path.starts_with(options.data_root) {
-            Some(options.data_root)
-        } else if path.starts_with(&options.model_dir) {
-            Some(options.model_dir.as_path())
-        } else {
-            None
+fn collect_teacher_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        if kind.is_dir() {
+            collect_teacher_files(root, &path, files)?;
+        } else if path.is_file()
+            && (path
+                .extension()
+                .is_some_and(|ext| ext == "json" || ext == "safetensors")
+                || path
+                    .file_name()
+                    .is_some_and(|name| name == "vocab.json" || name == "merges.txt"))
+        {
+            files.push(
+                path.strip_prefix(root)
+                    .map_err(|error| error.to_string())?
+                    .to_path_buf(),
+            );
         }
-    };
-    let candidate_sha256 = hash_regular_path(
-        &options.candidate_file,
-        root_for(&options.candidate_file),
-        256 * 1024 * 1024,
-        stop,
-    )?;
-    let evaluator_sha256 = hash_regular_path(
-        &options.evaluator_file,
-        root_for(&options.evaluator_file),
-        2 * 1024 * 1024 * 1024,
-        stop,
-    )?;
-    let r2t2_sha256 = options
-        .r2t2
-        .as_ref()
-        .map(|tool| {
-            check_stop(stop)?;
-            check_artifact_tree(&tool.model, stop)?;
-            check_tool_binary(&tool.binary)?;
-            let value = crate::speech_asr::fingerprints(&tool.model, &tool.binary)?.native;
-            check_stop(stop)?;
-            Ok::<_, String>(value)
-        })
-        .transpose()?;
-    let breeze_sha256 = options
-        .breeze
-        .as_ref()
-        .map(|tool| {
-            check_stop(stop)?;
-            check_artifact_tree(&tool.model, stop)?;
-            check_tool_binary(&tool.binary)?;
-            let value = crate::speech_seed::teacher_fingerprint(&tool.model, &tool.binary)?;
-            check_stop(stop)?;
-            Ok::<_, String>(value)
-        })
-        .transpose()?;
-    check_stop(stop)?;
-    let policy = serde_json::json!({
-        "rule": "number-plus-one-v1", "instruction": "把听到的数字加一，用中文回答。",
-        "answer_scoring": "single-integer-or-answer-label-0-100-v1", "silence_scoring": "numeric-mention-v1",
-        "scoring_source_sha256": format!("{:x}", Sha256::digest(include_bytes!("speech_number_evaluation.rs"))),
-        "registration_implementation_sha256": format!("{:x}", Sha256::digest(include_bytes!("number_development.rs"))),
-        "input_wav_implementation_sha256": format!("{:x}", Sha256::digest(include_bytes!("speech_audio_data.rs"))),
-        "statistics_implementation_sha256": format!("{:x}", Sha256::digest(include_bytes!("number_gate.rs"))),
-        "statistics": {"method":"bonferroni-clopper-pearson-95-v1", "minimum_independent_cases":30,
-            "minimum_gain_percentage_points":5, "lower_bound":"strictly_positive", "normal_end":"no_degradation"},
-        "audio_swaps": {"mapping":"different-answer-bijection-v1", "distinct_pcm":distinct_swap_pcm,
-            "source_identity":"dev_cases_by_audio_case_id"},
-        "decode": {"backend":options.backend, "precision":"f32", "text":"greedy", "text_max_tokens":32,
-            "input_sample_rate":16000, "context":"fresh_per_input", "speech_max_slots":180,
-            "speech_seed":42, "speech_temperature_milli":400, "speech_repetition_penalty_milli":1200,
-            "speech_repetition_window":64, "speech_top_k":"checkpoint_default", "speech_sample_rate":24000},
-        "regression_criterion":"no_degradation", "source_declarations":"unverified", "reference_verification":"unverified"
-    });
-    Ok(CommonIdentities {
-        policy,
-        base_model_sha256,
-        codec_sha256,
-        candidate_sha256,
-        evaluator_sha256,
-        r2t2_sha256,
-        breeze_sha256,
-        regression_plan_sha256,
-        regression_inputs,
-    })
+    }
+    Ok(())
 }
 
-fn snapshot(
-    options: &RegistrationOptions<'_>,
-    data: &DevelopmentData,
-    stop: &AtomicBool,
-) -> Result<FrozenProtocol, String> {
-    let swaps = swap_mapping(&data.dev)?;
-    let common = common_identities(options, &data.dev, data.target_binding.as_ref(), stop)?;
-    Ok(FrozenProtocol {
-        version: 1,
-        policy: common.policy,
-        train_manifest_sha256: data.train_manifest_sha256.clone(),
-        dev_manifest_sha256: data.dev_manifest_sha256.clone(),
-        train_groups_sha256: data.train_groups_sha256.clone(),
-        dev_groups_sha256: data.dev_groups_sha256.clone(),
-        train_cases: case_identities(&data.train)?,
-        dev_cases: case_identities(&data.dev)?,
-        swaps,
-        blind_public_fingerprint: data.blind.fingerprint()?,
-        base_model_sha256: common.base_model_sha256,
-        codec_sha256: common.codec_sha256,
-        candidate_sha256: common.candidate_sha256,
-        evaluator_sha256: common.evaluator_sha256,
-        r2t2_sha256: common.r2t2_sha256,
-        breeze_sha256: common.breeze_sha256,
-        regression_plan_sha256: common.regression_plan_sha256,
-        regression_inputs: common.regression_inputs,
-    })
-}
-
-pub(crate) fn protocol_hash(protocol: &FrozenProtocol) -> Result<String, String> {
-    let bytes = serde_json::to_vec(protocol).map_err(|e| e.to_string())?;
+fn hash_file_bytes(path: &Path) -> Result<[u8; 32], String> {
+    let mut input = File::open(path).map_err(|error| error.to_string())?;
     let mut hash = Sha256::new();
-    hash.update(b"omni-rsi-number-development-preregistration-v1\0");
-    hash.update((bytes.len() as u64).to_be_bytes());
-    hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-/// Freeze a protocol in a new directory. A failed or interrupted reservation is
-/// never overwritten; it remains incomplete and cannot be silently reused.
-pub fn preregister(
-    options: &RegistrationOptions<'_>,
-    destination: &Path,
-    stop: &AtomicBool,
-) -> Result<RegisteredDevelopment, String> {
-    check_stop(stop)?;
-    match std::fs::symlink_metadata(destination) {
-        Ok(_) => return Err("preregistration destination already exists".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let n = input.read(&mut buffer).map_err(|error| error.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
     }
-    let first_data = DevelopmentData::load_with_model(options.data_root, &options.model_dir, stop)?;
-    let first = snapshot(options, &first_data, stop)?;
-    drop(first_data);
-    check_stop(stop)?;
-    create_registration_directory(destination)?;
-    let data = DevelopmentData::load_with_model(options.data_root, &options.model_dir, stop)?;
-    let protocol = snapshot(options, &data, stop)?;
-    if first != protocol {
-        return Err("preregistration inputs changed during freezing".into());
+    Ok(hash.finalize().into())
+}
+
+/// Bind the native Breeze teacher to its instruction, model files, and binary.
+pub(crate) fn teacher_fingerprint(model: &Path, binary: &Path) -> Result<String, String> {
+    let root = model.canonicalize().map_err(|error| error.to_string())?;
+    let binary = binary.canonicalize().map_err(|error| error.to_string())?;
+    if !root.is_dir() || !binary.is_file() {
+        return Err("missing Breeze model or executable".into());
     }
-    check_stop(stop)?;
-    let protocol_sha256 = protocol_hash(&protocol)?;
-    let envelope = Envelope {
-        version: 1,
-        status: "insufficient_evidence".into(),
-        candidate_eligible: false,
-        protocol_sha256: protocol_sha256.clone(),
-        protocol,
-    };
-    let bytes = serde_json::to_vec_pretty(&envelope).map_err(|e| e.to_string())?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".preregistration-")
-        .tempfile_in(destination)
-        .map_err(|e| e.to_string())?;
-    temporary
-        .write_all(&bytes)
-        .and_then(|_| temporary.as_file().sync_all())
-        .map_err(|e| e.to_string())?;
-    check_stop(stop)?;
-    temporary
-        .persist_noclobber(destination.join("protocol.json"))
-        .map_err(|e| e.error.to_string())?;
-    File::open(destination)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(RegisteredDevelopment {
-        data,
-        protocol_sha256,
-        swaps: envelope.protocol.swaps,
-    })
+    let mut files = Vec::new();
+    collect_teacher_files(&root, &root, &mut files)?;
+    files.sort();
+    if !files
+        .iter()
+        .any(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+    {
+        return Err("Breeze model lacks weights".into());
+    }
+    let mut digest = Sha256::new();
+    digest.update(format!("{NATIVE_TEACHER}\0{TEACHER_INSTRUCTION}\0").as_bytes());
+    for path in files {
+        let name = path
+            .to_str()
+            .ok_or("non-UTF8 Breeze model path")?
+            .replace('\\', "/");
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(hash_file_bytes(&root.join(path))?);
+    }
+    digest.update(b"breeze-executable\0");
+    digest.update(hash_file_bytes(&binary)?);
+    Ok(format!("{:x}", digest.finalize()))
 }
 
-/// Re-read the frozen protocol and actual inputs; no caller-provided pass flags
-/// or hashes are accepted as evidence and no holdout permit is returned.
-pub fn verify_registration(
-    options: &RegistrationOptions<'_>,
-    destination: &Path,
-    stop: &AtomicBool,
-) -> Result<RegisteredDevelopment, String> {
-    check_stop(stop)?;
-    let directory = open_root(destination)?;
-    let bytes = read_single_link_child(&directory, "protocol.json", 32 * 1024 * 1024, stop)?;
-    let registration = verify_open_registration(options, &directory, &bytes, stop)?;
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(registration)
+struct JsonBudget<'a> {
+    remaining: Cell<usize>,
+    stop: &'a AtomicBool,
 }
 
-// Full registration verification recomputes both training and development
-// identities before it constructs a RegisteredDevelopment.
-fn verify_open_registration(
-    options: &RegistrationOptions<'_>,
-    directory: &File,
+impl JsonBudget<'_> {
+    fn consume<E: serde::de::Error>(&self) -> Result<(), E> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(E::custom("interrupted"));
+        }
+        self.remaining.set(
+            self.remaining
+                .get()
+                .checked_sub(1)
+                .ok_or_else(|| E::custom("JSON node budget exceeded"))?,
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ValueSeed<'a> {
+    budget: &'a JsonBudget<'a>,
+    depth: usize,
+    observation_limit: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        self.budget.consume()?;
+        struct Visitor<'a>(ValueSeed<'a>);
+        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate fields")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(json!(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(json!(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(json!(v))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("nonfinite JSON number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Value::String(v))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                loop {
+                    if self.0.observation_limit && values.len() == MAX_JSON_OBSERVATIONS {
+                        struct Reject;
+                        impl<'de> DeserializeSeed<'de> for Reject {
+                            type Value = ();
+                            fn deserialize<D: serde::Deserializer<'de>>(
+                                self,
+                                _: D,
+                            ) -> Result<(), D::Error> {
+                                Err(serde::de::Error::custom("too many observations"))
+                            }
+                        }
+                        if seq.next_element_seed(Reject)?.is_none() {
+                            break;
+                        }
+                        unreachable!();
+                    }
+                    let Some(value) = seq.next_element_seed(ValueSeed {
+                        budget: self.0.budget,
+                        depth: self.0.depth + 1,
+                        observation_limit: false,
+                    })?
+                    else {
+                        break;
+                    };
+                    values.push(value);
+                }
+                Ok(Value::Array(values))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut input: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = input.next_key::<String>()? {
+                    self.0.budget.consume()?;
+                    if values.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate JSON field"));
+                    }
+                    let observation_limit = self.0.depth == 0 && key == "observations";
+                    let value = input.next_value_seed(ValueSeed {
+                        budget: self.0.budget,
+                        depth: self.0.depth + 1,
+                        observation_limit,
+                    })?;
+                    values.insert(key, value);
+                }
+                Ok(Value::Object(values))
+            }
+        }
+        deserializer.deserialize_any(Visitor(self))
+    }
+}
+
+struct CancelReader<'a> {
+    bytes: Cursor<&'a [u8]>,
+    stop: &'a AtomicBool,
+}
+
+impl Read for CancelReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("interrupted"));
+        }
+        self.bytes.read(buffer)
+    }
+}
+
+pub(crate) fn strict_json(
     bytes: &[u8],
+    node_limit: usize,
     stop: &AtomicBool,
-) -> Result<RegisteredDevelopment, String> {
-    check_stop(stop)?;
-    let envelope = parse_registration(bytes)?;
-    let data = DevelopmentData::load_with_model(options.data_root, &options.model_dir, stop)?;
-    let current = snapshot(options, &data, stop)?;
-    if current != envelope.protocol {
-        return Err("preregistered inputs or parameters changed".into());
-    }
-    check_stop(stop)?;
-    // A reader racing publication also makes the already-synced protocol entry
-    // and its directory durable before it returns a usable snapshot.
-    directory.sync_all().map_err(|e| e.to_string())?;
-    Ok(RegisteredDevelopment {
-        data,
-        protocol_sha256: envelope.protocol_sha256,
-        swaps: envelope.protocol.swaps,
-    })
-}
-
-fn parse_registration(bytes: &[u8]) -> Result<Envelope, String> {
-    let envelope: Envelope =
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid preregistration: {e}"))?;
-    if envelope.version != 1
-        || envelope.protocol.version != 1
-        || envelope.status != "insufficient_evidence"
-        || envelope.candidate_eligible
-        || protocol_hash(&envelope.protocol)? != envelope.protocol_sha256
-    {
-        return Err("invalid preregistration checksum or status".into());
-    }
-    Ok(envelope)
-}
-
-// Recompute actual dev inputs and every available local identity; deliberately
-// do not load train manifests or media. This separate type cannot be converted
-// to RegisteredDevelopment and makes no claim about cross-partition PCM.
-pub(crate) fn verify_open_development_recheck(
-    options: &RegistrationOptions<'_>,
-    directory: &File,
-    bytes: &[u8],
-    stop: &AtomicBool,
-) -> Result<DevelopmentRecheck, String> {
-    check_stop(stop)?;
-    let envelope = parse_registration(bytes)?;
-    let protocol = &envelope.protocol;
-    let root = open_root(options.data_root)?;
-    if read_child(&root, "layout.v3", 128, stop)? != LAYOUT {
-        return Err("requires an isolated v3 train/dev dataset".into());
-    }
-    let blind_bytes = read_child(&root, "holdout-public.json", 4 * 1024 * 1024, stop)?;
-    let public_value: serde_json::Value =
-        serde_json::from_slice(&blind_bytes).map_err(|e| e.to_string())?;
-    if public_value
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        != Some(2)
-    {
-        return Err("formal holdout requires v2 public metadata".into());
-    }
-    let blind = PublicMetadata::from_json(&blind_bytes)?;
-    let groups_bytes = read_child(&root, "dev.groups.v3.json", MAX_MANIFEST, stop)?;
-    let groups = parse_groups(&groups_bytes, "dev")?;
-    let dev_bytes = read_child(&root, "dev.v3.json", MAX_MANIFEST, stop)?;
-    let records = parse_split(&dev_bytes, "dev")?;
-    check_group_manifest(&records, &groups)?;
-    validate_groups(&[], &groups, blind.sources())?;
-    if format!("{:x}", Sha256::digest(&dev_bytes)) != protocol.dev_manifest_sha256
-        || format!("{:x}", Sha256::digest(&groups_bytes)) != protocol.dev_groups_sha256
-        || blind.fingerprint()? != protocol.blind_public_fingerprint
-    {
-        return Err("development manifests or public metadata changed".into());
-    }
-    let has_targets = records.iter().any(|record| record.speech_target.is_some());
-    let target_directory = if has_targets {
-        Some(open_child(&root, "dev-target-media", true)?)
-    } else {
-        None
-    };
-    let media = open_child(&root, "dev-media", true)?;
-    let mut total_samples = 0;
-    let mut total_bytes = 0;
-    let mut target_cache = HashMap::new();
-    let dev = load_media(
-        records,
-        &media,
-        target_directory.as_ref(),
-        &mut total_samples,
-        &mut total_bytes,
-        &mut target_cache,
+) -> Result<Value, String> {
+    let reader = BufReader::with_capacity(
+        16 * 1024,
+        CancelReader {
+            bytes: Cursor::new(bytes),
+            stop,
+        },
+    );
+    let mut input = serde_json::Deserializer::from_reader(reader);
+    let budget = JsonBudget {
+        remaining: Cell::new(node_limit),
         stop,
-    )?;
-    let target_binding = if has_targets {
-        Some(validate_target_model(&[], &dev, &options.model_dir, stop)?)
-    } else {
-        None
     };
-    if case_identities(&dev)? != protocol.dev_cases || swap_mapping(&dev)? != protocol.swaps {
-        return Err("development identities or swap mapping changed".into());
+    let result = ValueSeed {
+        budget: &budget,
+        depth: 0,
+        observation_limit: false,
     }
-    let common = common_identities(options, &dev, target_binding.as_ref(), stop)?;
-    if common.policy != protocol.policy
-        || common.base_model_sha256 != protocol.base_model_sha256
-        || common.codec_sha256 != protocol.codec_sha256
-        || common.candidate_sha256 != protocol.candidate_sha256
-        || common.evaluator_sha256 != protocol.evaluator_sha256
-        || common.r2t2_sha256 != protocol.r2t2_sha256
-        || common.breeze_sha256 != protocol.breeze_sha256
-        || common.regression_plan_sha256 != protocol.regression_plan_sha256
-        || common.regression_inputs != protocol.regression_inputs
-    {
-        return Err("preregistered local identities or parameters changed".into());
-    }
-    check_stop(stop)?;
-    directory.sync_all().map_err(|e| e.to_string())?;
-    Ok(DevelopmentRecheck {
-        dev,
-        protocol_sha256: envelope.protocol_sha256,
-        swaps: envelope.protocol.swaps,
-    })
+    .deserialize(&mut input)
+    .and_then(|value| {
+        input.end()?;
+        Ok(value)
+    });
+    result.map_err(|e| format!("invalid JSON: {e}"))
 }
 
 #[cfg(unix)]
 pub(crate) fn create_registration_directory(destination: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
+    fs::DirBuilder::new()
         .mode(0o700)
         .create(destination)
         .map_err(|e| format!("cannot reserve preregistration: {e}"))?;

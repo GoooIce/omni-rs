@@ -3,6 +3,9 @@
 
 use sha2::{Digest, Sha256};
 
+const FORMAL_POLICY_ID: &str = "omni-rsi/number-formal-holdout-policy/v1";
+const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub(super) struct FormalIdentity {
     pub stop_tokens: Vec<u32>,
     pub stop_policy_sha256: String,
@@ -30,41 +33,12 @@ pub(super) fn compute(protocol: &str, tokens: &[u32]) -> Result<FormalIdentity, 
     }
     let stop_policy_sha256 = format!("{:x}", policy.finalize());
 
-    let sources: &[(&str, &[u8])] = &[
-        ("formal", include_bytes!("number_formal_holdout.rs")),
-        (
-            "identity",
-            include_bytes!("number_formal_holdout_identity.rs"),
-        ),
-        (
-            "journal",
-            include_bytes!("number_formal_holdout_journal.rs"),
-        ),
-        (
-            "scoring",
-            include_bytes!("number_formal_holdout_scoring.rs"),
-        ),
-        ("blind", include_bytes!("number_blind_holdout.rs")),
-        ("pcm-identity", include_bytes!("number_development.rs")),
-        ("ledger", include_bytes!("number_holdout_ledger.rs")),
-        ("statistics", include_bytes!("number_gate.rs")),
-        (
-            "number-scoring",
-            include_bytes!("speech_number_evaluation.rs"),
-        ),
-        (
-            "wav-decoding",
-            include_bytes!("../../lfm3-omni/src/media_io.rs"),
-        ),
-        ("private-acl", include_bytes!("private_acl.rs")),
-    ];
     let mut implementation = Sha256::new();
-    implementation.update(b"omni-rsi/formal-implementation/v1\0");
-    for (name, bytes) in sources {
-        part(&mut implementation, name.as_bytes());
-        part(&mut implementation, bytes);
-    }
+    implementation.update(b"omni-rsi/formal-implementation/v2\0");
+    part(&mut implementation, FORMAL_POLICY_ID.as_bytes());
+    part(&mut implementation, CRATE_VERSION.as_bytes());
     let implementation_sha256 = format!("{:x}", implementation.finalize());
+
     let mut comparison = Sha256::new();
     comparison.update(b"omni-rsi/formal-comparison/v1\0");
     part(&mut comparison, protocol.as_bytes());

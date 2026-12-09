@@ -190,12 +190,12 @@ impl Executor {
             #[cfg(test)]
             Self::Synthetic => {
                 stream.push("13")?;
-                stream.finish(crate::number_v3_evaluation::TextEnd::Stop(7))
+                stream.finish(crate::number_scoring::TextEnd::Stop(7))
             }
             #[cfg(test)]
             Self::SyntheticInvalidStop => {
                 stream.push("13")?;
-                stream.finish(crate::number_v3_evaluation::TextEnd::Stop(99))
+                stream.finish(crate::number_scoring::TextEnd::Stop(99))
             }
             #[cfg(test)]
             Self::SyntheticCollision { path, inserted } => {
@@ -210,7 +210,7 @@ impl Executor {
                     *inserted = true;
                 }
                 stream.push("13")?;
-                stream.finish(crate::number_v3_evaluation::TextEnd::Stop(7))
+                stream.finish(crate::number_scoring::TextEnd::Stop(7))
             }
             #[cfg(test)]
             Self::SyntheticCancel => {
@@ -237,7 +237,7 @@ impl Executor {
                 } else {
                     *emitted = true;
                     stream.push("13")?;
-                    stream.finish(crate::number_v3_evaluation::TextEnd::Stop(7))
+                    stream.finish(crate::number_scoring::TextEnd::Stop(7))
                 }
             }
             #[cfg(test)]
@@ -252,12 +252,12 @@ impl Executor {
                 }
                 *emitted = true;
                 stream.push("13")?;
-                stream.finish(crate::number_v3_evaluation::TextEnd::Stop(7))
+                stream.finish(crate::number_scoring::TextEnd::Stop(7))
             }
             #[cfg(test)]
             Self::SyntheticOversized => {
                 stream.push(&"x".repeat(5000))?;
-                stream.finish(crate::number_v3_evaluation::TextEnd::Stop(7))
+                stream.finish(crate::number_scoring::TextEnd::Stop(7))
             }
             #[cfg(test)]
             Self::SyntheticCrashMidStream => {
@@ -272,14 +272,14 @@ impl Executor {
             #[cfg(test)]
             Self::SyntheticIgnoreCaptureLimit => {
                 let _ = stream.push(&"x".repeat(64 * 1024 + 1));
-                stream.finish(crate::number_v3_evaluation::TextEnd::Stop(7))
+                stream.finish(crate::number_scoring::TextEnd::Stop(7))
             }
             #[cfg(test)]
             Self::SyntheticFragmentLimit => {
                 for _ in 0..257 {
                     let _ = stream.push("x");
                 }
-                stream.finish(crate::number_v3_evaluation::TextEnd::Stop(7))
+                stream.finish(crate::number_scoring::TextEnd::Stop(7))
             }
         }
     }

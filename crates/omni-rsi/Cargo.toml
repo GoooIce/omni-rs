@@ -6,12 +6,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-description = "Verified, idle-time chart reader adaptation for LFM3 Omni"
+description = "Pure-Rust dual verifiable outer-loop evolution, #90 holdout gate, and AliMeeting screener for LFM3 Omni"
 
 [features]
-default = ["native", "metal", "training"]
+default = ["native", "metal"]
 native = ["dep:clap", "dep:ctrlc"]
-training = ["burn/autodiff", "burn/optim"]
 wgpu = ["omni-lfm3/wgpu", "omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence"]
 metal = ["wgpu", "omni-lfm3/metal", "omni-r2t2/metal", "burn/metal"]
 cpu = ["omni-lfm3/cpu", "omni-r2t2/cpu", "burn/flex"]
@@ -20,7 +19,6 @@ cpu = ["omni-lfm3/cpu", "omni-r2t2/cpu", "burn/flex"]
 omni-lfm3 = { path = "../lfm3-omni", default-features = false }
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 hound = "3.5"
 unicode-normalization = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -33,21 +31,12 @@ clap = { version = "4.5", features = ["derive"], optional = true }
 ctrlc = { version = "3.4", optional = true }
 
 [dev-dependencies]
-burn = { version = "=0.22.1", default-features = false, features = ["std", "flex", "autodiff", "optim"] }
-
-[build-dependencies]
-sha2 = "0.10"
-libc = "0.2"
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
 
 [[bin]]
 name = "omni-rsi"
 path = "src/main.rs"
-required-features = ["native", "training"]
-
-[[bin]]
-name = "omni-rsi-audio"
-path = "src/audio_main.rs"
-required-features = ["native", "training"]
+required-features = ["native"]
 
 [[bin]]
 name = "alimeeting-screen"
@@ -57,11 +46,3 @@ required-features = ["native"]
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
-
-[[test]]
-name = "audio_backend_fingerprint"
-path = "tests/audio_backend_fingerprint.rs"
-
-[[test]]
-name = "backend_production_context"
-path = "tests/backend_production_context.rs"

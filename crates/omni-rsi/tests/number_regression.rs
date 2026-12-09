@@ -1,5 +1,5 @@
 use omni_rsi::number_regression::{Arm, ChineseManifest, compare_with, recheck};
-use omni_rsi::number_v3_evaluation::{DecodedText, TextEnd};
+use omni_rsi::number_scoring::{DecodedText, TextEnd};
 use std::sync::atomic::AtomicBool;
 
 #[test]

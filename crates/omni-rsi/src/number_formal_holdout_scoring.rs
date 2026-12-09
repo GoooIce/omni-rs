@@ -7,10 +7,9 @@ use super::{
 };
 use crate::{
     number_blind_holdout::{BlindCase, OpenedHoldout},
-    number_development::update_pcm_digest,
+    number_dataset::update_pcm_digest,
     number_gate::{PairedCase, PairedOutcome, paired_statistics},
-    number_v3_evaluation::TextEnd,
-    speech_number_evaluation::{answer_number, mentions_number},
+    number_scoring::{TextEnd, answer_number, mentions_number},
 };
 use sha2::{Digest, Sha256};
 use std::{

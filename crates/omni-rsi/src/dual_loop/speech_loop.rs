@@ -2,9 +2,7 @@
 //! verification, pure-Rust deterministic acoustic/F0/pause analysis, `Breeze-TTS-2` external
 //! holdout synthesis, `Controlled self-replay`, and silence/swap/pause counterfactuals.
 
-use crate::{
-    dual_loop::visual_loop::Split, speech_asr, speech_number_evaluation::character_error_rate,
-};
+use crate::{dual_loop::visual_loop::Split, number_scoring::character_error_rate, speech_asr};
 use burn::tensor::{DType, Device};
 use serde::{Deserialize, Serialize};
 use std::{

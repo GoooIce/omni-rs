@@ -14,13 +14,14 @@
 //! provenance always return `status = "insufficient_evidence"`,
 //! `candidate_eligible = false`, and never issue a holdout qualification.
 
+pub use crate::number_dataset::ToolPaths;
 use crate::{
     number_blind_holdout::PublicMetadata,
-    number_development::{
-        CaseIdentity, DevelopmentData, FrozenSwap, RegressionIdentity, ToolPaths, case_identities,
+    number_dataset::{
+        CaseIdentity, DevelopmentData, FrozenSwap, RegressionIdentity, case_identities,
         check_artifact_tree, check_tool_binary, create_registration_directory, hash_regular_path,
         model_and_codec_fingerprints, open_root, read_single_link_child, regression_identities,
-        swap_mapping, update_pcm_digest,
+        strict_json, swap_mapping, update_pcm_digest,
     },
     number_formal_holdout::{
         HoldoutInference,
@@ -30,10 +31,8 @@ use crate::{
         PairedCase, PairedOutcome, PairedStatistics, gain_at_least_five_points, paired_statistics,
     },
     number_regression::{self, Arm, ChineseManifest},
-    number_v3_evaluation::{DecodedText, TextEnd},
-    number_v3_voice_recheck::strict_json,
+    number_scoring::{DecodedText, TextEnd, answer_number, mentions_number},
     safe_fs::{AnchoredDir, read_single_link_child as anchored_single_link_child},
-    speech_number_evaluation::{answer_number, mentions_number},
 };
 use burn::tensor::Device;
 use omni_lfm3::{
@@ -102,22 +101,12 @@ const EVALUATION_CODE_SOURCES: &[(&str, &[u8])] = &[
         "number_formal_holdout_scoring.rs",
         include_bytes!("number_formal_holdout_scoring.rs"),
     ),
-    (
-        "number_development.rs",
-        include_bytes!("number_development.rs"),
-    ),
+    ("number_dataset.rs", include_bytes!("number_dataset.rs")),
     (
         "number_regression.rs",
         include_bytes!("number_regression.rs"),
     ),
-    (
-        "speech_number_evaluation.rs",
-        include_bytes!("speech_number_evaluation.rs"),
-    ),
-    (
-        "speech_audio_data.rs",
-        include_bytes!("speech_audio_data.rs"),
-    ),
+    ("number_scoring.rs", include_bytes!("number_scoring.rs")),
     ("safe_fs.rs", include_bytes!("safe_fs.rs")),
     ("private_acl.rs", include_bytes!("private_acl.rs")),
 ];
@@ -706,7 +695,7 @@ fn build_protocol_snapshot(
             interrupted(stop)?;
             check_artifact_tree(&tool.model, stop)?;
             check_tool_binary(&tool.binary)?;
-            let value = crate::speech_seed::teacher_fingerprint(&tool.model, &tool.binary)?;
+            let value = crate::number_dataset::teacher_fingerprint(&tool.model, &tool.binary)?;
             interrupted(stop)?;
             Ok::<_, String>(value)
         })

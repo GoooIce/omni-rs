@@ -1,6 +1,6 @@
 //! Offline text-only exploratory screening; it does not establish audio truth.
 
-use crate::{alimeeting_fs, alimeeting_textgrid, speech_number_evaluation::answer_number};
+use crate::{alimeeting_fs, alimeeting_textgrid, number_scoring::answer_number};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -229,16 +229,12 @@ fn tool_fingerprint() -> String {
             include_bytes!("alimeeting_textgrid.rs"),
         ),
         ("alimeeting_fs.rs", include_bytes!("alimeeting_fs.rs")),
-        (
-            "speech_number_evaluation.rs",
-            include_bytes!("speech_number_evaluation.rs"),
-        ),
+        ("number_scoring.rs", include_bytes!("number_scoring.rs")),
         (
             "alimeeting-screen.rs",
             include_bytes!("bin/alimeeting-screen.rs"),
         ),
-        ("Cargo.toml", include_bytes!("../Cargo.toml")),
-        ("Cargo.lock", include_bytes!("../../../Cargo.lock")),
+        ("crate-version", env!("CARGO_PKG_VERSION").as_bytes()),
     ];
     let mut hash = Sha256::new();
     hash.update(b"omni-rsi/alimeeting-screen-tool/v1\0");

@@ -1,7 +1,7 @@
 //! Private, exclusive, incrementally synchronized raw attempt observations.
 //! This journal is never a successful holdout report.
 
-use crate::number_v3_evaluation::TextEnd;
+use crate::number_scoring::TextEnd;
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Write, path::Path};
 

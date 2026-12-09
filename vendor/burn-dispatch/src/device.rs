@@ -479,11 +479,6 @@ impl DispatchDevice {
         self
     }
 
-    /// Returns the canonical Burn backend name for this device.
-    pub fn backend_name(&self) -> alloc::string::String {
-        <crate::Dispatch as burn_backend::Backend>::name(self)
-    }
-
     /// Returns a unique number per variant to encode into type_id.
     fn backend_id(&self) -> DispatchDeviceId {
         match self {

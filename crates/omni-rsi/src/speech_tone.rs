@@ -1,13 +1,28 @@
 //! Data and evaluation contracts for observable speech expression.
 
-use crate::speech_data::file_hash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::File,
+    io::Read,
     path::Path,
 };
 use unicode_normalization::UnicodeNormalization;
+
+pub fn file_hash(path: &Path) -> Result<String, String> {
+    let mut input = File::open(path).map_err(|error| error.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let n = input.read(&mut buffer).map_err(|error| error.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

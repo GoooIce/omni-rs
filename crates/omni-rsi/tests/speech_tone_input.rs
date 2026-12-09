@@ -1,6 +1,5 @@
 use omni_rsi::{
-    speech_data::file_hash,
-    speech_tone::{ToneDataset, ToneEvaluationPlan, ToneInput},
+    speech_tone::{ToneDataset, ToneEvaluationPlan, ToneInput, file_hash},
     speech_tone_input::{ToneInputLimits, prepare_development_inputs},
 };
 use serde_json::{Value, json};

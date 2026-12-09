@@ -5976,7 +5976,6 @@ dependencies = [
  "clap",
  "ctrlc",
  "hound",
- "image",
  "libc",
  "omni-lfm3",
  "omni-r2t2",

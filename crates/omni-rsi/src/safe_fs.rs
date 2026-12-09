@@ -3,12 +3,10 @@
 //! traversal, bounded single-link reads, no-clobber publication, and alias-safe
 //! selected-root resolution across `omni-rsi`.
 
-use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -82,10 +80,6 @@ impl AnchoredDir {
     #[cfg(test)]
     pub(crate) fn open_file(&self, name: &OsStr) -> Result<File, String> {
         open_child_os(&self.0, name, false)
-    }
-
-    pub(crate) fn same_dir(&self, other: &Self) -> Result<bool, String> {
-        same_directory(&self.0, &other.0)
     }
 }
 
@@ -194,19 +188,6 @@ pub(crate) fn open_relative_file(
 }
 
 #[cfg(unix)]
-pub(crate) fn same_directory(first: &File, second: &File) -> Result<bool, String> {
-    use std::os::unix::fs::MetadataExt;
-    let a = first.metadata().map_err(|e| e.to_string())?;
-    let b = second.metadata().map_err(|e| e.to_string())?;
-    Ok(a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn same_directory(_: &File, _: &File) -> Result<bool, String> {
-    Ok(false)
-}
-
-#[cfg(unix)]
 pub(crate) fn same_single_link_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     before.is_file()
@@ -276,111 +257,6 @@ pub(crate) fn read_single_link_child(
     Ok(bytes)
 }
 
-pub(crate) fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path).map_err(|e| e.to_string())?;
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limit {
-        return Err("invalid or oversized file".into());
-    }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let after = file.metadata().map_err(|e| e.to_string())?;
-    if bytes.len() as u64 != metadata.len()
-        || metadata.len() != after.len()
-        || metadata.modified().ok() != after.modified().ok()
-        || !after.is_file()
-    {
-        return Err("file changed while reading".into());
-    }
-    Ok(bytes)
-}
-
-pub(crate) fn hash_regular_file(
-    path: &Path,
-    limit: u64,
-    stop: &AtomicBool,
-) -> Result<String, String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path).map_err(|e| e.to_string())?;
-    let before = file.metadata().map_err(|e| e.to_string())?;
-    if !before.is_file() || before.len() == 0 || before.len() > limit {
-        return Err("invalid artifact".into());
-    }
-    let mut hash = Sha256::new();
-    let mut total = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        check_stop(stop)?;
-        let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if count == 0 {
-            break;
-        }
-        total = total
-            .checked_add(count as u64)
-            .ok_or("artifact size overflow")?;
-        if total > limit {
-            return Err("artifact exceeds limit".into());
-        }
-        hash.update(&buffer[..count]);
-    }
-    let after = file.metadata().map_err(|e| e.to_string())?;
-    if total != before.len()
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-    {
-        return Err("artifact changed while hashing".into());
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-pub(crate) fn write_noclobber(
-    path: &Path,
-    prefix: &str,
-    bytes: &[u8],
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    check_stop(stop)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::Builder::new()
-        .prefix(prefix)
-        .tempfile_in(parent)
-        .map_err(|e| e.to_string())?;
-    file.write_all(bytes)
-        .and_then(|_| file.as_file().sync_all())
-        .map_err(|e| e.to_string())?;
-    check_stop(stop)?;
-    file.persist_noclobber(path)
-        .map_err(|e| e.error.to_string())?;
-    File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| {
-            format!(
-                "file published at {} but directory durability is unconfirmed: {e}",
-                path.display()
-            )
-        })?;
-    Ok(())
-}
-
 /// The caller selects a root; aliases in its parent are trusted, while its last
 /// component and everything opened beneath it remain no-follow.
 pub(crate) fn resolve_selected_path(path: &Path, missing_final: bool) -> Result<PathBuf, String> {
@@ -412,176 +288,6 @@ pub(crate) fn resolve_selected_path(path: &Path, missing_final: bool) -> Result<
         Err(error) => return Err(error.to_string()),
     }
     Ok(resolved)
-}
-
-/// Validate that no component of a physical path is a symlink or non-directory interior.
-pub(crate) fn no_symlinks_on_path(path: &Path, missing_final: bool) -> Result<(), String> {
-    let components: Vec<_> = path.components().collect();
-    if components.is_empty() {
-        return Err("empty selected path".into());
-    }
-    let mut current = PathBuf::new();
-    for (index, component) in components.iter().enumerate() {
-        if matches!(component, Component::ParentDir) {
-            return Err("parent traversal is not allowed".into());
-        }
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink()
-                    || (index + 1 < components.len() && !metadata.is_dir())
-                {
-                    return Err("linked or non-directory path component".into());
-                }
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && missing_final
-                    && index + 1 == components.len() => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(())
-}
-
-/// A caller-selected path paired with its normalized physical identity.
-pub(crate) struct SelectedPath {
-    pub(crate) original: PathBuf,
-    pub(crate) resolved: PathBuf,
-    pub(crate) missing_final: bool,
-}
-
-fn normalize_selected_path(path: &Path, missing_final: bool) -> Result<PathBuf, String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err("selected path final component is a symlink".into())
-        }
-        Ok(_) => fs::canonicalize(path).map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && missing_final => {
-            let parent = path.parent().ok_or("selected path has no parent")?;
-            let name = path
-                .file_name()
-                .ok_or("selected path has no final component")?;
-            Ok(fs::canonicalize(parent)
-                .map_err(|error| error.to_string())?
-                .join(name))
-        }
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn resolve_below_selected_root(
-    path: &Path,
-    roots: &[&SelectedPath],
-    missing_final: bool,
-) -> Result<Option<PathBuf>, String> {
-    fn prepend(path: &Path, pending: &mut VecDeque<OsString>) -> Result<(), String> {
-        for component in path.components().rev() {
-            match component {
-                Component::Normal(name) => pending.push_front(name.to_os_string()),
-                Component::ParentDir => pending.push_front(OsString::from("..")),
-                Component::CurDir | Component::RootDir => {}
-                Component::Prefix(_) => return Err("unsupported selected path prefix".into()),
-            }
-        }
-        Ok(())
-    }
-
-    let mut current = if path.is_absolute() {
-        PathBuf::from(std::path::MAIN_SEPARATOR.to_string())
-    } else {
-        fs::canonicalize(".").map_err(|error| error.to_string())?
-    };
-    let mut pending = VecDeque::new();
-    prepend(path, &mut pending)?;
-    let mut links = 0;
-    loop {
-        if roots.iter().any(|root| current.starts_with(&root.resolved)) {
-            for part in pending {
-                current.push(part);
-            }
-            no_symlinks_on_path(&current, missing_final)?;
-            return Ok(Some(current));
-        }
-        let Some(part) = pending.pop_front() else {
-            return Ok(None);
-        };
-        if part == ".." {
-            current.pop();
-            continue;
-        }
-        let candidate = current.join(&part);
-        match fs::symlink_metadata(&candidate) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                if pending.is_empty() {
-                    return Err("selected path final component is a symlink".into());
-                }
-                links += 1;
-                if links > 40 {
-                    return Err("too many linked path components".into());
-                }
-                let target = fs::read_link(&candidate).map_err(|error| error.to_string())?;
-                if target.is_absolute() {
-                    current = PathBuf::from(std::path::MAIN_SEPARATOR.to_string());
-                }
-                prepend(&target, &mut pending)?;
-            }
-            Ok(metadata) => {
-                if !pending.is_empty() && !metadata.is_dir() {
-                    return Err("non-directory selected path component".into());
-                }
-                // Normalize case-insensitive spelling before the next boundary check.
-                current = fs::canonicalize(&candidate).map_err(|error| error.to_string())?;
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && missing_final
-                    && pending.is_empty() =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-}
-
-impl SelectedPath {
-    pub(crate) fn new(path: &Path, missing_final: bool, roots: &[&Self]) -> Result<Self, String> {
-        if path.as_os_str().is_empty() {
-            return Err("invalid selected path".into());
-        }
-        if path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-        {
-            return Err("parent traversal is not allowed".into());
-        }
-        let resolved = if !roots.is_empty()
-            && let Some(resolved) = resolve_below_selected_root(path, roots, missing_final)?
-        {
-            resolved
-        } else {
-            resolve_selected_path(path, missing_final)?
-        };
-        Ok(Self {
-            original: path.into(),
-            resolved: normalize_selected_path(&resolved, missing_final)?,
-            missing_final,
-        })
-    }
-}
-
-/// Ensure no later-selected root contains an earlier-selected path through a symlink.
-pub(crate) fn verify_reverse_containment(roots: &[&SelectedPath]) -> Result<(), String> {
-    for root in roots {
-        for candidate in roots {
-            let checked = SelectedPath::new(&candidate.original, candidate.missing_final, &[root])?;
-            if checked.resolved != candidate.resolved {
-                return Err("linked nested selected path".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -619,31 +325,5 @@ mod tests {
                 .unwrap(),
             b"hello"
         );
-    }
-
-    #[test]
-    fn selected_path_rejects_symlinks_inside_selected_root_even_through_ancestor_alias() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = fs::canonicalize(dir.path()).unwrap().join("parent");
-        let real = parent.join("real");
-        let inner = real.join("inner");
-        fs::create_dir_all(&inner).unwrap();
-        fs::create_dir_all(real.join("target")).unwrap();
-        symlink(real.join("target"), inner.join("linked")).unwrap();
-        let alias = fs::canonicalize(dir.path()).unwrap().join("alias");
-        symlink(&parent, &alias).unwrap();
-
-        // Final component symlink is rejected; ancestor alias is allowed.
-        assert!(SelectedPath::new(&alias, false, &[]).is_err());
-        let aliased_root = alias.join("real");
-        let root = SelectedPath::new(&aliased_root, false, &[]).unwrap();
-        assert_eq!(root.resolved, real);
-        // Entering the selected root through its ancestor alias must still reject symlinks inside it.
-        assert!(
-            SelectedPath::new(&aliased_root.join("inner/linked/file.json"), true, &[&root])
-                .is_err()
-        );
-        let ok = SelectedPath::new(&aliased_root.join("inner/file.json"), true, &[&root]).unwrap();
-        assert_eq!(ok.resolved, real.join("inner/file.json"));
     }
 }

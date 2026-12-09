@@ -130,13 +130,6 @@ def plan(root, profile, output):
                 raise ValueError("\n".join(failures))
             return steps
     if profile == "cpu":
-        audio = next(row for row in config["manifests"] if row["path"] == "crates/omni-rsi/Cargo.toml")
-        add("verify-audio-cpu-context", [
-            "cargo", "test", "--locked", "--manifest-path", audio["path"],
-            "--no-default-features", "--features", audio["cpu_features"],
-            "--target-dir", output_dir(audio["path"]), "--test", "audio_backend_fingerprint",
-            "prior_audio_checkpoints_without_patched_backend_identity_are_rejected", "--", "--exact",
-        ])
         for row in config["manifests"]:
             if "cpu_features" not in row:
                 continue
@@ -238,7 +231,7 @@ def run_steps(root, steps, output, profile, resume=None):
         for step in steps:
             row = dict(step, status="running", log=str(output / (step["id"] + ".log")))
             # Cargo's actual parent and home must be revalidated on every run.
-            live_checks = {"target-layout", "build-policy", "local-hooks", "verify-audio-cpu-context"}
+            live_checks = {"target-layout", "build-policy", "local-hooks"}
             old = None if step["id"] in live_checks else reusable.get(step["id"])
             if old and old["command"] == step["command"] and Path(old["log"]).is_file() and \
                     old.get("stdout") == step.get("stdout") and \

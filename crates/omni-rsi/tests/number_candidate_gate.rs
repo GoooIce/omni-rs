@@ -7,7 +7,7 @@ use omni_rsi::{
         evaluation_code_sha256, evaluation_code_source_names, fingerprint_candidate,
         preregister_candidate, recheck_candidate_report, verify_candidate_registration,
     },
-    number_v3_evaluation::TextEnd,
+    number_scoring::TextEnd,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

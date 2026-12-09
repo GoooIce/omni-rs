@@ -27,7 +27,7 @@
     },
     {
       "path": "crates/omni-rsi/Cargo.toml",
-      "cpu_features": "native,cpu,training",
+      "cpu_features": "native,cpu",
       "target": "target",
       "metal": true
     },
@@ -117,9 +117,7 @@
   },
   "target_variants": [],
   "dependency_policy": {
-    "training_manifests": [
-      "crates/omni-rsi/Cargo.toml"
-    ],
+    "training_manifests": [],
     "aligned_versions": {
       "serde_json": "1.0.157"
     },

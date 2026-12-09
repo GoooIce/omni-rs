@@ -1,6 +1,6 @@
 //! A bounded, separately scored Chinese text regression. This is not eligibility evidence.
 
-use crate::number_v3_evaluation::{DecodedText, TextEnd};
+use crate::number_scoring::{DecodedText, TextEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};

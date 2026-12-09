@@ -1,9 +1,6 @@
-use omni_rsi::{
-    speech_data::file_hash,
-    speech_tone::{
-        PredictionOutcome, ToneDataset, ToneEvaluationPlan, ToneInput, TonePairKind,
-        TonePrediction, ToneReport,
-    },
+use omni_rsi::speech_tone::{
+    PredictionOutcome, ToneDataset, ToneEvaluationPlan, ToneInput, TonePairKind, TonePrediction,
+    ToneReport, file_hash,
 };
 use serde_json::{Value, json};
 use std::path::Path;

@@ -10,7 +10,7 @@ Changed files:
 - `src/lib.rs`: export `backends::{ane, Ane}` and `devices::{AneDevice, AneOptions, AneRuntime,
   AneStats, FallbackPolicy, ProgramCachePolicy}` selecting `Ane<Cube>` on Apple Silicon Metal
   builds and `Ane<Flex>` on CPU-only `ane`+`flex` builds.
-- `src/device.rs`: add `DispatchDevice::Ane(AneDevice)`, `DispatchDeviceId::Ane = 12`, and `DispatchDevice::backend_name(&self)` exposing `<Dispatch as Backend>::name(self)`.
+- `src/device.rs`: add `DispatchDevice::Ane(AneDevice)` and `DispatchDeviceId::Ane = 12`.
 - `src/backend.rs`: add `DispatchGraph::Ane`, `device_count`, `enumerate`, and `Autodiff` match arms.
 - `src/tensor.rs`: add `DispatchTensorKind::Ane` and `impl_dispatch_conversion!(Ane, feature = "ane")`.
 - `src/ops/module.rs`: forward `ModuleOps::linear` through `#[backend_dispatch]` to `B::linear` (replacing upstream's commented-out `TODO: linear ops` stub) so `Ane`, `Cube`, `Flex`, and `Autodiff` receive native `linear` ops instead of pre-decomposed `reshape + matmul + reshape`.
