@@ -13,7 +13,7 @@ use std::{
 fn model_device() -> burn::tensor::Device {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        burn::tensor::Device::metal(Default::default())
+        omni_r2t2::metal_device()
     }
     #[cfg(all(feature = "wgpu", not(all(feature = "metal", target_os = "macos"))))]
     {

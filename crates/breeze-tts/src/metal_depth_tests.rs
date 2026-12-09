@@ -4,7 +4,7 @@ use burn::tensor::{Device, FloatDType, TensorData};
 fn metal_device() -> Device {
     #[cfg(feature = "metal")]
     {
-        Device::metal(Default::default())
+        omni_r2t2::metal_device()
     }
     #[cfg(not(feature = "metal"))]
     {

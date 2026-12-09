@@ -92,7 +92,6 @@
       "serde_json": "1.0.157"
     },
     "vendored_paths": {
-      "cubecl-cpp": "vendor/cubecl-cpp",
       "cubecl-environment": "vendor/cubecl-environment",
       "cubecl-runtime": "vendor/cubecl-runtime",
       "cubecl-wgpu": "vendor/cubecl-wgpu"

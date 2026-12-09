@@ -3,8 +3,9 @@
 //! Kernel owners validate their shapes and implement a raw kernel. This module
 //! owns backend checks, device access, and Fusion registration.
 //! No tensor is copied to CPU or synchronously read to cross this seam.
+use burn::tensor::Device;
 #[cfg(feature = "wgpu")]
-use burn::tensor::{DType, Device, DispatchTensor, ExecutionError, Shape};
+use burn::tensor::{DType, DispatchTensor, ExecutionError, Shape};
 #[cfg(feature = "wgpu")]
 use burn_cubecl::{CubeBackend, CubeDevice, fusion::FusionCubeRuntime, tensor::CubeTensor};
 #[cfg(feature = "wgpu")]
@@ -21,16 +22,28 @@ use cubecl::wgpu::WgpuDevice;
 #[cfg(feature = "wgpu")]
 use std::fmt;
 
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+mod apple;
 mod int8_host;
 pub mod int8_matmul;
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-mod int8_tensorops;
 pub mod paged;
+
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+pub use apple::{MslKernelSource, launch_msl};
 
 #[cfg(feature = "wgpu")]
 pub type Raw = CubeBackend;
 #[cfg(feature = "wgpu")]
 pub type RawTensor = CubeTensor;
+
+/// Return the default Metal GPU device.
+///
+/// All workspace binaries, examples, and tests construct their default Metal
+/// device through this single factory (or `omni_r2t2::metal_device`).
+#[cfg(feature = "metal")]
+pub fn metal_device() -> Device {
+    Device::metal(Default::default())
+}
 
 /// Return the actual GPU device for supported Cube(Wgpu) backends (Metal / WGPU).
 #[cfg(feature = "wgpu")]
@@ -39,6 +52,69 @@ pub fn device(device: &Device) -> Option<&WgpuDevice> {
         DispatchDevice::Cube(CubeDevice::Wgpu(device)) => Some(device),
         _ => None,
     }
+}
+
+/// Whether `device` runs on wgpu's native MSL backend and supports Apple10 (M5+ TensorOps).
+#[cfg(feature = "wgpu")]
+pub fn apple10_wgpu(device: &WgpuDevice) -> bool {
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    {
+        apple::apple10(device)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+/// Whether `device` is an Apple10+ Metal GPU capable of running Metal 4 MPP TensorOps.
+pub fn apple10_supported(device: &Device) -> bool {
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    {
+        crate::device(device).is_some_and(apple::apple10)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+/// Allocate an uninitialized contiguous GPU tensor on `like`'s client and device.
+#[cfg(feature = "wgpu")]
+pub fn empty_tensor(like: &RawTensor, shape: Shape, dtype: DType) -> RawTensor {
+    let bytes = shape.iter().product::<usize>() * dtype.size();
+    RawTensor::new_contiguous(
+        like.client.clone(),
+        like.device.clone(),
+        shape,
+        like.client.empty(bytes),
+        dtype,
+    )
+}
+
+/// Materialize a contiguous tensor only if `x` is not already contiguous.
+#[cfg(feature = "wgpu")]
+pub fn into_contiguous(x: RawTensor) -> RawTensor {
+    burn_cubecl::kernel::into_contiguous(x)
+}
+
+/// Force a fresh contiguous F16 GPU buffer copy (even for dense slices with an unaligned byte offset).
+#[cfg(feature = "wgpu")]
+pub fn copy_contiguous_f16(x: RawTensor) -> RawTensor {
+    let storage = cubecl::std::tensor::into_contiguous(
+        &x.client,
+        x.clone().binding(),
+        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16),
+    );
+    CubeTensor::new(
+        x.client,
+        storage.handle,
+        *storage.metadata,
+        x.device,
+        x.dtype,
+    )
 }
 
 #[cfg(feature = "wgpu")]

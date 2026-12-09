@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 pub(super) fn device() -> burn::tensor::Device {
     #[cfg(feature = "metal")]
     {
-        burn::tensor::Device::metal(Default::default())
+        omni_r2t2::metal_device()
     }
     #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
     {

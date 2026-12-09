@@ -2,7 +2,7 @@
 use omni_hy_mt::{Model, Options, Precision, Request, Translator};
 use std::sync::atomic::AtomicBool;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = burn::tensor::Device::metal(Default::default());
+    let device = omni_r2t2::metal_device();
     let cancel = AtomicBool::new(false);
     let path = std::env::args().nth(1).unwrap_or("models/Hy-MT2-7B".into());
     let model = Model::from_directory(path, Precision::F16, &device, &cancel, |_, _| {})?;

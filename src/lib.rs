@@ -20,5 +20,7 @@ pub mod weights;
 pub use config::{ModelConfig, Precision, StreamConfig, TextPostprocess};
 pub use error::{Error, Result};
 pub use model::Model;
+#[cfg(feature = "metal")]
+pub use omni_kernel::metal_device;
 pub use runner::{RunStatistics, Transcription, TranscriptionEvent};
 pub use stream::{Session, StreamEvent};

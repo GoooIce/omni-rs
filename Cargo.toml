@@ -72,7 +72,6 @@ burn = { version = "=0.22.1", default-features = false, features = ["std", "flex
 pollster = "0.4"
 
 [patch.crates-io]
-cubecl-cpp = { path = "vendor/cubecl-cpp" }
 cubecl-environment = { path = "vendor/cubecl-environment" }
 cubecl-runtime = { path = "vendor/cubecl-runtime" }
 cubecl-wgpu = { path = "vendor/cubecl-wgpu" }

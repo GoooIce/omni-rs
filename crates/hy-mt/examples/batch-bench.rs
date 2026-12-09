@@ -20,7 +20,7 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     #[cfg(feature = "metal")]
-    let device = burn::tensor::Device::metal(Default::default());
+    let device = omni_r2t2::metal_device();
     #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
     let device = burn::tensor::Device::wgpu(Default::default());
     #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]

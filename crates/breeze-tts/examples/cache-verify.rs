@@ -1,7 +1,7 @@
 //! Fixed-token model comparison; attention rounding cannot change later inputs.
 use omni_breeze_tts::{Model, Precision};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = burn::tensor::Device::metal(Default::default());
+    let device = omni_r2t2::metal_device();
     let model = Model::load(
         std::path::Path::new("models/Breeze-TTS-2"),
         Precision::F16,

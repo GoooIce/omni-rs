@@ -9,7 +9,7 @@ use std::{
 };
 fn default_device() -> burn::tensor::Device {
     #[cfg(feature = "metal")]
-    return burn::tensor::Device::metal(Default::default());
+    return omni_r2t2::metal_device();
     #[cfg(all(not(feature = "metal"), feature = "wgpu"))]
     return burn::tensor::Device::wgpu(Default::default());
     #[cfg(all(not(any(feature = "metal", feature = "wgpu")), feature = "cpu"))]

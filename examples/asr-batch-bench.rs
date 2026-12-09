@@ -14,7 +14,7 @@ use std::{
     time::Instant,
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = burn::tensor::Device::metal(Default::default());
+    let device = omni_r2t2::metal_device();
     let model = Arc::new(Model::from_directory(
         std::path::Path::new("models/Confucius4-R2T2"),
         Precision::F16,

@@ -303,7 +303,7 @@ mod tests {
     #[test]
     #[cfg(feature = "metal")]
     fn metal_linear_rotates_then_matches_dequantized_weights() {
-        let device = Device::metal(Default::default());
+        let device = omni_r2t2::metal_device();
         let hadamard = hadamard_tensor(&device);
         let input = GROUP;
         let output = 2;

@@ -10,7 +10,7 @@ fn main() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
-    use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData, f16, module};
+    use burn::tensor::{Bool, FloatDType, Tensor, TensorData, f16, module};
     use std::time::Instant;
     // A shader/worker panic must fail the benchmark immediately; otherwise an
     // allocator can expose a previous output and produce a false parity pass.
@@ -19,7 +19,7 @@ fn main() {
         panic_hook(info);
         std::process::exit(1);
     }));
-    let device = Device::metal(Default::default());
+    let device = omni_r2t2::metal_device();
     fn sample(i: usize, salt: u32) -> f32 {
         let mut x = (i as u32).wrapping_add(salt);
         x = (x ^ (x >> 16)).wrapping_mul(0x7feb352d);

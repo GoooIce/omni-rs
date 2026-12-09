@@ -145,7 +145,7 @@ fn main() -> AnyResult<()> {
         DeviceKind::Metal => {
             #[cfg(all(target_os = "macos", feature = "metal"))]
             {
-                let device = Device::metal(Default::default());
+                let device = omni_r2t2::metal_device();
                 run(&args.command, precision, &device)
             }
             #[cfg(not(all(target_os = "macos", feature = "metal")))]

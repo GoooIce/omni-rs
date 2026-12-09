@@ -521,7 +521,7 @@ fn main() -> Result<()> {
         .map_err(|e| Error::Config(e.to_string()))?;
     match args.backend.as_str() {
         #[cfg(feature = "metal")]
-        "metal" => run(args, Device::metal(Default::default()), cancel),
+        "metal" => run(args, omni_r2t2::metal_device(), cancel),
         #[cfg(any(feature = "wgpu", feature = "metal"))]
         "wgpu" => run(args, Device::wgpu(Default::default()), cancel),
         #[cfg(feature = "cpu")]

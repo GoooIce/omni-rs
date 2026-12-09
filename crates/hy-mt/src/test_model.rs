@@ -91,5 +91,5 @@ pub(crate) fn model(device: &Device, precision: Precision) -> Model {
 }
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn metal_device() -> Device {
-    Device::metal(Default::default())
+    omni_r2t2::metal_device()
 }

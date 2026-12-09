@@ -2,7 +2,7 @@
 //!
 //! All desktop engines share one unified runtime device ([`device`] / [`gpu_device`]),
 //! default precision, and display labels from one place:
-//! - Metal (`Device::metal`) on macOS `metal` builds;
+//! - Metal (`omni_r2t2::metal_device`) on macOS `metal` builds;
 //! - WGPU (`Device::wgpu`) on portable `wgpu` builds;
 //! - Flex (`Device::flex`) on `cpu` builds, per ADR-0012.
 
@@ -22,7 +22,7 @@ mod wgpu_common {
     pub fn gpu_device() -> Device {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
-            Device::metal(Default::default())
+            omni_r2t2::metal_device()
         }
         #[cfg(not(all(feature = "metal", target_os = "macos")))]
         {

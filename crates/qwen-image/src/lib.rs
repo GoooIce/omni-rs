@@ -4,8 +4,6 @@ mod convrot;
 pub mod dimensions;
 pub mod dit;
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-mod flash_attention;
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 mod metal_attention;
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 mod metal_tensorops;

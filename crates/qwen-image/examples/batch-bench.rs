@@ -27,7 +27,7 @@ fn compare(actual: &GeneratedImage, expected: &GeneratedImage) -> (f64, f64) {
     (mae, rms)
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = burn::tensor::Device::metal(Default::default());
+    let device = omni_r2t2::metal_device();
     let model = Model::load(
         std::path::Path::new("models/Qwen-Image-2.1-Turbo"),
         Precision::F16,

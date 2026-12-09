@@ -17,7 +17,7 @@ fn gemv_kernel(
     let lane = UNIT_POS % PLANE_DIM;
     let row = (CUBE_POS_X * 4 + UNIT_POS / PLANE_DIM) as usize;
     let batch = CUBE_POS_Y as usize;
-    let mut sum = 0.0f32;
+    let mut sum = 0.0;
     if row < n {
         for i in 0..k / 32 {
             let col = i * 32 + lane as usize;
@@ -127,7 +127,7 @@ fn rms_kernel(
 ) {
     let lane = UNIT_POS as usize;
     let row = CUBE_POS_X as usize;
-    let mut sum = 0.0f32;
+    let mut sum = 0.0;
     for i in 0..k / 32 {
         let value = f32::cast_from(x[row * k + i * 32 + lane]);
         sum += value * value;

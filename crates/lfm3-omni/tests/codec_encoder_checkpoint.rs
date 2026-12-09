@@ -35,5 +35,5 @@ fn cpu_codec_encoder_matches_official_checkpoint() {
 #[test]
 #[ignore = "requires a local official LFM3 checkpoint and an idle Metal device"]
 fn metal_codec_encoder_matches_official_checkpoint() {
-    real_codec_encoder_matches(&Device::metal(Default::default()));
+    real_codec_encoder_matches(&omni_r2t2::metal_device());
 }

@@ -2,8 +2,8 @@
 //!
 //! Activations are quantized per row. Weights stay packed as four little-endian
 //! int8 codes per `i32`. The dot product accumulates in `i32`, then each output
-//! is scaled in `f32`. On Apple10 the CubeCL kernel lowers to a 64×64 int8
-//! `matmul2d`, the measured faster path. Other devices, and
+//! is scaled in `f32`. On Apple10 the precompiled Metal 4 MSL kernel runs a
+//! 64×64 int8 `matmul2d`, the measured faster path. Other devices, and
 //! `OMNI_CONVROT_TENSOROPS=0`, keep the scalar CubeCL kernel. Weights stay
 //! packed and are not expanded to FP16.
 #[cfg(feature = "wgpu")]
@@ -59,7 +59,7 @@ mod gpu {
         let width = count * 4;
         let stride0 = x.stride(0);
         let stride1 = x.stride(1);
-        let mut peak = 0.0f32;
+        let mut peak = 0.0;
         let steps = (width + 255usize) / 256usize;
         let word_steps = (count + 255usize) / 256usize;
         for step in 0..steps {
@@ -75,14 +75,14 @@ mod gpu {
         peaks[tx] = peak;
         sync_cube();
         if tx == 0usize {
-            let mut maxp = 0.0f32;
+            let mut maxp = 0.0;
             for i in 0..256usize {
                 let value = peaks[i];
                 if value > maxp {
                     maxp = value;
                 }
             }
-            let floor = f32::new(1.0e-30_f32);
+            let floor = 1.0e-30;
             let row_scale = if maxp / 127.0 > floor {
                 maxp / 127.0
             } else {
@@ -127,8 +127,9 @@ mod gpu {
         let magnitude = if value >= 0.0 { value } else { -value };
         let rounded = f32::floor(magnitude + 0.5);
         let signed = if value >= 0.0 { rounded } else { -rounded };
-        let hi = f32::new(127.0_f32);
-        let lo = f32::new(-128.0_f32);
+        let hi = 127.0;
+        let mut lo = 0.0;
+        lo -= 128.0;
         let clamped = if signed > hi {
             hi
         } else if signed < lo {
@@ -180,97 +181,27 @@ mod gpu {
         out[index] = f32::cast_from(centered) * row_scale * w_scale[column];
     }
 
-    /// 64×64 device-tensor int8 `matmul2d` lowered through Metal MPP inline MSL.
-    #[cube]
-    #[allow(unused_variables)]
-    fn mma_i8_64(
-        x: &Tensor<i32>,
-        w: &Tensor<i32>,
-        y: &mut Tensor<i32>,
-        tile_x: u32,
-        tile_y: u32,
-        #[comptime] rows: u32,
-        #[comptime] cols: u32,
-        #[comptime] inner: u32,
-    ) {
-        intrinsic!(|scope| {
-            use cubecl::frontend::{BuildAsmExpand, InputKind, RegSpec};
-            let asm = format!(
-                "{{
-auto a = tensor(reinterpret_cast<device int8_t*>(const_cast<device int*>({{0}})), dextents<int, 2>{{{inner}, {rows}}}, array<int, 2>{{1, {inner}}});
-auto b = tensor(reinterpret_cast<device int8_t*>(const_cast<device int*>({{1}})), dextents<int, 2>{{{inner}, {cols}}}, array<int, 2>{{1, {inner}}});
-auto d = tensor({{2}}, dextents<int, 2>{{{cols}, {rows}}}, array<int, 2>{{1, {cols}}});
-auto ta = a.slice(0, int({{4}}) * 64);
-auto tb = b.slice(0, int({{3}}) * 64);
-auto td = d.slice(int({{3}}) * 64, int({{4}}) * 64);
-constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(64, 64, int(dynamic_extent), false, true, false);
-mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
-auto accum = op.get_destination_cooperative_tensor<decltype(ta), decltype(tb), int>();
-op.run(ta, tb, accum);
-accum.store(td);
-threadgroup_barrier(mem_flags::mem_device);
-}}"
-            );
-            let x_ptr = unsafe {
-                x.__expand_as_slice_method(scope)
-                    .__expand_as_ptr_unchecked_method(scope)
-            };
-            let w_ptr = unsafe {
-                w.__expand_as_slice_method(scope)
-                    .__expand_as_ptr_unchecked_method(scope)
-            };
-            let y_ptr = unsafe {
-                y.__expand_as_mut_slice_method(scope)
-                    .__expand_as_mut_ptr_unchecked_method(scope)
-            };
-            BuildAsmExpand::new(asm)
-                .push_input(scope, x_ptr, InputKind::MemIn, RegSpec::Inferred)
-                .push_input(scope, w_ptr, InputKind::MemIn, RegSpec::Inferred)
-                .push_input(scope, y_ptr, InputKind::MemOut, RegSpec::Inferred)
-                .push_input(scope, tile_x, InputKind::In, RegSpec::Inferred)
-                .push_input(scope, tile_y, InputKind::In, RegSpec::Inferred)
-                .register(scope);
-        });
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+    struct Int8Tile64 {
+        rows: u32,
+        cols: u32,
+        inner: u32,
     }
 
-    #[cube(launch_unchecked)]
-    fn int8_dot_tile64(
-        x_packed: &Tensor<i32>,
-        w_packed: &Tensor<i32>,
-        acc: &mut Tensor<i32>,
-        x_scale: &Tensor<f32>,
-        x_sum: &Tensor<i32>,
-        w_scale: &Tensor<f32>,
-        w_zero: &Tensor<i32>,
-        out: &mut Tensor<f32>,
-        #[comptime] rows: u32,
-        #[comptime] cols: u32,
-        #[comptime] inner: u32,
-    ) {
-        mma_i8_64(
-            x_packed, w_packed, acc, CUBE_POS_X, CUBE_POS_Y, rows, cols, inner,
-        );
-        let rows = rows as usize;
-        let cols = cols as usize;
-        let tile_row = (CUBE_POS_Y as usize) * 64usize;
-        let tile_col = (CUBE_POS_X as usize) * 64usize;
-        let local = UNIT_POS_X as usize;
-        for step in 0..32usize {
-            let offset = local + step * 128usize;
-            let row = tile_row + offset / 64usize;
-            let col = tile_col + offset % 64usize;
-            if row < rows && col < cols {
-                store(
-                    out,
-                    row,
-                    col,
-                    acc[row * cols + col],
-                    x_sum[row],
-                    x_scale[row],
-                    w_scale,
-                    w_zero,
-                );
-            }
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    impl crate::MslKernelSource for Int8Tile64 {
+        const ENTRYPOINT: &'static str = "omni_int8_tile64";
+        const CUBE_DIM: [u32; 3] = [128, 1, 1];
+
+        fn msl_source(&self) -> String {
+            format!(
+                "#define ROWS {}\n#define COLS {}\n#define INNER {}\n{}",
+                self.rows,
+                self.cols,
+                self.inner,
+                include_str!("int8_tile64.metal")
+            )
         }
     }
 
@@ -417,17 +348,6 @@ threadgroup_barrier(mem_flags::mem_device);
         }
     }
 
-    fn empty_tensor(like: &RawTensor, shape: Shape, dtype: DType) -> RawTensor {
-        let bytes = shape.iter().product::<usize>() * dtype.size();
-        RawTensor::new_contiguous(
-            like.client.clone(),
-            like.device.clone(),
-            shape,
-            like.client.empty(bytes),
-            dtype,
-        )
-    }
-
     fn launch(
         x: RawTensor,
         w_packed: RawTensor,
@@ -437,7 +357,7 @@ threadgroup_barrier(mem_flags::mem_device);
         let tile64 = {
             #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
             {
-                crate::int8_tensorops::enabled(&x)
+                crate::apple::int8_tensorops_enabled(&x)
             }
             #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
             {
@@ -450,14 +370,15 @@ threadgroup_barrier(mem_flags::mem_device);
         let columns = w_scale.shape()[0];
         let words = width / 4;
         let client = x.client.clone();
-        let x_packed = empty_tensor(&x, Shape::new([rows * words]), DType::I32);
-        let x_scale = empty_tensor(&x, Shape::new([rows]), DType::F32);
-        let x_sum = empty_tensor(&x, Shape::new([rows]), DType::I32);
-        let out = empty_tensor(&x, Shape::new([rows, columns]), DType::F32);
-        let w_packed = burn_cubecl::kernel::into_contiguous(w_packed);
-        let w_scale = burn_cubecl::kernel::into_contiguous(w_scale);
-        let w_zero = burn_cubecl::kernel::into_contiguous(w_zero);
+        let x_packed = crate::empty_tensor(&x, Shape::new([rows * words]), DType::I32);
+        let x_scale = crate::empty_tensor(&x, Shape::new([rows]), DType::F32);
+        let x_sum = crate::empty_tensor(&x, Shape::new([rows]), DType::I32);
+        let out = crate::empty_tensor(&x, Shape::new([rows, columns]), DType::F32);
+        let w_packed = crate::into_contiguous(w_packed);
+        let w_scale = crate::into_contiguous(w_scale);
+        let w_zero = crate::into_contiguous(w_zero);
         unsafe {
+            #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
             if tile64 {
                 quantize_rows::launch_unchecked(
                     &client,
@@ -470,25 +391,23 @@ threadgroup_barrier(mem_flags::mem_device);
                     words as u32,
                     true,
                 );
-                let acc = empty_tensor(&out, Shape::new([rows * columns]), DType::I32);
-                int8_dot_tile64::launch_unchecked(
-                    &client,
-                    CubeCount::Static((columns as u32).div_ceil(64), (rows as u32).div_ceil(64), 1),
-                    CubeDim::new_1d(128),
-                    x_packed.into_tensor_arg(),
-                    w_packed.into_tensor_arg(),
-                    acc.into_tensor_arg(),
-                    x_scale.into_tensor_arg(),
-                    x_sum.into_tensor_arg(),
-                    w_scale.into_tensor_arg(),
-                    w_zero.into_tensor_arg(),
-                    out.clone().into_tensor_arg(),
-                    rows as u32,
-                    columns as u32,
-                    width as u32,
+                crate::launch_msl(
+                    &out,
+                    Int8Tile64 {
+                        rows: rows as u32,
+                        cols: columns as u32,
+                        inner: width as u32,
+                    },
+                    [(columns as u32).div_ceil(64), (rows as u32).div_ceil(64), 1],
+                    &[
+                        &x_packed, &w_packed, &x_scale, &x_sum, &w_scale, &w_zero, &out,
+                    ],
+                    &[],
                 );
                 return out;
             }
+            #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
+            let _ = tile64;
             quantize_rows::launch_unchecked(
                 &client,
                 CubeCount::Static(rows as u32, 1, 1),
@@ -857,7 +776,7 @@ mod tests {
         unsafe { std::env::remove_var("OMNI_CONVROT_TENSOROPS") };
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
         assert!(
-            crate::int8_tensorops::matmul2d_lowered(&wgpu),
+            crate::apple::int8_matmul2d_enabled(&wgpu),
             "64×64 matmul2d lowering is off"
         );
         #[cfg(all(
@@ -870,5 +789,19 @@ mod tests {
         let got = run_gemm(&device, x, 64, 64, &weights, scale, zero);
         assert_close(&got, &expected);
         assert!((got[0] + 1.0 - expected[0]).abs() >= 1.0e-3);
+
+        // Partial tile on rows, cols, and non-64 inner width.
+        let (rows, cols, width) = (65, 67, 68);
+        let x: Vec<f32> = (0..rows * width)
+            .map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) * 0.25)
+            .collect();
+        let weights: Vec<i8> = (0..cols * width)
+            .map(|i| (((i * 17 + 5) % 31) as i32 - 15) as i8)
+            .collect();
+        let scale: Vec<f32> = (0..cols).map(|c| 0.05 + (c % 5) as f32 * 0.03).collect();
+        let zero: Vec<i32> = (0..cols).map(|c| (c % 7) as i32 - 3).collect();
+        let expected = crate::int8_host::gemm(&x, rows, width, &weights, &scale, &zero);
+        let got = run_gemm(&device, x, rows, width, &weights, scale, zero);
+        assert_close(&got, &expected);
     }
 }

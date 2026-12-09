@@ -186,7 +186,7 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         BackendChoice::Metal => {
             #[cfg(feature = "metal")]
             {
-                Device::metal(Default::default())
+                omni_r2t2::metal_device()
             }
             #[cfg(not(feature = "metal"))]
             {

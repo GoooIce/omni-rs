@@ -356,7 +356,7 @@ fn fp16_ranges_name_the_existing_model_headroom() {
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(super) fn metal_device() -> Device {
-    Device::metal(Default::default())
+    crate::metal_device()
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

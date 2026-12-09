@@ -166,7 +166,7 @@ fn main() -> AnyResult<()> {
     };
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        let device = Device::metal(Default::default());
+        let device = omni_r2t2::metal_device();
         verify(Path::new(&directory), &device, precision)
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]

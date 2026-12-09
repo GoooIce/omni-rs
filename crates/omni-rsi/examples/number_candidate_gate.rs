@@ -25,7 +25,7 @@ compile_error!("select the cpu or metal feature");
 fn eval_device() -> Device {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        Device::metal(Default::default())
+        omni_r2t2::metal_device()
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {

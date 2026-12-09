@@ -21,7 +21,7 @@ fn rms_norm_plane1_f16(
 ) {
     let lane = UNIT_POS as usize;
     let row = CUBE_POS_X as usize;
-    let mut sum = 0.0f32;
+    let mut sum = 0.0;
     for i in 0..k / 32 {
         let col = i * 32 + lane;
         let value = f32::cast_from(x[row * k + col]);
@@ -49,7 +49,7 @@ fn rms_norm_plane4_f16(
     let lane = (UNIT_POS % PLANE_DIM) as usize;
     let plane_id = (UNIT_POS / PLANE_DIM) as usize;
     let row = CUBE_POS_X as usize;
-    let mut sum = 0.0f32;
+    let mut sum = 0.0;
     for i in 0..k / 128 {
         let col = i * 128 + tid;
         let value = f32::cast_from(x[row * k + col]);
@@ -82,7 +82,7 @@ fn rms_norm_plane4_f16_to_f32(
     let lane = (UNIT_POS % PLANE_DIM) as usize;
     let plane_id = (UNIT_POS / PLANE_DIM) as usize;
     let row = CUBE_POS_X as usize;
-    let mut sum = 0.0f32;
+    let mut sum = 0.0;
     for i in 0..k / 128 {
         let col = i * 128 + tid;
         let value = f32::cast_from(x[row * k + col]);
@@ -258,10 +258,10 @@ fn gemv_f16_x4_kernel(
     let lane = (UNIT_POS % PLANE_DIM) as usize;
     let row = (CUBE_POS_X * 4 + UNIT_POS / PLANE_DIM) as usize;
     let batch = CUBE_POS_Y as usize;
-    let mut sum0 = 0.0f32;
-    let mut sum1 = 0.0f32;
-    let mut sum2 = 0.0f32;
-    let mut sum3 = 0.0f32;
+    let mut sum0 = 0.0;
+    let mut sum1 = 0.0;
+    let mut sum2 = 0.0;
+    let mut sum3 = 0.0;
     if row < n {
         let x_base = batch * k;
         let w_base = row * k;
@@ -290,7 +290,7 @@ fn gemv_f16_x1_kernel(
     let lane = (UNIT_POS % PLANE_DIM) as usize;
     let row = (CUBE_POS_X * 4 + UNIT_POS / PLANE_DIM) as usize;
     let batch = CUBE_POS_Y as usize;
-    let mut sum = 0.0f32;
+    let mut sum = 0.0;
     if row < n {
         let x_base = batch * k;
         let w_base = row * k;
@@ -607,7 +607,7 @@ fn short_conv_decode_f16_kernel(
 
         let s_base = ch * ctx;
         let w_base = ch * kernel;
-        let mut acc = 0.0f32;
+        let mut acc = 0.0;
         #[unroll]
         for k in 0..ctx {
             let s = state[s_base + k];

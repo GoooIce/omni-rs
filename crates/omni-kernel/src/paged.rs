@@ -87,12 +87,12 @@ mod gpu {
             acc[j] = 0.0;
         }
         let mut maximum = f32::new(f32::MIN);
-        let mut denominator = 0.0f32;
+        let mut denominator = 0.0;
         let end = usize::min(position + 1, (part + 1) * PARTITION_SIZE);
         for t in part * PARTITION_SIZE..end {
             let physical = table[table_start + t / PAGE_SIZE] as usize;
             let base = ((physical * 2 * PAGE_SIZE + t % PAGE_SIZE) * kv_heads + kv_head) * dim;
-            let mut dot = 0.0f32;
+            let mut dot = 0.0;
             #[unroll]
             for j in 0..columns {
                 let d = lane + j * 32;
@@ -144,7 +144,7 @@ mod gpu {
         for p in 0..parts {
             maximum = f32::max(maximum, partial[base + p * (dim + 2) + dim]);
         }
-        let mut denominator = 0.0f32;
+        let mut denominator = 0.0;
         let columns = comptime!(dim.div_ceil(32));
         let mut acc = Array::<f32>::new(columns);
         #[unroll]

@@ -1,11 +1,11 @@
 # Attention implementation references
 
-`src/flash_attention.rs` implements tiled attention and online softmax in
-Rust/CubeCL. The M5 cooperative-tensor lane mapping and register tiling were
-translated with reference to Apple MLX commit
-`388f227f466ef600243bcfce64181ad0d675c476`, particularly `steel/attn/nax.h`
-and `steel/attn/kernels/steel_attention_nax.h`. No MLX library, runtime, or
-shader source is linked or compiled by the image crate.
+`src/flash_attention.metal` implements tiled attention and online softmax in
+precompiled Metal 4 MSL (`mpp::tensor_ops::matmul2d`). The M5 cooperative-tensor
+lane mapping and register tiling were translated with reference to Apple MLX
+commit `388f227f466ef600243bcfce64181ad0d675c476`, particularly
+`steel/attn/nax.h` and `steel/attn/kernels/steel_attention_nax.h`. No MLX
+library, runtime, or shader source is linked or compiled by the image crate.
 
 The associated MIT license is retained below. CubeCL's compiler sources are
 separately vendored under their original MIT / Apache-2.0 licenses.

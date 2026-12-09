@@ -1,5 +1,5 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use burn::tensor::{Device, FloatDType, Tensor, TensorData, module};
+use burn::tensor::{FloatDType, Tensor, TensorData, module};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::time::Instant;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -15,7 +15,7 @@ fn main() {
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
-    let device = Device::metal(Default::default());
+    let device = omni_r2t2::metal_device();
     for (m, n, k) in [
         (256, 4096, 4096),
         (257, 4096, 4096),
