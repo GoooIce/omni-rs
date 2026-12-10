@@ -298,9 +298,11 @@ done
 官方 `prompt_rewrite/` 流程（Qwen3.5-VL 9B 微调的 PE-T2I / PE-I2I enhancer）已按上游
 commit `ab96caa` 移植到 `crates/qwen-image/src/rewrite/`：系统提示词资产逐字节内嵌、
 任务 profile 与采样默认值、消息构造（edit 图片 `<image1>`… 按序在前）、严格 JSON 解析
-与比例决策、CLI `generate --rewrite` 接线均已落地并有无模型单元测试。本地改写后端
-（MiniCPM-V 实现 `Rewriter` trait）尚未接入，当前 `--rewrite` 会在加载生成模型前清晰
-报错，不静默透传；不带 `--rewrite` 行为不变。详见 [docs/qwen-image-rewrite.md](qwen-image-rewrite.md)。
+与比例决策均已落地并有无模型单元测试。本地复用后端 `rewrite::local::LocalRewriter`
+（复用 `Qwen-Image/text_encoder` + 懒加载 `Vision`，已通过 M5 Max 预检门禁）与外部
+OpenAI 兼容后端 `rewrite::openai::OpenAiRewriter`（feature `rewrite`）均已落地并接入桌面端
+`r2t2-makepad` 第 1 能力槽位；独立 `qwen-image generate --rewrite` CLI 仍会在加载生成模型前
+显式报错提示，不静默透传。详见 [docs/qwen-image-rewrite.md](qwen-image-rewrite.md)。
 
 ## 来源与许可
 
