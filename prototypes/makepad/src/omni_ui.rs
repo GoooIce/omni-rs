@@ -314,7 +314,10 @@ impl App {
                     state.parts.clear();
                 }
                 state.submitted = None;
-            } else if matches!(update.kind, "missing" | "load_cancelled" | "fatal") {
+            } else if matches!(
+                update.kind,
+                "missing" | "load_cancelled" | "fatal" | "unloaded"
+            ) {
                 state.ready = false;
                 state.loaded_path = None;
                 state.loading_path = None;

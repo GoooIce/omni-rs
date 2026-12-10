@@ -96,6 +96,10 @@ pub(crate) struct Step {
 pub(crate) trait Driver: 'static {
     type Loaded;
     fn recover(&mut self) {}
+    fn unload_omni(&mut self) {}
+    fn is_omni_loaded(&self) -> bool {
+        false
+    }
     fn forget_omni(&mut self, _id: &str) -> bool {
         false
     }
@@ -156,8 +160,14 @@ impl NativeDriver {
 impl Driver for NativeDriver {
     type Loaded = NativeLoaded;
     fn recover(&mut self) {
+        self.unload_omni();
+    }
+    fn unload_omni(&mut self) {
         self.omni_sessions.clear();
         self.omni = None;
+    }
+    fn is_omni_loaded(&self) -> bool {
+        self.omni.is_some()
     }
     fn forget_omni(&mut self, id: &str) -> bool {
         self.omni_sessions.remove(id).is_some()

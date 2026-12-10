@@ -5,6 +5,10 @@ use omni_hub::catalog::{
 };
 use omni_hub::config::AppSettings;
 use omni_hub::credentials::EnvLookup;
+use omni_hub::residency::{
+    ResidencyBudget, ResidencyPolicy, estimated_bytes_for_checkpoint,
+    estimated_bytes_for_checkpoints,
+};
 use omni_r2t2::{Precision, StreamConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -318,6 +322,20 @@ pub(super) enum Kind {
     Image,
     Music,
 }
+impl Kind {
+    fn estimated_bytes(self) -> u64 {
+        match self {
+            Self::Omni => estimated_bytes_for_checkpoint(CheckpointId::Lfm3Omni2b),
+            Self::Translation => estimated_bytes_for_checkpoint(CheckpointId::HyMt2_7b),
+            Self::Transcription => estimated_bytes_for_checkpoint(CheckpointId::Confucius4R2t2),
+            Self::Speech => estimated_bytes_for_checkpoint(CheckpointId::BreezeTts2),
+            Self::Image => estimated_bytes_for_checkpoint(CheckpointId::QwenImage21Turbo),
+            Self::Music => {
+                estimated_bytes_for_checkpoints(&[CheckpointId::Yue2_3b, CheckpointId::Yue2Vae])
+            }
+        }
+    }
+}
 impl Command {
     fn kind(&self) -> Kind {
         match self {
@@ -335,28 +353,47 @@ struct Active {
     members: BTreeMap<u64, Context>,
     failure: Option<String>,
 }
-/// Resident weights survive modality switches; only one modality owns active jobs.
-/// The driver receives cancellation and typed messages, never a job Context.
+/// Resident weights survive modality switches within the residency budget;
+/// only one modality owns active jobs. The driver receives cancellation and
+/// typed messages, never a job Context.
 pub(crate) struct Models<D: Driver = NativeDriver> {
     driver: D,
     resident: BTreeMap<Kind, D::Loaded>,
+    residency: ResidencyBudget<Kind>,
     active: Option<Active>,
 }
 impl Models {
-    pub fn new(paths: ModelPaths) -> Self {
-        Self::with_driver(NativeDriver::new(paths))
+    pub fn new_with_residency(paths: ModelPaths, residency: ResidencyPolicy) -> Self {
+        Self::with_driver_and_residency(NativeDriver::new(paths), residency)
     }
 }
 impl<D: Driver> Models<D> {
-    fn with_driver(driver: D) -> Self {
+    fn with_driver_and_residency(driver: D, residency: ResidencyPolicy) -> Self {
         Self {
             driver,
             resident: BTreeMap::new(),
+            residency: ResidencyBudget::from_policy(residency),
             active: None,
+        }
+    }
+    fn evict_kind(&mut self, kind: Kind) {
+        if kind == Kind::Omni {
+            self.driver.unload_omni();
+        } else {
+            self.resident.remove(&kind);
+        }
+        self.residency.record_unloaded(kind);
+    }
+    fn evict_for(&mut self, kind: Kind) {
+        let victims = self.residency.plan_evictions(kind, kind.estimated_bytes());
+        for victim in victims {
+            self.evict_kind(victim);
         }
     }
     pub fn unload(&mut self) {
         self.resident.clear();
+        self.driver.unload_omni();
+        self.residency.clear();
         self.active = None;
     }
     fn fail_active(&mut self, message: String) -> Vec<(String, Result<Output, Failure>)> {
@@ -364,6 +401,8 @@ impl<D: Driver> Models<D> {
         // Drop every engine before returning terminal results, including retained
         // weights whose state may have been invalidated by a protocol failure.
         self.resident.clear();
+        self.driver.unload_omni();
+        self.residency.clear();
         active
             .into_iter()
             .flat_map(|active| active.members.into_values())
@@ -410,7 +449,14 @@ impl<D: Driver> Models<D> {
             })
             .collect();
         if active.members.is_empty() {
+            let finished = active.kind;
             self.active = None;
+            self.residency.set_active(finished, false);
+            if finished == Kind::Music {
+                // Music pipelines drop their weights at request completion.
+                self.resident.remove(&Kind::Music);
+                self.residency.record_unloaded(Kind::Music);
+            }
         }
         completed
     }
@@ -441,11 +487,15 @@ impl<D: Driver> Executor for Models<D> {
             return Err(Failure::Error(message.clone()));
         }
         let kind = command.kind();
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.resident.entry(kind) {
+        if !self.resident.contains_key(&kind) {
+            self.evict_for(kind);
             let loaded = self
                 .driver
                 .load(kind, context.cancel(), &|p| context.progress(p.value()))?;
-            entry.insert(loaded);
+            self.resident.insert(kind, loaded);
+            self.residency.record_loaded(kind, kind.estimated_bytes());
+        } else {
+            self.residency.touch(kind);
         }
         let engine = self.resident.get_mut(&kind).unwrap();
         let Some(id) = self
@@ -468,9 +518,12 @@ impl<D: Driver> Executor for Models<D> {
             // them before Jobs can publish this new request's error; the next
             // step returns the retained older jobs' failures.
             self.resident.clear();
+            self.driver.unload_omni();
+            self.residency.clear();
             return Err(Failure::Error(message));
         }
         active.members.insert(id, context.clone());
+        self.residency.set_active(kind, true);
         Ok(true)
     }
     fn step(&mut self) -> Vec<(String, Result<Output, Failure>)> {
@@ -490,8 +543,32 @@ impl<D: Driver> Executor for Models<D> {
     }
     fn run(&mut self, command: Command, context: &Context) -> Result<Output, Failure> {
         match command {
-            Command::Omni(job) => self.driver.run_omni(job, context),
-            Command::OmniLive(job) => self.driver.run_omni_live(job, context),
+            Command::Omni(job) => {
+                self.evict_for(Kind::Omni);
+                self.residency.set_active(Kind::Omni, true);
+                let result = self.driver.run_omni(job, context);
+                if self.driver.is_omni_loaded() {
+                    self.residency
+                        .record_loaded(Kind::Omni, Kind::Omni.estimated_bytes());
+                    self.residency.set_active(Kind::Omni, false);
+                } else {
+                    self.residency.record_unloaded(Kind::Omni);
+                }
+                result
+            }
+            Command::OmniLive(job) => {
+                self.evict_for(Kind::Omni);
+                self.residency.set_active(Kind::Omni, true);
+                let result = self.driver.run_omni_live(job, context);
+                if self.driver.is_omni_loaded() {
+                    self.residency
+                        .record_loaded(Kind::Omni, Kind::Omni.estimated_bytes());
+                    self.residency.set_active(Kind::Omni, false);
+                } else {
+                    self.residency.record_unloaded(Kind::Omni);
+                }
+                result
+            }
             Command::OmniForget(id) => Ok(Output::new(
                 json!({"removed":self.driver.forget_omni(&id)}),
                 false,
