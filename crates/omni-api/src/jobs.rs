@@ -309,9 +309,17 @@ impl<C> Clone for Jobs<C> {
 }
 impl Jobs {
     pub fn spawn(paths: ModelPaths) -> Self {
+        Self::spawn_with_residency(paths, omni_hub::residency::ResidencyPolicy::Auto)
+    }
+    pub fn spawn_with_residency(
+        paths: ModelPaths,
+        residency: omni_hub::residency::ResidencyPolicy,
+    ) -> Self {
         let files = Results::new(paths.output.clone());
         let stored_paths = paths.clone();
-        Self::with_executor_and_paths(files, 4, Some(stored_paths), move || Models::new(paths))
+        Self::with_executor_and_paths(files, 4, Some(stored_paths), move || {
+            Models::new_with_residency(paths, residency)
+        })
     }
     pub(crate) fn read_file(&self, name: &str) -> std::io::Result<(Vec<u8>, &'static str)> {
         self.inner.files.read(name)

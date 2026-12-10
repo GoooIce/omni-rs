@@ -1191,9 +1191,14 @@ script_mod! {
                             }
                             scroll_tail := View{width: Fill height: 20}
                         }
+                        residency_bar := View{
+                            width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
+                            residency_status := MutedLabel{width: Fill text: "已载入模型：无" draw_text.text_style.font_size: 13}
+                            residency_unload := QuietButton{visible: false text: "卸载释放内存" height: 28}
+                        }
                         View{
                             width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                            MutedLabel{width: Fill text: "本地处理 · 换页保留输入和结果" draw_text.text_style.font_size: 13}
+                            execution_location := MutedLabel{width: Fill text: "本地处理 · 换页保留输入和结果" draw_text.text_style.font_size: 13}
                             backend := SpeechLabel{text: "Makepad" draw_text.text_style.font_size: 13 draw_text.color: #7f9286}
                         }
                     }
@@ -1231,6 +1236,10 @@ pub struct App {
     translation: Option<translation_ui::State>,
     #[rust]
     downloads: Option<download_ui::UiState>,
+    #[rust]
+    last_residency_summary: String,
+    #[rust]
+    last_execution_location: String,
 }
 
 impl App {
@@ -1284,6 +1293,34 @@ impl App {
             .unwrap_or_else(|| "音频播放中 · 可继续使用其他模型".into());
         self.ui.label(cx, ids!(running_status)).set_text(cx, &label);
     }
+    fn refresh_residency_and_footer(&mut self, cx: &mut Cx) {
+        let snapshot = self.runtime.residency_snapshot();
+        let summary = snapshot.summary_text();
+        if self.last_residency_summary != summary {
+            self.last_residency_summary = summary.clone();
+            self.ui
+                .label(cx, ids!(residency_status))
+                .set_text(cx, &summary);
+        }
+        self.ui
+            .button(cx, ids!(residency_unload))
+            .set_visible(cx, snapshot.has_resident());
+        self.ui
+            .button(cx, ids!(residency_unload))
+            .set_action_enabled(
+                cx,
+                snapshot.has_idle_resident() && !self.runtime.dialog_busy(),
+            );
+
+        let location =
+            desktop_runtime::execution_location_label(|slot| self.slot_is_external(slot));
+        if self.last_execution_location != location {
+            self.last_execution_location = location.clone();
+            self.ui
+                .label(cx, ids!(execution_location))
+                .set_text(cx, &location);
+        }
+    }
     fn activate_current_page(&mut self, cx: &mut Cx) {
         // Sharing a workspace never starts the neighboring tool's model.
         // ASR keeps its existing startup/recovery continuation; TTS and image
@@ -1336,9 +1373,13 @@ impl MatchEvent for App {
             .set_text(cx, "声音、文字、图像与音乐");
         self.open_transcription(cx, &root, asr_dir);
         self.refresh_download_controls(cx);
+        self.refresh_residency_and_footer(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.ui.button(cx, ids!(residency_unload)).clicked(actions) {
+            self.runtime.unload_idle();
+        }
         if self.ui.button(cx, ids!(running_stop)).clicked(actions) {
             self.runtime.stop();
             self.stop_translation(cx);
@@ -1390,6 +1431,7 @@ impl AppMain for App {
         self.match_event(cx, event);
         self.activate_current_page(cx);
         self.refresh_running(cx);
+        self.refresh_residency_and_footer(cx);
         self.refresh_workspace_controls(cx);
         self.place_workspace_indicator(cx, event);
         self.refresh_transcription_controls(cx);

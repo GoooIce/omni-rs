@@ -19,11 +19,13 @@ enum Call {
     Load(Kind),
     Admit(Kind),
     Step(Kind, Vec<u64>),
+    RunOmni,
 }
 enum Reply {
     Load(Result<(), Failure>),
     Admit(Result<Option<u64>, Failure>),
     Step(Step),
+    RunOmni(Result<Output, Failure>),
     Panic,
 }
 struct Loaded {
@@ -40,6 +42,7 @@ struct ScriptedDriver {
     calls: Sender<Call>,
     replies: Receiver<Reply>,
     dropped: Arc<Mutex<Vec<Kind>>>,
+    omni_loaded: bool,
 }
 impl ScriptedDriver {
     fn reply(&self) -> Reply {
@@ -50,6 +53,32 @@ impl ScriptedDriver {
 }
 impl Driver for ScriptedDriver {
     type Loaded = Loaded;
+    fn recover(&mut self) {
+        self.unload_omni();
+    }
+    fn unload_omni(&mut self) {
+        if self.omni_loaded {
+            self.omni_loaded = false;
+            self.dropped.lock().unwrap().push(Kind::Omni);
+        }
+    }
+    fn is_omni_loaded(&self) -> bool {
+        self.omni_loaded
+    }
+    fn run_omni(
+        &mut self,
+        _job: super::omni::Job,
+        _context: &crate::jobs::Context,
+    ) -> Result<Output, Failure> {
+        self.calls.send(Call::RunOmni).unwrap();
+        let Reply::RunOmni(result) = self.reply() else {
+            panic!("expected omni reply")
+        };
+        if result.is_ok() {
+            self.omni_loaded = true;
+        }
+        result
+    }
     fn load(
         &mut self,
         kind: Kind,
@@ -117,16 +146,26 @@ struct Harness {
 }
 impl Harness {
     fn new(dir: &Directory) -> Self {
+        Self::with_residency(
+            dir,
+            ResidencyPolicy::from_host_memory_bytes(36 * 1024 * 1024 * 1024),
+        )
+    }
+    fn with_residency(dir: &Directory, residency: ResidencyPolicy) -> Self {
         let (calls, seen) = mpsc::channel();
         let (replies, receive) = mpsc::channel();
         let dropped = Arc::new(Mutex::new(Vec::new()));
         let drops = dropped.clone();
         let jobs = Jobs::with_executor(Results::new(dir.0.clone()), 8, move || {
-            Models::with_driver(ScriptedDriver {
-                calls,
-                replies: receive,
-                dropped: drops,
-            })
+            Models::with_driver_and_residency(
+                ScriptedDriver {
+                    calls,
+                    replies: receive,
+                    dropped: drops,
+                    omni_loaded: false,
+                },
+                residency,
+            )
         });
         Self {
             jobs,
@@ -781,4 +820,232 @@ fn translation_preserves_partial_text_progress_cache_and_batch_metadata() {
     assert_eq!(output["text"], "你好");
     assert_eq!(output["cached_tokens"], 8);
     assert_eq!(output["batch"]["max_batch_size"], 3);
+}
+
+fn translate_cmd() -> Command {
+    Command::Translate(omni_hy_mt::Request {
+        text: "hello".into(),
+        target_language: "Chinese".into(),
+        options: Default::default(),
+    })
+}
+
+fn omni_cmd() -> Command {
+    let request: omni::Request = serde_json::from_value(json!({
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    Command::Omni(request.into_job().unwrap())
+}
+
+fn translation_product() -> Product {
+    Product::translation(
+        omni_hy_mt::Translation {
+            text: "你好".into(),
+            target_language: "Chinese".into(),
+            prompt_tokens: 4,
+            generated_tokens: 2,
+            cached_tokens: 0,
+            prefill_ms: 1.0,
+            compute_ms: 1.0,
+            finish_reason: "stop".into(),
+            cache: Default::default(),
+        },
+        Default::default(),
+    )
+}
+
+fn image_product() -> Product {
+    const PNG: &[u8] = include_bytes!("test_pixel.png");
+    Product::image(
+        Box::new(|path| {
+            std::fs::write(path, PNG)?;
+            Ok(image_report())
+        }),
+        Default::default(),
+    )
+}
+
+#[test]
+fn residency_budget_evicts_lru_idle_models_on_16_36_and_64_gib_hosts() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    // 16 GiB: single-model mutual exclusion across Speech (7.2 GB) and ASR (5.0 GB).
+    {
+        let dir = Directory::new();
+        let h = Harness::with_residency(&dir, ResidencyPolicy::from_host_memory_bytes(16 * GIB));
+
+        let a = h.jobs.submit(speech()).unwrap().id;
+        h.load(Kind::Speech);
+        h.admit(Kind::Speech, 1);
+        h.step(Kind::Speech, &[1]);
+        h.reply(Reply::Step(done(1, speech_product(vec![0.1], false))));
+        assert_eq!(h.terminal(&a).status, "done");
+
+        // Switching to ASR must evict idle Speech BEFORE loading ASR.
+        let b = h.jobs.submit(asr()).unwrap().id;
+        h.expect(Call::Load(Kind::Transcription));
+        assert_eq!(*h.dropped.lock().unwrap(), vec![Kind::Speech]);
+        h.reply(Reply::Load(Ok(())));
+        h.admit(Kind::Transcription, 1);
+        h.step(Kind::Transcription, &[1]);
+        h.reply(Reply::Step(done(1, transcription())));
+        assert_eq!(h.terminal(&b).status, "done");
+
+        // Switching back to Speech must evict ASR and reload Speech.
+        let c = h.jobs.submit(speech()).unwrap().id;
+        h.expect(Call::Load(Kind::Speech));
+        assert_eq!(
+            *h.dropped.lock().unwrap(),
+            vec![Kind::Speech, Kind::Transcription]
+        );
+        h.reply(Reply::Load(Ok(())));
+        h.admit(Kind::Speech, 2);
+        h.step(Kind::Speech, &[2]);
+        h.reply(Reply::Step(done(2, speech_product(vec![0.1], false))));
+        assert_eq!(h.terminal(&c).status, "done");
+    }
+
+    // 36 GiB: ASR (5.0) + Speech (7.2) stay resident together; 37 GB Image clears both in LRU order.
+    {
+        let dir = Directory::new();
+        let h = Harness::with_residency(&dir, ResidencyPolicy::from_host_memory_bytes(36 * GIB));
+
+        let j1 = h.jobs.submit(asr()).unwrap().id;
+        h.load(Kind::Transcription);
+        h.admit(Kind::Transcription, 1);
+        h.step(Kind::Transcription, &[1]);
+        h.reply(Reply::Step(done(1, transcription())));
+        assert_eq!(h.terminal(&j1).status, "done");
+
+        let j2 = h.jobs.submit(speech()).unwrap().id;
+        h.load(Kind::Speech);
+        h.admit(Kind::Speech, 1);
+        h.step(Kind::Speech, &[1]);
+        h.reply(Reply::Step(done(1, speech_product(vec![0.1], false))));
+        assert_eq!(h.terminal(&j2).status, "done");
+        assert!(h.dropped.lock().unwrap().is_empty());
+
+        // Hot-switch back to ASR without reloading: Speech becomes LRU.
+        let j3 = h.jobs.submit(asr()).unwrap().id;
+        h.admit(Kind::Transcription, 2);
+        h.step(Kind::Transcription, &[2]);
+        h.reply(Reply::Step(done(2, transcription())));
+        assert_eq!(h.terminal(&j3).status, "done");
+        assert!(h.dropped.lock().unwrap().is_empty());
+
+        // Loading 37 GB Image clears all idle models in LRU order [Speech, Transcription].
+        let j4 = h.jobs.submit(image()).unwrap().id;
+        h.expect(Call::Load(Kind::Image));
+        assert_eq!(
+            *h.dropped.lock().unwrap(),
+            vec![Kind::Speech, Kind::Transcription]
+        );
+        h.reply(Reply::Load(Ok(())));
+        h.admit(Kind::Image, 1);
+        h.step(Kind::Image, &[1]);
+        h.reply(Reply::Step(done(1, image_product())));
+        assert_eq!(h.terminal(&j4).status, "done");
+    }
+
+    // 64 GiB: ASR + Speech + Omni + Translation all stay resident; Image evicts all 4 including Omni.
+    {
+        let dir = Directory::new();
+        let h = Harness::with_residency(&dir, ResidencyPolicy::from_host_memory_bytes(64 * GIB));
+
+        let j1 = h.jobs.submit(asr()).unwrap().id;
+        h.load(Kind::Transcription);
+        h.admit(Kind::Transcription, 1);
+        h.step(Kind::Transcription, &[1]);
+        h.reply(Reply::Step(done(1, transcription())));
+        assert_eq!(h.terminal(&j1).status, "done");
+
+        let j2 = h.jobs.submit(speech()).unwrap().id;
+        h.load(Kind::Speech);
+        h.admit(Kind::Speech, 1);
+        h.step(Kind::Speech, &[1]);
+        h.reply(Reply::Step(done(1, speech_product(vec![0.1], false))));
+        assert_eq!(h.terminal(&j2).status, "done");
+
+        let j3 = h.jobs.submit(omni_cmd()).unwrap().id;
+        h.expect(Call::RunOmni);
+        h.reply(Reply::RunOmni(Ok(Output::new(json!({"text":"ok"}), false))));
+        assert_eq!(h.terminal(&j3).status, "done");
+
+        let j4 = h.jobs.submit(translate_cmd()).unwrap().id;
+        h.load(Kind::Translation);
+        h.admit(Kind::Translation, 1);
+        h.step(Kind::Translation, &[1]);
+        h.reply(Reply::Step(done(1, translation_product())));
+        assert_eq!(h.terminal(&j4).status, "done");
+        assert!(h.dropped.lock().unwrap().is_empty());
+
+        let j5 = h.jobs.submit(image()).unwrap().id;
+        h.expect(Call::Load(Kind::Image));
+        assert_eq!(
+            *h.dropped.lock().unwrap(),
+            vec![
+                Kind::Transcription,
+                Kind::Speech,
+                Kind::Omni,
+                Kind::Translation
+            ]
+        );
+        h.reply(Reply::Load(Ok(())));
+        h.admit(Kind::Image, 1);
+        h.step(Kind::Image, &[1]);
+        h.reply(Reply::Step(done(1, image_product())));
+        assert_eq!(h.terminal(&j5).status, "done");
+    }
+
+    // Unlimited (--keep-resident): ASR + Speech + Image all remain resident with zero evictions.
+    {
+        let dir = Directory::new();
+        let h = Harness::with_residency(&dir, ResidencyPolicy::Unlimited);
+
+        let j1 = h.jobs.submit(asr()).unwrap().id;
+        h.load(Kind::Transcription);
+        h.admit(Kind::Transcription, 1);
+        h.step(Kind::Transcription, &[1]);
+        h.reply(Reply::Step(done(1, transcription())));
+        assert_eq!(h.terminal(&j1).status, "done");
+
+        let j2 = h.jobs.submit(image()).unwrap().id;
+        h.load(Kind::Image);
+        h.admit(Kind::Image, 1);
+        h.step(Kind::Image, &[1]);
+        h.reply(Reply::Step(done(1, image_product())));
+        assert_eq!(h.terminal(&j2).status, "done");
+        assert!(h.dropped.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn active_modality_is_never_evicted_while_running_under_tight_budget() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let dir = Directory::new();
+    let h = Harness::with_residency(&dir, ResidencyPolicy::from_host_memory_bytes(16 * GIB));
+
+    let running = h.jobs.submit(speech()).unwrap().id;
+    h.load(Kind::Speech);
+    h.admit(Kind::Speech, 1);
+    h.step(Kind::Speech, &[1]);
+
+    // Submit ASR while Speech is active: ASR must wait and must NOT evict active Speech.
+    let queued = h.jobs.submit(asr()).unwrap().id;
+    h.reply(Reply::Step(Step::default()));
+    h.step(Kind::Speech, &[1]);
+    assert!(h.dropped.lock().unwrap().is_empty());
+    assert_eq!(h.jobs.get(&queued).unwrap().status, "queued");
+
+    // Once Speech finishes, ASR can evict idle Speech and load.
+    h.reply(Reply::Step(done(1, speech_product(vec![0.1], false))));
+    h.expect(Call::Load(Kind::Transcription));
+    assert_eq!(*h.dropped.lock().unwrap(), vec![Kind::Speech]);
+    h.reply(Reply::Load(Ok(())));
+    h.admit(Kind::Transcription, 1);
+    h.step(Kind::Transcription, &[1]);
+    h.reply(Reply::Step(done(1, transcription())));
+    assert_eq!(h.terminal(&running).status, "done");
+    assert_eq!(h.terminal(&queued).status, "done");
 }

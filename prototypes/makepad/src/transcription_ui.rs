@@ -233,9 +233,17 @@ impl App {
         self.ui
             .button(cx, ids!(retry_model))
             .set_action_enabled(cx, !busy && !external);
+        self.ui.button(cx, ids!(transcribe)).set_text(
+            cx,
+            if effective_ready || self.transcription.loading {
+                "开始转写"
+            } else {
+                "载入转写模型"
+            },
+        );
         self.ui
             .button(cx, ids!(transcribe))
-            .set_action_enabled(cx, effective_ready && !busy);
+            .set_action_enabled(cx, !busy && !self.transcription.loading);
         self.ui
             .button(cx, ids!(sample))
             .set_action_enabled(cx, !busy);
@@ -556,6 +564,17 @@ impl App {
                 self.transcription.loading = false;
                 self.transcription.needs_directory = false;
                 self.notify_panel_missing(cx, omni_hub::catalog::CheckpointId::Confucius4R2t2);
+            }
+            "unloaded" => {
+                self.transcription.ready = false;
+                self.transcription.busy = false;
+                self.transcription.loading = false;
+                self.transcription.pending_model_load = false;
+                self.transcription.controls = None;
+                self.ui
+                    .view(cx, ids!(model_progress))
+                    .set_visible(cx, false);
+                self.status(cx, &update.message);
             }
             "capture" => {
                 if self.transcription.microphone && self.transcription.busy {
@@ -961,7 +980,7 @@ impl App {
         {
             let external = self.slot_is_external(omni_hub::providers::CapabilitySlot::Asr);
             if !external && !self.transcription.ready {
-                self.status(cx, "请先载入模型");
+                self.start_model_load(cx);
                 return;
             }
             if let Err(error) = protocol::asr_language(&self.asr_language_raw(cx)) {

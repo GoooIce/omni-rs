@@ -570,6 +570,17 @@ impl App {
                 "error" | "fatal" | "load_cancelled" => {
                     self.image_error(cx, &update.message, update.kind != "error")
                 }
+                "unloaded" => {
+                    i.ready = false;
+                    i.busy = false;
+                    i.loading = false;
+                    i.stopping = false;
+                    i.controls = None;
+                    self.ui
+                        .view(cx, ids!(image_progress))
+                        .set_visible(cx, false);
+                    self.image_status(cx, &update.message);
+                }
                 _ => {}
             }
         }

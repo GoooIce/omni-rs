@@ -1,5 +1,6 @@
 use clap::Parser;
 use omni_api::{Jobs, ModelPathOverrides, ModelPaths, ResolvedModelDirs, router};
+use omni_hub::residency::ResidencyPolicy;
 use std::path::{Path, PathBuf};
 #[derive(Parser)]
 #[command(about = "Local Burn inference HTTP API and browser interface")]
@@ -48,6 +49,23 @@ struct Args {
     kv_pool_tokens: usize,
     #[arg(long, default_value = "f16")]
     precision: String,
+    /// Residency memory budget in MiB for keeping idle models loaded across modalities.
+    /// Defaults to ~55% of host physical memory (16–36 GB Apple Silicon baseline).
+    #[arg(long, conflicts_with = "keep_resident")]
+    memory_budget_mb: Option<u64>,
+    /// Keep loaded models resident without automatic LRU eviction (for large-RAM hosts).
+    #[arg(long)]
+    keep_resident: bool,
+}
+
+fn resolve_residency_policy(memory_budget_mb: Option<u64>, keep_resident: bool) -> ResidencyPolicy {
+    if keep_resident {
+        ResidencyPolicy::Unlimited
+    } else if let Some(mb) = memory_budget_mb {
+        ResidencyPolicy::from_budget_mb(mb)
+    } else {
+        ResidencyPolicy::Auto
+    }
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -112,7 +130,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         asr_paged_attention: args.asr_paged_attention,
         tts_paged_attention: args.tts_paged_attention,
     };
-    let jobs = Jobs::spawn(paths);
+    let residency = resolve_residency_policy(args.memory_budget_mb, args.keep_resident);
+    let jobs = Jobs::spawn_with_residency(paths, residency);
     let app = router(jobs.clone());
     let listener =
         tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, args.port)).await?;
@@ -127,4 +146,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::task::spawn_blocking(move || jobs.shutdown()).await?;
     served?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_residency_flags_select_auto_budget_mb_or_keep_resident() {
+        let default_args = Args::try_parse_from(["omni-api"]).unwrap();
+        assert_eq!(
+            resolve_residency_policy(default_args.memory_budget_mb, default_args.keep_resident),
+            ResidencyPolicy::Auto
+        );
+
+        let budget_args =
+            Args::try_parse_from(["omni-api", "--memory-budget-mb", "20480"]).unwrap();
+        assert_eq!(
+            resolve_residency_policy(budget_args.memory_budget_mb, budget_args.keep_resident),
+            ResidencyPolicy::BudgetBytes(20_480 * 1024 * 1024)
+        );
+
+        let keep_args = Args::try_parse_from(["omni-api", "--keep-resident"]).unwrap();
+        assert_eq!(
+            resolve_residency_policy(keep_args.memory_budget_mb, keep_args.keep_resident),
+            ResidencyPolicy::Unlimited
+        );
+
+        assert!(
+            Args::try_parse_from(["omni-api", "--memory-budget-mb", "8192", "--keep-resident"])
+                .is_err()
+        );
+    }
 }

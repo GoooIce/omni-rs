@@ -506,6 +506,13 @@ impl App {
                         self.notify_panel_missing(cx, omni_hub::catalog::CheckpointId::HyMt2_7b);
                     }
                 }
+                "unloaded" => {
+                    state.ready = false;
+                    state.busy = false;
+                    state.stopping = false;
+                    state.current = None;
+                    state.pending = None;
+                }
                 _ => {}
             }
             self.translation_status(cx, &update.message);

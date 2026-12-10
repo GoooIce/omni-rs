@@ -833,6 +833,16 @@ impl App {
                 "error" | "fatal" => {
                     self.tts_error(cx, &update.message, update.kind == "fatal");
                 }
+                "unloaded" => {
+                    t.ready = false;
+                    t.busy = false;
+                    t.loading = false;
+                    t.stopping = false;
+                    t.reusable = false;
+                    t.controls = None;
+                    self.ui.view(cx, ids!(tts_progress)).set_visible(cx, false);
+                    self.tts_status(cx, &update.message);
+                }
                 _ => self.tts_status(cx, &update.message),
             }
         }

@@ -23,6 +23,7 @@ pub enum Lifecycle {
     Cancelled,
     Error,
     Fatal,
+    Unloaded,
 }
 
 impl Lifecycle {
@@ -34,6 +35,7 @@ impl Lifecycle {
             Self::Cancelled => "cancelled",
             Self::Error => "error",
             Self::Fatal => "fatal",
+            Self::Unloaded => "unloaded",
         }
     }
 }
@@ -112,6 +114,12 @@ pub trait Adapter: 'static {
     fn after_command(&self) {}
     fn uses_model(_command: &Self::Command) -> bool {
         true
+    }
+    fn estimated_bytes() -> Option<u64> {
+        None
+    }
+    fn display_label() -> Option<&'static str> {
+        None
     }
 }
 
@@ -209,9 +217,21 @@ impl fmt::Display for SubmitError {
     }
 }
 
+enum Work<C> {
+    Command {
+        command: C,
+        lease: Option<Lease>,
+    },
+    Unload {
+        reason: String,
+        ack: Option<SyncSender<()>>,
+    },
+}
+
 pub struct Engine<A: Adapter> {
-    commands: SyncSender<(A::Command, Option<Lease>)>,
+    commands: SyncSender<Work<A::Command>>,
     runtime: Runtime,
+    slot_id: u64,
     pub updates: Receiver<A::Update>,
     stop: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
@@ -220,6 +240,7 @@ pub struct Engine<A: Adapter> {
 impl<A: Adapter> Drop for Engine<A> {
     fn drop(&mut self) {
         self.cancel();
+        self.runtime.unregister_engine(self.slot_id);
     }
 }
 
@@ -229,10 +250,50 @@ impl<A: Adapter> Engine<A> {
         Self::spawn_shared(notify, Runtime::default())
     }
     pub fn spawn_shared(notify: impl Fn() + Send + Sync + 'static, runtime: Runtime) -> Self {
-        let (commands, receiver) = mpsc::sync_channel(1);
+        let (commands, receiver) = mpsc::sync_channel::<Work<A::Command>>(1);
         let (sender, updates) = mpsc::sync_channel(128);
         let stop = Arc::new(AtomicBool::new(false));
         let busy = Arc::new(AtomicBool::new(false));
+        let (default_bytes, default_label, is_transient) =
+            crate::desktop_runtime::default_engine_metadata(A::NAME);
+        let estimated_bytes = A::estimated_bytes().unwrap_or(default_bytes);
+        let display_label = A::display_label().unwrap_or(default_label);
+
+        let unload_commands = commands.clone();
+        let unload_busy = busy.clone();
+        let slot_id = runtime.register_engine(
+            A::NAME,
+            display_label,
+            Arc::new(move |reason: &str, sync: bool| {
+                if unload_busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return false;
+                }
+                let (ack_tx, ack_rx) = if sync {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                if unload_commands
+                    .try_send(Work::Unload {
+                        reason: reason.to_owned(),
+                        ack: ack_tx,
+                    })
+                    .is_err()
+                {
+                    unload_busy.store(false, Ordering::Release);
+                    return false;
+                }
+                if let Some(rx) = ack_rx {
+                    let _ = rx.recv();
+                }
+                true
+            }),
+        );
+
         let publisher = Publisher {
             sender,
             notify: Arc::new(notify),
@@ -241,91 +302,137 @@ impl<A: Adapter> Engine<A> {
         };
         let worker_stop = stop.clone();
         let working = busy.clone();
+        let worker_runtime = runtime.clone();
         std::thread::spawn(move || {
             let mut adapter = None::<A>;
-            while let Ok((command, lease)) = receiver.recv() {
-                let context = Context {
-                    lease: RefCell::new(lease),
-                    updates: publisher.clone(),
-                    stop: worker_stop.clone(),
-                };
-                let loading = A::load_path(&command).is_some();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(path) = A::load_path(&command) {
-                        // Invalidate before checking the replacement directory.
-                        if let Some(worker) = &mut adapter {
-                            worker.unload();
-                        }
-                        context.loading(0.0, "正在检查模型文件…");
-                        A::check_files(path).map_err(|e| (Lifecycle::Missing, e))?;
-                        if context.stop.load(Ordering::Acquire) {
-                            return Err((Lifecycle::LoadCancelled, "已取消加载".into()));
-                        }
-                        context.loading(0.0, "正在初始化加速器…");
-                        A::initialize();
-                    }
-                    let worker = adapter.get_or_insert_with(A::new);
-                    let update = if let Some(path) = A::load_path(&command) {
-                        worker.load(path, &context)
-                    } else {
-                        worker.run(command, &context)
-                    }
-                    .map_err(|error| {
-                        let kind = if A::is_cancelled(&error) {
-                            if loading {
-                                Lifecycle::LoadCancelled
-                            } else {
-                                Lifecycle::Cancelled
-                            }
-                        } else {
-                            Lifecycle::Error
-                        };
-                        (kind, error.to_string())
-                    })?;
-                    // Loaders that cannot stop partway must still honor a
-                    // cancellation made during their work before sending ready.
-                    if loading && context.stop.load(Ordering::Acquire) {
-                        return Err((Lifecycle::LoadCancelled, "已取消加载".into()));
-                    }
-                    worker.after_command();
-                    Ok(update)
-                }));
-                let terminal = match result {
-                    Ok(Ok(update)) => update,
-                    Ok(Err((kind, message))) => {
-                        if loading {
+            while let Ok(work) = receiver.recv() {
+                match work {
+                    Work::Unload { reason, ack } => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if let Some(worker) = &mut adapter {
                                 worker.unload();
                             }
+                        }));
+                        worker_runtime.mark_unloaded(slot_id);
+                        working.store(false, Ordering::Release);
+                        publisher.publish(A::Update::lifecycle(Lifecycle::Unloaded, reason, 0.0));
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
                         }
-                        A::Update::lifecycle(kind, message, 0.0)
                     }
-                    Err(error) => {
-                        // All adapters follow the same recovery policy: keep
-                        // the command loop alive but discard potentially
-                        // corrupted model state. The next load starts fresh.
-                        if let Some(worker) = &mut adapter {
-                            worker.unload();
+                    Work::Command { command, lease } => {
+                        let context = Context {
+                            lease: RefCell::new(lease),
+                            updates: publisher.clone(),
+                            stop: worker_stop.clone(),
+                        };
+                        let loading = A::load_path(&command).is_some();
+                        let uses_model = A::uses_model(&command);
+                        if !loading && worker_runtime.is_model_resident(slot_id) {
+                            worker_runtime.set_model_active(slot_id, true);
                         }
-                        let message = error
-                            .downcast_ref::<String>()
-                            .map(String::as_str)
-                            .or_else(|| error.downcast_ref::<&str>().copied())
-                            .unwrap_or("未知推理错误");
-                        A::Update::lifecycle(
-                            Lifecycle::Fatal,
-                            format!("推理失败：{message} · 请重新载入模型"),
-                            0.0,
-                        )
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if let Some(path) = A::load_path(&command) {
+                                // Invalidate before checking the replacement directory.
+                                if let Some(worker) = &mut adapter {
+                                    worker.unload();
+                                }
+                                worker_runtime.mark_unloaded(slot_id);
+                                context.loading(0.0, "正在检查模型文件…");
+                                A::check_files(path).map_err(|e| (Lifecycle::Missing, e))?;
+                                if context.stop.load(Ordering::Acquire) {
+                                    return Err((Lifecycle::LoadCancelled, "已取消加载".into()));
+                                }
+                                if estimated_bytes > 0 {
+                                    worker_runtime.evict_for_load(slot_id, estimated_bytes);
+                                    if context.stop.load(Ordering::Acquire) {
+                                        return Err((
+                                            Lifecycle::LoadCancelled,
+                                            "已取消加载".into(),
+                                        ));
+                                    }
+                                }
+                                context.loading(0.0, "正在初始化加速器…");
+                                A::initialize();
+                            } else if uses_model && is_transient && estimated_bytes > 0 {
+                                worker_runtime.evict_for_load(slot_id, estimated_bytes);
+                            }
+                            let worker = adapter.get_or_insert_with(A::new);
+                            let update = if let Some(path) = A::load_path(&command) {
+                                worker.load(path, &context)
+                            } else {
+                                worker.run(command, &context)
+                            }
+                            .map_err(|error| {
+                                let kind = if A::is_cancelled(&error) {
+                                    if loading {
+                                        Lifecycle::LoadCancelled
+                                    } else {
+                                        Lifecycle::Cancelled
+                                    }
+                                } else {
+                                    Lifecycle::Error
+                                };
+                                (kind, error.to_string())
+                            })?;
+                            // Loaders that cannot stop partway must still honor a
+                            // cancellation made during their work before sending ready.
+                            if loading && context.stop.load(Ordering::Acquire) {
+                                return Err((Lifecycle::LoadCancelled, "已取消加载".into()));
+                            }
+                            worker.after_command();
+                            Ok(update)
+                        }));
+                        let terminal = match result {
+                            Ok(Ok(update)) => {
+                                if loading {
+                                    worker_runtime.mark_loaded(slot_id, estimated_bytes);
+                                } else {
+                                    worker_runtime.set_model_active(slot_id, false);
+                                }
+                                update
+                            }
+                            Ok(Err((kind, message))) => {
+                                if loading {
+                                    if let Some(worker) = &mut adapter {
+                                        worker.unload();
+                                    }
+                                    worker_runtime.mark_unloaded(slot_id);
+                                } else {
+                                    worker_runtime.set_model_active(slot_id, false);
+                                }
+                                A::Update::lifecycle(kind, message, 0.0)
+                            }
+                            Err(error) => {
+                                // All adapters follow the same recovery policy: keep
+                                // the command loop alive but discard potentially
+                                // corrupted model state. The next load starts fresh.
+                                if let Some(worker) = &mut adapter {
+                                    worker.unload();
+                                }
+                                worker_runtime.mark_unloaded(slot_id);
+                                let message = error
+                                    .downcast_ref::<String>()
+                                    .map(String::as_str)
+                                    .or_else(|| error.downcast_ref::<&str>().copied())
+                                    .unwrap_or("未知推理错误");
+                                A::Update::lifecycle(
+                                    Lifecycle::Fatal,
+                                    format!("推理失败：{message} · 请重新载入模型"),
+                                    0.0,
+                                )
+                            }
+                        };
+                        context.release_inference();
+                        working.store(false, Ordering::Release);
+                        context.updates.publish(terminal);
                     }
-                };
-                context.release_inference();
-                working.store(false, Ordering::Release);
-                context.updates.publish(terminal);
+                }
             }
         });
         Self {
             runtime,
+            slot_id,
             commands,
             updates,
             stop,
@@ -351,7 +458,11 @@ impl<A: Adapter> Engine<A> {
             self.stop.store(false, Ordering::Release);
             None
         };
-        if self.commands.try_send((command, lease)).is_err() {
+        if self
+            .commands
+            .try_send(Work::Command { command, lease })
+            .is_err()
+        {
             self.busy.store(false, Ordering::Release);
             return Err(SubmitError::Unavailable);
         }
@@ -360,6 +471,32 @@ impl<A: Adapter> Engine<A> {
 
     pub fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    /// Request an explicit unload on an idle engine, releasing resident weights
+    /// and emitting `Lifecycle::Unloaded`. Returns `Busy` if a task is running.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn unload(&self) -> Result<(), SubmitError> {
+        self.unload_with_reason(crate::desktop_runtime::MANUAL_UNLOAD_REASON)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn unload_with_reason(&self, reason: impl Into<String>) -> Result<(), SubmitError> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| SubmitError::Busy)?;
+        if self
+            .commands
+            .try_send(Work::Unload {
+                reason: reason.into(),
+                ack: None,
+            })
+            .is_err()
+        {
+            self.busy.store(false, Ordering::Release);
+            return Err(SubmitError::Unavailable);
+        }
+        Ok(())
     }
 }
 
@@ -639,5 +776,212 @@ mod tests {
         release_compute.send(()).unwrap();
         assert_eq!(terminal(&other).kind, "cancelled");
         assert!(!runtime.busy());
+    }
+
+    struct SizedFake<const TAG: u8, const BYTES: u64> {
+        loaded: bool,
+    }
+    impl<const TAG: u8, const BYTES: u64> Adapter for SizedFake<TAG, BYTES> {
+        type Command = Command;
+        type Update = Update;
+        type Error = String;
+        const NAME: &'static str = match TAG {
+            0 => "fake-asr",
+            1 => "fake-tts",
+            2 => "fake-image",
+            3 => "fake-translation",
+            _ => "fake-omni",
+        };
+        fn estimated_bytes() -> Option<u64> {
+            Some(BYTES)
+        }
+        fn new() -> Self {
+            Self { loaded: false }
+        }
+        fn unload(&mut self) {
+            self.loaded = false;
+        }
+        fn load_path(command: &Command) -> Option<&Path> {
+            if let Command::Load(path) = command {
+                Some(path)
+            } else {
+                None
+            }
+        }
+        fn check_files(path: &Path) -> Result<(), String> {
+            if path == Path::new("missing") {
+                Err("missing weights".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn initialize() {}
+        fn load(&mut self, path: &Path, context: &Context<Update>) -> Result<Update, String> {
+            if path == Path::new("broken") {
+                return Err("invalid weights".into());
+            }
+            context.loading(0.5, "loading");
+            self.loaded = true;
+            Ok(Update::new("ready"))
+        }
+        fn run(&mut self, command: Command, context: &Context<Update>) -> Result<Update, String> {
+            match command {
+                Command::Load(_) => unreachable!(),
+                Command::Panic => panic!("inference panic"),
+                Command::Block { entered, release } => {
+                    entered.send(context.stop.clone()).unwrap();
+                    release.recv().unwrap();
+                    Ok(Update::new("done"))
+                }
+                Command::Drain { entered, release } => {
+                    context.release_inference();
+                    entered.send(context.stop.clone()).unwrap();
+                    let _ = release.recv();
+                    Ok(Update::new("played"))
+                }
+                Command::Inspect if self.loaded => Ok(Update::new("done")),
+                Command::Inspect => Err("model not loaded".into()),
+            }
+        }
+    }
+
+    fn terminal_any<A: Adapter<Update = Update>>(engine: &Engine<A>) -> Update {
+        loop {
+            let update = engine.updates.recv_timeout(Duration::from_secs(3)).unwrap();
+            if update.kind != "loading" {
+                return update;
+            }
+        }
+    }
+
+    fn load_any<A: Adapter<Command = Command, Update = Update>>(
+        engine: &Engine<A>,
+        path: &str,
+    ) -> Update {
+        engine.submit(Command::Load(path.into())).unwrap();
+        terminal_any(engine)
+    }
+
+    #[test]
+    fn explicit_unload_drops_idle_model_and_rejects_busy_engine() {
+        let engine = Engine::<Fake>::spawn(|| {});
+        assert_eq!(load(&engine, "valid").kind, "ready");
+        engine.unload().unwrap();
+        assert_eq!(terminal(&engine).kind, "unloaded");
+        engine.submit(Command::Inspect).unwrap();
+        assert_eq!(terminal(&engine).message, "model not loaded");
+
+        assert_eq!(load(&engine, "valid").kind, "ready");
+        let (entered, started) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        engine
+            .submit(Command::Block {
+                entered,
+                release: wait,
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(engine.unload(), Err(SubmitError::Busy));
+        release.send(()).unwrap();
+        assert_eq!(terminal(&engine).kind, "done");
+    }
+
+    #[test]
+    fn residency_budget_evicts_lru_idle_engines_and_preserves_active_ones() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        type FakeAsr = SizedFake<0, 5_000_000_000>;
+        type FakeTts = SizedFake<1, 7_200_000_000>;
+        type FakeImage = SizedFake<2, 37_000_000_000>;
+
+        // 16 GiB: single-model mutual exclusion; failed check_files must not evict resident ASR.
+        {
+            let runtime = Runtime::from_host_memory_bytes(16 * GIB);
+            let asr = Engine::<FakeAsr>::spawn_shared(|| {}, runtime.clone());
+            let tts = Engine::<FakeTts>::spawn_shared(|| {}, runtime.clone());
+            assert_eq!(load_any(&asr, "valid").kind, "ready");
+            assert_eq!(load_any(&tts, "missing").kind, "missing");
+            // ASR stayed loaded because TTS failed pre-load file checks.
+            asr.submit(Command::Inspect).unwrap();
+            assert_eq!(terminal_any(&asr).kind, "done");
+
+            // Loading valid TTS evicts idle ASR first and emits "unloaded".
+            assert_eq!(load_any(&tts, "valid").kind, "ready");
+            assert_eq!(terminal_any(&asr).kind, "unloaded");
+            asr.submit(Command::Inspect).unwrap();
+            assert_eq!(terminal_any(&asr).message, "model not loaded");
+            tts.submit(Command::Inspect).unwrap();
+            assert_eq!(terminal_any(&tts).kind, "done");
+        }
+
+        // 36 GiB: ASR + TTS stay resident together; 37 GB Image clears both; manual unload skips busy Drain.
+        {
+            let runtime = Runtime::from_host_memory_bytes(36 * GIB);
+            let asr = Engine::<FakeAsr>::spawn_shared(|| {}, runtime.clone());
+            let tts = Engine::<FakeTts>::spawn_shared(|| {}, runtime.clone());
+            let image = Engine::<FakeImage>::spawn_shared(|| {}, runtime.clone());
+
+            assert_eq!(load_any(&asr, "valid").kind, "ready");
+            assert_eq!(load_any(&tts, "valid").kind, "ready");
+            assert_eq!(runtime.residency_snapshot().models.len(), 2);
+
+            // Start playback drain on TTS (releases inference lease, worker still busy).
+            let (entered, started) = mpsc::sync_channel(1);
+            let (release_drain, wait) = mpsc::sync_channel(1);
+            tts.submit(Command::Drain {
+                entered,
+                release: wait,
+            })
+            .unwrap();
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!runtime.busy());
+
+            // Manual unload must drop idle ASR while leaving busy draining TTS untouched.
+            assert_eq!(runtime.unload_idle_sync(), 1);
+            assert_eq!(terminal_any(&asr).kind, "unloaded");
+            assert_eq!(runtime.residency_snapshot().models.len(), 1);
+            release_drain.send(()).unwrap();
+            assert_eq!(terminal_any(&tts).kind, "played");
+
+            // Reload ASR, then load 37 GB Image -> evicts BOTH TTS and ASR.
+            assert_eq!(load_any(&asr, "valid").kind, "ready");
+            assert_eq!(runtime.residency_snapshot().models.len(), 2);
+            assert_eq!(load_any(&image, "valid").kind, "ready");
+            assert_eq!(terminal_any(&tts).kind, "unloaded");
+            assert_eq!(terminal_any(&asr).kind, "unloaded");
+            assert_eq!(runtime.residency_snapshot().models.len(), 1);
+            assert_eq!(runtime.residency_snapshot().models[0].name, "fake-image");
+        }
+
+        // 64 GiB: ASR + TTS + Omni + Translation all stay resident; Image evicts all 4 in LRU order.
+        {
+            type FakeTranslation = SizedFake<3, 15_000_000_000>;
+            type FakeOmni = SizedFake<4, 4_500_000_000>;
+            let runtime = Runtime::from_host_memory_bytes(64 * GIB);
+            let asr = Engine::<FakeAsr>::spawn_shared(|| {}, runtime.clone());
+            let tts = Engine::<FakeTts>::spawn_shared(|| {}, runtime.clone());
+            let omni = Engine::<FakeOmni>::spawn_shared(|| {}, runtime.clone());
+            let trans = Engine::<FakeTranslation>::spawn_shared(|| {}, runtime.clone());
+            let image = Engine::<FakeImage>::spawn_shared(|| {}, runtime.clone());
+
+            assert_eq!(load_any(&asr, "valid").kind, "ready");
+            assert_eq!(load_any(&tts, "valid").kind, "ready");
+            assert_eq!(load_any(&omni, "valid").kind, "ready");
+            assert_eq!(load_any(&trans, "valid").kind, "ready");
+            assert_eq!(runtime.residency_snapshot().models.len(), 4);
+
+            // Running Inspect on ASR updates recency without dropping anything.
+            asr.submit(Command::Inspect).unwrap();
+            assert_eq!(terminal_any(&asr).kind, "done");
+            assert_eq!(runtime.residency_snapshot().models[0].name, "fake-asr");
+
+            // Loading 37 GB Image clears all 4 idle engines and leaves only Image resident.
+            assert_eq!(load_any(&image, "valid").kind, "ready");
+            assert_eq!(terminal_any(&tts).kind, "unloaded");
+            assert_eq!(terminal_any(&omni).kind, "unloaded");
+            assert_eq!(terminal_any(&trans).kind, "unloaded");
+            assert_eq!(terminal_any(&asr).kind, "unloaded");
+            assert_eq!(runtime.residency_snapshot().models.len(), 1);
+            assert_eq!(runtime.residency_snapshot().models[0].name, "fake-image");
+        }
     }
 }
