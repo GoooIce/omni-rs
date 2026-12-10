@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use omni_hub::catalog::{
     CheckpointId, MUSIC_CHECKPOINTS, MUSIC_MODELS_ENV, inspect_readiness, resolve_checkpoint_dir,
-    resolve_music_models_dir,
 };
 use omni_hub::config::{AppSettings, app_settings_path};
 use omni_hub::credentials::EnvLookup;
@@ -186,24 +185,6 @@ pub fn resolve_directory(
     resolve_checkpoint_dir(id, root, settings, env, None)
 }
 
-/// Resolve the parent directory for the four music checkpoints.
-pub fn resolve_music_root(root: &Path, settings: &AppSettings, env: &dyn EnvLookup) -> PathBuf {
-    if let Some(explicit_file) = explicit_music_settings_path(env) {
-        if let Some(music_root) = non_empty_env(env, MUSIC_MODELS_ENV) {
-            return music_root;
-        }
-        if let Some(dir) = read_legacy_directory(&explicit_file) {
-            return dir;
-        }
-        if non_empty_env(env, OMNI_SETTINGS_ENV).is_some() {
-            return resolve_music_models_dir(root, settings, env, None);
-        }
-        return resolve_music_models_dir(root, &AppSettings::default(), env, None);
-    }
-
-    resolve_music_models_dir(root, settings, env, None)
-}
-
 /// Persist a validated checkpoint directory after a successful load.
 ///
 /// In normal desktop runs this writes solely to `AppSettings`. When an
@@ -232,38 +213,6 @@ pub fn remember_checkpoint(
     settings
         .model_directories
         .insert(id.slug().to_owned(), canonical.clone());
-    settings.save(settings_path).map_err(|e| e.to_string())?;
-    Ok(canonical)
-}
-
-/// Persist a validated parent directory for the four music checkpoints.
-pub fn remember_music_root(
-    root: &Path,
-    settings: &mut AppSettings,
-    settings_path: &Path,
-    env: &dyn EnvLookup,
-) -> Result<PathBuf, String> {
-    let canonical = root.canonicalize().map_err(|e| e.to_string())?;
-    if let Some(legacy_file) = explicit_music_settings_path(env) {
-        write_legacy_directory(&legacy_file, &canonical)?;
-        if non_empty_env(env, OMNI_SETTINGS_ENV).is_some() {
-            for id in MUSIC_CHECKPOINTS {
-                settings.model_directories.insert(
-                    id.slug().to_owned(),
-                    canonical.join(id.descriptor().dir_name()),
-                );
-            }
-            settings.save(settings_path).map_err(|e| e.to_string())?;
-        }
-        return Ok(canonical);
-    }
-
-    for id in MUSIC_CHECKPOINTS {
-        settings.model_directories.insert(
-            id.slug().to_owned(),
-            canonical.join(id.descriptor().dir_name()),
-        );
-    }
     settings.save(settings_path).map_err(|e| e.to_string())?;
     Ok(canonical)
 }
@@ -399,10 +348,6 @@ mod tests {
                 .model_directories
                 .get(CheckpointId::MertV2FullSong.slug()),
             Some(&legacy_music.join("MERT-v2-FullSong"))
-        );
-        assert_eq!(
-            resolve_music_root(Path::new("/repo"), &settings, &env),
-            legacy_music
         );
 
         // Second migration pass is a no-op once slugs exist in AppSettings.

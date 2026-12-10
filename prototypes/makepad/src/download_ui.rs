@@ -111,8 +111,19 @@ struct RowIds {
     choose: &'static [LiveId],
 }
 
-fn checkpoint_rows() -> [RowIds; 9] {
+fn checkpoint_rows() -> [RowIds; 5] {
     [
+        RowIds {
+            id: CheckpointId::Lfm3Omni2b,
+            status: ids!(ckpt_omni_status),
+            progress: ids!(ckpt_omni_progress),
+            progress_fill: ids!(ckpt_omni_progress_fill),
+            hint: ids!(ckpt_omni_hint),
+            action: ids!(ckpt_omni_action),
+            pause: ids!(ckpt_omni_pause),
+            cancel: ids!(ckpt_omni_cancel),
+            choose: ids!(ckpt_omni_choose),
+        },
         RowIds {
             id: CheckpointId::Confucius4R2t2,
             status: ids!(ckpt_asr_status),
@@ -157,61 +168,6 @@ fn checkpoint_rows() -> [RowIds; 9] {
             cancel: ids!(ckpt_image_cancel),
             choose: ids!(ckpt_image_choose),
         },
-        RowIds {
-            id: CheckpointId::MertV2FullSong,
-            status: ids!(ckpt_mert_status),
-            progress: ids!(ckpt_mert_progress),
-            progress_fill: ids!(ckpt_mert_progress_fill),
-            hint: ids!(ckpt_mert_hint),
-            action: ids!(ckpt_mert_action),
-            pause: ids!(ckpt_mert_pause),
-            cancel: ids!(ckpt_mert_cancel),
-            choose: ids!(ckpt_mert_choose),
-        },
-        RowIds {
-            id: CheckpointId::SheetSage2,
-            status: ids!(ckpt_sheetsage_status),
-            progress: ids!(ckpt_sheetsage_progress),
-            progress_fill: ids!(ckpt_sheetsage_progress_fill),
-            hint: ids!(ckpt_sheetsage_hint),
-            action: ids!(ckpt_sheetsage_action),
-            pause: ids!(ckpt_sheetsage_pause),
-            cancel: ids!(ckpt_sheetsage_cancel),
-            choose: ids!(ckpt_sheetsage_choose),
-        },
-        RowIds {
-            id: CheckpointId::Yue2_3b,
-            status: ids!(ckpt_yue3b_status),
-            progress: ids!(ckpt_yue3b_progress),
-            progress_fill: ids!(ckpt_yue3b_progress_fill),
-            hint: ids!(ckpt_yue3b_hint),
-            action: ids!(ckpt_yue3b_action),
-            pause: ids!(ckpt_yue3b_pause),
-            cancel: ids!(ckpt_yue3b_cancel),
-            choose: ids!(ckpt_yue3b_choose),
-        },
-        RowIds {
-            id: CheckpointId::Yue2Vae,
-            status: ids!(ckpt_yuevae_status),
-            progress: ids!(ckpt_yuevae_progress),
-            progress_fill: ids!(ckpt_yuevae_progress_fill),
-            hint: ids!(ckpt_yuevae_hint),
-            action: ids!(ckpt_yuevae_action),
-            pause: ids!(ckpt_yuevae_pause),
-            cancel: ids!(ckpt_yuevae_cancel),
-            choose: ids!(ckpt_yuevae_choose),
-        },
-        RowIds {
-            id: CheckpointId::Lfm3Omni2b,
-            status: ids!(ckpt_omni_status),
-            progress: ids!(ckpt_omni_progress),
-            progress_fill: ids!(ckpt_omni_progress_fill),
-            hint: ids!(ckpt_omni_hint),
-            action: ids!(ckpt_omni_action),
-            pause: ids!(ckpt_omni_pause),
-            cancel: ids!(ckpt_omni_cancel),
-            choose: ids!(ckpt_omni_choose),
-        },
     ]
 }
 
@@ -219,6 +175,7 @@ pub struct UiState {
     ctrl: ModelsController,
     settings_open: bool,
     settings_tab: SettingsTab,
+    provider_advanced_open: bool,
     picking: Option<CheckpointId>,
     dialog: Option<crate::desktop_runtime::Dialog>,
     asr_missing_shown: bool,
@@ -228,8 +185,8 @@ pub struct UiState {
     translation_missing_shown: bool,
     image_missing_shown: bool,
     image_load_error: Option<String>,
-    music_missing_checkpoint: Option<CheckpointId>,
     omni_missing_shown: bool,
+    omni_load_error: Option<String>,
 }
 
 impl UiState {
@@ -239,6 +196,7 @@ impl UiState {
             ctrl,
             settings_open: false,
             settings_tab: SettingsTab::ModelsAndDownload,
+            provider_advanced_open: false,
             picking: None,
             dialog: None,
             asr_missing_shown: false,
@@ -248,8 +206,8 @@ impl UiState {
             translation_missing_shown: false,
             image_missing_shown: false,
             image_load_error: None,
-            music_missing_checkpoint: None,
             omni_missing_shown: false,
+            omni_load_error: None,
         }
     }
 }
@@ -281,14 +239,6 @@ impl App {
             .directory(id)
     }
 
-    pub fn music_models_root(&self) -> PathBuf {
-        self.downloads
-            .as_ref()
-            .expect("downloads initialized before panels")
-            .ctrl
-            .music_models_root()
-    }
-
     pub fn remember_checkpoint_directory(
         &mut self,
         id: CheckpointId,
@@ -298,13 +248,6 @@ impl App {
             return Err("找不到用户设置状态".to_owned());
         };
         d.ctrl.remember_directory(id, dir)
-    }
-
-    pub fn remember_music_models_root(&mut self, root: &Path) -> Result<(), String> {
-        let Some(d) = self.downloads.as_mut() else {
-            return Err("找不到用户设置状态".to_owned());
-        };
-        d.ctrl.remember_music_root(root)
     }
 
     fn apply_token_view(&self, cx: &mut Cx, input_id: &[LiveId], view: &TokenView) {
@@ -456,6 +399,7 @@ impl App {
         self.ui
             .view(cx, ids!(pages))
             .set_scroll_pos(cx, Vec2d::default());
+        self.refresh_tts_enhancement_availability();
         self.refresh_download_controls(cx);
     }
 
@@ -465,6 +409,7 @@ impl App {
                 CheckpointId::Confucius4R2t2 => d.asr_load_error = Some(error.to_owned()),
                 CheckpointId::BreezeTts2 => d.tts_load_error = Some(error.to_owned()),
                 CheckpointId::QwenImage21Turbo => d.image_load_error = Some(error.to_owned()),
+                CheckpointId::Lfm3Omni2b => d.omni_load_error = Some(error.to_owned()),
                 _ => {}
             }
         }
@@ -477,6 +422,7 @@ impl App {
                 CheckpointId::Confucius4R2t2 => d.asr_load_error = None,
                 CheckpointId::BreezeTts2 => d.tts_load_error = None,
                 CheckpointId::QwenImage21Turbo => d.image_load_error = None,
+                CheckpointId::Lfm3Omni2b => d.omni_load_error = None,
                 _ => {}
             }
         }
@@ -492,11 +438,8 @@ impl App {
                 CheckpointId::BreezeTts2 => d.tts_missing_shown = true,
                 CheckpointId::HyMt2_7b => d.translation_missing_shown = true,
                 CheckpointId::QwenImage21Turbo => d.image_missing_shown = true,
-                CheckpointId::MertV2FullSong
-                | CheckpointId::SheetSage2
-                | CheckpointId::Yue2_3b
-                | CheckpointId::Yue2Vae => d.music_missing_checkpoint = Some(id),
                 CheckpointId::Lfm3Omni2b => d.omni_missing_shown = true,
+                _ => {}
             }
         }
         self.refresh_download_controls(cx);
@@ -511,17 +454,13 @@ impl App {
                     CheckpointId::BreezeTts2 => d.tts_missing_shown = false,
                     CheckpointId::HyMt2_7b => d.translation_missing_shown = false,
                     CheckpointId::QwenImage21Turbo => d.image_missing_shown = false,
-                    CheckpointId::MertV2FullSong
-                    | CheckpointId::SheetSage2
-                    | CheckpointId::Yue2_3b
-                    | CheckpointId::Yue2Vae => {
-                        if d.music_missing_checkpoint == Some(id) {
-                            d.music_missing_checkpoint = None;
-                        }
-                    }
                     CheckpointId::Lfm3Omni2b => d.omni_missing_shown = false,
+                    _ => {}
                 }
             }
+        }
+        if id == CheckpointId::QwenImage21Turbo {
+            self.refresh_tts_enhancement_availability();
         }
         self.refresh_download_controls(cx);
     }
@@ -570,18 +509,17 @@ impl App {
                     .view(cx, ids!(translation_recovery))
                     .set_visible(cx, false);
                 self.ui
-                    .view(cx, ids!(asr_translation_note))
+                    .view(cx, ids!(translation_status_row))
                     .set_visible(cx, true);
-                for label in [ids!(asr_translation_status), ids!(tts_translation_status)] {
-                    self.ui
-                        .label(cx, label)
-                        .set_text(cx, "Hy-MT2-7B 下载并校验完成 · 点击翻译即可自动载入");
-                }
+                self.ui
+                    .label(cx, ids!(translation_status))
+                    .set_text(cx, "Hy-MT2-7B 下载并校验完成 · 点击翻译即可自动载入");
             }
             CheckpointId::QwenImage21Turbo => {
                 if let Some(img) = self.image.as_mut() {
                     img.set_directory_ready_for_load(dir.to_path_buf());
                 }
+                self.refresh_tts_enhancement_availability();
                 self.ui
                     .view(cx, ids!(image_recovery))
                     .set_visible(cx, false);
@@ -593,23 +531,7 @@ impl App {
             CheckpointId::MertV2FullSong
             | CheckpointId::SheetSage2
             | CheckpointId::Yue2_3b
-            | CheckpointId::Yue2Vae => {
-                if let Some(parent) = dir.parent() {
-                    self.ui
-                        .text_input(cx, ids!(music_models))
-                        .set_text(cx, &parent.to_string_lossy());
-                }
-                self.ui
-                    .view(cx, ids!(music_recovery))
-                    .set_visible(cx, false);
-                self.ui.label(cx, ids!(music_status)).set_text(
-                    cx,
-                    &format!(
-                        "{} 下载并校验完成 · 可继续创作或转谱",
-                        id.descriptor().display_name
-                    ),
-                );
-            }
+            | CheckpointId::Yue2Vae => {}
             CheckpointId::Lfm3Omni2b => {
                 self.ui
                     .text_input(cx, ids!(omni_model))
@@ -617,7 +539,7 @@ impl App {
                 self.ui.view(cx, ids!(omni_recovery)).set_visible(cx, false);
                 self.ui
                     .label(cx, ids!(omni_status))
-                    .set_text(cx, "LFM3-Omni-2B 目录已就绪 · 点击「载入」即可使用");
+                    .set_text(cx, "LFM3-Omni-2B 下载并校验完成 · 点击「载入」即可使用");
             }
         }
     }
@@ -636,15 +558,8 @@ impl App {
                         CheckpointId::BreezeTts2 => d.tts_missing_shown = false,
                         CheckpointId::HyMt2_7b => d.translation_missing_shown = false,
                         CheckpointId::QwenImage21Turbo => d.image_missing_shown = false,
-                        CheckpointId::MertV2FullSong
-                        | CheckpointId::SheetSage2
-                        | CheckpointId::Yue2_3b
-                        | CheckpointId::Yue2Vae => {
-                            if d.music_missing_checkpoint == Some(id) {
-                                d.music_missing_checkpoint = None;
-                            }
-                        }
                         CheckpointId::Lfm3Omni2b => d.omni_missing_shown = false,
+                        _ => {}
                     }
                     (id, d.ctrl.directory(id))
                 })
@@ -717,7 +632,7 @@ impl App {
             return;
         }
 
-        // Inline workbench recovery card actions (all 6 panels).
+        // Inline workbench recovery card actions (all 5 desktop panels).
         if self.ui.button(cx, ids!(asr_open_settings)).clicked(actions)
             || self.ui.button(cx, ids!(tts_open_settings)).clicked(actions)
             || self
@@ -730,10 +645,6 @@ impl App {
                 .clicked(actions)
             || self
                 .ui
-                .button(cx, ids!(music_open_settings))
-                .clicked(actions)
-            || self
-                .ui
                 .button(cx, ids!(omni_open_settings))
                 .clicked(actions)
         {
@@ -742,6 +653,12 @@ impl App {
         }
 
         for (id, download_btn, pause_btn, cancel_btn) in [
+            (
+                CheckpointId::Lfm3Omni2b,
+                ids!(omni_download_model),
+                ids!(omni_download_pause),
+                ids!(omni_download_cancel),
+            ),
             (
                 CheckpointId::Confucius4R2t2,
                 ids!(asr_download_model),
@@ -787,43 +704,6 @@ impl App {
             .clicked(actions)
         {
             self.open_translation_folder_picker(cx);
-        }
-
-        let music_target = self
-            .downloads
-            .as_ref()
-            .and_then(|d| d.music_missing_checkpoint)
-            .unwrap_or(CheckpointId::Yue2_3b);
-        if self
-            .ui
-            .button(cx, ids!(music_download_model))
-            .clicked(actions)
-        {
-            self.trigger_checkpoint_primary_action(cx, music_target);
-        }
-        if self
-            .ui
-            .button(cx, ids!(music_download_pause))
-            .clicked(actions)
-            && let Some(d) = self.downloads.as_mut()
-        {
-            d.ctrl.handle_download(DownloadCommand::Pause(music_target));
-        }
-        if self
-            .ui
-            .button(cx, ids!(music_download_cancel))
-            .clicked(actions)
-            && let Some(d) = self.downloads.as_mut()
-        {
-            d.ctrl
-                .handle_download(DownloadCommand::Cancel(music_target));
-        }
-        if self
-            .ui
-            .button(cx, ids!(music_choose_recovery))
-            .clicked(actions)
-        {
-            self.open_music_models_picker(cx);
         }
         if self
             .ui
@@ -915,6 +795,7 @@ impl App {
 
         // Route & fallback presets.
         for (btn, preset) in [
+            (ids!(route_auto), RoutePreset::Auto),
             (ids!(route_modelscope), RoutePreset::ModelScope),
             (ids!(route_huggingface), RoutePreset::HuggingFace),
             (ids!(route_custom_mirror), RoutePreset::CustomMirror),
@@ -999,6 +880,16 @@ impl App {
     }
 
     fn handle_provider_settings_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self
+            .ui
+            .button(cx, ids!(provider_advanced_toggle))
+            .clicked(actions)
+        {
+            if let Some(d) = self.downloads.as_mut() {
+                d.provider_advanced_open = !d.provider_advanced_open;
+            }
+            return;
+        }
         // Saved profile switcher, deletion, and presets.
         if self
             .ui
@@ -1220,17 +1111,17 @@ impl App {
         self.ui
             .label(cx, ids!(tts_provider_badge))
             .set_text(cx, &tts_badge);
-        let enhance_badge = format!(
-            "提示词增强提供方：{}",
+        let enhance_external = d.ctrl.is_slot_external(CapabilitySlot::PromptEnhancement);
+        let enhance_display = if enhance_external {
             d.ctrl.slot_badge(CapabilitySlot::PromptEnhancement)
-        );
+        } else {
+            "本地 Qwen-Image/text_encoder".to_owned()
+        };
+        let enhance_badge = format!("提示词增强：{enhance_display}");
         self.ui
             .label(cx, ids!(tts_enhance_provider_badge))
             .set_text(cx, &enhance_badge);
-        let image_enhance_badge = format!(
-            "提示词改写：{}",
-            d.ctrl.slot_badge(CapabilitySlot::PromptEnhancement)
-        );
+        let image_enhance_badge = format!("提示词改写：{enhance_display}");
         self.ui
             .label(cx, ids!(image_rewrite_badge))
             .set_text(cx, &image_enhance_badge);
@@ -1240,9 +1131,6 @@ impl App {
         );
         self.ui
             .label(cx, ids!(translation_provider_badge))
-            .set_text(cx, &tr_badge);
-        self.ui
-            .label(cx, ids!(tts_translation_provider_badge))
             .set_text(cx, &tr_badge);
 
         // Refresh all 6 inline workbench recovery cards (suppressed when slot is External).
@@ -1338,28 +1226,12 @@ impl App {
             true,
         );
 
-        let music_id = d.music_missing_checkpoint.unwrap_or(CheckpointId::Yue2_3b);
-        let music_card = d
-            .ctrl
-            .recovery_card(music_id, d.music_missing_checkpoint.is_some(), None);
-        self.paint_inline_recovery(
-            cx,
-            &music_card,
-            &RecoveryCardIds {
-                container: ids!(music_recovery),
-                info: ids!(music_recovery_info),
-                hint: ids!(music_recovery_hint),
-                download: ids!(music_download_model),
-                pause: Some(ids!(music_download_pause)),
-                cancel: Some(ids!(music_download_cancel)),
-            },
-            true,
+        let omni_show = d.omni_missing_shown || self.workspace.is_omni();
+        let omni_card = d.ctrl.recovery_card(
+            CheckpointId::Lfm3Omni2b,
+            omni_show,
+            d.omni_load_error.as_deref(),
         );
-
-        let omni_show = d.omni_missing_shown || self.omni.as_ref().is_some_and(|o| o.visible());
-        let omni_card = d
-            .ctrl
-            .recovery_card(CheckpointId::Lfm3Omni2b, omni_show, None);
         self.paint_inline_recovery(
             cx,
             &omni_card,
@@ -1368,8 +1240,8 @@ impl App {
                 info: ids!(omni_recovery_info),
                 hint: ids!(omni_recovery_hint),
                 download: ids!(omni_download_model),
-                pause: None,
-                cancel: None,
+                pause: Some(ids!(omni_download_pause)),
+                cancel: Some(ids!(omni_download_cancel)),
             },
             true,
         );
@@ -1409,10 +1281,18 @@ impl App {
         }
 
         // Paint Settings panel route & proxy controls.
+        self.ui.button(cx, ids!(route_auto)).set_text(
+            cx,
+            if dl_view.route_preset == RoutePreset::Auto {
+                "● 智能直达（默认）"
+            } else {
+                "智能直达（默认）"
+            },
+        );
         self.ui.button(cx, ids!(route_modelscope)).set_text(
             cx,
             if dl_view.route_preset == RoutePreset::ModelScope {
-                "● 魔搭 ModelScope（默认）"
+                "● 魔搭 ModelScope"
             } else {
                 "魔搭 ModelScope"
             },
@@ -1433,6 +1313,9 @@ impl App {
                 "自定义 HF 镜像"
             },
         );
+        self.ui
+            .view(cx, ids!(fallback_row))
+            .set_visible(cx, dl_view.route_preset == RoutePreset::ModelScope);
 
         self.ui.button(cx, ids!(fallback_prompt)).set_text(
             cx,
@@ -1600,6 +1483,17 @@ impl App {
     fn paint_provider_settings(&self, cx: &mut Cx, d: &UiState) {
         let view = d.ctrl.providers_view();
         self.ui
+            .view(cx, ids!(provider_advanced))
+            .set_visible(cx, d.provider_advanced_open);
+        self.ui.button(cx, ids!(provider_advanced_toggle)).set_text(
+            cx,
+            if d.provider_advanced_open {
+                "收起高级设置"
+            } else {
+                "高级设置"
+            },
+        );
+        self.ui
             .label(cx, ids!(provider_profile_summary))
             .set_text(cx, &view.profile_summary);
         self.ui
@@ -1615,6 +1509,9 @@ impl App {
         self.ui
             .label(cx, ids!(provider_url_hint))
             .set_text(cx, &view.url_hint);
+        self.ui
+            .label(cx, ids!(provider_api_key_brief))
+            .set_text(cx, &view.api_key.compact_badge);
         self.ui
             .label(cx, ids!(provider_api_key_source))
             .set_text(cx, &view.api_key.source_badge);

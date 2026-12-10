@@ -9,6 +9,125 @@ use omni_hub::providers::CapabilitySlot;
 use omni_qwen_image::{Options, dimensions};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageQualityTier {
+    Fast512,
+    #[default]
+    Standard1024,
+    High2K,
+}
+
+impl ImageQualityTier {
+    pub const fn dimensions(self) -> (usize, usize) {
+        match self {
+            Self::Fast512 => (512, 512),
+            Self::Standard1024 => (1024, 1024),
+            Self::High2K => (2048, 2048),
+        }
+    }
+
+    pub const fn from_dimensions(width: usize, height: usize) -> Option<Self> {
+        match (width, height) {
+            (512, 512) => Some(Self::Fast512),
+            (1024, 1024) => Some(Self::Standard1024),
+            (2048, 2048) => Some(Self::High2K),
+            _ => None,
+        }
+    }
+
+    pub const fn button_label(self, selected: bool) -> &'static str {
+        match (self, selected) {
+            (Self::Fast512, true) => "● 快速 512",
+            (Self::Fast512, false) => "快速 512",
+            (Self::Standard1024, true) => "● 标准 1024",
+            (Self::Standard1024, false) => "标准 1024",
+            (Self::High2K, true) => "● 高清 2K",
+            (Self::High2K, false) => "高清 2K",
+        }
+    }
+
+    pub const fn wait_hint(self) -> &'static str {
+        match self {
+            Self::Fast512 => "快速 512 × 512 · 适合构图试稿（预计等待约 5–15 秒）",
+            Self::Standard1024 => "标准 1024 × 1024（默认）· 平衡画质与速度（预计等待约 15–45 秒）",
+            Self::High2K => "高清 2048 × 2048 · 细节丰富（预计等待约 1–3 分钟）",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewriteSnapshot {
+    pub prompt: String,
+    pub width: String,
+    pub height: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RewriteUndoState {
+    pending: Option<RewriteSnapshot>,
+    committed: Option<RewriteSnapshot>,
+}
+
+impl RewriteUndoState {
+    pub fn begin(&mut self, prompt: String, width: String, height: String) {
+        self.pending = Some(RewriteSnapshot {
+            prompt,
+            width,
+            height,
+        });
+    }
+
+    pub fn commit(&mut self) {
+        if let Some(snapshot) = self.pending.take() {
+            self.committed = Some(snapshot);
+        }
+    }
+
+    pub fn abort(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.committed.is_some()
+    }
+
+    pub fn undo(&mut self) -> Option<RewriteSnapshot> {
+        self.pending = None;
+        self.committed.take()
+    }
+
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.committed = None;
+    }
+}
+
+pub fn apply_sticker_preset(current_prompt: &str, editing: bool) -> (String, ImageQualityTier) {
+    let trimmed = current_prompt.trim();
+    let prompt = if trimmed.is_empty() {
+        if editing {
+            "提取图中的主体制成透明底贴纸，去除全部背景并输出纯透明背景（transparent background, clean white sticker border, isolated subject），保持主体细节不变。".to_owned()
+        } else {
+            "一只戴着草帽的橘猫贴纸，主体居中，清晰白色描边，完整轮廓，纯透明背景（transparent background, isolated sticker, alpha channel）。".to_owned()
+        }
+    } else if trimmed.contains("透明背景")
+        || trimmed
+            .to_ascii_lowercase()
+            .contains("transparent background")
+    {
+        trimmed.to_owned()
+    } else if editing {
+        format!(
+            "{trimmed}，去除背景并制成透明底贴纸，输出纯透明背景（transparent background, clean white sticker border, isolated subject）"
+        )
+    } else {
+        format!(
+            "{trimmed}，贴纸风格，清晰白色描边与完整轮廓，纯透明背景（transparent background, isolated sticker, alpha channel）"
+        )
+    };
+    (prompt, ImageQualityTier::Standard1024)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ImageControls {
     busy: bool,
@@ -16,6 +135,9 @@ struct ImageControls {
     stopping: bool,
     ready: bool,
     has_image: bool,
+    has_references: bool,
+    can_undo_rewrite: bool,
+    tier: Option<ImageQualityTier>,
     other_busy: bool,
     dialog_busy: bool,
     creative_active: bool,
@@ -40,13 +162,23 @@ pub struct State {
     picking: bool,
     picking_reference: bool,
     references: Vec<PathBuf>,
+    scratch_references: Vec<PathBuf>,
     saving: bool,
     remember: bool,
     has_image: bool,
     advanced: bool,
     cfg_enabled: bool,
     rewriting: bool,
+    rewrite_undo: RewriteUndoState,
+    tier: Option<ImageQualityTier>,
     controls: Option<ImageControls>,
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        for path in &self.scratch_references {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 impl State {
     pub fn needs_model(&self) -> bool {
@@ -77,18 +209,41 @@ impl State {
             picking: false,
             picking_reference: false,
             references: Vec::new(),
+            scratch_references: Vec::new(),
             saving: false,
             remember: false,
             has_image: false,
             advanced: false,
             cfg_enabled: false,
             rewriting: false,
+            rewrite_undo: RewriteUndoState::default(),
+            tier: Some(ImageQualityTier::default()),
             controls: None,
         }
     }
 }
 
 impl App {
+    pub fn submit_local_speech_enhance(
+        &mut self,
+        checkpoint: PathBuf,
+        source: omni_breeze_tts::enhancement::Source,
+        prompt: String,
+        seed: u64,
+    ) -> Result<(), String> {
+        let Some(image) = self.image.as_ref() else {
+            return Err("图像文本编码器尚未初始化".into());
+        };
+        image
+            .engine
+            .submit(Command::EnhanceSpeech {
+                checkpoint,
+                source,
+                prompt,
+                seed,
+            })
+            .map_err(|e| e.to_string())
+    }
     pub fn on_image_provider_changed(&mut self, cx: &mut Cx) {
         if let Some(i) = self.image.as_mut() {
             i.controls = None;
@@ -114,21 +269,60 @@ impl App {
     fn image_status(&self, cx: &mut Cx, message: &str) {
         self.ui.label(cx, ids!(image_status)).set_text(cx, message);
     }
-    fn update_image_dimensions_hint(&self, cx: &mut Cx) {
+    fn update_image_dimensions_hint(&mut self, cx: &mut Cx) {
         let width = self.ui.text_input(cx, ids!(image_width)).text();
         let height = self.ui.text_input(cx, ids!(image_height)).text();
-        let message = match (width.trim().parse(), height.trim().parse()) {
-            (Ok(w), Ok(h)) => match dimensions::resolve(w, h) {
-                Ok((rw, rh)) if (w, h) != (rw, rh) => {
-                    format!("按官方规则向下对齐：{rw} × {rh}")
-                }
-                _ => "自定义 256–2752 · 总像素不超过 430 万".into(),
-            },
-            _ => "自定义 256–2752 · 总像素不超过 430 万".into(),
+        let parsed = (
+            width.trim().parse::<usize>(),
+            height.trim().parse::<usize>(),
+        );
+        let (message, tier, tier_hint) = match parsed {
+            (Ok(w), Ok(h)) => {
+                let tier = ImageQualityTier::from_dimensions(w, h);
+                let tier_hint = match tier {
+                    Some(t) => t.wait_hint().to_owned(),
+                    None => format!("自定义尺寸 {w} × {h} · 按 32 像素对齐（高级参数可调）"),
+                };
+                let dim_msg = match dimensions::resolve(w, h) {
+                    Ok((rw, rh)) if (w, h) != (rw, rh) => {
+                        format!("按官方规则向下对齐：{rw} × {rh}")
+                    }
+                    _ => "自定义 256–2752 · 总像素不超过 430 万".into(),
+                };
+                (dim_msg, tier, tier_hint)
+            }
+            _ => (
+                "自定义 256–2752 · 总像素不超过 430 万".into(),
+                None,
+                "自定义尺寸 · 请输入 256–2752 之间的整数".into(),
+            ),
         };
+        if let Some(i) = self.image.as_mut()
+            && i.tier != tier
+        {
+            i.tier = tier;
+            i.controls = None;
+        }
         self.ui
             .label(cx, ids!(image_dimensions_hint))
             .set_text(cx, &message);
+        self.ui
+            .label(cx, ids!(image_tier_hint))
+            .set_text(cx, &tier_hint);
+    }
+    fn apply_quality_tier(&mut self, cx: &mut Cx, tier: ImageQualityTier) {
+        let (w, h) = tier.dimensions();
+        self.ui
+            .text_input(cx, ids!(image_width))
+            .set_text(cx, &w.to_string());
+        self.ui
+            .text_input(cx, ids!(image_height))
+            .set_text(cx, &h.to_string());
+        if let Some(i) = self.image.as_mut() {
+            i.tier = Some(tier);
+            i.controls = None;
+        }
+        self.update_image_dimensions_hint(cx);
     }
     fn image_progress(&self, cx: &mut Cx, progress: f64) {
         crate::workspace_ui::set_progress(
@@ -144,6 +338,9 @@ impl App {
         let i = self.image.as_mut().unwrap();
         let was_rewriting = i.rewriting;
         i.rewriting = false;
+        if was_rewriting {
+            i.rewrite_undo.abort();
+        }
         if !was_rewriting && (fatal || i.loading) {
             i.ready = false;
         }
@@ -234,10 +431,13 @@ impl App {
             stopping: i.stopping,
             ready: i.ready,
             has_image: i.has_image,
+            has_references: !i.references.is_empty(),
+            can_undo_rewrite: i.rewrite_undo.can_undo(),
+            tier: i.tier,
             other_busy,
             dialog_busy,
-            creative_active: self.workspace.creative(),
-            language_active: self.workspace.language(),
+            creative_active: self.workspace.is_image(),
+            language_active: self.workspace.is_speech(),
             dialog_open: i.picking || i.saving || i.picking_reference,
             enhance_external,
         };
@@ -248,17 +448,24 @@ impl App {
         let idle = !other_busy && !i.busy && !dialog_busy;
         self.ui.button(cx, ids!(image_load)).set_visible(cx, false);
         self.ui
-            .button(cx, ids!(image_observe_toggle))
-            .set_visible(cx, false);
-        self.ui
-            .view(cx, ids!(image_observation))
-            .set_visible(cx, false);
-        self.ui
             .button(cx, ids!(image_rewrite))
             .set_action_enabled(cx, idle);
         self.ui
-            .view(cx, ids!(image_rewrite_hint_row))
-            .set_visible(cx, false);
+            .button(cx, ids!(image_rewrite_undo))
+            .set_visible(cx, i.rewrite_undo.can_undo());
+        self.ui
+            .button(cx, ids!(image_rewrite_undo))
+            .set_action_enabled(cx, idle && i.rewrite_undo.can_undo());
+        for (id, tier) in [
+            (ids!(image_tier_fast), ImageQualityTier::Fast512),
+            (ids!(image_tier_standard), ImageQualityTier::Standard1024),
+            (ids!(image_tier_high), ImageQualityTier::High2K),
+        ] {
+            self.ui
+                .button(cx, id)
+                .set_text(cx, tier.button_label(i.tier == Some(tier)));
+            self.ui.button(cx, id).set_action_enabled(cx, idle);
+        }
         self.ui.button(cx, ids!(image_generate)).set_text(
             cx,
             if !i.ready {
@@ -277,6 +484,9 @@ impl App {
             cx,
             i.busy && !i.stopping && !i.picking && !i.picking_reference,
         );
+        self.ui
+            .button(cx, ids!(image_use_as_reference))
+            .set_action_enabled(cx, idle && i.output.is_some());
         self.ui.button(cx, ids!(image_save)).set_action_enabled(
             cx,
             i.output.is_some() && !i.saving && !self.runtime.dialog_busy(),
@@ -285,6 +495,7 @@ impl App {
             ids!(image_choose),
             ids!(image_retry),
             ids!(image_example),
+            ids!(image_sticker_preset),
             ids!(image_reference_choose),
             ids!(image_settings_toggle),
             ids!(image_cfg_toggle),
@@ -320,13 +531,48 @@ impl App {
             .as_ref()
             .map(|i| i.engine.updates.try_iter().collect())
             .unwrap_or_default();
-        for update in updates {
+        for mut update in updates {
+            match update.kind {
+                "speech_enhance_progress" => {
+                    self.on_local_speech_enhance_progress(cx, &update.message);
+                    continue;
+                }
+                "speech_enhanced" => {
+                    self.on_local_speech_enhanced(cx, update.enhanced_pair.take());
+                    continue;
+                }
+                "speech_enhance_cancelled" => {
+                    self.on_local_speech_enhance_cancelled(cx, &update.message);
+                    continue;
+                }
+                "speech_enhance_error" => {
+                    self.on_local_speech_enhance_error(cx, &update.message);
+                    continue;
+                }
+                "fatal" if self.tts.as_ref().is_some_and(|t| t.is_local_enhancing()) => {
+                    if let Some(i) = self.image.as_mut() {
+                        i.ready = false;
+                        i.controls = None;
+                    }
+                    self.on_local_speech_enhance_error(cx, &update.message);
+                    continue;
+                }
+                _ => {}
+            }
             let i = self.image.as_mut().unwrap();
             match update.kind {
                 "reference_ready" => {
                     i.busy = false;
                     i.controls = None;
                     if let Some(reference) = update.reference {
+                        let scratch_root = crate::image_engine::scratch_reference_dir();
+                        for path in &reference.paths {
+                            if path.starts_with(&scratch_root)
+                                && !i.scratch_references.contains(path)
+                            {
+                                i.scratch_references.push(path.clone());
+                            }
+                        }
                         i.references = reference.paths.clone();
                         let name = reference.paths[0]
                             .file_name()
@@ -468,9 +714,6 @@ impl App {
                             .image(cx, ids!(image_preview))
                             .set_texture(cx, Some(texture));
                         self.ui
-                            .view(cx, ids!(image_observation))
-                            .set_visible(cx, false);
-                        self.ui
                             .view(cx, ids!(image_preview_single))
                             .set_visible(cx, true);
                         self.ui
@@ -485,6 +728,9 @@ impl App {
                 }
                 "cancelled" => {
                     i.busy = false;
+                    if i.rewriting {
+                        i.rewrite_undo.abort();
+                    }
                     i.rewriting = false;
                     i.stopping = false;
                     self.ui
@@ -496,6 +742,8 @@ impl App {
                     i.busy = false;
                     i.rewriting = false;
                     i.stopping = false;
+                    i.rewrite_undo.commit();
+                    i.controls = None;
                     self.ui
                         .view(cx, ids!(image_progress))
                         .set_visible(cx, false);
@@ -575,7 +823,7 @@ impl App {
                         omni_hub::catalog::CheckpointId::QwenImage21Turbo,
                         selected,
                     );
-                    if self.workspace.creative() && !self.runtime.busy() {
+                    if self.workspace.is_image() && !self.runtime.busy() {
                         self.load_image(cx);
                     }
                 }
@@ -607,7 +855,7 @@ impl App {
                 _ => {}
             }
         }
-        if !self.workspace.creative() {
+        if !self.workspace.is_image() {
             return;
         }
         let i = self.image.as_mut().unwrap();
@@ -725,7 +973,73 @@ impl App {
             self.load_image(cx);
             return;
         }
+        for (id, tier) in [
+            (ids!(image_tier_fast), ImageQualityTier::Fast512),
+            (ids!(image_tier_standard), ImageQualityTier::Standard1024),
+            (ids!(image_tier_high), ImageQualityTier::High2K),
+        ] {
+            if self.ui.button(cx, id).clicked(actions) {
+                self.apply_quality_tier(cx, tier);
+                return;
+            }
+        }
+        if self
+            .ui
+            .button(cx, ids!(image_use_as_reference))
+            .clicked(actions)
+            && let Some(output) = i.output.clone()
+        {
+            i.busy = true;
+            i.controls = None;
+            let result = i.engine.submit(Command::UseGeneratedAsReference(output));
+            self.image_status(cx, "正在将当前生成图送入参考图编辑…");
+            if let Err(error) = result {
+                self.image_error(cx, &error.to_string(), false);
+            }
+            return;
+        }
+        if self
+            .ui
+            .button(cx, ids!(image_sticker_preset))
+            .clicked(actions)
+        {
+            let current = self.ui.text_input(cx, ids!(image_prompt)).text();
+            let editing = !i.references.is_empty();
+            let (prompt, tier) = apply_sticker_preset(&current, editing);
+            i.rewrite_undo.clear();
+            self.ui
+                .text_input(cx, ids!(image_prompt))
+                .set_text(cx, &prompt);
+            self.apply_quality_tier(cx, tier);
+            self.image_status(
+                cx,
+                "已应用透明底贴纸预设（1024 × 1024 · 原生 RGBA 透明通道，保存 PNG 保留透明底）",
+            );
+            return;
+        }
+        if self
+            .ui
+            .button(cx, ids!(image_rewrite_undo))
+            .clicked(actions)
+        {
+            if let Some(snapshot) = i.rewrite_undo.undo() {
+                i.controls = None;
+                self.ui
+                    .text_input(cx, ids!(image_prompt))
+                    .set_text(cx, &snapshot.prompt);
+                self.ui
+                    .text_input(cx, ids!(image_width))
+                    .set_text(cx, &snapshot.width);
+                self.ui
+                    .text_input(cx, ids!(image_height))
+                    .set_text(cx, &snapshot.height);
+                self.update_image_dimensions_hint(cx);
+                self.image_status(cx, "已撤销改写，恢复原稿");
+            }
+            return;
+        }
         if self.ui.button(cx, ids!(image_example)).clicked(actions) {
+            i.rewrite_undo.clear();
             self.ui.text_input(cx, ids!(image_prompt)).set_text(cx, if i.references.is_empty() {"一只红色陶瓷茶壶放在木桌上，窗外清晨的柔和阳光照进房间，写实摄影，细腻的陶瓷质感，简洁的构图。"} else {"把图中的主体改成蓝色，保持背景、光照和构图不变。"});
             return;
         }
@@ -757,6 +1071,7 @@ impl App {
                 return;
             }
             let images = i.references.clone();
+            let local_checkpoint = i.path.clone();
             let target = if self.slot_is_external(CapabilitySlot::PromptEnhancement) {
                 match self.resolve_slot_external(CapabilitySlot::PromptEnhancement) {
                     Ok(Some(ext)) => RewriteTarget::External(ext),
@@ -775,14 +1090,22 @@ impl App {
                 }
             } else {
                 RewriteTarget::Local {
-                    checkpoint: std::path::PathBuf::new(),
+                    checkpoint: local_checkpoint,
                 }
             };
             self.ui
                 .view(cx, ids!(image_rewrite_error))
                 .set_visible(cx, false);
-            let badge = self.slot_badge(CapabilitySlot::PromptEnhancement);
+            let badge = if self.slot_is_external(CapabilitySlot::PromptEnhancement) {
+                self.slot_badge(CapabilitySlot::PromptEnhancement)
+            } else {
+                "本地 Qwen-Image/text_encoder".to_owned()
+            };
+            let orig_width = self.ui.text_input(cx, ids!(image_width)).text();
+            let orig_height = self.ui.text_input(cx, ids!(image_height)).text();
             let i = self.image.as_mut().unwrap();
+            i.rewrite_undo
+                .begin(prompt.clone(), orig_width, orig_height);
             i.busy = true;
             i.rewriting = true;
             i.stopping = false;
@@ -941,5 +1264,87 @@ impl App {
                 self.image_error(cx, &e.to_string(), false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_tiers_default_to_standard_1024_with_wait_hints() {
+        assert_eq!(ImageQualityTier::default(), ImageQualityTier::Standard1024);
+        assert_eq!(ImageQualityTier::Fast512.dimensions(), (512, 512));
+        assert_eq!(ImageQualityTier::Standard1024.dimensions(), (1024, 1024));
+        assert_eq!(ImageQualityTier::High2K.dimensions(), (2048, 2048));
+        assert_eq!(
+            ImageQualityTier::from_dimensions(512, 512),
+            Some(ImageQualityTier::Fast512)
+        );
+        assert_eq!(
+            ImageQualityTier::from_dimensions(1024, 1024),
+            Some(ImageQualityTier::Standard1024)
+        );
+        assert_eq!(
+            ImageQualityTier::from_dimensions(2048, 2048),
+            Some(ImageQualityTier::High2K)
+        );
+        assert_eq!(ImageQualityTier::from_dimensions(1696, 2528), None);
+        for tier in [
+            ImageQualityTier::Fast512,
+            ImageQualityTier::Standard1024,
+            ImageQualityTier::High2K,
+        ] {
+            assert!(!tier.wait_hint().is_empty());
+            assert!(tier.button_label(true).starts_with("● "));
+            assert!(!tier.button_label(false).starts_with("● "));
+        }
+    }
+
+    #[test]
+    fn prompt_rewrite_undo_restores_original_prompt_and_canvas_and_ignores_aborted_attempts() {
+        let mut history = RewriteUndoState::default();
+        assert!(!history.can_undo());
+
+        // Failed/cancelled rewrite must not expose an undo entry.
+        history.begin("原稿一".into(), "1024".into(), "1024".into());
+        assert!(!history.can_undo());
+        history.abort();
+        assert!(!history.can_undo());
+
+        // Successful rewrite commits the undo snapshot.
+        history.begin("一只红色陶瓷茶壶".into(), "1024".into(), "1024".into());
+        history.commit();
+        assert!(history.can_undo());
+
+        // A later aborted rewrite preserves the previously committed undo snapshot.
+        history.begin("改写后的长提示词".into(), "1696".into(), "2528".into());
+        history.abort();
+        assert!(history.can_undo());
+
+        let restored = history.undo().expect("must restore committed original");
+        assert_eq!(restored.prompt, "一只红色陶瓷茶壶");
+        assert_eq!(restored.width, "1024");
+        assert_eq!(restored.height, "1024");
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn transparent_sticker_preset_preserves_subject_and_targets_standard_1024_rgba() {
+        let (starter, tier) = apply_sticker_preset("", false);
+        assert_eq!(tier, ImageQualityTier::Standard1024);
+        assert!(starter.contains("透明背景"));
+
+        let (edit_starter, edit_tier) = apply_sticker_preset("   ", true);
+        assert_eq!(edit_tier, ImageQualityTier::Standard1024);
+        assert!(edit_starter.contains("透明背景"));
+
+        let (preserved, _) = apply_sticker_preset("一只赛博朋克柯基", false);
+        assert!(preserved.contains("一只赛博朋克柯基"));
+        assert!(preserved.contains("透明背景"));
+
+        // Applying twice does not duplicate the transparent directive.
+        let (once_more, _) = apply_sticker_preset(&preserved, false);
+        assert_eq!(once_more, preserved);
     }
 }

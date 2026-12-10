@@ -184,6 +184,8 @@ impl<U: Event> Publisher<U> {
 
 pub struct Context<U> {
     lease: RefCell<Option<Lease>>,
+    runtime: Runtime,
+    slot_id: u64,
     pub updates: Publisher<U>,
     pub stop: Arc<AtomicBool>,
 }
@@ -199,6 +201,21 @@ impl<U: Event> Context<U> {
             message.into(),
             progress.clamp(0.0, 1.0),
         ));
+    }
+    /// Evict idle resident engines so a lazily loaded component (such as
+    /// standalone `Qwen-Image/text_encoder`) fits within the host-RAM budget.
+    pub fn evict_for_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.runtime.evict_for_load(self.slot_id, bytes);
+        }
+    }
+    /// Record an explicit resident footprint for a lazily loaded component.
+    pub fn mark_resident_bytes(&self, bytes: u64) {
+        self.runtime.mark_loaded(self.slot_id, bytes);
+    }
+    /// Clear resident accounting before swapping an internal lazy component.
+    pub fn mark_unloaded(&self) {
+        self.runtime.mark_unloaded(self.slot_id);
     }
 }
 
@@ -323,6 +340,8 @@ impl<A: Adapter> Engine<A> {
                     Work::Command { command, lease } => {
                         let context = Context {
                             lease: RefCell::new(lease),
+                            runtime: worker_runtime.clone(),
+                            slot_id,
                             updates: publisher.clone(),
                             stop: worker_stop.clone(),
                         };
@@ -982,6 +1001,101 @@ mod tests {
             assert_eq!(terminal_any(&asr).kind, "unloaded");
             assert_eq!(runtime.residency_snapshot().models.len(), 1);
             assert_eq!(runtime.residency_snapshot().models[0].name, "fake-image");
+        }
+    }
+
+    #[test]
+    fn transient_local_rewriter_residency_evicts_tts_on_36gb_and_coexists_on_64gb() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const TTS_BYTES: u64 = 7_200_000_000;
+        const REWRITER_BYTES: u64 = 17_000_000_000;
+
+        enum RewriterCmd {
+            TransientRewrite,
+        }
+        struct RewriterFake {
+            loaded: bool,
+        }
+        impl Adapter for RewriterFake {
+            type Command = RewriterCmd;
+            type Update = Update;
+            type Error = String;
+            const NAME: &'static str = "qwen-image";
+            fn new() -> Self {
+                Self { loaded: false }
+            }
+            fn unload(&mut self) {
+                self.loaded = false;
+            }
+            fn load_path(_command: &RewriterCmd) -> Option<&Path> {
+                None
+            }
+            fn check_files(_path: &Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn initialize() {}
+            fn load(&mut self, _path: &Path, _context: &Context<Update>) -> Result<Update, String> {
+                self.loaded = true;
+                Ok(Update::new("ready"))
+            }
+            fn run(
+                &mut self,
+                command: RewriterCmd,
+                context: &Context<Update>,
+            ) -> Result<Update, String> {
+                match command {
+                    RewriterCmd::TransientRewrite => {
+                        if !self.loaded {
+                            context.evict_for_bytes(REWRITER_BYTES);
+                            self.loaded = true;
+                            context.mark_resident_bytes(REWRITER_BYTES);
+                        }
+                        Ok(Update::new("rewritten"))
+                    }
+                }
+            }
+        }
+
+        type FakeTts = SizedFake<1, TTS_BYTES>;
+
+        // 36 GiB (~21.3 GB budget): 7.2 GB TTS + 17 GB text_encoder exceeds budget -> LRU eviction.
+        {
+            let runtime = Runtime::from_host_memory_bytes(36 * GIB);
+            let tts = Engine::<FakeTts>::spawn_shared(|| {}, runtime.clone());
+            let image = Engine::<RewriterFake>::spawn_shared(|| {}, runtime.clone());
+
+            assert_eq!(load_any(&tts, "valid").kind, "ready");
+            assert_eq!(runtime.residency_snapshot().models.len(), 1);
+
+            image.submit(RewriterCmd::TransientRewrite).unwrap();
+            assert_eq!(terminal_any(&image).kind, "rewritten");
+            assert_eq!(terminal_any(&tts).kind, "unloaded");
+
+            let snap = runtime.residency_snapshot();
+            assert_eq!(snap.models.len(), 1);
+            assert_eq!(snap.models[0].name, "qwen-image");
+            assert_eq!(snap.resident_bytes, REWRITER_BYTES);
+
+            // Reloading TTS then evicts the idle 17 GB text_encoder cleanly.
+            assert_eq!(load_any(&tts, "valid").kind, "ready");
+            assert_eq!(terminal_any(&image).kind, "unloaded");
+            assert_eq!(runtime.residency_snapshot().models.len(), 1);
+            assert_eq!(runtime.residency_snapshot().models[0].name, "fake-tts");
+        }
+
+        // 64 GiB (~37.8 GB budget): 7.2 GB TTS + 17 GB text_encoder = 24.2 GB -> both stay resident.
+        {
+            let runtime = Runtime::from_host_memory_bytes(64 * GIB);
+            let tts = Engine::<FakeTts>::spawn_shared(|| {}, runtime.clone());
+            let image = Engine::<RewriterFake>::spawn_shared(|| {}, runtime.clone());
+
+            assert_eq!(load_any(&tts, "valid").kind, "ready");
+            image.submit(RewriterCmd::TransientRewrite).unwrap();
+            assert_eq!(terminal_any(&image).kind, "rewritten");
+
+            let snap = runtime.residency_snapshot();
+            assert_eq!(snap.models.len(), 2);
+            assert_eq!(snap.resident_bytes, TTS_BYTES + REWRITER_BYTES);
         }
     }
 }

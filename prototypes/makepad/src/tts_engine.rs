@@ -23,11 +23,6 @@ use std::{
     time::Instant,
 };
 
-pub enum EnhancementTarget {
-    Local,
-    External(ExternalProviderTarget),
-}
-
 pub enum Command {
     Load(PathBuf),
     Synthesize {
@@ -39,11 +34,11 @@ pub enum Command {
         text: String,
         target: ExternalProviderTarget,
     },
-    Enhance {
+    EnhanceExternal {
         source: Source,
         prompt: String,
         seed: u64,
-        backend: EnhancementTarget,
+        target: ExternalProviderTarget,
     },
     Replay(Arc<[f32]>),
     UseDesign,
@@ -250,40 +245,30 @@ impl crate::engine_harness::Adapter for Worker {
         let sender = &context.updates;
         match command {
             Command::Load(_) => unreachable!("load is handled by the harness"),
-            Command::Enhance {
+            Command::EnhanceExternal {
                 source,
                 prompt,
                 seed,
-                backend,
+                target,
             } => {
                 let model = model.as_ref().ok_or("语音合成模型尚未就绪")?;
-                let pair = match backend {
-                    EnhancementTarget::Local => {
-                        return Err(Failure::Error(
-                            "本地提示词增强尚未接入桌面端，请在设置里切换到外部 OpenAI 兼容网关"
-                                .into(),
-                        ));
-                    }
-                    EnhancementTarget::External(target) => {
-                        sender.publish(Update::status(
-                            "progress",
-                            format!("正在通过 {} 增强朗读提示…", target.display_badge()),
-                        ));
-                        let mut external = ExternalSpeechEnhancer::from_target(&target)?;
-                        enhancement::enhance(
-                            &mut external,
-                            &prompt,
-                            &source,
-                            seed,
-                            stop,
-                            |speech, instruction| model.prompt_ids(speech, instruction).is_ok(),
-                        )
-                        .map_err(|err| match err {
-                            CompleteError::Cancelled => Failure::Cancelled,
-                            CompleteError::Failed(reason) => Failure::Error(reason),
-                        })?
-                    }
-                };
+                sender.publish(Update::status(
+                    "progress",
+                    format!("正在通过 {} 增强朗读提示…", target.display_badge()),
+                ));
+                let mut external = ExternalSpeechEnhancer::from_target(&target)?;
+                let pair = enhancement::enhance(
+                    &mut external,
+                    &prompt,
+                    &source,
+                    seed,
+                    stop,
+                    |speech, instruction| model.prompt_ids(speech, instruction).is_ok(),
+                )
+                .map_err(|err| match err {
+                    CompleteError::Cancelled => Failure::Cancelled,
+                    CompleteError::Failed(reason) => Failure::Error(reason),
+                })?;
                 let mut update = Update::status("enhanced", "提示词增强完成，开始合成");
                 update.enhanced_pair = Some(pair);
                 Ok(update)

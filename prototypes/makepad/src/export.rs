@@ -10,8 +10,6 @@ use std::{
 pub enum Snapshot {
     Audio(Arc<[f32]>),
     Image(Arc<omni_qwen_image::GeneratedImage>),
-    Music(Arc<[f32]>),
-    Bytes(Arc<[u8]>),
 }
 impl Snapshot {
     pub fn save(
@@ -24,13 +22,6 @@ impl Snapshot {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self {
                 Self::Audio(samples) => save_wav(&samples, &path),
                 Self::Image(image) => image.save_png(&path).map_err(|e| e.to_string()),
-                Self::Music(samples) => atomic_write(&path, |temporary| {
-                    omni_music::audio::write_wav(temporary, &samples, 48000, 2)
-                        .map_err(|e| e.to_string())
-                }),
-                Self::Bytes(bytes) => atomic_write(&path, |temporary| {
-                    std::fs::write(temporary, &bytes).map_err(|e| e.to_string())
-                }),
             }))
             .unwrap_or_else(|_| Err("保存失败，请重试".into()))
             .map(|_| format!("已保存：{}", path.display()));
@@ -41,6 +32,9 @@ impl Snapshot {
     }
 }
 fn save_wav(samples: &[f32], path: &Path) -> Result<(), String> {
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err("音频包含无效采样值".into());
+    }
     atomic_write(path, |temporary| {
         let mut writer = hound::WavWriter::create(
             temporary,
@@ -87,26 +81,26 @@ fn atomic_write(
 mod tests {
     use super::*;
     #[test]
-    fn music_export_preserves_stereo_rate_and_failed_save_keeps_the_previous_file() {
+    fn failed_audio_export_keeps_the_previous_file_and_leaves_no_temp_part() {
         let directory =
-            std::env::temp_dir().join(format!("omni-music-export-{}", std::process::id()));
+            std::env::temp_dir().join(format!("omni-audio-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("song.wav");
+        let path = directory.join("speech.wav");
         let pcm: Arc<[f32]> = Arc::from([0.25, -0.5, 0.125, 0.75]);
-        Snapshot::Music(pcm.clone())
+        Snapshot::Audio(pcm)
             .save(path.clone(), || {})
             .recv()
             .unwrap()
             .unwrap();
         let before = std::fs::read(&path).unwrap();
-        let mut wav = hound::WavReader::open(&path).unwrap();
-        assert_eq!((wav.spec().sample_rate, wav.spec().channels), (48000, 2));
+        let wav = hound::WavReader::open(&path).unwrap();
         assert_eq!(
-            wav.samples::<f32>().collect::<Result<Vec<_>, _>>().unwrap(),
-            pcm.as_ref()
+            (wav.spec().sample_rate, wav.spec().channels),
+            (omni_breeze_tts::SAMPLE_RATE, 1)
         );
         assert!(
-            Snapshot::Music(Arc::from([f32::NAN, 0.0]))
+            Snapshot::Audio(Arc::from([f32::NAN, 0.0]))
                 .save(path.clone(), || {})
                 .recv()
                 .unwrap()
@@ -114,13 +108,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
-        let text = directory.join("score.abc");
-        Snapshot::Bytes(Arc::from(b"X:1\nK:C\nCDEF".as_slice()))
-            .save(text.clone(), || {})
-            .recv()
-            .unwrap()
-            .unwrap();
-        assert_eq!(std::fs::read(&text).unwrap(), b"X:1\nK:C\nCDEF");
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
