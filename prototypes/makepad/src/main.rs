@@ -194,7 +194,7 @@ script_mod! {
                                     image_tab := SpeechButton{text: "图像" height: 38}
                                 }
                                 tab_indicator := RoundedView{
-                                    width: 48 height: 3 margin: {left: 0}
+                                    width: 48 height: 3 margin: Inset{left: 0}
                                     draw_bg.color: #b7dfc7 draw_bg.border_radius: 2
                                 }
                             }
@@ -512,7 +512,7 @@ script_mod! {
                                     }
                                     omni_live := MutedLabel{visible: false text: ""}
                                     omni_transcript := SpeechInput{
-                                        width: Fill height: 220 is_multiline: true is_read_only: true
+                                        width: Fill height: 128 is_multiline: true is_read_only: true
                                         empty_text: "对话会显示在这里"
                                     }
                                     omni_audio_bar := View{
@@ -889,7 +889,7 @@ script_mod! {
                                             }
                                         }
                                         image_preview_group := RoundedView{
-                                            width: Fill height: 280 padding: 8 flow: Down spacing: 0
+                                            width: Fill height: 210 padding: 8 flow: Down spacing: 0
                                             draw_bg.color: #121719 draw_bg.border_radius: 8
                                             draw_bg.border_color: #5d7d6c draw_bg.border_size: 1
                                             image_preview_caption := MutedLabel{text: "载入后，画面出现在这里。"}
@@ -1008,13 +1008,10 @@ script_mod! {
                         }
                         residency_bar := View{
                             width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                            residency_status := MutedLabel{width: Fill text: "已载入模型：无" draw_text.text_style.font_size: 13}
-                            residency_unload := QuietButton{visible: false text: "卸载释放内存" height: 28}
-                        }
-                        View{
-                            width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                            execution_location := MutedLabel{width: Fill text: "本地处理 · 换页保留输入和结果" draw_text.text_style.font_size: 13}
-                            backend := SpeechLabel{text: "Makepad" draw_text.text_style.font_size: 13 draw_text.color: #7f9286}
+                            execution_location := MutedLabel{width: Fit text: "本地处理 · 换页保留输入和结果" draw_text.text_style.font_size: 12}
+                            residency_status := MutedLabel{width: Fill text: "已载入模型：无" draw_text.text_style.font_size: 12}
+                            residency_unload := QuietButton{visible: false text: "卸载释放内存" height: 26}
+                            backend := SpeechLabel{text: "Makepad" draw_text.text_style.font_size: 12 draw_text.color: #7f9286}
                         }
                     }
                 }

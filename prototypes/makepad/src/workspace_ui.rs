@@ -60,6 +60,7 @@ pub fn compute_workspace_layout(
     viewport_width: f64,
     viewport_height: f64,
     asr_details_open: bool,
+    omni_recovery_visible: bool,
 ) -> WorkspaceLayout {
     let narrow = viewport_width < NARROW_VIEWPORT_BREAKPOINT;
     let transcript_height = if asr_details_open {
@@ -73,8 +74,12 @@ pub fn compute_workspace_layout(
     } else {
         (viewport_height * 0.22).clamp(MIN_TRANSCRIPT_HEIGHT, 188.0)
     };
-    let omni_transcript_height = (viewport_height - 505.0).clamp(MIN_OMNI_TRANSCRIPT_HEIGHT, 220.0);
-    let image_preview_height = (viewport_height - 530.0).clamp(180.0, 280.0);
+    let omni_transcript_height = if omni_recovery_visible {
+        (viewport_height - 682.0).clamp(96.0, 128.0)
+    } else {
+        (viewport_height - 505.0).clamp(MIN_OMNI_TRANSCRIPT_HEIGHT, 220.0)
+    };
+    let image_preview_height = (viewport_height - 600.0).clamp(160.0, 210.0);
     WorkspaceLayout {
         narrow,
         stack_speech_columns: narrow,
@@ -174,7 +179,14 @@ impl App {
 
     pub fn apply_workspace_layout(&mut self, cx: &mut Cx) {
         let (width, height) = self.workspace.viewport_size.unwrap_or((1000.0, 810.0));
-        let next = compute_workspace_layout(width, height, self.workspace.asr_details);
+        let omni_recovery_visible =
+            self.checkpoint_recovery_visible(omni_hub::catalog::CheckpointId::Lfm3Omni2b);
+        let next = compute_workspace_layout(
+            width,
+            height,
+            self.workspace.asr_details,
+            omni_recovery_visible,
+        );
         if self.workspace.layout == Some(next) {
             return;
         }
@@ -557,12 +569,17 @@ mod tests {
     #[test]
     fn responsive_layout_preserves_readable_transcript_and_fits_narrow_viewports() {
         // Default 1000x810 desktop: side-by-side speech columns, full transcript heights.
-        let wide = compute_workspace_layout(1000.0, 810.0, false);
+        let wide = compute_workspace_layout(1000.0, 810.0, false, false);
         assert!(!wide.narrow);
         assert!(!wide.stack_speech_columns);
         assert!((wide.transcript_height - 188.0).abs() < 1e-6);
         assert!((wide.omni_transcript_height - 220.0).abs() < 1e-6);
-        assert!((wide.image_preview_height - 280.0).abs() < 1e-6);
+        assert!((wide.image_preview_height - 210.0).abs() < 1e-6);
+
+        // When Omni recovery card is visible on cold start, omni_transcript compacts so
+        // omni_draft and omni_send remain above the fold at 1000x810.
+        let cold_omni = compute_workspace_layout(1000.0, 810.0, false, true);
+        assert!((cold_omni.omni_transcript_height - 128.0).abs() < 1e-6);
 
         // Opening ASR details must NEVER clamp transcript down to 32-44px.
         for (w, h) in [
@@ -571,13 +588,13 @@ mod tests {
             (800.0, 650.0),
             (640.0, 520.0),
         ] {
-            let expanded = compute_workspace_layout(w, h, true);
+            let expanded = compute_workspace_layout(w, h, true, false);
             assert!(
                 expanded.transcript_height >= MIN_TRANSCRIPT_HEIGHT,
                 "transcript squeezed below readable floor at {w}x{h}: {}",
                 expanded.transcript_height
             );
-            let collapsed = compute_workspace_layout(w, h, false);
+            let collapsed = compute_workspace_layout(w, h, false, false);
             assert!(
                 collapsed.transcript_height >= MIN_TRANSCRIPT_HEIGHT,
                 "collapsed transcript below readable floor at {w}x{h}: {}",
@@ -591,19 +608,19 @@ mod tests {
         }
 
         // 900/899 responsive column stacking breakpoint.
-        let at_900 = compute_workspace_layout(900.0, 700.0, false);
+        let at_900 = compute_workspace_layout(900.0, 700.0, false, false);
         assert!(!at_900.stack_speech_columns);
         assert!(at_900.omni_transcript_height < 220.0);
 
-        let at_899 = compute_workspace_layout(899.0, 700.0, false);
+        let at_899 = compute_workspace_layout(899.0, 700.0, false, false);
         assert!(at_899.narrow);
         assert!(at_899.stack_speech_columns);
 
         // Compact 800x650 viewport shrinks omni transcript so primary CTA stays in view.
-        let compact = compute_workspace_layout(800.0, 650.0, false);
+        let compact = compute_workspace_layout(800.0, 650.0, false, false);
         assert!(compact.narrow);
         assert!(compact.stack_speech_columns);
         assert!(compact.omni_transcript_height <= 160.0);
-        assert!(compact.image_preview_height <= 200.0);
+        assert!(compact.image_preview_height <= 170.0);
     }
 }

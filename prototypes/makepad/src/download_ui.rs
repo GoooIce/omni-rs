@@ -1149,6 +1149,11 @@ impl App {
     }
 
     pub fn refresh_download_controls(&mut self, cx: &mut Cx) {
+        self.paint_download_controls(cx);
+        self.apply_workspace_layout(cx);
+    }
+
+    fn paint_download_controls(&mut self, cx: &mut Cx) {
         let Some(d) = self.downloads.as_ref() else {
             return;
         };
