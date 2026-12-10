@@ -133,22 +133,35 @@ pub struct Rotary {
 }
 impl Rotary {
     /// Qwen3-VL interleaves the three position axes within each half of a head.
-    pub fn multimodal(positions: &[[f64; 3]], theta: f64, p: Precision, d: &Device) -> Self {
-        let mut cos = Vec::with_capacity(positions.len() * 128);
-        let mut sin = Vec::with_capacity(positions.len() * 128);
+    pub fn multimodal(
+        positions: &[[f64; 3]],
+        head_dim: usize,
+        theta: f64,
+        p: Precision,
+        d: &Device,
+    ) -> Self {
+        assert!(head_dim > 0 && head_dim.is_multiple_of(2));
+        let half = head_dim / 2;
+        let interleaved_limit = if head_dim == 128 { 60 } else { (half / 3) * 3 };
+        let mut cos = Vec::with_capacity(positions.len() * head_dim);
+        let mut sin = Vec::with_capacity(positions.len() * head_dim);
         for pos in positions {
-            for i in 0..128 {
-                let freq = i % 64;
-                let axis = if freq < 60 { freq % 3 } else { 0 };
-                let angle = pos[axis] * theta.powf(-2.0 * freq as f64 / 128.0);
+            for i in 0..head_dim {
+                let freq = i % half;
+                let axis = if freq < interleaved_limit {
+                    freq % 3
+                } else {
+                    0
+                };
+                let angle = pos[axis] * theta.powf(-2.0 * freq as f64 / head_dim as f64);
                 cos.push(angle.cos() as f32);
                 sin.push(angle.sin() as f32);
             }
         }
         Self {
-            cos: Tensor::<4>::from_data(TensorData::new(cos, [1, 1, positions.len(), 128]), d)
+            cos: Tensor::<4>::from_data(TensorData::new(cos, [1, 1, positions.len(), head_dim]), d)
                 .cast(p.dtype()),
-            sin: Tensor::<4>::from_data(TensorData::new(sin, [1, 1, positions.len(), 128]), d)
+            sin: Tensor::<4>::from_data(TensorData::new(sin, [1, 1, positions.len(), head_dim]), d)
                 .cast(p.dtype()),
             interleaved: false,
         }

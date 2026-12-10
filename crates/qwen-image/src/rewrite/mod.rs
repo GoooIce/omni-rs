@@ -15,11 +15,10 @@
 //!
 //! This module is backend-agnostic: it owns the prompt assets, task profiles,
 //! message construction, the strict answer-JSON parser and the canvas
-//! decisions. A local model plugs in through the [`Rewriter`] trait seam; the
-//! MiniCPM-V backend ([`minicpm`], crate feature `rewrite`) is the CLI's
-//! implementation, and without that feature [`default_backend`] reports a
-//! clear "no backend" error rather than silently passing the raw prompt
-//! through.
+//! decisions. Backends plug in through the [`Rewriter`] trait seam:
+//! [`local::LocalRewriter`] reuses `Qwen-Image/text_encoder` locally, and
+//! [`openai::OpenAiRewriter`] (crate feature `rewrite`) talks to an explicit
+//! external OpenAI-compatible endpoint.
 //!
 //! Deliberate deviations from upstream (all documented in
 //! `docs/qwen-image-rewrite.md`):
@@ -41,6 +40,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+pub mod local;
 #[cfg(feature = "rewrite")]
 pub mod openai;
 
@@ -259,10 +259,9 @@ impl RewriteOutcome {
     }
 }
 
-/// Backend seam: one local model (e.g. a MiniCPM-V implementation) rewrites a
-/// user prompt under the given task profile. Synchronous, model-inference
-/// shaped; implementations compose [`build_messages`], sample with
-/// `profile.sampling()` (thinking enabled) and return
+/// Backend seam: a local (`LocalRewriter`) or external (`OpenAiRewriter`) model
+/// rewrites a user prompt under the given task profile. Implementations compose
+/// [`build_messages`], sample under `profile.sampling()`, and return
 /// [`RewriteOutcome::from_decoded`].
 pub trait Rewriter {
     fn rewrite(
@@ -313,15 +312,10 @@ pub fn resolve_canvas(
     }
 }
 
-/// The CLI's fallback backend factory: it fails loudly instead of silently
-/// passing the raw prompt through because no local CLI rewrite backend is
-/// compiled in (the desktop app uses [`openai`] when `feature = "rewrite"`
-/// is enabled).
+/// The CLI's fallback backend factory when no local model directory is passed.
 pub fn default_backend() -> Result<Box<dyn Rewriter>> {
     Err(Error::Config(
-        "--rewrite 需要本地改写后端：官方流程使用 Qwen-Image-2.1-PE（Qwen3.5-VL 9B 微调）checkpoint，\
-         本构建未启用本地 MiniCPM-V 后端（cargo feature `rewrite`）。请去掉 --rewrite 重试，\
-         或以 `--features rewrite` 重新构建。"
+        "--rewrite 需要可用的改写后端（本地 Qwen-Image/text_encoder 或外部 OpenAI 兼容网关）"
             .into(),
     ))
 }

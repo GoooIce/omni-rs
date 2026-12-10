@@ -40,6 +40,10 @@ required-features = ["metal"]
 name = "attention-bench"
 required-features = ["metal"]
 
+[[example]]
+name = "rewrite-precheck"
+required-features = ["metal"]
+
 [dev-dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
 half = "=2.7.1"

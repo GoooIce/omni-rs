@@ -30,9 +30,6 @@ pub struct Options {
     pub images: Vec<PathBuf>,
     #[serde(default = "default_reference_resolution")]
     pub reference_resolution: usize,
-    /// Desktop denoising observation. Ordinary generation leaves this off.
-    #[serde(default)]
-    pub observation: bool,
 }
 fn default_cfg_scale() -> f32 {
     1.0
@@ -51,7 +48,6 @@ impl Default for Options {
             seed: 42,
             images: Vec::new(),
             reference_resolution: default_reference_resolution(),
-            observation: false,
         }
     }
 }
@@ -227,13 +223,7 @@ impl Model {
         cancel: &AtomicBool,
         mut progress: impl FnMut(Progress),
     ) -> Result<GeneratedImage> {
-        let kind = options.request_kind()?;
-        if kind.decodes_after_each_step() || kind.trajectories() != 1 {
-            return Err(Error::Config(
-                "普通生成只加载官方文本塔，只跑一条扩散轨迹，并只在结束时解码一次".into(),
-            ));
-        }
-        let mut state = self.prepare_generation(options, cancel, &mut progress, None)?;
+        let mut state = self.prepare_generation(options, cancel, &mut progress)?;
         while state.step < self.config.sigmas.len() {
             check_cancel(cancel)?;
             progress(Progress {
@@ -246,75 +236,58 @@ impl Model {
         self.finish_generation(state, cancel, &mut progress)
     }
 
-    /// Denoise the official text-condition trajectory, decoding after each Turbo step.
-    pub fn observe(
+    /// Reuse this loaded model's `TextEncoder` (lazily loading `lm_head.weight`
+    /// and `Vision` on demand) for local `t2i` or multimodal `edit` prompt rewrite.
+    pub fn rewrite_local(
         &mut self,
-        options: &Options,
+        profile: crate::rewrite::TaskProfile,
+        prompt: &str,
+        images: &[PathBuf],
+        max_new_tokens: usize,
         cancel: &AtomicBool,
         mut progress: impl FnMut(Progress),
-        mut on_cell: impl FnMut(crate::ObservationRow, usize, &image::RgbaImage),
-    ) -> Result<DenoisingObservation> {
-        let kind = options.request_kind()?;
-        let refused =
-            kind.negative_guidance() || kind.trajectories() != 1 || !kind.decodes_after_each_step();
-        let RequestKind::OfficialObservation(request) = kind else {
-            return Err(Error::Config("去噪观察尚未开启".into()));
+    ) -> Result<(
+        crate::rewrite::RewriteOutcome,
+        crate::text::GenerationOutput,
+    )> {
+        let s = profile.sampling();
+        let options = crate::text::GenerateOptions {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            min_p: s.min_p,
+            presence_penalty: s.presence_penalty,
+            max_new_tokens: s.max_new_tokens.min(max_new_tokens.max(1)),
+            seed: s.seed,
+            eos_token_ids: crate::text::DEFAULT_EOS_TOKEN_IDS.to_vec(),
         };
-        if refused {
-            return Err(Error::Config(
-                "去噪观察只跑官方文本条件单轨迹，且不启用负向引导".into(),
-            ));
-        }
-        if self.config.sigmas.len() != DEFAULT_TURBO_STEPS {
-            return Err(Error::Config(format!(
-                "去噪观察要求默认 Turbo 的 {DEFAULT_TURBO_STEPS} 步调度"
-            )));
-        }
-        let mut observation = DenoisingObservation::begin(request, self.config.sigmas.len())?;
-        let noise = observation.trajectories()[0].initial_noise().to_vec();
-        let mut state = self.prepare_generation(options, cancel, &mut progress, Some(noise))?;
-        if state.negative.is_some() {
-            return Err(Error::Config("去噪观察没有负向条件分支".into()));
-        }
-        self.denoise_observed_row(
-            &mut state,
-            crate::ObservationRow::Official,
-            &mut observation,
+        crate::rewrite::local::rewrite_with_components(
+            &mut self.text,
+            &mut self.vision,
+            &self.config.encoder.vision_config,
+            Some(&self.root),
+            self.precision,
+            &self.device,
+            crate::rewrite::local::DEFAULT_REWRITE_REFERENCE_RESOLUTION,
+            profile,
+            prompt,
+            images,
+            &options,
             cancel,
             &mut progress,
-            &mut on_cell,
-        )?;
-        Ok(observation)
+        )
     }
 
-    fn denoise_observed_row(
+    /// Reuse this loaded model's `TextEncoder` for pure-text completion
+    /// (e.g. TTS prompt enhancement).
+    pub fn complete_text(
         &mut self,
-        state: &mut Generation,
-        row: crate::ObservationRow,
-        observation: &mut crate::DenoisingObservation,
+        system: &str,
+        user: &str,
+        options: &crate::text::GenerateOptions,
         cancel: &AtomicBool,
-        progress: &mut impl FnMut(Progress),
-        on_cell: &mut impl FnMut(crate::ObservationRow, usize, &image::RgbaImage),
-    ) -> Result<()> {
-        while state.step < self.config.sigmas.len() {
-            check_cancel(cancel)?;
-            progress(Progress {
-                stage: "step",
-                current: state.step + 1,
-                total: self.config.sigmas.len(),
-            });
-            self.advance_generations(&mut [(state, cancel)], progress)?;
-            let latents = state.latents.clone();
-            let (width, height, h, w, channels) =
-                (state.width, state.height, state.h, state.w, state.channels);
-            let image =
-                self.decode_latents(latents, width, height, h, w, channels, cancel, progress)?;
-            let step = state.step;
-            observation.retain(row, step, image)?;
-            let cell = &observation.cells(row)[step - 1];
-            on_cell(row, cell.step, &cell.image);
-        }
-        Ok(())
+    ) -> Result<crate::text::GenerationOutput> {
+        self.text.complete_text(system, user, options, cancel)
     }
 
     fn prepare_generation(
@@ -322,7 +295,6 @@ impl Model {
         options: &Options,
         cancel: &AtomicBool,
         mut progress: &mut impl FnMut(Progress),
-        noise: Option<Vec<f32>>,
     ) -> Result<Generation> {
         options.validate()?;
         let (width, height) = options.output_dimensions()?;
@@ -449,15 +421,7 @@ impl Model {
         let h = height / 16;
         let w = width / 16;
         let channels = self.config.vae.z_dim;
-        // Channel-major noise. Observation passes this same vector back in so the
-        // official trajectory and any later one start from identical samples.
-        let noise = match noise {
-            Some(noise) => noise,
-            None => observation::latent_noise(channels, height, width, options.seed),
-        };
-        if noise.len() != channels * h * w {
-            return Err(Error::Config("初始噪声长度与画布不一致".into()));
-        }
+        let noise = gaussian_noise(channels * h * w, options.seed);
         let latents =
             Tensor::<3>::from_data(TensorData::new(noise, [1, channels, h * w]), &self.device)
                 .swap_dims(1, 2)
@@ -747,12 +711,6 @@ struct Generation {
 #[path = "batch.rs"]
 mod batch;
 pub use batch::{BatchStats, ImageBatch};
-#[path = "observation.rs"]
-mod observation;
-pub use observation::{
-    DEFAULT_TURBO_STEPS, DenoisingObservation, ObservationCell, ObservationRequest, ObservationRow,
-    OfficialObservation, RequestKind, Trajectory,
-};
 
 #[cfg(test)]
 mod tests {
@@ -805,184 +763,5 @@ mod tests {
             o.true_cfg_scale = value;
             assert!(o.validate().is_err());
         }
-    }
-
-    fn plain_observation() -> Options {
-        Options {
-            prompt: "一只茶壶".into(),
-            width: 512,
-            height: 512,
-            seed: 7,
-            observation: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn observation_accepts_plain_text_with_guidance_off_and_refuses_the_other_inputs() {
-        let request = ObservationRequest::accept(&plain_observation()).unwrap();
-        assert_eq!(request.prompt(), "一只茶壶");
-        assert_eq!(request.canvas(), (512, 512));
-        assert_eq!(request.seed(), 7);
-        assert!(!request.guidance_enabled());
-
-        let mut with_reference = plain_observation();
-        with_reference.images.push("ref.png".into());
-        let error = ObservationRequest::accept(&with_reference)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("参考图"), "{error}");
-
-        let mut with_negative = plain_observation();
-        with_negative.negative_prompt = Some(String::new());
-        let error = ObservationRequest::accept(&with_negative)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("负向"), "{error}");
-
-        let mut with_guidance = plain_observation();
-        with_guidance.true_cfg_scale = 2.0;
-        let error = ObservationRequest::accept(&with_guidance)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("引导"), "{error}");
-
-        // These inputs stay valid for an ordinary request.
-        for mut ordinary in [with_reference, with_negative, with_guidance] {
-            ordinary.observation = false;
-            assert!(ordinary.validate().is_ok());
-        }
-        let mut guided = plain_observation();
-        guided.observation = false;
-        guided.negative_prompt = Some("模糊".into());
-        guided.true_cfg_scale = 2.0;
-        assert!(guided.guidance_enabled());
-        assert!(guided.validate().is_ok());
-    }
-
-    #[test]
-    fn official_observation_retains_one_canvas_decode_per_default_turbo_step() {
-        assert_eq!(DEFAULT_TURBO_STEPS, 8);
-        let request = ObservationRequest::accept(&plain_observation()).unwrap();
-        let mut row = OfficialObservation::begin(request, DEFAULT_TURBO_STEPS).unwrap();
-        assert_eq!(row.trajectories(), 1);
-        assert!(!row.uses_negative_guidance());
-        assert!(row.is_official_text());
-        let expected = gaussian_noise(64 * (512 / 16) * (512 / 16), 7);
-        assert_eq!(row.initial_noise(), expected.as_slice());
-        assert!(
-            OfficialObservation::begin(
-                ObservationRequest::accept(&plain_observation()).unwrap(),
-                7,
-            )
-            .is_err()
-        );
-
-        for step in 1..=8 {
-            let image =
-                image::RgbaImage::from_pixel(512, 512, image::Rgba([step as u8, 9, 8, 255]));
-            row.retain(step, image).unwrap();
-            assert_eq!(row.cells().len(), step);
-            assert_eq!(row.cells()[0].image.get_pixel(0, 0).0, [1, 9, 8, 255]);
-        }
-        assert_eq!(
-            row.cells().iter().map(|cell| cell.step).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
-        );
-        for cell in row.cells() {
-            assert_eq!(cell.image.dimensions(), (512, 512));
-        }
-        let replacement = image::RgbaImage::from_pixel(512, 512, image::Rgba([99, 0, 0, 255]));
-        assert!(row.retain(1, replacement).is_err());
-        assert_eq!(row.cells().len(), 8);
-        assert_eq!(row.cells()[0].image.get_pixel(0, 0).0[0], 1);
-
-        let shrunk = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 0, 0, 255]));
-        assert!(row.retain(9, shrunk).is_err());
-        assert_eq!(row.cells()[7].image.dimensions(), (512, 512));
-
-        let other = OfficialObservation::begin(
-            ObservationRequest::accept(&Options {
-                seed: 8,
-                ..plain_observation()
-            })
-            .unwrap(),
-            8,
-        )
-        .unwrap();
-        assert_ne!(row.initial_noise(), other.initial_noise());
-    }
-
-    #[test]
-    fn ordinary_generation_keeps_one_trajectory_and_one_final_decode() {
-        let mut options = Options {
-            prompt: "一只茶壶".into(),
-            width: 512,
-            height: 320,
-            seed: 3,
-            negative_prompt: Some("模糊".into()),
-            true_cfg_scale: 2.0,
-            images: vec!["ref.png".into()],
-            observation: false,
-            ..Default::default()
-        };
-        let kind = options.request_kind().unwrap();
-        assert_eq!(kind.trajectories(), 1);
-        assert_eq!(kind.retained_decodes(), 1);
-        assert!(kind.negative_guidance());
-        assert!(!kind.decodes_after_each_step());
-
-        options.observation = true;
-        assert!(options.request_kind().is_err());
-
-        options.images.clear();
-        options.negative_prompt = None;
-        options.true_cfg_scale = 1.0;
-        options.observation = false;
-        let kind = options.request_kind().unwrap();
-        assert_eq!(kind.trajectories(), 1);
-        assert!(!kind.decodes_after_each_step());
-    }
-
-    #[test]
-    fn observation_runs_official_row_on_one_noise() {
-        let options = plain_observation();
-        let kind = options.request_kind().unwrap();
-        assert_eq!(kind.trajectories(), 1);
-        assert_eq!(kind.retained_decodes(), DEFAULT_TURBO_STEPS);
-        assert!(!kind.negative_guidance());
-        assert!(kind.decodes_after_each_step());
-        assert_eq!(ObservationRow::order(), [ObservationRow::Official]);
-
-        let observation = DenoisingObservation::begin(
-            ObservationRequest::accept(&options).unwrap(),
-            DEFAULT_TURBO_STEPS,
-        )
-        .unwrap();
-        let trajectories = observation.trajectories();
-        assert_eq!(trajectories.len(), 1);
-        let official = &trajectories[0];
-        assert!(official.is_official_text());
-        assert_eq!(official.prompt(), "一只茶壶");
-        assert_eq!(official.seed(), 7);
-        assert_eq!(official.canvas(), (512, 512));
-        assert!(!official.guidance_enabled());
-        assert!(!observation.uses_negative_guidance());
-        let expected = gaussian_noise(64 * (512 / 16) * (512 / 16), 7);
-        assert_eq!(official.initial_noise(), expected.as_slice());
-
-        let other = DenoisingObservation::begin(
-            ObservationRequest::accept(&Options {
-                seed: 8,
-                ..plain_observation()
-            })
-            .unwrap(),
-            DEFAULT_TURBO_STEPS,
-        )
-        .unwrap();
-        assert_ne!(
-            observation.trajectories()[0].initial_noise(),
-            other.trajectories()[0].initial_noise()
-        );
     }
 }

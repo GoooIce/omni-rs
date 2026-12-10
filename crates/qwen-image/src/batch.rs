@@ -59,7 +59,7 @@ impl ImageBatch {
         }
         let state = self
             .model
-            .prepare_generation(options, &cancel, &mut progress, None)?;
+            .prepare_generation(options, &cancel, &mut progress)?;
         let id = self.next;
         self.next += 1;
         self.active.push(Active { id, state, cancel });
