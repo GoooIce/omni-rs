@@ -47,7 +47,7 @@ def main():
     with log_path.open("w") as log:
         process=subprocess.Popen([str(args.binary.resolve()),"--remote"],cwd=ROOT,env=env,stdout=log,stderr=log)
         try:
-            app=startup.App(process,log_path,out);app.ready();app.click("creative_tab");app.click("image_generate")
+            app=startup.App(process,log_path,out);app.ready();app.click("image_tab");app.click("image_generate")
             app.wait(lambda: app.widget("image_generate")["enabled"],240)
             app.click("image_reference_choose")
             app.wait(lambda: "已取消" in app.widget("image_status")["t"],30)
@@ -75,7 +75,7 @@ def main():
             checks.append("cancel lazy vision loading and reuse the existing model")
             offset=len(app.events("qwen-image"));app.click("image_generate")
             app.wait(lambda: any(e["kind"]=="progress" for e in app.events("qwen-image")[offset:]),90)
-            assert not app.widget("image_reference_clear")["enabled"] and app.widget("language_tab")["enabled"]
+            assert not app.widget("image_reference_clear")["enabled"] and app.widget("speech_tab")["enabled"]
             start=time.monotonic();fill(app,"image_seed","99");report["input_response_seconds"]=time.monotonic()-start
             done=app.wait(lambda: next((e for e in app.events("qwen-image")[offset:] if e["kind"] in ["done","error","fatal"]),None),900)
             assert done["kind"]=="done",done
@@ -122,7 +122,7 @@ def main():
             app.click("image_save");app.wait(lambda: fallback.is_file() and app.widget("image_save")["enabled"],30)
             assert int.from_bytes(fallback.read_bytes()[16:20],"big")==256
             checks.append("text-to-image generation after editing and cancellation uses a fresh conditioning cache")
-            app.click("language_tab");offset=len(app.events());app.click("transcribe")
+            app.click("speech_tab");offset=len(app.events());app.click("transcribe")
             result=app.wait(lambda: next((e for e in app.events()[offset:] if e["kind"] in ["done","error","fatal"]),None),180)
             assert result["kind"]=="done" and result["text"]=="之前有顾客自己带酒水也没加收钱或者不让喝。",result
             checks.append("ASR regression after editing and text-to-image generation")

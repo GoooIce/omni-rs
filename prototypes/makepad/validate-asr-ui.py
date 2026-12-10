@@ -78,7 +78,7 @@ def main():
                 started = time.monotonic()
                 if microphone:
                     app.wait(lambda: "测试音源" in app.widget("input_status")["t"])
-                app.click("ping")
+                app.request("/activity")
                 observations = []
                 if pauses:
                     for turn in (1, 2):

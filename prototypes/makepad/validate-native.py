@@ -92,7 +92,7 @@ def run_sample(cancel=False):
     offset = len(engine_events())
     click("transcribe")
     start = time.monotonic()
-    click("ping")
+    request("/activity")
     latency = (time.monotonic() - start) * 1000
     if cancel:
         time.sleep(0.15)
@@ -117,7 +117,7 @@ def run_microphone(cancel=False, duration=6.74, repeats=1, stop_after=0.55):
     assert not widget("transcribe")["enabled"]
     assert not widget("microphone")["enabled"]
     ping_start = time.monotonic()
-    click("ping")
+    request("/activity")
     ping_ms = (time.monotonic() - ping_start) * 1000
     if cancel:
         time.sleep(stop_after)
@@ -148,13 +148,15 @@ try:
     match = wait_for(lambda: re.search(r"listening on (127\.0\.0\.1:\d+) pid=(\d+)", log_path.read_text()), 60)
     assert int(match[2]) == process.pid
     base = "http://" + match[1]
+    wait_for(lambda: (w := widget("speech_tab")) and w["r"][3] > 0, 30)
+    click("speech_tab")
     wait_for(lambda: (w := widget("transcribe")) and w["r"][3] > 0, 30)
     assert widget("model_title")["t"] == "转写模型"
     assert not (w := widget("load")) or w["r"][3] == 0, "manual preparation still visible"
     seq = request("/activity")["user_seq"]
     request("/w", k="resize", width=1000, height=1500, wait=1, if_user_seq=seq)
     click("asr_details_toggle")
-    click("ping")
+    request("/activity")
     wait_for(lambda: widget("transcribe")["enabled"])
     loading = [e for e in engine_events() if e["kind"] in ("loading", "ready")]
     assert len(loading) > 10 and loading[-1]["kind"] == "ready", loading

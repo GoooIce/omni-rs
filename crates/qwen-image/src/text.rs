@@ -753,7 +753,9 @@ impl TextEncoder {
     }
 
     /// Single-pass uncached forward returning the final RMSNorm + `lm_head`
-    /// logits for the last prompt position (useful as an independent oracle).
+    /// logits for the last prompt position (useful as an internal uncached
+    /// full-prefill parity check for KV-cached decoding, distinct from an
+    /// external PyTorch reference).
     pub fn prefill_last_logits(
         &mut self,
         layout: &PromptLayout,
@@ -782,6 +784,18 @@ impl TextEncoder {
         options: &GenerateOptions,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(Progress),
+    ) -> Result<GenerationOutput> {
+        self.generate_multimodal_with_logits(layout, images, options, cancel, progress, &mut |_| {})
+    }
+
+    fn generate_multimodal_with_logits(
+        &mut self,
+        layout: &PromptLayout,
+        images: &[crate::vision::Features],
+        options: &GenerateOptions,
+        cancel: &AtomicBool,
+        progress: &mut impl FnMut(Progress),
+        on_step_logits: &mut impl FnMut(&[f32]),
     ) -> Result<GenerationOutput> {
         options.validate()?;
         check_cancel(cancel)?;
@@ -823,6 +837,7 @@ impl TextEncoder {
         let mut finish_reason = FinishReason::Length;
         for step in 0..options.max_new_tokens {
             check_cancel(cancel)?;
+            on_step_logits(&logits);
             let next_id = sample_next_token(&logits, &generated, options, &mut rng)?;
             if options.eos_token_ids.contains(&next_id) {
                 finish_reason = FinishReason::Eos;
@@ -1290,30 +1305,48 @@ mod tests {
             eos_token_ids: vec![],
             ..Default::default()
         };
+        let mut cached_step_logits: Vec<Vec<f32>> = Vec::new();
         let out = encoder
-            .generate_multimodal(
+            .generate_multimodal_with_logits(
                 &layout,
                 std::slice::from_ref(&feature),
                 &opts,
                 &cancel,
                 &mut |_| {},
+                &mut |step_logits| cached_step_logits.push(step_logits.to_vec()),
             )
             .unwrap();
         assert_eq!(out.finish_reason, FinishReason::Length);
         assert_eq!(out.generated_tokens, 4);
         assert_eq!(out.token_ids.len(), 4);
+        assert_eq!(cached_step_logits.len(), 4);
 
-        // Independent oracle: uncached single-pass forward at each prefix length
-        // must produce identical argmax token IDs and logits (max abs diff < 1e-4).
+        // Uncached full-prefill parity check (internal KV-cache consistency
+        // check, distinct from an external PyTorch reference): uncached
+        // single-pass forward at each prefix length must produce identical
+        // argmax token IDs and matching full logit vectors (max abs diff < 1e-4).
         let mut extended = layout.clone();
         let mut next_pos = layout.next_position();
-        for &expected_id in &out.token_ids {
-            let oracle_logits = encoder
+        for (step, (&expected_id, cached_logits)) in
+            out.token_ids.iter().zip(&cached_step_logits).enumerate()
+        {
+            let uncached_logits = encoder
                 .prefill_last_logits(&extended, std::slice::from_ref(&feature), &cancel)
                 .unwrap();
+            assert_eq!(cached_logits.len(), uncached_logits.len());
+            let max_abs_diff = cached_logits
+                .iter()
+                .zip(&uncached_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs_diff < 1e-4,
+                "step {step} KV-cached logits diverged from uncached full-prefill: max_abs_diff={max_abs_diff}"
+            );
             let mut dummy_rng = SamplerRng::new(0);
-            let oracle_id = sample_next_token(&oracle_logits, &[], &opts, &mut dummy_rng).unwrap();
-            assert_eq!(expected_id, oracle_id);
+            let uncached_id =
+                sample_next_token(&uncached_logits, &[], &opts, &mut dummy_rng).unwrap();
+            assert_eq!(expected_id, uncached_id);
             extended.tokens.push(expected_id);
             extended.positions.push([next_pos as f64; 3]);
             next_pos += 1;

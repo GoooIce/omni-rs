@@ -242,6 +242,26 @@ pub struct State {
     history: ConversationHistory,
 }
 impl State {
+    fn apply_ready(&mut self) -> Option<PathBuf> {
+        self.ready = true;
+        self.can_continue = true;
+        self.loaded_path = self.loading_path.take();
+        self.loaded_path.clone()
+    }
+
+    fn apply_cleared(&mut self) {
+        self.history.clear();
+        self.response.clear();
+        self.pending_user.clear();
+        self.can_continue = true;
+    }
+
+    fn apply_unloaded(&mut self) {
+        self.ready = false;
+        self.loaded_path = None;
+        self.loading_path = None;
+    }
+
     fn new(runtime: crate::desktop_runtime::Runtime) -> Self {
         Self {
             engine: Engine::spawn_shared(SignalToUI::set_ui_signal, runtime),
@@ -525,11 +545,7 @@ impl App {
             }
             let mut status_message = update.message.clone();
             let status_tone = if update.kind == "ready" {
-                state.ready = true;
-                state.can_continue = true;
-                state.loaded_path = state.loading_path.take();
-                let loaded_path = state.loaded_path.clone();
-                state.history.clear();
+                let loaded_path = state.apply_ready();
                 self.clear_panel_load_error(cx, omni_hub::catalog::CheckpointId::Lfm3Omni2b);
                 if let Some(path) = loaded_path {
                     let _ = self.remember_checkpoint_directory(
@@ -539,10 +555,7 @@ impl App {
                 }
                 StatusTone::Ready
             } else if update.kind == "cleared" {
-                state.history.clear();
-                state.response.clear();
-                state.pending_user.clear();
-                state.can_continue = true;
+                state.apply_cleared();
                 StatusTone::Ready
             } else if matches!(update.kind, "done" | "cancelled") && state.submitted.is_some() {
                 if !update.text.is_empty() {
@@ -574,9 +587,7 @@ impl App {
                 update.kind,
                 "missing" | "load_cancelled" | "fatal" | "unloaded"
             ) {
-                state.ready = false;
-                state.loaded_path = None;
-                state.loading_path = None;
+                state.apply_unloaded();
                 if update.kind == "missing" {
                     self.notify_panel_missing(cx, omni_hub::catalog::CheckpointId::Lfm3Omni2b);
                     StatusTone::Error
@@ -1028,5 +1039,49 @@ mod tests {
         assert!(rendered.contains("[语音回复 · 0.5s]"));
         assert!(rendered.contains("已停止"));
         assert_eq!(history.selected_audio().map(|(n, _)| n), Some(1));
+    }
+
+    #[test]
+    fn reload_after_unload_preserves_retained_voice_history_until_explicit_clear() {
+        let mut state = State::new(crate::desktop_runtime::Runtime::default());
+        state.loading_path = Some(PathBuf::from("/models/LFM3-Omni-2B"));
+        state.apply_ready();
+
+        let voice_turn: Arc<[f32]> = Arc::from(vec![0.15f32; 24_000]);
+        state.history.push_turn(
+            "文字：介绍一下你自己".to_owned(),
+            "我是全能语音助手。".to_owned(),
+            Some(voice_turn.clone()),
+            false,
+        );
+        assert!(state.history.has_audio());
+
+        // LRU eviction or manual unload followed by reload must retain prior turns & voice audio.
+        state.apply_unloaded();
+        assert!(!state.ready);
+        state.loading_path = Some(PathBuf::from("/models/LFM3-Omni-2B"));
+        state.apply_ready();
+        assert!(state.ready);
+        assert!(
+            state.history.has_audio(),
+            "reloading Omni after unload must preserve retained voice history"
+        );
+        let (turn_index, retained_pcm) = state
+            .history
+            .selected_audio()
+            .expect("retained audio must still be selectable");
+        assert_eq!(turn_index, 1);
+        assert_eq!(retained_pcm.len(), voice_turn.len());
+        assert!(
+            state
+                .history
+                .render_transcript("", "")
+                .contains("我是全能语音助手。")
+        );
+
+        // Explicit new conversation clears retained history.
+        state.apply_cleared();
+        assert!(!state.history.has_audio());
+        assert!(state.history.render_transcript("", "").is_empty());
     }
 }

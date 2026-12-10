@@ -59,6 +59,7 @@ def main():
             def terminal(prefix, offset=0):
                 return app.wait(lambda: next((e for e in app.events(prefix)[offset:] if e["kind"] in ("done", "cancelled", "load_cancelled", "error", "fatal")), None), 180)
 
+            app.ensure_speech()
             app.wait(lambda: app.widget("running_stop")["enabled"])
             app.click("running_stop")
             event = terminal("r2t2")
@@ -74,9 +75,10 @@ def main():
             assert original == "之前有顾客自己带酒水也没加收钱或者不让喝。", original
             check("ASR checkpoint loading stops, retry loads and transcribes the official sample")
 
-            app.click("asr_translate")
+            app.click("translation_source_asr")
+            app.click("translation_run")
             app.wait(lambda: any(e["kind"] == "loading" for e in app.events("translation")))
-            app.click("creative_tab")
+            app.click("image_tab")
             helper.fill(app, "image_prompt", "A quiet garden at sunset")
             assert not app.events("qwen-image"), "inactive model loaded while translation occupied runtime"
             assert app.widget("running_stop")["enabled"]
@@ -84,7 +86,7 @@ def main():
             event = terminal("translation")
             assert event["kind"] == "load_cancelled", event
             assert not any(e["kind"] == "translation" for e in app.events("translation"))
-            assert not app.events("qwen-image"), "opening the creative workspace must not load image weights"
+            assert not app.events("qwen-image"), "opening the image workspace must not load image weights"
             app.wait(lambda: "载入" in app.widget("image_generate")["t"] and app.widget("image_generate")["enabled"])
             app.click("image_generate")
             app.wait(lambda: any(e["kind"] == "loading" for e in app.events("qwen-image")))
@@ -94,21 +96,21 @@ def main():
             assert event["kind"] == "load_cancelled", event
             check("Tabs and input remain usable during loading; global stop cancels cold translation without continuation; explicit image load starts only once idle and is cancellable")
 
-            app.click("language_tab")
-            if app.widget("asr_translate")["t"] != "翻译":
-                app.click("asr_translate")
-                app.wait(lambda: app.widget("asr_translate")["t"] == "翻译", 240)
+            app.click("speech_tab")
+            app.click("translation_source_asr")
+            if app.widget("translation_run")["t"] != "翻译":
+                app.click("translation_run")
+                app.wait(lambda: app.widget("translation_run")["t"] == "翻译", 240)
             offset = len(app.events("translation"))
-            app.click("asr_translate")
-            app.click("language_tab")
+            app.click("translation_run")
             helper.fill(app, "tts_text", "你好，很高兴认识你。今天一起听听这个声音，感受它的语气和节奏。")
             assert not app.events("breeze"), "TTS stole cold translation continuation"
             event = terminal("translation", offset)
             assert event["kind"] == "done" and event["text"].strip(), event
-            app.wait(lambda: app.widget("asr_translation_to_tts")["enabled"])
+            app.wait(lambda: app.widget("translation_to_tts")["enabled"])
             draft = app.widget("tts_text")["val"]
-            app.click("asr_translation_to_tts")
-            assert app.widget("tts_text")["val"] == app.widget("asr_translation")["val"]
+            app.click("translation_to_tts")
+            assert app.widget("tts_text")["val"] == app.widget("translation_output")["val"]
             helper.fill(app, "tts_text", draft)
             assert not app.events("breeze"), "TTS remains cold until explicitly requested"
             app.wait(lambda: "载入" in app.widget("tts_synthesize")["t"] and app.widget("tts_synthesize")["enabled"])
@@ -127,7 +129,8 @@ def main():
             long_text = "请保留全部细节。今天天气很好，我们在公园里散步，讨论接下来的旅行计划。" * 40
             helper.fill(app, "tts_text", long_text)
             translation_offset = len(app.events("translation"))
-            app.click("tts_translate")
+            app.click("translation_source_tts")
+            app.click("translation_run")
             app.wait(lambda: app.widget("running_stop")["enabled"] and app.widget("playback_stop")["r"][3] > 0)
             app.click("playback_stop")
             app.wait(lambda: app.widget("playback_stop")["r"][3] == 0)
@@ -147,7 +150,7 @@ def main():
             before_stop = app.widget("running_stop")["r"]
             app.request("/m", k="scroll", x=500, y=600, dy=650, wait=1, if_user_seq=seq)
             assert app.widget("running_stop")["r"] == before_stop
-            assert before_stop[3] > 0 and app.widget("language_tab")["r"][3] > 0
+            assert before_stop[3] > 0 and app.widget("speech_tab")["r"][3] > 0
             app.screenshot("scroll-with-global-stop")
             app.request("/w", k="resize", width=1000, height=1500, wait=1, if_user_seq=seq)
             app.request("/m", k="scroll", x=500, y=600, dy=-2000, wait=1, if_user_seq=seq)
@@ -159,7 +162,8 @@ def main():
 
             helper.fill(app, "tts_text", long_text)
             translation_offset = len(app.events("translation"))
-            app.click("tts_translate")
+            app.click("translation_source_tts")
+            app.click("translation_run")
             app.click("tts_replay")
             app.wait(lambda: app.widget("playback_stop")["r"][3] > 0)
             app.screenshot("playback-and-translation")

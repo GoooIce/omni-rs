@@ -6,7 +6,86 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Conservative character ceiling for `voice_instruction` when Breeze's
+/// `tokenizer.json` is unavailable on disk. Keeps room alongside a 128-token
+/// speech segment and audio frames inside `MAX_SEQ_LEN = 2048`.
+const FALLBACK_MAX_INSTRUCTION_CHARS: usize = 1024;
+/// Maximum total UTF-8 byte ceiling for enhanced speech scripts matching `omni-api`.
+const FALLBACK_MAX_SPEECH_BYTES: usize = 32_768;
+
+/// Lightweight Breeze-TTS prompt budget checker that validates token legality
+/// and sequence-length limits without loading GPU weights.
+pub struct PromptBudget {
+    tokenizer: Option<tokenizers::Tokenizer>,
+}
+
+impl PromptBudget {
+    /// Load only `tokenizer.json` from a Breeze-TTS-2 checkpoint directory.
+    /// Falls back to conservative character limits if the file is absent.
+    pub fn from_checkpoint_dir(directory: &Path) -> Self {
+        let tokenizer = tokenizers::Tokenizer::from_file(directory.join("tokenizer.json")).ok();
+        Self { tokenizer }
+    }
+
+    pub fn from_tokenizer(tokenizer: tokenizers::Tokenizer) -> Self {
+        Self {
+            tokenizer: Some(tokenizer),
+        }
+    }
+
+    pub fn fallback() -> Self {
+        Self { tokenizer: None }
+    }
+
+    pub fn has_tokenizer(&self) -> bool {
+        self.tokenizer.is_some()
+    }
+
+    pub fn within_budget(&self, speech_text: &str, voice_instruction: &str) -> bool {
+        match &self.tokenizer {
+            Some(tokenizer) => within_tokenizer_budget(tokenizer, speech_text, voice_instruction),
+            None => within_fallback_budget(speech_text, voice_instruction),
+        }
+    }
+}
+
+/// Exact Breeze tokenizer budget check: verifies every split speech segment plus
+/// `voice_instruction` tokenizes cleanly (no audio placeholder IDs) and fits
+/// inside `MAX_SEQ_LEN` with room for generated audio frames (`frame_ceiling`).
+pub fn within_tokenizer_budget(
+    tokenizer: &tokenizers::Tokenizer,
+    speech_text: &str,
+    voice_instruction: &str,
+) -> bool {
+    if crate::prompt_ids_with_tokenizer(tokenizer, speech_text, voice_instruction).is_err() {
+        return false;
+    }
+    let Ok(splitter) = crate::Splitter::new(tokenizer) else {
+        return false;
+    };
+    let Ok(segments) = splitter.split(speech_text, crate::ScriptBudget::default()) else {
+        return false;
+    };
+    if segments.is_empty() {
+        return false;
+    }
+    segments.iter().all(|segment| {
+        crate::prompt_ids_with_tokenizer(tokenizer, &segment.text, voice_instruction).is_ok_and(
+            |ids| {
+                crate::frame_ceiling(crate::MAX_NEW_TOKENS, ids.len(), crate::MAX_SEQ_LEN).is_ok()
+            },
+        )
+    })
+}
+
+fn within_fallback_budget(speech_text: &str, voice_instruction: &str) -> bool {
+    !speech_text.trim().is_empty()
+        && speech_text.len() <= FALLBACK_MAX_SPEECH_BYTES
+        && voice_instruction.chars().count() <= FALLBACK_MAX_INSTRUCTION_CHARS
+}
 
 const EVENTS_EN: [&str; 4] = ["(laugh)", "(cough)", "(clears throat)", "(sigh)"];
 const EVENTS_ZH: [&str; 4] = ["[笑]", "[咳嗽]", "[清嗓子]", "[叹气]"];
@@ -589,5 +668,83 @@ mod tests {
         assert!(message.contains("明天上午九点开会"));
         assert!(message.contains("年轻女性，温柔"));
         assert!(!message.contains("参考文字"));
+    }
+
+    #[test]
+    fn prompt_budget_enforces_instruction_and_tokenizer_ceilings_without_gpu_weights() {
+        // 1) Fallback budget rejects runaway voice instruction and empty speech.
+        let fallback = PromptBudget::fallback();
+        assert!(!fallback.has_tokenizer());
+        assert!(fallback.within_budget("明天上午九点开会", "年轻女性，温柔自然"));
+        assert!(!fallback.within_budget("   ", "年轻女性"));
+        let huge_instruction = "温柔".repeat(FALLBACK_MAX_INSTRUCTION_CHARS);
+        assert!(
+            !fallback.within_budget("明天上午九点开会", &huge_instruction),
+            "fallback budget must reject oversized voice instruction"
+        );
+
+        // 2) Tokenizer-backed PromptBudget enforces exact MAX_SEQ_LEN ceiling per segment
+        //    and loads only tokenizer.json from a checkpoint directory (no GPU weights).
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 1, "content": "[S0]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<ins_bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<ins_eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "hello": 4,
+                    "world": 5,
+                    "gentle": 6
+                },
+                "unk_token": "<unk>"
+            }
+        });
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "breeze-prompt-budget-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_vec(&tok_json).unwrap(),
+        )
+        .unwrap();
+
+        let budget = PromptBudget::from_checkpoint_dir(&dir);
+        assert!(budget.has_tokenizer());
+        assert!(budget.within_budget("hello world", "gentle"));
+
+        // An instruction with >= MAX_SEQ_LEN tokens exceeds frame_ceiling and must fail.
+        let over_seq_instruction = vec!["gentle"; crate::MAX_SEQ_LEN].join(" ");
+        assert!(
+            !budget.within_budget("hello world", &over_seq_instruction),
+            "tokenizer budget must reject prompts exceeding MAX_SEQ_LEN"
+        );
+        let over_answer = json_answer("hello world", &over_seq_instruction);
+        let en_source = Source {
+            speech_text: "hello world".into(),
+            voice_instruction: "gentle".into(),
+        };
+        assert!(
+            validate_answer(&en_source, &over_answer, |s, i| budget.within_budget(s, i))
+                .unwrap_err()
+                .contains("上限")
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

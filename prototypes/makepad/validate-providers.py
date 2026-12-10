@@ -31,7 +31,6 @@ def load_module(name, filename):
 
 
 startup = load_module("prov_startup", "validate-startup.py")
-music_helper = load_module("prov_music", "validate-music.py")
 
 
 def sha256_hex(data: bytes) -> str:
@@ -231,6 +230,7 @@ def main():
                     app.request("/click", x=x + width / 2, y=y + height / 2, wait=1, if_user_seq=seq)
 
                 # 1. Default startup: zero external network requests, all badges Local.
+                app.click("speech_tab")
                 app.wait(lambda: (w := app.widget("asr_provider_badge")) and w["r"][3] > 0, 20)
                 assert len(recorded) == 0, f"unexpected startup requests: {recorded}"
                 assert "本地模型" in app.widget("asr_provider_badge")["t"]
@@ -249,13 +249,13 @@ def main():
                 app.screenshot("01-magpie-preset")
 
                 # Point Magpie profile at local mock server, test masked 0600 API key save/reveal/clear, and fetch /v1/models.
-                music_helper.fill(app, "provider_base_url_input", base_url)
+                startup.fill(app, "provider_base_url_input", base_url)
                 app.click("provider_save")
                 app.wait(lambda: "已保存外部提供方" in app.widget("provider_save_status")["t"], 10)
 
                 secret = gw_state["leaked_secret"]
                 app.reveal("provider_api_key_input")
-                music_helper.fill(app, "provider_api_key_input", secret)
+                startup.fill(app, "provider_api_key_input", secret)
                 app.click("provider_api_key_save")
                 app.wait(lambda: app.widget("provider_api_key_input")["val"] == "••••••••", 10)
                 assert creds_file.is_file()
@@ -272,14 +272,15 @@ def main():
                 app.screenshot("02-models-fetched")
                 check("Magpie preset populates http://127.0.0.1:3425/v1, 0600 key masking works, and /v1/models fetches models")
 
-                # 2b. Add a custom OpenAI-compatible profile with custom_headers, switch profiles,
+                # 2b. Add a custom OpenAI-compatible profile with custom_headers (inside advanced section), switch profiles,
                 #     and confirm custom_headers survive save + profile switching.
                 app.reveal("provider_preset_custom")
                 app.click("provider_preset_custom")
+                app.reveal("provider_id_input")
                 app.wait(lambda: app.widget("provider_id_input")["val"] == "custom-openai", 10)
-                music_helper.fill(app, "provider_name_input", "自定义路由网关")
-                music_helper.fill(app, "provider_base_url_input", base_url)
-                music_helper.fill(app, "provider_custom_headers_input", "X-Omni-Test: custom-header-ok")
+                startup.fill(app, "provider_name_input", "自定义路由网关")
+                startup.fill(app, "provider_base_url_input", base_url)
+                startup.fill(app, "provider_custom_headers_input", "X-Omni-Test: custom-header-ok")
                 app.click("provider_save")
                 app.wait(lambda: "自定义路由网关" in app.widget("provider_save_status")["t"], 10)
                 app.click("provider_profile_prev")
@@ -292,14 +293,14 @@ def main():
 
                 # 3. Independently switch ASR slot only -> verify other slots remain Local.
                 app.reveal("slot_asr_model")
-                music_helper.fill(app, "slot_asr_model", "whisper-large")
+                startup.fill(app, "slot_asr_model", "whisper-large")
                 app.click("slot_asr_external")
                 app.wait(lambda: "Magpie 本地网关 / whisper-large" in app.widget("slot_asr_badge")["t"], 10)
                 assert app.widget("slot_tts_badge")["t"] == "本地模型"
                 assert app.widget("slot_translation_badge")["t"] == "本地模型"
                 assert app.widget("slot_enhance_badge")["t"] == "本地模型"
 
-                # Return to Language workspace and verify ASR external badge, disabled streaming speeds, and live transcription.
+                # Return to Speech workspace and verify ASR external badge, disabled streaming speeds, and live transcription.
                 click_fixed("settings_toggle")
                 app.wait(lambda: (w := app.widget("asr_provider_badge")) and w["r"][3] > 0, 15)
                 assert "Magpie 本地网关 / whisper-large" in app.widget("asr_provider_badge")["t"]
@@ -312,7 +313,7 @@ def main():
                 assert not app.widget("speed_balanced")["enabled"]
                 assert "批处理" in app.widget("speed_hint")["t"]
                 app.reveal("audio_path")
-                music_helper.fill(app, "audio_path", str(sample_wav))
+                startup.fill(app, "audio_path", str(sample_wav))
                 app.reveal("asr_details_toggle")
                 app.click("asr_details_toggle")
 
@@ -327,16 +328,16 @@ def main():
                 app.wait(lambda: (w := app.widget("settings_tab_providers")) and w["r"][3] > 0, 15)
 
                 app.reveal("slot_enhance_model")
-                music_helper.fill(app, "slot_enhance_model", "qwen-pe")
+                startup.fill(app, "slot_enhance_model", "qwen-pe")
                 app.click("slot_enhance_external")
 
                 app.reveal("slot_tts_model")
-                music_helper.fill(app, "slot_tts_model", "tts-hd")
-                music_helper.fill(app, "slot_tts_voice", "nova")
+                startup.fill(app, "slot_tts_model", "tts-hd")
+                startup.fill(app, "slot_tts_voice", "nova")
                 app.click("slot_tts_external")
 
                 app.reveal("slot_translation_model")
-                music_helper.fill(app, "slot_translation_model", "qwen-mt")
+                startup.fill(app, "slot_translation_model", "qwen-mt")
                 app.click("slot_translation_provider")
                 app.wait(lambda: "自定义路由网关" in app.widget("slot_translation_provider")["t"], 10)
                 app.click("slot_translation_external")
@@ -347,10 +348,10 @@ def main():
 
                 # Verify Translation external flow (no local Hy-MT load) routed via custom profile + custom header.
                 assert "自定义路由网关 / qwen-mt" in app.widget("translation_provider_badge")["t"]
-                assert app.widget("asr_translate")["t"] == "翻译"
-                app.reveal("asr_translate")
-                app.click("asr_translate")
-                app.wait(lambda: "External gateway transcription succeeded" in app.widget("asr_translation")["val"], 15)
+                app.reveal("translation_run")
+                assert app.widget("translation_run")["t"] == "翻译"
+                app.click("translation_run")
+                app.wait(lambda: "External gateway transcription succeeded" in app.widget("translation_output")["val"], 15)
                 assert any(
                     r["path"] == "/v1/chat/completions" and r.get("custom_header") == "custom-header-ok"
                     for r in recorded
@@ -365,44 +366,37 @@ def main():
                 assert not app.widget("tts_design_mode")["enabled"]
                 assert app.widget("tts_external_notice")["r"][3] > 0
                 assert "Breeze 本地声音克隆" in app.widget("tts_external_notice")["t"]
-                music_helper.fill(app, "tts_text", "你好外部语音合成")
+                startup.fill(app, "tts_text", "你好外部语音合成")
                 app.click("tts_synthesize")
                 app.wait(lambda: "外部合成完成" in app.widget("tts_status")["t"], 15)
                 assert app.widget("tts_replay")["enabled"]
                 assert app.widget("tts_save")["enabled"]
-                app.screenshot("04-language-all-external")
+                app.screenshot("04-speech-all-external")
                 check("TTS external slot decoded WAV via /v1/audio/speech, enabled replay/save, and disabled Breeze-only controls with explanation")
 
-                # 5. Creative page: Image Prompt Rewrite via external OpenAI-compatible Rewriter + observation mode guard.
-                app.click("creative_tab")
-                app.wait(lambda: "●" in app.widget("creative_tab")["t"], 10)
+                # 5. Image workspace: Prompt Rewrite via external OpenAI-compatible Rewriter + undo restore.
+                app.click("image_tab")
+                app.wait(lambda: "●" in app.widget("image_tab")["t"], 10)
                 app.wait(lambda: (w := app.widget("image_rewrite_badge")) and w["r"][3] > 0, 15)
                 assert "Magpie 本地网关 / qwen-pe" in app.widget("image_rewrite_badge")["t"]
                 app.reveal("image_prompt")
-                music_helper.fill(app, "image_prompt", "玻璃音乐厅")
+                startup.fill(app, "image_prompt", "玻璃音乐厅")
                 app.reveal("image_rewrite")
                 app.click("image_rewrite")
                 app.wait(lambda: "luminous glass concert hall" in app.widget("image_prompt")["val"], 15)
-                app.reveal("image_settings_toggle")
-                app.click("image_settings_toggle")
                 app.reveal("image_width")
                 app.wait(lambda: (w := app.widget("image_width")) and w["r"][3] > 0, 10)
                 assert app.widget("image_width")["val"] == "2752"
                 assert app.widget("image_height")["val"] == "1536"
-                app.reveal("image_observe_toggle")
-                app.click("image_observe_toggle")
-                app.reveal("image_rewrite")
-                app.wait(lambda: not app.widget("image_rewrite")["enabled"], 10)
-                assert app.widget("image_rewrite_hint")["r"][3] > 0
-                assert "去噪观察模式不支持" in app.widget("image_rewrite_hint")["t"]
-                app.screenshot("05-creative-image-rewrite")
-                app.reveal("image_observe_toggle")
-                app.click("image_observe_toggle")
-                check("Image prompt rewrite ran via external /v1/chat/completions, applied 16:9 ratio, and disabled in observation mode")
+                app.reveal("image_rewrite_undo")
+                app.click("image_rewrite_undo")
+                app.wait(lambda: app.widget("image_prompt")["val"] == "玻璃音乐厅", 10)
+                app.screenshot("05-image-rewrite")
+                check("Image prompt rewrite ran via external /v1/chat/completions, applied 16:9 ratio, and undo restored original prompt")
 
                 # 6. External 401 failure: explicit Retry + Switch to Local, zero silent fallback, zero secret leakage.
-                app.click("language_tab")
-                app.wait(lambda: "●" in app.widget("language_tab")["t"], 10)
+                app.click("speech_tab")
+                app.wait(lambda: "●" in app.widget("speech_tab")["t"], 10)
                 app.wait(lambda: (w := app.widget("tts_synthesize")) and w["r"][3] > 0, 15)
                 # Save a secret under magpie-local so redaction is tested end-to-end through the native UI.
                 click_fixed("settings_toggle")
@@ -412,7 +406,7 @@ def main():
                     app.click("provider_profile_prev")
                     app.wait(lambda: app.widget("provider_id_input")["val"] == "magpie-local", 10)
                 app.reveal("provider_api_key_input")
-                music_helper.fill(app, "provider_api_key_input", secret)
+                startup.fill(app, "provider_api_key_input", secret)
                 app.click("provider_api_key_save")
                 app.wait(lambda: app.widget("provider_api_key_input")["val"] == "••••••••", 10)
                 click_fixed("settings_toggle")

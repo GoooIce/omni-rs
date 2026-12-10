@@ -167,32 +167,63 @@ enum RawIoKind {
     OtherOs,
 }
 
+fn extract_os_errno(lower: &str) -> Option<i32> {
+    let prefix = "os error ";
+    let mut rest = lower;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let boundary_ok = after
+                .as_bytes()
+                .get(digits_len)
+                .is_none_or(|b| !b.is_ascii_alphanumeric());
+            if boundary_ok && let Ok(code) = after[..digits_len].parse::<i32>() {
+                return Some(code);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+fn classify_io_error_kind(kind: std::io::ErrorKind) -> RawIoKind {
+    match kind {
+        std::io::ErrorKind::NotFound => RawIoKind::NotFound,
+        std::io::ErrorKind::PermissionDenied => RawIoKind::PermissionDenied,
+        std::io::ErrorKind::NotADirectory => RawIoKind::NotADirectory,
+        std::io::ErrorKind::IsADirectory => RawIoKind::IsADirectory,
+        std::io::ErrorKind::StorageFull => RawIoKind::NoSpace,
+        _ => RawIoKind::OtherOs,
+    }
+}
+
 fn classify_raw_io_error(raw_error: &str) -> Option<RawIoKind> {
     let lower = raw_error.to_ascii_lowercase();
-    if lower.contains("(os error 2)")
-        || lower.contains("os error 2")
-            && !lower.contains("os error 20")
-            && !lower.contains("os error 21")
-            && !lower.contains("os error 28")
-        || lower.contains("no such file or directory")
+    if let Some(code) = extract_os_errno(&lower) {
+        return Some(match code {
+            2 => RawIoKind::NotFound,
+            13 => RawIoKind::PermissionDenied,
+            20 => RawIoKind::NotADirectory,
+            21 => RawIoKind::IsADirectory,
+            28 => RawIoKind::NoSpace,
+            _ => RawIoKind::OtherOs,
+        });
+    }
+    if lower.contains("no such file or directory")
         || lower.contains("cannot find the file")
         || lower.contains("cannot find the path")
         || lower.contains("entity not found")
     {
         Some(RawIoKind::NotFound)
-    } else if lower.contains("os error 13")
-        || lower.contains("permission denied")
-        || lower.contains("access is denied")
-    {
+    } else if lower.contains("permission denied") || lower.contains("access is denied") {
         Some(RawIoKind::PermissionDenied)
-    } else if lower.contains("os error 20") || lower.contains("not a directory") {
+    } else if lower.contains("not a directory") {
         Some(RawIoKind::NotADirectory)
-    } else if lower.contains("os error 21") || lower.contains("is a directory") {
+    } else if lower.contains("is a directory") {
         Some(RawIoKind::IsADirectory)
-    } else if lower.contains("os error 28") || lower.contains("no space left on device") {
+    } else if lower.contains("no space left on device") {
         Some(RawIoKind::NoSpace)
-    } else if lower.contains("os error ") {
-        Some(RawIoKind::OtherOs)
     } else {
         None
     }
@@ -254,17 +285,7 @@ pub fn format_checkpoint_io_error(id: CheckpointId, directory: &Path, raw_error:
     }
 }
 
-/// Translate low-level file read/write I/O errors (WAV, reference image, media,
-/// export output) into actionable Chinese diagnostics naming the path.
-pub fn format_file_io_error(role: &str, path: &Path, raw_error: &str) -> String {
-    let path_str = path.to_string_lossy();
-    let trimmed = path_str.trim();
-    if trimmed.is_empty() {
-        return format!("尚未选择{role}，请先选择有效文件。");
-    }
-    let Some(kind) = classify_raw_io_error(raw_error) else {
-        return raw_error.to_owned();
-    };
+fn format_file_io_kind(role: &str, path: &Path, kind: RawIoKind) -> String {
     let display = path.display();
     match kind {
         RawIoKind::NotFound => {
@@ -284,6 +305,29 @@ pub fn format_file_io_error(role: &str, path: &Path, raw_error: &str) -> String 
         }
         RawIoKind::OtherOs => format!("读写{role}失败（{display}），请检查文件状态后重试。"),
     }
+}
+
+/// Prefer typed `std::io::ErrorKind` when callers hold a `std::io::Error` directly.
+pub fn format_std_file_io_error(role: &str, path: &Path, err: &std::io::Error) -> String {
+    let path_str = path.to_string_lossy();
+    if path_str.trim().is_empty() {
+        return format!("尚未选择{role}，请先选择有效文件。");
+    }
+    format_file_io_kind(role, path, classify_io_error_kind(err.kind()))
+}
+
+/// Translate low-level file read/write I/O errors (WAV, reference image, media,
+/// export output) into actionable Chinese diagnostics naming the path.
+pub fn format_file_io_error(role: &str, path: &Path, raw_error: &str) -> String {
+    let path_str = path.to_string_lossy();
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return format!("尚未选择{role}，请先选择有效文件。");
+    }
+    let Some(kind) = classify_raw_io_error(raw_error) else {
+        return raw_error.to_owned();
+    };
+    format_file_io_kind(role, path, kind)
 }
 
 /// Safety net preventing raw `os error 2` / `No such file or directory` strings
@@ -400,6 +444,64 @@ mod tests {
         assert_eq!(
             sanitize_raw_io_error("引导强度须为大于 1 的数字", "ctx"),
             "引导强度须为大于 1 的数字"
+        );
+    }
+
+    #[test]
+    fn os_error_22_and_24_are_not_misclassified_as_not_found() {
+        let path = Path::new("/tmp/sample.wav");
+
+        let einval = format_file_io_error("音频文件", path, "Invalid argument (os error 22)");
+        assert!(
+            !einval.contains("找不到"),
+            "os error 22 must never be misclassified as NotFound: {einval}"
+        );
+        assert!(
+            !einval.contains("os error 22"),
+            "raw errno must be translated: {einval}"
+        );
+
+        let emfile = format_file_io_error("音频文件", path, "Too many open files (os error 24)");
+        assert!(
+            !emfile.contains("找不到"),
+            "os error 24 must never be misclassified as NotFound: {emfile}"
+        );
+        assert!(
+            !emfile.contains("os error 24"),
+            "raw errno must be translated: {emfile}"
+        );
+
+        let sanitized_22 = sanitize_raw_io_error("Invalid argument (os error 22)", "请重试");
+        assert!(
+            !sanitized_22.contains("找不到"),
+            "sanitized os error 22 must not claim NotFound: {sanitized_22}"
+        );
+
+        let sanitized_130 = sanitize_raw_io_error("Owner died (os error 130)", "请重试");
+        assert!(
+            !sanitized_130.contains("权限不足"),
+            "os error 130 must not match os error 13: {sanitized_130}"
+        );
+
+        let typed_invalid = format_std_file_io_error(
+            "参考图",
+            path,
+            &std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid"),
+        );
+        assert!(!typed_invalid.contains("找不到"), "got: {typed_invalid}");
+        assert!(
+            typed_invalid.contains("读写参考图失败"),
+            "got: {typed_invalid}"
+        );
+
+        let typed_missing = format_std_file_io_error(
+            "参考图",
+            path,
+            &std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+        );
+        assert!(
+            typed_missing.contains("找不到参考图"),
+            "got: {typed_missing}"
         );
     }
 

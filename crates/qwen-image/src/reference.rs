@@ -1,7 +1,8 @@
 //! Reference image preparation: Pillow-compatible RGBA Lanczos, white-matted VL
 //! patches, and four-channel VAE input. The application never invokes Python.
 use crate::{Error, Result, check_cancel};
-use image::{ImageDecoder, RgbaImage};
+use image::ImageDecoder;
+pub use image::RgbaImage;
 use std::{path::Path, sync::atomic::AtomicBool};
 
 pub const MAX_REFERENCES: usize = 4;

@@ -176,7 +176,7 @@ def plan(root, profile, output):
                                     "--example", "asr-regression"])
         for name, script in [("asr-matrix", "validate-asr.py"), ("pause", "validate-pause.py"),
                              ("lifecycle", "validate-lifecycle.py"),
-                             ("tts", "validate-tts.py"), ("music", "validate-music.py"),
+                             ("tts", "validate-tts.py"),
                              ("workspaces", "validate-workspaces.py")]:
             flags = ["--device-output-muted", "--long-stream"] if name == "tts" else []
             add(name, [python, "prototypes/makepad/" + script, "--output", str(output / name), *flags], 3600)

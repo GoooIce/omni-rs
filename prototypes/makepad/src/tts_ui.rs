@@ -91,6 +91,7 @@ pub struct State {
     saving_snapshot: Option<crate::export::Snapshot>,
     exporting: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     path: PathBuf,
+    loaded_path: Option<PathBuf>,
     initialized: bool,
     ready: bool,
     busy: bool,
@@ -152,6 +153,7 @@ impl State {
             saving_snapshot: None,
             exporting: None,
             path,
+            loaded_path: None,
             initialized: false,
             ready: false,
             busy: false,
@@ -372,7 +374,9 @@ impl App {
         t.busy = true;
         t.loading = true;
         t.reusable = false;
-        if matches!(t.reference, Some(ReferenceSelection::Designed)) {
+        if matches!(t.reference, Some(ReferenceSelection::Designed))
+            && t.loaded_path.as_ref().is_some_and(|prev| prev != &t.path)
+        {
             t.reference = None;
             self.ui
                 .text_input(cx, ids!(tts_reference_text))
@@ -657,6 +661,7 @@ impl App {
                 "ready" => {
                     t.ready = true;
                     t.loading = false;
+                    t.loaded_path = Some(t.path.clone());
                     let remember_path = t.remember.then(|| {
                         t.remember = false;
                         t.path.clone()
@@ -1314,7 +1319,7 @@ impl App {
                         }
                     }
                     SpeechEnhancementAvailability::LocalQwenTextEncoder { checkpoint } => {
-                        let (enhance_seed, prompt) = {
+                        let (breeze_checkpoint, enhance_seed, prompt) = {
                             let t = self.tts.as_mut().unwrap();
                             t.pending = Pending::LocalEnhancing {
                                 reference: reference.clone(),
@@ -1322,12 +1327,14 @@ impl App {
                                 speech_seed: seed,
                             };
                             (
+                                t.path.clone(),
                                 t.session.next_seed(),
                                 t.session.enhancer_prompt().to_string(),
                             )
                         };
                         let result = self.submit_local_speech_enhance(
                             checkpoint,
+                            breeze_checkpoint,
                             omni_breeze_tts::enhancement::Source {
                                 speech_text: text,
                                 voice_instruction: instruction,

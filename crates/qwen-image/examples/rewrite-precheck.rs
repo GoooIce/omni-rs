@@ -107,8 +107,9 @@ fn main() {
     let load_seconds = load_start.elapsed().as_secs_f64();
     eprintln!("Loaded text_encoder + lm_head in {load_seconds:.2}s");
 
-    // Quick Metal FP16 KV-cache parity check against uncached full prefill.
-    eprintln!("Running Metal FP16 KV-cache parity check...");
+    // Internal Metal FP16 uncached full-prefill parity check (KV-cache
+    // consistency check, distinct from an external PyTorch reference).
+    eprintln!("Running Metal FP16 uncached full-prefill parity check...");
     let parity_layout = rewriter
         .text_encoder()
         .layout_chat("You are a helpful assistant.", "Reply with OK.", &[])
@@ -129,20 +130,20 @@ fn main() {
         let logits = rewriter
             .text_encoder_mut()
             .prefill_last_logits(&ext, &[], &cancel)
-            .expect("uncached oracle logits");
-        let oracle_id = logits
+            .expect("uncached full-prefill logits");
+        let uncached_id = logits
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap()
             .0 as u32;
-        parity_matches.push(tok == oracle_id);
+        parity_matches.push(tok == uncached_id);
         ext.tokens.push(tok);
         ext.positions.push([next_pos as f64; 3]);
         next_pos += 1;
     }
     eprintln!(
-        "  KV-cache parity tokens={:?}, text={:?}, matches={:?}",
+        "  uncached full-prefill parity tokens={:?}, text={:?}, matches={:?}",
         cached_out.token_ids, cached_out.text, parity_matches
     );
 

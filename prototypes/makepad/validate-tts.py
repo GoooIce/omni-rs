@@ -409,7 +409,7 @@ def main():
                 fill(app, "tts_text", "你好，欢迎使用本地语音合成。")
                 app.click("tts_synthesize")
                 app.wait(lambda: app.widget("tts_stop")["enabled"])
-                assert app.widget("language_tab")["enabled"], "page navigation stays available during synthesis"
+                assert app.widget("speech_tab")["enabled"], "page navigation stays available during synthesis"
                 app.wait(lambda: any(u["kind"] == "audio" for u in app.events("breeze")), 300)
                 app.screenshot("streaming")
                 start = time.monotonic()
@@ -543,8 +543,8 @@ def main():
 
             # A worker log precedes SignalToUI delivery. Wait for the UI state
             # to consume the final replay/drain update before navigating.
-            app.wait(lambda: app.widget("language_tab")["enabled"], 30)
-            app.click("language_tab")
+            app.wait(lambda: app.widget("speech_tab")["enabled"], 30)
+            app.click("speech_tab")
             assert app.widget("transcribe")["enabled"]
             offset = len(app.events())
             app.click("transcribe")

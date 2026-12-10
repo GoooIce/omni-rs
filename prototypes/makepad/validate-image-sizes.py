@@ -49,17 +49,17 @@ def main():
         try:
             app = startup.App(process, out / "app.log", out)
             app.ready()
-            app.click("creative_tab");app.click("image_generate")
+            app.click("image_tab");app.click("image_generate")
             app.wait(lambda: app.widget("image_generate")["enabled"], 240)
             dims = lambda: tuple(int(app.widget("image_" + axis)["val"]) for axis in ["width", "height"])
-            assert dims() == official["1:1"]
+            assert dims() == (1024, 1024)
             controls = {"1:1": "square", "4:3": "landscape", "3:4": "portrait", "3:2": "photo_landscape",
                 "2:3": "photo_portrait", "16:9": "widescreen", "9:16": "vertical"}
             for ratio, name in controls.items():
                 app.click("image_size_" + name)
                 assert dims() == official[ratio], (ratio, dims())
                 report["presets"][ratio] = list(dims())
-            report["checks"].append("default 2048-square and seven controls match the live official model card")
+            report["checks"].append("default 1024-square desktop tier and seven official aspect controls match the live official model card")
             app.screenshot("official-presets")
             fill(app, "image_prompt", PROMPT)
             fill(app, "image_seed", "42")

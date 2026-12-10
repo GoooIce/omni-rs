@@ -166,17 +166,21 @@ impl LocalRewriter {
         progress: &mut impl FnMut(Progress),
     ) -> Result<(RewriteOutcome, GenerationOutput)> {
         rewrite_with_components(
-            &mut self.text,
-            &mut self.vision,
-            &self.vision_config,
-            self.root.as_deref(),
-            self.precision,
-            &self.device,
-            self.reference_resolution,
-            profile,
-            prompt,
-            images,
-            options,
+            RewriteComponents {
+                text: &mut self.text,
+                vision: &mut self.vision,
+                vision_config: &self.vision_config,
+                root: self.root.as_deref(),
+                precision: self.precision,
+                device: &self.device,
+                reference_resolution: self.reference_resolution,
+            },
+            RewriteRequest {
+                profile,
+                prompt,
+                images,
+                options,
+            },
             cancel,
             progress,
         )
@@ -218,22 +222,44 @@ impl Rewriter for LocalRewriter {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct RewriteComponents<'a> {
+    pub text: &'a mut TextEncoder,
+    pub vision: &'a mut Option<Vision>,
+    pub vision_config: &'a VisionConfig,
+    pub root: Option<&'a Path>,
+    pub precision: Precision,
+    pub device: &'a Device,
+    pub reference_resolution: usize,
+}
+
+pub(crate) struct RewriteRequest<'a> {
+    pub profile: TaskProfile,
+    pub prompt: &'a str,
+    pub images: &'a [PathBuf],
+    pub options: &'a GenerateOptions,
+}
+
 pub(crate) fn rewrite_with_components(
-    text: &mut TextEncoder,
-    vision: &mut Option<Vision>,
-    vision_config: &VisionConfig,
-    root: Option<&Path>,
-    precision: Precision,
-    device: &Device,
-    reference_resolution: usize,
-    profile: TaskProfile,
-    prompt: &str,
-    images: &[PathBuf],
-    options: &GenerateOptions,
+    components: RewriteComponents<'_>,
+    request: RewriteRequest<'_>,
     cancel: &AtomicBool,
     progress: &mut impl FnMut(Progress),
 ) -> Result<(RewriteOutcome, GenerationOutput)> {
+    let RewriteComponents {
+        text,
+        vision,
+        vision_config,
+        root,
+        precision,
+        device,
+        reference_resolution,
+    } = components;
+    let RewriteRequest {
+        profile,
+        prompt,
+        images,
+        options,
+    } = request;
     check_cancel(cancel)?;
     options.validate()?;
     let _messages = build_messages(profile, prompt, images)?;

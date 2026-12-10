@@ -106,7 +106,19 @@ impl RewriteUndoState {
     }
 }
 
-pub fn apply_sticker_preset(current_prompt: &str, editing: bool) -> (String, ImageQualityTier) {
+pub const STICKER_NEGATIVE_PROMPT: &str = "opaque white background, solid background";
+pub const STICKER_CFG_SCALE: &str = "2.5";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickerPreset {
+    pub prompt: String,
+    pub tier: ImageQualityTier,
+    pub cfg_enabled: bool,
+    pub negative_prompt: &'static str,
+    pub cfg_scale: &'static str,
+}
+
+pub fn apply_sticker_preset(current_prompt: &str, editing: bool) -> StickerPreset {
     let trimmed = current_prompt.trim();
     let prompt = if trimmed.is_empty() {
         if editing {
@@ -129,7 +141,13 @@ pub fn apply_sticker_preset(current_prompt: &str, editing: bool) -> (String, Ima
             "{trimmed}，贴纸风格，清晰白色描边与完整轮廓，纯透明背景（transparent background, isolated sticker, alpha channel）"
         )
     };
-    (prompt, ImageQualityTier::Standard1024)
+    StickerPreset {
+        prompt,
+        tier: ImageQualityTier::Standard1024,
+        cfg_enabled: true,
+        negative_prompt: STICKER_NEGATIVE_PROMPT,
+        cfg_scale: STICKER_CFG_SCALE,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,8 +162,6 @@ struct ImageControls {
     tier: Option<ImageQualityTier>,
     other_busy: bool,
     dialog_busy: bool,
-    creative_active: bool,
-    language_active: bool,
     dialog_open: bool,
     enhance_external: bool,
     recovery_visible: bool,
@@ -232,6 +248,7 @@ impl App {
     pub fn submit_local_speech_enhance(
         &mut self,
         checkpoint: PathBuf,
+        breeze_checkpoint: PathBuf,
         source: omni_breeze_tts::enhancement::Source,
         prompt: String,
         seed: u64,
@@ -243,6 +260,7 @@ impl App {
             .engine
             .submit(Command::EnhanceSpeech {
                 checkpoint,
+                breeze_checkpoint,
                 source,
                 prompt,
                 seed,
@@ -328,6 +346,32 @@ impl App {
             i.controls = None;
         }
         self.update_image_dimensions_hint(cx);
+    }
+    fn sync_image_cfg_ui(&self, cx: &mut Cx, cfg_enabled: bool) {
+        self.ui.button(cx, ids!(image_cfg_toggle)).set_text(
+            cx,
+            if cfg_enabled {
+                "负向引导 · 开启"
+            } else {
+                "负向引导 · 关闭"
+            },
+        );
+        self.ui.label(cx, ids!(image_cfg_hint)).set_text(
+            cx,
+            if cfg_enabled {
+                "每步多算一次；留空为无条件引导，效果需试验。"
+            } else {
+                "当前关闭，负向词不生效；Turbo 默认 CFG=1。"
+            },
+        );
+        self.ui.label(cx, ids!(image_sampling_hint)).set_text(
+            cx,
+            if cfg_enabled {
+                "8 步 · 32 像素对齐 · 负向引导开启"
+            } else {
+                "8 步 · 32 像素对齐 · 负向引导关闭"
+            },
+        );
     }
     fn image_progress(&self, cx: &mut Cx, progress: f64) {
         crate::workspace_ui::set_progress(
@@ -446,8 +490,6 @@ impl App {
             tier: i.tier,
             other_busy,
             dialog_busy,
-            creative_active: self.workspace.is_image(),
-            language_active: self.workspace.is_speech(),
             dialog_open: i.picking || i.saving || i.picking_reference,
             enhance_external,
             recovery_visible,
@@ -945,30 +987,8 @@ impl App {
         }
         if self.ui.button(cx, ids!(image_cfg_toggle)).clicked(actions) {
             i.cfg_enabled = !i.cfg_enabled;
-            self.ui.button(cx, ids!(image_cfg_toggle)).set_text(
-                cx,
-                if i.cfg_enabled {
-                    "负向引导 · 开启"
-                } else {
-                    "负向引导 · 关闭"
-                },
-            );
-            self.ui.label(cx, ids!(image_cfg_hint)).set_text(
-                cx,
-                if i.cfg_enabled {
-                    "每步多算一次；留空为无条件引导，效果需试验。"
-                } else {
-                    "当前关闭，负向词不生效；Turbo 默认 CFG=1。"
-                },
-            );
-            self.ui.label(cx, ids!(image_sampling_hint)).set_text(
-                cx,
-                if i.cfg_enabled {
-                    "8 步 · 32 像素对齐 · 负向引导开启"
-                } else {
-                    "8 步 · 32 像素对齐 · 负向引导关闭"
-                },
-            );
+            let cfg_enabled = i.cfg_enabled;
+            self.sync_image_cfg_ui(cx, cfg_enabled);
             return;
         }
         for (id, ratio) in [
@@ -1040,15 +1060,24 @@ impl App {
         {
             let current = self.ui.text_input(cx, ids!(image_prompt)).text();
             let editing = !i.references.is_empty();
-            let (prompt, tier) = apply_sticker_preset(&current, editing);
+            let preset = apply_sticker_preset(&current, editing);
             i.rewrite_undo.clear();
+            i.cfg_enabled = preset.cfg_enabled;
+            i.controls = None;
             self.ui
                 .text_input(cx, ids!(image_prompt))
-                .set_text(cx, &prompt);
-            self.apply_quality_tier(cx, tier);
+                .set_text(cx, &preset.prompt);
+            self.ui
+                .text_input(cx, ids!(image_negative_prompt))
+                .set_text(cx, preset.negative_prompt);
+            self.ui
+                .text_input(cx, ids!(image_cfg_scale))
+                .set_text(cx, preset.cfg_scale);
+            self.sync_image_cfg_ui(cx, preset.cfg_enabled);
+            self.apply_quality_tier(cx, preset.tier);
             self.image_status_with_tone(
                 cx,
-                "已应用透明底贴纸预设（1024 × 1024 · 原生 RGBA 透明通道，保存 PNG 保留透明底）",
+                "已应用透明底贴纸预设（1024 × 1024 · 已开启负向引导 CFG 2.5，保存 PNG 保留透明底）",
                 StatusTone::Ready,
             );
             return;
@@ -1382,21 +1411,33 @@ mod tests {
     }
 
     #[test]
-    fn transparent_sticker_preset_preserves_subject_and_targets_standard_1024_rgba() {
-        let (starter, tier) = apply_sticker_preset("", false);
-        assert_eq!(tier, ImageQualityTier::Standard1024);
-        assert!(starter.contains("透明背景"));
+    fn transparent_sticker_preset_enables_negative_guidance_cfg_and_targets_standard_1024_rgba() {
+        let starter = apply_sticker_preset("", false);
+        assert_eq!(starter.tier, ImageQualityTier::Standard1024);
+        assert!(starter.prompt.contains("透明背景"));
+        assert!(starter.cfg_enabled);
+        assert_eq!(
+            starter.negative_prompt,
+            "opaque white background, solid background"
+        );
+        assert_eq!(starter.cfg_scale, "2.5");
+        assert!(starter.cfg_scale.parse::<f32>().unwrap() > 1.0);
 
-        let (edit_starter, edit_tier) = apply_sticker_preset("   ", true);
-        assert_eq!(edit_tier, ImageQualityTier::Standard1024);
-        assert!(edit_starter.contains("透明背景"));
+        let edit_starter = apply_sticker_preset("   ", true);
+        assert_eq!(edit_starter.tier, ImageQualityTier::Standard1024);
+        assert!(edit_starter.prompt.contains("透明背景"));
+        assert!(edit_starter.cfg_enabled);
+        assert_eq!(edit_starter.negative_prompt, STICKER_NEGATIVE_PROMPT);
+        assert_eq!(edit_starter.cfg_scale, STICKER_CFG_SCALE);
 
-        let (preserved, _) = apply_sticker_preset("一只赛博朋克柯基", false);
-        assert!(preserved.contains("一只赛博朋克柯基"));
-        assert!(preserved.contains("透明背景"));
+        let preserved = apply_sticker_preset("一只赛博朋克柯基", false);
+        assert!(preserved.prompt.contains("一只赛博朋克柯基"));
+        assert!(preserved.prompt.contains("透明背景"));
+        assert!(preserved.cfg_enabled);
 
         // Applying twice does not duplicate the transparent directive.
-        let (once_more, _) = apply_sticker_preset(&preserved, false);
-        assert_eq!(once_more, preserved);
+        let once_more = apply_sticker_preset(&preserved.prompt, false);
+        assert_eq!(once_more.prompt, preserved.prompt);
+        assert!(once_more.cfg_enabled);
     }
 }

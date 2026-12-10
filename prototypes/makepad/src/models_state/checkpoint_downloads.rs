@@ -204,7 +204,8 @@ impl RouteFormDraft {
 
     fn mirror_validation_hint(&self) -> Option<String> {
         let required = self.route_preset == RoutePreset::CustomMirror
-            || self.fallback_preset == FallbackPreset::UseCustomMirror;
+            || (self.route_preset == RoutePreset::ModelScope
+                && self.fallback_preset == FallbackPreset::UseCustomMirror);
         validate_http_url("自定义镜像地址", &self.mirror_url, required)
             .err()
             .map(|e| e.to_string())
@@ -968,7 +969,7 @@ impl CheckpointDownloadsState {
             format!("当前生效线路：{}", settings.download.route.display_label())
         };
         let token_note = if self.token_feedback.is_empty() {
-            "Token 仅保存在独立 0600 凭据文件；环境变量 HF_TOKEN / MODELSCOPE_API_TOKEN 优先生效，不写入日志或下载清单。".to_owned()
+            "Token 仅保存在独立本地凭据文件中；环境变量优先生效，不写入日志或下载清单。".to_owned()
         } else {
             self.token_feedback.clone()
         };

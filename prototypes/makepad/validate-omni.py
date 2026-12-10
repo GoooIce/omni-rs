@@ -12,9 +12,9 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-spec = importlib.util.spec_from_file_location("music_ui", HERE / "validate-music.py")
-helper = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(helper)
+spec = importlib.util.spec_from_file_location("startup", HERE / "validate-startup.py")
+startup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(startup)
 
 
 def png(path):
@@ -53,9 +53,7 @@ def main():
     with (out / "app.log").open("w") as log:
         process = subprocess.Popen([str(args.binary), "--remote", "--mic-test-wav", str(microphone)], cwd=ROOT, env=env, stdout=log, stderr=log)
         try:
-            app = helper.startup.App(process, out / "app.log", out)
-            app.ready()
-            app.click("omni_toggle")
+            app = startup.App(process, out / "app.log", out)
             app.screenshot("omni-empty")
             app.click("omni_choose_model")
             app.wait(lambda: app.widget("omni_model")["val"] == str(args.model.resolve()))
@@ -64,18 +62,18 @@ def main():
             app.wait(lambda: app.widget("omni_send")["enabled"])
             report["checks"].append("model picker and FP16 model load")
 
-            helper.fill(app, "omni_draft", "Keep this draft")
-            helper.fill(app, "omni_temperature", "-0.5")
+            startup.fill(app, "omni_draft", "Keep this draft")
+            startup.fill(app, "omni_temperature", "-0.5")
             app.click("omni_send")
             app.wait(lambda: "非负有限数值" in app.widget("omni_status")["t"])
             assert app.widget("omni_draft")["val"] == "Keep this draft"
-            helper.fill(app, "omni_temperature", "0.4")
-            helper.fill(app, "omni_top_k", "not a number")
+            startup.fill(app, "omni_temperature", "0.4")
+            startup.fill(app, "omni_top_k", "not a number")
             app.click("omni_send")
             app.wait(lambda: "非负整数" in app.widget("omni_status")["t"])
             assert app.widget("omni_draft")["val"] == "Keep this draft"
-            helper.fill(app, "omni_top_k", "32")
-            helper.fill(app, "omni_draft", "")
+            startup.fill(app, "omni_top_k", "32")
+            startup.fill(app, "omni_draft", "")
             report["checks"].append("invalid speech sampling controls preserve the draft")
 
             offset = len(app.events("lfm3-omni"))
@@ -88,10 +86,11 @@ def main():
             app.wait(lambda: bool(app.widget("omni_draft")["val"]))
             report["checks"].append("live test audio emits a preview before EOF and refines the full Chinese transcript into the draft")
 
+            app.reveal("omni_listen_route")
             assert "预览校正" in app.widget("omni_listen_route")["t"]
             app.click("omni_listen_route")
             app.wait(lambda: "稳定出字" in app.widget("omni_listen_route")["t"])
-            helper.fill(app, "omni_draft", "")
+            startup.fill(app, "omni_draft", "")
             offset = len(app.events("lfm3-omni"))
             app.click("omni_microphone")
             app.wait(lambda: any(e["kind"] == "heard_stable" and e["text"] for e in app.events("lfm3-omni")[offset:]), 300)
@@ -109,7 +108,7 @@ def main():
             app.wait(lambda: "预览校正" in app.widget("omni_listen_route")["t"])
             report["checks"].append("selectable stable transcription appends confirmed text and preserves the existing route")
 
-            helper.fill(app, "omni_draft", "What is in this image?")
+            startup.fill(app, "omni_draft", "What is in this image?")
             app.click("omni_add_text")
             app.click("omni_add_media")
             app.wait(lambda: "image.png" in app.widget("omni_parts")["t"])
@@ -129,10 +128,10 @@ def main():
             app.click("omni_new")
             app.wait(lambda: app.widget("omni_send")["enabled"])
             app.click("omni_clear_parts")
-            helper.fill(app, "omni_draft", "Say hello.")
+            startup.fill(app, "omni_draft", "Say hello.")
             app.click("omni_mode")  # audio
-            helper.fill(app, "omni_temperature", "0.4")
-            helper.fill(app, "omni_top_k", "32")
+            startup.fill(app, "omni_temperature", "0.4")
+            startup.fill(app, "omni_top_k", "32")
             offset = len(app.events("lfm3-omni"))
             app.click("omni_send")
             app.wait(lambda: len([e for e in app.events("lfm3-omni")[offset:] if e["kind"] == "speech"]) >= 4
@@ -157,9 +156,9 @@ def main():
             app.request("/w", k="resize", width=800, height=700, wait=1, if_user_seq=seq)
             app.reveal("omni_send")
             app.screenshot("omni-narrow")
-            app.click("omni_back")
+            app.click("speech_tab")
             app.wait(lambda: app.widget("transcribe")["r"][3] > 0)
-            report["checks"].append("800×700 layout and return to language workspace")
+            report["checks"].append("800×700 layout and navigation to speech workspace")
             report["complete"] = True
         finally:
             (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))

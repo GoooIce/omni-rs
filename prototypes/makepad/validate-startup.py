@@ -22,13 +22,24 @@ ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "models/Confucius4-R2T2"
 
 
+def fill(app, name, text):
+    app.click(name)
+    seq = app.request("/activity")["user_seq"]
+    app.request("/k", k="press", c="KeyA", cmd=1, wait=1, if_user_seq=seq)
+    app.request("/k", k="press", c="Backspace", wait=1, if_user_seq=seq)
+    if text:
+        app.request("/t", t=text, wait=1, if_user_seq=seq)
+    assert app.widget(name)["val"] == text, name
+
+
 class App:
     def __init__(self, process, log_path, output):
         self.process, self.log_path, self.output = process, log_path, output
         match = self.wait(lambda: re.search(r"listening on (127\.0\.0\.1:\d+) pid=(\d+)", log_path.read_text()), 60)
         assert int(match[2]) == process.pid
         self.base = "http://" + match[1]
-        self.wait(lambda: (w := self.widget("transcribe")) and w["r"][3] > 0, 30)
+        self.wait(lambda: (w := self.widget("omni_tab")) and w["r"][3] > 0, 30)
+        self.wait(lambda: (w := self.widget("omni_send")) and w["r"][3] > 0, 30)
 
     def wait(self, predicate, timeout=180):
         deadline = time.monotonic() + timeout
@@ -54,52 +65,63 @@ class App:
         assert w and w["enabled"] and w["r"][3] > 0, (name, w)
         x, y, width, height = w["r"]
         self.request("/click", x=x+width/2, y=y+height/2, wait=1, if_user_seq=seq)
-        if name == "creative_tab":
+        tab_pages = {
+            "omni_tab": ("omni_page", ("speech_page", "image_page_root")),
+            "speech_tab": ("speech_page", ("omni_page", "image_page_root")),
+            "image_tab": ("image_page_root", ("omni_page", "speech_page")),
+        }
+        if name in tab_pages:
+            target_page, hidden_pages = tab_pages[name]
             self.wait(
-                lambda: (page := self.widget("creative_page"))
+                lambda: (page := self.widget(target_page))
                 and page["r"][3] > 0
-                and (other := self.widget("language_page"))
-                and other["r"][3] == 0,
-                3,
-            )
-        elif name == "language_tab":
-            self.wait(
-                lambda: (page := self.widget("language_page"))
-                and page["r"][3] > 0
-                and (other := self.widget("creative_page"))
-                and other["r"][3] == 0,
+                and all((other := self.widget(p)) and other["r"][3] == 0 for p in hidden_pages),
                 3,
             )
 
+    def ensure_speech(self):
+        page = self.widget("speech_page")
+        if not page or page["r"][3] == 0:
+            self.click("speech_tab")
+
     def reveal(self, name):
         """Reach a control through the same disclosure and scroll actions as a user."""
-        groups = {
-            "asr": {"context", "audio_path", "speed_balanced", "speed_low", "speed_fast", "speed_save", "model_path", "load", "ping"},
-            "tts": {"tts_instruction", "tts_reference_choose", "tts_reference_clear",
-                    "tts_reference_text", "tts_voice_gentle", "tts_voice_warm",
-                    "tts_voice_bright", "tts_voice_english", "tts_enhance",
-                    "tts_prefill_dense", "tts_prefill_latent"},
-            "music": {"music_models", "music_choose_models", "music_source", "music_choose_audio",
-                      "music_analyze", "music_transcribe", "music_melody", "music_save_analysis",
-                      "music_score", "music_use_score", "music_save_abc", "music_save_midi",
-                      "music_save_score", "music_restore_score"},
-            "image": {"image_cfg_toggle", "image_cfg_scale", "image_negative_prompt",
-                      "image_reference_resolution", "image_width", "image_height", "image_seed",
-                      "image_random_seed", "image_size_square", "image_size_landscape",
-                      "image_size_portrait", "image_size_photo_landscape", "image_size_photo_portrait",
-                      "image_size_widescreen", "image_size_vertical", "image_observe_toggle"},
-        }
-        for group, controls in groups.items():
-            toggle = "image_settings_toggle" if group == "image" else group + "_details_toggle"
+        groups = [
+            ("omni_settings_toggle", {"omni_listen_route", "omni_temperature", "omni_top_k",
+                                      "omni_model", "omni_choose_model"}),
+            ("asr_details_toggle", {"context", "audio_path", "asr_language", "speed_balanced",
+                                    "speed_low", "speed_fast", "speed_save", "model_path", "load"}),
+            ("tts_details_toggle", {"tts_instruction", "tts_reference_choose", "tts_reference_clear",
+                                    "tts_reference_text", "tts_voice_gentle", "tts_voice_warm",
+                                    "tts_voice_bright", "tts_voice_english", "tts_enhance",
+                                    "tts_enhance_provider_badge"}),
+            ("speech_translate_toggle", {"translation_source_asr", "translation_source_tts",
+                                         "translation_readiness", "translation_language",
+                                         "translation_run", "translation_stop",
+                                         "translation_output", "translation_copy",
+                                         "translation_to_tts", "translation_model",
+                                         "translation_status", "translation_download_model",
+                                         "translation_choose_model", "translation_open_settings"}),
+            ("image_settings_toggle", {"image_cfg_toggle", "image_cfg_scale", "image_negative_prompt",
+                                       "image_reference_resolution", "image_width", "image_height",
+                                       "image_seed", "image_random_seed", "image_size_square",
+                                       "image_size_landscape", "image_size_portrait",
+                                       "image_size_photo_landscape", "image_size_photo_portrait",
+                                       "image_size_widescreen", "image_size_vertical",
+                                       "image_dimensions_hint", "image_sampling_hint", "image_metrics"}),
+            ("provider_advanced_toggle", {"provider_profile_summary", "provider_profile_prev",
+                                          "provider_profile_next", "provider_delete",
+                                          "provider_id_input", "provider_name_input",
+                                          "provider_timeout_input", "provider_api_key_env_input",
+                                          "provider_api_key_source", "provider_custom_headers_input"}),
+        ]
+        for toggle, controls in groups:
             # Remote visibility includes viewport clipping. A disclosed panel
             # below the fold is still open; its toggle records that state.
             if name in controls and "收起" not in self.widget(toggle)["t"]:
                 self.click(toggle)
-        fixed = {"language_tab", "creative_tab", "settings_toggle", "running_stop", "playback_stop"}
-        translation = {"tts_translate", "tts_translation", "tts_translation_use", "tts_translation_model",
-                       "tts_translation_language", "tts_translation_stop", "tts_translation_status"}
-        if name in translation and "收起" not in self.widget("tts_translate_toggle")["t"]:
-            self.click("tts_translate_toggle")
+        fixed = {"omni_tab", "speech_tab", "image_tab", "settings_toggle", "running_stop",
+                 "playback_stop", "residency_unload"}
         for step in range(30):
             w = self.widget(name)
             assert w, name
@@ -139,6 +161,7 @@ class App:
         shutil.copy2(grab["png"], self.output / (name + ".png"))
 
     def ready(self):
+        self.ensure_speech()
         self.wait(lambda: self.widget("transcribe")["enabled"])
         assert self.widget("microphone")["enabled"]
         assert not self.widget("stop")["enabled"]
@@ -208,16 +231,18 @@ def main():
                     (directory / "panels.json").write_text(json.dumps(app.events("picker-test"), ensure_ascii=False, indent=2))
 
     with launch("default", []) as app:
+        app.ensure_speech()
         app.wait(lambda: any(e["kind"] == "loading" and e["progress"] > 0.05 for e in app.events()))
         assert not app.widget("transcribe")["enabled"]
         assert app.widget("stop")["enabled"]
         assert app.widget("model_progress").get("v", 1) == 1
-        fill = app.widget("model_progress_fill")["r"]
+        fill_rect = app.widget("model_progress_fill")["r"]
         track = app.widget("model_progress")["r"]
-        assert 0 < fill[2] < track[2] and fill[3] == track[3], (fill, track)
+        assert 0 < fill_rect[2] < track[2] and fill_rect[3] == track[3], (fill_rect, track)
         app.screenshot("loading")
-        app.click("ping")
-        assert "界面响应 1 次" in app.widget("heartbeat")["t"]
+        app.click("asr_details_toggle")
+        assert "收起" in app.widget("asr_details_toggle")["t"]
+        app.click("asr_details_toggle")
         app.ready()
         loading = [e for e in app.events() if e["kind"] in ("loading", "ready")]
         progress = [e["progress"] for e in loading]
@@ -234,6 +259,7 @@ def main():
         (chosen / name).symlink_to(MODEL / name)
     (chosen / "config.json").write_text("{}")
     with launch("recovery", [None, str(empty), str(chosen / "config.json")], out / "missing") as app:
+        app.ensure_speech()
         app.wait(lambda: (w := app.widget("choose_model")) and w["enabled"] and w["r"][3] > 0, 30)
         assert not app.events("picker-test"), "missing model must show inline recovery card instead of auto-opening modal picker"
         assert app.widget("asr_download_model")["enabled"]
@@ -266,6 +292,7 @@ def main():
     chosen.rename(moved)
     try:
         with launch("moved", [None]) as app:
+            app.ensure_speech()
             app.wait(lambda: (w := app.widget("choose_model")) and w["enabled"] and w["r"][3] > 0, 30)
             assert not app.events("picker-test")
             missing = next(e for e in app.events() if e["kind"] == "missing")

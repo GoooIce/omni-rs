@@ -1,8 +1,10 @@
+import ast
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -268,6 +270,67 @@ class CheckRunnerTests(unittest.TestCase):
             output = root / "artifacts/timeout"
             self.assertEqual(run_steps(root, steps, output, "cpu"), 1)
             self.assertEqual(json.loads((output / "report.json").read_text())["status"], "failed")
+
+    def test_native_plan_excludes_retired_desktop_music_validator(self):
+        root = Path(__file__).resolve().parents[1]
+        steps = plan(root, "native", root / "artifacts/unused-plan")
+        ids = [step["id"] for step in steps]
+        self.assertNotIn("music", ids)
+        self.assertFalse((root / "prototypes/makepad/validate-music.py").exists())
+        for step in steps:
+            for arg in step["command"]:
+                if arg.startswith("prototypes/makepad/") and arg.endswith(".py"):
+                    self.assertTrue((root / arg).is_file(), f"missing script referenced by native plan: {arg}")
+
+    def test_all_makepad_validate_script_widget_ids_exist_in_main_dsl(self):
+        root = Path(__file__).resolve().parents[1]
+        main_rs = (root / "prototypes/makepad/src/main.rs").read_text()
+        defined = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:=", main_rs))
+        self.assertTrue(defined, "expected Makepad widget IDs in main.rs")
+
+        makepad_dir = root / "prototypes/makepad"
+        missing = []
+        for script in sorted(makepad_dir.glob("validate-*.py")):
+            source = script.read_text()
+            self.assertNotIn("validate-music.py", source, f"stale reference to retired validate-music.py in {script.name}")
+            tree = ast.parse(source, filename=str(script))
+
+            # Collect widget IDs queried via widget/click/reveal/click_fixed/fill/fits calls,
+            # plus disclosure/tab dictionaries inside validate-startup.py.
+            def record(widget_id, lineno):
+                if widget_id not in defined:
+                    missing.append(f"{script.name}:{lineno}: {widget_id}")
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn_name = None
+                    if isinstance(node.func, ast.Attribute):
+                        fn_name = node.func.attr
+                    elif isinstance(node.func, ast.Name):
+                        fn_name = node.func.id
+
+                    if fn_name in {"widget", "click", "reveal", "click_fixed", "fits"} and node.args:
+                        arg = node.args[0]
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            record(arg.value, node.lineno)
+                    elif fn_name == "fill" and len(node.args) >= 2:
+                        arg = node.args[1] if len(node.args) >= 3 else node.args[0]
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            record(arg.value, node.lineno)
+
+                if script.name == "validate-startup.py" and isinstance(node, ast.Assign):
+                    targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                    if "groups" in targets or "fixed" in targets or "tab_pages" in targets:
+                        for sub in ast.walk(node.value):
+                            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                                record(sub.value, sub.lineno)
+
+        self.assertEqual(
+            missing,
+            [],
+            "Makepad validate-*.py references widget IDs missing from prototypes/makepad/src/main.rs:\n"
+            + "\n".join(missing),
+        )
 
 
 if __name__ == "__main__":

@@ -252,7 +252,7 @@ script_mod! {
                                         fallback_hf := QuietButton{text: "自动走 HF 官方" height: 30}
                                         fallback_mirror := QuietButton{text: "自动走自定义镜像" height: 30}
                                     }
-                                    SpeechLabel{text: "自定义 HF 镜像地址（HF_ENDPOINT）"}
+                                    SpeechLabel{text: "自定义 HF 镜像地址"}
                                     mirror_url_input := SpeechInput{width: Fill height: 34 empty_text: "https://hf-mirror.com 或自建反代地址"}
                                     mirror_url_hint := MutedLabel{text: ""}
                                     SpeechLabel{text: "HTTP(S) 代理地址（可选）"}
@@ -267,7 +267,7 @@ script_mod! {
                                     connectivity_status := MutedLabel{text: "" draw_text.color: #b7dfc7}
                                 }
                                 WorkspacePanel{
-                                    SpeechLabel{text: "鉴权 Token（独立 0600 凭据文件，环境变量优先）"}
+                                    SpeechLabel{text: "鉴权 Token（独立本地凭据保存，环境变量优先）"}
                                     View{
                                         width: Fill height: Fit flow: Down spacing: 6
                                         View{

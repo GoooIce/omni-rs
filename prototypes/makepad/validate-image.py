@@ -60,7 +60,7 @@ def main():
             app = startup.App(process, log_path, out)
             app.ready()
             assert not app.events("qwen-image"), "image weights must load lazily"
-            app.click("creative_tab");app.click("image_generate")
+            app.click("image_tab");app.click("image_generate")
             app.wait(lambda: app.widget("image_recovery").get("v", 1) == 1)
             app.click("image_choose")
             app.wait(lambda: "尚未选择模型" in app.widget("image_status")["t"], 30)
@@ -71,7 +71,7 @@ def main():
             checks.append("lazy load, missing-model picker, cancelled picker recovery")
             app.click("image_choose")
             app.wait(lambda: any(e["kind"] == "loading" for e in app.events("qwen-image")), 90)
-            assert app.widget("language_tab")["enabled"]
+            assert app.widget("speech_tab")["enabled"]
             assert app.widget("image_stop")["enabled"]
             app.screenshot("loading")
             app.wait(lambda: app.widget("image_generate")["enabled"], 240)
@@ -95,7 +95,7 @@ def main():
             offset = len(app.events("qwen-image"))
             app.click("image_generate")
             app.wait(lambda: any(e["kind"] == "progress" for e in app.events("qwen-image")[offset:]), 90)
-            assert app.widget("creative_tab")["enabled"] and app.widget("image_stop")["enabled"]
+            assert app.widget("image_tab")["enabled"] and app.widget("image_stop")["enabled"]
             start = time.monotonic()
             fill(app, "image_seed", "43")
             report["input_response_seconds"] = time.monotonic() - start
@@ -128,7 +128,7 @@ def main():
             app.wait(lambda: app.widget("image_save")["enabled"], 30)
             assert saved.read_bytes() == original
             checks.append("cancel during inference, reusable loaded model, previous result retained after cancellation")
-            app.click("language_tab")
+            app.click("speech_tab")
             offset = len(app.events())
             app.click("transcribe")
             result = app.wait(lambda: next((e for e in app.events()[offset:] if e["kind"] in ["done", "error", "fatal"]), None), 180)
