@@ -12,12 +12,64 @@ use crate::config::{AppSettings, DownloadSource};
 use crate::credentials::EnvLookup;
 
 pub const MUSIC_MODELS_ENV: &str = "MUSIC_MODELS_DIR";
+pub const MUSIC_GENERATE_CHECKPOINTS: [CheckpointId; 2] =
+    [CheckpointId::Yue2_3b, CheckpointId::Yue2Vae];
 pub const MUSIC_CHECKPOINTS: [CheckpointId; 4] = [
     CheckpointId::MertV2FullSong,
     CheckpointId::SheetSage2,
     CheckpointId::Yue2_3b,
     CheckpointId::Yue2Vae,
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BundleId {
+    MusicGenerate,
+    MusicAll,
+}
+
+impl BundleId {
+    pub const ALL: [Self; 2] = [Self::MusicGenerate, Self::MusicAll];
+
+    pub fn slug(self) -> &'static str {
+        self.descriptor().slug
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.slug() == slug)
+    }
+
+    pub fn descriptor(self) -> &'static CheckpointBundle {
+        CheckpointCatalog::bundle(self)
+    }
+}
+
+/// Named task-oriented group of checkpoints acquired together as one unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointBundle {
+    pub id: BundleId,
+    pub slug: &'static str,
+    pub display_name: &'static str,
+    pub description: &'static str,
+    pub checkpoints: &'static [CheckpointId],
+}
+
+impl CheckpointBundle {
+    pub fn estimated_bytes(&self) -> u64 {
+        self.checkpoints
+            .iter()
+            .map(|id| id.descriptor().estimated_bytes)
+            .sum()
+    }
+
+    pub fn formatted_size(&self) -> String {
+        format_bytes(self.estimated_bytes())
+    }
+
+    pub fn checkpoint_slugs(&self) -> Vec<&'static str> {
+        self.checkpoints.iter().map(|id| id.slug()).collect()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -381,11 +433,31 @@ static CATALOG: [CheckpointDescriptor; 9] = [
         default_rel_dir: "models/LFM3-Omni-2B",
         estimated_bytes: 4_500_000_000,
         modelscope: None,
-        huggingface: None,
-        manual_url: Some("https://huggingface.co/LiquidAI/LFM3-Omni-2B"),
+        huggingface: Some(PinnedSource {
+            repository: "LiquidAI/LFM3-Omni-2B",
+            revision: "8a1db8d1217a2d50931d2b2e65038c9b362e2a83",
+        }),
+        manual_url: None,
         file_filter: FileFilter::ExcludePrefix("assets/"),
-        expected_model_type: None,
+        expected_model_type: Some("lfm3_omni"),
         pinned_file_sha256: &[],
+    },
+];
+
+static BUNDLES: [CheckpointBundle; 2] = [
+    CheckpointBundle {
+        id: BundleId::MusicGenerate,
+        slug: "music-generate",
+        display_name: "音乐生成包 (YuE2-3B + YuE2-Vae)",
+        description: "音乐生成与音频解码所需的两份权重",
+        checkpoints: &MUSIC_GENERATE_CHECKPOINTS,
+    },
+    CheckpointBundle {
+        id: BundleId::MusicAll,
+        slug: "music-all",
+        display_name: "音乐全套权重 (MERT + SheetSage2 + YuE2)",
+        description: "音乐分析、转谱与生成的全部四份权重",
+        checkpoints: &MUSIC_CHECKPOINTS,
     },
 ];
 
@@ -405,6 +477,30 @@ impl CheckpointCatalog {
 
     pub fn find_by_slug(slug: &str) -> Option<&'static CheckpointDescriptor> {
         CATALOG.iter().find(|desc| desc.slug == slug)
+    }
+
+    pub fn bundles() -> &'static [CheckpointBundle] {
+        &BUNDLES
+    }
+
+    pub fn bundle(id: BundleId) -> &'static CheckpointBundle {
+        BUNDLES
+            .iter()
+            .find(|bundle| bundle.id == id)
+            .expect("all BundleId variants must exist in BUNDLES")
+    }
+
+    pub fn find_bundle_by_slug(slug: &str) -> Option<&'static CheckpointBundle> {
+        BUNDLES.iter().find(|bundle| bundle.slug == slug)
+    }
+
+    /// Resolve a CLI or UI target slug to one or more checkpoints, accepting
+    /// either an individual checkpoint slug or a named checkpoint bundle slug.
+    pub fn expand_target_slug(slug: &str) -> Option<Vec<CheckpointId>> {
+        if let Some(id) = CheckpointId::from_slug(slug) {
+            return Some(vec![id]);
+        }
+        Self::find_bundle_by_slug(slug).map(|bundle| bundle.checkpoints.to_vec())
     }
 }
 
@@ -636,6 +732,7 @@ pub fn inspect_readiness(id: CheckpointId, directory: &Path) -> ReadinessReport 
                 &[
                     "config.json",
                     "processor_config.json",
+                    "video_preprocessor_config.json",
                     "generation_config.json",
                     "chat_template.jinja",
                     "tokenizer.json",
@@ -765,17 +862,39 @@ mod tests {
             CheckpointId::SheetSage2,
             CheckpointId::Yue2_3b,
             CheckpointId::Yue2Vae,
+            CheckpointId::Lfm3Omni2b,
         ] {
             let d = CheckpointCatalog::get(id);
             assert!(!d.supports(DownloadSource::ModelScope));
             assert!(d.supports(DownloadSource::HuggingFace));
             assert!(d.is_hf_only());
+            assert!(d.is_auto_downloadable());
         }
 
-        // LFM3-Omni-2B remains unpinned (manual local directory only).
+        // LFM3-Omni-2B is pinned to its verified upstream Hugging Face commit.
         let omni = CheckpointCatalog::get(CheckpointId::Lfm3Omni2b);
-        assert!(!omni.is_auto_downloadable());
-        assert!(omni.manual_url.is_some());
+        assert_eq!(
+            omni.huggingface,
+            Some(PinnedSource {
+                repository: "LiquidAI/LFM3-Omni-2B",
+                revision: "8a1db8d1217a2d50931d2b2e65038c9b362e2a83",
+            })
+        );
+        assert_eq!(omni.expected_model_type, Some("lfm3_omni"));
+        assert!(omni.file_filter.includes("config.json"));
+        assert!(omni.file_filter.includes("video_preprocessor_config.json"));
+        assert!(omni.file_filter.includes("audio_tokenizer/config.json"));
+        assert!(
+            omni.file_filter
+                .includes("audio_tokenizer/model.safetensors")
+        );
+        assert!(omni.file_filter.includes("model.safetensors"));
+        assert!(
+            !omni
+                .file_filter
+                .includes("assets/lfm3-omni-architecture-light.png")
+        );
+        assert!(!omni.file_filter.includes(".gitattributes"));
     }
 
     #[test]
@@ -934,6 +1053,121 @@ mod tests {
 
         let omni_report = inspect_readiness(CheckpointId::Lfm3Omni2b, Path::new("/nonexistent"));
         let omni_msg = omni_report.diagnostic_message();
-        assert!(omni_msg.contains("LiquidAI/LFM3-Omni-2B"));
+        assert!(omni_msg.contains("LFM3-Omni-2B"));
+        assert!(omni_msg.contains("download lfm3-omni-2b"));
+    }
+
+    #[test]
+    fn lfm3_omni_readiness_requires_video_preprocessor_and_audio_tokenizer_weights() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "omni-hub-lfm3-ready-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("audio_tokenizer")).unwrap();
+
+        let empty = inspect_readiness(CheckpointId::Lfm3Omni2b, &dir);
+        assert!(!empty.ready);
+        for required in [
+            "config.json",
+            "processor_config.json",
+            "video_preprocessor_config.json",
+            "generation_config.json",
+            "chat_template.jinja",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "audio_tokenizer/config.json",
+            "model.safetensors",
+            "audio_tokenizer/model.safetensors",
+        ] {
+            assert!(
+                empty.missing_files.contains(&required.to_owned()),
+                "expected missing {required}, got {:?}",
+                empty.missing_files
+            );
+        }
+
+        for name in [
+            "config.json",
+            "processor_config.json",
+            "generation_config.json",
+            "chat_template.jinja",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "audio_tokenizer/config.json",
+            "model.safetensors",
+            "audio_tokenizer/model.safetensors",
+        ] {
+            fs::write(dir.join(name), b"{}").unwrap();
+        }
+
+        let missing_video = inspect_readiness(CheckpointId::Lfm3Omni2b, &dir);
+        assert!(!missing_video.ready);
+        assert_eq!(
+            missing_video.missing_files,
+            vec!["video_preprocessor_config.json"]
+        );
+
+        fs::write(dir.join("video_preprocessor_config.json"), b"{}").unwrap();
+        let ready = inspect_readiness(CheckpointId::Lfm3Omni2b, &dir);
+        assert!(ready.ready, "expected ready, got {ready:?}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_bundles_define_music_generate_and_music_all_without_slug_collisions() {
+        assert_eq!(CheckpointCatalog::bundles().len(), BundleId::ALL.len());
+        let mut bundle_slugs = BTreeSet::new();
+        for bundle in CheckpointCatalog::bundles() {
+            assert!(
+                bundle_slugs.insert(bundle.slug),
+                "duplicate bundle slug {}",
+                bundle.slug
+            );
+            assert!(
+                CheckpointId::from_slug(bundle.slug).is_none(),
+                "bundle slug {} must not collide with checkpoint slug",
+                bundle.slug
+            );
+            assert_eq!(BundleId::from_slug(bundle.slug), Some(bundle.id));
+            assert_eq!(
+                CheckpointCatalog::find_bundle_by_slug(bundle.slug),
+                Some(bundle)
+            );
+        }
+
+        let gen_bundle = BundleId::MusicGenerate.descriptor();
+        assert_eq!(gen_bundle.slug, "music-generate");
+        assert_eq!(
+            gen_bundle.checkpoints,
+            &[CheckpointId::Yue2_3b, CheckpointId::Yue2Vae]
+        );
+        assert_eq!(gen_bundle.estimated_bytes(), 6_800_000_000 + 530_000_000);
+
+        let all_bundle = BundleId::MusicAll.descriptor();
+        assert_eq!(all_bundle.slug, "music-all");
+        assert_eq!(all_bundle.checkpoints, &MUSIC_CHECKPOINTS);
+        assert_eq!(
+            all_bundle.estimated_bytes(),
+            2_400_000_000 + 230_000_000 + 6_800_000_000 + 530_000_000
+        );
+
+        assert_eq!(
+            CheckpointCatalog::expand_target_slug("music-generate"),
+            Some(vec![CheckpointId::Yue2_3b, CheckpointId::Yue2Vae])
+        );
+        assert_eq!(
+            CheckpointCatalog::expand_target_slug("music-all"),
+            Some(MUSIC_CHECKPOINTS.to_vec())
+        );
+        assert_eq!(
+            CheckpointCatalog::expand_target_slug("lfm3-omni-2b"),
+            Some(vec![CheckpointId::Lfm3Omni2b])
+        );
+        assert_eq!(CheckpointCatalog::expand_target_slug("nonexistent"), None);
     }
 }

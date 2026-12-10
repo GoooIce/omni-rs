@@ -25,6 +25,7 @@ use provider_slots::ProviderSlotsState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutePreset {
+    Auto,
     ModelScope,
     HuggingFace,
     CustomMirror,
@@ -687,7 +688,22 @@ mod tests {
             || {},
         );
 
-        // 1) ModelScope default + HF-only Breeze-TTS-2 surfaces explicit source asymmetry notice.
+        // 0) Default Auto route exposes resolved target host/size for HF-only checkpoints
+        //    and enables pinned LFM3-Omni-2B for automatic download.
+        assert_eq!(ctrl.downloads_view().route_preset, RoutePreset::Auto);
+        let auto_tts_card = ctrl.recovery_card(CheckpointId::BreezeTts2, true, None);
+        assert!(auto_tts_card.visible);
+        assert!(auto_tts_card.download_enabled);
+        assert!(auto_tts_card.info_text.contains("Hugging Face"));
+        assert!(auto_tts_card.hint_text.contains("从 Hugging Face"));
+
+        let omni_card = ctrl.recovery_card(CheckpointId::Lfm3Omni2b, true, None);
+        assert!(omni_card.visible);
+        assert!(omni_card.download_enabled);
+        assert!(omni_card.hint_text.contains("从 Hugging Face"));
+
+        // 1) Pinned ModelScope route + HF-only Breeze-TTS-2 surfaces explicit source asymmetry notice.
+        ctrl.handle_download(DownloadCommand::SelectRoute(RoutePreset::ModelScope));
         let err = ctrl
             .downloads
             .start_download(
@@ -730,12 +746,6 @@ mod tests {
                 .recovery_card(CheckpointId::BreezeTts2, true, None)
                 .visible
         );
-
-        // 4) Unpinned LFM3-Omni-2B disables download with adjacent explanation.
-        let omni_card = ctrl.recovery_card(CheckpointId::Lfm3Omni2b, true, None);
-        assert!(omni_card.visible);
-        assert!(!omni_card.download_enabled);
-        assert!(omni_card.hint_text.contains("尚未锁定"));
 
         stop.store(true, Ordering::Release);
         std::fs::remove_dir_all(root).unwrap();

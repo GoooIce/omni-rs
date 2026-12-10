@@ -153,6 +153,7 @@ pub(super) struct RouteFormDraft {
 impl RouteFormDraft {
     fn from_settings(settings: &DownloadSettings) -> Self {
         let route_preset = match &settings.route {
+            DownloadRoute::Auto => RoutePreset::Auto,
             DownloadRoute::ModelScope => RoutePreset::ModelScope,
             DownloadRoute::HuggingFace => RoutePreset::HuggingFace,
             DownloadRoute::CustomMirror { .. } => RoutePreset::CustomMirror,
@@ -179,6 +180,7 @@ impl RouteFormDraft {
 
     fn to_download_settings(&self, max_concurrency: usize) -> DownloadSettings {
         let route = match self.route_preset {
+            RoutePreset::Auto => DownloadRoute::Auto,
             RoutePreset::ModelScope => DownloadRoute::ModelScope,
             RoutePreset::HuggingFace => DownloadRoute::HuggingFace,
             RoutePreset::CustomMirror => DownloadRoute::CustomMirror {
@@ -797,11 +799,15 @@ impl CheckpointDownloadsState {
     ) -> RecoveryCardModel {
         let desc = id.descriptor();
         let lc = self.lifecycle(id);
-        let route_label = self
+        let effective_download = self
             .route_draft
-            .to_download_settings(settings.download.effective_max_concurrency())
-            .route
-            .display_label();
+            .to_download_settings(settings.download.effective_max_concurrency());
+        let resolved_target =
+            resolve_route(desc, &effective_download, &self.options.overrides).ok();
+        let route_label = resolved_target
+            .as_ref()
+            .map(|r| r.target_display())
+            .unwrap_or_else(|| effective_download.route.display_label());
 
         let visible = if load_error.is_some() {
             true
@@ -888,6 +894,15 @@ impl CheckpointDownloadsState {
                             }
                         };
                         (fallback_note.to_owned(), "一键下载".to_owned(), true)
+                    } else if let Some(resolved) = &resolved_target {
+                        (
+                            format!(
+                                "{} · 支持断点续传与 SHA256 校验，后台下载不阻塞其他工作台。",
+                                resolved.pre_download_label()
+                            ),
+                            "一键下载".to_owned(),
+                            true,
+                        )
                     } else {
                         (
                             "支持断点续传与 SHA256 校验，后台下载不阻塞其他工作台。".to_owned(),
