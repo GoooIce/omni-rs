@@ -33,35 +33,33 @@ Raw MIDI import and PDF notation rendering are not implemented.
 From the repository root:
 
 ```sh
-./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download mert-v2-fullsong sheetsage2 yue2-3b yue2-vae
-cargo run --release --manifest-path crates/omni-api/Cargo.toml -- --port 8848
-# Open http://127.0.0.1:8848 and use 音乐理解 → 乐谱 → 歌曲.
+# Download all four music checkpoints (or `music-generate` for YuE2-3B + YuE2-Vae only):
+./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download music-all
+./scripts/cargo run --release --manifest-path crates/omni-api/Cargo.toml -- --port 8848
+# Open http://127.0.0.1:8848 for read-only status diagnostics and /v1/music/* curl examples.
 ```
 
-The four original checkpoints total about 10.55 GB. Downloads via `omni-hub` pin
-revisions, support HTTP Range resume, check byte counts and SHA256, and save
-per-file manifests and original licenses in `models/`. Pass `--hf-endpoint` or
-`--proxy` when using a custom Hugging Face mirror or proxy.
+The four original checkpoints total about 10 GB. Downloads via `omni-hub` use
+`DownloadRoute::Auto` by default, pin revisions, support HTTP Range resume, check
+byte counts and SHA256, and save per-file manifests and original licenses in
+`models/`. Pass `--hf-endpoint` or `--proxy` when using a custom Hugging Face
+mirror or proxy.
 
-The web workflow allows review/editing before generation and downloads features,
-timed events, ABC, MIDI and audio. A failed ABC reconstruction preserves events
-and MIDI and reports `abc_error`. Changing an input while a task runs does not
-overwrite an edited score or automatically select an obsolete transcription.
+The headless HTTP API (`POST /v1/music/analyses`, `POST /v1/music/scores`,
+`POST /v1/music/generations`) publishes features, timed events, ABC, MIDI and
+48 kHz stereo WAV files under `/v1/files/{name}`. A failed ABC reconstruction
+preserves events and MIDI and reports `abc_error`.
 
-The Makepad desktop exposes the same direct Rust pipeline under **音乐创作**.
-Build with `python3 prototypes/makepad/build-native.py` and restart
-`target/makepad-native/release/r2t2-makepad`. No API server is required.
-It supports WAV import, analysis, editable ABC, transcription MIDI/events, score-
-conditioned or text-only generation, stereo playback and output export.
-Models load only when an operation needs them; shared native admission, progress
-and cancellation also work across tabs. `MUSIC_MODELS_DIR` selects the parent
-checkpoint directory. See [native usage and validation](../../prototypes/makepad/README.md#音乐创作).
+Per [ADR-0014](../../docs/adr/0014-product-surface-subtraction-and-capability-boundaries.md),
+the four-checkpoint music pipeline is no longer exposed in the `r2t2-makepad`
+desktop GUI and is served exclusively through `omni-api` and the `music` CLI.
+`MUSIC_MODELS_DIR` selects the parent checkpoint directory.
 
 ```sh
-cargo build --release --manifest-path crates/omni-music/Cargo.toml
-crates/omni-music/target/release/music analyze recording.wav --output features.json
-crates/omni-music/target/release/music transcribe recording.wav --output score
-crates/omni-music/target/release/music generate request.json --output song
+./scripts/cargo build --release --manifest-path crates/omni-music/Cargo.toml
+./target/release/music analyze recording.wav --output features.json
+./target/release/music transcribe recording.wav --output score
+./target/release/music generate request.json --output song
 ```
 
 The default backend is Metal FP16; use `--precision f32` before the subcommand for

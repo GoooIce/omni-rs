@@ -2,7 +2,7 @@
      width="1200" height="360" viewBox="0 0 1200 360"
      role="img" aria-labelledby="hero-title hero-desc">
   <title id="hero-title">omni-rs · 纯 Rust/Burn 的本机多模态推理套件</title>
-  <desc id="hero-desc">omni-rs 在一台 Mac 的 GPU 上运行语音转写、翻译、语音合成、图像理解、文生图与音乐生成，推理全程不调用 Python 或 PyTorch。</desc>
+  <desc id="hero-desc">omni-rs 在一台 Mac 的 GPU 上运行全能对话、语音转写、翻译、语音合成、文生图与音乐生成，推理全程不调用 Python 或 PyTorch。</desc>
 
   <defs>
     <linearGradient id="wave-fade" x1="0" y1="0" x2="1" y2="0">
@@ -15,7 +15,7 @@
 
   <g id="title-block">
     <text x="64" y="82" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
-          font-size="16" letter-spacing="3" fill="#8BA79B">RUST · BURN 0.21 · APPLE SILICON</text>
+          font-size="16" letter-spacing="3" fill="#8BA79B">RUST · BURN 0.22.1 · APPLE SILICON</text>
     <text x="61" y="164" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
           font-size="80" font-weight="800" fill="#EDF5F0">omni<tspan fill="#5FCB96">-rs</tspan></text>
     <text x="64" y="206" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
@@ -34,7 +34,7 @@
       <rect x="238" y="264" width="96" height="38" rx="10" fill="none" stroke="#27392F" stroke-width="2"/>
       <text x="286" y="289" text-anchor="middle">语音合成</text>
       <rect x="344" y="264" width="96" height="38" rx="10" fill="none" stroke="#27392F" stroke-width="2"/>
-      <text x="392" y="289" text-anchor="middle">图像理解</text>
+      <text x="392" y="289" text-anchor="middle">全能对话</text>
       <rect x="450" y="264" width="77" height="38" rx="10" fill="none" stroke="#27392F" stroke-width="2"/>
       <text x="488.5" y="289" text-anchor="middle">文生图</text>
       <rect x="537" y="264" width="96" height="38" rx="10" fill="none" stroke="#27392F" stroke-width="2"/>
@@ -43,7 +43,7 @@
   </g>
 
   <g id="proof-stats" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="18">
-    <text x="64" y="336" fill="#8BA79B">RTF <tspan fill="#5FCB96">0.379</tspan> 流式转写 · <tspan fill="#5FCB96">26 ms</tspan>/token 图像理解 · <tspan fill="#5FCB96">8 步</tspan> 2K 文生图 · <tspan fill="#5FCB96">48 kHz</tspan> 歌曲</text>
+    <text x="64" y="336" fill="#8BA79B">RTF <tspan fill="#5FCB96">0.379</tspan> 流式转写 · <tspan fill="#5FCB96">LFM3</tspan> 多模态对话 · <tspan fill="#5FCB96">8 步</tspan> 2K 文生图 · <tspan fill="#5FCB96">48 kHz</tspan> 歌曲</text>
   </g>
 
   <g id="wave-pixel-motif">
@@ -79,6 +79,6 @@
 
   <g id="meta" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="16" fill="#8BA79B">
     <text x="1136" y="66" text-anchor="end">知音 · 本地创作工作台</text>
-    <text x="1136" y="92" text-anchor="end">Apple Silicon · Metal FP16 · ANE</text>
+    <text x="1136" y="92" text-anchor="end">Apple Silicon · Metal FP16</text>
   </g>
 </svg>

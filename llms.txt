@@ -1,49 +1,111 @@
-# omni-rs HTTP API
+# omni-rs CLI 门面与本地 HTTP API
 
-> 别的 agent 调用本机推理服务的约定。基址是 `http://127.0.0.1:8848`。这不是仓库导览。
+> 供 agent 与脚本调用本机推理服务及检查点工具的约定。HTTP 基址为 `http://127.0.0.1:8848`。架构与产品边界见 `docs/adr/0013-architecture-subtraction-and-deep-seams.md` 与 `docs/adr/0014-product-surface-subtraction-and-capability-boundaries.md`。
 
-服务只听回环地址。模型按需载入，第一次调用会变慢。提交成功返回 **202** 和一个任务；结果要轮询，不要把 202 当成完成。
+## 三层二进制门面（11 个工作区可执行文件）
 
-## 调用
+统一根 Cargo workspace（Burn `=0.22.1`，Rust 1.95+ / Edition 2024，11 个成员共享根目录 `target/` 与 `Cargo.lock`）：
 
-1. `POST` 对应端点。
-2. 响应体是任务：`id`、`status`、`progress`、`result`、`error`。此时 `status` 为 `queued` 或 `running`。
-3. `GET /v1/jobs/{id}` 直到 `status` 为 `done`、`cancelled` 或 `error`。
-4. `result` 里的 `image_url`、`audio_url`、`midi_url`、`abc_url`、`result_url` 是站内路径。用同一基址 `GET` 下载。
-5. 取消用 `DELETE /v1/jobs/{id}`，返回 **202** 且没有 JSON。再轮询到终态。取消不是立刻停掉当前 GPU 步。
+1. **产品主入口（3 个）**：
+   - `r2t2-makepad`（`prototypes/makepad`）：唯一本地图形桌面工作台（全能对话 / 语音 / 图像三工作区；音乐链已退回 `omni-api` + `music` CLI）。
+   - `omni-api`（`crates/omni-api`）：无头本地 HTTP 推理服务（默认 `127.0.0.1:8848`）；`GET /` 为只读状态诊断与接口速查页（`crates/omni-api/assets/api.html`），不再维护平行交互表单。
+   - `omni-hub`（`crates/omni-hub`）：检查点目录、就绪诊断、路由检查与断点下载 CLI。
+2. **单模型开发者 CLI（6 个）**：`r2t2`（根目录）、`breeze-tts`（`crates/breeze-tts`）、`hy-mt`（`crates/hy-mt`）、`lfm3-omni`（`crates/lfm3-omni`）、`qwen-image`（`crates/qwen-image`）、`music`（`crates/omni-music`）。
+3. **科研与评测工具（2 个，归入 `docs/`）**：`omni-rsi`（`crates/omni-rsi`，LoopLFM3 双验证外循环与无梯度 BaseRSI，不接入桌面 GUI）、`alimeeting-screen`（`crates/omni-rsi`，AliMeeting 训练 TextGrid 数字候选筛查）。
 
-`progress` 在运行中更新，终态看 `result` 或 `error`。未知或过期任务、以及不存在的文件，返回 **404**，体为 `{"error":"..."}`。等待队列长度为 4，满了返回 **503** 和同样的 `error` 对象。校验失败返回 **400**。
+## `omni-hub` 检查点下载与诊断 CLI
 
-JSON 请求拒绝未知字段。不要多送键。
+命令入口：`./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- <subcommand>`
 
-## 存活与模型
+- `omni-hub list`：列出全部 9 个固定版本检查点、2 个组合包（`Checkpoint bundle`）与本地就绪状态。
+- `omni-hub check [slug|bundle ...] [--output-dir DIR]`：不加载 GPU 张量，校验本地文件完整性；全部就绪返回退出码 0，缺失返回 1。
+- `omni-hub routes [--source auto|modelscope|huggingface|mirror] [--hf-endpoint URL] [--proxy URL]`：打印生效的下载线路、端点来源、代理（脱敏）与凭据状态。
+- `omni-hub download <slug|bundle ... | --all> [--source auto|modelscope|huggingface|mirror] [--hf-endpoint URL] [--proxy URL] [--output-dir DIR]`：断点续传（`.part`）、字节计数与 SHA-256 校验、磁盘预检与凭据脱敏。
 
-- `GET /health` → `{"status":"ok"}`
-- `GET /v1/models` → `{"models":[...]}`，列出服务能加载的模型名，不表示权重已经在内存里
+默认线路为 `DownloadRoute::Auto`（双源模型走魔搭，仅 HF 模型自动走自定义镜像或 HF 官方，传输前显式输出目标站点与体积）。
 
-## 翻译
+- **9 个检查点 slug**：`confucius4-r2t2`、`breeze-tts-2`、`hy-mt2-7b`、`qwen-image-2.1-turbo`、`mert-v2-fullsong`、`sheetsage2`、`yue2-3b`、`yue2-vae`、`lfm3-omni-2b`（已锁定 HF revision）。
+- **2 个组合包 slug**：`music-generate`（`yue2-3b` + `yue2-vae`）、`music-all`（`mert-v2-fullsong` + `sheetsage2` + `yue2-3b` + `yue2-vae`）。
 
-`POST /v1/translations`，`Content-Type: application/json`
+## 无头 `omni-api` 服务与作业模型
+
+启动：`./scripts/cargo run --release --manifest-path crates/omni-api/Cargo.toml -- --port 8848`
+
+服务仅监听回环地址 `127.0.0.1`，并对带 `Origin` 头的浏览器跨源请求执行 `same_origin` 拦截（返回 `403`）；无 `Origin` 头的 CLI / `curl` 直接访问。单次请求体上限 64 MiB。模型按需载入，并按 `Residency budget` 自动 LRU 换出空闲模态（默认约本机物理内存的 55%，可通过 `--memory-budget-mb <MiB>` 调整或 `--keep-resident` 关闭自动换出）。
+
+### 调用流程
+
+1. `POST` 对应推理端点（或 `DELETE /v1/omni/sessions/{id}`）。
+2. 响应返回 **202 Accepted** 与作业视图：`id`、`status`（`queued` / `running`）、`progress`、`result`、`error`。不要把 202 当成完成。
+3. 轮询 `GET /v1/jobs/{id}` 直到 `status` 为 `done`、`cancelled` 或 `error`；需要增量输出时轮询 `GET /v1/jobs/{id}/events?after=0`，把返回的 `next` 作为下次 `after`。
+4. `result` 中的 `image_url`、`audio_url`、`midi_url`、`abc_url`、`result_url` 均为站内路径（`/v1/files/{name}`），经原子发布后可用同一基址 `GET` 下载。
+5. 取消用 `DELETE /v1/jobs/{id}`，返回 **202** 且无响应体，在当前 GPU 步结束后生效；再轮询到终态。
+
+未知或过期作业、不存在或未发布的文件返回 **404**，体为 `{"error":"..."}`。等待队列长度为 4，满时返回 **503**。参数校验失败返回 **400**。JSON 请求拒绝未知字段，不要多传键。
+
+## 存活、状态页与检查点诊断
+
+- `GET /` → 只读 HTML 状态诊断与完整接口速查页（不提供交互式表单提交）。
+- `GET /health` → `{"status":"ok"}`（不加载权重）。
+- `GET /v1/models` → `{"models":[...],"checkpoints":[...]}`，返回支持的模型 ID 及全部 9 个检查点的本地文件就绪诊断（`slug`、`id`、`display_name`、`ready`、`missing_files`、`invalid_reasons`、`auto_downloadable`），不加载权重。
+
+## 全能对话与实时听写（`/v1/omni/*`，LFM3-Omni-2B）
+
+### 多模态对话：`POST /v1/omni/generations`
+
+`Content-Type: application/json`。
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "你好，请简短自我介绍"}]}
+  ],
+  "mode": "text",
+  "max_slots": 256,
+  "session_id": "demo-1"
+}
+```
+
+- `messages` 必填，1–256 条；`role` 限 `system`、`user`、`assistant`、`tool`。
+- 用户媒体段仅接受 base64 上传：`{"type":"image|audio|video","data":"<base64>"}`（不允许其他键，不接受本机文件路径，单次最多 64 个媒体段）。
+- 助手历史语音段格式：`{"type":"audio_out","codes":[...]}`。
+- 可选字段：`tools`、`mode`（`auto` / `text` / `audio` / `interleaved`，默认 `auto`）、`max_slots`（1–1500，默认 256）、`seed`（默认 0）、`audio_temperature`（非负有限浮点数）、`audio_top_k`、`session_id`（1–64 字节，仅 ASCII 字母/数字/`_`/`-`，最多 16 个活跃会话）、`reset_session`（bool，须配合 `session_id`）、`finish_session`（bool，须配合 `session_id`）。
+- 增量事件（`GET /v1/jobs/{id}/events?after=0`）：`{"type":"text","token":...,"text":"..."}`、`{"type":"speech_codes","codes":[...]}`、`{"type":"audio","encoding":"f32le-base64","sample_rate":24000,"data":"..."}`。
+- 完成后 `result` 含 `text`、`tokens`、`audio_frames`、`sample_rate`（24000）、`reason`（`stop` / `limit` / `cancelled`）、`partial`、`session_id`；有语音输出时另含 `audio_url`（24 kHz 单声道 32 位浮点 WAV）。
+
+### 实时流式听写：`POST /v1/omni/live` 与 `POST /v1/omni/live/{id}`
+
+1. 创建实时流：`POST /v1/omni/live?route=preview&language=Chinese`
+   - 可选查询参数：`route`（`preview` 或 `stable`，默认 `preview`）、`language`（英文语言名，仅字母/空格/`-`，最长 64；`stable` 模式默认 `Chinese`）。
+   - 返回 **202** 与作业 `id`（最多 16 个并发活跃流，满时返回 503）。
+2. 推送音频块：`POST /v1/omni/live/{id}`（结束流时加 `?final=true`）
+   - 请求体为原始小端 `f32` 单声道 16 kHz PCM 字节，单块 ≤ 1 MiB、长度为 4 的倍数、全部采样有限；空包仅允许在 `?final=true` 时发送。
+   - 返回 **202**；输入缓冲满返回 **429**（重试该块），作业已结束返回 **410**，未知流返回 **404**；超过 60 秒无新音频块将超时报错。
+3. 轮询增量文字：`GET /v1/jobs/{id}/events?after=0`
+   - `preview` 路线发送 `{"type":"text","token":...,"text":"..."}`，传了 `language` 时在流结束后再发 `{"type":"final_text",...}`，最终 `result` 含 `text`、`preview_text`、`tokens`、`reason`、`partial`。
+   - `stable` 路线发送 `{"type":"text","delta":"...","text":"...","is_final":...,"conflict":...}`，最终 `result` 含 `text`、`reason`、`partial`、`route:"stable"`、`conflict`。
+
+### 释放会话缓存：`DELETE /v1/omni/sessions/{id}`
+
+排队释放指定 `session_id` 的 Omni 会话状态与 KV 缓存（ID 规则同上），返回 **202** 作业视图。
+
+## 翻译（Hy-MT2-7B）
+
+`POST /v1/translations`，`Content-Type: application/json`。
 
 ```json
 {"text":"你好，世界！","target_language":"English"}
 ```
 
-`target_language` 用语言全名，例如 `English`、`Chinese`。不要用空串、换行或尖括号。`text` 不能为空，最长 1 MB。
+`target_language` 用英文语言全名（如 `English`、`Chinese`），不可含空串、换行或尖括号。`text` 不能为空，最长 1 MB。可选 `options`：`max_new_tokens`（默认 512）、`max_context_tokens`（8192）、`temperature`（0.7）、`top_k`（20）、`top_p`（0.6）、`repetition_penalty`（1.05）、`seed`（42）、`use_cache`（true）；`max_new_tokens` 必须小于 `max_context_tokens`。完成后 `result.text` 为译文，`result.finish_reason` 为 `length` 表示触顶而非失败，`result.cached_tokens` 为前缀缓存命中数。
 
-可选 `options`：`max_new_tokens`（默认 512）、`max_context_tokens`（8192）、`temperature`（0.7）、`top_k`（20）、`top_p`（0.6）、`repetition_penalty`（1.05）、`seed`（42）、`use_cache`（true）。`max_new_tokens` 必须小于 `max_context_tokens`。
+## 转写（Confucius4-R2T2）
 
-完成后 `result.text` 是译文。`result.finish_reason` 为 `length` 表示触到输出上限，不是失败。`result.cached_tokens` 是前缀缓存命中的 token 数。
+`POST /v1/audio/transcriptions`，`Content-Type: audio/wav`。
 
-## 转写
+请求体为原始 **WAV 字节**（不接受本机文件路径）。可选查询参数 `language`（最长 64）与 `context`（最长 32768）。完成后 `result.text` 为整段转写。
 
-`POST /v1/audio/transcriptions`
-
-请求体是 **WAV 字节**，不是 JSON。`Content-Type: audio/wav`。可选查询参数 `language`（最长 64）和 `context`（最长 32768）。服务不接受本机文件路径。
-
-完成后 `result.text` 是整段转写。没有麦克风、没有流式分块接口。
-
-## 语音合成
+## 语音合成（Breeze-TTS-2）
 
 `POST /v1/audio/speech`，`Content-Type: application/json`。长稿一次提交，所有分段共用一个任务 ID。
 
@@ -51,49 +113,29 @@ JSON 请求拒绝未知字段。不要多送键。
 {"text":"你好，欢迎使用本地语音合成。"}
 ```
 
-`text` 必填，须含非空白字符，最多 32768 个 UTF-8 字节。可选 `instruction` 描述音色或语气（最多 8192 个 UTF-8 字节，默认空串），`seed` 默认 42，`guidance_scale` 范围为 1–10，默认 1。
+- `text` 必填，含非空白字符，最多 32768 UTF-8 字节；可选 `instruction`（最多 8192 字节，默认空串）、`seed`（默认 42）、`guidance_scale`（1–10，默认 1）、`max_frames`（每段帧上限，默认 1500；0 按 1 帧，>1500 按 1500 帧；每帧 80 ms，每段与提示共享 2047 有效上下文位置）。
+- 超过 128 个文本 token 时优先按句末标点切段，开头累计满 3 秒的音频自动作为后续各段的 `Voice anchor`。
+- 运行中可通过 `progress.audio_seconds` 查看累计秒数，并通过 `GET /v1/jobs/{id}/events?after=0` 查看换段事件（如 `{"stage":"speech","speech_text":1,"speech_texts":3}`）。
+- 完成后 `result.audio_url` 指向拼接后的 24 kHz 单声道 16 位 PCM WAV；`result.anchor` 为 `opening` 或 `none`；即使 `status` 为 `done` 也应检查 `result.reached_limit`（与 `reached_limit_speech_text`）。取消后若 `result.cancelled` 为 `true` 且已有音频交付，可下载 `result.audio_url` 部分成品。
 
-整稿在 128 个文本 token 以内时直接合成一段。超过时优先按句末标点切分，每段最多 128 个 token。首段以 24 个 token 为目标，首句较长且在 128 个 token 以内时会保留整句。开头一段或几段的音频累计满 3 秒后，后续各段共用这段开头录音作为音色参考。
+## 文生图（Qwen-Image-2.1-Turbo）
 
-`max_frames` 是每段可生成的帧数上限，默认 1500。接受非负整数，传 0 按 1 帧处理，超过 1500 按 1500 帧处理。每帧 80 毫秒，单段最多 120 秒。每段的提示和生成帧共用 2048 个上下文位置，其中预留 1 个，因此最多能生成 `2047 − 提示占用的位置数` 帧。音色参考也占用提示位置。
-
-运行中，`progress.audio_seconds` 是累计已生成的音频秒数。要看换段进度，从 `GET /v1/jobs/{id}/events?after=0` 开始轮询，再把返回的 `next` 用作下一次的 `after`。例如 `events` 中的 `{"stage":"speech","speech_text":1,"speech_texts":3}` 表示进入三段中的第二段。
-
-- `result.audio_url` 指向各段按顺序拼成的一个 WAV（24 kHz、单声道、16 位 PCM）。`result.speech_texts` 按顺序列出已运行各段的帧数、时长等统计。
-- `result.anchor` 为 `opening` 时，`result.anchor_speech_texts` 是用作音色参考的开头段数。未建立参考时，`result.anchor` 为 `none`。
-- 即使 `status` 为 `done`，也要检查 `result.reached_limit`。它为 `true` 表示整稿在触及帧数上限的那一段停止，WAV 保留截至该段已生成的音频。`result.reached_limit_speech_text` 是该段从 0 开始的下标，未触顶时为 `null`。
-- 取消后若 `result.cancelled` 为 `true`，可从 `result.audio_url` 下载已生成的部分。排队时取消的任务 `result` 为 `null`。
-
-## 文生图
-
-`POST /v1/images/generations`，JSON。
+`POST /v1/images/generations`，`Content-Type: application/json`。
 
 ```json
 {"prompt":"清晨的山谷，写实摄影","width":1024,"height":1024,"seed":42}
 ```
 
-`prompt` 必填，最长 32768，不能含 `<|`。未传宽高时默认 **512×512**，不是 CLI 的 2048。宽和高须在 256–2752，总像素不超过 4300800，会向下对齐到 32 的倍数。
+`prompt` 必填，最长 32768，不能含 `<|`。未传宽高时默认 **512×512**（不同于桌面端默认 1024 与 CLI 默认 2048）。宽高范围 256–2752，总像素 ≤ 4,300,800，向下对齐到 32 的倍数。可选 `negative_prompt`、`true_cfg_scale`（1–20，默认 1；透明背景推荐 `negative_prompt: "opaque white background, solid background"` 与 `true_cfg_scale: 2.5`）。完成后 `result.image_url` 指向 PNG，`result.report` 含尺寸、步数与各阶段耗时。此端点不含参考图字段。
 
-可选 `negative_prompt`、`true_cfg_scale`（1–20，默认 1）。负向引导只在 `true_cfg_scale > 1` 且提供了 `negative_prompt` 时开启。要透明背景时，负向提示词写 `opaque white background, solid background`，`true_cfg_scale` 用 2.5。
+## 音乐（MERT2 / SheetSage2 / YuE2）
 
-完成后 `result.image_url` 指向 PNG，`result.report` 含实际宽高、步数和各阶段秒数。这个端点没有参考图字段，不能做图像编辑。
+桌面 GUI 不再承载音乐工作流，请通过以下 HTTP 端点或 `music` CLI 调用：
 
-## 音乐
-
-分析：`POST /v1/music/analyses`，WAV 字节，最长 360 秒。`result` 是 MERT2 特征。
-
-转谱：`POST /v1/music/scores`，WAV 字节，最长 300 秒。查询参数 `melody_only` 默认 `true`。`result.midi_url` 指向 MIDI；有 ABC 时还有 `result.abc_url`。
-
-生成：`POST /v1/music/generations`，JSON。`style` 必填（最长 8192），`lyrics` 最长 32768。
-
-```json
-{"style":"acoustic folk","lyrics":"[verse]\nhello","cot":"full"}
-```
-
-`cot` 为 `off`、`melody` 或 `full`，默认 `full`。可传 `abc`（仅当 `cot` 不是 `off`）、`seed`（默认 831001，且小于 2^63）、`ode_steps`（1–128，默认 32）。完成后 `result.audio_url` 是 48 kHz 双声道 WAV。`result.truncated` 为真表示乐谱或音频被截断。
-
-音乐三个端点的 `result.result_url` 是同一结果的 JSON 文件。
+- 分析：`POST /v1/music/analyses`，原始 WAV 字节，最长 360 秒；返回 MERT2 特征与 `result.result_url`。
+- 转谱：`POST /v1/music/scores`，原始 WAV 字节，最长 300 秒；查询参数 `melody_only` 默认 `true`；返回事件、`result.midi_url`、可选 `result.abc_url` 与 `result.result_url`。
+- 生成：`POST /v1/music/generations`，JSON：`style` 必填（最长 8192）、`lyrics` 最长 32768、可选 `cot`（`off` / `melody` / `full`，默认 `full`）、`abc`（仅 `cot != off`）、`seed`（默认 831001，`< 2^63`）、`ode_steps`（1–128，默认 32）；产出 48 kHz 双声道 WAV（`result.audio_url`）与 `result.result_url`，`result.truncated` 标明是否截断。
 
 ## 不要调用的能力
 
-麦克风采集、使用自备参考录音克隆声音和参考图编辑请使用原生界面。HTTP 任务通过轮询读取进度，不提供 WebSocket 或逐词时间戳。
+本地麦克风采集、使用自备参考录音进行声音克隆、参考图编辑及提示词交互式改写请使用原生桌面端 `r2t2-makepad`（或对应单模型 CLI）。HTTP 任务通过轮询 `GET /v1/jobs/{id}` 与 `/v1/jobs/{id}/events` 读取进度，不提供 WebSocket 或逐词时间戳。
