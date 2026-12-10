@@ -3,10 +3,7 @@
 use omni_hub::{
     catalog::{CheckpointId, format_bytes},
     providers::CapabilitySlot,
-    residency::{
-        ResidencyBudget, ResidencyPolicy, estimated_bytes_for_checkpoint,
-        estimated_bytes_for_checkpoints,
-    },
+    residency::{ResidencyBudget, ResidencyPolicy, estimated_bytes_for_checkpoint},
 };
 use std::{
     collections::BTreeMap,
@@ -104,11 +101,6 @@ pub fn default_engine_metadata(name: &'static str) -> (u64, &'static str, bool) 
             estimated_bytes_for_checkpoint(CheckpointId::Lfm3Omni2b),
             "全能对话 (Omni)",
             false,
-        ),
-        "music" => (
-            estimated_bytes_for_checkpoints(&[CheckpointId::Yue2_3b, CheckpointId::Yue2Vae]),
-            "音乐创作",
-            true,
         ),
         other => (0, other, false),
     }

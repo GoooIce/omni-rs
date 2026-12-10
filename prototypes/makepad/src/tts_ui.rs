@@ -1,7 +1,8 @@
 use crate::ActionButtonState;
 use crate::{
     App, model_location,
-    tts_engine::{Command, Engine, EnhancementTarget, ReferenceInput},
+    speech_enhancer::{SpeechEnhancementAvailability, resolve_tts_enhancement_availability},
+    tts_engine::{Command, Engine, ReferenceInput},
 };
 use makepad_widgets::*;
 use omni_hub::providers::CapabilitySlot;
@@ -15,6 +16,17 @@ enum ReferenceSelection {
 enum Pending {
     Idle,
     Sampling {
+        reference: Option<crate::tts_engine::ReferenceInput>,
+        design: bool,
+        speech_seed: u64,
+    },
+    LocalEnhancing {
+        reference: Option<crate::tts_engine::ReferenceInput>,
+        design: bool,
+        speech_seed: u64,
+    },
+    ReadyToSynthesize {
+        pair: omni_breeze_tts::enhancement::Pair,
         reference: Option<crate::tts_engine::ReferenceInput>,
         design: bool,
         speech_seed: u64,
@@ -54,7 +66,9 @@ fn classify_external_error_origin(
     if enhance_external {
         return match pending {
             Pending::Sampling { .. } => Some(ExternalErrorOrigin::PromptEnhance),
-            Pending::Idle => None,
+            Pending::Idle | Pending::LocalEnhancing { .. } | Pending::ReadyToSynthesize { .. } => {
+                None
+            }
         };
     }
     None
@@ -90,15 +104,19 @@ pub struct State {
     design: bool,
     reusable: bool,
     candidate: u64,
-    controls: Option<[bool; 11]>,
+    controls: Option<[bool; 12]>,
     session: omni_breeze_tts::enhancement::Session,
     enhancement_settings: Option<PathBuf>,
+    qwen_text_encoder_ready: bool,
     pending: Pending,
     external_error_origin: Option<ExternalErrorOrigin>,
 }
 impl State {
     pub fn playing(&self) -> bool {
         self.playing
+    }
+    pub fn is_local_enhancing(&self) -> bool {
+        matches!(self.pending, Pending::LocalEnhancing { .. })
     }
     pub fn stop_playback(&mut self) {
         if self.playing {
@@ -150,12 +168,75 @@ impl State {
             controls: None,
             session,
             enhancement_settings,
+            qwen_text_encoder_ready: false,
             pending: Pending::Idle,
             external_error_origin: None,
         }
     }
 }
 impl App {
+    pub fn refresh_tts_enhancement_availability(&mut self) {
+        let image_dir =
+            self.checkpoint_directory(omni_hub::catalog::CheckpointId::QwenImage21Turbo);
+        let has_local = omni_qwen_image::rewrite::local::checkpoint_has_text_encoder(&image_dir);
+        if let Some(t) = self.tts.as_mut()
+            && t.qwen_text_encoder_ready != has_local
+        {
+            t.qwen_text_encoder_ready = has_local;
+            t.controls = None;
+        }
+    }
+    fn current_tts_enhancement_availability(&self) -> SpeechEnhancementAvailability {
+        let tts_external = self.slot_is_external(CapabilitySlot::Tts);
+        let enhance_external = self.slot_is_external(CapabilitySlot::PromptEnhancement);
+        if tts_external {
+            return SpeechEnhancementAvailability::Unavailable;
+        }
+        if enhance_external {
+            return SpeechEnhancementAvailability::External;
+        }
+        let image_dir =
+            self.checkpoint_directory(omni_hub::catalog::CheckpointId::QwenImage21Turbo);
+        if self.tts.as_ref().is_some_and(|t| t.qwen_text_encoder_ready) {
+            SpeechEnhancementAvailability::LocalQwenTextEncoder {
+                checkpoint: image_dir,
+            }
+        } else {
+            resolve_tts_enhancement_availability(false, false, &image_dir)
+        }
+    }
+    pub fn on_local_speech_enhance_progress(&mut self, cx: &mut Cx, message: &str) {
+        if self.tts.as_ref().is_some_and(|t| t.is_local_enhancing()) {
+            self.tts_status(cx, message);
+        }
+    }
+    pub fn on_local_speech_enhanced(
+        &mut self,
+        cx: &mut Cx,
+        pair: Option<omni_breeze_tts::enhancement::Pair>,
+    ) {
+        if self.tts.as_ref().is_some_and(|t| t.is_local_enhancing()) {
+            self.enhanced_ready(cx, pair);
+        }
+    }
+    pub fn on_local_speech_enhance_cancelled(&mut self, cx: &mut Cx, message: &str) {
+        let Some(t) = self.tts.as_mut() else {
+            return;
+        };
+        if !t.is_local_enhancing() {
+            return;
+        }
+        t.pending = Pending::Idle;
+        t.busy = false;
+        t.stopping = false;
+        t.controls = None;
+        self.tts_status(cx, message);
+    }
+    pub fn on_local_speech_enhance_error(&mut self, cx: &mut Cx, message: &str) {
+        if self.tts.as_ref().is_some_and(|t| t.is_local_enhancing()) {
+            self.tts_error(cx, message, false);
+        }
+    }
     pub fn on_tts_provider_changed(&mut self, cx: &mut Cx) {
         if let Some(t) = self.tts.as_mut() {
             t.controls = None;
@@ -390,10 +471,11 @@ impl App {
             t.has_audio,
             other_busy,
             dialog_busy,
-            self.workspace.language(),
+            self.workspace.is_speech(),
             t.session.enabled(),
             tts_external,
             enhance_external,
+            t.qwen_text_encoder_ready,
         ];
         if t.controls == Some(state) {
             return;
@@ -485,43 +567,22 @@ impl App {
                 cx,
                 tts_external || matches!(t.reference, Some(ReferenceSelection::Designed)),
             );
-        self.ui.button(cx, ids!(tts_enhance)).set_text(
-            cx,
-            if tts_external {
-                "提示词增强（仅本地 Breeze 可用）"
-            } else if t.session.enabled() {
-                "● 提示词增强"
-            } else {
-                "提示词增强"
-            },
-        );
+        let enhance_available = local_breeze && (enhance_external || t.qwen_text_encoder_ready);
         self.ui
-            .button(cx, ids!(tts_prefill_dense))
-            .set_visible(cx, false);
-        self.ui
-            .button(cx, ids!(tts_prefill_latent))
-            .set_visible(cx, false);
-        self.ui.label(cx, ids!(tts_prefill_hint)).set_text(
-            cx,
-            if tts_external {
-                "外部 TTS 已禁用 Breeze 语音事件增强。"
-            } else if enhance_external {
-                "当前使用外部提示词增强网关。"
-            } else {
-                "提示词增强支持已配置的外部网关或后续接入的本地文本编码器。"
-            },
-        );
-        self.ui
-            .button(cx, ids!(tts_enhance))
-            .set_action_enabled(cx, idle && local_breeze);
-        self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
-        for id in [
-            ids!(tts_draft),
-            ids!(tts_draft_accept),
-            ids!(tts_draft_discard),
-            ids!(tts_draft_restore),
-        ] {
-            self.ui.button(cx, id).set_visible(cx, false);
+            .view(cx, ids!(tts_enhance_group))
+            .set_visible(cx, enhance_available);
+        if enhance_available {
+            self.ui.button(cx, ids!(tts_enhance)).set_text(
+                cx,
+                if t.session.enabled() {
+                    "● 提示词增强"
+                } else {
+                    "提示词增强"
+                },
+            );
+            self.ui
+                .button(cx, ids!(tts_enhance))
+                .set_action_enabled(cx, idle && local_breeze);
         }
     }
     pub fn poll_tts(&mut self, cx: &mut Cx) {
@@ -565,12 +626,26 @@ impl App {
                 }
                 "ready" => {
                     t.ready = true;
-                    t.busy = false;
                     t.loading = false;
                     let remember_path = t.remember.then(|| {
                         t.remember = false;
                         t.path.clone()
                     });
+                    let pending_synth = match std::mem::replace(&mut t.pending, Pending::Idle) {
+                        Pending::ReadyToSynthesize {
+                            pair,
+                            reference,
+                            design,
+                            speech_seed,
+                        } => Some((pair, reference, design, speech_seed)),
+                        other => {
+                            t.pending = other;
+                            None
+                        }
+                    };
+                    if pending_synth.is_none() {
+                        t.busy = false;
+                    }
                     let result = remember_path
                         .map(|path| {
                             self.remember_checkpoint_directory(
@@ -582,9 +657,21 @@ impl App {
                     self.ui.view(cx, ids!(tts_progress)).set_visible(cx, false);
                     self.ui.view(cx, ids!(tts_recovery)).set_visible(cx, false);
                     self.clear_panel_load_error(cx, omni_hub::catalog::CheckpointId::BreezeTts2);
-                    self.tts_status(cx, &update.message);
-                    if let Err(error) = result {
-                        self.tts_status(cx, &format!("模型已就绪 · 目录未保存：{error}"));
+                    if let Some((pair, reference, design, speech_seed)) = pending_synth {
+                        self.tts_status(cx, "Breeze-TTS-2 已重载，正在合成增强后的朗读…");
+                        self.submit_pair(
+                            cx,
+                            pair.speech_text,
+                            pair.voice_instruction,
+                            speech_seed,
+                            reference,
+                            design,
+                        );
+                    } else {
+                        self.tts_status(cx, &update.message);
+                        if let Err(error) = result {
+                            self.tts_status(cx, &format!("模型已就绪 · 目录未保存：{error}"));
+                        }
                     }
                 }
                 "missing" => {
@@ -698,13 +785,19 @@ impl App {
                 }
                 "unloaded" => {
                     t.ready = false;
-                    t.busy = false;
                     t.loading = false;
-                    t.stopping = false;
                     t.reusable = false;
                     t.controls = None;
                     self.ui.view(cx, ids!(tts_progress)).set_visible(cx, false);
-                    self.tts_status(cx, &update.message);
+                    // When local Qwen-Image/text_encoder evicts idle Breeze on <=36 GB Macs
+                    // during TTS prompt enhancement, keep the pending enhancement flow alive
+                    // so Breeze reloads automatically once the enhanced pair returns.
+                    if !t.is_local_enhancing() {
+                        t.busy = false;
+                        t.stopping = false;
+                        t.pending = Pending::Idle;
+                        self.tts_status(cx, &update.message);
+                    }
                 }
                 _ => self.tts_status(cx, &update.message),
             }
@@ -733,7 +826,7 @@ impl App {
                         omni_hub::catalog::CheckpointId::BreezeTts2,
                         selected,
                     );
-                    if self.workspace.language() && !self.runtime.busy() {
+                    if self.workspace.is_speech() && !self.runtime.busy() {
                         self.load_tts(cx);
                     }
                 }
@@ -787,7 +880,7 @@ impl App {
                 _ => {}
             }
         }
-        if !self.workspace.language() {
+        if !self.workspace.is_speech() {
             return;
         }
         let t = self.tts.as_mut().unwrap();
@@ -797,8 +890,13 @@ impl App {
             && !t.picking_reference
         {
             t.stopping = true;
-            t.engine.cancel();
-            self.tts_status(cx, "正在停止合成 · 扬声器已静音");
+            if t.is_local_enhancing() {
+                self.runtime.stop();
+                self.tts_status(cx, "正在停止本地提示词增强…");
+            } else {
+                t.engine.cancel();
+                self.tts_status(cx, "正在停止合成 · 扬声器已静音");
+            }
             return;
         }
         if self.ui.button(cx, ids!(tts_save)).clicked(actions) && t.output.is_some() && !t.saving {
@@ -821,8 +919,8 @@ impl App {
             && t.output.is_some()
             && !self.runtime.dialog_busy()
         {
-            if let Some(m) = &mut self.music {
-                m.stop_playback();
+            if let Some(o) = &mut self.omni {
+                o.stop_playback();
             }
             t.playing = true;
             t.busy = true;
@@ -865,7 +963,6 @@ impl App {
             .then(|| self.tts.as_ref().and_then(|t| t.external_error_origin))
             .flatten();
         let tts_external = self.slot_is_external(CapabilitySlot::Tts);
-        let enhance_external = self.slot_is_external(CapabilitySlot::PromptEnhancement);
         if tts_external
             && (self.ui.button(cx, ids!(tts_synthesize)).clicked(actions) || ext_retry_clicked)
         {
@@ -885,8 +982,8 @@ impl App {
             self.ui
                 .view(cx, ids!(tts_external_error))
                 .set_visible(cx, false);
-            if let Some(m) = &mut self.music {
-                m.stop_playback();
+            if let Some(o) = &mut self.omni {
+                o.stop_playback();
             }
             let t = self.tts.as_mut().unwrap();
             t.external_error_origin = None;
@@ -1074,57 +1171,97 @@ impl App {
                     .set_text(cx, &format!("候选 {} · 正在生成", t.candidate));
             }
             let design = t.design;
-            let enhance = t.session.enabled();
-            if enhance {
-                t.pending = Pending::Sampling {
-                    reference: reference.clone(),
-                    design,
-                    speech_seed: seed,
-                };
-            }
+            let session_enabled = t.session.enabled();
+            let availability = self.current_tts_enhancement_availability();
+            let enhance = session_enabled && availability.is_available();
+            let t = self.tts.as_mut().unwrap();
             t.external_error_origin = None;
             t.busy = true;
             t.reusable = false;
             t.stopping = false;
             t.controls = None;
-            if let Some(m) = &mut self.music {
-                m.stop_playback();
+            if let Some(o) = &mut self.omni {
+                o.stop_playback();
             }
-            let enhance_backend = if enhance {
-                if enhance_external {
-                    match self.resolve_slot_external(CapabilitySlot::PromptEnhancement) {
-                        Ok(Some(target)) => Some(EnhancementTarget::External(target)),
-                        Ok(None) => Some(EnhancementTarget::Local),
-                        Err(err) => {
-                            self.tts_error(cx, &err, false);
-                            return;
-                        }
-                    }
-                } else {
-                    Some(EnhancementTarget::Local)
-                }
-            } else {
-                None
-            };
             self.ui
                 .view(cx, ids!(tts_external_error))
                 .set_visible(cx, false);
-            let enhance_badge = self.slot_badge(CapabilitySlot::PromptEnhancement);
-            let t = self.tts.as_mut().unwrap();
-            let result = if let Some(backend) = enhance_backend {
-                let seed = t.session.next_seed();
-                let prompt = t.session.enhancer_prompt().to_string();
-                t.engine.submit(Command::Enhance {
-                    source: omni_breeze_tts::enhancement::Source {
-                        speech_text: text,
-                        voice_instruction: instruction,
-                    },
-                    prompt,
-                    seed,
-                    backend,
-                })
+            if enhance {
+                match availability {
+                    SpeechEnhancementAvailability::External => {
+                        let target =
+                            match self.resolve_slot_external(CapabilitySlot::PromptEnhancement) {
+                                Ok(Some(target)) => target,
+                                Ok(None) => {
+                                    self.tts_error(cx, "未配置外部提示词增强网关", false);
+                                    return;
+                                }
+                                Err(err) => {
+                                    self.tts_error(cx, &err, false);
+                                    return;
+                                }
+                            };
+                        let enhance_badge = target.display_badge();
+                        let t = self.tts.as_mut().unwrap();
+                        t.pending = Pending::Sampling {
+                            reference: reference.clone(),
+                            design,
+                            speech_seed: seed,
+                        };
+                        let enhance_seed = t.session.next_seed();
+                        let prompt = t.session.enhancer_prompt().to_string();
+                        let result = t.engine.submit(Command::EnhanceExternal {
+                            source: omni_breeze_tts::enhancement::Source {
+                                speech_text: text,
+                                voice_instruction: instruction,
+                            },
+                            prompt,
+                            seed: enhance_seed,
+                            target,
+                        });
+                        self.tts_status(
+                            cx,
+                            &format!("正在用 {enhance_badge} 增强朗读文字和声音描述"),
+                        );
+                        if let Err(error) = result {
+                            self.tts_error(cx, &error.to_string(), false);
+                        }
+                    }
+                    SpeechEnhancementAvailability::LocalQwenTextEncoder { checkpoint } => {
+                        let (enhance_seed, prompt) = {
+                            let t = self.tts.as_mut().unwrap();
+                            t.pending = Pending::LocalEnhancing {
+                                reference: reference.clone(),
+                                design,
+                                speech_seed: seed,
+                            };
+                            (
+                                t.session.next_seed(),
+                                t.session.enhancer_prompt().to_string(),
+                            )
+                        };
+                        let result = self.submit_local_speech_enhance(
+                            checkpoint,
+                            omni_breeze_tts::enhancement::Source {
+                                speech_text: text,
+                                voice_instruction: instruction,
+                            },
+                            prompt,
+                            enhance_seed,
+                        );
+                        self.tts_status(
+                            cx,
+                            "正在用本地 Qwen-Image/text_encoder 增强朗读文字和声音描述…",
+                        );
+                        if let Err(error) = result {
+                            self.tts_error(cx, &error, false);
+                        }
+                    }
+                    SpeechEnhancementAvailability::Unavailable => {}
+                }
             } else {
-                t.engine.submit(Command::Synthesize {
+                let t = self.tts.as_mut().unwrap();
+                let result = t.engine.submit(Command::Synthesize {
                     options: omni_breeze_tts::SynthesisOptions {
                         text,
                         instruction,
@@ -1136,18 +1273,11 @@ impl App {
                     },
                     reference,
                     design,
-                })
-            };
-            self.tts_status(
-                cx,
-                &if enhance {
-                    format!("正在用 {enhance_badge} 增强朗读文字和声音描述")
-                } else {
-                    "正在生成首段音频 · 自动缓冲，优先保持播放连贯".to_owned()
-                },
-            );
-            if let Err(error) = result {
-                self.tts_error(cx, &error.to_string(), false);
+                });
+                self.tts_status(cx, "正在生成首段音频 · 自动缓冲，优先保持播放连贯");
+                if let Err(error) = result {
+                    self.tts_error(cx, &error.to_string(), false);
+                }
             }
         }
     }
@@ -1174,18 +1304,25 @@ impl App {
                 return;
             };
             let pending = std::mem::replace(&mut t.pending, Pending::Idle);
-            let Pending::Sampling {
-                reference,
-                design,
-                speech_seed,
-            } = pending
-            else {
-                t.busy = false;
-                t.controls = None;
-                return;
+            let (reference, design, speech_seed) = match pending {
+                Pending::Sampling {
+                    reference,
+                    design,
+                    speech_seed,
+                }
+                | Pending::LocalEnhancing {
+                    reference,
+                    design,
+                    speech_seed,
+                } => (reference, design, speech_seed),
+                Pending::Idle | Pending::ReadyToSynthesize { .. } => {
+                    t.busy = false;
+                    t.controls = None;
+                    return;
+                }
             };
             match pair {
-                Some(pair) => (pair, reference, design, speech_seed),
+                Some(pair) => (pair, reference, design, speech_seed, t.ready),
                 None => {
                     t.busy = false;
                     t.controls = None;
@@ -1193,16 +1330,41 @@ impl App {
                 }
             }
         };
-        let (pair, reference, design, seed) = step;
-        self.tts_status(cx, "提示词增强完成，开始合成");
-        self.submit_pair(
-            cx,
-            pair.speech_text,
-            pair.voice_instruction,
-            seed,
-            reference,
-            design,
-        );
+        let (pair, reference, design, seed, breeze_ready) = step;
+        if breeze_ready {
+            self.tts_status(cx, "提示词增强完成，开始合成");
+            self.submit_pair(
+                cx,
+                pair.speech_text,
+                pair.voice_instruction,
+                seed,
+                reference,
+                design,
+            );
+        } else {
+            // Breeze was LRU-evicted by ResidencyBudget while local Qwen-Image/text_encoder ran;
+            // reload Breeze (which automatically evicts the idle text_encoder) and continue.
+            let result = {
+                let t = self.tts.as_mut().unwrap();
+                t.pending = Pending::ReadyToSynthesize {
+                    pair,
+                    reference,
+                    design,
+                    speech_seed: seed,
+                };
+                t.busy = true;
+                t.loading = true;
+                t.stopping = false;
+                t.controls = None;
+                t.engine.submit(Command::Load(t.path.clone()))
+            };
+            self.ui.view(cx, ids!(tts_progress)).set_visible(cx, true);
+            self.tts_progress(cx, 0.0);
+            self.tts_status(cx, "提示词增强完成 · 正在重新载入 Breeze-TTS-2…");
+            if let Err(error) = result {
+                self.tts_error(cx, &error.to_string(), true);
+            }
+        }
     }
 
     fn submit_pair(

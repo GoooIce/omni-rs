@@ -115,6 +115,7 @@ pub struct TokenView {
     pub is_masked: bool,
     pub is_read_only: bool,
     pub source_badge: String,
+    pub compact_badge: String,
     pub revealed: bool,
     pub can_clear: bool,
 }
@@ -247,6 +248,14 @@ impl TokenFieldState {
         }
     }
 
+    fn compact_badge(&self, empty_override: Option<&str>) -> String {
+        match (&self.env_override, self.has_saved_file) {
+            (Some(_), _) => "已由环境变量提供".to_owned(),
+            (None, true) => "已保存（已掩码）".to_owned(),
+            (None, false) => empty_override.unwrap_or("未配置").to_owned(),
+        }
+    }
+
     fn is_masked(&self) -> bool {
         !self.revealed
     }
@@ -285,6 +294,7 @@ impl TokenFieldState {
             is_masked: self.is_masked(),
             is_read_only,
             source_badge: self.source_badge(empty_override),
+            compact_badge: self.compact_badge(empty_override),
             revealed: self.revealed,
             can_clear: self.has_saved_file || !self.draft_input.is_empty(),
         }
@@ -439,10 +449,6 @@ impl ModelsController {
         self.downloads.directory(id)
     }
 
-    pub fn music_models_root(&self) -> PathBuf {
-        self.downloads.music_models_root(&self.settings)
-    }
-
     pub fn set_directory(&mut self, id: CheckpointId, dir: PathBuf) {
         self.downloads.set_directory(id, dir);
     }
@@ -450,11 +456,6 @@ impl ModelsController {
     pub fn remember_directory(&mut self, id: CheckpointId, dir: &Path) -> Result<(), String> {
         self.downloads
             .remember_directory(id, dir, &mut self.settings, &self.settings_path)
-    }
-
-    pub fn remember_music_root(&mut self, root: &Path) -> Result<(), String> {
-        self.downloads
-            .remember_music_root(root, &mut self.settings, &self.settings_path)
     }
 
     pub fn is_ready(&self, id: CheckpointId) -> bool {
@@ -1248,6 +1249,100 @@ mod tests {
             || {},
         );
         assert_eq!(second.directory(CheckpointId::BreezeTts2), chosen_dir);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_route_discloses_pre_download_host_and_size_and_enables_lfm3_omni_download() {
+        let root = temp_workspace("auto-pre-download");
+        let store: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::with_env(
+            root.join("credentials.json"),
+            MapEnv::default(),
+        ));
+        let mut ctrl = ModelsController::with_dependencies(
+            root.clone(),
+            root.join("app-settings.json"),
+            store,
+            DownloadOptions::default(),
+            || {},
+        );
+
+        // Default route is Auto ("智能直达（默认）").
+        assert_eq!(ctrl.downloads_view().route_preset, RoutePreset::Auto);
+
+        // Dual-source ASR resolves to ModelScope with host + size disclosure.
+        let asr_row = ctrl.checkpoint_row_view(CheckpointId::Confucius4R2t2);
+        assert!(asr_row.action_enabled);
+        assert!(asr_row.hint.contains("modelscope.cn"), "{}", asr_row.hint);
+        assert!(
+            asr_row
+                .action_label
+                .contains(&CheckpointId::Confucius4R2t2.descriptor().formatted_size()),
+            "{}",
+            asr_row.action_label
+        );
+
+        // LFM3-Omni-2B is pinned and auto-downloadable via HF with host + size disclosure.
+        let omni_row = ctrl.checkpoint_row_view(CheckpointId::Lfm3Omni2b);
+        assert!(omni_row.action_enabled);
+        assert!(!omni_row.action_label.contains("暂不支持"));
+        assert!(
+            omni_row.hint.contains("huggingface.co"),
+            "{}",
+            omni_row.hint
+        );
+        assert!(
+            omni_row
+                .action_label
+                .contains(&CheckpointId::Lfm3Omni2b.descriptor().formatted_size()),
+            "{}",
+            omni_row.action_label
+        );
+
+        // Pinned ModelScope + explicit HF fallback must also show pre_download_label() host + size.
+        ctrl.handle_download(DownloadCommand::SelectRoute(RoutePreset::ModelScope));
+        ctrl.handle_download(DownloadCommand::SelectFallback(
+            FallbackPreset::UseHuggingFace,
+        ));
+        let tts_card = ctrl.recovery_card(CheckpointId::BreezeTts2, true, None);
+        assert!(
+            tts_card.hint_text.contains("huggingface.co"),
+            "fallback hint must disclose resolved host: {}",
+            tts_card.hint_text
+        );
+        assert!(
+            tts_card
+                .hint_text
+                .contains(&CheckpointId::BreezeTts2.descriptor().formatted_size()),
+            "{}",
+            tts_card.hint_text
+        );
+
+        // Custom mirror discloses mirror host for HF-only LFM3-Omni-2B.
+        ctrl.handle_download(DownloadCommand::SelectRoute(RoutePreset::CustomMirror));
+        ctrl.handle_download(DownloadCommand::EditMirrorUrl(
+            "https://hf-mirror.com".to_owned(),
+        ));
+        let mirror_omni = ctrl.recovery_card(CheckpointId::Lfm3Omni2b, true, None);
+        assert!(
+            mirror_omni.hint_text.contains("hf-mirror.com"),
+            "{}",
+            mirror_omni.hint_text
+        );
+
+        // Slim first-screen API key badge omits 0600 file-permission boilerplate while full badge keeps it.
+        let _ = ctrl.handle_token(
+            TokenTarget::ProviderApiKey,
+            TokenCommand::SetDraft("sk-test-slim".to_owned()),
+        );
+        let key_view = ctrl.handle_token(TokenTarget::ProviderApiKey, TokenCommand::Save);
+        assert!(key_view.source_badge.contains("0600"));
+        assert!(
+            !key_view.compact_badge.contains("0600"),
+            "first screen badge must stay concise: {}",
+            key_view.compact_badge
+        );
 
         std::fs::remove_dir_all(root).unwrap();
     }

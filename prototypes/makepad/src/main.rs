@@ -1,7 +1,6 @@
 use makepad_widgets::*;
 mod audio_spool;
 mod capture_buffer;
-mod clip_playback;
 mod desktop_runtime;
 mod download_ui;
 mod engine;
@@ -13,8 +12,6 @@ mod image_ui;
 mod microphone;
 mod model_location;
 mod models_state;
-mod music_engine;
-mod music_ui;
 mod omni_engine;
 mod omni_ui;
 mod playback;
@@ -182,14 +179,15 @@ script_mod! {
                             app_heading := View{
                                 width: Fill height: Fit flow: Down spacing: 4
                                 app_title := SectionLabel{text: "知音" draw_text.text_style.font_size: 20}
-                                app_subtitle := MutedLabel{text: "声音、文字、图像与音乐"}
+                                app_subtitle := MutedLabel{text: "全能对话、语音与图像"}
                             }
                             nav_group := View{
                                 visible: false width: Fit height: Fit flow: Down spacing: 4
                                 navigation := View{
                                     width: Fit height: Fit flow: Right spacing: 6
-                                    language_tab := SpeechButton{text: "● 语言" height: 38}
-                                    creative_tab := SpeechButton{text: "创作" height: 38}
+                                    omni_tab := SpeechButton{text: "● 全能对话" height: 38}
+                                    speech_tab := SpeechButton{text: "语音" height: 38}
+                                    image_tab := SpeechButton{text: "图像" height: 38}
                                 }
                                 tab_indicator := RoundedView{
                                     width: 48 height: 3 margin: {left: 0}
@@ -238,12 +236,14 @@ script_mod! {
                                     SpeechLabel{text: "下载线路与代理"}
                                     View{
                                         width: Fill height: Fit flow: Right spacing: 8
-                                        route_modelscope := SpeechButton{text: "● 魔搭 ModelScope（默认）" height: 32}
+                                        route_auto := SpeechButton{text: "● 智能直达（默认）" height: 32}
+                                        route_modelscope := SpeechButton{text: "魔搭 ModelScope" height: 32}
                                         route_huggingface := SpeechButton{text: "Hugging Face 官方" height: 32}
                                         route_custom_mirror := SpeechButton{text: "自定义 HF 镜像" height: 32}
                                     }
-                                    View{
-                                        width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                    MutedLabel{text: "智能直达自动按模型可用性选最优源（双源走魔搭，仅 HF 自动走已填镜像或 HF 官方），下载前始终标明目标站点与体积。"}
+                                    fallback_row := View{
+                                        visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                         MutedLabel{width: Fit text: "遇到仅 HF 模型时"}
                                         fallback_prompt := QuietButton{text: "● 仅 HF 模型时提示切换" height: 30}
                                         fallback_hf := QuietButton{text: "自动走 HF 官方" height: 30}
@@ -300,6 +300,13 @@ script_mod! {
                                 WorkspacePanel{
                                     SpeechLabel{text: "托管模型清单与下载进度"}
                                     CheckpointItem{
+                                        SpeechLabel{text: "LFM3-Omni-2B"}
+                                        ckpt_omni_status := MutedLabel{text: ""}
+                                        ckpt_omni_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_omni_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
+                                        ckpt_omni_hint := MutedLabel{text: ""}
+                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_omni_action := SpeechButton{text: "一键下载" height: 30} ckpt_omni_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_omni_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_omni_choose := QuietButton{text: "选择本地目录…" height: 30}}
+                                    }
+                                    CheckpointItem{
                                         SpeechLabel{text: "Confucius4-R2T2"}
                                         ckpt_asr_status := MutedLabel{text: ""}
                                         ckpt_asr_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_asr_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
@@ -327,41 +334,7 @@ script_mod! {
                                         ckpt_image_hint := MutedLabel{text: ""}
                                         View{width: Fill height: Fit flow: Right spacing: 8 ckpt_image_action := SpeechButton{text: "一键下载" height: 30} ckpt_image_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_image_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_image_choose := QuietButton{text: "选择本地目录…" height: 30}}
                                     }
-                                    CheckpointItem{
-                                        SpeechLabel{text: "MERT-v2-FullSong"}
-                                        ckpt_mert_status := MutedLabel{text: ""}
-                                        ckpt_mert_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_mert_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
-                                        ckpt_mert_hint := MutedLabel{text: ""}
-                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_mert_action := SpeechButton{text: "一键下载" height: 30} ckpt_mert_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_mert_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_mert_choose := QuietButton{text: "选择本地目录…" height: 30}}
-                                    }
-                                    CheckpointItem{
-                                        SpeechLabel{text: "SheetSage2"}
-                                        ckpt_sheetsage_status := MutedLabel{text: ""}
-                                        ckpt_sheetsage_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_sheetsage_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
-                                        ckpt_sheetsage_hint := MutedLabel{text: ""}
-                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_sheetsage_action := SpeechButton{text: "一键下载" height: 30} ckpt_sheetsage_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_sheetsage_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_sheetsage_choose := QuietButton{text: "选择本地目录…" height: 30}}
-                                    }
-                                    CheckpointItem{
-                                        SpeechLabel{text: "YuE2-3B"}
-                                        ckpt_yue3b_status := MutedLabel{text: ""}
-                                        ckpt_yue3b_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_yue3b_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
-                                        ckpt_yue3b_hint := MutedLabel{text: ""}
-                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_yue3b_action := SpeechButton{text: "一键下载" height: 30} ckpt_yue3b_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_yue3b_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_yue3b_choose := QuietButton{text: "选择本地目录…" height: 30}}
-                                    }
-                                    CheckpointItem{
-                                        SpeechLabel{text: "YuE2-Vae"}
-                                        ckpt_yuevae_status := MutedLabel{text: ""}
-                                        ckpt_yuevae_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_yuevae_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
-                                        ckpt_yuevae_hint := MutedLabel{text: ""}
-                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_yuevae_action := SpeechButton{text: "一键下载" height: 30} ckpt_yuevae_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_yuevae_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_yuevae_choose := QuietButton{text: "选择本地目录…" height: 30}}
-                                    }
-                                    CheckpointItem{
-                                        SpeechLabel{text: "LFM3-Omni-2B"}
-                                        ckpt_omni_status := MutedLabel{text: ""}
-                                        ckpt_omni_progress := RoundedView{visible: false width: Fill height: 4 padding: 0 draw_bg.color: #344137 draw_bg.border_radius: 2 ckpt_omni_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}}
-                                        ckpt_omni_hint := MutedLabel{text: ""}
-                                        View{width: Fill height: Fit flow: Right spacing: 8 ckpt_omni_action := SpeechButton{text: "暂不支持自动下载" height: 30} ckpt_omni_pause := QuietButton{visible: false text: "暂停" height: 30} ckpt_omni_cancel := QuietButton{visible: false text: "取消" height: 30} ckpt_omni_choose := QuietButton{text: "选择本地目录…" height: 30}}
-                                    }
+                                    MutedLabel{text: "音乐模型（MERT2 / SheetSage2 / YuE2）已迁出桌面端，可通过 omni-api 与 music CLI 使用。"}
                                 }
                                 }
                                 settings_providers_section := View{
@@ -370,39 +343,19 @@ script_mod! {
                                         SpeechLabel{text: "外部 OpenAI 兼容网关（含 Magpie 本地网关预设）"}
                                         MutedLabel{text: "默认不发起任何网络请求；仅当某个能力槽位显式切到「外部网关」时才会调用对应接口，失败时绝不静默回退。"}
                                         View{
-                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                            provider_profile_summary := MutedLabel{width: Fill text: "尚未保存任何外部提供方" draw_text.color: #b7dfc7}
-                                            provider_profile_prev := QuietButton{text: "← 上一个" height: 30}
-                                            provider_profile_next := QuietButton{text: "下一个 →" height: 30}
-                                            provider_delete := QuietButton{text: "删除当前" height: 30}
-                                        }
-                                        View{
                                             width: Fill height: Fit flow: Right spacing: 8
                                             provider_preset_magpie := SpeechButton{text: "Magpie 本地网关预设" height: 32}
-                                            provider_preset_custom := QuietButton{text: "新增自定义 OpenAI 兼容" height: 32}
-                                        }
-                                        View{
-                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                            SpeechLabel{width: Fit text: "提供方 ID"}
-                                            provider_id_input := SpeechInput{width: 170 height: 34 empty_text: "magpie-local"}
-                                            SpeechLabel{width: Fit text: "名称"}
-                                            provider_name_input := SpeechInput{width: Fill height: 34 empty_text: "Magpie 本地网关"}
-                                            SpeechLabel{width: Fit text: "超时(秒)"}
-                                            provider_timeout_input := SpeechInput{width: 72 height: 34 text: "60"}
+                                            provider_preset_custom := QuietButton{text: "自定义 OpenAI 兼容" height: 32}
                                         }
                                         SpeechLabel{text: "网关地址（Base URL）"}
                                         provider_base_url_input := SpeechInput{width: Fill height: 34 empty_text: "http://127.0.0.1:3425/v1"}
                                         provider_url_hint := MutedLabel{text: ""}
-                                        SpeechLabel{text: "可选环境变量覆盖（例如 OPENAI_API_KEY / MAGPIE_API_KEY）"}
-                                        provider_api_key_env_input := SpeechInput{width: Fill height: 34 empty_text: "留空则仅读取本地 0600 凭据文件"}
-                                        SpeechLabel{text: "自定义请求头（可选，每行一条 Header-Name: value）"}
-                                        provider_custom_headers_input := SpeechInput{width: Fill height: 56 is_multiline: true empty_text: "例如：X-Title: Omni RS"}
                                         View{
                                             width: Fill height: Fit flow: Down spacing: 6
                                             View{
                                                 width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                                 SpeechLabel{width: Fit text: "API Key"}
-                                                provider_api_key_source := MutedLabel{width: Fill text: ""}
+                                                provider_api_key_brief := MutedLabel{width: Fill text: ""}
                                             }
                                             View{
                                                 width: Fill height: Fit flow: Right spacing: 8
@@ -416,17 +369,44 @@ script_mod! {
                                             width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                             provider_save := PrimaryButton{text: "保存提供方" height: 34}
                                             provider_fetch_models := SpeechButton{text: "拉取模型 / 测试连接" height: 34}
+                                            provider_advanced_toggle := QuietButton{text: "高级设置" height: 34}
                                             provider_save_status := MutedLabel{width: Fill text: ""}
                                         }
                                         provider_probe_status := MutedLabel{text: "" draw_text.color: #b7dfc7}
                                         provider_models_summary := MutedLabel{text: "尚未拉取模型列表"}
+                                        provider_advanced := View{
+                                            visible: false width: Fill height: Fit flow: Down spacing: 8
+                                            Divider{}
+                                            SpeechLabel{text: "高级设置"}
+                                            View{
+                                                width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                                provider_profile_summary := MutedLabel{width: Fill text: "尚未保存任何外部提供方" draw_text.color: #b7dfc7}
+                                                provider_profile_prev := QuietButton{text: "← 上一个" height: 30}
+                                                provider_profile_next := QuietButton{text: "下一个 →" height: 30}
+                                                provider_delete := QuietButton{text: "删除当前" height: 30}
+                                            }
+                                            View{
+                                                width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                                SpeechLabel{width: Fit text: "提供方 ID"}
+                                                provider_id_input := SpeechInput{width: 170 height: 34 empty_text: "magpie-local"}
+                                                SpeechLabel{width: Fit text: "名称"}
+                                                provider_name_input := SpeechInput{width: Fill height: 34 empty_text: "Magpie 本地网关"}
+                                                SpeechLabel{width: Fit text: "超时(秒)"}
+                                                provider_timeout_input := SpeechInput{width: 72 height: 34 text: "60"}
+                                            }
+                                            SpeechLabel{text: "可选环境变量覆盖（例如 OPENAI_API_KEY / MAGPIE_API_KEY）"}
+                                            provider_api_key_env_input := SpeechInput{width: Fill height: 34 empty_text: "留空则仅读取本地 0600 凭据文件"}
+                                            provider_api_key_source := MutedLabel{text: ""}
+                                            SpeechLabel{text: "自定义请求头（可选，每行一条 Header-Name: value）"}
+                                            provider_custom_headers_input := SpeechInput{width: Fill height: 56 is_multiline: true empty_text: "例如：X-Title: Omni RS"}
+                                        }
                                     }
                                     WorkspacePanel{
                                         SpeechLabel{text: "4 个能力槽位独立路由（默认均为本地模型）"}
                                         CheckpointItem{
                                             View{
                                                 width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                                SpeechLabel{width: Fit text: "1. 提示词增强（图像改写 / 语音增强）"}
+                                                SpeechLabel{width: Fit text: "1. 提示词增强（本地 Qwen-Image/text_encoder 或外部网关）"}
                                                 slot_enhance_badge := MutedLabel{width: Fill text: "本地模型" draw_text.color: #b7dfc7}
                                             }
                                             View{
@@ -498,41 +478,43 @@ script_mod! {
                                 width: Fill height: Fit flow: Down clip_x: true clip_y: false
                                 page_track := View{
                                     width: Fill height: Fit flow: Right spacing: 0
-                            language_page := View{
-                                width: Fill height: Fit flow: Down spacing: 12
+                            omni_page := View{
+                                visible: true width: Fill height: Fit flow: Down spacing: 12
                                 omni_panel := WorkspacePanel{
-                                    visible: false
                                     View{
                                         width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                         SectionLabel{width: Fill text: "全能对话"}
-                                        omni_back := QuietButton{text: "返回语音" height: 30}
+                                        omni_load := SpeechButton{text: "载入模型" height: 30}
                                         omni_new := QuietButton{text: "新对话" height: 30}
+                                        omni_settings_toggle := QuietButton{text: "对话设置" height: 30}
                                     }
                                     MutedLabel{text: "文字、图片、音频与视频可按顺序放入同一轮对话。"}
-                                    View{
-                                        width: Fill height: Fit flow: Right spacing: 8
-                                        omni_model := SpeechInput{width: Fill height: 34 empty_text: "LFM3-Omni-2B 模型目录"}
-                                        omni_choose_model := QuietButton{text: "选择…" height: 34}
-                                        omni_load := SpeechButton{text: "载入" height: 34}
-                                    }
-                                    omni_status := MutedLabel{text: "请选择并载入 LFM3-Omni-2B" draw_text.color: #d7b56a}
+                                    omni_status := MutedLabel{text: "LFM3-Omni-2B 尚未载入" draw_text.color: #d7b56a}
                                     omni_recovery := RecoveryCard{
                                         omni_recovery_info := SpeechLabel{width: Fill text: ""}
                                         omni_recovery_hint := MutedLabel{text: ""}
                                         View{
                                             width: Fill height: Fit flow: Right spacing: 8
-                                            omni_download_model := SpeechButton{text: "暂不支持自动下载" height: 32}
+                                            omni_download_model := PrimaryButton{text: "一键下载" height: 32}
+                                            omni_download_pause := QuietButton{visible: false text: "暂停" height: 32}
+                                            omni_download_cancel := QuietButton{visible: false text: "取消" height: 32}
                                             omni_choose_recovery := SpeechButton{text: "选择本地目录…" height: 32}
                                             omni_open_settings := QuietButton{text: "线路与 Token 设置" height: 32}
                                         }
                                     }
                                     omni_live := MutedLabel{text: ""}
                                     omni_transcript := SpeechInput{
-                                        width: Fill height: 160 is_multiline: true is_read_only: true
+                                        width: Fill height: 220 is_multiline: true is_read_only: true
                                         empty_text: "对话会显示在这里"
                                     }
+                                    omni_audio_bar := View{
+                                        visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                        omni_audio_prev := QuietButton{text: "← 上一条语音" height: 30}
+                                        omni_audio_selected := MutedLabel{width: Fill text: "尚无语音回复"}
+                                        omni_audio_next := QuietButton{text: "下一条语音 →" height: 30}
+                                    }
                                     omni_draft := SpeechInput{
-                                        width: Fill height: 68 is_multiline: true
+                                        width: Fill height: 76 is_multiline: true
                                         empty_text: "输入文字。可加入文字和媒体以安排顺序。"
                                     }
                                     omni_parts := MutedLabel{text: "当前轮次尚未加入内容"}
@@ -541,17 +523,8 @@ script_mod! {
                                         omni_add_text := QuietButton{text: "加入文字" height: 34}
                                         omni_add_media := QuietButton{text: "加入媒体…" height: 34}
                                         omni_microphone := QuietButton{text: "中文听写" height: 34}
-                                        omni_listen_route := QuietButton{text: "听写：预览校正" height: 34}
                                         omni_clear_parts := QuietButton{text: "清空待发" height: 34}
                                         omni_mode := QuietButton{text: "输出：自动" height: 34}
-                                    }
-                                    View{
-                                        width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                        SpeechLabel{text: "语音温度"}
-                                        omni_temperature := SpeechInput{width: 100 height: 34 empty_text: "模型默认"}
-                                        SpeechLabel{text: "top-k"}
-                                        omni_top_k := SpeechInput{width: 100 height: 34 empty_text: "模型默认"}
-                                        MutedLabel{width: Fill text: "留空使用模型默认；温度 0 为贪心"}
                                     }
                                     View{
                                         width: Fill height: Fit flow: Right spacing: 8
@@ -560,8 +533,35 @@ script_mod! {
                                         omni_play := QuietButton{text: "播放语音" height: 38}
                                         omni_save := QuietButton{text: "保存语音…" height: 38}
                                     }
+                                    omni_settings := View{
+                                        visible: false width: Fill height: Fit flow: Down spacing: 9
+                                        Divider{}
+                                        SpeechLabel{text: "对话设置"}
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                            SpeechLabel{text: "听写策略"}
+                                            omni_listen_route := QuietButton{text: "听写：预览校正" height: 32}
+                                        }
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                            SpeechLabel{text: "语音温度"}
+                                            omni_temperature := SpeechInput{width: 100 height: 34 empty_text: "模型默认"}
+                                            SpeechLabel{text: "top-k"}
+                                            omni_top_k := SpeechInput{width: 100 height: 34 empty_text: "模型默认"}
+                                            MutedLabel{width: Fill text: "留空使用模型默认；温度 0 为贪心"}
+                                        }
+                                        SpeechLabel{text: "模型目录"}
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8
+                                            omni_model := SpeechInput{width: Fill height: 34 empty_text: "LFM3-Omni-2B 模型目录"}
+                                            omni_choose_model := QuietButton{text: "选择…" height: 34}
+                                        }
+                                    }
                                 }
-                                language_columns := View{
+                            }
+                            speech_page := View{
+                                visible: false width: Fill height: Fit flow: Down spacing: 12
+                                speech_columns := View{
                                     width: Fill height: Fit flow: Right spacing: 14
                                     asr_page := WorkspacePanel{
                                         width: Fill{weight: 170}
@@ -569,7 +569,6 @@ script_mod! {
                                         View{
                                             width: Fill height: Fit flow: Right align: Align{y: 0.5}
                                             SectionLabel{width: Fill text: "听见，变成文字"}
-                                            omni_toggle := QuietButton{text: "全能对话 →" height: 30}
                                             asr_details_toggle := QuietButton{text: "识别设置" height: 30}
                                         }
                                         asr_provider_badge := MutedLabel{text: "当前提供方：本地模型" draw_text.color: #b7dfc7}
@@ -636,6 +635,7 @@ script_mod! {
                                             width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                             transcript_title := SpeechLabel{width: Fill text: "转写文字"}
                                             copy := QuietButton{text: "复制" height: 30}
+                                            asr_open_translate := QuietButton{text: "翻译" height: 30}
                                             asr_to_tts := QuietButton{text: "送去朗读 →" height: 30}
                                         }
                                         transcript := SpeechInput{
@@ -646,56 +646,6 @@ script_mod! {
                                             draw_bg.color_empty: #24312b
                                             draw_bg.color_hover: #24312b
                                             draw_bg.color_focus: #24312b
-                                        }
-                                        asr_translation_group := View{
-                                            visible: false width: Fill height: Fit flow: Down spacing: 8
-                                            translation_provider_badge := MutedLabel{text: "翻译提供方：本地模型" draw_text.color: #b7dfc7}
-                                            asr_translation_readiness := MutedLabel{text: "尚未载入" draw_text.color: #d7b56a}
-                                            translation_external_error := RecoveryCard{
-                                                translation_ext_error_info := SpeechLabel{width: Fill text: ""}
-                                                View{
-                                                    width: Fill height: Fit flow: Right spacing: 8
-                                                    translation_ext_retry := PrimaryButton{text: "重试翻译" height: 32}
-                                                    translation_ext_switch_local := SpeechButton{text: "切回本地模型" height: 32}
-                                                    translation_ext_open_settings := QuietButton{text: "提供方设置" height: 32}
-                                                }
-                                            }
-                                                View{
-                                                width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                                SpeechLabel{text: "翻译为"}
-                                                asr_translation_language := SpeechInput{width: Fill height: 34 text: "English" empty_text: "目标语言全称"}
-                                                asr_translate := QuietButton{text: "载入翻译模型" height: 38}
-                                                asr_translation_stop := QuietButton{text: "停止"}
-                                            }
-                                            asr_translation_well := View{
-                                                width: Fill height: Fit
-                                                asr_translation := SpeechInput{
-                                                    width: Fill height: 56 is_multiline: true is_read_only: true
-                                                    empty_text: "译文写在这里。"
-                                                }
-                                            }
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                asr_translation_copy := QuietButton{text: "复制译文" height: 30}
-                                                asr_translation_to_tts := QuietButton{text: "译文朗读 →" height: 30}
-                                                asr_translation_model := QuietButton{text: "翻译模型" height: 30 visible: false}
-                                            }
-                                            asr_translation_note := View{
-                                                visible: false width: Fill height: Fit
-                                                asr_translation_status := MutedLabel{text: ""}
-                                            }
-                                            translation_recovery := RecoveryCard{
-                                                translation_recovery_info := SpeechLabel{width: Fill text: ""}
-                                                translation_recovery_hint := MutedLabel{text: ""}
-                                                View{
-                                                    width: Fill height: Fit flow: Right spacing: 8
-                                                    translation_download_model := PrimaryButton{text: "一键下载" height: 32}
-                                                    translation_download_pause := QuietButton{visible: false text: "暂停" height: 32}
-                                                    translation_download_cancel := QuietButton{visible: false text: "取消" height: 32}
-                                                    translation_choose_model := SpeechButton{text: "选择本地目录…" height: 32}
-                                                    translation_open_settings := QuietButton{text: "线路与 Token 设置" height: 32}
-                                                }
-                                            }
                                         }
                                         asr_details := View{
                                             visible: false width: Fill height: Fit flow: Down spacing: 10
@@ -727,19 +677,17 @@ script_mod! {
                                                 speed_save := QuietButton{text: "省算力" height: 30}
                                             }
                                             speed_hint := MutedLabel{text: "均衡：320 ms 一块，前瞻 160 ms，下次生效。"}
-                                            ping := QuietButton{text: "响应测试" height: 30}
                                             hint := MutedLabel{text: "开始之后，停止会保留已经确认的文字。"}
                                             model_title := SpeechLabel{text: "转写模型"}
                                             model_form := View{
                                                 width: Fill height: Fit flow: Right spacing: 8
-                                                model_path := SpeechInput{width: Fill height: 36 empty_text: "模型目录 / Web manifest URL"}
+                                                model_path := SpeechInput{width: Fill height: 36 empty_text: "Confucius4-R2T2 模型目录"}
                                                 load := SpeechButton{text: "载入" height: 36}
                                             }
                                             metrics := MutedLabel{text: "音频 —  ·  推理 —  ·  RTF —"}
-                                            heartbeat := MutedLabel{text: "界面就绪"}
                                         }
                                     }
-                                    language_stack_gap := View{visible: false width: Fill height: 64}
+                                    speech_stack_gap := View{visible: false width: Fill height: 64}
                                     tts_page := WorkspacePanel{
                                         spacing: 8
                                         View{
@@ -791,22 +739,6 @@ script_mod! {
                                             tts_speech_mode := QuietButton{text: "● 朗读与克隆" height: 30}
                                             tts_design_mode := QuietButton{text: "音色设计" height: 30}
                                         }
-                                        tts_hearing := View{
-                                            visible: false width: Fill height: Fit flow: Down spacing: 8
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                tts_hear_0 := SpeechButton{text: "甲" height: 32}
-                                                tts_hear_1 := SpeechButton{text: "乙" height: 32}
-                                                tts_hear_2 := SpeechButton{text: "丙" height: 32}
-                                            }
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                tts_pick_0 := SpeechButton{text: "选择甲" height: 32}
-                                                tts_pick_1 := SpeechButton{text: "选择乙" height: 32}
-                                                tts_pick_2 := SpeechButton{text: "选择丙" height: 32}
-                                            }
-                                            MutedLabel{text: "听完三段后再选择。这里不显示改写后的文字。"}
-                                        }
                                         tts_text_title := SpeechLabel{text: "要朗读的文字"}
                                             tts_text := SpeechInput{
                                                 width: Fill height: 116 is_multiline: true
@@ -832,30 +764,15 @@ script_mod! {
                                         tts_details_toggle := QuietButton{text: "声音设置" height: 32}
                                         tts_details := View{
                                             visible: false width: Fill height: Fit flow: Down spacing: 9
-                                            tts_enhance_provider_badge := MutedLabel{text: "提示词增强提供方：本地模型" draw_text.color: #b7dfc7}
-                                            tts_enhance := QuietButton{text: "提示词增强" height: 32}
-                                            SpeechLabel{text: "填充方式"}
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 6
-                                                tts_prefill_dense := SpeechButton{text: "● 稠密 KV" width: Fill height: 30}
-                                                tts_prefill_latent := SpeechButton{text: "隐向量" width: Fill height: 30}
+                                            tts_enhance_group := View{
+                                                visible: false width: Fill height: Fit flow: Down spacing: 6
+                                                tts_enhance_provider_badge := MutedLabel{text: "提示词增强：本地 Qwen-Image/text_encoder" draw_text.color: #b7dfc7}
+                                                tts_enhance := QuietButton{text: "提示词增强" height: 32}
                                             }
-                                            tts_prefill_hint := MutedLabel{text: "隐向量缩短 35B 长提示的预填充，需要已拟合的因子文件。"}
                                             tts_instruction_title := SpeechLabel{text: "声音描述（可选）"}
                                             tts_instruction := SpeechInput{
                                                 width: Fill height: 66 is_multiline: true
                                                 empty_text: "例如：年轻女性，声音温柔清晰，语速自然。"
-                                            }
-                                            tts_draft := SpeechButton{text: "改进增强提示" height: 32}
-                                            tts_draft_text := SpeechInput{
-                                                width: Fill height: 88 is_multiline: true
-                                                empty_text: "起草后的增强提示显示在这里，可以修改。"
-                                            }
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                tts_draft_accept := SpeechButton{text: "接受" height: 32}
-                                                tts_draft_discard := QuietButton{text: "不接受" height: 32}
-                                                tts_draft_restore := QuietButton{text: "恢复上一版" height: 32}
                                             }
                                             tts_design_presets := View{
                                                 visible: false width: Fill height: Fit flow: Down spacing: 8
@@ -887,147 +804,77 @@ script_mod! {
                                             tts_metrics := MutedLabel{text: "音频 —  ·  首声 —  ·  缓冲 —"}
                                             MutedLabel{text: "Breeze-TTS-2 · 24 kHz · 权重与输出限研究及非商业用途"}
                                         }
-                                        tts_translate_toggle := QuietButton{text: "翻译这段朗读" height: 32}
-                                        tts_translation_panel := View{
-                                            visible: false width: Fill height: Fit flow: Down spacing: 8
-                                            tts_translation_provider_badge := MutedLabel{text: "翻译提供方：本地模型" draw_text.color: #b7dfc7}
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                                SpeechLabel{text: "翻译为"}
-                                                tts_translation_language := SpeechInput{width: Fill height: 34 text: "English" empty_text: "目标语言全称"}
-                                                tts_translate := SpeechButton{text: "翻译"}
-                                                tts_translation_stop := QuietButton{text: "停止"}
-                                            }
-                                            tts_translation := SpeechInput{
-                                                width: Fill height: 56 is_multiline: true is_read_only: true
-                                                empty_text: "译文写在这里。"
-                                            }
+                                    }
+                                }
+                                WorkspacePanel{
+                                    spacing: 8
+                                    View{
+                                        width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                        SpeechLabel{width: Fit text: "文本翻译"}
+                                        translation_provider_badge := MutedLabel{width: Fill text: "翻译提供方：本地模型" draw_text.color: #b7dfc7}
+                                        speech_translate_toggle := QuietButton{text: "翻译（按需展开）" height: 30}
+                                    }
+                                    speech_translation_panel := View{
+                                        visible: false width: Fill height: Fit flow: Down spacing: 8
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                            MutedLabel{width: Fit text: "待翻译内容"}
+                                            translation_source_asr := QuietButton{text: "● 转写文字" height: 30}
+                                            translation_source_tts := QuietButton{text: "朗读文字" height: 30}
+                                            translation_readiness := MutedLabel{width: Fill text: "翻译转写文字 · 模型尚未载入" draw_text.color: #d7b56a}
+                                        }
+                                        translation_external_error := RecoveryCard{
+                                            translation_ext_error_info := SpeechLabel{width: Fill text: ""}
                                             View{
                                                 width: Fill height: Fit flow: Right spacing: 8
-                                                tts_translation_use := SpeechButton{text: "用译文朗读" height: 30}
-                                                tts_translation_model := QuietButton{text: "翻译模型" height: 30}
+                                                translation_ext_retry := PrimaryButton{text: "重试翻译" height: 32}
+                                                translation_ext_switch_local := SpeechButton{text: "切回本地模型" height: 32}
+                                                translation_ext_open_settings := QuietButton{text: "提供方设置" height: 32}
                                             }
-                                            tts_translation_status := MutedLabel{text: ""}
+                                        }
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                            SpeechLabel{text: "翻译为"}
+                                            translation_language := SpeechInput{width: Fill height: 34 text: "English" empty_text: "目标语言全称"}
+                                            translation_run := SpeechButton{text: "载入翻译模型" height: 36}
+                                            translation_stop := QuietButton{visible: false text: "停止" height: 36}
+                                        }
+                                        translation_well := View{
+                                            visible: false width: Fill height: Fit
+                                            translation_output := SpeechInput{
+                                                width: Fill height: 72 is_multiline: true is_read_only: true
+                                                empty_text: "译文写在这里。"
+                                            }
+                                        }
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8
+                                            translation_copy := QuietButton{visible: false text: "复制译文" height: 30}
+                                            translation_to_tts := QuietButton{visible: false text: "填入朗读框 →" height: 30}
+                                            translation_model := QuietButton{visible: false text: "翻译模型目录" height: 30}
+                                        }
+                                        translation_status_row := View{
+                                            visible: false width: Fill height: Fit
+                                            translation_status := MutedLabel{text: ""}
+                                        }
+                                        translation_recovery := RecoveryCard{
+                                            translation_recovery_info := SpeechLabel{width: Fill text: ""}
+                                            translation_recovery_hint := MutedLabel{text: ""}
+                                            View{
+                                                width: Fill height: Fit flow: Right spacing: 8
+                                                translation_download_model := PrimaryButton{text: "一键下载" height: 32}
+                                                translation_download_pause := QuietButton{visible: false text: "暂停" height: 32}
+                                                translation_download_cancel := QuietButton{visible: false text: "取消" height: 32}
+                                                translation_choose_model := SpeechButton{text: "选择本地目录…" height: 32}
+                                                translation_open_settings := QuietButton{text: "线路与 Token 设置" height: 32}
+                                            }
                                         }
                                     }
                                 }
                             }
-                            creative_page := View{
+                            image_page_root := View{
                                 visible: false width: Fill height: Fit flow: Down spacing: 12
-                                creative_columns := View{
-                                    width: Fill height: Fit flow: Right spacing: 14
-                                    music_page := WorkspacePanel{
-                                        View{
-                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                            SectionLabel{width: Fill text: "写一首歌"}
-                                            music_stop := QuietButton{text: "停止" height: 30}
-                                        }
-                                        MutedLabel{text: "从风格和歌词开始，也可以从录音转谱。"}
-                                        music_status := MutedLabel{text: "歌曲在生成时再载入" draw_text.color: #d7b56a}
-                                        music_progress := RoundedView{
-                                            visible: false width: Fill height: 4 padding: 0
-                                            draw_bg.color: #344137 draw_bg.border_radius: 2
-                                            music_progress_fill := RoundedView{width: 0 height: Fill draw_bg.color: #b7dfc7 draw_bg.border_radius: 2}
-                                        }
-                                        music_recovery := RecoveryCard{
-                                            music_recovery_info := SpeechLabel{width: Fill text: ""}
-                                            music_recovery_hint := MutedLabel{text: ""}
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 6
-                                                music_download_model := PrimaryButton{text: "一键下载" height: 32}
-                                                music_download_pause := QuietButton{visible: false text: "暂停" height: 32}
-                                                music_download_cancel := QuietButton{visible: false text: "取消" height: 32}
-                                                music_choose_recovery := SpeechButton{text: "选择目录…" height: 32}
-                                            }
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 6
-                                                music_open_settings := QuietButton{text: "线路与 Token 设置" height: 30}
-                                            }
-                                        }
-                                        SpeechLabel{text: "风格与声音 · 用英文"}
-                                        music_style := SpeechInput{
-                                            width: Fill height: 76 is_multiline: true
-                                            empty_text: "acoustic pop, piano, 90 BPM"
-                                        }
-                                        SpeechLabel{text: "歌词"}
-                                            music_lyrics := SpeechInput{
-                                                width: Fill height: 112 is_multiline: true
-                                            empty_text: "用 [Verse]、[Chorus] 标记段落。\n纯音乐可以填写 [Instrumental]。"
-                                        }
-                                        View{
-                                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                            SpeechLabel{text: "最长秒数"}
-                                            music_seconds := SpeechInput{width: 64 height: 34 text: "60"}
-                                            SpeechLabel{text: "种子"}
-                                            music_seed := SpeechInput{width: 96 height: 34 text: "831001"}
-                                        }
-                                        View{
-                                            width: Fill height: Fit flow: Right spacing: 8
-                                            music_generate := PrimaryButton{text: "生成歌曲" height: 38}
-                                            music_replay := QuietButton{text: "试听" height: 38}
-                                            music_save_audio := QuietButton{text: "保存 WAV" height: 38}
-                                        }
-                                        music_song_status := MutedLabel{text: "48 kHz 双声道 · 达到时长上限时会标记截断"}
-                                        View{
-                                            width: Fill height: Fit flow: Right spacing: 8
-                                            music_details_toggle := QuietButton{text: "从录音转谱" height: 32}
-                                            music_save_song := QuietButton{text: "生成记录" height: 32}
-                                        }
-                                        music_details := View{
-                                            visible: false width: Fill height: Fit flow: Down spacing: 10
-                                            Divider{}
-                                            SpeechLabel{text: "参考音频"}
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                music_source := SpeechInput{width: Fill height: 36 empty_text: "WAV 文件路径"}
-                                                music_choose_audio := SpeechButton{text: "选择…" height: 36}
-                                            }
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                music_transcribe := SpeechButton{text: "音频转谱"}
-                                                music_melody := SpeechButton{text: "旋律"}
-                                                music_analyze := SpeechButton{text: "提取特征"}
-                                            }
-                                            music_analysis := MutedLabel{text: "转谱最长 5 分钟；分析提取音乐特征向量。"}
-                                            music_save_analysis := QuietButton{text: "保存特征 JSON…" height: 30}
-                                            Divider{}
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                                                SpeechLabel{width: Fill text: "ABC 乐谱"}
-                                                music_use_score := SpeechButton{text: "使用此乐谱：关" height: 30}
-                                            }
-                                            music_score := SpeechInput{
-                                                width: Fill height: 144 is_multiline: true
-                                                empty_text: "检查或编辑转谱结果，也可粘贴已有的 YuE2 双声部 ABC 乐谱。"
-                                            }
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                music_restore_score := SpeechButton{text: "载入转谱结果" height: 30}
-                                                music_save_abc := QuietButton{text: "保存 ABC…" height: 30}
-                                            }
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                music_save_midi := QuietButton{text: "转谱 MIDI…" height: 30}
-                                                music_save_score := QuietButton{text: "转谱事件…" height: 30}
-                                            }
-                                            music_score_status := SpeechInput{
-                                                width: Fill height: 76 is_multiline: true is_read_only: true
-                                                empty_text: "MIDI 保留原始转谱；ABC 编辑用于下一次生成。"
-                                            }
-                                            Divider{}
-                                            SpeechLabel{text: "音乐模型目录"}
-                                            View{
-                                                width: Fill height: Fit flow: Right spacing: 8
-                                                music_models := SpeechInput{width: Fill height: 34 empty_text: "四份音乐模型的父目录"}
-                                                music_choose_models := SpeechButton{text: "选择…"}
-                                            }
-                                            MutedLabel{text: "MERT2 / SheetSage2 / YuE2 / VAE · 每次只加载所需模型"}
-                                        }
-                                        music_export_status := MutedLabel{text: ""}
-                                    }
-                                    creative_stack_gap := View{visible: false width: Fill height: 64}
-                                    image_page := WorkspacePanel{
-                                        width: Fill{weight: 170}
+                                image_page := WorkspacePanel{
+                                    width: Fill
                                         View{
                                             width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                             SectionLabel{width: Fill text: "画出想象"}
@@ -1071,21 +918,6 @@ script_mod! {
                                                 width: Fill height: Fill
                                                 image_preview := Image{width: Fill height: Fill fit: ImageFit.Smallest}
                                             }
-                                            image_observation := View{
-                                                visible: false width: Fill height: Fill flow: Down spacing: 4
-                                                image_official_caption := MutedLabel{text: "官方文本条件"}
-                                                image_official_steps := View{
-                                                    width: Fill height: Fill flow: Right spacing: 4
-                                                    image_step_1 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_step_2 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_step_3 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_step_4 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_step_5 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_step_6 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_step_7 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                    image_step_8 := Image{width: Fill height: Fill fit: ImageFit.Smallest}
-                                                }
-                                            }
                                         }
                                         image_description := View{
                                             width: Fill height: Fit flow: Down spacing: 10
@@ -1108,33 +940,39 @@ script_mod! {
                                                         image_reference_choose := QuietButton{text: "参考图" height: 28}
                                                         image_reference_clear := QuietButton{text: "清除" height: 28}
                                                         image_example := QuietButton{text: "示例描述" height: 28}
+                                                        image_sticker_preset := QuietButton{text: "透明底贴纸" height: 28}
                                                         image_rewrite := SpeechButton{text: "改写提示词" height: 28}
+                                                        image_rewrite_undo := QuietButton{visible: false text: "撤销回原稿" height: 28}
                                                     }
                                                     image_reference_name := MutedLabel{text: "可添加 1–4 张 PNG、JPEG 或 WebP"}
-                                                    image_rewrite_hint_row := View{
-                                                        visible: false width: Fill height: Fit
-                                                        image_rewrite_hint := MutedLabel{text: "" draw_text.color: #d7b56a}
-                                                    }
                                                 }
                                             }
                                         }
                                         View{
+                                            width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
+                                            SpeechLabel{width: Fit text: "画质"}
+                                            image_tier_fast := QuietButton{text: "快速 512" height: 30}
+                                            image_tier_standard := QuietButton{text: "● 标准 1024" height: 30}
+                                            image_tier_high := QuietButton{text: "高清 2K" height: 30}
+                                        }
+                                        image_tier_hint := MutedLabel{text: "标准 1024 × 1024（默认）· 平衡画质与速度（预计等待约 15–45 秒）"}
+                                        View{
                                             width: Fill height: Fit flow: Right spacing: 8
                                             image_generate := PrimaryButton{text: "生成图像" height: 38}
                                             image_stop := QuietButton{text: "停止" height: 38}
+                                            image_use_as_reference := SpeechButton{text: "作为参考图继续编辑" height: 38}
                                             image_save := QuietButton{text: "保存 PNG" height: 38}
                                         }
                                         image_settings_toggle := QuietButton{text: "尺寸与更多参数" height: 32}
                                         image_advanced := View{
                                             visible: false width: Fill height: Fit flow: Down spacing: 9
-                                            image_observe_toggle := QuietButton{text: "去噪观察" height: 32}
                                             Divider{}
                                             View{
                                                 width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                                 SpeechLabel{text: "尺寸"}
-                                                image_width := SpeechInput{width: Fill height: 34 text: "2048"}
+                                                image_width := SpeechInput{width: Fill height: 34 text: "1024"}
                                                 SpeechLabel{text: "×"}
-                                                image_height := SpeechInput{width: Fill height: 34 text: "2048"}
+                                                image_height := SpeechInput{width: Fill height: 34 text: "1024"}
                                             }
                                             View{
                                                 width: Fill height: Fit flow: Right spacing: 6
@@ -1178,7 +1016,6 @@ script_mod! {
                                         }
                                     }
                                 }
-                            }
                                 }
                                 slide_lip_left := RoundedView{
                                     visible: false width: 28 height: 200
@@ -1215,10 +1052,6 @@ pub struct App {
     #[rust]
     timer: Timer,
     #[rust]
-    ticks: usize,
-    #[rust]
-    pings: usize,
-    #[rust]
     transcription: TranscriptionState,
     #[rust]
     runtime: Runtime,
@@ -1228,8 +1061,6 @@ pub struct App {
     workspace: WorkspaceState,
     #[rust]
     image: Option<image_ui::State>,
-    #[rust]
-    music: Option<music_ui::State>,
     #[rust]
     omni: Option<omni_ui::State>,
     #[rust]
@@ -1255,7 +1086,6 @@ impl App {
                 .map(|stopped| ("translation", stopped))
         });
         let playing = self.tts.as_ref().is_some_and(|t| t.playing())
-            || self.music.as_ref().is_some_and(|m| m.playing())
             || self.omni.as_ref().is_some_and(|o| o.playing());
         self.ui
             .view(cx, ids!(running_bar))
@@ -1276,7 +1106,6 @@ impl App {
                     "breeze" => "语音合成",
                     "qwen-image" => "图像生成",
                     "translation" => "翻译",
-                    "music" => "音乐创作",
                     "lfm3-omni" => "全能对话",
                     name => name,
                 };
@@ -1328,8 +1157,7 @@ impl App {
         if self.inference_busy()
             || self.runtime.dialog_busy()
             || self.settings_panel_open()
-            || !self.workspace.language()
-            || self.omni.as_ref().is_some_and(|state| state.visible())
+            || !self.workspace.is_speech()
         {
             return;
         }
@@ -1346,21 +1174,17 @@ impl MatchEvent for App {
         let image_dir =
             self.checkpoint_directory(omni_hub::catalog::CheckpointId::QwenImage21Turbo);
         let translation_dir = self.checkpoint_directory(omni_hub::catalog::CheckpointId::HyMt2_7b);
-        let music_root = self.music_models_root();
         let omni_dir = self.checkpoint_directory(omni_hub::catalog::CheckpointId::Lfm3Omni2b);
 
         self.tts = Some(tts_ui::State::new(&root, tts_dir, self.runtime.clone()));
         self.image = Some(image_ui::State::new(image_dir, self.runtime.clone()));
-        self.initialize_music(cx, music_root);
+        self.refresh_tts_enhancement_availability();
         self.initialize_omni(cx, omni_dir);
         self.refresh_workspace_layout(cx, 1000.0);
         self.translation = Some(translation_ui::State::new(
             translation_dir,
             self.runtime.clone(),
         ));
-        self.ui
-            .view(cx, ids!(asr_translation_group))
-            .set_visible(cx, true);
         self.ui.view(cx, ids!(app_heading)).set_visible(cx, false);
         self.ui.view(cx, ids!(nav_group)).set_visible(cx, true);
         self.ui.view(cx, ids!(navigation)).set_visible(cx, true);
@@ -1370,7 +1194,7 @@ impl MatchEvent for App {
         self.ui.label(cx, ids!(app_title)).set_text(cx, "知音");
         self.ui
             .label(cx, ids!(app_subtitle))
-            .set_text(cx, "声音、文字、图像与音乐");
+            .set_text(cx, "全能对话、语音与图像");
         self.open_transcription(cx, &root, asr_dir);
         self.refresh_download_controls(cx);
         self.refresh_residency_and_footer(cx);
@@ -1388,9 +1212,6 @@ impl MatchEvent for App {
             if let Some(t) = &mut self.tts {
                 t.stop_playback();
             }
-            if let Some(m) = &mut self.music {
-                m.stop_playback();
-            }
             if let Some(o) = &mut self.omni {
                 o.stop_playback();
             }
@@ -1400,7 +1221,6 @@ impl MatchEvent for App {
         self.handle_translation_actions(cx, actions);
         self.handle_image_actions(cx, actions);
         self.handle_tts_actions(cx, actions);
-        self.handle_music_actions(cx, actions);
         self.handle_omni_actions(cx, actions);
         self.handle_transcription_actions(cx, actions);
     }
@@ -1414,7 +1234,6 @@ impl AppMain for App {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         if self.timer.is_event(event).is_some() {
-            self.ticks += 1;
             self.settle_asr_clip(cx);
             if !self.asr_clip_pending() {
                 cx.stop_timer(self.timer);
@@ -1425,7 +1244,6 @@ impl AppMain for App {
         self.poll_tts(cx);
         self.poll_image(cx);
         self.poll_translation(cx);
-        self.poll_music(cx);
         self.poll_omni(cx);
         self.poll_transcription(cx, event);
         self.match_event(cx, event);
@@ -1438,7 +1256,6 @@ impl AppMain for App {
         self.refresh_tts_controls(cx);
         self.refresh_image_controls(cx);
         self.refresh_translation_controls(cx);
-        self.refresh_music_controls(cx);
         self.refresh_omni_controls(cx);
         self.refresh_download_controls(cx);
         self.ui.handle_event(cx, event, &mut Scope::empty());

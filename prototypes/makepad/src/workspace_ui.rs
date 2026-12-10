@@ -23,15 +23,35 @@ pub fn choose_directory(cx: &mut Cx, current: &std::path::Path, title: &str) {
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     #[default]
-    Language,
-    Creative,
+    Omni,
+    Speech,
+    Image,
+}
+
+impl Page {
+    pub const ALL: [Self; 3] = [Self::Omni, Self::Speech, Self::Image];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Omni => 0,
+            Self::Speech => 1,
+            Self::Image => 2,
+        }
+    }
+}
+
+pub fn slide_track_shift(from: Page, to: Page, width: f64, eased: f64) -> f64 {
+    let from_idx = from.index() as f64;
+    let to_idx = to.index() as f64;
+    -width * (from_idx + (to_idx - from_idx) * eased.clamp(0.0, 1.0))
 }
 
 struct Slide {
     from_x: f64,
     from_w: f64,
     started: std::time::Instant,
-    to_creative: bool,
+    from_page: Page,
+    to_page: Page,
 }
 
 #[derive(Default)]
@@ -41,7 +61,6 @@ pub struct State {
     narrow: Option<bool>,
     asr_details: bool,
     tts_details: bool,
-    music_details: bool,
     transcript_height: f64,
     clip_passes: u8,
     nav_timer: Timer,
@@ -88,16 +107,16 @@ impl State {
         }
     }
 
-    pub fn language(&self) -> bool {
-        self.page == Page::Language
+    pub fn is_omni(&self) -> bool {
+        self.page == Page::Omni
     }
 
-    pub fn creative(&self) -> bool {
-        self.page == Page::Creative
+    pub fn is_speech(&self) -> bool {
+        self.page == Page::Speech
     }
 
-    pub fn indicator_language(&self) -> bool {
-        self.indicator() == Page::Language
+    pub fn is_image(&self) -> bool {
+        self.page == Page::Image
     }
 }
 
@@ -108,15 +127,13 @@ impl App {
             return;
         }
         self.workspace.narrow = Some(narrow);
-        for id in [ids!(language_columns), ids!(creative_columns)] {
-            if let Some(mut view) = self.ui.view(cx, id).borrow_mut() {
-                view.layout.flow = if narrow { Flow::Down } else { Flow::right() };
-                view.redraw(cx);
-            }
+        if let Some(mut view) = self.ui.view(cx, ids!(speech_columns)).borrow_mut() {
+            view.layout.flow = if narrow { Flow::Down } else { Flow::right() };
+            view.redraw(cx);
         }
-        for id in [ids!(language_stack_gap), ids!(creative_stack_gap)] {
-            self.ui.view(cx, id).set_visible(cx, false);
-        }
+        self.ui
+            .view(cx, ids!(speech_stack_gap))
+            .set_visible(cx, false);
         if !self.workspace.asr_details {
             let height = if narrow { 128.0 } else { 188.0 };
             self.workspace.transcript_height = height;
@@ -124,12 +141,6 @@ impl App {
                 .text_input(cx, ids!(transcript))
                 .set_height(cx, Size::Fixed(height));
         }
-        self.ui
-            .text_input(cx, ids!(music_lyrics))
-            .set_height(cx, Size::Fixed(if narrow { 76.0 } else { 112.0 }));
-        self.ui
-            .text_input(cx, ids!(music_style))
-            .set_height(cx, Size::Fixed(if narrow { 48.0 } else { 76.0 }));
     }
 
     pub fn reveal_tts_details(&mut self, cx: &mut Cx) {
@@ -144,43 +155,44 @@ impl App {
         self.ui
             .button(cx, ids!(asr_to_tts))
             .set_action_enabled(cx, !self.transcription.transcript().is_empty());
-        self.ui
-            .button(cx, ids!(asr_translation_to_tts))
-            .set_action_enabled(
-                cx,
-                !self
-                    .ui
-                    .text_input(cx, ids!(asr_translation))
-                    .text()
-                    .is_empty(),
-            );
     }
 
     fn paint_tabs(&mut self, cx: &mut Cx) {
-        let language = self.workspace.indicator_language();
-        self.workspace.dot = self.workspace.indicator();
-        self.ui
-            .button(cx, ids!(language_tab))
-            .set_text(cx, if language { "● 语言" } else { "语言" });
-        self.ui
-            .button(cx, ids!(creative_tab))
-            .set_text(cx, if language { "创作" } else { "● 创作" });
+        let active = self.workspace.indicator();
+        self.workspace.dot = active;
+        for (page, id, label) in [
+            (Page::Omni, ids!(omni_tab), "全能对话"),
+            (Page::Speech, ids!(speech_tab), "语音"),
+            (Page::Image, ids!(image_tab), "图像"),
+        ] {
+            self.ui.button(cx, id).set_text(
+                cx,
+                &if active == page {
+                    format!("● {label}")
+                } else {
+                    label.to_owned()
+                },
+            );
+        }
     }
 
     fn show_settled_page(&mut self, cx: &mut Cx) {
         self.ui
-            .view(cx, ids!(language_page))
-            .set_visible(cx, self.workspace.language());
+            .view(cx, ids!(omni_page))
+            .set_visible(cx, self.workspace.is_omni());
         self.ui
-            .view(cx, ids!(creative_page))
-            .set_visible(cx, self.workspace.creative());
+            .view(cx, ids!(speech_page))
+            .set_visible(cx, self.workspace.is_speech());
+        self.ui
+            .view(cx, ids!(image_page_root))
+            .set_visible(cx, self.workspace.is_image());
         self.ui
             .view(cx, ids!(pages))
             .set_scroll_pos(cx, Vec2d::default());
         self.paint_tabs(cx);
     }
 
-    /// Commit the pending page and move the dot while both pages stay on the track.
+    /// Commit the pending page and move the dot while the pages stay on the track.
     pub fn reveal_pending_page(&mut self, cx: &mut Cx) {
         self.workspace.reveal();
         if self.workspace.pending().is_none() || self.workspace.dot == self.workspace.indicator() {
@@ -200,10 +212,12 @@ impl App {
     }
 
     pub fn handle_workspace_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        let page = if self.ui.button(cx, ids!(language_tab)).clicked(actions) {
-            Some(Page::Language)
-        } else if self.ui.button(cx, ids!(creative_tab)).clicked(actions) {
-            Some(Page::Creative)
+        let page = if self.ui.button(cx, ids!(omni_tab)).clicked(actions) {
+            Some(Page::Omni)
+        } else if self.ui.button(cx, ids!(speech_tab)).clicked(actions) {
+            Some(Page::Speech)
+        } else if self.ui.button(cx, ids!(image_tab)).clicked(actions) {
+            Some(Page::Image)
         } else {
             None
         };
@@ -231,13 +245,6 @@ impl App {
                 "声音设置",
                 "收起声音设置",
             ),
-            (
-                ids!(music_details_toggle),
-                ids!(music_details),
-                &mut self.workspace.music_details,
-                "从录音转谱",
-                "收起转谱",
-            ),
         ] {
             if self.ui.button(cx, button).clicked(actions) {
                 *open = !*open;
@@ -255,46 +262,15 @@ impl App {
             self.sync_asr_details_room(cx);
         }
 
-        if self
-            .ui
-            .button(cx, ids!(tts_translate_toggle))
-            .clicked(actions)
-        {
-            let open = !self.ui.view(cx, ids!(tts_translation_panel)).visible();
-            self.ui
-                .view(cx, ids!(tts_translation_panel))
-                .set_visible(cx, open);
-            self.ui.button(cx, ids!(tts_translate_toggle)).set_text(
-                cx,
-                if open {
-                    "收起这段翻译"
-                } else {
-                    "翻译这段朗读"
-                },
-            );
-        }
-
-        if self.workspace.language() {
-            let transfer = if self.ui.button(cx, ids!(asr_to_tts)).clicked(actions) {
-                Some((
-                    self.transcription.transcript().to_owned(),
-                    "已填入转写文字 · 可编辑后朗读",
-                ))
-            } else if self
-                .ui
-                .button(cx, ids!(asr_translation_to_tts))
-                .clicked(actions)
-            {
-                Some((
-                    self.ui.text_input(cx, ids!(asr_translation)).text(),
-                    "已填入译文 · 可编辑后朗读",
-                ))
-            } else {
-                None
-            };
-            if let Some((text, message)) = transfer.filter(|(text, _)| !text.is_empty()) {
-                self.ui.text_input(cx, ids!(tts_text)).set_text(cx, &text);
-                self.ui.label(cx, ids!(tts_status)).set_text(cx, message);
+        if self.workspace.is_speech() {
+            if self.ui.button(cx, ids!(asr_to_tts)).clicked(actions) {
+                let text = self.transcription.transcript().to_owned();
+                if !text.is_empty() {
+                    self.ui.text_input(cx, ids!(tts_text)).set_text(cx, &text);
+                    self.ui
+                        .label(cx, ids!(tts_status))
+                        .set_text(cx, "已填入转写文字 · 可编辑后朗读");
+                }
             }
             if self.ui.button(cx, ids!(tts_load)).clicked(actions)
                 || (self.ui.button(cx, ids!(tts_synthesize)).clicked(actions)
@@ -303,9 +279,10 @@ impl App {
             {
                 self.activate_tts(cx);
             }
-        } else if self.ui.button(cx, ids!(image_load)).clicked(actions)
-            || (self.ui.button(cx, ids!(image_generate)).clicked(actions)
-                && self.image.as_ref().is_some_and(|state| state.needs_model()))
+        } else if self.workspace.is_image()
+            && (self.ui.button(cx, ids!(image_load)).clicked(actions)
+                || (self.ui.button(cx, ids!(image_generate)).clicked(actions)
+                    && self.image.as_ref().is_some_and(|state| state.needs_model())))
         {
             self.activate_image(cx);
         }
@@ -326,9 +303,6 @@ impl App {
         self.ui
             .text_input(cx, ids!(transcript))
             .set_height(cx, Size::Fixed(self.workspace.transcript_height));
-        self.ui
-            .text_input(cx, ids!(asr_translation))
-            .set_height(cx, Size::Fixed(56.0));
         if let Some(mut pad) = self.ui.view(cx, ids!(asr_details_pad)).borrow_mut() {
             pad.walk.height = Size::Fixed(0.0);
             pad.redraw(cx);
@@ -362,8 +336,6 @@ impl App {
         self.workspace.clip_passes -= 1;
         let bottom = pages.pos.y + pages.size.y - 2.0;
         let watched = [
-            ids!(asr_translate),
-            ids!(asr_translation),
             ids!(asr_details_title),
             ids!(audio_path_name),
             ids!(audio_path),
@@ -437,10 +409,10 @@ impl App {
 
     fn tab_indicator_target(&self, cx: &mut Cx) -> Option<(f64, f64)> {
         let nav = self.ui.widget(cx, ids!(navigation)).area().rect(cx);
-        let id = if self.workspace.indicator_language() {
-            ids!(language_tab)
-        } else {
-            ids!(creative_tab)
+        let id = match self.workspace.indicator() {
+            Page::Omni => ids!(omni_tab),
+            Page::Speech => ids!(speech_tab),
+            Page::Image => ids!(image_tab),
         };
         let tab = self.ui.widget(cx, id).area().rect(cx);
         if nav.size.x < 1.0 || tab.size.x < 1.0 {
@@ -478,7 +450,8 @@ impl App {
                 from_x: current.0,
                 from_w: current.1,
                 started: std::time::Instant::now(),
-                to_creative: !self.workspace.indicator_language(),
+                from_page: self.workspace.page(),
+                to_page: self.workspace.indicator(),
             });
             self.workspace.nav_timer = cx.start_interval(1.0 / 60.0);
             return true;
@@ -502,7 +475,8 @@ impl App {
         let started = slide.started;
         let from_x = slide.from_x;
         let from_w = slide.from_w;
-        let to_creative = slide.to_creative;
+        let from_page = slide.from_page;
+        let to_page = slide.to_page;
         let Some((x, width)) = self.tab_indicator_target(cx) else {
             return;
         };
@@ -514,7 +488,7 @@ impl App {
             from_x + (x - from_x) * line_eased,
             from_w + (width - from_w) * line_eased,
         );
-        self.slide_pages(cx, page_eased, to_creative);
+        self.slide_pages(cx, page_eased, from_page, to_page);
         if t > 0.0 {
             self.reveal_pending_page(cx);
         }
@@ -525,103 +499,29 @@ impl App {
         }
     }
 
-    fn slide_pages(&mut self, cx: &mut Cx, eased: f64, to_creative: bool) {
+    fn slide_pages(&mut self, cx: &mut Cx, eased: f64, from_page: Page, to_page: Page) {
         let pages = self.ui.widget(cx, ids!(pages)).area().rect(cx);
         let width = pages.size.x;
         if width < 40.0 {
             return;
         }
-        let shift = if to_creative {
-            -width * eased
-        } else {
-            -width * (1.0 - eased)
-        };
-        self.ui.view(cx, ids!(language_page)).set_visible(cx, true);
-        self.ui.view(cx, ids!(creative_page)).set_visible(cx, true);
-        for id in [ids!(language_page), ids!(creative_page)] {
+        let shift = slide_track_shift(from_page, to_page, width, eased);
+        for id in [ids!(omni_page), ids!(speech_page), ids!(image_page_root)] {
+            self.ui.view(cx, id).set_visible(cx, true);
             if let Some(mut view) = self.ui.view(cx, id).borrow_mut() {
                 view.walk.width = Size::Fixed(width);
                 view.redraw(cx);
             }
         }
         if let Some(mut track) = self.ui.view(cx, ids!(page_track)).borrow_mut() {
-            track.walk.width = Size::Fixed(width * 2.0);
+            track.walk.width = Size::Fixed(width * Page::ALL.len() as f64);
             track.walk.margin.left = shift;
             track.redraw(cx);
-        }
-        self.place_slide_lips(
-            cx,
-            true,
-            pages.pos.x,
-            pages.pos.y,
-            width,
-            pages.size.y,
-            shift,
-        );
-    }
-
-    fn place_slide_lips(
-        &mut self,
-        cx: &mut Cx,
-        show: bool,
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-        shift: f64,
-    ) {
-        let mut slivers: Vec<(f64, f64)> = Vec::new();
-        if show {
-            let gap = 14.0;
-            let wide = (width - gap) * 170.0 / 270.0;
-            let narrow = width - gap - wide;
-            let view_left = x;
-            let view_right = x + width;
-            let lang_x = x + shift;
-            let crea_x = lang_x + width;
-            for (card_x, card_w) in [
-                (lang_x, wide),
-                (lang_x + wide + gap, narrow),
-                (crea_x, narrow),
-                (crea_x + narrow + gap, wide),
-            ] {
-                let card_right = card_x + card_w;
-                let overlaps = card_right > view_left + 1.0 && card_x < view_right - 1.0;
-                let full = card_x >= view_left - 1.0 && card_right <= view_right + 1.0;
-                if overlaps && !full {
-                    let left = card_x.max(view_left);
-                    let right = card_right.min(view_right);
-                    if right - left > 1.0 {
-                        slivers.push((left, right));
-                    }
-                }
-            }
-        }
-        slivers.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let slots = [ids!(slide_lip_left), ids!(slide_lip_right)];
-        for (index, id) in slots.into_iter().enumerate() {
-            let sliver = if index == 0 {
-                slivers.first()
-            } else {
-                slivers.get(slivers.len().saturating_sub(1))
-            };
-            let distinct = index == 0 || slivers.len() > 1;
-            self.ui
-                .view(cx, id)
-                .set_visible(cx, sliver.is_some() && distinct);
-            if let Some((left, right)) = sliver.filter(|_| distinct) {
-                if let Some(mut view) = self.ui.view(cx, id).borrow_mut() {
-                    view.walk.abs_pos = Some(dvec2(*left, y));
-                    view.walk.width = Size::Fixed((*right - *left).max(1.0));
-                    view.walk.height = Size::Fixed(height.max(200.0));
-                    view.redraw(cx);
-                }
-            }
         }
     }
 
     fn rest_page_track(&mut self, cx: &mut Cx) {
-        for id in [ids!(language_page), ids!(creative_page)] {
+        for id in [ids!(omni_page), ids!(speech_page), ids!(image_page_root)] {
             if let Some(mut view) = self.ui.view(cx, id).borrow_mut() {
                 view.walk.width = Size::fill();
                 view.redraw(cx);
@@ -632,16 +532,9 @@ impl App {
             track.walk.margin.left = 0.0;
             track.redraw(cx);
         }
-        let pages = self.ui.widget(cx, ids!(pages)).area().rect(cx);
-        self.place_slide_lips(
-            cx,
-            false,
-            pages.pos.x,
-            pages.pos.y,
-            pages.size.x,
-            pages.size.y,
-            0.0,
-        );
+        for id in [ids!(slide_lip_left), ids!(slide_lip_right)] {
+            self.ui.view(cx, id).set_visible(cx, false);
+        }
     }
 }
 
@@ -650,39 +543,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indicator_points_at_the_requested_page_while_that_page_is_still_pending() {
+    fn three_equal_tabs_track_pending_indicator_and_slide_offsets() {
         let mut workspace = State::default();
-        assert_eq!(workspace.page(), Page::Language);
+        assert_eq!(workspace.page(), Page::Omni);
         assert_eq!(workspace.pending(), None);
-        assert_eq!(workspace.indicator(), Page::Language);
+        assert_eq!(workspace.indicator(), Page::Omni);
+        assert!(workspace.is_omni());
+        assert!(!workspace.is_speech());
+        assert!(!workspace.is_image());
+        assert_eq!(Page::Omni.index(), 0);
+        assert_eq!(Page::Speech.index(), 1);
+        assert_eq!(Page::Image.index(), 2);
 
-        assert!(workspace.request(Page::Creative));
-        assert_eq!(workspace.page(), Page::Language);
-        assert_eq!(workspace.indicator(), Page::Creative);
-        assert_eq!(workspace.pending(), Some(Page::Creative));
+        // Requesting the current page is a no-op.
+        assert!(!workspace.request(Page::Omni));
+
+        // Omni -> Image jumps across Speech cleanly.
+        assert!(workspace.request(Page::Image));
+        assert_eq!(workspace.page(), Page::Omni);
+        assert_eq!(workspace.indicator(), Page::Image);
+        assert_eq!(workspace.pending(), Some(Page::Image));
+        assert!(!workspace.request(Page::Image));
 
         workspace.reveal();
-        assert_eq!(workspace.page(), Page::Creative);
-        assert_eq!(workspace.pending(), Some(Page::Creative));
-        assert_eq!(workspace.indicator(), Page::Creative);
+        assert_eq!(workspace.page(), Page::Image);
+        assert_eq!(workspace.pending(), Some(Page::Image));
+        assert!(workspace.is_image());
 
         workspace.land();
-        assert_eq!(workspace.page(), Page::Creative);
+        assert_eq!(workspace.page(), Page::Image);
         assert_eq!(workspace.pending(), None);
-        assert_eq!(workspace.indicator(), Page::Creative);
 
-        assert!(workspace.request(Page::Language));
-        assert_eq!(workspace.page(), Page::Creative);
-        assert_eq!(workspace.indicator(), Page::Language);
-        assert_eq!(workspace.pending(), Some(Page::Language));
-
+        // Image -> Speech
+        assert!(workspace.request(Page::Speech));
+        assert_eq!(workspace.indicator(), Page::Speech);
         workspace.reveal();
-        assert_eq!(workspace.page(), Page::Language);
-        assert_eq!(workspace.pending(), Some(Page::Language));
-        assert!(workspace.language());
-
+        assert!(workspace.is_speech());
         workspace.land();
-        assert!(workspace.language());
+        assert!(workspace.is_speech());
         assert_eq!(workspace.pending(), None);
+
+        // Slide shift interpolates smoothly across 3 pages.
+        assert!((slide_track_shift(Page::Omni, Page::Image, 1000.0, 0.0) - 0.0).abs() < 1e-6);
+        assert!((slide_track_shift(Page::Omni, Page::Image, 1000.0, 0.5) - -1000.0).abs() < 1e-6);
+        assert!((slide_track_shift(Page::Omni, Page::Image, 1000.0, 1.0) - -2000.0).abs() < 1e-6);
+        assert!((slide_track_shift(Page::Image, Page::Speech, 1000.0, 1.0) - -1000.0).abs() < 1e-6);
     }
 }

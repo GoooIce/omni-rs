@@ -6309,7 +6309,6 @@ dependencies = [
  "omni-hub",
  "omni-hy-mt",
  "omni-lfm3",
- "omni-music",
  "omni-qwen-image",
  "omni-r2t2",
  "pollster",

@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use omni_hub::catalog::{
-    CheckpointCatalog, CheckpointId, MUSIC_CHECKPOINTS, ReadinessReport, format_bytes,
-    inspect_readiness,
+    CheckpointCatalog, CheckpointId, ReadinessReport, format_bytes, inspect_readiness,
 };
 use omni_hub::config::{
     AppSettings, DownloadRoute, DownloadSettings, DownloadSource, HfFallbackPolicy,
@@ -304,10 +303,6 @@ impl CheckpointDownloadsState {
             .unwrap_or_else(|| self.root.join(id.descriptor().default_rel_dir))
     }
 
-    pub(super) fn music_models_root(&self, settings: &AppSettings) -> PathBuf {
-        model_location::resolve_music_root(&self.root, settings, self.env.as_ref())
-    }
-
     /// Update in-memory directory tracking and refresh local readiness without
     /// writing to disk (used before a newly selected directory has been loaded).
     pub(super) fn set_directory(&mut self, id: CheckpointId, dir: PathBuf) {
@@ -344,22 +339,6 @@ impl CheckpointDownloadsState {
         )?;
         self.directories.insert(id, canonical);
         self.refresh_readiness(id);
-        Ok(())
-    }
-
-    pub(super) fn remember_music_root(
-        &mut self,
-        root: &Path,
-        settings: &mut AppSettings,
-        settings_path: &Path,
-    ) -> Result<(), String> {
-        let canonical =
-            model_location::remember_music_root(root, settings, settings_path, self.env.as_ref())?;
-        for id in MUSIC_CHECKPOINTS {
-            self.directories
-                .insert(id, canonical.join(id.descriptor().dir_name()));
-            self.refresh_readiness(id);
-        }
         Ok(())
     }
 
@@ -880,33 +859,28 @@ impl CheckpointDownloadsState {
                     (hint.clone(), btn.to_owned(), true)
                 }
                 CheckpointLifecycle::NotDownloaded { .. } => {
-                    if self.route_draft.route_preset == RoutePreset::ModelScope && desc.is_hf_only()
-                    {
-                        let fallback_note = match self.route_draft.fallback_preset {
-                            FallbackPreset::Prompt => {
-                                "提示：该模型仅发布于 Hugging Face，当前魔搭线路将提示切换。"
-                            }
-                            FallbackPreset::UseHuggingFace => {
-                                "提示：该模型仅发布于 Hugging Face，将按设置自动走 HF 官方线路。"
-                            }
-                            FallbackPreset::UseCustomMirror => {
-                                "提示：该模型仅发布于 Hugging Face，将按设置自动走自定义镜像。"
-                            }
-                        };
-                        (fallback_note.to_owned(), "一键下载".to_owned(), true)
-                    } else if let Some(resolved) = &resolved_target {
+                    if let Some(resolved) = &resolved_target {
                         (
                             format!(
                                 "{} · 支持断点续传与 SHA256 校验，后台下载不阻塞其他工作台。",
                                 resolved.pre_download_label()
                             ),
-                            "一键下载".to_owned(),
+                            format!("一键下载（{}）", resolved.formatted_size()),
+                            true,
+                        )
+                    } else if self.route_draft.route_preset == RoutePreset::ModelScope
+                        && desc.is_hf_only()
+                    {
+                        (
+                            "提示：该模型仅发布于 Hugging Face，当前魔搭线路将提示切换（可选 HF 官方或自定义镜像）。"
+                                .to_owned(),
+                            format!("一键下载（{}）", desc.formatted_size()),
                             true,
                         )
                     } else {
                         (
                             "支持断点续传与 SHA256 校验，后台下载不阻塞其他工作台。".to_owned(),
-                            "一键下载".to_owned(),
+                            format!("一键下载（{}）", desc.formatted_size()),
                             true,
                         )
                     }

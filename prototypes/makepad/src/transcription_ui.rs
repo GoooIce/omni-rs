@@ -82,7 +82,7 @@ impl App {
             .view(cx, ids!(model_recovery))
             .set_visible(cx, false);
         self.status(cx, "Confucius4-R2T2 下载并校验完成 · 正在自动载入…");
-        if self.workspace.language() && !self.inference_busy() && !self.transcription.busy {
+        if self.workspace.is_speech() && !self.inference_busy() && !self.transcription.busy {
             self.start_model_load(cx);
         }
     }
@@ -126,8 +126,11 @@ impl App {
                 ),
             );
             self.refresh_speed_choices(cx);
-        } else {
+        } else if self.workspace.is_speech() {
             self.start_model_load(cx);
+        } else {
+            self.transcription.pending_model_load = true;
+            self.status(cx, "转写模型尚未载入 · 进入语音工作区后自动加载");
         }
     }
 
@@ -154,7 +157,7 @@ impl App {
         } else {
             self.transcription.pending_model_load = true;
             self.status(cx, "已切回本地模型 · 正在准备加载 Confucius4-R2T2…");
-            if !self.settings_panel_open() && self.workspace.language() && !self.inference_busy() {
+            if !self.settings_panel_open() && self.workspace.is_speech() && !self.inference_busy() {
                 self.start_model_load(cx);
             }
         }
@@ -519,7 +522,7 @@ impl App {
     fn apply_update(&mut self, cx: &mut Cx, update: Update) {
         match update.kind.as_str() {
             "ready" => {
-                if self.workspace.language() && !update.backend.is_empty() {
+                if self.workspace.is_speech() && !update.backend.is_empty() {
                     self.ui
                         .label(cx, ids!(backend))
                         .set_text(cx, &update.backend);
@@ -834,7 +837,7 @@ impl App {
                         omni_hub::catalog::CheckpointId::Confucius4R2t2,
                         directory,
                     );
-                    if self.workspace.language() && !self.inference_busy() {
+                    if self.workspace.is_speech() && !self.inference_busy() {
                         self.start_model_load(cx);
                     }
                 }
@@ -848,7 +851,7 @@ impl App {
                 _ => (),
             }
         }
-        if !self.workspace.language() {
+        if !self.workspace.is_speech() {
             return;
         }
         if self.ui.button(cx, ids!(choose_audio)).clicked(actions) && !self.transcription.busy {
@@ -909,13 +912,6 @@ impl App {
                     self.refresh_speed_choices(cx);
                 }
             }
-        }
-        if self.ui.button(cx, ids!(ping)).clicked(actions) {
-            self.pings += 1;
-            self.ui.label(cx, ids!(heartbeat)).set_text(
-                cx,
-                &format!("界面响应 {} 次 · 心跳 {}", self.pings, self.ticks),
-            );
         }
         if self.ui.button(cx, ids!(copy)).clicked(actions) {
             cx.copy_to_clipboard(&self.transcription.transcript);

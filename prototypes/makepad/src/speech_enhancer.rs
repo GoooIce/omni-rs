@@ -11,7 +11,94 @@ use omni_hub::providers::{
     ChatCompletionRequest, ChatMessage, ChatRole, ExternalProviderTarget, OpenAiCompatibleClient,
     ProviderError,
 };
+use omni_qwen_image::rewrite::local::checkpoint_has_text_encoder;
+use omni_qwen_image::text::{DEFAULT_EOS_TOKEN_IDS, GenerateOptions};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+/// Effective availability of TTS prompt enhancement (ADR-0014 §3).
+///
+/// Activates only when Breeze-TTS-2 is local AND either an external gateway is
+/// configured for Slot 1 or `Qwen-Image/text_encoder` weights exist on disk.
+/// When unavailable, the UI hides enhancement without prompting a 37 GB download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechEnhancementAvailability {
+    External,
+    LocalQwenTextEncoder { checkpoint: PathBuf },
+    Unavailable,
+}
+
+impl SpeechEnhancementAvailability {
+    pub fn is_available(&self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+}
+
+pub fn resolve_tts_enhancement_availability(
+    tts_external: bool,
+    enhance_external: bool,
+    qwen_image_dir: &Path,
+) -> SpeechEnhancementAvailability {
+    if tts_external {
+        return SpeechEnhancementAvailability::Unavailable;
+    }
+    if enhance_external {
+        return SpeechEnhancementAvailability::External;
+    }
+    if checkpoint_has_text_encoder(qwen_image_dir) {
+        return SpeechEnhancementAvailability::LocalQwenTextEncoder {
+            checkpoint: qwen_image_dir.to_path_buf(),
+        };
+    }
+    SpeechEnhancementAvailability::Unavailable
+}
+
+/// Conservative decoding options for local `Qwen-Image/text_encoder` TTS
+/// prompt enhancement (aligned with #104 Phase 1 precheck PASS).
+pub fn local_tts_generate_options(seed: u64) -> GenerateOptions {
+    GenerateOptions {
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+        max_new_tokens: 512,
+        seed,
+        eos_token_ids: DEFAULT_EOS_TOKEN_IDS.to_vec(),
+    }
+}
+
+/// Closure-backed [`TextCompleter`] used by local `Qwen-Image/text_encoder`
+/// completion (`Model::complete_text` or `LocalRewriter::complete_text`) so it
+/// shares the exact `<think>` stripping and JSON validation seam.
+pub struct FnTextCompleter<F> {
+    complete_fn: F,
+}
+
+impl<F> FnTextCompleter<F>
+where
+    F: FnMut(&str, &str, u64, &AtomicBool) -> Result<String, CompleteError>,
+{
+    pub fn new(complete_fn: F) -> Self {
+        Self { complete_fn }
+    }
+}
+
+impl<F> TextCompleter for FnTextCompleter<F>
+where
+    F: FnMut(&str, &str, u64, &AtomicBool) -> Result<String, CompleteError>,
+{
+    fn complete(
+        &mut self,
+        system: &str,
+        user: &str,
+        seed: u64,
+        cancel: &AtomicBool,
+    ) -> Result<String, CompleteError> {
+        let raw = (self.complete_fn)(system, user, seed, cancel)?;
+        Ok(enhancement::without_thinking(&raw))
+    }
+}
 
 /// External OpenAI-compatible text completer for speech prompt enhancement.
 pub struct ExternalSpeechEnhancer {
@@ -212,5 +299,84 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn tts_enhancement_availability_gates_on_external_slot_or_local_qwen_text_encoder() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "makepad-tts-enh-avail-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Neither external gateway nor local Qwen-Image weights -> Unavailable (UI hidden).
+        assert_eq!(
+            resolve_tts_enhancement_availability(false, false, &dir),
+            SpeechEnhancementAvailability::Unavailable
+        );
+        assert!(!resolve_tts_enhancement_availability(false, false, &dir).is_available());
+
+        // External Slot 1 active (with local Breeze TTS) -> External even without local Qwen-Image.
+        assert_eq!(
+            resolve_tts_enhancement_availability(false, true, &dir),
+            SpeechEnhancementAvailability::External
+        );
+
+        // External TTS disables Breeze vocal-event enhancement regardless of Slot 1.
+        assert_eq!(
+            resolve_tts_enhancement_availability(true, true, &dir),
+            SpeechEnhancementAvailability::Unavailable
+        );
+
+        // Creating Qwen-Image/text_encoder files on disk activates local enhancement.
+        std::fs::create_dir_all(dir.join("text_encoder")).unwrap();
+        std::fs::create_dir_all(dir.join("processor")).unwrap();
+        std::fs::write(dir.join("text_encoder/config.json"), "{}").unwrap();
+        std::fs::write(dir.join("processor/tokenizer.json"), "{}").unwrap();
+        std::fs::write(dir.join("text_encoder/model.safetensors"), []).unwrap();
+
+        assert_eq!(
+            resolve_tts_enhancement_availability(false, false, &dir),
+            SpeechEnhancementAvailability::LocalQwenTextEncoder {
+                checkpoint: dir.clone()
+            }
+        );
+        // External TTS still hides Breeze enhancement even when Qwen-Image exists on disk.
+        assert_eq!(
+            resolve_tts_enhancement_availability(true, false, &dir),
+            SpeechEnhancementAvailability::Unavailable
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_speech_completer_strips_think_and_enforces_validation_invariants() {
+        let mut completer = FnTextCompleter::new(|_system, _user, _seed, _cancel| {
+            Ok(
+                r#"<think>draft</think>{"speech_text":"早上好[笑]","voice_instruction":"温暖自然女声"}"#
+                    .to_owned(),
+            )
+        });
+        let source = Source {
+            speech_text: "早上好".to_owned(),
+            voice_instruction: "女声".to_owned(),
+        };
+        let cancel = AtomicBool::new(false);
+        let pair = enhancement::enhance(
+            &mut completer,
+            &enhancement::default_enhancer_prompt(),
+            &source,
+            42,
+            &cancel,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(pair.speech_text, "早上好[笑]");
+        assert_eq!(pair.voice_instruction, "温暖自然女声");
     }
 }

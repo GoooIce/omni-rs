@@ -8,6 +8,98 @@ use omni_hub::providers::CapabilitySlot;
 use omni_hy_mt::{Options, Request};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TranslationSource {
+    #[default]
+    Asr,
+    Tts,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelModel {
+    open: bool,
+    source: TranslationSource,
+    result: String,
+}
+
+impl PanelModel {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn source(&self) -> TranslationSource {
+        self.source
+    }
+
+    pub fn result(&self) -> &str {
+        &self.result
+    }
+
+    pub fn has_result(&self) -> bool {
+        !self.result.is_empty()
+    }
+
+    pub fn set_result(&mut self, text: String) {
+        self.result = text;
+    }
+
+    pub fn toggle(&mut self) -> bool {
+        self.open = !self.open;
+        self.open
+    }
+
+    pub fn open_for(&mut self, source: TranslationSource) {
+        self.source = source;
+        self.open = true;
+    }
+
+    pub fn select_source(&mut self, source: TranslationSource) {
+        self.source = source;
+    }
+
+    pub fn source_text<'a>(&self, asr_transcript: &'a str, tts_text: &'a str) -> &'a str {
+        match self.source {
+            TranslationSource::Asr => asr_transcript,
+            TranslationSource::Tts => tts_text,
+        }
+    }
+
+    pub fn can_translate(
+        &self,
+        effective_ready: bool,
+        asr_transcript: &str,
+        tts_text: &str,
+    ) -> bool {
+        if !effective_ready {
+            return true;
+        }
+        !self.source_text(asr_transcript, tts_text).trim().is_empty()
+    }
+
+    pub fn toggle_label(&self) -> &'static str {
+        if self.open {
+            "收起翻译"
+        } else {
+            "翻译（按需展开）"
+        }
+    }
+
+    pub fn readiness_label(&self, external: bool, ready: bool) -> &'static str {
+        let scope = match self.source {
+            TranslationSource::Asr => "翻译转写文字",
+            TranslationSource::Tts => "翻译朗读文字",
+        };
+        match (scope, external, ready) {
+            ("翻译转写文字", true, _) => "翻译转写文字 · 外部网关已就绪",
+            ("翻译转写文字", false, true) => "翻译转写文字 · Hy-MT2-7B 已就绪",
+            ("翻译转写文字", false, false) => "翻译转写文字 · 模型尚未载入",
+            (_, true, _) => "翻译朗读文字 · 外部网关已就绪",
+            (_, false, true) => "翻译朗读文字 · Hy-MT2-7B 已就绪",
+            (_, false, false) => "翻译朗读文字 · 模型尚未载入",
+        }
+    }
+}
+
 pub struct State {
     engine: Engine,
     dialog: Option<crate::desktop_runtime::Dialog>,
@@ -17,10 +109,10 @@ pub struct State {
     picking: bool,
     stopping: bool,
     next_id: u64,
-    current: Option<(u64, usize)>,
+    current: Option<u64>,
     pending: Option<Request>,
-    results: [String; 2],
-    last_external: Option<(usize, Request)>,
+    panel: PanelModel,
+    last_external: Option<Request>,
 }
 impl State {
     pub fn ready(&self) -> bool {
@@ -45,7 +137,7 @@ impl State {
             next_id: 0,
             current: None,
             pending: None,
-            results: Default::default(),
+            panel: PanelModel::default(),
             last_external: None,
         }
     }
@@ -89,21 +181,54 @@ impl App {
     }
     fn translation_status(&self, cx: &mut Cx, message: &str) {
         self.ui
-            .view(cx, ids!(asr_translation_note))
+            .view(cx, ids!(translation_status_row))
             .set_visible(cx, !message.is_empty());
-        for id in [ids!(asr_translation_status), ids!(tts_translation_status)] {
-            self.ui.label(cx, id).set_text(cx, message);
-        }
+        self.ui
+            .label(cx, ids!(translation_status))
+            .set_text(cx, message);
     }
     pub fn refresh_translation_controls(&mut self, cx: &mut Cx) {
         let other_busy = self.runtime.busy() || self.runtime.dialog_busy();
         let external = self.slot_is_external(CapabilitySlot::Translation);
+        let tts_text = self.ui.text_input(cx, ids!(tts_text)).text();
         let Some(state) = self.translation.as_ref() else {
             return;
         };
+        let open = state.panel.is_open();
+        self.ui
+            .button(cx, ids!(speech_translate_toggle))
+            .set_text(cx, state.panel.toggle_label());
+        self.ui
+            .view(cx, ids!(speech_translation_panel))
+            .set_visible(cx, open);
+        if !open {
+            return;
+        }
         let effective_ready = external || state.ready;
         let idle = !state.busy && !other_busy;
-        self.ui.button(cx, ids!(asr_translate)).set_text(
+        self.ui.button(cx, ids!(translation_source_asr)).set_text(
+            cx,
+            if state.panel.source() == TranslationSource::Asr {
+                "● 转写文字"
+            } else {
+                "转写文字"
+            },
+        );
+        self.ui.button(cx, ids!(translation_source_tts)).set_text(
+            cx,
+            if state.panel.source() == TranslationSource::Tts {
+                "● 朗读文字"
+            } else {
+                "朗读文字"
+            },
+        );
+        self.ui
+            .button(cx, ids!(translation_source_asr))
+            .set_action_enabled(cx, idle);
+        self.ui
+            .button(cx, ids!(translation_source_tts))
+            .set_action_enabled(cx, idle);
+        self.ui.button(cx, ids!(translation_run)).set_text(
             cx,
             if effective_ready {
                 "翻译"
@@ -111,57 +236,47 @@ impl App {
                 "载入翻译模型"
             },
         );
-        self.ui.label(cx, ids!(asr_translation_readiness)).set_text(
-            cx,
-            if external {
-                "翻译上面的转写 · 外部网关已就绪"
-            } else if state.ready {
-                "翻译上面的转写 · 模型已就绪"
-            } else {
-                "翻译上面的转写 · 模型尚未载入"
-            },
-        );
-        self.ui.button(cx, ids!(asr_translate)).set_action_enabled(
-            cx,
-            idle && (!effective_ready || !self.transcription.transcript().is_empty()),
-        );
         self.ui
-            .button(cx, ids!(tts_translate))
-            .set_action_enabled(cx, idle);
-        for id in [ids!(asr_translation_stop), ids!(tts_translation_stop)] {
-            self.ui.button(cx, id).set_visible(cx, state.busy);
-            self.ui
-                .button(cx, id)
-                .set_action_enabled(cx, state.busy && !state.stopping && !state.picking);
-        }
-        for id in [ids!(asr_translation_model), ids!(tts_translation_model)] {
-            self.ui
-                .button(cx, id)
-                .set_visible(cx, !external && state.ready);
-            self.ui
-                .button(cx, id)
-                .set_action_enabled(cx, idle && !external);
-        }
-        let asr_result = !state.results[0].is_empty();
+            .label(cx, ids!(translation_readiness))
+            .set_text(cx, state.panel.readiness_label(external, state.ready));
         self.ui
-            .view(cx, ids!(asr_translation_well))
-            .set_visible(cx, asr_result);
+            .button(cx, ids!(translation_run))
+            .set_action_enabled(
+                cx,
+                idle && state.panel.can_translate(
+                    effective_ready,
+                    self.transcription.transcript(),
+                    &tts_text,
+                ),
+            );
         self.ui
-            .button(cx, ids!(asr_translation_copy))
-            .set_visible(cx, asr_result);
+            .button(cx, ids!(translation_stop))
+            .set_visible(cx, state.busy);
         self.ui
-            .button(cx, ids!(asr_translation_to_tts))
-            .set_visible(cx, asr_result);
+            .button(cx, ids!(translation_stop))
+            .set_action_enabled(cx, state.busy && !state.stopping && !state.picking);
         self.ui
-            .button(cx, ids!(asr_translation_copy))
-            .set_action_enabled(cx, asr_result);
-        let tts_result = !state.results[1].is_empty();
+            .button(cx, ids!(translation_model))
+            .set_visible(cx, !external && state.ready);
         self.ui
-            .button(cx, ids!(tts_translation_use))
-            .set_visible(cx, tts_result);
+            .button(cx, ids!(translation_model))
+            .set_action_enabled(cx, idle && !external);
+        let has_result = state.panel.has_result();
         self.ui
-            .button(cx, ids!(tts_translation_use))
-            .set_action_enabled(cx, idle && tts_result);
+            .view(cx, ids!(translation_well))
+            .set_visible(cx, has_result);
+        self.ui
+            .button(cx, ids!(translation_copy))
+            .set_visible(cx, has_result);
+        self.ui
+            .button(cx, ids!(translation_copy))
+            .set_action_enabled(cx, has_result);
+        self.ui
+            .button(cx, ids!(translation_to_tts))
+            .set_visible(cx, has_result);
+        self.ui
+            .button(cx, ids!(translation_to_tts))
+            .set_action_enabled(cx, idle && has_result);
     }
     fn load_translation_model(&mut self, cx: &mut Cx) {
         let state = self.translation.as_mut().unwrap();
@@ -169,7 +284,7 @@ impl App {
             return;
         }
         state.next_id += 1;
-        state.current = Some((state.next_id, 0));
+        state.current = Some(state.next_id);
         state.busy = true;
         state.stopping = false;
         state.pending = None;
@@ -182,7 +297,7 @@ impl App {
             self.translation_status(cx, "正在载入翻译模型…");
         }
     }
-    fn submit_translation(&mut self, cx: &mut Cx, origin: usize, request: Request) {
+    fn submit_translation(&mut self, cx: &mut Cx, request: Request) {
         if let Err(error) = request.validate() {
             self.translation_status(cx, &error.to_string());
             return;
@@ -209,11 +324,11 @@ impl App {
             let badge = target.display_badge();
             let state = self.translation.as_mut().unwrap();
             state.next_id += 1;
-            state.current = Some((state.next_id, origin));
+            state.current = Some(state.next_id);
             state.busy = true;
             state.stopping = false;
             state.pending = None;
-            state.last_external = Some((origin, request.clone()));
+            state.last_external = Some(request.clone());
             let command = Command::TranslateExternal {
                 job_id: state.next_id,
                 request,
@@ -230,7 +345,7 @@ impl App {
         }
         let state = self.translation.as_mut().unwrap();
         state.next_id += 1;
-        state.current = Some((state.next_id, origin));
+        state.current = Some(state.next_id);
         state.busy = true;
         state.stopping = false;
         let command = if state.ready {
@@ -302,22 +417,33 @@ impl App {
                 _ => {}
             }
         }
-        if self
-            .ui
-            .button(cx, ids!(asr_translation_copy))
-            .clicked(actions)
-        {
-            cx.copy_to_clipboard(&self.translation.as_ref().unwrap().results[0]);
+        if !self.workspace.is_speech() {
+            return;
         }
         if self
             .ui
-            .button(cx, ids!(asr_translation_stop))
+            .button(cx, ids!(speech_translate_toggle))
             .clicked(actions)
-            || self
-                .ui
-                .button(cx, ids!(tts_translation_stop))
-                .clicked(actions)
         {
+            self.translation.as_mut().unwrap().panel.toggle();
+            return;
+        }
+        if self
+            .ui
+            .button(cx, ids!(asr_open_translate))
+            .clicked(actions)
+        {
+            self.translation
+                .as_mut()
+                .unwrap()
+                .panel
+                .open_for(TranslationSource::Asr);
+            return;
+        }
+        if self.ui.button(cx, ids!(translation_copy)).clicked(actions) {
+            cx.copy_to_clipboard(self.translation.as_ref().unwrap().panel.result());
+        }
+        if self.ui.button(cx, ids!(translation_stop)).clicked(actions) {
             self.stop_translation(cx);
             return;
         }
@@ -329,32 +455,45 @@ impl App {
         }
         if self
             .ui
-            .button(cx, ids!(asr_translation_model))
+            .button(cx, ids!(translation_source_asr))
             .clicked(actions)
-            || self
-                .ui
-                .button(cx, ids!(tts_translation_model))
-                .clicked(actions)
         {
-            let state = self.translation.as_mut().unwrap();
-            let Some(dialog) = self.runtime.dialog("translation") else {
-                return;
-            };
-            state.dialog = Some(dialog);
-            state.picking = true;
-            state.busy = true;
-            crate::workspace_ui::choose_directory(cx, &state.path, "选择 Hy-MT2-7B 模型目录");
+            self.translation
+                .as_mut()
+                .unwrap()
+                .panel
+                .select_source(TranslationSource::Asr);
             return;
         }
         if self
             .ui
-            .button(cx, ids!(tts_translation_use))
+            .button(cx, ids!(translation_source_tts))
             .clicked(actions)
         {
-            let text = &self.translation.as_ref().unwrap().results[1];
+            self.translation
+                .as_mut()
+                .unwrap()
+                .panel
+                .select_source(TranslationSource::Tts);
+            return;
+        }
+        if self.ui.button(cx, ids!(translation_model)).clicked(actions) {
+            self.open_translation_folder_picker(cx);
+            return;
+        }
+        if self
+            .ui
+            .button(cx, ids!(translation_to_tts))
+            .clicked(actions)
+        {
+            let text = self.translation.as_ref().unwrap().panel.result().to_owned();
             if !text.is_empty() {
-                self.ui.text_input(cx, ids!(tts_text)).set_text(cx, text);
+                self.ui.text_input(cx, ids!(tts_text)).set_text(cx, &text);
+                self.ui
+                    .label(cx, ids!(tts_status))
+                    .set_text(cx, "已填入译文 · 可编辑后朗读");
             }
+            return;
         }
         if self
             .ui
@@ -377,48 +516,35 @@ impl App {
             .button(cx, ids!(translation_ext_retry))
             .clicked(actions)
         {
-            if let Some((origin, request)) = self
+            if let Some(request) = self
                 .translation
                 .as_ref()
                 .and_then(|s| s.last_external.clone())
             {
-                self.submit_translation(cx, origin, request);
+                self.submit_translation(cx, request);
             }
             return;
         }
-        if self.ui.button(cx, ids!(asr_translate)).clicked(actions)
-            && !self.slot_is_external(CapabilitySlot::Translation)
+        if !self.ui.button(cx, ids!(translation_run)).clicked(actions) {
+            return;
+        }
+        if !self.slot_is_external(CapabilitySlot::Translation)
             && !self.translation.as_ref().is_some_and(|state| state.ready())
         {
             self.load_translation_model(cx);
             return;
         }
-        let origin = if self.ui.button(cx, ids!(asr_translate)).clicked(actions) {
-            0
-        } else if self.ui.button(cx, ids!(tts_translate)).clicked(actions) {
-            1
-        } else {
-            return;
-        };
-        let text = if origin == 0 {
-            self.transcription.transcript().to_owned()
-        } else {
-            self.ui.text_input(cx, ids!(tts_text)).text()
-        };
-        let target_language = self
-            .ui
-            .text_input(
-                cx,
-                if origin == 0 {
-                    ids!(asr_translation_language)
-                } else {
-                    ids!(tts_translation_language)
-                },
-            )
-            .text();
+        let tts_text = self.ui.text_input(cx, ids!(tts_text)).text();
+        let text = self
+            .translation
+            .as_ref()
+            .unwrap()
+            .panel
+            .source_text(self.transcription.transcript(), &tts_text)
+            .to_owned();
+        let target_language = self.ui.text_input(cx, ids!(translation_language)).text();
         self.submit_translation(
             cx,
-            origin,
             Request {
                 text,
                 target_language,
@@ -437,7 +563,7 @@ impl App {
             .unwrap_or_default();
         for update in updates {
             let state = self.translation.as_mut().unwrap();
-            if update.job_id != 0 && state.current.is_none_or(|(id, _)| id != update.job_id) {
+            if update.job_id != 0 && state.current != Some(update.job_id) {
                 continue;
             }
             match update.kind {
@@ -462,20 +588,11 @@ impl App {
                     }
                 }
                 "translation" | "done" | "cancelled" => {
-                    if let Some((_, origin)) = state.current {
-                        if update.job_id != 0 {
-                            state.results[origin] = update.text.clone();
-                            self.ui
-                                .text_input(
-                                    cx,
-                                    if origin == 0 {
-                                        ids!(asr_translation)
-                                    } else {
-                                        ids!(tts_translation)
-                                    },
-                                )
-                                .set_text(cx, &update.text);
-                        }
+                    if state.current.is_some() && update.job_id != 0 {
+                        state.panel.set_result(update.text.clone());
+                        self.ui
+                            .text_input(cx, ids!(translation_output))
+                            .set_text(cx, &update.text);
                     }
                     if update.kind != "translation" {
                         state.busy = false;
@@ -520,8 +637,7 @@ impl App {
         if !self.runtime.busy() {
             let state = self.translation.as_mut().unwrap();
             if state.ready && !state.stopping {
-                if let (Some(request), Some((job_id, _))) = (state.pending.as_ref(), state.current)
-                {
+                if let (Some(request), Some(job_id)) = (state.pending.as_ref(), state.current) {
                     match state.engine.submit(Command::Translate {
                         job_id,
                         request: request.clone(),
@@ -540,5 +656,45 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_inline_translation_panel_is_collapsed_by_default_and_switches_asr_or_tts_source() {
+        let mut panel = PanelModel::default();
+        assert!(
+            !panel.is_open(),
+            "inline translation must be on-demand (collapsed by default)"
+        );
+        assert_eq!(panel.source(), TranslationSource::Asr);
+        assert_eq!(panel.toggle_label(), "翻译（按需展开）");
+        assert!(!panel.has_result());
+
+        // Opening for TTS switches source and expands the single panel.
+        panel.open_for(TranslationSource::Tts);
+        assert!(panel.is_open());
+        assert_eq!(panel.source(), TranslationSource::Tts);
+        assert_eq!(panel.toggle_label(), "收起翻译");
+        assert_eq!(panel.source_text("你好转写", "朗读内容"), "朗读内容");
+        assert!(panel.can_translate(true, "", "朗读内容"));
+        assert!(!panel.can_translate(true, "你好转写", "   "));
+        // Cold local model allows clicking to load even when source is empty.
+        assert!(panel.can_translate(false, "", ""));
+
+        // Switching back to ASR selects transcript without creating a second buffer.
+        panel.select_source(TranslationSource::Asr);
+        assert_eq!(panel.source_text("你好转写", "朗读内容"), "你好转写");
+        panel.set_result("Hello transcript".to_owned());
+        assert!(panel.has_result());
+        assert_eq!(panel.result(), "Hello transcript");
+
+        // Toggling closes panel while retaining the translation result.
+        assert!(!panel.toggle());
+        assert!(!panel.is_open());
+        assert_eq!(panel.result(), "Hello transcript");
     }
 }
