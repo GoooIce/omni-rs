@@ -1,5 +1,6 @@
 use crate::ActionButtonState;
 use crate::App;
+use crate::ui_feedback::{StatusTone, set_status_label};
 use makepad_widgets::*;
 
 pub fn set_progress(ui: &WidgetRef, cx: &mut Cx, track: &[LiveId], fill: &[LiveId], progress: f64) {
@@ -40,6 +41,49 @@ impl Page {
     }
 }
 
+pub const NARROW_VIEWPORT_BREAKPOINT: f64 = 900.0;
+pub const MIN_TRANSCRIPT_HEIGHT: f64 = 128.0;
+pub const MIN_OMNI_TRANSCRIPT_HEIGHT: f64 = 136.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorkspaceLayout {
+    pub narrow: bool,
+    pub stack_speech_columns: bool,
+    pub transcript_height: f64,
+    pub omni_transcript_height: f64,
+    pub image_preview_height: f64,
+}
+
+/// Pure event-driven layout sizing for desktop viewports, keeping transcript
+/// boxes readable (`>= 128 px`) without any timer-driven height clamping.
+pub fn compute_workspace_layout(
+    viewport_width: f64,
+    viewport_height: f64,
+    asr_details_open: bool,
+) -> WorkspaceLayout {
+    let narrow = viewport_width < NARROW_VIEWPORT_BREAKPOINT;
+    let transcript_height = if asr_details_open {
+        if !narrow && viewport_height >= 760.0 {
+            144.0
+        } else {
+            MIN_TRANSCRIPT_HEIGHT
+        }
+    } else if !narrow && viewport_height >= 760.0 {
+        188.0
+    } else {
+        (viewport_height * 0.22).clamp(MIN_TRANSCRIPT_HEIGHT, 188.0)
+    };
+    let omni_transcript_height = (viewport_height - 505.0).clamp(MIN_OMNI_TRANSCRIPT_HEIGHT, 220.0);
+    let image_preview_height = (viewport_height - 530.0).clamp(180.0, 280.0);
+    WorkspaceLayout {
+        narrow,
+        stack_speech_columns: narrow,
+        transcript_height,
+        omni_transcript_height,
+        image_preview_height,
+    }
+}
+
 pub fn slide_track_shift(from: Page, to: Page, width: f64, eased: f64) -> f64 {
     let from_idx = from.index() as f64;
     let to_idx = to.index() as f64;
@@ -58,11 +102,10 @@ struct Slide {
 pub struct State {
     page: Page,
     pending: Option<Page>,
-    narrow: Option<bool>,
+    viewport_size: Option<(f64, f64)>,
+    layout: Option<WorkspaceLayout>,
     asr_details: bool,
     tts_details: bool,
-    transcript_height: f64,
-    clip_passes: u8,
     nav_timer: Timer,
     slide: Option<Slide>,
     nav_placed: bool,
@@ -121,25 +164,41 @@ impl State {
 }
 
 impl App {
-    pub fn refresh_workspace_layout(&mut self, cx: &mut Cx, width: f64) {
-        let narrow = width < 900.0;
-        if self.workspace.narrow == Some(narrow) {
+    pub fn refresh_workspace_layout(&mut self, cx: &mut Cx, width: f64, height: f64) {
+        if width <= 0.0 || height <= 0.0 {
             return;
         }
-        self.workspace.narrow = Some(narrow);
+        self.workspace.viewport_size = Some((width, height));
+        self.apply_workspace_layout(cx);
+    }
+
+    pub fn apply_workspace_layout(&mut self, cx: &mut Cx) {
+        let (width, height) = self.workspace.viewport_size.unwrap_or((1000.0, 810.0));
+        let next = compute_workspace_layout(width, height, self.workspace.asr_details);
+        if self.workspace.layout == Some(next) {
+            return;
+        }
+        self.workspace.layout = Some(next);
         if let Some(mut view) = self.ui.view(cx, ids!(speech_columns)).borrow_mut() {
-            view.layout.flow = if narrow { Flow::Down } else { Flow::right() };
+            view.layout.flow = if next.stack_speech_columns {
+                Flow::Down
+            } else {
+                Flow::right()
+            };
             view.redraw(cx);
         }
         self.ui
             .view(cx, ids!(speech_stack_gap))
             .set_visible(cx, false);
-        if !self.workspace.asr_details {
-            let height = if narrow { 128.0 } else { 188.0 };
-            self.workspace.transcript_height = height;
-            self.ui
-                .text_input(cx, ids!(transcript))
-                .set_height(cx, Size::Fixed(height));
+        self.ui
+            .text_input(cx, ids!(transcript))
+            .set_height(cx, Size::Fixed(next.transcript_height));
+        self.ui
+            .text_input(cx, ids!(omni_transcript))
+            .set_height(cx, Size::Fixed(next.omni_transcript_height));
+        if let Some(mut preview) = self.ui.view(cx, ids!(image_preview_group)).borrow_mut() {
+            preview.walk.height = Size::Fixed(next.image_preview_height);
+            preview.redraw(cx);
         }
     }
 
@@ -259,7 +318,7 @@ impl App {
             .button(cx, ids!(asr_details_toggle))
             .clicked(actions)
         {
-            self.sync_asr_details_room(cx);
+            self.apply_workspace_layout(cx);
         }
 
         if self.workspace.is_speech() {
@@ -267,9 +326,13 @@ impl App {
                 let text = self.transcription.transcript().to_owned();
                 if !text.is_empty() {
                     self.ui.text_input(cx, ids!(tts_text)).set_text(cx, &text);
-                    self.ui
-                        .label(cx, ids!(tts_status))
-                        .set_text(cx, "已填入转写文字 · 可编辑后朗读");
+                    set_status_label(
+                        &self.ui,
+                        cx,
+                        ids!(tts_status),
+                        "已填入转写文字 · 可编辑后朗读",
+                        StatusTone::Ready,
+                    );
                 }
             }
             if self.ui.button(cx, ids!(tts_load)).clicked(actions)
@@ -288,109 +351,6 @@ impl App {
         }
     }
 
-    pub fn asr_clip_pending(&self) -> bool {
-        self.workspace.clip_passes > 0
-    }
-
-    pub fn sync_asr_details_room(&mut self, cx: &mut Cx) {
-        let open = self.workspace.asr_details;
-        let closed = if self.workspace.narrow == Some(true) {
-            128.0
-        } else {
-            188.0
-        };
-        self.workspace.transcript_height = if open { 44.0 } else { closed };
-        self.ui
-            .text_input(cx, ids!(transcript))
-            .set_height(cx, Size::Fixed(self.workspace.transcript_height));
-        if let Some(mut pad) = self.ui.view(cx, ids!(asr_details_pad)).borrow_mut() {
-            pad.walk.height = Size::Fixed(0.0);
-            pad.redraw(cx);
-        }
-        self.workspace.clip_passes = 0;
-        if open {
-            self.ui
-                .view(cx, ids!(pages))
-                .set_scroll_pos(cx, Vec2d::default());
-            cx.stop_timer(self.timer);
-            self.timer = cx.start_interval(1.0 / 30.0);
-        }
-    }
-
-    /// Pull the open recognition settings up until the viewport edge falls
-    /// between widgets. A leftover sliver is pushed below the fold.
-    pub fn settle_asr_clip(&mut self, cx: &mut Cx) {
-        if self.workspace.clip_passes == 0 || !self.workspace.asr_details {
-            return;
-        }
-        let transcript = self.ui.widget(cx, ids!(transcript)).area().rect(cx);
-        if transcript.size.y < 8.0
-            || (transcript.size.y - self.workspace.transcript_height).abs() > 8.0
-        {
-            return;
-        }
-        let pages = self.ui.widget(cx, ids!(pages)).area().rect(cx);
-        if pages.size.y < 40.0 {
-            return;
-        }
-        self.workspace.clip_passes -= 1;
-        let bottom = pages.pos.y + pages.size.y - 2.0;
-        let watched = [
-            ids!(asr_details_title),
-            ids!(audio_path_name),
-            ids!(audio_path),
-            ids!(asr_other_language),
-        ];
-        let mut straddler: Option<(f64, f64)> = None;
-        for id in watched {
-            let rect = self.ui.widget(cx, id).area().rect(cx);
-            if rect.size.y < 2.0 {
-                continue;
-            }
-            let top = rect.pos.y;
-            let end = top + rect.size.y;
-            let touches = end >= bottom - 6.0 && top < bottom - 10.0;
-            if top < bottom && (end > bottom + 1.0 || touches) {
-                let closer = straddler.map(|(prev, _)| top < prev).unwrap_or(true);
-                if closer {
-                    straddler = Some((top, rect.size.y));
-                }
-            }
-        }
-        let Some((top, height)) = straddler else {
-            self.workspace.clip_passes = 0;
-            return;
-        };
-        let end = top + height;
-        let visible = (bottom - top).max(0.0);
-        let hidden = if end > bottom + 1.0 {
-            (end - bottom).max(22.0)
-        } else {
-            22.0
-        };
-        let floor = 32.0;
-        let next = (self.workspace.transcript_height - hidden - 6.0).max(floor);
-        if next < self.workspace.transcript_height - 0.5 {
-            self.workspace.transcript_height = next;
-            self.ui
-                .text_input(cx, ids!(transcript))
-                .set_height(cx, Size::Fixed(next));
-            self.workspace.clip_passes = self.workspace.clip_passes.max(1);
-            return;
-        }
-        if visible < 18.0 {
-            if let Some(mut pad) = self.ui.view(cx, ids!(asr_details_pad)).borrow_mut() {
-                let current = match pad.walk.height {
-                    Size::Fixed(value) => value,
-                    _ => 0.0,
-                };
-                pad.walk.height = Size::Fixed(current + visible + 8.0);
-                pad.redraw(cx);
-            }
-            self.workspace.clip_passes = self.workspace.clip_passes.max(1);
-        }
-    }
-
     pub fn step_workspace_slide(&mut self, cx: &mut Cx, event: &Event) {
         if self.workspace.nav_timer.is_event(event).is_some() {
             self.step_tab_indicator(cx);
@@ -399,7 +359,11 @@ impl App {
 
     pub fn place_workspace_indicator(&mut self, cx: &mut Cx, event: &Event) {
         if let Event::WindowGeomChange(geometry) = event {
-            self.refresh_workspace_layout(cx, geometry.new_geom.inner_size.x);
+            self.refresh_workspace_layout(
+                cx,
+                geometry.new_geom.inner_size.x,
+                geometry.new_geom.inner_size.y,
+            );
             self.follow_tab_indicator(cx, false);
         }
         if self.workspace.slide.is_none() {
@@ -588,5 +552,58 @@ mod tests {
         assert!((slide_track_shift(Page::Omni, Page::Image, 1000.0, 0.5) - -1000.0).abs() < 1e-6);
         assert!((slide_track_shift(Page::Omni, Page::Image, 1000.0, 1.0) - -2000.0).abs() < 1e-6);
         assert!((slide_track_shift(Page::Image, Page::Speech, 1000.0, 1.0) - -1000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn responsive_layout_preserves_readable_transcript_and_fits_narrow_viewports() {
+        // Default 1000x810 desktop: side-by-side speech columns, full transcript heights.
+        let wide = compute_workspace_layout(1000.0, 810.0, false);
+        assert!(!wide.narrow);
+        assert!(!wide.stack_speech_columns);
+        assert!((wide.transcript_height - 188.0).abs() < 1e-6);
+        assert!((wide.omni_transcript_height - 220.0).abs() < 1e-6);
+        assert!((wide.image_preview_height - 280.0).abs() < 1e-6);
+
+        // Opening ASR details must NEVER clamp transcript down to 32-44px.
+        for (w, h) in [
+            (1000.0, 810.0),
+            (900.0, 700.0),
+            (800.0, 650.0),
+            (640.0, 520.0),
+        ] {
+            let expanded = compute_workspace_layout(w, h, true);
+            assert!(
+                expanded.transcript_height >= MIN_TRANSCRIPT_HEIGHT,
+                "transcript squeezed below readable floor at {w}x{h}: {}",
+                expanded.transcript_height
+            );
+            let collapsed = compute_workspace_layout(w, h, false);
+            assert!(
+                collapsed.transcript_height >= MIN_TRANSCRIPT_HEIGHT,
+                "collapsed transcript below readable floor at {w}x{h}: {}",
+                collapsed.transcript_height
+            );
+            assert!(
+                collapsed.omni_transcript_height >= MIN_OMNI_TRANSCRIPT_HEIGHT,
+                "omni transcript below floor at {w}x{h}: {}",
+                collapsed.omni_transcript_height
+            );
+        }
+
+        // 900/899 responsive column stacking breakpoint.
+        let at_900 = compute_workspace_layout(900.0, 700.0, false);
+        assert!(!at_900.stack_speech_columns);
+        assert!(at_900.omni_transcript_height < 220.0);
+
+        let at_899 = compute_workspace_layout(899.0, 700.0, false);
+        assert!(at_899.narrow);
+        assert!(at_899.stack_speech_columns);
+
+        // Compact 800x650 viewport shrinks omni transcript so primary CTA stays in view.
+        let compact = compute_workspace_layout(800.0, 650.0, false);
+        assert!(compact.narrow);
+        assert!(compact.stack_speech_columns);
+        assert!(compact.omni_transcript_height <= 160.0);
+        assert!(compact.image_preview_height <= 200.0);
     }
 }

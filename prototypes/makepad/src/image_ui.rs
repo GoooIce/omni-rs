@@ -1,4 +1,8 @@
 use crate::ActionButtonState;
+use crate::ui_feedback::{
+    StatusTone, format_external_error, resolve_primary_cta_owner, sanitize_raw_io_error,
+    set_status_label,
+};
 use crate::{
     App,
     image_engine::{Command, Engine, RewriteTarget},
@@ -144,6 +148,7 @@ struct ImageControls {
     language_active: bool,
     dialog_open: bool,
     enhance_external: bool,
+    recovery_visible: bool,
 }
 
 pub struct State {
@@ -266,8 +271,8 @@ impl App {
             self.load_image(cx);
         }
     }
-    fn image_status(&self, cx: &mut Cx, message: &str) {
-        self.ui.label(cx, ids!(image_status)).set_text(cx, message);
+    fn image_status_with_tone(&self, cx: &mut Cx, message: &str, tone: StatusTone) {
+        set_status_label(&self.ui, cx, ids!(image_status), message, tone);
     }
     fn update_image_dimensions_hint(&mut self, cx: &mut Cx) {
         let width = self.ui.text_input(cx, ids!(image_width)).text();
@@ -351,30 +356,32 @@ impl App {
             .view(cx, ids!(image_progress))
             .set_visible(cx, false);
         if was_rewriting && enhance_external {
-            self.ui.label(cx, ids!(image_rewrite_error_info)).set_text(
-                cx,
-                &format!("外部提示词改写失败（不会静默回退本地）：{message}"),
-            );
+            let clean = sanitize_raw_io_error(message, "请检查外部提供方配置");
+            let presented = format_external_error("提示词改写", &clean);
+            self.ui
+                .label(cx, ids!(image_rewrite_error_info))
+                .set_text(cx, &presented.card_detail);
             self.ui
                 .view(cx, ids!(image_rewrite_error))
                 .set_visible(cx, true);
-            self.image_status(cx, message);
+            self.image_status_with_tone(cx, &presented.status_line, StatusTone::Error);
             return;
         }
+        let clean = sanitize_raw_io_error(message, "请检查模型目录或参考图片");
         if was_rewriting {
-            self.image_status(cx, message);
+            self.image_status_with_tone(cx, &clean, StatusTone::Error);
             return;
         }
         self.ui
             .view(cx, ids!(image_recovery))
             .set_visible(cx, !i.ready);
         let not_ready = !i.ready;
-        self.image_status(cx, message);
+        self.image_status_with_tone(cx, &clean, StatusTone::Error);
         if not_ready {
             self.notify_panel_load_error(
                 cx,
                 omni_hub::catalog::CheckpointId::QwenImage21Turbo,
-                message,
+                &clean,
             );
         }
     }
@@ -395,7 +402,7 @@ impl App {
             .view(cx, ids!(image_recovery))
             .set_visible(cx, false);
         self.image_progress(cx, 0.0);
-        self.image_status(cx, "正在加载 Qwen-Image-2.1-Turbo…");
+        self.image_status_with_tone(cx, "正在加载 Qwen-Image-2.1-Turbo…", StatusTone::Warning);
         if let Err(error) = result {
             self.image_error(cx, &error.to_string(), true);
         }
@@ -422,6 +429,9 @@ impl App {
         let other_busy = self.inference_busy();
         let dialog_busy = self.runtime.dialog_busy();
         let enhance_external = self.slot_is_external(CapabilitySlot::PromptEnhancement);
+        let recovery_visible =
+            self.checkpoint_recovery_visible(omni_hub::catalog::CheckpointId::QwenImage21Turbo);
+        let cta_enabled = resolve_primary_cta_owner(false, recovery_visible).work_action_enabled();
         let Some(i) = self.image.as_mut() else {
             return;
         };
@@ -440,6 +450,7 @@ impl App {
             language_active: self.workspace.is_speech(),
             dialog_open: i.picking || i.saving || i.picking_reference,
             enhance_external,
+            recovery_visible,
         };
         if i.controls == Some(state) {
             return;
@@ -468,7 +479,7 @@ impl App {
         }
         self.ui.button(cx, ids!(image_generate)).set_text(
             cx,
-            if !i.ready {
+            if !i.ready && cta_enabled {
                 "载入图像模型"
             } else if i.references.is_empty() {
                 "生成图像"
@@ -478,7 +489,7 @@ impl App {
         );
         self.ui
             .button(cx, ids!(image_generate))
-            .set_action_enabled(cx, idle && !i.loading);
+            .set_action_enabled(cx, idle && !i.loading && cta_enabled);
         self.ui.button(cx, ids!(image_stop)).set_visible(cx, i.busy);
         self.ui.button(cx, ids!(image_stop)).set_action_enabled(
             cx,
@@ -513,9 +524,6 @@ impl App {
         self.ui
             .button(cx, ids!(image_reference_clear))
             .set_action_enabled(cx, idle && !i.references.is_empty());
-        self.ui
-            .button(cx, ids!(image_generate))
-            .set_action_enabled(cx, idle && !i.loading);
     }
     pub fn poll_image(&mut self, cx: &mut Cx) {
         if let Some(i) = self.image.as_mut() {
@@ -523,7 +531,14 @@ impl App {
                 i.exporting = None;
                 i.saving = false;
                 i.controls = None;
-                self.image_status(cx, &result.unwrap_or_else(|e| format!("保存失败：{e}")));
+                match result {
+                    Ok(msg) => self.image_status_with_tone(cx, &msg, StatusTone::Ready),
+                    Err(e) => self.image_status_with_tone(
+                        cx,
+                        &format!("保存失败：{e}"),
+                        StatusTone::Error,
+                    ),
+                }
             }
         }
         let updates: Vec<_> = self
@@ -604,11 +619,11 @@ impl App {
                             .view(cx, ids!(image_reference_thumb))
                             .set_visible(cx, true);
                     }
-                    self.image_status(cx, &update.message);
+                    self.image_status_with_tone(cx, &update.message, StatusTone::Ready);
                 }
                 "loading" | "progress" => {
                     if !i.stopping {
-                        self.image_status(cx, &update.message);
+                        self.image_status_with_tone(cx, &update.message, StatusTone::Warning);
                     }
                     self.image_progress(cx, update.progress);
                 }
@@ -631,13 +646,14 @@ impl App {
                             )
                         })
                         .transpose();
-                    self.image_status(
-                        cx,
-                        &match remembered {
-                            Ok(_) => update.message,
-                            Err(error) => format!("{} · 目录未能保存：{error}", update.message),
-                        },
-                    );
+                    let (msg, tone) = match remembered {
+                        Ok(_) => (update.message, StatusTone::Ready),
+                        Err(error) => (
+                            format!("{} · 目录未能保存：{error}", update.message),
+                            StatusTone::Warning,
+                        ),
+                    };
+                    self.image_status_with_tone(cx, &msg, tone);
                     self.clear_panel_load_error(
                         cx,
                         omni_hub::catalog::CheckpointId::QwenImage21Turbo,
@@ -653,7 +669,7 @@ impl App {
                     i.busy = false;
                     i.loading = false;
                     i.needs_directory = false;
-                    self.image_status(cx, &update.message);
+                    self.image_status_with_tone(cx, &update.message, StatusTone::Error);
                     self.notify_panel_missing(
                         cx,
                         omni_hub::catalog::CheckpointId::QwenImage21Turbo,
@@ -724,7 +740,7 @@ impl App {
                     self.ui
                         .view(cx, ids!(image_progress))
                         .set_visible(cx, false);
-                    self.image_status(cx, &update.message);
+                    self.image_status_with_tone(cx, &update.message, StatusTone::Ready);
                 }
                 "cancelled" => {
                     i.busy = false;
@@ -736,7 +752,7 @@ impl App {
                     self.ui
                         .view(cx, ids!(image_progress))
                         .set_visible(cx, false);
-                    self.image_status(cx, &update.message);
+                    self.image_status_with_tone(cx, &update.message, StatusTone::Warning);
                 }
                 "rewritten" => {
                     i.busy = false;
@@ -764,10 +780,21 @@ impl App {
                             .set_text(cx, &h.to_string());
                         self.update_image_dimensions_hint(cx);
                     }
-                    self.image_status(cx, &update.message);
+                    self.image_status_with_tone(cx, &update.message, StatusTone::Ready);
                 }
                 "error" | "fatal" | "load_cancelled" => {
-                    self.image_error(cx, &update.message, update.kind != "error")
+                    if update.kind == "load_cancelled" {
+                        i.busy = false;
+                        i.loading = false;
+                        i.ready = false;
+                        i.stopping = false;
+                        self.ui
+                            .view(cx, ids!(image_progress))
+                            .set_visible(cx, false);
+                        self.image_status_with_tone(cx, &update.message, StatusTone::Warning);
+                    } else {
+                        self.image_error(cx, &update.message, update.kind != "error");
+                    }
                 }
                 "unloaded" => {
                     i.ready = false;
@@ -778,7 +805,7 @@ impl App {
                     self.ui
                         .view(cx, ids!(image_progress))
                         .set_visible(cx, false);
-                    self.image_status(cx, &update.message);
+                    self.image_status_with_tone(cx, &update.message, StatusTone::Warning);
                 }
                 _ => {}
             }
@@ -799,14 +826,14 @@ impl App {
                     if let Err(error) = i.engine.submit(Command::References(paths.clone())) {
                         self.image_error(cx, &error.to_string(), false);
                     } else {
-                        self.image_status(cx, "正在读取参考图片…");
+                        self.image_status_with_tone(cx, "正在读取参考图片…", StatusTone::Warning);
                     }
                 }
                 Some(FileDialogAction::FileCancelled { .. }) if i.picking_reference => {
                     i.dialog.take();
                     i.picking_reference = false;
                     i.busy = false;
-                    self.image_status(cx, "已取消选择参考图");
+                    self.image_status_with_tone(cx, "已取消选择参考图", StatusTone::Warning);
                 }
                 Some(FileDialogAction::FolderSelected(path)) if i.picking => {
                     i.dialog.take();
@@ -832,7 +859,11 @@ impl App {
                     i.picking = false;
                     i.busy = false;
                     i.loading = false;
-                    self.image_status(cx, "尚未选择模型 · 选择目录后自动加载");
+                    self.image_status_with_tone(
+                        cx,
+                        "尚未选择模型 · 选择目录后自动加载",
+                        StatusTone::Warning,
+                    );
                 }
                 Some(FileDialogAction::SaveFileSelected { path, .. })
                     if i.saving && i.dialog.is_some() =>
@@ -866,7 +897,11 @@ impl App {
         {
             i.stopping = true;
             i.engine.cancel();
-            self.image_status(cx, "正在停止 · 等待当前 GPU 操作完成…");
+            self.image_status_with_tone(
+                cx,
+                "正在停止 · 等待当前 GPU 操作完成…",
+                StatusTone::Warning,
+            );
             return;
         }
         if self.ui.button(cx, ids!(image_save)).clicked(actions) && i.output.is_some() && !i.saving
@@ -992,7 +1027,7 @@ impl App {
             i.busy = true;
             i.controls = None;
             let result = i.engine.submit(Command::UseGeneratedAsReference(output));
-            self.image_status(cx, "正在将当前生成图送入参考图编辑…");
+            self.image_status_with_tone(cx, "正在将当前生成图送入参考图编辑…", StatusTone::Warning);
             if let Err(error) = result {
                 self.image_error(cx, &error.to_string(), false);
             }
@@ -1011,9 +1046,10 @@ impl App {
                 .text_input(cx, ids!(image_prompt))
                 .set_text(cx, &prompt);
             self.apply_quality_tier(cx, tier);
-            self.image_status(
+            self.image_status_with_tone(
                 cx,
                 "已应用透明底贴纸预设（1024 × 1024 · 原生 RGBA 透明通道，保存 PNG 保留透明底）",
+                StatusTone::Ready,
             );
             return;
         }
@@ -1034,7 +1070,7 @@ impl App {
                     .text_input(cx, ids!(image_height))
                     .set_text(cx, &snapshot.height);
                 self.update_image_dimensions_hint(cx);
-                self.image_status(cx, "已撤销改写，恢复原稿");
+                self.image_status_with_tone(cx, "已撤销改写，恢复原稿", StatusTone::Ready);
             }
             return;
         }
@@ -1067,7 +1103,11 @@ impl App {
         {
             let prompt = self.ui.text_input(cx, ids!(image_prompt)).text();
             if prompt.trim().is_empty() {
-                self.image_status(cx, "请先输入画面描述或编辑指令，再进行改写");
+                self.image_status_with_tone(
+                    cx,
+                    "请先输入画面描述或编辑指令，再进行改写",
+                    StatusTone::Error,
+                );
                 return;
             }
             let images = i.references.clone();
@@ -1077,14 +1117,14 @@ impl App {
                     Ok(Some(ext)) => RewriteTarget::External(ext),
                     Ok(None) => return,
                     Err(err) => {
-                        self.ui.label(cx, ids!(image_rewrite_error_info)).set_text(
-                            cx,
-                            &format!("外部提示词改写失败（不会静默回退本地）：{err}"),
-                        );
+                        let presented = format_external_error("提示词改写", &err);
+                        self.ui
+                            .label(cx, ids!(image_rewrite_error_info))
+                            .set_text(cx, &presented.card_detail);
                         self.ui
                             .view(cx, ids!(image_rewrite_error))
                             .set_visible(cx, true);
-                        self.image_status(cx, &err);
+                        self.image_status_with_tone(cx, &presented.status_line, StatusTone::Error);
                         return;
                     }
                 }
@@ -1114,7 +1154,11 @@ impl App {
                 images,
                 target,
             });
-            self.image_status(cx, &format!("正在通过 {badge} 改写提示词…"));
+            self.image_status_with_tone(
+                cx,
+                &format!("正在通过 {badge} 改写提示词…"),
+                StatusTone::Warning,
+            );
             if let Err(e) = result {
                 self.image_error(cx, &e.to_string(), false);
             }
@@ -1158,7 +1202,11 @@ impl App {
             self.ui
                 .label(cx, ids!(image_reference_name))
                 .set_text(cx, "未选择参考图 · 文生图");
-            self.image_status(cx, "已清除参考图 · 输入画面描述即可生成");
+            self.image_status_with_tone(
+                cx,
+                "已清除参考图 · 输入画面描述即可生成",
+                StatusTone::Warning,
+            );
             return;
         }
 
@@ -1243,7 +1291,7 @@ impl App {
             let options = match options {
                 Ok(o) => o,
                 Err(e) => {
-                    self.image_status(cx, &e);
+                    self.image_status_with_tone(cx, &e, StatusTone::Error);
                     return;
                 }
             };
@@ -1257,7 +1305,11 @@ impl App {
             i.busy = true;
             i.stopping = false;
             let result = i.engine.submit(Command::Generate(options));
-            self.image_status(cx, "开始生成 · 首次运行需编译 GPU 算子…");
+            self.image_status_with_tone(
+                cx,
+                "开始生成 · 首次运行需编译 GPU 算子…",
+                StatusTone::Warning,
+            );
             self.ui.view(cx, ids!(image_progress)).set_visible(cx, true);
             self.image_progress(cx, 0.0);
             if let Err(e) = result {

@@ -107,7 +107,16 @@ impl Adapter for Worker {
                 &context.stop,
                 |progress, message| context.loading(progress, message),
             )
-            .map_err(Failure::from)?,
+            .map_err(|err| match Failure::from(err) {
+                Failure::Cancelled => Failure::Cancelled,
+                Failure::Error(msg) => {
+                    Failure::Error(crate::ui_feedback::format_checkpoint_io_error(
+                        CheckpointId::Confucius4R2t2,
+                        path,
+                        &msg,
+                    ))
+                }
+            })?,
         ));
         let mut ready = Update::status(
             "ready",
@@ -421,14 +430,23 @@ fn upload_external_pcm(
 }
 
 fn read_wav_16k(path: &str) -> Result<Vec<f32>, String> {
-    let mut source = WavSource::open(path).map_err(|e| e.to_string())?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("尚未选择音频文件，请先点击「选择音频」选取有效的 WAV 文件。".into());
+    }
+    let wav_path = Path::new(trimmed);
+    let mut source = WavSource::open(wav_path).map_err(|e| {
+        crate::ui_feedback::format_file_io_error("音频文件", wav_path, &e.to_string())
+    })?;
     let rate = source.sample_rate();
     let max_samples = rate as usize * 600;
     let mut resampler = NativeResampler::new(rate, 16_000).map_err(str::to_owned)?;
     let stop = AtomicBool::new(false);
     let mut read_samples = 0usize;
     let mut out = Vec::new();
-    while let Some(packet) = source.next_packet(&stop).map_err(|e| e.to_string())? {
+    while let Some(packet) = source.next_packet(&stop).map_err(|e| {
+        crate::ui_feedback::format_file_io_error("音频文件", wav_path, &e.to_string())
+    })? {
         read_samples = read_samples.saturating_add(packet.len());
         if read_samples > max_samples {
             return Err("原型支持最长 10 分钟的 WAV".into());
@@ -475,5 +493,28 @@ fn update(report: TranscriptionEvent, kind: &str) -> Update {
         cancelled: report.cancelled,
         language: report.event.language,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_blank_wav_path_reports_chinese_diagnostic_without_raw_os_error() {
+        let blank_err = read_wav_16k("   ").unwrap_err();
+        assert!(blank_err.contains("尚未选择音频文件"), "got: {blank_err}");
+
+        let missing_err =
+            read_wav_16k("/tmp/omni-rs-definitely-missing-audio-file-107.wav").unwrap_err();
+        assert!(missing_err.contains("找不到音频文件"), "got: {missing_err}");
+        assert!(
+            missing_err.contains("omni-rs-definitely-missing-audio-file-107.wav"),
+            "got: {missing_err}"
+        );
+        assert!(
+            !missing_err.contains("os error 2") && !missing_err.contains("No such file"),
+            "raw OS error leaked: {missing_err}"
+        );
     }
 }

@@ -86,7 +86,15 @@ impl Adapter for Worker {
                     format!("正在加载 Hy-MT2-7B · {n}/{total}"),
                 );
             },
-        )?;
+        )
+        .map_err(|err| match err {
+            Error::Interrupted => Error::Interrupted,
+            other => Error::Config(crate::ui_feedback::format_checkpoint_io_error(
+                omni_hub::catalog::CheckpointId::HyMt2_7b,
+                path,
+                &other.to_string(),
+            )),
+        })?;
         self.translator = Some(Translator::new(model, 4096));
         Ok(Update::status("ready", "Hy-MT2-7B 已就绪"))
     }

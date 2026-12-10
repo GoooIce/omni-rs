@@ -1,6 +1,10 @@
 use crate::{
     ActionButtonState, App,
     omni_engine::{Command, Engine, Part},
+    ui_feedback::{
+        StatusTone, resolve_primary_cta_owner, sanitize_raw_io_error, set_status_label,
+        tone_for_engine_update,
+    },
 };
 use makepad_widgets::*;
 use omni_lfm3::generate::OutputMode;
@@ -291,8 +295,13 @@ impl App {
             .set_text(cx, &path.to_string_lossy());
         self.omni = Some(state);
     }
-    fn omni_status(&self, cx: &mut Cx, message: &str) {
-        self.ui.label(cx, ids!(omni_status)).set_text(cx, message);
+    fn omni_status_with_tone(&self, cx: &mut Cx, message: &str, tone: StatusTone) {
+        set_status_label(&self.ui, cx, ids!(omni_status), message, tone);
+    }
+    fn set_omni_live(&self, cx: &mut Cx, text: &str) {
+        let label = self.ui.label(cx, ids!(omni_live));
+        label.set_visible(cx, !text.is_empty());
+        label.set_text(cx, text);
     }
     fn omni_parts(&self, cx: &mut Cx) {
         let Some(state) = &self.omni else {
@@ -325,6 +334,9 @@ impl App {
             .set_text(cx, &rendered);
     }
     pub fn refresh_omni_controls(&mut self, cx: &mut Cx) {
+        let recovery_visible =
+            self.checkpoint_recovery_visible(omni_hub::catalog::CheckpointId::Lfm3Omni2b);
+        let cta_enabled = resolve_primary_cta_owner(false, recovery_visible).work_action_enabled();
         let Some(state) = &self.omni else {
             return;
         };
@@ -353,15 +365,16 @@ impl App {
             .set_visible(cx, state.settings_open);
         self.ui.button(cx, ids!(omni_send)).set_text(
             cx,
-            if state.ready {
+            if state.ready || !cta_enabled {
                 "发送"
             } else {
                 "载入全能模型"
             },
         );
-        self.ui
-            .button(cx, ids!(omni_send))
-            .set_action_enabled(cx, idle && (!state.ready || state.can_continue));
+        self.ui.button(cx, ids!(omni_send)).set_action_enabled(
+            cx,
+            idle && cta_enabled && (!state.ready || state.can_continue),
+        );
         self.ui
             .button(cx, ids!(omni_new))
             .set_action_enabled(cx, idle && state.ready);
@@ -434,10 +447,14 @@ impl App {
         if let Some(state) = self.omni.as_mut() {
             if let Some(result) = state.exporting.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 state.exporting = None;
-                self.omni_status(
-                    cx,
-                    &result.unwrap_or_else(|error| format!("保存失败：{error}")),
-                );
+                match result {
+                    Ok(msg) => self.omni_status_with_tone(cx, &msg, StatusTone::Ready),
+                    Err(error) => self.omni_status_with_tone(
+                        cx,
+                        &format!("保存失败：{error}"),
+                        StatusTone::Error,
+                    ),
+                }
             }
         }
         let updates: Vec<_> = self
@@ -452,7 +469,7 @@ impl App {
                 "loading" | "preparing" | "playing" | "speech" | "listening" | "refining"
             ) {
                 if !state.stopping {
-                    self.omni_status(cx, &update.message);
+                    self.omni_status_with_tone(cx, &update.message, StatusTone::Warning);
                 }
                 continue;
             }
@@ -463,18 +480,16 @@ impl App {
             }
             if matches!(update.kind, "heard" | "heard_final" | "heard_stable") {
                 state.heard = update.text;
-                self.ui.label(cx, ids!(omni_live)).set_text(
-                    cx,
-                    &format!(
-                        "{}：{}",
-                        match update.kind {
-                            "heard" => "实时预览",
-                            "heard_stable" => "已确认",
-                            _ => "完整转写",
-                        },
-                        state.heard
-                    ),
+                let live_text = format!(
+                    "{}：{}",
+                    match update.kind {
+                        "heard" => "实时预览",
+                        "heard_stable" => "已确认",
+                        _ => "完整转写",
+                    },
+                    state.heard
                 );
+                self.set_omni_live(cx, &live_text);
                 continue;
             }
             state.busy = false;
@@ -487,6 +502,7 @@ impl App {
                     update.text.clone()
                 };
                 state.heard.clear();
+                self.set_omni_live(cx, "");
                 if !text.is_empty() {
                     let current = self.ui.text_input(cx, ids!(omni_draft)).text();
                     let separator = if current.is_empty() { "" } else { "\n" };
@@ -494,10 +510,21 @@ impl App {
                         .text_input(cx, ids!(omni_draft))
                         .set_text(cx, &format!("{current}{separator}{text}"));
                 }
-                self.omni_status(cx, &update.message);
+                let tone = if update.kind == "heard_done" && update.message.contains("上限") {
+                    StatusTone::Warning
+                } else {
+                    tone_for_engine_update(update.kind)
+                };
+                let shown = if tone == StatusTone::Error {
+                    sanitize_raw_io_error(&update.message, "请检查模型目录或音频设备")
+                } else {
+                    update.message
+                };
+                self.omni_status_with_tone(cx, &shown, tone);
                 continue;
             }
-            if update.kind == "ready" {
+            let mut status_message = update.message.clone();
+            let status_tone = if update.kind == "ready" {
                 state.ready = true;
                 state.can_continue = true;
                 state.loaded_path = state.loading_path.take();
@@ -510,11 +537,13 @@ impl App {
                         &path,
                     );
                 }
+                StatusTone::Ready
             } else if update.kind == "cleared" {
                 state.history.clear();
                 state.response.clear();
                 state.pending_user.clear();
                 state.can_continue = true;
+                StatusTone::Ready
             } else if matches!(update.kind, "done" | "cancelled") && state.submitted.is_some() {
                 if !update.text.is_empty() {
                     state.response = update.text;
@@ -536,6 +565,11 @@ impl App {
                     state.parts.clear();
                 }
                 state.submitted = None;
+                if cancelled || status_message.contains("上限") {
+                    StatusTone::Warning
+                } else {
+                    StatusTone::Ready
+                }
             } else if matches!(
                 update.kind,
                 "missing" | "load_cancelled" | "fatal" | "unloaded"
@@ -545,12 +579,18 @@ impl App {
                 state.loading_path = None;
                 if update.kind == "missing" {
                     self.notify_panel_missing(cx, omni_hub::catalog::CheckpointId::Lfm3Omni2b);
+                    StatusTone::Error
                 } else if update.kind == "fatal" {
+                    status_message =
+                        sanitize_raw_io_error(&status_message, "请检查模型目录或媒体文件");
                     self.notify_panel_load_error(
                         cx,
                         omni_hub::catalog::CheckpointId::Lfm3Omni2b,
-                        &update.message,
+                        &status_message,
                     );
+                    StatusTone::Error
+                } else {
+                    StatusTone::Warning
                 }
             } else if update.kind == "error" {
                 let was_loading = state.loading_path.take().is_some();
@@ -558,15 +598,21 @@ impl App {
                     state.can_continue = false;
                 }
                 state.submitted = None;
+                status_message = sanitize_raw_io_error(&status_message, "请检查模型目录或媒体文件");
                 if was_loading {
                     self.notify_panel_load_error(
                         cx,
                         omni_hub::catalog::CheckpointId::Lfm3Omni2b,
-                        &update.message,
+                        &status_message,
                     );
                 }
-            }
-            self.omni_status(cx, &update.message);
+                StatusTone::Error
+            } else if update.kind == "replayed" && status_message.contains("已停止") {
+                StatusTone::Warning
+            } else {
+                tone_for_engine_update(update.kind)
+            };
+            self.omni_status_with_tone(cx, &status_message, status_tone);
             self.omni_parts(cx);
             self.omni_transcript(cx);
         }
@@ -666,11 +712,11 @@ impl App {
             let state = self.omni.as_mut().unwrap();
             if let Some(finish) = &state.listening {
                 finish.store(true, Ordering::Release);
-                self.omni_status(cx, "正在结束录音并处理尾音…");
+                self.omni_status_with_tone(cx, "正在结束录音并处理尾音…", StatusTone::Warning);
             } else {
                 let path = PathBuf::from(self.ui.text_input(cx, ids!(omni_model)).text());
                 if state.loaded_path.as_ref() != Some(&path) {
-                    self.omni_status(cx, "模型目录已改变，请重新载入");
+                    self.omni_status_with_tone(cx, "模型目录已改变，请重新载入", StatusTone::Error);
                     return;
                 }
                 let finish = Arc::new(AtomicBool::new(false));
@@ -685,10 +731,12 @@ impl App {
                         state.heard.clear();
                         state.busy = true;
                         state.stopping = false;
-                        self.ui.label(cx, ids!(omni_live)).set_text(cx, "");
-                        self.omni_status(cx, "正在准备麦克风…");
+                        self.set_omni_live(cx, "");
+                        self.omni_status_with_tone(cx, "正在准备麦克风…", StatusTone::Warning);
                     }
-                    Err(error) => self.omni_status(cx, &error.to_string()),
+                    Err(error) => {
+                        self.omni_status_with_tone(cx, &error.to_string(), StatusTone::Error)
+                    }
                 }
             }
             return;
@@ -698,7 +746,7 @@ impl App {
             if state.busy {
                 state.engine.cancel();
                 state.stopping = true;
-                self.omni_status(cx, "正在停止…");
+                self.omni_status_with_tone(cx, "正在停止…", StatusTone::Warning);
             }
             return;
         }
@@ -811,7 +859,11 @@ impl App {
                 match temperature_text.trim().parse::<f32>() {
                     Ok(value) if value.is_finite() && value >= 0.0 => Some(value),
                     _ => {
-                        self.omni_status(cx, "语音温度必须是非负有限数值");
+                        self.omni_status_with_tone(
+                            cx,
+                            "语音温度必须是非负有限数值",
+                            StatusTone::Error,
+                        );
                         return;
                     }
                 }
@@ -823,7 +875,7 @@ impl App {
                 match top_k_text.trim().parse::<usize>() {
                     Ok(value) => Some(value),
                     Err(_) => {
-                        self.omni_status(cx, "top-k 必须是非负整数");
+                        self.omni_status_with_tone(cx, "top-k 必须是非负整数", StatusTone::Error);
                         return;
                     }
                 }
@@ -834,7 +886,7 @@ impl App {
                     self.ui.text_input(cx, ids!(omni_model)).text(),
                 ))
             {
-                self.omni_status(cx, "模型目录已改变，请重新载入");
+                self.omni_status_with_tone(cx, "模型目录已改变，请重新载入", StatusTone::Error);
                 return;
             }
             let mut parts = state.parts.clone();
@@ -842,7 +894,7 @@ impl App {
                 parts.push(Part::Text(draft.clone()));
             }
             if parts.is_empty() {
-                self.omni_status(cx, "请输入文字或加入媒体");
+                self.omni_status_with_tone(cx, "请输入文字或加入媒体", StatusTone::Error);
                 return;
             }
             state.pending_user = parts.iter().map(part_label).collect::<Vec<_>>().join(" → ");
@@ -869,14 +921,14 @@ impl App {
                 Ok(()) => {
                     state.busy = true;
                     state.stopping = false;
-                    self.omni_status(cx, "正在准备…");
+                    self.omni_status_with_tone(cx, "正在准备…", StatusTone::Warning);
                     self.omni_transcript(cx);
                 }
                 Err(error) => {
                     state.playing = false;
                     state.submitted = None;
                     state.pending_user.clear();
-                    self.omni_status(cx, &error.to_string());
+                    self.omni_status_with_tone(cx, &error.to_string(), StatusTone::Error);
                 }
             }
         }

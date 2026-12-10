@@ -1,4 +1,8 @@
 use crate::ActionButtonState;
+use crate::ui_feedback::{
+    StatusTone, format_external_error, resolve_primary_cta_owner, sanitize_raw_io_error,
+    set_status_label, tone_for_engine_update,
+};
 use crate::{
     App, model_location,
     speech_enhancer::{SpeechEnhancementAvailability, resolve_tts_enhancement_availability},
@@ -74,11 +78,9 @@ fn classify_external_error_origin(
     None
 }
 
+#[cfg(test)]
 fn external_error_banner_text(origin: ExternalErrorOrigin, error: &str) -> String {
-    format!(
-        "{}外部请求失败（不会静默回退本地）：{error}",
-        origin.slot().display_name()
-    )
+    format_external_error(origin.slot().display_name(), error).card_detail
 }
 
 pub struct State {
@@ -104,7 +106,7 @@ pub struct State {
     design: bool,
     reusable: bool,
     candidate: u64,
-    controls: Option<[bool; 12]>,
+    controls: Option<[bool; 13]>,
     session: omni_breeze_tts::enhancement::Session,
     enhancement_settings: Option<PathBuf>,
     qwen_text_encoder_ready: bool,
@@ -207,7 +209,7 @@ impl App {
     }
     pub fn on_local_speech_enhance_progress(&mut self, cx: &mut Cx, message: &str) {
         if self.tts.as_ref().is_some_and(|t| t.is_local_enhancing()) {
-            self.tts_status(cx, message);
+            self.tts_status_with_tone(cx, message, StatusTone::Warning);
         }
     }
     pub fn on_local_speech_enhanced(
@@ -230,7 +232,7 @@ impl App {
         t.busy = false;
         t.stopping = false;
         t.controls = None;
-        self.tts_status(cx, message);
+        self.tts_status_with_tone(cx, message, StatusTone::Warning);
     }
     pub fn on_local_speech_enhance_error(&mut self, cx: &mut Cx, message: &str) {
         if self.tts.as_ref().is_some_and(|t| t.is_local_enhancing()) {
@@ -247,17 +249,26 @@ impl App {
             .set_visible(cx, false);
         if self.slot_is_external(CapabilitySlot::Tts) {
             self.ui.view(cx, ids!(tts_recovery)).set_visible(cx, false);
-            self.tts_status(
+            self.tts_status_with_tone(
                 cx,
                 &format!(
                     "已切至{} · 可直接合成并播放（Breeze 本地扩展已禁用）",
                     self.slot_badge(CapabilitySlot::Tts)
                 ),
+                StatusTone::Ready,
             );
         } else if self.tts.as_ref().is_some_and(|t| t.ready) {
-            self.tts_status(cx, "已切回本地模型 · Breeze-TTS-2 已就绪");
+            self.tts_status_with_tone(
+                cx,
+                "已切回本地模型 · Breeze-TTS-2 已就绪",
+                StatusTone::Ready,
+            );
         } else {
-            self.tts_status(cx, "已切回本地模型 · 点击「载入语音模型」使用 Breeze-TTS-2");
+            self.tts_status_with_tone(
+                cx,
+                "已切回本地模型 · 点击「载入语音模型」使用 Breeze-TTS-2",
+                StatusTone::Warning,
+            );
         }
     }
     pub fn activate_tts(&mut self, cx: &mut Cx) {
@@ -345,8 +356,8 @@ impl App {
             );
         }
     }
-    fn tts_status(&self, cx: &mut Cx, text: &str) {
-        self.ui.label(cx, ids!(tts_status)).set_text(cx, text);
+    fn tts_status_with_tone(&self, cx: &mut Cx, text: &str, tone: StatusTone) {
+        set_status_label(&self.ui, cx, ids!(tts_status), text, tone);
     }
     fn load_tts(&mut self, cx: &mut Cx) {
         if self.runtime.busy() {
@@ -377,7 +388,7 @@ impl App {
         self.ui.view(cx, ids!(tts_recovery)).set_visible(cx, false);
         self.ui.view(cx, ids!(tts_progress)).set_visible(cx, true);
         self.tts_progress(cx, 0.0);
-        self.tts_status(cx, "正在加载 Breeze-TTS-2…");
+        self.tts_status_with_tone(cx, "正在加载 Breeze-TTS-2…", StatusTone::Warning);
         if let Err(error) = result {
             self.tts_error(cx, &error.to_string(), true);
         }
@@ -432,27 +443,30 @@ impl App {
         t.controls = None;
         self.ui.view(cx, ids!(tts_progress)).set_visible(cx, false);
         if let Some(origin) = origin {
+            let clean = sanitize_raw_io_error(error, "请检查外部提供方配置");
+            let presented = format_external_error(origin.slot().display_name(), &clean);
             t.external_error_origin = Some(origin);
             self.ui.view(cx, ids!(tts_recovery)).set_visible(cx, false);
             self.ui
                 .label(cx, ids!(tts_ext_error_info))
-                .set_text(cx, &external_error_banner_text(origin, error));
+                .set_text(cx, &presented.card_detail);
             self.ui
                 .button(cx, ids!(tts_ext_retry))
                 .set_text(cx, origin.retry_button_label());
             self.ui
                 .view(cx, ids!(tts_external_error))
                 .set_visible(cx, true);
-            self.tts_status(cx, &format!("错误：{error}"));
+            self.tts_status_with_tone(cx, &presented.status_line, StatusTone::Error);
             return;
         }
+        let clean = sanitize_raw_io_error(error, "请检查模型目录或参考音频文件");
         self.ui
             .view(cx, ids!(tts_recovery))
             .set_visible(cx, !t.ready);
         let not_ready = !t.ready;
-        self.tts_status(cx, &format!("错误：{error}"));
+        self.tts_status_with_tone(cx, &format!("错误：{clean}"), StatusTone::Error);
         if not_ready {
-            self.notify_panel_load_error(cx, omni_hub::catalog::CheckpointId::BreezeTts2, error);
+            self.notify_panel_load_error(cx, omni_hub::catalog::CheckpointId::BreezeTts2, &clean);
         }
     }
     pub fn refresh_tts_controls(&mut self, cx: &mut Cx) {
@@ -460,6 +474,10 @@ impl App {
         let dialog_busy = self.runtime.dialog_busy();
         let tts_external = self.slot_is_external(CapabilitySlot::Tts);
         let enhance_external = self.slot_is_external(CapabilitySlot::PromptEnhancement);
+        let recovery_visible =
+            self.checkpoint_recovery_visible(omni_hub::catalog::CheckpointId::BreezeTts2);
+        let cta_enabled =
+            resolve_primary_cta_owner(tts_external, recovery_visible).work_action_enabled();
         let Some(t) = self.tts.as_mut() else {
             return;
         };
@@ -476,6 +494,7 @@ impl App {
             tts_external,
             enhance_external,
             t.qwen_text_encoder_ready,
+            recovery_visible,
         ];
         if t.controls == Some(state) {
             return;
@@ -499,6 +518,12 @@ impl App {
                 "合成并播放"
             } else if t.loading {
                 "正在载入…"
+            } else if !cta_enabled {
+                if t.design {
+                    "生成并试听"
+                } else {
+                    "合成并播放"
+                }
             } else if !t.ready {
                 "载入语音模型"
             } else if t.design {
@@ -509,7 +534,7 @@ impl App {
         );
         self.ui
             .button(cx, ids!(tts_synthesize))
-            .set_action_enabled(cx, idle && (tts_external || !t.loading));
+            .set_action_enabled(cx, idle && (tts_external || (!t.loading && cta_enabled)));
         self.ui.button(cx, ids!(tts_stop)).set_visible(cx, t.busy);
         self.ui.button(cx, ids!(tts_stop)).set_action_enabled(
             cx,
@@ -591,7 +616,12 @@ impl App {
                 t.exporting = None;
                 t.saving = false;
                 t.controls = None;
-                self.tts_status(cx, &result.unwrap_or_else(|e| format!("保存失败：{e}")));
+                match result {
+                    Ok(msg) => self.tts_status_with_tone(cx, &msg, StatusTone::Ready),
+                    Err(e) => {
+                        self.tts_status_with_tone(cx, &format!("保存失败：{e}"), StatusTone::Error)
+                    }
+                }
             }
         }
         let updates: Vec<_> = self
@@ -618,11 +648,11 @@ impl App {
                 }
                 "replaying" => {
                     t.playing = true;
-                    self.tts_status(cx, &update.message);
+                    self.tts_status_with_tone(cx, &update.message, StatusTone::Warning);
                 }
                 "loading" => {
                     self.tts_progress(cx, update.progress);
-                    self.tts_status(cx, &update.message);
+                    self.tts_status_with_tone(cx, &update.message, StatusTone::Warning);
                 }
                 "ready" => {
                     t.ready = true;
@@ -658,7 +688,11 @@ impl App {
                     self.ui.view(cx, ids!(tts_recovery)).set_visible(cx, false);
                     self.clear_panel_load_error(cx, omni_hub::catalog::CheckpointId::BreezeTts2);
                     if let Some((pair, reference, design, speech_seed)) = pending_synth {
-                        self.tts_status(cx, "Breeze-TTS-2 已重载，正在合成增强后的朗读…");
+                        self.tts_status_with_tone(
+                            cx,
+                            "Breeze-TTS-2 已重载，正在合成增强后的朗读…",
+                            StatusTone::Warning,
+                        );
                         self.submit_pair(
                             cx,
                             pair.speech_text,
@@ -668,9 +702,13 @@ impl App {
                             design,
                         );
                     } else {
-                        self.tts_status(cx, &update.message);
+                        self.tts_status_with_tone(cx, &update.message, StatusTone::Ready);
                         if let Err(error) = result {
-                            self.tts_status(cx, &format!("模型已就绪 · 目录未保存：{error}"));
+                            self.tts_status_with_tone(
+                                cx,
+                                &format!("模型已就绪 · 目录未保存：{error}"),
+                                StatusTone::Warning,
+                            );
                         }
                     }
                 }
@@ -681,7 +719,7 @@ impl App {
                     t.busy = false;
                     t.loading = false;
                     t.needs_directory = false;
-                    self.tts_status(cx, &update.message);
+                    self.tts_status_with_tone(cx, &update.message, StatusTone::Error);
                     self.notify_panel_missing(cx, omni_hub::catalog::CheckpointId::BreezeTts2);
                 }
                 "audio" | "draining" | "done" => {
@@ -704,7 +742,18 @@ impl App {
                         }
                     }
                     if !t.stopping {
-                        self.tts_status(cx, &update.message);
+                        let tone = if update.kind == "done" {
+                            if update.message.starts_with("已停止")
+                                || update.message.contains("上限")
+                            {
+                                StatusTone::Warning
+                            } else {
+                                StatusTone::Ready
+                            }
+                        } else {
+                            StatusTone::Warning
+                        };
+                        self.tts_status_with_tone(cx, &update.message, tone);
                     }
                     if let Some(playback) = &update.playback {
                         let first = playback
@@ -739,7 +788,13 @@ impl App {
                     t.busy = false;
                     t.stopping = false;
                     t.controls = None;
-                    self.tts_status(cx, &update.message);
+                    let tone = if update.kind == "replayed" && !update.message.contains("已停止")
+                    {
+                        StatusTone::Ready
+                    } else {
+                        StatusTone::Warning
+                    };
+                    self.tts_status_with_tone(cx, &update.message, tone);
                 }
                 "voice_ready" => {
                     t.busy = false;
@@ -763,7 +818,7 @@ impl App {
                         .text_input(cx, ids!(tts_instruction))
                         .set_text(cx, "");
                     self.set_tts_design_mode(cx, false);
-                    self.tts_status(cx, &update.message);
+                    self.tts_status_with_tone(cx, &update.message, StatusTone::Ready);
                 }
                 "load_cancelled" | "cancelled" => {
                     if let Some(t) = self.tts.as_mut() {
@@ -778,7 +833,7 @@ impl App {
                         t.controls = None;
                     }
                     self.ui.view(cx, ids!(tts_progress)).set_visible(cx, false);
-                    self.tts_status(cx, &update.message);
+                    self.tts_status_with_tone(cx, &update.message, StatusTone::Warning);
                 }
                 "error" | "fatal" => {
                     self.tts_error(cx, &update.message, update.kind == "fatal");
@@ -796,10 +851,14 @@ impl App {
                         t.busy = false;
                         t.stopping = false;
                         t.pending = Pending::Idle;
-                        self.tts_status(cx, &update.message);
+                        self.tts_status_with_tone(cx, &update.message, StatusTone::Warning);
                     }
                 }
-                _ => self.tts_status(cx, &update.message),
+                _ => self.tts_status_with_tone(
+                    cx,
+                    &update.message,
+                    tone_for_engine_update(update.kind),
+                ),
             }
         }
     }
@@ -835,7 +894,11 @@ impl App {
                     t.picking = false;
                     t.busy = false;
                     t.loading = false;
-                    self.tts_status(cx, "尚未选择模型 · 选择目录后自动加载");
+                    self.tts_status_with_tone(
+                        cx,
+                        "尚未选择模型 · 选择目录后自动加载",
+                        StatusTone::Warning,
+                    );
                 }
                 Some(FileDialogAction::SaveFileSelected { path, .. })
                     if t.saving && t.dialog.is_some() =>
@@ -868,14 +931,18 @@ impl App {
                         self.ui
                             .label(cx, ids!(tts_reference_name))
                             .set_text(cx, &path.file_name().unwrap_or_default().to_string_lossy());
-                        self.tts_status(cx, "已选择参考音频 · 请填写音频中实际说出的文字");
+                        self.tts_status_with_tone(
+                            cx,
+                            "已选择参考音频 · 请填写音频中实际说出的文字",
+                            StatusTone::Ready,
+                        );
                     }
                 }
                 Some(FileDialogAction::FileCancelled { .. }) if t.picking_reference => {
                     t.dialog.take();
                     t.picking_reference = false;
                     t.busy = false;
-                    self.tts_status(cx, "已取消选择参考音频");
+                    self.tts_status_with_tone(cx, "已取消选择参考音频", StatusTone::Warning);
                 }
                 _ => {}
             }
@@ -892,10 +959,10 @@ impl App {
             t.stopping = true;
             if t.is_local_enhancing() {
                 self.runtime.stop();
-                self.tts_status(cx, "正在停止本地提示词增强…");
+                self.tts_status_with_tone(cx, "正在停止本地提示词增强…", StatusTone::Warning);
             } else {
                 t.engine.cancel();
-                self.tts_status(cx, "正在停止合成 · 扬声器已静音");
+                self.tts_status_with_tone(cx, "正在停止合成 · 扬声器已静音", StatusTone::Warning);
             }
             return;
         }
@@ -968,7 +1035,7 @@ impl App {
         {
             let text = self.ui.text_input(cx, ids!(tts_text)).text();
             if text.trim().is_empty() {
-                self.tts_status(cx, "请输入要合成的文本");
+                self.tts_status_with_tone(cx, "请输入要合成的文本", StatusTone::Error);
                 return;
             }
             let target = match self.resolve_slot_external(CapabilitySlot::Tts) {
@@ -995,7 +1062,11 @@ impl App {
             let result = t
                 .engine
                 .submit(Command::SynthesizeExternal { text, target });
-            self.tts_status(cx, &format!("正在请求 {badge} 合成语音…"));
+            self.tts_status_with_tone(
+                cx,
+                &format!("正在请求 {badge} 合成语音…"),
+                StatusTone::Warning,
+            );
             if let Err(error) = result {
                 self.tts_error(cx, &error.to_string(), false);
             }
@@ -1008,7 +1079,11 @@ impl App {
         if self.ui.button(cx, ids!(tts_design_mode)).clicked(actions) {
             self.reveal_tts_details(cx);
             self.set_tts_design_mode(cx, true);
-            self.tts_status(cx, "描述想要的声音，生成试听后可换个候选或直接选用");
+            self.tts_status_with_tone(
+                cx,
+                "描述想要的声音，生成试听后可换个候选或直接选用",
+                StatusTone::Warning,
+            );
             return;
         }
         if self.ui.button(cx, ids!(tts_speech_mode)).clicked(actions) {
@@ -1086,7 +1161,7 @@ impl App {
             self.ui
                 .label(cx, ids!(tts_reference_name))
                 .set_text(cx, "可选 · 建议 3–10 秒清晰人声");
-            self.tts_status(cx, "已清除参考声音");
+            self.tts_status_with_tone(cx, "已清除参考声音", StatusTone::Warning);
             return;
         }
         if self.ui.button(cx, ids!(tts_choose)).clicked(actions) {
@@ -1105,12 +1180,17 @@ impl App {
                 t.pending = Pending::Idle;
             }
             self.remember_enhancement();
-            self.tts_status(
+            self.tts_status_with_tone(
                 cx,
                 if enabled {
                     "提示词增强已打开。合成前会先改写朗读文字和声音描述"
                 } else {
                     "提示词增强已关闭"
+                },
+                if enabled {
+                    StatusTone::Ready
+                } else {
+                    StatusTone::Warning
                 },
             );
             return;
@@ -1125,24 +1205,29 @@ impl App {
         {
             let text = self.ui.text_input(cx, ids!(tts_text)).text();
             if text.trim().is_empty() {
-                self.tts_status(cx, "请输入要合成的文本");
+                self.tts_status_with_tone(cx, "请输入要合成的文本", StatusTone::Error);
                 return;
             }
             let instruction = self.ui.text_input(cx, ids!(tts_instruction)).text();
             if t.design && instruction.trim().is_empty() {
-                self.tts_status(cx, "请描述想要的声音，或选择一个描述示例");
+                self.tts_status_with_tone(
+                    cx,
+                    "请描述想要的声音，或选择一个描述示例",
+                    StatusTone::Error,
+                );
                 return;
             }
             let reference_text = self.ui.text_input(cx, ids!(tts_reference_text)).text();
             let has_reference = t.reference.is_some();
             if !t.design && has_reference == reference_text.trim().is_empty() {
-                self.tts_status(
+                self.tts_status_with_tone(
                     cx,
                     if has_reference {
                         "请填写参考音频中实际说出的文字"
                     } else {
                         "参考文字需要配套参考 WAV，请选择音频或清空参考文字"
                     },
+                    StatusTone::Error,
                 );
                 return;
             }
@@ -1219,9 +1304,10 @@ impl App {
                             seed: enhance_seed,
                             target,
                         });
-                        self.tts_status(
+                        self.tts_status_with_tone(
                             cx,
                             &format!("正在用 {enhance_badge} 增强朗读文字和声音描述"),
+                            StatusTone::Warning,
                         );
                         if let Err(error) = result {
                             self.tts_error(cx, &error.to_string(), false);
@@ -1249,9 +1335,10 @@ impl App {
                             prompt,
                             enhance_seed,
                         );
-                        self.tts_status(
+                        self.tts_status_with_tone(
                             cx,
                             "正在用本地 Qwen-Image/text_encoder 增强朗读文字和声音描述…",
+                            StatusTone::Warning,
                         );
                         if let Err(error) = result {
                             self.tts_error(cx, &error, false);
@@ -1274,7 +1361,11 @@ impl App {
                     reference,
                     design,
                 });
-                self.tts_status(cx, "正在生成首段音频 · 自动缓冲，优先保持播放连贯");
+                self.tts_status_with_tone(
+                    cx,
+                    "正在生成首段音频 · 自动缓冲，优先保持播放连贯",
+                    StatusTone::Warning,
+                );
                 if let Err(error) = result {
                     self.tts_error(cx, &error.to_string(), false);
                 }
@@ -1332,7 +1423,7 @@ impl App {
         };
         let (pair, reference, design, seed, breeze_ready) = step;
         if breeze_ready {
-            self.tts_status(cx, "提示词增强完成，开始合成");
+            self.tts_status_with_tone(cx, "提示词增强完成，开始合成", StatusTone::Warning);
             self.submit_pair(
                 cx,
                 pair.speech_text,
@@ -1360,7 +1451,11 @@ impl App {
             };
             self.ui.view(cx, ids!(tts_progress)).set_visible(cx, true);
             self.tts_progress(cx, 0.0);
-            self.tts_status(cx, "提示词增强完成 · 正在重新载入 Breeze-TTS-2…");
+            self.tts_status_with_tone(
+                cx,
+                "提示词增强完成 · 正在重新载入 Breeze-TTS-2…",
+                StatusTone::Warning,
+            );
             if let Err(error) = result {
                 self.tts_error(cx, &error.to_string(), true);
             }

@@ -100,7 +100,17 @@ impl Adapter for Worker {
     }
     fn load(&mut self, path: &Path, context: &Context<Update>) -> Result<Update> {
         context.loading(0.0, "正在载入 LFM3-Omni-2B…");
-        let model = OmniModel::load(path, gpu::default_precision(), &gpu::gpu_device())?;
+        let model =
+            OmniModel::load(path, gpu::default_precision(), &gpu::gpu_device()).map_err(|err| {
+                match err {
+                    Error::Interrupted => Error::Interrupted,
+                    other => Error::Config(crate::ui_feedback::format_checkpoint_io_error(
+                        omni_hub::catalog::CheckpointId::Lfm3Omni2b,
+                        path,
+                        &other.to_string(),
+                    )),
+                }
+            })?;
         self.conversation = Some(Conversation::new(&model));
         self.model = Some(model);
         Ok(Update::status("ready", "LFM3-Omni-2B 已就绪"))
@@ -500,11 +510,23 @@ fn read_part(part: Part) -> Result<InputPart> {
     match part {
         Part::Text(text) => Ok(InputPart::Text(text)),
         Part::File(path) => {
-            let metadata = std::fs::metadata(&path)?;
+            let metadata = std::fs::metadata(&path).map_err(|e| {
+                Error::Audio(crate::ui_feedback::format_file_io_error(
+                    "媒体文件",
+                    &path,
+                    &e.to_string(),
+                ))
+            })?;
             if metadata.len() > 64 * 1024 * 1024 {
                 return Err(Error::Audio("媒体文件超过 64 MB".into()));
             }
-            let bytes = std::fs::read(&path)?;
+            let bytes = std::fs::read(&path).map_err(|e| {
+                Error::Audio(crate::ui_feedback::format_file_io_error(
+                    "媒体文件",
+                    &path,
+                    &e.to_string(),
+                ))
+            })?;
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -520,5 +542,28 @@ fn read_part(part: Part) -> Result<InputPart> {
                 ))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_media_part_reports_chinese_diagnostic_without_raw_os_error() {
+        let missing = PathBuf::from("/tmp/omni-rs-definitely-missing-media-107.png");
+        let err = match read_part(Part::File(missing)) {
+            Ok(_) => panic!("expected missing media file to fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("找不到媒体文件"), "got: {err}");
+        assert!(
+            err.contains("omni-rs-definitely-missing-media-107.png"),
+            "got: {err}"
+        );
+        assert!(
+            !err.contains("os error 2") && !err.contains("No such file"),
+            "raw OS error leaked: {err}"
+        );
     }
 }
