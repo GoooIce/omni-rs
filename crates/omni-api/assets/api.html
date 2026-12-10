@@ -1,82 +1,1219 @@
-<!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>知音 · 本地推理</title>
-<style>
-:root{color-scheme:dark;font-family:system-ui,sans-serif;color:#edf5f1;background:#101d19}*{box-sizing:border-box}body{max-width:980px;margin:40px auto;padding:0 20px}h1{font-size:30px;margin-bottom:8px}p,small{color:#a1b8ae}section{background:#182724;padding:24px;border-radius:12px;margin:20px 0}h2{font-size:19px;margin-top:0}label{display:block;margin:14px 0 7px}textarea,input,select{font:inherit;background:#10221b;color:inherit;border:1px solid #3b554a;border-radius:6px;padding:10px}textarea{width:100%;min-height:100px;resize:vertical}button,a.download{font:inherit;background:#78d9bb;color:#10231b;border:0;border-radius:6px;padding:10px 16px;cursor:pointer;text-decoration:none}button:disabled{opacity:.4;cursor:default}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0}.row input{max-width:190px}.secondary{background:#29463a;color:#d7efe5}.task-status{position:sticky;top:12px;z-index:2;background:#182724;border:1px solid #3b554a;padding:12px;border-radius:8px}#status{white-space:pre-wrap;overflow-wrap:anywhere;flex:1;min-width:180px}output{display:block;white-space:pre-wrap;line-height:1.6;background:#112019;border-radius:6px;padding:14px;min-height:54px}audio{width:100%;margin-top:12px}img{max-width:100%;border-radius:8px}details{margin-top:16px}code{overflow-wrap:anywhere}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #bbeedf;outline-offset:2px}
-</style>
-<h1>知音 / 本地创作</h1><p>语音、翻译、图像与音乐创作 · 在本机运行</p>
-<div class="row task-status"><span id="status" role="status" aria-live="polite">就绪 · 首次使用会载入模型</span><button id="cancel" class="secondary" disabled>停止当前任务</button></div>
-<section><h2>语音转写</h2><label for="wav">选择 WAV 音频</label><input id="wav" type="file" accept="audio/wav,.wav"><div class="row"><button id="asr">开始转写</button><label for="asr-language">翻译为</label><input id="asr-language" value="English" aria-label="转写译文目标语言"><button id="asr-translate" class="secondary">翻译</button></div><output id="transcript" aria-label="转写结果"></output><label>译文</label><output id="asr-translation"></output></section>
-<section><h2>语音合成</h2><label for="tts-text">要朗读的文字</label><textarea id="tts-text" placeholder="输入中文或英文"></textarea><div class="row"><label for="tts-language">翻译为</label><input id="tts-language" value="English" aria-label="朗读译文目标语言"><button id="tts-translate" class="secondary">翻译</button><button id="tts-use" class="secondary">用译文朗读</button></div><output id="tts-translation"></output><label for="instruction">声音描述（可选）</label><input id="instruction" placeholder="例如：温柔、清晰的女声"><div class="row"><button id="speak">生成语音</button><a id="audio-download" class="download" hidden download="speech.wav">保存 WAV</a></div><audio id="audio" controls hidden></audio><small>翻译支持多种语言；Breeze-TTS-2 当前支持中文和英文。</small></section>
-<section><h2>文本翻译</h2><label for="translation-text">原文</label><textarea id="translation-text" placeholder="输入要翻译的文字"></textarea><div class="row"><label for="target-language">目标语言</label><input id="target-language" value="Chinese"><button id="translate">翻译</button></div><output id="translation"></output><small>Hy-MT2-7B · 可填写 English、Chinese、Japanese 等完整语言名称</small></section>
-<section><h2>图像生成</h2><label for="prompt">画面描述</label><textarea id="prompt" placeholder="描述画面内容"></textarea><div class="row"><label for="size">尺寸</label><select id="size"><option>256</option><option selected>512</option><option>1024</option><option>2048</option></select><button id="image">生成图片</button><a id="image-download" class="download" hidden download="image.png">保存 PNG</a></div><img id="generated-image" alt="生成的图片" hidden></section>
-<section aria-labelledby="music-title"><h2 id="music-title">音乐理解 → 乐谱 → 歌曲</h2>
-<p>上传录音，用 MERT2 提取音乐特征、SheetSage2 转谱，编辑旋律后交给 YuE2 演绎。也可以直接输入风格与歌词创作。</p>
-<label for="music-source">1 · 参考音乐（WAV，转谱最长 5 分钟）</label><input id="music-source" type="file" accept="audio/wav,.wav">
-<div class="row"><button id="music-analyze" class="secondary">分析音乐 · MERT2</button><button id="music-transcribe">音频转谱 · SheetSage2</button><label for="music-harmony">乐谱内容</label><select id="music-harmony"><option value="melody">旋律 · 允许重新编配</option><option value="full">旋律与和弦</option></select></div>
-<output id="music-analysis" aria-label="音乐分析结果"></output><div class="row"><a id="music-analysis-download" class="download" hidden download="analysis.json">保存音乐特征 JSON</a></div><small>MERT2 输出可用于相似度检索的特征向量。转谱会使用同一录音和 SheetSage2 专用的编码器适配器。</small>
-<label for="music-score">2 · 查看和编辑 ABC 乐谱</label><textarea id="music-score" spellcheck="false" placeholder="转谱后在这里检查旋律、拍号和段落，也可以粘贴已有的 YuE2 双声部 ABC 乐谱。" style="min-height:180px;font-family:monospace"></textarea>
-<output id="music-score-status" aria-label="转谱状态"></output><div class="row"><label><input id="music-use-score" type="checkbox"> 用此乐谱生成歌曲</label><a id="music-abc-download" class="download" hidden download="score.abc">保存 ABC</a><a id="music-midi-download" class="download" hidden download="score.mid">保存 MIDI</a><a id="music-score-download" class="download" hidden download="score.json">音乐事件 JSON</a></div>
-<label for="music-style">3 · 歌曲风格</label><textarea id="music-style" placeholder="例如：Mandarin acoustic pop, warm female vocal, piano and acoustic guitar, hopeful, 90 BPM" style="min-height:72px"></textarea>
-<label for="music-lyrics">歌词（可用 [Verse]、[Chorus] 标明段落）</label><textarea id="music-lyrics" placeholder="[Verse]&#10;把想唱的话写在这里&#10;&#10;[Chorus]&#10;让旋律把它带向远方"></textarea>
-<div class="row"><label for="music-seconds">时长上限</label><select id="music-seconds"><option value="375">15 秒</option><option value="750">30 秒</option><option value="1500" selected>60 秒</option><option value="3000">2 分钟</option><option value="9000">6 分钟</option></select><label for="music-seed">随机种子</label><input id="music-seed" type="number" min="0" max="9007199254740991" value="831001"><button id="music-generate">生成歌曲 · YuE2</button></div>
-<audio id="music-audio" controls hidden></audio><div class="row"><a id="music-audio-download" class="download" hidden download="song.wav">保存歌曲 WAV</a><a id="music-result-download" class="download" hidden download="song.json">生成记录</a></div>
-<small>输出为 48 kHz 双声道。转谱结果可能需要修正；未勾选乐谱时，YuE2 会根据歌词和风格先创作乐谱。达到时长上限的音频会标记为截断。</small></section>
-<details><summary>HTTP 接口</summary><p>请求返回任务编号。查询 <code>GET /v1/jobs/{id}</code> 获取进度和结果，<code>DELETE /v1/jobs/{id}</code> 停止任务。</p><p><code>POST /v1/translations</code> · <code>POST /v1/audio/transcriptions</code> · <code>POST /v1/audio/speech</code> · <code>POST /v1/images/generations</code></p><p><code>POST /v1/music/analyses</code> · <code>POST /v1/music/scores</code> · <code>POST /v1/music/generations</code></p></details>
-<script type="module">
-const $=id=>document.getElementById(id);
-let active=null,busy=false;
-const status=text=>{$('status').textContent=text};
-const stages={load_mert:'加载音乐编码器',mert:'分析音乐',load_sheetsage:'加载转谱模型',score_tokens:'生成音乐事件',load_yue:'加载歌曲模型',score_plan:'创作乐谱',music_tokens:'生成歌曲',music_acoustics:'合成音乐',load_music_vae:'加载音频解码器',music_decode:'解码双声道音频'};
-function controls(){document.querySelectorAll('button').forEach(b=>b.disabled=busy);$('cancel').disabled=!active}
-async function request(url,options={}){const r=await fetch(url,options);if(!r.ok){let message=await r.text();try{message=JSON.parse(message).error||message}catch{}throw new Error(message)}return r.status===202&&options.method==='DELETE'?null:r.json()}
-async function run(path,body,target,raw=false){
- if(busy)return;
- busy=true;controls();status('正在提交任务…');
- try{
-  let job=await request(path,{method:'POST',headers:{'content-type':raw?'audio/wav':'application/json'},body:raw?body:JSON.stringify(body)});
-  active=job.id;controls();
-  while(job.status==='queued'||job.status==='running'){
-   const progress=job.progress||{};
-   status(job.status==='queued'?'等待推理…':progress.message||`${stages[progress.stage]||progress.stage||'推理中'}${progress.current?` ${progress.current}/${progress.total}`:''}`);
-   if(target&&typeof progress.text==='string')$(target).textContent=progress.text;
-   await new Promise(resolve=>setTimeout(resolve,150));
-   job=await request(`/v1/jobs/${encodeURIComponent(active)}`);
-  }
-  if(job.status==='error')throw new Error(job.error||'推理失败');
-  const result=job.result||{};
-  if(target&&typeof result.text==='string')$(target).textContent=result.text;
-  status(job.status==='cancelled'?'已停止':result.score_truncated?'乐谱达到输出上限，结果未完整结束':result.finish_reason==='length'||result.reached_limit||result.truncated?'已达输出上限，结果未完整结束':`完成${result.cached_tokens?` · 复用 ${result.cached_tokens} 个前缀 token`:''}`);
-  return result;
- }catch(error){status(error.message);return null}
- finally{busy=false;active=null;controls()}
-}
-async function translate(source,language,target){
- if(!source.trim()){status('请输入或先转写要翻译的文字');return}
- return run('/v1/translations',{text:source,target_language:$(language).value},target);
-}
-$('cancel').onclick=async()=>{if(active){try{await request(`/v1/jobs/${encodeURIComponent(active)}`,{method:'DELETE'});status('正在停止…')}catch(e){status(e.message)}}};
-$('asr').onclick=async()=>{const file=$('wav').files[0];if(!file){status('请选择 WAV 音频');return}await run('/v1/audio/transcriptions',file,'transcript',true)};
-$('asr-translate').onclick=()=>translate($('transcript').textContent,'asr-language','asr-translation');
-$('tts-translate').onclick=()=>translate($('tts-text').value,'tts-language','tts-translation');
-$('tts-use').onclick=()=>{const text=$('tts-translation').textContent;if(text)$('tts-text').value=text};
-$('translate').onclick=()=>translate($('translation-text').value,'target-language','translation');
-$('speak').onclick=async()=>{if(!$('tts-text').value.trim()){status('请输入要朗读的文字');return}const result=await run('/v1/audio/speech',{text:$('tts-text').value,instruction:$('instruction').value});if(result?.audio_url){$('audio').src=result.audio_url;$('audio').hidden=false;$('audio-download').href=result.audio_url;$('audio-download').hidden=false}};
-$('image').onclick=async()=>{const result=await run('/v1/images/generations',{prompt:$('prompt').value,width:Number($('size').value),height:Number($('size').value)});if(result?.image_url){$('generated-image').src=result.image_url;$('generated-image').hidden=false;$('image-download').href=result.image_url;$('image-download').hidden=false}};
-function download(id,url){$(id).hidden=!url;if(url)$(id).href=url;else $(id).removeAttribute('href')}
-function musicSource(){const file=$('music-source').files[0];if(!file)status('请选择参考音乐 WAV');return file}
-$('music-source').onchange=()=>{$('music-use-score').checked=false;$('music-analysis').textContent='已更换录音，请重新分析或转谱。';$('music-score-status').textContent='当前编辑器和下载链接保留上次结果。'};
-$('music-harmony').onchange=()=>{$('music-use-score').checked=false;$('music-score-status').textContent='乐谱内容已切换，请重新转谱或编辑乐谱后勾选使用。'};
-$('music-analyze').onclick=async()=>{const file=musicSource();if(!file)return;const r=await run('/v1/music/analyses',file,null,true);if(r?.embedding){$('music-analysis').textContent=`${file.name} · MERT2 · ${r.audio_seconds.toFixed(2)} 秒 · ${r.frames} 帧 × ${r.dimensions} 维\n已提取该录音的音乐特征。`;download('music-analysis-download',r.result_url)}};
-$('music-transcribe').onclick=async()=>{const file=musicSource();if(!file)return;const before=$('music-score').value;const melody=$('music-harmony').value==='melody';const r=await run(`/v1/music/scores?melody_only=${melody}`,file,null,true);if(!r?.events)return;
- const current=$('music-score').value===before&&$('music-source').files[0]===file&&($('music-harmony').value==='melody')===melody;
- if(current){$('music-score').value=r.abc||'';$('music-use-score').checked=!!r.abc}
- $('music-score-status').textContent=[`${file.name} · ${r.events.length} 个音乐事件`,r.abc?(current?'乐谱已就绪，请检查后生成歌曲。':'输入已改变，本次乐谱保存在下方下载链接。'):`ABC 转换未完成：${r.abc_error||'缺少有效节拍或调性'}。音乐事件与 MIDI 仍可下载。`,...(r.warnings||[])].join('\n');
- download('music-abc-download',r.abc_url);download('music-midi-download',r.midi_url);download('music-score-download',r.result_url);
-};
-$('music-generate').onclick=async()=>{const style=$('music-style').value,lyrics=$('music-lyrics').value,abc=$('music-score').value,use=$('music-use-score').checked,seed=Number($('music-seed').value);if(!style.trim()){status('请描述歌曲风格');return}if(use&&!abc.trim()){status('请先转谱或填写 ABC 乐谱');return}if(!Number.isSafeInteger(seed)||seed<0){status('随机种子应为非负安全整数');return}
- const r=await run('/v1/music/generations',{style,lyrics,seed,cot:use?$('music-harmony').value:'full',abc:use?abc:null,semantic_sampling:{max_tokens:Number($('music-seconds').value)}});
- if(r?.audio_url){$('music-audio').src=r.audio_url;$('music-audio').hidden=false;download('music-audio-download',r.audio_url);download('music-result-download',r.result_url);if(!use&&r.abc&&$('music-score').value===abc){$('music-score').value=r.abc;$('music-harmony').value='full';$('music-use-score').checked=false;$('music-score-status').textContent=r.score_truncated?'乐谱创作达到上限，请补全后再勾选复用。':'YuE2 创作的乐谱，可编辑后勾选复用。';download('music-abc-download',r.abc_url);download('music-midi-download',null);download('music-score-download',null)}}
-};
-controls();
-</script></html>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>omni-api 状态与接口速查 | omni-rs</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-light: #f6f8f7;
+      --bg-dark: #0f1916;
+      --surface-light: #ffffff;
+      --surface-dark: #16231f;
+      --surface-alt-light: #edf2ef;
+      --surface-alt-dark: #1d2e29;
+      --text-light: #111c17;
+      --text-dark: #edf5f1;
+      --muted-light: #42544b;
+      --muted-dark: #a8bfb5;
+      --border-light: #76887f;
+      --border-dark: #6b857a;
+      --border-subtle-light: #ccd7d1;
+      --border-subtle-dark: #2c4139;
+      --accent-light: #0d664b;
+      --accent-dark: #74d9b8;
+      --accent-text-light: #ffffff;
+      --accent-text-dark: #0c1f18;
+      --ok-bg-light: #e2f5ec;
+      --ok-bg-dark: #113529;
+      --ok-text-light: #0a583f;
+      --ok-text-dark: #8ce5c6;
+      --ok-border-light: #0d664b;
+      --ok-border-dark: #5bc7a3;
+      --warn-bg-light: #fef1dc;
+      --warn-bg-dark: #38250a;
+      --warn-text-light: #7c4200;
+      --warn-text-dark: #f7ca74;
+      --warn-border-light: #9a5500;
+      --warn-border-dark: #d99b38;
+      --err-bg-light: #fde8e8;
+      --err-bg-dark: #3d1619;
+      --err-text-light: #8f1d1d;
+      --err-text-dark: #ffb4b4;
+      --err-border-light: #a62626;
+      --err-border-dark: #e67575;
+      --code-bg-light: #eef3f0;
+      --code-bg-dark: #0c1512;
+      --code-text-light: #13221c;
+      --code-text-dark: #e4f1eb;
+      --focus-light: #0a583f;
+      --focus-dark: #9ef0d5;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --border-subtle: var(--border-subtle-light);
+      --accent: var(--accent-light);
+      --accent-text: var(--accent-text-light);
+      --ok-bg: var(--ok-bg-light);
+      --ok-text: var(--ok-text-light);
+      --ok-border: var(--ok-border-light);
+      --warn-bg: var(--warn-bg-light);
+      --warn-text: var(--warn-text-light);
+      --warn-border: var(--warn-border-light);
+      --err-bg: var(--err-bg-light);
+      --err-text: var(--err-text-light);
+      --err-border: var(--err-border-light);
+      --code-bg: var(--code-bg-light);
+      --code-text: var(--code-text-light);
+      --focus: var(--focus-light);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --border-subtle: var(--border-subtle-dark);
+        --accent: var(--accent-dark);
+        --accent-text: var(--accent-text-dark);
+        --ok-bg: var(--ok-bg-dark);
+        --ok-text: var(--ok-text-dark);
+        --ok-border: var(--ok-border-dark);
+        --warn-bg: var(--warn-bg-dark);
+        --warn-text: var(--warn-text-dark);
+        --warn-border: var(--warn-border-dark);
+        --err-bg: var(--err-bg-dark);
+        --err-text: var(--err-text-dark);
+        --err-border: var(--err-border-dark);
+        --code-bg: var(--code-bg-dark);
+        --code-text: var(--code-text-dark);
+        --focus: var(--focus-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
+        --ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
+        --ok-text: light-dark(var(--ok-text-light), var(--ok-text-dark));
+        --ok-border: light-dark(var(--ok-border-light), var(--ok-border-dark));
+        --warn-bg: light-dark(var(--warn-bg-light), var(--warn-bg-dark));
+        --warn-text: light-dark(var(--warn-text-light), var(--warn-text-dark));
+        --warn-border: light-dark(var(--warn-border-light), var(--warn-border-dark));
+        --err-bg: light-dark(var(--err-bg-light), var(--err-bg-dark));
+        --err-text: light-dark(var(--err-text-light), var(--err-text-dark));
+        --err-border: light-dark(var(--err-border-light), var(--err-border-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+        --code-text: light-dark(var(--code-text-light), var(--code-text-dark));
+        --focus: light-dark(var(--focus-light), var(--focus-dark));
+      }
+    }
+
+    @media (forced-colors: active) {
+      :root {
+        --bg: Canvas;
+        --surface: Canvas;
+        --surface-alt: Canvas;
+        --text: CanvasText;
+        --muted: GrayText;
+        --border: ButtonBorder;
+        --border-subtle: ButtonBorder;
+        --accent: Highlight;
+        --accent-text: HighlightText;
+        --ok-bg: Canvas;
+        --ok-text: CanvasText;
+        --ok-border: CanvasText;
+        --warn-bg: Canvas;
+        --warn-text: CanvasText;
+        --warn-border: CanvasText;
+        --err-bg: Canvas;
+        --err-text: CanvasText;
+        --err-border: CanvasText;
+        --code-bg: Canvas;
+        --code-text: CanvasText;
+        --focus: Highlight;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.6;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .page {
+      max-inline-size: 68rem;
+      margin-inline: auto;
+      padding: 1.5rem 1.25rem 3rem;
+    }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    .skip-link:focus {
+      position: fixed;
+      inset-block-start: 0.75rem;
+      inset-inline-start: 0.75rem;
+      z-index: 10;
+      padding: 0.5rem 0.875rem;
+      border-radius: 0.375rem;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    :where(a:any-link, button, [tabindex]):focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    header {
+      border-block-end: 1px solid var(--border-subtle);
+      padding-block-end: 1.25rem;
+      margin-block-end: 1.5rem;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+    }
+
+    h1 {
+      margin: 0 0 0.375rem;
+      font-size: clamp(1.5rem, 2.5vw, 2rem);
+      line-height: 1.25;
+    }
+
+    h2 {
+      margin: 0 0 0.75rem;
+      font-size: 1.25rem;
+      line-height: 1.3;
+    }
+
+    h3 {
+      margin: 1.25rem 0 0.5rem;
+      font-size: 1.05rem;
+      line-height: 1.35;
+    }
+
+    p {
+      margin: 0 0 0.75rem;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    nav ul {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      list-style: none;
+      margin: 0.75rem 0 0;
+      padding: 0;
+    }
+
+    nav a {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 2.25rem;
+      padding: 0.25rem 0.625rem;
+      border: 1px solid var(--border);
+      border-radius: 0.375rem;
+      color: var(--text);
+      text-decoration: none;
+      background: var(--surface);
+      font-size: 0.925rem;
+    }
+
+    nav a:hover {
+      background: var(--surface-alt);
+    }
+
+    button {
+      font: inherit;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.375rem;
+      min-block-size: 2.25rem;
+      min-inline-size: 2.25rem;
+      padding: 0.45rem 0.9rem;
+      border: 1px solid var(--accent);
+      border-radius: 0.375rem;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button.secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+      font-weight: 500;
+    }
+
+    button.secondary:hover {
+      background: var(--surface-alt);
+    }
+
+    button[aria-disabled="true"] {
+      opacity: 0.65;
+      cursor: progress;
+    }
+
+    @media (pointer: coarse) {
+      button, nav a {
+        min-block-size: 2.75rem;
+        min-inline-size: 2.75rem;
+      }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 0.75rem;
+      padding: 1.25rem;
+      margin-block-end: 1.5rem;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      margin-block-end: 0.75rem;
+    }
+
+    .section-head h2 {
+      margin: 0;
+    }
+
+    .status-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+      gap: 0.875rem;
+      margin-block: 0.75rem 0;
+    }
+
+    .metric {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-subtle);
+      border-radius: 0.5rem;
+      padding: 0.875rem 1rem;
+    }
+
+    .metric-label {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-block-end: 0.25rem;
+    }
+
+    .metric-value {
+      font-size: 1.05rem;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      font-size: 0.85rem;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .badge-ok {
+      background: var(--ok-bg);
+      color: var(--ok-text);
+      border-color: var(--ok-border);
+    }
+
+    .badge-warn {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border-color: var(--warn-border);
+    }
+
+    .badge-err {
+      background: var(--err-bg);
+      color: var(--err-text);
+      border-color: var(--err-border);
+    }
+
+    .alert {
+      border: 1px solid var(--err-border);
+      background: var(--err-bg);
+      color: var(--err-text);
+      border-radius: 0.5rem;
+      padding: 0.75rem 1rem;
+      margin-block: 0.75rem;
+    }
+
+    .alert[hidden] {
+      display: none;
+    }
+
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(40rem, 75vh);
+      container-type: inline-size;
+      border: 1px solid var(--border-subtle);
+      border-radius: 0.5rem;
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.925rem;
+      --col-status: "状态";
+      --col-diagnostics: "诊断详情";
+      --col-hint: "获取 / 校验命令";
+    }
+
+    caption {
+      text-align: start;
+      padding: 0.75rem 1rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-alt);
+      border-block-end: 1px solid var(--border-subtle);
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+    }
+
+    thead th {
+      text-align: start;
+      padding: 0.65rem 0.875rem;
+      background: var(--surface-alt);
+      border-block-end: 1px solid var(--border);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    tbody th, tbody td {
+      padding: 0.75rem 0.875rem;
+      vertical-align: top;
+      border-block-end: 1px solid var(--border-subtle);
+      text-align: start;
+    }
+
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--surface);
+      min-inline-size: 12rem;
+    }
+
+    tbody tr:last-child th,
+    tbody tr:last-child td {
+      border-block-end: 0;
+    }
+
+    .cp-name {
+      display: block;
+      font-weight: 600;
+    }
+
+    .cp-id {
+      display: block;
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-weight: 400;
+      overflow-wrap: anywhere;
+    }
+
+    .diag-list {
+      margin: 0;
+      padding-inline-start: 1.1rem;
+    }
+
+    .diag-list li + li {
+      margin-block-start: 0.25rem;
+    }
+
+    .cmd-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.85em;
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 0.12rem 0.35rem;
+      border-radius: 0.25rem;
+      overflow-wrap: anywhere;
+    }
+
+    pre {
+      margin: 0.5rem 0 0;
+      padding: 0.85rem 1rem;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border: 1px solid var(--border-subtle);
+      border-radius: 0.5rem;
+      overflow-x: auto;
+      line-height: 1.5;
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      font-size: 0.85rem;
+      overflow-wrap: normal;
+      white-space: pre;
+    }
+
+    .endpoint-group {
+      margin-block-start: 1.5rem;
+    }
+
+    .endpoint-group:first-of-type {
+      margin-block-start: 0.75rem;
+    }
+
+    .endpoint-list {
+      display: grid;
+      gap: 0.875rem;
+      margin: 0.5rem 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .endpoint-item {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-subtle);
+      border-radius: 0.5rem;
+      padding: 0.9rem 1rem;
+    }
+
+    .endpoint-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      margin-block-end: 0.4rem;
+    }
+
+    .endpoint-sig {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.95rem;
+      font-weight: 700;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    .endpoint-desc {
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    @container (width < 680px) {
+      table, thead, tbody, tr, th, td {
+        display: block;
+      }
+
+      thead {
+        display: none;
+      }
+
+      tbody tr {
+        margin: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        overflow: hidden;
+      }
+
+      tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        background: var(--surface-alt);
+        border-block-end: 1px solid var(--border-subtle);
+      }
+
+      tbody td {
+        border-block-end: 1px solid var(--border-subtle);
+      }
+
+      tbody td:nth-child(2)::before {
+        content: var(--col-status) "：";
+        font-weight: 600;
+        color: var(--muted);
+        margin-inline-end: 0.4rem;
+      }
+
+      tbody td:nth-child(3)::before {
+        content: var(--col-diagnostics) "：";
+        display: block;
+        font-weight: 600;
+        color: var(--muted);
+        margin-block-end: 0.25rem;
+      }
+
+      tbody td:nth-child(4)::before {
+        content: var(--col-hint) "：";
+        display: block;
+        font-weight: 600;
+        color: var(--muted);
+        margin-block-end: 0.25rem;
+      }
+    }
+
+    footer {
+      border-block-start: 1px solid var(--border-subtle);
+      padding-block-start: 1rem;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <a href="#main-heading" class="skip-link visually-hidden">跳到主要内容</a>
+  <div class="page">
+    <header>
+      <div class="header-top">
+        <div>
+          <h1 id="main-heading" tabindex="-1">omni-api 本地无头推理服务</h1>
+          <p class="muted">
+            本页为只读状态诊断与 HTTP 接口速查页；交互式图形工作台请使用本地桌面端 <code>r2t2-makepad</code>。
+          </p>
+        </div>
+        <button id="refresh-status" type="button">刷新状态</button>
+      </div>
+      <nav aria-label="页内导航">
+        <ul>
+          <li><a href="#service-health">服务状态</a></li>
+          <li><a href="#checkpoint-readiness">检查点就绪诊断</a></li>
+          <li><a href="#api-reference">HTTP 接口速查</a></li>
+        </ul>
+      </nav>
+    </header>
+
+    <main>
+      <div id="live-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+      <div id="error-banner" class="alert" role="alert" hidden></div>
+
+      <section id="service-health" class="card">
+        <div class="section-head">
+          <h2>服务状态</h2>
+          <span id="health-badge" class="badge badge-warn">
+            <span aria-hidden="true">…</span>
+            <span>检测中</span>
+          </span>
+        </div>
+        <div class="status-grid">
+          <div class="metric">
+            <span class="metric-label">服务地址</span>
+            <span id="service-origin" class="metric-value"><code lang="en">http://127.0.0.1:8848</code></span>
+          </div>
+          <div class="metric">
+            <span class="metric-label"><code lang="en">GET /health</code></span>
+            <span id="health-text" class="metric-value">等待响应</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">检查点就绪汇总</span>
+            <span id="checkpoint-summary" class="metric-value">等待响应</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">最近刷新</span>
+            <span id="last-checked" class="metric-value">—</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="checkpoint-readiness" class="card">
+        <div class="section-head">
+          <h2>检查点就绪诊断（<code lang="en">GET /v1/models</code>）</h2>
+        </div>
+        <p class="muted">
+          使用 <code>omni-hub</code> 校验全部本地权重：
+          <code lang="en">./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- check</code>
+        </p>
+        <div id="checkpoints-region" tabindex="0" role="region" aria-labelledby="checkpoints-caption" class="table-wrapper">
+          <table>
+            <caption id="checkpoints-caption">全部 9 个检查点的本地文件就绪状态与下载提示</caption>
+            <thead>
+              <tr>
+                <th scope="col">检查点</th>
+                <th scope="col">状态</th>
+                <th scope="col">诊断详情</th>
+                <th scope="col">获取 / 校验命令</th>
+              </tr>
+            </thead>
+            <tbody id="checkpoints-body">
+              <tr>
+                <th scope="row">加载中</th>
+                <td><span class="badge badge-warn"><span aria-hidden="true">…</span><span>等待检查</span></span></td>
+                <td>正在读取 <code lang="en">/v1/models</code> 返回的检查点清单…</td>
+                <td>—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="api-reference" class="card">
+        <div class="section-head">
+          <h2>HTTP 接口速查</h2>
+        </div>
+        <p class="muted">
+          所有推理提交端点均返回 <code>202 Accepted</code> 与异步作业视图（<code>id</code>、<code>status</code>、<code>progress</code>、<code>result</code>、<code>error</code>）。通过 <code>GET /v1/jobs/{id}</code> 轮询状态，或通过 <code>GET /v1/jobs/{id}/events?after=0</code> 按序读取流式事件；JSON 请求拒绝未知字段（<code>400</code>），等待队列满返回 <code>503</code>。
+        </p>
+
+        <div class="endpoint-group">
+          <h3>服务探活与检查点清单</h3>
+          <ul class="endpoint-list" role="list">
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-health" class="endpoint-sig" lang="en">GET /health</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-health">复制<span class="visually-hidden"> GET /health 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">服务存活探针，不触发权重加载，返回 <code>{"status":"ok"}</code>。</p>
+              <pre role="region" aria-labelledby="ep-health" tabindex="0"><code id="curl-health" class="curl-example" lang="en">curl -s http://127.0.0.1:8848/health</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-models" class="endpoint-sig" lang="en">GET /v1/models</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-models">复制<span class="visually-hidden"> GET /v1/models 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">返回支持的模型 ID 与全部 9 个检查点的本地文件就绪诊断（不加载权重）。</p>
+              <pre role="region" aria-labelledby="ep-models" tabindex="0"><code id="curl-models" class="curl-example" lang="en">curl -s http://127.0.0.1:8848/v1/models</code></pre>
+            </li>
+          </ul>
+        </div>
+
+        <div class="endpoint-group">
+          <h3>Omni 多模态与实时流（<code lang="en">/v1/omni/*</code>）</h3>
+          <ul class="endpoint-list" role="list">
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-omni-gen" class="endpoint-sig" lang="en">POST /v1/omni/generations</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-omni-gen">复制<span class="visually-hidden"> POST /v1/omni/generations 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">多模态对话推理：JSON <code>messages</code> 支持文本及 base64 编码的 <code>image</code> / <code>audio</code> / <code>video</code>（禁止传本机路径）；可选 <code>mode</code>（<code>auto</code>/<code>text</code>/<code>audio</code>/<code>interleaved</code>）、<code>max_slots</code>、<code>session_id</code>、<code>reset_session</code>、<code>finish_session</code>、<code>tools</code>。</p>
+              <pre role="region" aria-labelledby="ep-omni-gen" tabindex="0"><code id="curl-omni-gen" class="curl-example" lang="en">curl -s -X POST http://127.0.0.1:8848/v1/omni/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":[{"type":"text","text":"你好，请简短自我介绍"}]}],"mode":"text","max_slots":256,"session_id":"demo-1"}'</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-omni-live" class="endpoint-sig" lang="en">POST /v1/omni/live</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-omni-live">复制<span class="visually-hidden"> POST /v1/omni/live 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">创建实时流式语音识别任务；可选查询参数 <code>route=preview|stable</code>（默认 <code>preview</code>）与 <code>language</code>（英文语言名），返回 <code>202</code> 及 <code>id</code>。</p>
+              <pre role="region" aria-labelledby="ep-omni-live" tabindex="0"><code id="curl-omni-live" class="curl-example" lang="en">curl -s -X POST 'http://127.0.0.1:8848/v1/omni/live?route=preview&amp;language=Chinese'</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-omni-live-push" class="endpoint-sig" lang="en">POST /v1/omni/live/{id}</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-omni-live-push">复制<span class="visually-hidden"> POST /v1/omni/live/{id} 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">向运行中的实时流推送单块 ≤ 1 MiB 的小端 <code>f32</code> PCM 原始字节；追加 <code>?final=true</code> 结束输入（可为空包），同时通过 <code>/v1/jobs/{id}/events</code> 读取增量结果。</p>
+              <pre role="region" aria-labelledby="ep-omni-live-push" tabindex="0"><code id="curl-omni-live-push" class="curl-example" lang="en">curl -s -X POST "http://127.0.0.1:8848/v1/omni/live/$JOB_ID" \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @chunk_f32le.pcm
+curl -s -X POST "http://127.0.0.1:8848/v1/omni/live/$JOB_ID?final=true"</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-omni-session" class="endpoint-sig" lang="en">DELETE /v1/omni/sessions/{id}</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-omni-session">复制<span class="visually-hidden"> DELETE /v1/omni/sessions/{id} 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">排队释放指定 <code>session_id</code> 的 Omni 会话状态与 KV 缓存（ID 仅允许字母、数字、<code>_</code> 与 <code>-</code>，最长 64 字节）。</p>
+              <pre role="region" aria-labelledby="ep-omni-session" tabindex="0"><code id="curl-omni-session" class="curl-example" lang="en">curl -s -X DELETE "http://127.0.0.1:8848/v1/omni/sessions/$SESSION_ID"</code></pre>
+            </li>
+          </ul>
+        </div>
+
+        <div class="endpoint-group">
+          <h3>语音与翻译</h3>
+          <ul class="endpoint-list" role="list">
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-asr" class="endpoint-sig" lang="en">POST /v1/audio/transcriptions</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-asr">复制<span class="visually-hidden"> POST /v1/audio/transcriptions 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">提交原始 WAV 字节进行离线转写（Confucius4-R2T2），可选查询参数 <code>language</code> 与 <code>context</code>；完成后从 <code>result.text</code> 获取转写文本。</p>
+              <pre role="region" aria-labelledby="ep-asr" tabindex="0"><code id="curl-asr" class="curl-example" lang="en">curl -s -X POST 'http://127.0.0.1:8848/v1/audio/transcriptions?language=Chinese' \
+  -H 'Content-Type: audio/wav' \
+  --data-binary @speech.wav</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-tts" class="endpoint-sig" lang="en">POST /v1/audio/speech</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-tts">复制<span class="visually-hidden"> POST /v1/audio/speech 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">语音合成（Breeze-TTS-2）：必填 <code>text</code>，可选 <code>instruction</code>、<code>seed</code>、<code>max_frames</code>、<code>guidance_scale</code>；完成后 <code>result.audio_url</code> 指向已发布的 24 kHz WAV。</p>
+              <pre role="region" aria-labelledby="ep-tts" tabindex="0"><code id="curl-tts" class="curl-example" lang="en">curl -s -X POST http://127.0.0.1:8848/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"你好，欢迎使用本地语音合成。","instruction":"温和清晰"}'</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-translate" class="endpoint-sig" lang="en">POST /v1/translations</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-translate">复制<span class="visually-hidden"> POST /v1/translations 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">文本翻译（Hy-MT2-7B）：必填 <code>text</code> 与目标语言全称 <code>target_language</code>，可选 <code>options</code>；完成后查看 <code>result.text</code> 与 <code>result.cached_tokens</code>。</p>
+              <pre role="region" aria-labelledby="ep-translate" tabindex="0"><code id="curl-translate" class="curl-example" lang="en">curl -s -X POST http://127.0.0.1:8848/v1/translations \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"今天天气很好。","target_language":"English"}'</code></pre>
+            </li>
+          </ul>
+        </div>
+
+        <div class="endpoint-group">
+          <h3>图像生成</h3>
+          <ul class="endpoint-list" role="list">
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-image" class="endpoint-sig" lang="en">POST /v1/images/generations</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-image">复制<span class="visually-hidden"> POST /v1/images/generations 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">文生图（Qwen-Image-2.1-Turbo）：必填 <code>prompt</code>，可选 <code>width</code>、<code>height</code>（默认 512×512）、<code>seed</code>、<code>negative_prompt</code>、<code>true_cfg_scale</code>；完成后从 <code>result.image_url</code> 下载 PNG。</p>
+              <pre role="region" aria-labelledby="ep-image" tabindex="0"><code id="curl-image" class="curl-example" lang="en">curl -s -X POST http://127.0.0.1:8848/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"清晨的山谷，写实摄影","width":512,"height":512,"seed":42}'</code></pre>
+            </li>
+          </ul>
+        </div>
+
+        <div class="endpoint-group">
+          <h3>音乐理解、转谱与歌曲生成（<code lang="en">/v1/music/*</code>）</h3>
+          <ul class="endpoint-list" role="list">
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-music-analysis" class="endpoint-sig" lang="en">POST /v1/music/analyses</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-music-analysis">复制<span class="visually-hidden"> POST /v1/music/analyses 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">音乐特征提取（MERT-v2-FullSong）：提交最长 360 秒的原始 WAV 字节，返回特征矩阵与 <code>result.result_url</code>。</p>
+              <pre role="region" aria-labelledby="ep-music-analysis" tabindex="0"><code id="curl-music-analysis" class="curl-example" lang="en">curl -s -X POST http://127.0.0.1:8848/v1/music/analyses \
+  -H 'Content-Type: audio/wav' \
+  --data-binary @song.wav</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-music-score" class="endpoint-sig" lang="en">POST /v1/music/scores</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-music-score">复制<span class="visually-hidden"> POST /v1/music/scores 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">音频转谱（SheetSage2）：提交最长 300 秒的原始 WAV 字节，可选查询参数 <code>melody_only=true|false</code>（默认 <code>true</code>），产出音乐事件、<code>midi_url</code> 与 <code>abc_url</code>。</p>
+              <pre role="region" aria-labelledby="ep-music-score" tabindex="0"><code id="curl-music-score" class="curl-example" lang="en">curl -s -X POST 'http://127.0.0.1:8848/v1/music/scores?melody_only=true' \
+  -H 'Content-Type: audio/wav' \
+  --data-binary @song.wav</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-music-gen" class="endpoint-sig" lang="en">POST /v1/music/generations</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-music-gen">复制<span class="visually-hidden"> POST /v1/music/generations 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">歌曲生成（YuE2-3B + YuE2-Vae）：必填 <code>style</code>，可选 <code>lyrics</code>、<code>cot</code>（<code>off</code>/<code>melody</code>/<code>full</code>）、<code>abc</code>、<code>seed</code>、<code>ode_steps</code>；产出 48 kHz 双声道 WAV。</p>
+              <pre role="region" aria-labelledby="ep-music-gen" tabindex="0"><code id="curl-music-gen" class="curl-example" lang="en">curl -s -X POST http://127.0.0.1:8848/v1/music/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"style":"Mandarin acoustic pop, warm female vocal, 90 BPM","lyrics":"[Verse]\n把想唱的话写在这里","cot":"full","seed":831001}'</code></pre>
+            </li>
+          </ul>
+        </div>
+
+        <div class="endpoint-group">
+          <h3>作业查询、事件流、取消与产物下载</h3>
+          <ul class="endpoint-list" role="list">
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-job" class="endpoint-sig" lang="en">GET /v1/jobs/{id} · DELETE /v1/jobs/{id}</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-job">复制<span class="visually-hidden"> GET 与 DELETE /v1/jobs/{id} 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc"><code>GET</code> 查询作业状态（<code>queued</code>/<code>running</code>/<code>done</code>/<code>cancelled</code>/<code>error</code>）、进度与结果；<code>DELETE</code> 请求取消并返回 <code>202</code>（空响应体），保留已提交文本或已发布部分音频。</p>
+              <pre role="region" aria-labelledby="ep-job" tabindex="0"><code id="curl-job" class="curl-example" lang="en">curl -s "http://127.0.0.1:8848/v1/jobs/$JOB_ID"
+curl -i -X DELETE "http://127.0.0.1:8848/v1/jobs/$JOB_ID"</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-job-events" class="endpoint-sig" lang="en">GET /v1/jobs/{id}/events</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-job-events">复制<span class="visually-hidden"> GET /v1/jobs/{id}/events 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">增量轮询作业的有序事件流（Omni 文本/音频块、语音合成换段进度等），将响应中的 <code>next</code> 传入下一次 <code>after</code>。</p>
+              <pre role="region" aria-labelledby="ep-job-events" tabindex="0"><code id="curl-job-events" class="curl-example" lang="en">curl -s "http://127.0.0.1:8848/v1/jobs/$JOB_ID/events?after=0"</code></pre>
+            </li>
+
+            <li class="endpoint-item">
+              <div class="endpoint-head">
+                <span id="ep-files" class="endpoint-sig" lang="en">GET /v1/files/{name}</span>
+                <button type="button" class="secondary copy-curl" data-target="curl-files">复制<span class="visually-hidden"> GET /v1/files/{name} 的 curl 示例</span></button>
+              </div>
+              <p class="endpoint-desc">下载经原子发布的结果文件（WAV、PNG、JSON、ABC、MIDI）；未完成暂存文件返回 <code>404</code>，已发布文件独立于作业历史淘汰与服务重启。</p>
+              <pre role="region" aria-labelledby="ep-files" tabindex="0"><code id="curl-files" class="curl-example" lang="en">curl -s -o output.bin "http://127.0.0.1:8848/v1/files/$FILE_NAME"</code></pre>
+            </li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        <code>omni-api</code> 默认仅监听本机回环地址，并对浏览器跨源请求执行 <code>same_origin</code> 拦截；无 <code>Origin</code> 头的 CLI 与 <code>curl</code> 客户端可直接访问。
+      </p>
+    </footer>
+  </div>
+
+  <script type="module">
+    const refreshBtn = document.getElementById('refresh-status');
+    const healthBadge = document.getElementById('health-badge');
+    const healthText = document.getElementById('health-text');
+    const summaryEl = document.getElementById('checkpoint-summary');
+    const lastCheckedEl = document.getElementById('last-checked');
+    const originEl = document.getElementById('service-origin');
+    const checkpointsBody = document.getElementById('checkpoints-body');
+    const checkpointsRegion = document.getElementById('checkpoints-region');
+    const errorBanner = document.getElementById('error-banner');
+    const liveStatus = document.getElementById('live-status');
+
+    let refreshing = false;
+
+    function announce(message) {
+      liveStatus.textContent = '';
+      window.setTimeout(() => {
+        liveStatus.textContent = message;
+      }, 20);
+    }
+
+    function setBadge(el, kind, symbol, label) {
+      el.className = `badge badge-${kind}`;
+      el.textContent = '';
+      const icon = document.createElement('span');
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = symbol;
+      const text = document.createElement('span');
+      text.textContent = label;
+      el.append(icon, text);
+    }
+
+    async function copyCommand(text, labelContext, feedbackEl) {
+      try {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          throw new Error('当前环境不支持剪贴板 API');
+        }
+        await navigator.clipboard.writeText(text);
+        if (feedbackEl) {
+          feedbackEl.textContent = '已复制';
+          window.setTimeout(() => {
+            feedbackEl.textContent = '复制';
+          }, 1600);
+        }
+        announce(`已复制 ${labelContext}`);
+      } catch {
+        announce(`无法自动复制 ${labelContext}，请手动选中命令`);
+      }
+    }
+
+    function makeCopyButton(command, labelContext) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'secondary';
+      const visible = document.createElement('span');
+      visible.textContent = '复制';
+      const hidden = document.createElement('span');
+      hidden.className = 'visually-hidden';
+      hidden.textContent = ` ${labelContext}`;
+      btn.append(visible, hidden);
+      btn.addEventListener('click', () => {
+        copyCommand(command, labelContext, visible);
+      });
+      return btn;
+    }
+
+    function renderCheckpoints(checkpoints) {
+      checkpointsBody.textContent = '';
+      if (!Array.isArray(checkpoints) || checkpoints.length === 0) {
+        const row = document.createElement('tr');
+        const head = document.createElement('th');
+        head.scope = 'row';
+        head.textContent = '无检查点数据';
+        const td1 = document.createElement('td');
+        td1.textContent = '—';
+        const td2 = document.createElement('td');
+        td2.textContent = '未从 /v1/models 收到检查点列表。';
+        const td3 = document.createElement('td');
+        td3.textContent = '—';
+        row.append(head, td1, td2, td3);
+        checkpointsBody.append(row);
+        return;
+      }
+
+      for (const cp of checkpoints) {
+        const row = document.createElement('tr');
+        const displayName = String(cp.display_name || cp.slug || '未知模型');
+        const repoId = String(cp.id || '');
+        const slug = String(cp.slug || '');
+        const ready = Boolean(cp.ready);
+        const missingFiles = Array.isArray(cp.missing_files) ? cp.missing_files : [];
+        const invalidReasons = Array.isArray(cp.invalid_reasons) ? cp.invalid_reasons : [];
+        const autoDownloadable = Boolean(cp.auto_downloadable);
+
+        const nameCell = document.createElement('th');
+        nameCell.scope = 'row';
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'cp-name';
+        nameSpan.textContent = displayName;
+        const idSpan = document.createElement('span');
+        idSpan.className = 'cp-id';
+        idSpan.lang = 'en';
+        idSpan.textContent = slug ? `${repoId} (${slug})` : repoId;
+        nameCell.append(nameSpan, idSpan);
+
+        const statusCell = document.createElement('td');
+        const badge = document.createElement('span');
+        if (ready) {
+          setBadge(badge, 'ok', '✓', '已就绪');
+        } else {
+          setBadge(badge, 'warn', '!', '未就绪');
+        }
+        statusCell.append(badge);
+
+        const diagCell = document.createElement('td');
+        if (ready) {
+          diagCell.textContent = '本地权重与必需配置完整。';
+        } else {
+          const list = document.createElement('ul');
+          list.className = 'diag-list';
+          if (missingFiles.length > 0) {
+            const li = document.createElement('li');
+            li.textContent = `缺失文件（${missingFiles.length}）：${missingFiles.join('、')}`;
+            list.append(li);
+          }
+          if (invalidReasons.length > 0) {
+            const li = document.createElement('li');
+            li.textContent = `校验异常：${invalidReasons.join('；')}`;
+            list.append(li);
+          }
+          if (list.childElementCount === 0) {
+            const li = document.createElement('li');
+            li.textContent = '未检测到可用本地权重。';
+            list.append(li);
+          }
+          diagCell.append(list);
+        }
+
+        const hintCell = document.createElement('td');
+        if (ready) {
+          hintCell.textContent = '可直接调用';
+        } else if (autoDownloadable && slug) {
+          const cmd = `./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download ${slug}`;
+          const wrap = document.createElement('div');
+          wrap.className = 'cmd-row';
+          const code = document.createElement('code');
+          code.lang = 'en';
+          code.textContent = cmd;
+          wrap.append(code, makeCopyButton(cmd, `${displayName} 的 omni-hub 下载命令`));
+          hintCell.append(wrap);
+        } else {
+          const cmd = slug
+            ? `./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- check ${slug}`
+            : './scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- check';
+          const note = document.createElement('p');
+          note.className = 'muted';
+          note.textContent = `请先手动获取 ${repoId || displayName} 权重目录，随后使用 omni-hub 校验：`;
+          const wrap = document.createElement('div');
+          wrap.className = 'cmd-row';
+          const code = document.createElement('code');
+          code.lang = 'en';
+          code.textContent = cmd;
+          wrap.append(code, makeCopyButton(cmd, `${displayName} 的 omni-hub 校验命令`));
+          hintCell.append(note, wrap);
+        }
+
+        row.append(nameCell, statusCell, diagCell, hintCell);
+        checkpointsBody.append(row);
+      }
+    }
+
+    async function fetchJson(path) {
+      const response = await fetch(path, { cache: 'no-store' });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const body = await response.json();
+          if (body && typeof body.error === 'string') {
+            detail = `${detail}: ${body.error}`;
+          }
+        } catch {
+          // keep status text fallback
+        }
+        throw new Error(`${path} 返回 ${detail}`);
+      }
+      return response.json();
+    }
+
+    async function refreshStatus(isManual = false) {
+      if (refreshing) {
+        return;
+      }
+      refreshing = true;
+      refreshBtn.setAttribute('aria-disabled', 'true');
+      checkpointsRegion.setAttribute('aria-busy', 'true');
+      errorBanner.hidden = true;
+      errorBanner.textContent = '';
+
+      try {
+        const [healthRes, modelsRes] = await Promise.allSettled([
+          fetchJson('/health'),
+          fetchJson('/v1/models'),
+        ]);
+        const errors = [];
+        let healthy = false;
+        let readySummary = '';
+
+        if (healthRes.status === 'fulfilled') {
+          const health = healthRes.value;
+          healthy = Boolean(health && health.status === 'ok');
+          if (healthy) {
+            setBadge(healthBadge, 'ok', '✓', '运行正常');
+            healthText.textContent = 'status: ok';
+          } else {
+            setBadge(healthBadge, 'err', '×', '状态异常');
+            healthText.textContent = JSON.stringify(health);
+          }
+        } else {
+          setBadge(healthBadge, 'err', '×', '读取失败');
+          healthText.textContent = '无法连接';
+          errors.push(healthRes.reason instanceof Error ? healthRes.reason.message : String(healthRes.reason));
+        }
+
+        if (modelsRes.status === 'fulfilled') {
+          const checkpoints = Array.isArray(modelsRes.value?.checkpoints)
+            ? modelsRes.value.checkpoints
+            : [];
+          const readyCount = checkpoints.filter((item) => Boolean(item.ready)).length;
+          readySummary = `${readyCount} / ${checkpoints.length} 已就绪`;
+          summaryEl.textContent = readySummary;
+          renderCheckpoints(checkpoints);
+        } else {
+          summaryEl.textContent = '未获取';
+          errors.push(modelsRes.reason instanceof Error ? modelsRes.reason.message : String(modelsRes.reason));
+        }
+
+        const now = new Date();
+        lastCheckedEl.textContent = now.toLocaleTimeString('zh-CN', { hour12: false });
+
+        if (errors.length > 0) {
+          errorBanner.textContent = `状态读取失败：${errors.join('；')}`;
+          errorBanner.hidden = false;
+        } else if (isManual) {
+          announce(`状态已刷新：服务${healthy ? '正常' : '异常'}，${readySummary}。`);
+        }
+      } finally {
+        refreshing = false;
+        refreshBtn.removeAttribute('aria-disabled');
+        checkpointsRegion.removeAttribute('aria-busy');
+      }
+    }
+
+    if (window.location.origin && window.location.origin !== 'null') {
+      const code = document.createElement('code');
+      code.lang = 'en';
+      code.textContent = window.location.origin;
+      originEl.textContent = '';
+      originEl.append(code);
+
+      if (window.location.origin !== 'http://127.0.0.1:8848') {
+        for (const snippet of document.querySelectorAll('.curl-example')) {
+          snippet.textContent = snippet.textContent.replaceAll(
+            'http://127.0.0.1:8848',
+            window.location.origin,
+          );
+        }
+      }
+    }
+
+    for (const btn of document.querySelectorAll('.copy-curl')) {
+      const targetId = btn.dataset.target;
+      const hiddenLabel = btn.querySelector('.visually-hidden');
+      const visibleLabel = document.createElement('span');
+      visibleLabel.textContent = '复制';
+      const context = hiddenLabel ? hiddenLabel.textContent.trim() : 'curl 示例';
+      btn.textContent = '';
+      btn.append(visibleLabel);
+      if (hiddenLabel) {
+        btn.append(hiddenLabel);
+      }
+      btn.addEventListener('click', () => {
+        const snippet = targetId ? document.getElementById(targetId) : null;
+        if (snippet) {
+          copyCommand(snippet.textContent, context, visibleLabel);
+        }
+      });
+    }
+
+    refreshBtn.addEventListener('click', () => {
+      refreshStatus(true);
+    });
+
+    refreshStatus(false);
+  </script>
+</body>
+</html>

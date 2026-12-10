@@ -1094,4 +1094,302 @@ mod tests {
             std::path::PathBuf::from("models/LFM3-Omni-2B")
         );
     }
+
+    #[tokio::test]
+    async fn root_page_is_read_only_status_shell_without_legacy_forms_or_button_lock() {
+        let app = app();
+        let response = get(&app, "/").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(
+            content_type.starts_with("text/html"),
+            "unexpected content-type: {content_type}"
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let lower = html.to_ascii_lowercase();
+
+        // Must be a read-only page: no interactive inference form inputs or media players.
+        for forbidden_tag in ["<form", "<input", "<textarea", "<select", "<audio"] {
+            assert!(
+                !lower.contains(forbidden_tag),
+                "legacy interactive control `{forbidden_tag}` must be removed from api.html"
+            );
+        }
+
+        // Must not keep legacy global button-lock or client-side inference submission script.
+        let script = html
+            .split("<script")
+            .nth(1)
+            .and_then(|rest| rest.split_once('>').map(|(_, body)| body))
+            .and_then(|body| body.split("</script>").next())
+            .expect("api.html should include read-only status refresh script");
+        for forbidden_js in [
+            "querySelectorAll('button')",
+            "querySelectorAll(\"button\")",
+            "method:'POST'",
+            "method: 'POST'",
+            "method:\"POST\"",
+            "method: \"POST\"",
+            "method:'DELETE'",
+            "method: 'DELETE'",
+            "method:\"DELETE\"",
+            "method: \"DELETE\"",
+        ] {
+            assert!(
+                !script.contains(forbidden_js),
+                "read-only status script must not contain `{forbidden_js}`"
+            );
+        }
+
+        // Must inspect /health and /v1/models readiness diagnostics with manual refresh and omni-hub hints.
+        for required_script_token in [
+            "/health",
+            "/v1/models",
+            "missing_files",
+            "invalid_reasons",
+            "auto_downloadable",
+            "omni-hub",
+        ] {
+            assert!(
+                script.contains(required_script_token),
+                "status script should handle `{required_script_token}`"
+            );
+        }
+        assert!(
+            html.contains("r2t2-makepad"),
+            "status page should direct interactive desktop usage to r2t2-makepad"
+        );
+        for required_structure in [
+            "<!DOCTYPE html>",
+            "name=\"color-scheme\"",
+            "<main",
+            "<table",
+            "<caption",
+            "aria-live=",
+            "<button",
+        ] {
+            assert!(
+                html.contains(required_structure),
+                "status page missing required semantic/accessibility markup `{required_structure}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn root_page_documents_all_live_http_endpoints_with_curl_examples() {
+        let app = app();
+        let response = get(&app, "/").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+
+        for endpoint in [
+            "GET /health",
+            "GET /v1/models",
+            "POST /v1/omni/generations",
+            "POST /v1/omni/live",
+            "POST /v1/omni/live/{id}",
+            "DELETE /v1/omni/sessions/{id}",
+            "POST /v1/audio/transcriptions",
+            "POST /v1/audio/speech",
+            "POST /v1/translations",
+            "POST /v1/images/generations",
+            "POST /v1/music/analyses",
+            "POST /v1/music/scores",
+            "POST /v1/music/generations",
+            "GET /v1/jobs/{id}",
+            "DELETE /v1/jobs/{id}",
+            "GET /v1/jobs/{id}/events",
+            "GET /v1/files/{name}",
+        ] {
+            assert!(
+                html.contains(endpoint),
+                "api.html missing documented endpoint `{endpoint}`"
+            );
+        }
+
+        // Verify concise curl examples cover all modalities, all 4 /v1/omni/* routes, and job/file lifecycle.
+        assert!(
+            html.contains("<pre") && html.contains("<code"),
+            "api.html should present curl examples in semantic <pre><code> blocks"
+        );
+        for curl_fragment in [
+            "curl -s http://127.0.0.1:8848/health",
+            "curl -s http://127.0.0.1:8848/v1/models",
+            "/v1/omni/generations",
+            "/v1/omni/live?route=preview",
+            "/v1/omni/live/$JOB_ID?final=true",
+            "-X DELETE \"http://127.0.0.1:8848/v1/omni/sessions/$SESSION_ID\"",
+            "/v1/audio/transcriptions",
+            "/v1/audio/speech",
+            "/v1/translations",
+            "/v1/images/generations",
+            "/v1/music/analyses",
+            "/v1/music/scores",
+            "/v1/music/generations",
+            "/v1/jobs/$JOB_ID/events?after=0",
+            "-X DELETE \"http://127.0.0.1:8848/v1/jobs/$JOB_ID\"",
+            "/v1/files/$FILE_NAME",
+        ] {
+            assert!(
+                html.contains(curl_fragment),
+                "api.html missing curl example fragment `{curl_fragment}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_endpoints_expose_nine_checkpoint_diagnostics_and_enforce_same_origin() {
+        let dir = results::tests::Directory::new();
+        let asr_dir = dir.0.join("Confucius4-R2T2");
+        std::fs::create_dir_all(&asr_dir).unwrap();
+        std::fs::write(asr_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(asr_dir.join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(asr_dir.join("model.safetensors"), b"ok").unwrap();
+
+        let hy_dir = dir.0.join("Hy-MT2-7B");
+        std::fs::create_dir_all(&hy_dir).unwrap();
+        std::fs::write(hy_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(hy_dir.join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(hy_dir.join("model.safetensors.index.json"), b"not-json").unwrap();
+
+        let paths = ModelPaths {
+            lfm3: dir.0.join("missing-lfm3"),
+            asr: asr_dir,
+            tts: dir.0.join("missing-tts"),
+            translation: hy_dir,
+            image: dir.0.join("missing-image"),
+            music: dir.0.join("missing-music"),
+            output: dir.0.join("out"),
+            precision: omni_r2t2::Precision::F32,
+            cache_tokens: 16,
+            translation_batch: Default::default(),
+            asr_batch_size: 4,
+            tts_batch_size: 4,
+            image_batch_size: 1,
+            asr_paged_attention: false,
+            tts_paged_attention: false,
+        };
+        let jobs = Jobs::spawn(paths);
+        let app = router(jobs.clone());
+
+        // Same-origin browser requests to /, /health, and /v1/models succeed.
+        for path in ["/", "/health", "/v1/models"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("origin", "http://127.0.0.1:8848")
+                        .header("host", "127.0.0.1:8848")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "same-origin GET {path} failed"
+            );
+        }
+
+        // /health returns {"status":"ok"}.
+        let health_res = get(&app, "/health").await;
+        assert_eq!(health_res.status(), StatusCode::OK);
+        let health: Value = serde_json::from_slice(
+            &axum::body::to_bytes(health_res.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(health, json!({"status": "ok"}));
+
+        // /v1/models exposes all 9 checkpoints with readiness, missing_files, invalid_reasons, and auto_downloadable.
+        let models_res = get(&app, "/v1/models").await;
+        assert_eq!(models_res.status(), StatusCode::OK);
+        let payload: Value = serde_json::from_slice(
+            &axum::body::to_bytes(models_res.into_body(), 32 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let checkpoints = payload["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints.len(), 9);
+        for slug in [
+            "confucius4-r2t2",
+            "breeze-tts-2",
+            "hy-mt2-7b",
+            "qwen-image-2.1-turbo",
+            "mert-v2-fullsong",
+            "sheetsage2",
+            "yue2-3b",
+            "yue2-vae",
+            "lfm3-omni-2b",
+        ] {
+            let entry = checkpoints
+                .iter()
+                .find(|c| c["slug"] == slug)
+                .unwrap_or_else(|| panic!("missing checkpoint slug `{slug}` in /v1/models"));
+            assert!(entry["id"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(
+                entry["display_name"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(entry["ready"].is_boolean());
+            assert!(entry["missing_files"].is_array());
+            assert!(entry["invalid_reasons"].is_array());
+            assert!(entry["auto_downloadable"].is_boolean());
+        }
+        let hy = checkpoints
+            .iter()
+            .find(|c| c["slug"] == "hy-mt2-7b")
+            .unwrap();
+        assert_eq!(hy["ready"], false);
+        assert!(
+            !hy["invalid_reasons"].as_array().unwrap().is_empty(),
+            "corrupted index should surface invalid_reasons"
+        );
+
+        // Cross-origin requests remain blocked across both read-only and mutating routes.
+        for (method, path) in [
+            ("GET", "/health"),
+            ("GET", "/v1/models"),
+            ("POST", "/v1/omni/generations"),
+            ("DELETE", "/v1/jobs/missing"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("origin", "https://elsewhere.example")
+                        .header("host", "127.0.0.1:8848")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "cross-origin {method} {path} must be rejected"
+            );
+        }
+
+        jobs.shutdown();
+    }
 }
