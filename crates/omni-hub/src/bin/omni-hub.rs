@@ -26,6 +26,7 @@ use omni_hub::download::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CliSource {
+    Auto,
     ModelScope,
     HuggingFace,
     Mirror,
@@ -34,17 +35,19 @@ enum CliSource {
 impl CliSource {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "modelscope" => Ok(Self::ModelScope),
             "huggingface" => Ok(Self::HuggingFace),
             "mirror" => Ok(Self::Mirror),
             other => Err(format!(
-                "invalid --source '{other}' (expected modelscope, huggingface, or mirror)"
+                "invalid --source '{other}' (expected auto, modelscope, huggingface, or mirror)"
             )),
         }
     }
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::ModelScope => "modelscope",
             Self::HuggingFace => "huggingface",
             Self::Mirror => "mirror",
@@ -165,28 +168,43 @@ fn usage_text() -> String {
         .map(|d| d.slug)
         .collect::<Vec<_>>()
         .join(", ");
+    let bundles = CheckpointCatalog::bundles()
+        .iter()
+        .map(|b| format!("{} ({})", b.slug, b.checkpoint_slugs().join(" + ")))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "\
 Usage:
   omni-hub list
-  omni-hub check [slug ...] [--output-dir DIR]
-  omni-hub download <slug ... | --all> [--source modelscope|huggingface|mirror] [--hf-endpoint URL] [--proxy URL] [--output-dir DIR]
-  omni-hub routes [--source modelscope|huggingface|mirror] [--hf-endpoint URL] [--proxy URL]
+  omni-hub check [slug|bundle ...] [--output-dir DIR]
+  omni-hub download <slug|bundle ... | --all> [--source auto|modelscope|huggingface|mirror] [--hf-endpoint URL] [--proxy URL] [--output-dir DIR]
+  omni-hub routes [--source auto|modelscope|huggingface|mirror] [--hf-endpoint URL] [--proxy URL]
 
 Checkpoints:
   {slugs}
+
+Bundles:
+  {bundles}
 "
     )
 }
 
-fn parse_checkpoint_slug(raw: &str) -> Result<CheckpointId, String> {
-    CheckpointId::from_slug(raw).ok_or_else(|| {
-        let valid = CheckpointCatalog::all()
+fn parse_target_slugs(raw: &str) -> Result<Vec<CheckpointId>, String> {
+    CheckpointCatalog::expand_target_slug(raw).ok_or_else(|| {
+        let checkpoints = CheckpointCatalog::all()
             .iter()
             .map(|d| d.slug)
             .collect::<Vec<_>>()
             .join(", ");
-        format!("unknown checkpoint slug '{raw}' (available: {valid})")
+        let bundles = CheckpointCatalog::bundles()
+            .iter()
+            .map(|b| b.slug)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "unknown checkpoint or bundle slug '{raw}' (checkpoints: {checkpoints}; bundles: {bundles})"
+        )
     })
 }
 
@@ -256,9 +274,10 @@ fn parse_check_args(args: &[String]) -> Result<Command, String> {
                 _ => return Err(format!("unknown option for 'check': {flag}")),
             }
         } else {
-            let id = parse_checkpoint_slug(arg)?;
-            if !slugs.contains(&id) {
-                slugs.push(id);
+            for id in parse_target_slugs(arg)? {
+                if !slugs.contains(&id) {
+                    slugs.push(id);
+                }
             }
         }
     }
@@ -303,9 +322,10 @@ fn parse_download_args(args: &[String]) -> Result<Command, String> {
                 _ => return Err(format!("unknown option for 'download': {flag}")),
             }
         } else {
-            let id = parse_checkpoint_slug(arg)?;
-            if !slugs.contains(&id) {
-                slugs.push(id);
+            for id in parse_target_slugs(arg)? {
+                if !slugs.contains(&id) {
+                    slugs.push(id);
+                }
             }
         }
     }
@@ -438,7 +458,6 @@ struct EffectiveRouteConfig {
     hf_endpoint_origin: &'static str,
     proxy_display: Option<String>,
     proxy_origin: &'static str,
-    explicit_modelscope: bool,
 }
 
 fn build_effective_route(
@@ -469,13 +488,21 @@ fn build_effective_route(
         None
     };
 
-    let mut explicit_modelscope = false;
     match route.source {
+        Some(CliSource::Auto) => {
+            dl.route = DownloadRoute::Auto;
+            route_origin = "cli:--source";
+            if validated_hf_endpoint.is_none()
+                && !dl.custom_mirror_url.trim().is_empty()
+                && hf_src == "default"
+            {
+                hf_src = "settings";
+            }
+        }
         Some(CliSource::ModelScope) => {
             dl.route = DownloadRoute::ModelScope;
             dl.hf_fallback = HfFallbackPolicy::Prompt;
             route_origin = "cli:--source";
-            explicit_modelscope = true;
         }
         Some(CliSource::HuggingFace) => {
             dl.route = DownloadRoute::HuggingFace;
@@ -516,11 +543,16 @@ fn build_effective_route(
                     base_url: normalized,
                 };
                 route_origin = "cli:--hf-endpoint";
-            } else if let DownloadRoute::CustomMirror { base_url } = &dl.route
-                && !base_url.trim().is_empty()
-                && hf_src == "default"
-            {
-                hf_src = "settings";
+            } else if hf_src == "default" {
+                match &dl.route {
+                    DownloadRoute::CustomMirror { base_url } if !base_url.trim().is_empty() => {
+                        hf_src = "settings";
+                    }
+                    DownloadRoute::Auto if !dl.custom_mirror_url.trim().is_empty() => {
+                        hf_src = "settings";
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -537,30 +569,7 @@ fn build_effective_route(
         hf_endpoint_origin: hf_src,
         proxy_display,
         proxy_origin,
-        explicit_modelscope,
     })
-}
-
-fn settings_for_checkpoint(
-    effective: &EffectiveRouteConfig,
-    desc: &CheckpointDescriptor,
-) -> DownloadSettings {
-    let mut dl = effective.settings.clone();
-    // In non-interactive CLI mode, downloading an HF-only checkpoint without
-    // explicitly forcing `--source modelscope` automatically falls back from
-    // the default ModelScope route to Hugging Face (or custom mirror) while
-    // emitting `resolve_route`'s explicit Notice.
-    if !effective.explicit_modelscope
-        && desc.is_hf_only()
-        && matches!(dl.route, DownloadRoute::ModelScope)
-        && matches!(dl.hf_fallback, HfFallbackPolicy::Prompt)
-    {
-        dl.hf_fallback = match dl.normalized_mirror_url() {
-            Some(base_url) => HfFallbackPolicy::UseCustomMirror { base_url },
-            None => HfFallbackPolicy::UseHuggingFace,
-        };
-    }
-    dl
 }
 
 fn format_sources(desc: &CheckpointDescriptor) -> String {
@@ -664,6 +673,37 @@ fn run_list<E: EnvLookup + Clone + 'static>(
             status
         );
     }
+
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:<22} {:<44} {:<9} STATUS",
+        "BUNDLE", "CHECKPOINTS", "SIZE"
+    );
+    for bundle in CheckpointCatalog::bundles() {
+        let ready_count = bundle
+            .checkpoints
+            .iter()
+            .filter(|id| {
+                let dir = resolve_checkpoint_dir(**id, &ctx.root, settings, &ctx.env, None);
+                inspect_readiness(**id, &dir).ready
+            })
+            .count();
+        let total = bundle.checkpoints.len();
+        let status = if ready_count == total {
+            "ready".to_owned()
+        } else {
+            format!("missing ({ready_count}/{total} ready)")
+        };
+        let _ = writeln!(
+            out,
+            "{:<22} {:<44} {:<9} {}",
+            bundle.slug,
+            bundle.checkpoint_slugs().join(","),
+            bundle.formatted_size(),
+            status
+        );
+    }
     0
 }
 
@@ -762,15 +802,24 @@ fn run_routes<E: EnvLookup + Clone + 'static>(
         None => "none (env only)".to_owned(),
     };
     let (route_kind, hf_effective_url) = match &effective.settings.route {
+        DownloadRoute::Auto => (
+            "auto",
+            effective
+                .settings
+                .normalized_mirror_url()
+                .unwrap_or_else(|| effective.overrides.huggingface_base_url.clone()),
+        ),
         DownloadRoute::ModelScope => (
             "modelscope",
-            effective.overrides.huggingface_base_url.as_str(),
+            effective.overrides.huggingface_base_url.clone(),
         ),
         DownloadRoute::HuggingFace => (
             "huggingface",
-            effective.overrides.huggingface_base_url.as_str(),
+            effective.overrides.huggingface_base_url.clone(),
         ),
-        DownloadRoute::CustomMirror { base_url } => ("mirror", base_url.trim_end_matches('/')),
+        DownloadRoute::CustomMirror { base_url } => {
+            ("mirror", base_url.trim_end_matches('/').to_owned())
+        }
     };
     let fallback_label = match &effective.settings.hf_fallback {
         HfFallbackPolicy::Prompt => "prompt".to_owned(),
@@ -814,6 +863,36 @@ fn run_routes<E: EnvLookup + Clone + 'static>(
     let _ = writeln!(out, "modelscope_token:    {ms_status}");
     if let Some(src) = route.source {
         let _ = writeln!(out, "cli_source_override: {}", src.as_str());
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:<22} {:<18} {:<26} SIZE",
+        "CHECKPOINT", "TARGET", "HOST"
+    );
+    for desc in CheckpointCatalog::all() {
+        match resolve_route(desc, &effective.settings, &effective.overrides) {
+            Ok(resolved) => {
+                let _ = writeln!(
+                    out,
+                    "{:<22} {:<18} {:<26} {}",
+                    desc.slug,
+                    resolved.target_label,
+                    resolved.target_host,
+                    resolved.formatted_size()
+                );
+            }
+            Err(_) => {
+                let _ = writeln!(
+                    out,
+                    "{:<22} {:<18} {:<26} {}",
+                    desc.slug,
+                    "unavailable",
+                    "-",
+                    desc.formatted_size()
+                );
+            }
+        }
     }
     0
 }
@@ -866,21 +945,24 @@ fn run_download<E: EnvLookup + Clone + 'static>(
     };
 
     // Preflight route resolution so configuration / source-asymmetry errors
-    // fail immediately before any file transfer begins.
+    // fail immediately before any file transfer begins, and explicitly disclose
+    // the resolved target host and estimated size for every checkpoint.
     let mut plan = Vec::with_capacity(ids.len());
     for id in ids {
         let desc = id.descriptor();
-        let dl_settings = settings_for_checkpoint(&effective, desc);
-        if let Err(dl_err) = resolve_route(desc, &dl_settings, &options.overrides) {
-            let msg = redact_secrets(&dl_err.to_string(), &secrets);
-            let hint = redact_secrets(&dl_err.user_hint(), &secrets);
-            let _ = writeln!(err, "[error] {}: {msg}", desc.slug);
-            let _ = writeln!(err, "  hint: {hint}");
-            if let Some(url) = desc.manual_url {
-                let _ = writeln!(err, "  manual_url: {url}");
+        let resolved = match resolve_route(desc, &effective.settings, &options.overrides) {
+            Ok(resolved) => resolved,
+            Err(dl_err) => {
+                let msg = redact_secrets(&dl_err.to_string(), &secrets);
+                let hint = redact_secrets(&dl_err.user_hint(), &secrets);
+                let _ = writeln!(err, "[error] {}: {msg}", desc.slug);
+                let _ = writeln!(err, "  hint: {hint}");
+                if let Some(url) = desc.manual_url {
+                    let _ = writeln!(err, "  manual_url: {url}");
+                }
+                return 1;
             }
-            return 1;
-        }
+        };
         let target_dir = target_dir_for_checkpoint(
             id,
             multiple,
@@ -889,16 +971,26 @@ fn run_download<E: EnvLookup + Clone + 'static>(
             &loaded.settings,
             &ctx.env,
         );
-        plan.push((id, target_dir, dl_settings));
+        plan.push((id, target_dir, resolved));
+    }
+
+    for (id, target_dir, resolved) in &plan {
+        let _ = writeln!(
+            out,
+            "[plan] {}: {} -> {}",
+            id.slug(),
+            resolved.pre_download_label(),
+            target_dir.display()
+        );
     }
 
     let manager = DownloadManager::new(|| {});
-    for (id, target_dir, dl_settings) in plan {
+    for (id, target_dir, _) in plan {
         let slug = id.slug();
         if let Err(dl_err) = manager.start_download(
             id,
             target_dir,
-            dl_settings,
+            effective.settings.clone(),
             Arc::clone(&store),
             options.clone(),
         ) {
@@ -1124,6 +1216,40 @@ mod tests {
                 },
             })
         );
+        assert_eq!(
+            parse_args(&vec_args(&["routes", "--source=auto"])),
+            Ok(Command::Routes {
+                route: RouteOverrides {
+                    source: Some(CliSource::Auto),
+                    hf_endpoint: None,
+                    proxy: None,
+                },
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_args(&["check", "music-generate"])),
+            Ok(Command::Check {
+                slugs: vec![CheckpointId::Yue2_3b, CheckpointId::Yue2Vae],
+                output_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_args(&["download", "music-all", "--source", "auto"])),
+            Ok(Command::Download {
+                targets: DownloadTargets::Slugs(vec![
+                    CheckpointId::MertV2FullSong,
+                    CheckpointId::SheetSage2,
+                    CheckpointId::Yue2_3b,
+                    CheckpointId::Yue2Vae,
+                ]),
+                route: RouteOverrides {
+                    source: Some(CliSource::Auto),
+                    hf_endpoint: None,
+                    proxy: None,
+                },
+                output_dir: None,
+            })
+        );
 
         for bad in [
             vec_args(&[]),
@@ -1166,7 +1292,7 @@ mod tests {
             skip_disk_check: true,
         };
 
-        // `list` shows all 9 checkpoints with remembered directory and readiness.
+        // `list` shows all 9 checkpoints (with lfm3-omni-2b on huggingface) and named bundles.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_with(&vec_args(&["list"]), &ctx, &mut out, &mut err);
@@ -1177,7 +1303,57 @@ mod tests {
         assert!(text.contains("ready"));
         assert!(text.contains("breeze-tts-2"));
         assert!(text.contains("lfm3-omni-2b"));
-        assert!(text.contains("manual"));
+        assert!(!text.contains("manual"));
+        assert!(text.contains("music-generate"));
+        assert!(text.contains("music-all"));
+        assert!(text.contains("yue2-3b,yue2-vae"));
+
+        // `check music-generate` expands to YuE2-3B + YuE2-Vae under --output-dir.
+        let music_root = root.join("music-check");
+        fs::create_dir_all(music_root.join("YuE2-3B")).unwrap();
+        fs::create_dir_all(music_root.join("YuE2-Vae")).unwrap();
+        fs::write(music_root.join("YuE2-3B/config.json"), "{}").unwrap();
+        fs::write(music_root.join("YuE2-3B/qwen.tiktoken"), "tok").unwrap();
+        fs::write(music_root.join("YuE2-3B/model.safetensors"), b"w").unwrap();
+        fs::write(music_root.join("YuE2-Vae/config.json"), "{}").unwrap();
+        fs::write(music_root.join("YuE2-Vae/model.safetensors"), b"w").unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with(
+            &vec_args(&[
+                "check",
+                "music-generate",
+                "--output-dir",
+                &music_root.display().to_string(),
+            ]),
+            &ctx,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("yue2-3b"));
+        assert!(text.contains("yue2-vae"));
+
+        // `check music-all` fails because MERT and SheetSage2 are missing.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with(
+            &vec_args(&[
+                "check",
+                "music-all",
+                "--output-dir",
+                &music_root.display().to_string(),
+            ]),
+            &ctx,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("MISSING mert-v2-fullsong"));
+        assert!(text.contains("MISSING sheetsage2"));
 
         // `check confucius4-r2t2` succeeds (exit 0).
         let mut out = Vec::new();
@@ -1259,7 +1435,7 @@ mod tests {
         assert!(!text.contains("ms_file_secret_xyz"));
         assert!(!text.contains("supersecretpass"));
 
-        // `--source mirror` without any configured endpoint fails with exit 2.
+        // Default `routes` (no settings file) activates `auto` and discloses per-checkpoint target hosts.
         let empty_ctx = CliContext {
             root: root.clone(),
             settings_path: Some(root.join("missing.json")),
@@ -1269,6 +1445,17 @@ mod tests {
             env: MapEnv::default(),
             skip_disk_check: true,
         };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with(&vec_args(&["routes"]), &empty_ctx, &mut out, &mut err);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let default_routes_text = String::from_utf8(out).unwrap();
+        assert!(default_routes_text.contains("auto — 智能直达"));
+        assert!(default_routes_text.contains("modelscope.cn"));
+        assert!(default_routes_text.contains("huggingface.co"));
+        assert!(default_routes_text.contains("lfm3-omni-2b"));
+
+        // `--source mirror` without any configured endpoint fails with exit 2.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_with(
@@ -1377,7 +1564,7 @@ mod tests {
             skip_disk_check: true,
         };
 
-        // Explicit `--source modelscope` on an HF-only checkpoint must fail cleanly.
+        // Explicit `--source modelscope` on an HF-only checkpoint (including lfm3-omni-2b) must fail cleanly.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_with(
@@ -1391,23 +1578,18 @@ mod tests {
         assert!(err_text.contains("Hugging Face"));
         assert!(!err_text.contains("hf_cli_mock_secret"));
 
-        // Manual-only checkpoint fails cleanly with manual URL hint.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_with(
-            &vec_args(&["download", "lfm3-omni-2b"]),
+            &vec_args(&["download", "lfm3-omni-2b", "--source", "modelscope"]),
             &ctx,
             &mut out,
             &mut err,
         );
         assert_eq!(code, 1);
-        assert!(
-            String::from_utf8(err)
-                .unwrap()
-                .contains("https://huggingface.co/LiquidAI/LFM3-Omni-2B")
-        );
+        assert!(String::from_utf8(err).unwrap().contains("Hugging Face"));
 
-        // Full download against mock HF endpoint writes verified weights and passes `check`.
+        // Full download against mock HF endpoint discloses target host/size before transfer, writes verified weights, and passes `check`.
         let endpoint = format!("http://{addr}");
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -1428,6 +1610,10 @@ mod tests {
         );
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         let out_text = String::from_utf8(out).unwrap();
+        assert!(
+            out_text.contains("[plan] confucius4-r2t2:") && out_text.contains(&addr.to_string()),
+            "expected pre-transfer target host disclosure in stdout, got:\n{out_text}"
+        );
         assert!(out_text.contains("[ready] confucius4-r2t2"));
         assert!(out_dir.join("download-manifest.json").is_file());
         assert!(
@@ -1442,6 +1628,162 @@ mod tests {
             &vec_args(&[
                 "check",
                 "confucius4-r2t2",
+                "--output-dir",
+                &out_dir.display().to_string(),
+            ]),
+            &ctx,
+            &mut check_out,
+            &mut check_err,
+        );
+        assert_eq!(check_code, 0);
+
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn download_music_generate_bundle_via_auto_route_discloses_host_verifies_and_passes_check() {
+        let root = temp_dir("bundle-dl");
+        let out_dir = root.join("music-models");
+        let yue_rev = "8f24312f187763b9854adeec87e437e2b03bbff1";
+        let vae_rev = "152733a19ad43aa67e367f9b5503ef8075bb5126";
+
+        let yue_files: HashMap<&'static str, Vec<u8>> = HashMap::from([
+            ("config.json", b"{}".to_vec()),
+            ("qwen.tiktoken", b"token".to_vec()),
+            ("model.safetensors", b"yue2-3b-weights".to_vec()),
+        ]);
+        let vae_files: HashMap<&'static str, Vec<u8>> = HashMap::from([
+            ("config.json", b"{}".to_vec()),
+            ("model.safetensors", b"yue2-vae-weights".to_vec()),
+        ]);
+
+        let build_meta = |rev: &str, files: &HashMap<&'static str, Vec<u8>>| {
+            let siblings: Vec<serde_json::Value> = files
+                .iter()
+                .map(|(name, body)| {
+                    let mut h = Sha256::new();
+                    h.update(body);
+                    let sha = format!("{:x}", h.finalize());
+                    serde_json::json!({
+                        "rfilename": name,
+                        "size": body.len(),
+                        "lfs": { "sha256": sha }
+                    })
+                })
+                .collect();
+            serde_json::json!({ "sha": rev, "siblings": siblings })
+                .to_string()
+                .into_bytes()
+        };
+        let yue_meta = build_meta(yue_rev, &yue_files);
+        let vae_meta = build_meta(vae_rev, &vae_files);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).is_err() {
+                            continue;
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_err()
+                                || line == "\r\n"
+                                || line.is_empty()
+                            {
+                                break;
+                            }
+                        }
+                        let (status, body) = if path.starts_with("/api/models/m-a-p/YuE2-3B/") {
+                            ("200 OK", yue_meta.clone())
+                        } else if path.starts_with("/api/models/m-a-p/YuE2-Vae/") {
+                            ("200 OK", vae_meta.clone())
+                        } else if let Some(fname) =
+                            path.strip_prefix(&format!("/m-a-p/YuE2-3B/resolve/{yue_rev}/"))
+                        {
+                            match yue_files.get(fname) {
+                                Some(data) => ("200 OK", data.clone()),
+                                None => ("404 Not Found", b"not found".to_vec()),
+                            }
+                        } else if let Some(fname) =
+                            path.strip_prefix(&format!("/m-a-p/YuE2-Vae/resolve/{vae_rev}/"))
+                        {
+                            match vae_files.get(fname) {
+                                Some(data) => ("200 OK", data.clone()),
+                                None => ("404 Not Found", b"not found".to_vec()),
+                            }
+                        } else {
+                            ("404 Not Found", b"not found".to_vec())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let ctx = CliContext {
+            root: root.clone(),
+            settings_path: Some(root.join("missing.json")),
+            settings_from_env: false,
+            credentials_path: None,
+            credentials_from_env: false,
+            env: MapEnv::new([
+                ("OMNI_HUB_MS_ENDPOINT", "http://127.0.0.1:1"),
+                ("OMNI_HUB_HF_ENDPOINT", endpoint.as_str()),
+            ]),
+            skip_disk_check: true,
+        };
+
+        // Default route is Auto: downloading HF-only bundle `music-generate` goes directly to HF without ModelScope error!
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with(
+            &vec_args(&[
+                "download",
+                "music-generate",
+                "--output-dir",
+                &out_dir.display().to_string(),
+            ]),
+            &ctx,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let out_text = String::from_utf8(out).unwrap();
+        assert!(out_text.contains("[plan] yue2-3b:"));
+        assert!(out_text.contains("[plan] yue2-vae:"));
+        assert!(out_text.contains(&addr.to_string()));
+        assert!(out_text.contains("[ready] yue2-3b"));
+        assert!(out_text.contains("[ready] yue2-vae"));
+
+        // `check music-generate` against the downloaded parent dir passes cleanly.
+        let mut check_out = Vec::new();
+        let mut check_err = Vec::new();
+        let check_code = run_with(
+            &vec_args(&[
+                "check",
+                "music-generate",
                 "--output-dir",
                 &out_dir.display().to_string(),
             ]),

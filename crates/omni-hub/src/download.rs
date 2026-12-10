@@ -83,10 +83,83 @@ impl EndpointOverrides {
 pub struct ResolvedRoute {
     pub source: DownloadSource,
     pub base_url: String,
+    pub target_host: String,
+    pub target_label: String,
+    pub estimated_bytes: u64,
+    pub is_custom_mirror: bool,
     pub repository: String,
     pub revision: String,
     pub used_fallback: bool,
     pub notice: Option<String>,
+}
+
+impl ResolvedRoute {
+    pub fn formatted_size(&self) -> String {
+        crate::catalog::format_bytes(self.estimated_bytes)
+    }
+
+    /// Short resolved target disclosure combining source label and host domain,
+    /// e.g. `Hugging Face (huggingface.co)` or `自定义 HF 镜像 (hf-mirror.com)`.
+    pub fn target_display(&self) -> String {
+        format!("{} ({})", self.target_label, self.target_host)
+    }
+
+    /// Pre-transfer disclosure string for CLI output and UI download buttons/subtitles,
+    /// e.g. `从 Hugging Face (huggingface.co) 下载 · 约 6.7 GB`.
+    pub fn pre_download_label(&self) -> String {
+        format!(
+            "从 {} 下载 · 约 {}",
+            self.target_display(),
+            self.formatted_size()
+        )
+    }
+}
+
+fn extract_host_authority(base_url: &str) -> String {
+    match url::Url::parse(base_url) {
+        Ok(parsed) => match (parsed.host_str(), parsed.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_owned(),
+            (None, _) => base_url.to_owned(),
+        },
+        Err(_) => base_url.to_owned(),
+    }
+}
+
+fn target_label_for(source: DownloadSource, is_custom_mirror: bool) -> String {
+    match (source, is_custom_mirror) {
+        (DownloadSource::ModelScope, _) => DownloadSource::ModelScope.display_name().to_owned(),
+        (DownloadSource::HuggingFace, true) => "自定义 HF 镜像".to_owned(),
+        (DownloadSource::HuggingFace, false) => {
+            DownloadSource::HuggingFace.display_name().to_owned()
+        }
+    }
+}
+
+fn build_resolved_route(
+    desc: &CheckpointDescriptor,
+    source: DownloadSource,
+    base_url: String,
+    pinned: crate::catalog::PinnedSource,
+    is_custom_mirror: bool,
+    used_fallback: bool,
+    notice: Option<String>,
+) -> ResolvedRoute {
+    let normalized_base = base_url.trim_end_matches('/').to_owned();
+    let target_host = extract_host_authority(&normalized_base);
+    let target_label = target_label_for(source, is_custom_mirror);
+    ResolvedRoute {
+        source,
+        base_url: normalized_base,
+        target_host,
+        target_label,
+        estimated_bytes: desc.estimated_bytes,
+        is_custom_mirror,
+        repository: pinned.repository.to_owned(),
+        revision: pinned.revision.to_owned(),
+        used_fallback,
+        notice,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,19 +355,65 @@ pub fn resolve_route(
     }
 
     match &settings.route {
+        DownloadRoute::Auto => {
+            if let Some(pinned) = desc.modelscope {
+                return Ok(build_resolved_route(
+                    desc,
+                    DownloadSource::ModelScope,
+                    overrides.modelscope_base_url.clone(),
+                    pinned,
+                    false,
+                    false,
+                    None,
+                ));
+            }
+            let Some(hf) = desc.huggingface else {
+                return Err(DownloadError::SourceUnavailableOnRoute {
+                    checkpoint: desc.display_name.to_owned(),
+                    selected_route: settings.route.display_label(),
+                    available_sources: desc.available_sources(),
+                    detail: "当前无可用下载源。".to_owned(),
+                });
+            };
+            if let Some(mirror_url) = settings.normalized_mirror_url() {
+                let normalized =
+                    validate_http_url("自定义镜像地址", &mirror_url, true).map_err(|e| {
+                        DownloadError::InvalidConfiguration {
+                            detail: e.to_string(),
+                        }
+                    })?;
+                Ok(build_resolved_route(
+                    desc,
+                    DownloadSource::HuggingFace,
+                    normalized,
+                    hf,
+                    true,
+                    false,
+                    None,
+                ))
+            } else {
+                Ok(build_resolved_route(
+                    desc,
+                    DownloadSource::HuggingFace,
+                    overrides.huggingface_base_url.clone(),
+                    hf,
+                    false,
+                    false,
+                    None,
+                ))
+            }
+        }
         DownloadRoute::ModelScope => {
             if let Some(pinned) = desc.modelscope {
-                return Ok(ResolvedRoute {
-                    source: DownloadSource::ModelScope,
-                    base_url: overrides
-                        .modelscope_base_url
-                        .trim_end_matches('/')
-                        .to_owned(),
-                    repository: pinned.repository.to_owned(),
-                    revision: pinned.revision.to_owned(),
-                    used_fallback: false,
-                    notice: None,
-                });
+                return Ok(build_resolved_route(
+                    desc,
+                    DownloadSource::ModelScope,
+                    overrides.modelscope_base_url.clone(),
+                    pinned,
+                    false,
+                    false,
+                    None,
+                ));
             }
             // HF-only checkpoint while ModelScope is selected.
             let Some(hf) = desc.huggingface else {
@@ -315,20 +434,18 @@ pub fn resolve_route(
                         desc.display_name
                     ),
                 }),
-                HfFallbackPolicy::UseHuggingFace => Ok(ResolvedRoute {
-                    source: DownloadSource::HuggingFace,
-                    base_url: overrides
-                        .huggingface_base_url
-                        .trim_end_matches('/')
-                        .to_owned(),
-                    repository: hf.repository.to_owned(),
-                    revision: hf.revision.to_owned(),
-                    used_fallback: true,
-                    notice: Some(format!(
+                HfFallbackPolicy::UseHuggingFace => Ok(build_resolved_route(
+                    desc,
+                    DownloadSource::HuggingFace,
+                    overrides.huggingface_base_url.clone(),
+                    hf,
+                    false,
+                    true,
+                    Some(format!(
                         "{} 仅发布于 Hugging Face，已按设置自动切换至 Hugging Face 官方线路。",
                         desc.display_name
                     )),
-                }),
+                )),
                 HfFallbackPolicy::UseCustomMirror { base_url } => {
                     let raw = if base_url.trim().is_empty() {
                         &settings.custom_mirror_url
@@ -341,17 +458,18 @@ pub fn resolve_route(
                                 detail: e.to_string(),
                             }
                         })?;
-                    Ok(ResolvedRoute {
-                        source: DownloadSource::HuggingFace,
-                        base_url: normalized.clone(),
-                        repository: hf.repository.to_owned(),
-                        revision: hf.revision.to_owned(),
-                        used_fallback: true,
-                        notice: Some(format!(
+                    Ok(build_resolved_route(
+                        desc,
+                        DownloadSource::HuggingFace,
+                        normalized.clone(),
+                        hf,
+                        true,
+                        true,
+                        Some(format!(
                             "{} 仅发布于 Hugging Face，已按设置自动切换至自定义镜像（{normalized}）。",
                             desc.display_name
                         )),
-                    })
+                    ))
                 }
             }
         }
@@ -364,17 +482,15 @@ pub fn resolve_route(
                     detail: format!("{} 未发布于 Hugging Face。", desc.display_name),
                 });
             };
-            Ok(ResolvedRoute {
-                source: DownloadSource::HuggingFace,
-                base_url: overrides
-                    .huggingface_base_url
-                    .trim_end_matches('/')
-                    .to_owned(),
-                repository: hf.repository.to_owned(),
-                revision: hf.revision.to_owned(),
-                used_fallback: false,
-                notice: None,
-            })
+            Ok(build_resolved_route(
+                desc,
+                DownloadSource::HuggingFace,
+                overrides.huggingface_base_url.clone(),
+                hf,
+                false,
+                false,
+                None,
+            ))
         }
         DownloadRoute::CustomMirror { base_url } => {
             let Some(hf) = desc.huggingface else {
@@ -390,14 +506,15 @@ pub fn resolve_route(
                     detail: e.to_string(),
                 }
             })?;
-            Ok(ResolvedRoute {
-                source: DownloadSource::HuggingFace,
-                base_url: normalized,
-                repository: hf.repository.to_owned(),
-                revision: hf.revision.to_owned(),
-                used_fallback: false,
-                notice: None,
-            })
+            Ok(build_resolved_route(
+                desc,
+                DownloadSource::HuggingFace,
+                normalized,
+                hf,
+                true,
+                false,
+                None,
+            ))
         }
     }
 }
@@ -643,6 +760,83 @@ fn apply_common_headers(req: ureq::Request, token: Option<&SecretString>) -> ure
     }
 }
 
+struct EndpointProbeOutcome {
+    host: String,
+    label: String,
+    reachable: bool,
+    auth_status: AuthProbeStatus,
+    latency_ms: u64,
+    error: Option<DownloadError>,
+}
+
+fn probe_single_endpoint(
+    agent: &ureq::Agent,
+    source: DownloadSource,
+    base_url: &str,
+    is_custom_mirror: bool,
+    store: &dyn CredentialStore,
+    proxy_configured: bool,
+) -> EndpointProbeOutcome {
+    let normalized = base_url.trim().trim_end_matches('/');
+    let host = extract_host_authority(normalized);
+    let label = target_label_for(source, is_custom_mirror);
+    let (token, secrets) = resolve_token(store, source);
+    let probe_url = match source {
+        DownloadSource::ModelScope => format!(
+            "{normalized}/api/v1/models/netease-youdao/Confucius4-R2T2/repo/files?Revision=master&Recursive=false"
+        ),
+        DownloadSource::HuggingFace => {
+            if token.as_ref().is_some_and(|t| !t.is_empty()) {
+                format!("{normalized}/api/whoami-v2")
+            } else {
+                format!(
+                    "{normalized}/api/models/BreezeBlue/Breeze-TTS-2/revision/3e28c5151381a722f1d8661b4118c298caa77aa4"
+                )
+            }
+        }
+    };
+
+    let started = Instant::now();
+    let req = apply_common_headers(agent.get(&probe_url), token.as_ref());
+    match req.call() {
+        Ok(_) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let auth_status = if token.as_ref().is_some_and(|t| !t.is_empty()) {
+                AuthProbeStatus::Authenticated
+            } else {
+                AuthProbeStatus::Anonymous
+            };
+            EndpointProbeOutcome {
+                host,
+                label,
+                reachable: true,
+                auth_status,
+                latency_ms,
+                error: None,
+            }
+        }
+        Err(err) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let dl_err = classify_ureq_error(err, source, proxy_configured, &secrets);
+            let auth_status = if dl_err.category() == ErrorCategory::Auth {
+                AuthProbeStatus::InvalidOrForbidden
+            } else if token.as_ref().is_some_and(|t| !t.is_empty()) {
+                AuthProbeStatus::Authenticated
+            } else {
+                AuthProbeStatus::Anonymous
+            };
+            EndpointProbeOutcome {
+                host,
+                label,
+                reachable: false,
+                auth_status,
+                latency_ms,
+                error: Some(dl_err),
+            }
+        }
+    }
+}
+
 /// Lightweight connectivity and credential probe that never downloads model
 /// weights.
 pub fn probe_connectivity(
@@ -665,30 +859,6 @@ pub fn probe_connectivity(
         };
     }
 
-    let (source, base_url) = match &settings.route {
-        DownloadRoute::ModelScope => (
-            DownloadSource::ModelScope,
-            options
-                .overrides
-                .modelscope_base_url
-                .trim_end_matches('/')
-                .to_owned(),
-        ),
-        DownloadRoute::HuggingFace => (
-            DownloadSource::HuggingFace,
-            options
-                .overrides
-                .huggingface_base_url
-                .trim_end_matches('/')
-                .to_owned(),
-        ),
-        DownloadRoute::CustomMirror { base_url } => (
-            DownloadSource::HuggingFace,
-            base_url.trim().trim_end_matches('/').to_owned(),
-        ),
-    };
-
-    let (token, secrets) = resolve_token(store, source);
     let proxy_configured = settings.normalized_proxy_url().is_some();
     let agent = match build_agent(settings, options) {
         Ok(agent) => agent,
@@ -704,63 +874,137 @@ pub fn probe_connectivity(
         }
     };
 
-    let probe_url = match source {
-        DownloadSource::ModelScope => format!(
-            "{base_url}/api/v1/models/netease-youdao/Confucius4-R2T2/repo/files?Revision=master&Recursive=false"
-        ),
-        DownloadSource::HuggingFace => {
-            if token.as_ref().is_some_and(|t| !t.is_empty()) {
-                format!("{base_url}/api/whoami-v2")
-            } else {
-                format!(
-                    "{base_url}/api/models/BreezeBlue/Breeze-TTS-2/revision/3e28c5151381a722f1d8661b4118c298caa77aa4"
-                )
-            }
-        }
-    };
+    if matches!(settings.route, DownloadRoute::Auto) {
+        let ms_outcome = probe_single_endpoint(
+            &agent,
+            DownloadSource::ModelScope,
+            &options.overrides.modelscope_base_url,
+            false,
+            store,
+            proxy_configured,
+        );
+        let (hf_url, hf_is_mirror) = match settings.normalized_mirror_url() {
+            Some(mirror) => (mirror, true),
+            None => (options.overrides.huggingface_base_url.clone(), false),
+        };
+        let hf_outcome = probe_single_endpoint(
+            &agent,
+            DownloadSource::HuggingFace,
+            &hf_url,
+            hf_is_mirror,
+            store,
+            proxy_configured,
+        );
 
-    let started = Instant::now();
-    let req = apply_common_headers(agent.get(&probe_url), token.as_ref());
-    match req.call() {
-        Ok(_) => {
-            let latency_ms = started.elapsed().as_millis() as u64;
-            let auth_status = if token.as_ref().is_some_and(|t| !t.is_empty()) {
-                AuthProbeStatus::Authenticated
-            } else {
-                AuthProbeStatus::Anonymous
-            };
+        let reachable = ms_outcome.reachable && hf_outcome.reachable;
+        let latency_ms = ms_outcome.latency_ms.max(hf_outcome.latency_ms);
+        let auth_status = if ms_outcome.auth_status == AuthProbeStatus::InvalidOrForbidden
+            || hf_outcome.auth_status == AuthProbeStatus::InvalidOrForbidden
+        {
+            AuthProbeStatus::InvalidOrForbidden
+        } else if ms_outcome.auth_status == AuthProbeStatus::Authenticated
+            || hf_outcome.auth_status == AuthProbeStatus::Authenticated
+        {
+            AuthProbeStatus::Authenticated
+        } else {
+            AuthProbeStatus::Anonymous
+        };
+        let first_err = ms_outcome.error.or(hf_outcome.error);
+        let message = if reachable {
             let auth_note = match auth_status {
                 AuthProbeStatus::Authenticated => "Token 鉴权通过",
                 AuthProbeStatus::Anonymous => "匿名访问正常（未配置 Token）",
                 AuthProbeStatus::InvalidOrForbidden => "鉴权失败",
             };
-            ConnectivityReport {
-                reachable: true,
-                route_label: route_label.clone(),
-                auth_status,
-                latency_ms,
-                message: format!("连接正常（{route_label} · {auth_note} · {latency_ms} ms）"),
-                error: None,
-            }
-        }
-        Err(err) => {
-            let latency_ms = started.elapsed().as_millis() as u64;
-            let dl_err = classify_ureq_error(err, source, proxy_configured, &secrets);
-            let auth_status = if dl_err.category() == ErrorCategory::Auth {
-                AuthProbeStatus::InvalidOrForbidden
-            } else if token.as_ref().is_some_and(|t| !t.is_empty()) {
-                AuthProbeStatus::Authenticated
+            format!(
+                "连接正常（{route_label}：{} {} 与 {} {} 均可达 · {auth_note} · {latency_ms} ms）",
+                ms_outcome.label, ms_outcome.host, hf_outcome.label, hf_outcome.host
+            )
+        } else {
+            let ms_state = if ms_outcome.reachable {
+                "可达"
             } else {
-                AuthProbeStatus::Anonymous
+                "不可达"
             };
-            ConnectivityReport {
-                reachable: false,
-                route_label,
-                auth_status,
-                latency_ms,
-                message: dl_err.user_hint(),
-                error: Some(dl_err),
-            }
+            let hf_state = if hf_outcome.reachable {
+                "可达"
+            } else {
+                "不可达"
+            };
+            let hint = first_err
+                .as_ref()
+                .map(DownloadError::user_hint)
+                .unwrap_or_default();
+            format!(
+                "{}（{}）{ms_state}；{}（{}）{hf_state}。{hint}",
+                ms_outcome.label, ms_outcome.host, hf_outcome.label, hf_outcome.host
+            )
+        };
+        return ConnectivityReport {
+            reachable,
+            route_label,
+            auth_status,
+            latency_ms,
+            message,
+            error: first_err,
+        };
+    }
+
+    let (source, base_url, is_custom_mirror) = match &settings.route {
+        DownloadRoute::Auto => unreachable!("handled above"),
+        DownloadRoute::ModelScope => (
+            DownloadSource::ModelScope,
+            options.overrides.modelscope_base_url.as_str(),
+            false,
+        ),
+        DownloadRoute::HuggingFace => (
+            DownloadSource::HuggingFace,
+            options.overrides.huggingface_base_url.as_str(),
+            false,
+        ),
+        DownloadRoute::CustomMirror { base_url } => {
+            (DownloadSource::HuggingFace, base_url.as_str(), true)
+        }
+    };
+
+    let outcome = probe_single_endpoint(
+        &agent,
+        source,
+        base_url,
+        is_custom_mirror,
+        store,
+        proxy_configured,
+    );
+    if outcome.reachable {
+        let auth_note = match outcome.auth_status {
+            AuthProbeStatus::Authenticated => "Token 鉴权通过",
+            AuthProbeStatus::Anonymous => "匿名访问正常（未配置 Token）",
+            AuthProbeStatus::InvalidOrForbidden => "鉴权失败",
+        };
+        ConnectivityReport {
+            reachable: true,
+            route_label: route_label.clone(),
+            auth_status: outcome.auth_status,
+            latency_ms: outcome.latency_ms,
+            message: format!(
+                "连接正常（{route_label} · {} · {auth_note} · {} ms）",
+                outcome.host, outcome.latency_ms
+            ),
+            error: None,
+        }
+    } else {
+        let message = outcome
+            .error
+            .as_ref()
+            .map(DownloadError::user_hint)
+            .unwrap_or_default();
+        ConnectivityReport {
+            reachable: false,
+            route_label,
+            auth_status: outcome.auth_status,
+            latency_ms: outcome.latency_ms,
+            message,
+            error: outcome.error,
         }
     }
 }
@@ -1382,7 +1626,7 @@ pub fn download_checkpoint(
 
     emit(DownloadEvent::Listing {
         checkpoint,
-        route_label: settings.route.display_label(),
+        route_label: route.target_display(),
     });
 
     control.check()?;
@@ -2551,6 +2795,398 @@ mod tests {
         }
         assert!(saw_ready, "expected DownloadEvent::Ready");
         assert!(!manager.is_active(CheckpointId::BreezeTts2));
+
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn auto_route_resolves_dual_source_and_hf_only_with_pre_transfer_host_disclosure() {
+        let overrides = EndpointOverrides::default();
+
+        // 1) Default Auto without custom mirror: dual-source -> ModelScope, HF-only -> HF official.
+        let auto_default = DownloadSettings::default();
+        assert_eq!(auto_default.route, DownloadRoute::Auto);
+
+        let asr_route = resolve_route(
+            CheckpointId::Confucius4R2t2.descriptor(),
+            &auto_default,
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(asr_route.source, DownloadSource::ModelScope);
+        assert_eq!(asr_route.base_url, "https://modelscope.cn");
+        assert_eq!(asr_route.target_host, "modelscope.cn");
+        assert_eq!(asr_route.target_label, "魔搭 ModelScope");
+        assert!(!asr_route.is_custom_mirror);
+        assert!(!asr_route.used_fallback);
+        assert_eq!(asr_route.estimated_bytes, 5_000_000_000);
+        assert!(asr_route.target_display().contains("modelscope.cn"));
+        assert!(asr_route.pre_download_label().contains("魔搭 ModelScope"));
+        assert!(asr_route.pre_download_label().contains("modelscope.cn"));
+        assert!(
+            asr_route
+                .pre_download_label()
+                .contains(&asr_route.formatted_size())
+        );
+
+        let tts_route = resolve_route(
+            CheckpointId::BreezeTts2.descriptor(),
+            &auto_default,
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(tts_route.source, DownloadSource::HuggingFace);
+        assert_eq!(tts_route.base_url, "https://huggingface.co");
+        assert_eq!(tts_route.target_host, "huggingface.co");
+        assert_eq!(tts_route.target_label, "Hugging Face");
+        assert!(!tts_route.is_custom_mirror);
+        assert!(!tts_route.used_fallback);
+        assert_eq!(tts_route.estimated_bytes, 7_200_000_000);
+        assert!(tts_route.pre_download_label().contains("Hugging Face"));
+        assert!(tts_route.pre_download_label().contains("huggingface.co"));
+
+        // 2) Auto with configured custom_mirror_url: dual-source stays on ModelScope, HF-only uses mirror.
+        let auto_mirror = DownloadSettings {
+            route: DownloadRoute::Auto,
+            custom_mirror_url: "https://hf-mirror.com/".to_owned(),
+            ..Default::default()
+        };
+        let asr_still_ms = resolve_route(
+            CheckpointId::QwenImage21Turbo.descriptor(),
+            &auto_mirror,
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(asr_still_ms.source, DownloadSource::ModelScope);
+        assert_eq!(asr_still_ms.target_host, "modelscope.cn");
+        assert!(!asr_still_ms.is_custom_mirror);
+
+        let tts_mirror = resolve_route(
+            CheckpointId::BreezeTts2.descriptor(),
+            &auto_mirror,
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(tts_mirror.source, DownloadSource::HuggingFace);
+        assert_eq!(tts_mirror.base_url, "https://hf-mirror.com");
+        assert_eq!(tts_mirror.target_host, "hf-mirror.com");
+        assert_eq!(tts_mirror.target_label, "自定义 HF 镜像");
+        assert!(tts_mirror.is_custom_mirror);
+        assert!(!tts_mirror.used_fallback);
+        assert!(tts_mirror.pre_download_label().contains("hf-mirror.com"));
+
+        // 3) Manual pinned routes remain strictly respected with accurate host metadata.
+        let pinned_ms = DownloadSettings {
+            route: DownloadRoute::ModelScope,
+            hf_fallback: HfFallbackPolicy::Prompt,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_route(
+                CheckpointId::BreezeTts2.descriptor(),
+                &pinned_ms,
+                &overrides
+            )
+            .unwrap_err()
+            .category(),
+            ErrorCategory::SourceUnavailable
+        );
+
+        let pinned_hf = DownloadSettings {
+            route: DownloadRoute::HuggingFace,
+            custom_mirror_url: "https://hf-mirror.com".to_owned(),
+            ..Default::default()
+        };
+        let asr_pinned_hf = resolve_route(
+            CheckpointId::Confucius4R2t2.descriptor(),
+            &pinned_hf,
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(asr_pinned_hf.source, DownloadSource::HuggingFace);
+        assert_eq!(asr_pinned_hf.target_host, "huggingface.co");
+        assert!(!asr_pinned_hf.is_custom_mirror);
+
+        let pinned_mirror = DownloadSettings {
+            route: DownloadRoute::CustomMirror {
+                base_url: "https://mirror.example.org:8443/hf/".to_owned(),
+            },
+            ..Default::default()
+        };
+        let asr_pinned_mirror = resolve_route(
+            CheckpointId::Confucius4R2t2.descriptor(),
+            &pinned_mirror,
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(asr_pinned_mirror.target_host, "mirror.example.org:8443");
+        assert!(asr_pinned_mirror.is_custom_mirror);
+    }
+
+    #[test]
+    fn auto_route_probes_both_endpoints_and_downloads_hf_only_directly_via_mirror() {
+        let tmp = temp_dir("auto-probe-dl");
+        let secret_val = "hf_auto_probe_secret_42";
+        let store = FileCredentialStore::with_env(
+            tmp.join("cred.json"),
+            MapEnv::new([("HF_TOKEN", secret_val)]),
+        );
+
+        let ms_server = MockServer::start(|req, stream| {
+            if req.path.starts_with("/api/v1/models/") {
+                write_response(
+                    stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json")],
+                    br#"{"Success":true,"Data":{"Files":[]}}"#,
+                );
+            } else {
+                write_response(stream, "500 Internal Server Error", &[], b"unexpected ms");
+            }
+        });
+        let official_hf_server = MockServer::start(|_, stream| {
+            write_response(
+                stream,
+                "500 Internal Server Error",
+                &[],
+                b"official hf should not be called when mirror configured",
+            );
+        });
+        let mirror_server = MockServer::start(|req, stream| {
+            if req.path.starts_with("/api/whoami-v2") {
+                write_response(
+                    stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json")],
+                    br#"{"name":"tester"}"#,
+                );
+            } else if req
+                .path
+                .starts_with("/api/models/BreezeBlue/Breeze-TTS-2/revision/")
+            {
+                let body = serde_json::json!({
+                    "sha": "3e28c5151381a722f1d8661b4118c298caa77aa4",
+                    "siblings": [
+                        {"rfilename": "config.json", "size": 2, "lfs": {"sha256": sha256_bytes(b"{}")}}
+                    ]
+                })
+                .to_string();
+                write_response(
+                    stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json")],
+                    body.as_bytes(),
+                );
+            } else {
+                write_response(stream, "200 OK", &[], b"{}");
+            }
+        });
+
+        let settings = DownloadSettings {
+            route: DownloadRoute::Auto,
+            custom_mirror_url: mirror_server.base_url.clone(),
+            ..Default::default()
+        };
+        let options = DownloadOptions {
+            overrides: EndpointOverrides {
+                modelscope_base_url: ms_server.base_url.clone(),
+                huggingface_base_url: official_hf_server.base_url.clone(),
+            },
+            ..Default::default()
+        };
+
+        let probe = probe_connectivity(&settings, &store, &options);
+        assert!(probe.reachable, "expected auto probe ok: {}", probe.message);
+        assert_eq!(probe.auth_status, AuthProbeStatus::Authenticated);
+        assert!(!probe.message.contains(secret_val));
+        assert!(official_hf_server.recorded().is_empty());
+
+        // Download HF-only checkpoint under Auto + custom_mirror_url: hits mirror directly, emits resolved host in Listing.
+        let listing_labels = Arc::new(Mutex::new(Vec::new()));
+        let listing_clone = Arc::clone(&listing_labels);
+        let route = download_checkpoint(
+            CheckpointId::BreezeTts2,
+            &tmp.join("breeze"),
+            &settings,
+            &store,
+            &options,
+            &DownloadControl::new(),
+            &move |ev| {
+                if let DownloadEvent::Listing { route_label, .. } = ev {
+                    listing_clone.lock().unwrap().push(route_label);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(route.base_url, mirror_server.base_url);
+        assert!(route.is_custom_mirror);
+        assert!(official_hf_server.recorded().is_empty());
+        let labels = listing_labels.lock().unwrap();
+        assert_eq!(labels.len(), 1);
+        assert!(
+            labels[0].contains(&route.target_host),
+            "Listing label must disclose resolved target host, got: {}",
+            labels[0]
+        );
+
+        // If HF mirror returns 401 under Auto, probe reports failure and redacts secret.
+        let bad_hf = MockServer::start(|req, stream| {
+            let msg = format!("bad auth {}", req.auth.as_deref().unwrap_or(""));
+            write_response(stream, "401 Unauthorized", &[], msg.as_bytes());
+        });
+        let failing_settings = DownloadSettings {
+            route: DownloadRoute::Auto,
+            custom_mirror_url: bad_hf.base_url.clone(),
+            ..Default::default()
+        };
+        let bad_probe = probe_connectivity(&failing_settings, &store, &options);
+        assert!(!bad_probe.reachable);
+        assert_eq!(bad_probe.auth_status, AuthProbeStatus::InvalidOrForbidden);
+        assert!(!bad_probe.message.contains(secret_val));
+
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn lfm3_omni_downloads_via_auto_route_with_resume_asset_filter_and_readiness() {
+        let tmp = temp_dir("lfm3-auto");
+        let model_dir = tmp.join("LFM3-Omni-2B");
+        let secret_val = "hf_lfm3_secret_777";
+        let store = FileCredentialStore::with_env(
+            tmp.join("cred.json"),
+            MapEnv::new([("HF_TOKEN", secret_val)]),
+        );
+
+        let rev = "8a1db8d1217a2d50931d2b2e65038c9b362e2a83";
+        let main_weights: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 239) as u8).collect();
+        let codec_weights: Vec<u8> = (0..(16 * 1024)).map(|i| (i % 199) as u8).collect();
+
+        // Pre-seed partial .part file for main weights to confirm HTTP Range resume.
+        fs::create_dir_all(&model_dir).unwrap();
+        let seed_len = 32 * 1024usize;
+        fs::write(
+            model_dir.join("model.safetensors.part"),
+            &main_weights[..seed_len],
+        )
+        .unwrap();
+
+        let files: HashMap<String, Vec<u8>> = HashMap::from([
+            (
+                "config.json".into(),
+                br#"{"model_type":"lfm3_omni"}"#.to_vec(),
+            ),
+            ("processor_config.json".into(), b"{}".to_vec()),
+            ("video_preprocessor_config.json".into(), b"{}".to_vec()),
+            ("generation_config.json".into(), b"{}".to_vec()),
+            ("chat_template.jinja".into(), b"{{ bos_token }}".to_vec()),
+            ("tokenizer.json".into(), b"{}".to_vec()),
+            ("tokenizer_config.json".into(), b"{}".to_vec()),
+            ("audio_tokenizer/config.json".into(), b"{}".to_vec()),
+            ("audio_tokenizer/model.safetensors".into(), codec_weights),
+            ("model.safetensors".into(), main_weights.clone()),
+            (".gitattributes".into(), b"ignored".to_vec()),
+            (
+                "assets/lfm3-omni-architecture-light.png".into(),
+                b"png".to_vec(),
+            ),
+        ]);
+        let files_arc = Arc::new(files);
+
+        let server = MockServer::start(move |req, stream| {
+            if req.path == format!("/api/models/LiquidAI/LFM3-Omni-2B/revision/{rev}?blobs=true") {
+                let siblings: Vec<_> = files_arc
+                    .iter()
+                    .map(|(name, bytes)| {
+                        serde_json::json!({
+                            "rfilename": name,
+                            "size": bytes.len(),
+                            "lfs": {"sha256": sha256_bytes(bytes)}
+                        })
+                    })
+                    .collect();
+                let body = serde_json::json!({
+                    "sha": rev,
+                    "siblings": siblings,
+                })
+                .to_string();
+                write_response(
+                    stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json")],
+                    body.as_bytes(),
+                );
+                return;
+            }
+            let prefix = format!("/LiquidAI/LFM3-Omni-2B/resolve/{rev}/");
+            if let Some(rel) = req.path.strip_prefix(&prefix)
+                && let Some(bytes) = files_arc.get(rel)
+            {
+                if let Some(range) = &req.range {
+                    let start: usize = range
+                        .trim_start_matches("bytes=")
+                        .trim_end_matches('-')
+                        .parse()
+                        .unwrap();
+                    let slice = &bytes[start..];
+                    let cr = format!("bytes {start}-{}/{}", bytes.len() - 1, bytes.len());
+                    write_response(
+                        stream,
+                        "206 Partial Content",
+                        &[("Content-Range", &cr)],
+                        slice,
+                    );
+                } else {
+                    write_response(stream, "200 OK", &[], bytes);
+                }
+                return;
+            }
+            write_response(stream, "404 Not Found", &[], b"not found");
+        });
+
+        let settings = DownloadSettings::default();
+        let options = DownloadOptions {
+            overrides: EndpointOverrides {
+                modelscope_base_url: "http://127.0.0.1:1".to_owned(),
+                huggingface_base_url: server.base_url.clone(),
+            },
+            ..Default::default()
+        };
+        let route = download_checkpoint(
+            CheckpointId::Lfm3Omni2b,
+            &model_dir,
+            &settings,
+            &store,
+            &options,
+            &DownloadControl::new(),
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(route.source, DownloadSource::HuggingFace);
+        assert_eq!(route.repository, "LiquidAI/LFM3-Omni-2B");
+        assert_eq!(route.revision, rev);
+        assert!(crate::catalog::inspect_readiness(CheckpointId::Lfm3Omni2b, &model_dir).ready);
+        assert!(
+            !model_dir
+                .join("assets/lfm3-omni-architecture-light.png")
+                .exists()
+        );
+        assert!(!model_dir.join(".gitattributes").exists());
+        assert_eq!(
+            fs::read(model_dir.join("model.safetensors")).unwrap(),
+            main_weights
+        );
+
+        let weight_req = server
+            .recorded()
+            .into_iter()
+            .find(|r| r.path.ends_with("/model.safetensors") && !r.path.contains("audio_tokenizer"))
+            .unwrap();
+        assert_eq!(weight_req.range.as_deref(), Some("bytes=32768-"));
+
+        let manifest = fs::read_to_string(model_dir.join("download-manifest.json")).unwrap();
+        assert!(manifest.contains(rev));
+        assert!(!manifest.contains(secret_val));
 
         fs::remove_dir_all(tmp).unwrap();
     }

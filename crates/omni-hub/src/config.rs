@@ -37,6 +37,7 @@ impl DownloadSource {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DownloadRoute {
     #[default]
+    Auto,
     ModelScope,
     HuggingFace,
     CustomMirror {
@@ -47,7 +48,8 @@ pub enum DownloadRoute {
 impl DownloadRoute {
     pub fn display_label(&self) -> String {
         match self {
-            Self::ModelScope => "魔搭 ModelScope（默认）".to_owned(),
+            Self::Auto => "智能直达（默认）".to_owned(),
+            Self::ModelScope => "魔搭 ModelScope".to_owned(),
             Self::HuggingFace => "Hugging Face 官方".to_owned(),
             Self::CustomMirror { base_url } => {
                 if base_url.trim().is_empty() {
@@ -96,7 +98,7 @@ fn default_max_concurrency() -> usize {
 impl Default for DownloadSettings {
     fn default() -> Self {
         Self {
-            route: DownloadRoute::ModelScope,
+            route: DownloadRoute::Auto,
             custom_mirror_url: String::new(),
             proxy_url: String::new(),
             hf_fallback: HfFallbackPolicy::Prompt,
@@ -352,5 +354,63 @@ mod tests {
         settings.proxy_url = "not-a-url".to_owned();
         let err = settings.validate().unwrap_err().to_string();
         assert!(err.contains("代理地址"));
+    }
+
+    #[test]
+    fn auto_route_is_default_and_deserializes_legacy_app_settings_without_breaking() {
+        assert_eq!(DownloadRoute::default(), DownloadRoute::Auto);
+        assert_eq!(DownloadSettings::default().route, DownloadRoute::Auto);
+        assert_eq!(AppSettings::default().download.route, DownloadRoute::Auto);
+        assert!(DownloadRoute::Auto.display_label().contains("智能直达"));
+        assert!(!DownloadRoute::ModelScope.display_label().contains("默认"));
+
+        // Existing app-settings.json files pinned to legacy routes keep their pinned route.
+        let legacy_ms: AppSettings = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "download": {
+                    "route": { "kind": "model_scope" },
+                    "custom_mirror_url": "",
+                    "proxy_url": "",
+                    "hf_fallback": { "kind": "prompt" },
+                    "max_concurrency": 2
+                },
+                "model_directories": {}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_ms.download.route, DownloadRoute::ModelScope);
+
+        let legacy_hf: AppSettings =
+            serde_json::from_str(r#"{"download":{"route":{"kind":"hugging_face"}}}"#).unwrap();
+        assert_eq!(legacy_hf.download.route, DownloadRoute::HuggingFace);
+
+        let legacy_mirror: AppSettings = serde_json::from_str(
+            r#"{"download":{"route":{"kind":"custom_mirror","base_url":"https://hf-mirror.com"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_mirror.download.route,
+            DownloadRoute::CustomMirror {
+                base_url: "https://hf-mirror.com".to_owned()
+            }
+        );
+
+        // Missing route field in older or minimal settings defaults to Auto.
+        let minimal: AppSettings = serde_json::from_str(r#"{"download":{}}"#).unwrap();
+        assert_eq!(minimal.download.route, DownloadRoute::Auto);
+
+        // Auto round-trips through JSON and validates optional custom_mirror_url.
+        let encoded = serde_json::to_string(&DownloadRoute::Auto).unwrap();
+        assert_eq!(encoded, r#"{"kind":"auto"}"#);
+        let decoded: DownloadRoute = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, DownloadRoute::Auto);
+
+        let bad_auto = DownloadSettings {
+            route: DownloadRoute::Auto,
+            custom_mirror_url: "ftp://bad.example".to_owned(),
+            ..Default::default()
+        };
+        assert!(bad_auto.validate().is_err());
     }
 }
