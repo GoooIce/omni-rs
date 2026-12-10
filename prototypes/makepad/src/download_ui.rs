@@ -5,6 +5,7 @@ use crate::models_state::{
     DownloadCommand, FallbackPreset, ModelsController, ProviderCommand, ProviderOutcome,
     RecoveryCardModel, RoutePreset, TokenCommand, TokenTarget, TokenView,
 };
+use crate::ui_feedback::{StatusTone, set_status_label};
 use crate::{ActionButtonState, App};
 use makepad_widgets::*;
 use omni_hub::catalog::CheckpointId;
@@ -486,6 +487,62 @@ impl App {
         crate::workspace_ui::choose_directory(cx, &current, &title);
     }
 
+    pub fn checkpoint_recovery_visible(&self, id: CheckpointId) -> bool {
+        let Some(d) = self.downloads.as_ref() else {
+            return false;
+        };
+        self.inline_recovery_card(d, id).visible
+    }
+
+    fn inline_recovery_card(&self, d: &UiState, id: CheckpointId) -> RecoveryCardModel {
+        match id {
+            CheckpointId::Confucius4R2t2 => {
+                let external = d.ctrl.is_slot_external(CapabilitySlot::Asr);
+                let mut card = d.ctrl.recovery_card(
+                    id,
+                    d.asr_missing_shown && !external,
+                    (!external).then_some(d.asr_load_error.as_deref()).flatten(),
+                );
+                if external {
+                    card.visible = false;
+                }
+                card
+            }
+            CheckpointId::BreezeTts2 => {
+                let external = d.ctrl.is_slot_external(CapabilitySlot::Tts);
+                let mut card = d.ctrl.recovery_card(
+                    id,
+                    d.tts_missing_shown && !external,
+                    (!external).then_some(d.tts_load_error.as_deref()).flatten(),
+                );
+                if external {
+                    card.visible = false;
+                }
+                card
+            }
+            CheckpointId::HyMt2_7b => {
+                let external = d.ctrl.is_slot_external(CapabilitySlot::Translation);
+                let mut card =
+                    d.ctrl
+                        .recovery_card(id, d.translation_missing_shown && !external, None);
+                if external {
+                    card.visible = false;
+                }
+                card
+            }
+            CheckpointId::QwenImage21Turbo => {
+                d.ctrl
+                    .recovery_card(id, d.image_missing_shown, d.image_load_error.as_deref())
+            }
+            CheckpointId::Lfm3Omni2b => d.ctrl.recovery_card(
+                id,
+                d.omni_missing_shown || self.workspace.is_omni(),
+                d.omni_load_error.as_deref(),
+            ),
+            _ => d.ctrl.recovery_card(id, false, None),
+        }
+    }
+
     fn apply_ready_checkpoint_to_panels(&mut self, cx: &mut Cx, id: CheckpointId, dir: &Path) {
         match id {
             CheckpointId::Confucius4R2t2 => {
@@ -496,9 +553,12 @@ impl App {
                     t.set_directory_ready_for_load(dir.to_path_buf());
                 }
                 self.ui.view(cx, ids!(tts_recovery)).set_visible(cx, false);
-                self.ui.label(cx, ids!(tts_status)).set_text(
+                set_status_label(
+                    &self.ui,
                     cx,
+                    ids!(tts_status),
                     "Breeze-TTS-2 下载并校验完成 · 点击「载入语音模型」即可使用",
+                    StatusTone::Ready,
                 );
             }
             CheckpointId::HyMt2_7b => {
@@ -511,9 +571,13 @@ impl App {
                 self.ui
                     .view(cx, ids!(translation_status_row))
                     .set_visible(cx, true);
-                self.ui
-                    .label(cx, ids!(translation_status))
-                    .set_text(cx, "Hy-MT2-7B 下载并校验完成 · 点击翻译即可自动载入");
+                set_status_label(
+                    &self.ui,
+                    cx,
+                    ids!(translation_status),
+                    "Hy-MT2-7B 下载并校验完成 · 点击翻译即可自动载入",
+                    StatusTone::Ready,
+                );
             }
             CheckpointId::QwenImage21Turbo => {
                 if let Some(img) = self.image.as_mut() {
@@ -523,9 +587,12 @@ impl App {
                 self.ui
                     .view(cx, ids!(image_recovery))
                     .set_visible(cx, false);
-                self.ui.label(cx, ids!(image_status)).set_text(
+                set_status_label(
+                    &self.ui,
                     cx,
+                    ids!(image_status),
                     "Qwen-Image-2.1-Turbo 下载并校验完成 · 点击「载入图像模型」即可使用",
+                    StatusTone::Ready,
                 );
             }
             CheckpointId::MertV2FullSong
@@ -537,9 +604,13 @@ impl App {
                     .text_input(cx, ids!(omni_model))
                     .set_text(cx, &dir.to_string_lossy());
                 self.ui.view(cx, ids!(omni_recovery)).set_visible(cx, false);
-                self.ui
-                    .label(cx, ids!(omni_status))
-                    .set_text(cx, "LFM3-Omni-2B 下载并校验完成 · 点击「载入」即可使用");
+                set_status_label(
+                    &self.ui,
+                    cx,
+                    ids!(omni_status),
+                    "LFM3-Omni-2B 下载并校验完成 · 点击「载入模型」即可使用",
+                    StatusTone::Ready,
+                );
             }
         }
     }
@@ -1133,18 +1204,8 @@ impl App {
             .label(cx, ids!(translation_provider_badge))
             .set_text(cx, &tr_badge);
 
-        // Refresh all 6 inline workbench recovery cards (suppressed when slot is External).
-        let asr_external = d.ctrl.is_slot_external(CapabilitySlot::Asr);
-        let mut asr_card = d.ctrl.recovery_card(
-            CheckpointId::Confucius4R2t2,
-            d.asr_missing_shown && !asr_external,
-            (!asr_external)
-                .then_some(d.asr_load_error.as_deref())
-                .flatten(),
-        );
-        if asr_external {
-            asr_card.visible = false;
-        }
+        // Refresh all 5 inline workbench recovery cards (suppressed when slot is External).
+        let asr_card = self.inline_recovery_card(d, CheckpointId::Confucius4R2t2);
         self.paint_inline_recovery(
             cx,
             &asr_card,
@@ -1159,17 +1220,7 @@ impl App {
             !self.transcription.busy(),
         );
 
-        let tts_external = d.ctrl.is_slot_external(CapabilitySlot::Tts);
-        let mut tts_card = d.ctrl.recovery_card(
-            CheckpointId::BreezeTts2,
-            d.tts_missing_shown && !tts_external,
-            (!tts_external)
-                .then_some(d.tts_load_error.as_deref())
-                .flatten(),
-        );
-        if tts_external {
-            tts_card.visible = false;
-        }
+        let tts_card = self.inline_recovery_card(d, CheckpointId::BreezeTts2);
         self.paint_inline_recovery(
             cx,
             &tts_card,
@@ -1184,15 +1235,7 @@ impl App {
             true,
         );
 
-        let tr_external = d.ctrl.is_slot_external(CapabilitySlot::Translation);
-        let mut tr_card = d.ctrl.recovery_card(
-            CheckpointId::HyMt2_7b,
-            d.translation_missing_shown && !tr_external,
-            None,
-        );
-        if tr_external {
-            tr_card.visible = false;
-        }
+        let tr_card = self.inline_recovery_card(d, CheckpointId::HyMt2_7b);
         self.paint_inline_recovery(
             cx,
             &tr_card,
@@ -1207,11 +1250,7 @@ impl App {
             true,
         );
 
-        let image_card = d.ctrl.recovery_card(
-            CheckpointId::QwenImage21Turbo,
-            d.image_missing_shown,
-            d.image_load_error.as_deref(),
-        );
+        let image_card = self.inline_recovery_card(d, CheckpointId::QwenImage21Turbo);
         self.paint_inline_recovery(
             cx,
             &image_card,
@@ -1226,12 +1265,7 @@ impl App {
             true,
         );
 
-        let omni_show = d.omni_missing_shown || self.workspace.is_omni();
-        let omni_card = d.ctrl.recovery_card(
-            CheckpointId::Lfm3Omni2b,
-            omni_show,
-            d.omni_load_error.as_deref(),
-        );
+        let omni_card = self.inline_recovery_card(d, CheckpointId::Lfm3Omni2b);
         self.paint_inline_recovery(
             cx,
             &omni_card,

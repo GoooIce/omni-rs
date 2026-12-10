@@ -21,7 +21,9 @@ impl Snapshot {
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self {
                 Self::Audio(samples) => save_wav(&samples, &path),
-                Self::Image(image) => image.save_png(&path).map_err(|e| e.to_string()),
+                Self::Image(image) => image.save_png(&path).map_err(|e| {
+                    crate::ui_feedback::format_file_io_error("保存路径", &path, &e.to_string())
+                }),
             }))
             .unwrap_or_else(|_| Err("保存失败，请重试".into()))
             .map(|_| format!("已保存：{}", path.display()));
@@ -45,13 +47,17 @@ fn save_wav(samples: &[f32], path: &Path) -> Result<(), String> {
                 sample_format: hound::SampleFormat::Int,
             },
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::ui_feedback::format_file_io_error("保存路径", path, &e.to_string()))?;
         for value in samples {
             writer
                 .write_sample((value.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    crate::ui_feedback::format_file_io_error("保存路径", path, &e.to_string())
+                })?;
         }
-        writer.finalize().map_err(|e| e.to_string())
+        writer
+            .finalize()
+            .map_err(|e| crate::ui_feedback::format_file_io_error("保存路径", path, &e.to_string()))
     })
 }
 fn atomic_write(
@@ -74,7 +80,8 @@ fn atomic_write(
     ));
     let temporary = Temporary(path.with_file_name(name));
     write(&temporary.0)?;
-    std::fs::rename(&temporary.0, path).map_err(|e| e.to_string())
+    std::fs::rename(&temporary.0, path)
+        .map_err(|e| crate::ui_feedback::format_file_io_error("保存路径", path, &e.to_string()))
 }
 
 #[cfg(test)]

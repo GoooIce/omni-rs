@@ -1,4 +1,8 @@
 use crate::protocol::{self, Update};
+use crate::ui_feedback::{
+    StatusTone, format_external_error, resolve_primary_cta_owner, sanitize_raw_io_error,
+    set_status_label,
+};
 use crate::{ActionButtonState, App, engine, model_location};
 use makepad_widgets::*;
 
@@ -27,6 +31,7 @@ struct TranscriptionControls {
     inference_busy: bool,
     external: bool,
     uploading: bool,
+    recovery_visible: bool,
 }
 
 #[derive(Default)]
@@ -81,7 +86,11 @@ impl App {
         self.ui
             .view(cx, ids!(model_recovery))
             .set_visible(cx, false);
-        self.status(cx, "Confucius4-R2T2 下载并校验完成 · 正在自动载入…");
+        self.status_with_tone(
+            cx,
+            "Confucius4-R2T2 下载并校验完成 · 正在自动载入…",
+            StatusTone::Warning,
+        );
         if self.workspace.is_speech() && !self.inference_busy() && !self.transcription.busy {
             self.start_model_load(cx);
         }
@@ -118,19 +127,24 @@ impl App {
             .label(cx, ids!(backend))
             .set_text(cx, crate::gpu::initial_backend_label());
         if self.slot_is_external(omni_hub::providers::CapabilitySlot::Asr) {
-            self.status(
+            self.status_with_tone(
                 cx,
                 &format!(
                     "已就绪（{} · 文件整段与录音后批处理模式）",
                     self.slot_badge(omni_hub::providers::CapabilitySlot::Asr)
                 ),
+                StatusTone::Ready,
             );
             self.refresh_speed_choices(cx);
         } else if self.workspace.is_speech() {
             self.start_model_load(cx);
         } else {
             self.transcription.pending_model_load = true;
-            self.status(cx, "转写模型尚未载入 · 进入语音工作区后自动加载");
+            self.status_with_tone(
+                cx,
+                "转写模型尚未载入 · 进入语音工作区后自动加载",
+                StatusTone::Warning,
+            );
         }
     }
 
@@ -145,18 +159,27 @@ impl App {
             self.ui
                 .view(cx, ids!(model_recovery))
                 .set_visible(cx, false);
-            self.status(
+            self.status_with_tone(
                 cx,
                 &format!(
                     "已切至{} · 整段/录音后批处理模式（不提供本地低延迟流式字幕）",
                     self.slot_badge(omni_hub::providers::CapabilitySlot::Asr)
                 ),
+                StatusTone::Ready,
             );
         } else if self.transcription.ready {
-            self.status(cx, "已切回本地模型 · Confucius4-R2T2 流式转写就绪");
+            self.status_with_tone(
+                cx,
+                "已切回本地模型 · Confucius4-R2T2 流式转写就绪",
+                StatusTone::Ready,
+            );
         } else {
             self.transcription.pending_model_load = true;
-            self.status(cx, "已切回本地模型 · 正在准备加载 Confucius4-R2T2…");
+            self.status_with_tone(
+                cx,
+                "已切回本地模型 · 正在准备加载 Confucius4-R2T2…",
+                StatusTone::Warning,
+            );
             if !self.settings_panel_open() && self.workspace.is_speech() && !self.inference_busy() {
                 self.start_model_load(cx);
             }
@@ -186,13 +209,17 @@ impl App {
                 flag.store(true, std::sync::atomic::Ordering::Release);
                 self.transcription.external_uploading = true;
                 self.transcription.controls = None;
-                self.status(cx, "录音结束 · 正在上传至外部网关批处理转写…");
+                self.status_with_tone(
+                    cx,
+                    "录音结束 · 正在上传至外部网关批处理转写…",
+                    StatusTone::Warning,
+                );
                 return;
             }
         }
         self.transcription.stopping = true;
         self.submit_transcription(cx, "stop");
-        self.status(cx, "正在打断识别 · 保留已确认文字…");
+        self.status_with_tone(cx, "正在打断识别 · 保留已确认文字…", StatusTone::Warning);
     }
 
     pub fn poll_transcription(&mut self, cx: &mut Cx, _event: &Event) {
@@ -211,6 +238,10 @@ impl App {
         let busy = self.transcription.busy || self.inference_busy();
         let external = self.slot_is_external(omni_hub::providers::CapabilitySlot::Asr);
         let uploading = self.transcription.external_uploading;
+        let recovery_visible =
+            self.checkpoint_recovery_visible(omni_hub::catalog::CheckpointId::Confucius4R2t2);
+        let cta_enabled =
+            resolve_primary_cta_owner(external, recovery_visible).work_action_enabled();
 
         let effective_ready = external || self.transcription.ready;
         let state = TranscriptionControls {
@@ -222,6 +253,7 @@ impl App {
             inference_busy: self.inference_busy(),
             external,
             uploading,
+            recovery_visible,
         };
         if self.transcription.controls == Some(state) {
             return;
@@ -238,7 +270,7 @@ impl App {
             .set_action_enabled(cx, !busy && !external);
         self.ui.button(cx, ids!(transcribe)).set_text(
             cx,
-            if effective_ready || self.transcription.loading {
+            if effective_ready || self.transcription.loading || !cta_enabled {
                 "开始转写"
             } else {
                 "载入转写模型"
@@ -246,7 +278,7 @@ impl App {
         );
         self.ui
             .button(cx, ids!(transcribe))
-            .set_action_enabled(cx, !busy && !self.transcription.loading);
+            .set_action_enabled(cx, !busy && !self.transcription.loading && cta_enabled);
         self.ui
             .button(cx, ids!(sample))
             .set_action_enabled(cx, !busy);
@@ -295,9 +327,9 @@ impl App {
             .set_action_enabled(cx, !self.transcription.transcript.is_empty());
     }
 
-    fn status(&self, cx: &mut Cx, text: &str) {
+    fn status_with_tone(&self, cx: &mut Cx, text: &str, tone: StatusTone) {
         let shown = text.replacen("模型已就绪", "转写已就绪", 1);
-        self.ui.label(cx, ids!(status)).set_text(cx, &shown);
+        set_status_label(&self.ui, cx, ids!(status), &shown, tone);
     }
 
     fn show_input_status(&self, cx: &mut Cx, text: &str) {
@@ -475,7 +507,7 @@ impl App {
             .set_visible(cx, false);
         self.set_model_progress(cx, 0.0);
         self.ui.view(cx, ids!(model_progress)).set_visible(cx, true);
-        self.status(cx, "正在加载 Confucius4-R2T2…");
+        self.status_with_tone(cx, "正在加载 Confucius4-R2T2…", StatusTone::Warning);
         self.submit_transcription(cx, "load");
     }
 
@@ -530,7 +562,7 @@ impl App {
                 self.transcription.ready = true;
                 self.transcription.busy = false;
                 self.transcription.loading = false;
-                self.status(cx, &update.message);
+                self.status_with_tone(cx, &update.message, StatusTone::Ready);
                 self.clear_panel_load_error(cx, omni_hub::catalog::CheckpointId::Confucius4R2t2);
                 self.ui
                     .view(cx, ids!(model_progress))
@@ -546,19 +578,23 @@ impl App {
                         std::path::Path::new(&path),
                     );
                     if let Err(error) = result {
-                        self.status(cx, &format!("模型已就绪 · 目录未能保存：{error}"));
+                        self.status_with_tone(
+                            cx,
+                            &format!("模型已就绪 · 目录未能保存：{error}"),
+                            StatusTone::Warning,
+                        );
                     }
                 }
             }
             "loading" | "progress" | "notice" => {
-                self.status(cx, &update.message);
+                self.status_with_tone(cx, &update.message, StatusTone::Warning);
                 if update.kind == "loading" {
                     self.set_model_progress(cx, update.progress);
                 }
             }
             "missing" => {
                 self.transcription.ready = false;
-                self.status(cx, &update.message);
+                self.status_with_tone(cx, &update.message, StatusTone::Error);
                 self.ui
                     .view(cx, ids!(model_progress))
                     .set_visible(cx, false);
@@ -577,7 +613,7 @@ impl App {
                 self.ui
                     .view(cx, ids!(model_progress))
                     .set_visible(cx, false);
-                self.status(cx, &update.message);
+                self.status_with_tone(cx, &update.message, StatusTone::Warning);
             }
             "capture" => {
                 if self.transcription.microphone && self.transcription.busy {
@@ -634,7 +670,7 @@ impl App {
                         );
                     }
                     self.transcription.microphone = false;
-                    self.status(
+                    self.status_with_tone(
                         cx,
                         if !update.message.is_empty() {
                             &update.message
@@ -643,9 +679,14 @@ impl App {
                         } else {
                             "转写完成 · 可再次运行观察预热后的速度"
                         },
+                        if update.cancelled {
+                            StatusTone::Warning
+                        } else {
+                            StatusTone::Ready
+                        },
                     );
                 } else {
-                    self.status(
+                    self.status_with_tone(
                         cx,
                         if self.transcription.stopping {
                             "正在打断识别 · 保留已确认文字…"
@@ -654,6 +695,7 @@ impl App {
                         } else {
                             "正在转写 · 界面可以继续操作"
                         },
+                        StatusTone::Warning,
                     );
                 }
             }
@@ -670,33 +712,35 @@ impl App {
                 self.transcription.microphone = false;
                 self.transcription.finish_recording = None;
                 self.transcription.external_uploading = false;
-                let status_text = if update.kind == "cancelled" {
-                    update.message.clone()
-                } else {
-                    format!("错误：{}", update.message)
-                };
-                self.status(cx, &status_text);
+                if matches!(update.kind.as_str(), "cancelled" | "load_cancelled") {
+                    self.status_with_tone(cx, &update.message, StatusTone::Warning);
+                    return;
+                }
+                let clean_message =
+                    sanitize_raw_io_error(&update.message, "请检查模型目录或所选音频文件");
                 if self.slot_is_external(omni_hub::providers::CapabilitySlot::Asr) {
-                    if update.kind != "cancelled" {
-                        self.transcription.external_error = Some(update.message.clone());
-                        self.ui.label(cx, ids!(asr_ext_error_info)).set_text(
-                            cx,
-                            &format!("外部转写失败（不会静默回退本地）：{}", update.message),
-                        );
-                        self.ui
-                            .view(cx, ids!(asr_external_error))
-                            .set_visible(cx, true);
-                    }
-                } else if !self.transcription.ready && update.kind != "cancelled" {
+                    self.transcription.external_error = Some(clean_message.clone());
+                    let presented = format_external_error("语音转写", &clean_message);
+                    self.status_with_tone(cx, &presented.status_line, StatusTone::Error);
                     self.ui
-                        .view(cx, ids!(model_progress))
-                        .set_visible(cx, false);
-                    self.ui.view(cx, ids!(model_recovery)).set_visible(cx, true);
-                    self.notify_panel_load_error(
-                        cx,
-                        omni_hub::catalog::CheckpointId::Confucius4R2t2,
-                        &update.message,
-                    );
+                        .label(cx, ids!(asr_ext_error_info))
+                        .set_text(cx, &presented.card_detail);
+                    self.ui
+                        .view(cx, ids!(asr_external_error))
+                        .set_visible(cx, true);
+                } else {
+                    self.status_with_tone(cx, &format!("错误：{clean_message}"), StatusTone::Error);
+                    if !self.transcription.ready {
+                        self.ui
+                            .view(cx, ids!(model_progress))
+                            .set_visible(cx, false);
+                        self.ui.view(cx, ids!(model_recovery)).set_visible(cx, true);
+                        self.notify_panel_load_error(
+                            cx,
+                            omni_hub::catalog::CheckpointId::Confucius4R2t2,
+                            &clean_message,
+                        );
+                    }
                 }
             }
             _ => (),
@@ -714,7 +758,7 @@ impl App {
                 Err(error) => {
                     self.transcription.busy = false;
                     self.transcription.microphone = false;
-                    self.status(cx, &error);
+                    self.status_with_tone(cx, &error, StatusTone::Error);
                     return;
                 }
             }
@@ -801,12 +845,13 @@ impl App {
                     if let Some(path) = paths.first() {
                         self.set_audio_path_text(cx, &path.to_string_lossy());
                         self.refresh_audio_file(cx);
-                        self.status(
+                        self.status_with_tone(
                             cx,
                             &format!(
                                 "已选择 {} · 可以开始转写",
                                 self.ui.label(cx, ids!(audio_file)).text()
                             ),
+                            StatusTone::Ready,
                         );
                     }
                 }
@@ -846,7 +891,11 @@ impl App {
                     self.transcription.picking_model = false;
                     self.transcription.busy = false;
                     self.transcription.loading = false;
-                    self.status(cx, "尚未选择模型 · 选择模型目录后自动加载");
+                    self.status_with_tone(
+                        cx,
+                        "尚未选择模型 · 选择模型目录后自动加载",
+                        StatusTone::Warning,
+                    );
                 }
                 _ => (),
             }
@@ -941,7 +990,7 @@ impl App {
             } else {
                 self.refresh_language_choices(cx);
                 if let Err(error) = protocol::asr_language(trimmed) {
-                    self.status(cx, &error);
+                    self.status_with_tone(cx, &error, StatusTone::Error);
                 }
             }
         }
@@ -968,7 +1017,7 @@ impl App {
             let sample = std::fs::canonicalize(&sample).unwrap_or(sample);
             self.set_audio_path_text(cx, &sample.to_string_lossy());
             self.refresh_audio_file(cx);
-            self.status(cx, "已填入官方示例 · 可以开始转写");
+            self.status_with_tone(cx, "已填入官方示例 · 可以开始转写", StatusTone::Ready);
         }
         if self.ui.button(cx, ids!(transcribe)).clicked(actions)
             && !self.transcription.busy
@@ -980,20 +1029,21 @@ impl App {
                 return;
             }
             if let Err(error) = protocol::asr_language(&self.asr_language_raw(cx)) {
-                self.status(cx, &error);
+                self.status_with_tone(cx, &error, StatusTone::Error);
                 return;
             }
             self.transcription.busy = true;
             self.transcription.transcript.clear();
             self.ui.text_input(cx, ids!(transcript)).set_text(cx, "");
             self.set_transcript_language(cx, "");
-            self.status(
+            self.status_with_tone(
                 cx,
                 if external {
                     "开始外部整段转写 · 正在准备上传 WAV…"
                 } else {
                     "开始转写 · 首次运行可能需要较长时间"
                 },
+                StatusTone::Warning,
             );
             self.submit_transcription(cx, "transcribe");
         }
@@ -1005,7 +1055,7 @@ impl App {
             && mic_ready
         {
             if let Err(error) = protocol::asr_language(&self.asr_language_raw(cx)) {
-                self.status(cx, &error);
+                self.status_with_tone(cx, &error, StatusTone::Error);
                 return;
             }
             self.transcription.busy = true;
@@ -1016,13 +1066,14 @@ impl App {
             self.set_transcript_language(cx, "");
             self.show_input_status(cx, "正在打开默认输入设备…");
             let ext_mic = self.slot_is_external(omni_hub::providers::CapabilitySlot::Asr);
-            self.status(
+            self.status_with_tone(
                 cx,
                 if ext_mic {
                     "外部 ASR 批处理录音中 · 说完请点击「结束录音并转写」上传"
                 } else {
                     "正在开启麦克风 · 首次使用请允许录音权限"
                 },
+                StatusTone::Warning,
             );
             self.submit_transcription(cx, "microphone");
         }

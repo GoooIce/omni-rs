@@ -211,7 +211,16 @@ impl crate::engine_harness::Adapter for Worker {
                     context.loading(progress, message);
                 },
             )
-            .map_err(Failure::from)?,
+            .map_err(|err| match Failure::from(err) {
+                Failure::Cancelled => Failure::Cancelled,
+                Failure::Error(msg) => {
+                    Failure::Error(crate::ui_feedback::format_checkpoint_io_error(
+                        CheckpointId::BreezeTts2,
+                        path,
+                        &msg,
+                    ))
+                }
+            })?,
         );
         let mut ready = Update::status(
             "ready",
@@ -380,7 +389,13 @@ impl crate::engine_harness::Adapter for Worker {
                 }
                 if let Some(ReferenceInput::File { path, text }) = reference {
                     sender.publish(Update::status("reference", "读取参考 WAV…"));
-                    let samples = reference::read_wav(&path).map_err(Failure::from)?;
+                    let samples =
+                        reference::read_wav(&path).map_err(|err| match Failure::from(err) {
+                            Failure::Cancelled => Failure::Cancelled,
+                            Failure::Error(msg) => Failure::Error(
+                                crate::ui_feedback::format_file_io_error("参考 WAV", &path, &msg),
+                            ),
+                        })?;
                     let codes = if let Some((cached, codes)) = reference_cache.as_ref() {
                         (cached == &samples).then(|| codes.clone())
                     } else {
@@ -404,7 +419,18 @@ impl crate::engine_harness::Adapter for Worker {
                                     dev,
                                     &stop,
                                 )
-                                .map_err(Failure::from)?,
+                                .map_err(
+                                    |err| match Failure::from(err) {
+                                        Failure::Cancelled => Failure::Cancelled,
+                                        Failure::Error(msg) => Failure::Error(
+                                            crate::ui_feedback::format_checkpoint_io_error(
+                                                CheckpointId::BreezeTts2,
+                                                model_path,
+                                                &msg,
+                                            ),
+                                        ),
+                                    },
+                                )?,
                             );
                         }
                         let encoded = reference_encoder
@@ -450,7 +476,16 @@ impl crate::engine_harness::Adapter for Worker {
                             dev,
                             stop,
                         )
-                        .map_err(Failure::from)?,
+                        .map_err(|err| match Failure::from(err) {
+                            Failure::Cancelled => Failure::Cancelled,
+                            Failure::Error(msg) => {
+                                Failure::Error(crate::ui_feedback::format_checkpoint_io_error(
+                                    CheckpointId::BreezeTts2,
+                                    model_path,
+                                    &msg,
+                                ))
+                            }
+                        })?,
                     );
                 }
                 // Keep synthesis/save usable on machines with no audio output.
@@ -597,7 +632,16 @@ impl crate::engine_harness::Adapter for Worker {
                             dev,
                             &stop,
                         )
-                        .map_err(Failure::from)?,
+                        .map_err(|err| match Failure::from(err) {
+                            Failure::Cancelled => Failure::Cancelled,
+                            Failure::Error(msg) => {
+                                Failure::Error(crate::ui_feedback::format_checkpoint_io_error(
+                                    CheckpointId::BreezeTts2,
+                                    model_path,
+                                    &msg,
+                                ))
+                            }
+                        })?,
                     );
                 }
                 let encoded = if stop.load(Ordering::Acquire) {

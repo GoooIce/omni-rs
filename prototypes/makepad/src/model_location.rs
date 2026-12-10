@@ -198,7 +198,9 @@ pub fn remember_checkpoint(
     settings_path: &Path,
     env: &dyn EnvLookup,
 ) -> Result<PathBuf, String> {
-    let canonical = directory.canonicalize().map_err(|e| e.to_string())?;
+    let canonical = directory.canonicalize().map_err(|e| {
+        crate::ui_feedback::format_checkpoint_io_error(id, directory, &e.to_string())
+    })?;
     if let Some(legacy_file) = explicit_legacy_settings_path(id, env) {
         write_legacy_directory(&legacy_file, &canonical)?;
         if non_empty_env(env, OMNI_SETTINGS_ENV).is_some() {
@@ -244,7 +246,7 @@ pub fn check_checkpoint_ready(id: CheckpointId, directory: &Path) -> Result<(), 
     if report.ready {
         Ok(())
     } else {
-        Err(report.diagnostic_message())
+        Err(crate::ui_feedback::format_readiness_diagnostic(&report))
     }
 }
 

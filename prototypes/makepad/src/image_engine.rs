@@ -187,7 +187,15 @@ impl Worker {
                     u.progress = 0.6 * p.current as f64 / p.total.max(1) as f64;
                     context.updates.publish(u);
                 },
-            )?;
+            )
+            .map_err(|err| match err {
+                Error::Cancelled => Error::Cancelled,
+                other => Error::Config(crate::ui_feedback::format_checkpoint_io_error(
+                    omni_hub::catalog::CheckpointId::QwenImage21Turbo,
+                    checkpoint,
+                    &other.to_string(),
+                )),
+            })?;
             self.local_rewriter = Some((checkpoint.to_path_buf(), rewriter));
             context.mark_resident_bytes(LOCAL_REWRITER_ESTIMATED_BYTES);
         }
@@ -230,7 +238,13 @@ impl crate::engine_harness::Adapter for Worker {
             omni_hub::catalog::CheckpointId::QwenImage21Turbo,
             path,
         )?;
-        Config::load(path).map_err(|e| e.to_string())?;
+        Config::load(path).map_err(|e| {
+            crate::ui_feedback::format_checkpoint_io_error(
+                omni_hub::catalog::CheckpointId::QwenImage21Turbo,
+                path,
+                &e.to_string(),
+            )
+        })?;
         Ok(())
     }
     fn is_cancelled(error: &Error) -> bool {
@@ -244,12 +258,8 @@ impl crate::engine_harness::Adapter for Worker {
         let stop = &context.stop;
         let start = Instant::now();
         let device = self.device.get_or_insert_with(gpu::gpu_device);
-        self.model = Some(Model::load(
-            &path,
-            gpu::default_precision(),
-            device,
-            &stop,
-            |p| {
+        self.model = Some(
+            Model::load(&path, gpu::default_precision(), device, &stop, |p| {
                 let (offset, weight, label) = match p.stage {
                     "load_text" => (0.0, 0.50, "文本编码器"),
                     "load_dit" => (0.50, 0.46, "图像生成主干"),
@@ -260,8 +270,16 @@ impl crate::engine_harness::Adapter for Worker {
                     offset + weight * p.current as f64 / p.total.max(1) as f64,
                     format!("加载{label} · {} / {}", p.current, p.total),
                 );
-            },
-        )?);
+            })
+            .map_err(|err| match err {
+                Error::Cancelled => Error::Cancelled,
+                other => Error::Config(crate::ui_feedback::format_checkpoint_io_error(
+                    omni_hub::catalog::CheckpointId::QwenImage21Turbo,
+                    path,
+                    &other.to_string(),
+                )),
+            })?,
+        );
         let mut ready = Update::status(
             "ready",
             format!(
@@ -287,7 +305,13 @@ impl crate::engine_harness::Adapter for Worker {
                 }
                 let mut preview = None;
                 for path in &paths {
-                    let image = reference::open(path)?;
+                    let image = reference::open(path).map_err(|e| {
+                        Error::Config(crate::ui_feedback::format_file_io_error(
+                            "参考图",
+                            path,
+                            &e.to_string(),
+                        ))
+                    })?;
                     reference::dimensions(image.width(), image.height(), 1024)?;
                     if preview.is_none() {
                         let scale = 160.0 / image.width().max(image.height()) as f64;
@@ -363,6 +387,15 @@ impl crate::engine_harness::Adapter for Worker {
                     .ok_or_else(|| Error::Config("图像模型尚未载入".into()))?;
                 let total = model.config.sigmas.len();
                 let editing = !options.images.is_empty();
+                for path in &options.images {
+                    if let Err(err) = std::fs::metadata(path) {
+                        return Err(Error::Config(crate::ui_feedback::format_file_io_error(
+                            "参考图",
+                            path,
+                            &err.to_string(),
+                        )));
+                    }
+                }
                 let mut track = ProgressTrack::default();
                 let generated = Arc::new(model.generate(&options, &stop, |p: Progress| {
                     report_progress(context, &options, total, &mut track, p);

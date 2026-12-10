@@ -1,4 +1,8 @@
 use crate::ActionButtonState;
+use crate::ui_feedback::{
+    StatusTone, format_external_error, sanitize_raw_io_error, set_label_tone, set_status_label,
+    tone_for_engine_update, tone_for_readiness,
+};
 use crate::{
     App, model_location,
     translation_engine::{Command, Engine},
@@ -151,15 +155,21 @@ impl App {
             self.ui
                 .view(cx, ids!(translation_recovery))
                 .set_visible(cx, false);
-            self.translation_status(
+            self.translation_status_with_tone(
                 cx,
                 &format!(
                     "翻译已切至{} · 可直接翻译",
                     self.slot_badge(CapabilitySlot::Translation)
                 ),
+                StatusTone::Ready,
             );
         } else {
-            self.translation_status(cx, "翻译已切回本地模型 · Hy-MT2-7B");
+            let ready = self.translation.as_ref().is_some_and(|s| s.ready);
+            self.translation_status_with_tone(
+                cx,
+                "翻译已切回本地模型 · Hy-MT2-7B",
+                tone_for_readiness(ready),
+            );
         }
     }
     pub fn stop_translation(&mut self, cx: &mut Cx) {
@@ -177,15 +187,13 @@ impl App {
             state.stopping = false;
             state.current = None;
         }
-        self.translation_status(cx, "正在停止翻译…");
+        self.translation_status_with_tone(cx, "正在停止翻译…", StatusTone::Warning);
     }
-    fn translation_status(&self, cx: &mut Cx, message: &str) {
+    fn translation_status_with_tone(&self, cx: &mut Cx, message: &str, tone: StatusTone) {
         self.ui
             .view(cx, ids!(translation_status_row))
             .set_visible(cx, !message.is_empty());
-        self.ui
-            .label(cx, ids!(translation_status))
-            .set_text(cx, message);
+        set_status_label(&self.ui, cx, ids!(translation_status), message, tone);
     }
     pub fn refresh_translation_controls(&mut self, cx: &mut Cx) {
         let other_busy = self.runtime.busy() || self.runtime.dialog_busy();
@@ -239,6 +247,12 @@ impl App {
         self.ui
             .label(cx, ids!(translation_readiness))
             .set_text(cx, state.panel.readiness_label(external, state.ready));
+        set_label_tone(
+            &self.ui,
+            cx,
+            ids!(translation_readiness),
+            tone_for_readiness(effective_ready),
+        );
         self.ui
             .button(cx, ids!(translation_run))
             .set_action_enabled(
@@ -292,14 +306,14 @@ impl App {
         if let Err(error) = state.engine.submit(command) {
             state.busy = false;
             state.current = None;
-            self.translation_status(cx, &error.to_string());
+            self.translation_status_with_tone(cx, &error.to_string(), StatusTone::Error);
         } else {
-            self.translation_status(cx, "正在载入翻译模型…");
+            self.translation_status_with_tone(cx, "正在载入翻译模型…", StatusTone::Warning);
         }
     }
     fn submit_translation(&mut self, cx: &mut Cx, request: Request) {
         if let Err(error) = request.validate() {
-            self.translation_status(cx, &error.to_string());
+            self.translation_status_with_tone(cx, &error.to_string(), StatusTone::Error);
             return;
         }
         let external = self.slot_is_external(CapabilitySlot::Translation);
@@ -308,13 +322,18 @@ impl App {
                 Ok(Some(t)) => t,
                 Ok(None) => return,
                 Err(err) => {
+                    let presented = format_external_error("文本翻译", &err);
                     self.ui
                         .label(cx, ids!(translation_ext_error_info))
-                        .set_text(cx, &format!("外部翻译失败（不会静默回退本地）：{err}"));
+                        .set_text(cx, &presented.card_detail);
                     self.ui
                         .view(cx, ids!(translation_external_error))
                         .set_visible(cx, true);
-                    self.translation_status(cx, &err);
+                    self.translation_status_with_tone(
+                        cx,
+                        &presented.status_line,
+                        StatusTone::Error,
+                    );
                     return;
                 }
             };
@@ -337,9 +356,13 @@ impl App {
             if let Err(error) = state.engine.submit(command) {
                 state.busy = false;
                 state.current = None;
-                self.translation_status(cx, &error.to_string());
+                self.translation_status_with_tone(cx, &error.to_string(), StatusTone::Error);
             } else {
-                self.translation_status(cx, &format!("正在通过 {badge} 翻译…"));
+                self.translation_status_with_tone(
+                    cx,
+                    &format!("正在通过 {badge} 翻译…"),
+                    StatusTone::Warning,
+                );
             }
             return;
         }
@@ -361,9 +384,13 @@ impl App {
             state.busy = false;
             state.pending = None;
             state.current = None;
-            self.translation_status(cx, &error.to_string());
+            self.translation_status_with_tone(cx, &error.to_string(), StatusTone::Error);
         } else {
-            self.translation_status(cx, "正在准备翻译 · 首次使用会载入 Hy-MT2-7B…");
+            self.translation_status_with_tone(
+                cx,
+                "正在准备翻译 · 首次使用会载入 Hy-MT2-7B…",
+                StatusTone::Warning,
+            );
         }
     }
     pub fn open_translation_folder_picker(&mut self, cx: &mut Cx) {
@@ -406,7 +433,11 @@ impl App {
                         omni_hub::catalog::CheckpointId::HyMt2_7b,
                         selected,
                     );
-                    self.translation_status(cx, "翻译目录已选择 · 点击翻译以载入模型");
+                    self.translation_status_with_tone(
+                        cx,
+                        "翻译目录已选择 · 点击翻译以载入模型",
+                        StatusTone::Warning,
+                    );
                 }
                 Some(FileDialogAction::FolderCancelled) => {
                     let state = self.translation.as_mut().unwrap();
@@ -489,9 +520,13 @@ impl App {
             let text = self.translation.as_ref().unwrap().panel.result().to_owned();
             if !text.is_empty() {
                 self.ui.text_input(cx, ids!(tts_text)).set_text(cx, &text);
-                self.ui
-                    .label(cx, ids!(tts_status))
-                    .set_text(cx, "已填入译文 · 可编辑后朗读");
+                set_status_label(
+                    &self.ui,
+                    cx,
+                    ids!(tts_status),
+                    "已填入译文 · 可编辑后朗读",
+                    StatusTone::Ready,
+                );
             }
             return;
         }
@@ -583,7 +618,11 @@ impl App {
                         &remembered_path,
                     );
                     if stopping {
-                        self.translation_status(cx, "翻译已停止 · 模型已就绪");
+                        self.translation_status_with_tone(
+                            cx,
+                            "翻译已停止 · 模型已就绪",
+                            StatusTone::Warning,
+                        );
                         continue;
                     }
                 }
@@ -609,19 +648,30 @@ impl App {
                     if update.kind != "error" {
                         state.ready = false;
                     }
+                    if update.kind == "load_cancelled" {
+                        self.translation_status_with_tone(cx, &update.message, StatusTone::Warning);
+                        continue;
+                    }
+                    let clean = sanitize_raw_io_error(&update.message, "请检查翻译模型目录");
                     if self.slot_is_external(CapabilitySlot::Translation) {
+                        let presented = format_external_error("文本翻译", &clean);
                         self.ui
                             .label(cx, ids!(translation_ext_error_info))
-                            .set_text(
-                                cx,
-                                &format!("外部翻译失败（不会静默回退本地）：{}", update.message),
-                            );
+                            .set_text(cx, &presented.card_detail);
                         self.ui
                             .view(cx, ids!(translation_external_error))
                             .set_visible(cx, true);
+                        self.translation_status_with_tone(
+                            cx,
+                            &presented.status_line,
+                            StatusTone::Error,
+                        );
+                        continue;
                     } else if update.kind == "missing" {
                         self.notify_panel_missing(cx, omni_hub::catalog::CheckpointId::HyMt2_7b);
                     }
+                    self.translation_status_with_tone(cx, &clean, StatusTone::Error);
+                    continue;
                 }
                 "unloaded" => {
                     state.ready = false;
@@ -632,7 +682,12 @@ impl App {
                 }
                 _ => {}
             }
-            self.translation_status(cx, &update.message);
+            let tone = if update.kind == "done" && update.message.contains("上限") {
+                StatusTone::Warning
+            } else {
+                tone_for_engine_update(update.kind)
+            };
+            self.translation_status_with_tone(cx, &update.message, tone);
         }
         if !self.runtime.busy() {
             let state = self.translation.as_mut().unwrap();
@@ -650,7 +705,11 @@ impl App {
                             state.pending = None;
                             state.current = None;
                             state.busy = false;
-                            self.translation_status(cx, &error.to_string());
+                            self.translation_status_with_tone(
+                                cx,
+                                &error.to_string(),
+                                StatusTone::Error,
+                            );
                         }
                     }
                 }
