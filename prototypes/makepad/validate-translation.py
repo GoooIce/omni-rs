@@ -33,44 +33,45 @@ def main():
             app.ready()
             seq=app.request('/activity')['user_seq']
             app.request('/w',k='resize',width=1000,height=1500,wait=1,if_user_seq=seq)
-            assert not app.widget('asr_translate')['enabled']
+            app.click('speech_translate_toggle')
+            app.click('translation_source_asr')
             app.click('transcribe');app.ready()
             original=app.widget('transcript')['val'];assert original.strip()
-            if app.widget('asr_translate')['t'] != '翻译':
-                app.click('asr_translate')
-                app.wait(lambda: app.widget('asr_translate')['t']=='翻译', 240)
-            app.click('asr_translate')
-            app.wait(lambda:app.widget('asr_translation_stop')['enabled'])
+            if app.widget('translation_run')['t'] != '翻译':
+                app.click('translation_run')
+                app.wait(lambda: app.widget('translation_run')['t']=='翻译', 240)
+            app.click('translation_run')
+            app.wait(lambda:app.widget('translation_stop')['enabled'])
             assert not app.widget('transcribe')['enabled']
-            app.wait(lambda:app.widget('asr_translate')['enabled'],240)
-            translation=app.widget('asr_translation')['val'];assert translation.strip()
+            app.wait(lambda:app.widget('translation_run')['enabled'],240)
+            translation=app.widget('translation_output')['val'];assert translation.strip()
             assert app.widget('transcript')['val']==original
             report['checks'].append('ASR transcript translated separately; original preserved; GPU admission guarded')
             report['asr']={'source':original,'translation':translation}
             app.screenshot('asr-translation')
-            app.click('language_tab')
-            app.wait(lambda:app.widget('tts_translate')['enabled'],240)
+            app.click('translation_source_tts')
+            app.wait(lambda:app.widget('translation_run')['enabled'],240)
             helper.fill(app,'tts_text','今天天气很好，我们一起去公园散步吧。')
-            app.click('tts_translate')
+            app.click('translation_run')
             helper.fill(app,'tts_text','用户在翻译期间新输入的文字。')
-            app.wait(lambda:app.widget('tts_translate')['enabled'],180)
-            translated=app.widget('tts_translation')['val'];assert translated.strip()
+            app.wait(lambda:app.widget('translation_run')['enabled'],180)
+            translated=app.widget('translation_output')['val'];assert translated.strip()
             assert app.widget('tts_text')['val']=='用户在翻译期间新输入的文字。'
-            app.click('tts_translation_use');assert app.widget('tts_text')['val']==translated
+            app.click('translation_to_tts');assert app.widget('tts_text')['val']==translated
             report['checks'].append('TTS source snapshot does not overwrite concurrent edits; explicit use fills translated text')
             report['tts_translation']=translated
             helper.fill(app,'tts_text','请保留全部细节。今天天气很好，我们在公园里散步，讨论接下来的旅行计划。'*40)
             offset=len(app.events('translation'))
-            app.click('tts_translate')
-            app.wait(lambda:app.widget('tts_translation_stop')['enabled'])
-            app.click('tts_translation_stop')
-            app.wait(lambda:app.widget('tts_translate')['enabled'],60)
+            app.click('translation_run')
+            app.wait(lambda:app.widget('translation_stop')['enabled'])
+            app.click('translation_stop')
+            app.wait(lambda:app.widget('translation_run')['enabled'],60)
             terminal=[e for e in app.events('translation')[offset:] if e['kind'] in ('done','cancelled','error','fatal')]
             assert len(terminal)==1 and terminal[0]['kind']=='cancelled',terminal
             helper.fill(app,'tts_text','你好，世界。')
-            app.click('tts_translate');app.wait(lambda:app.widget('tts_translate')['enabled'],60)
-            assert app.widget('tts_translation')['val'].strip()
-            assert '完成' in app.widget('tts_translation_status')['t']
+            app.click('translation_run');app.wait(lambda:app.widget('translation_run')['enabled'],60)
+            assert app.widget('translation_output')['val'].strip()
+            assert '完成' in app.widget('translation_status')['t']
             report['checks'].append('Cancellation reaches one terminal event and allows a new translation')
             app.screenshot('tts-translation')
             report['passed']=True

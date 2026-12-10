@@ -262,17 +262,21 @@ impl Model {
             eos_token_ids: crate::text::DEFAULT_EOS_TOKEN_IDS.to_vec(),
         };
         crate::rewrite::local::rewrite_with_components(
-            &mut self.text,
-            &mut self.vision,
-            &self.config.encoder.vision_config,
-            Some(&self.root),
-            self.precision,
-            &self.device,
-            crate::rewrite::local::DEFAULT_REWRITE_REFERENCE_RESOLUTION,
-            profile,
-            prompt,
-            images,
-            &options,
+            crate::rewrite::local::RewriteComponents {
+                text: &mut self.text,
+                vision: &mut self.vision,
+                vision_config: &self.config.encoder.vision_config,
+                root: Some(&self.root),
+                precision: self.precision,
+                device: &self.device,
+                reference_resolution: crate::rewrite::local::DEFAULT_REWRITE_REFERENCE_RESOLUTION,
+            },
+            crate::rewrite::local::RewriteRequest {
+                profile,
+                prompt,
+                images,
+                options: &options,
+            },
             cancel,
             &mut progress,
         )

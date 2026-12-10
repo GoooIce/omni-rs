@@ -152,6 +152,28 @@ pub fn frame_ceiling(max_frames: usize, prompt: usize, context: usize) -> Result
     }
 }
 
+/// Tokenize a Breeze-TTS `(text, instruction)` prompt using a standalone tokenizer
+/// without requiring GPU model weights to be loaded.
+pub fn prompt_ids_with_tokenizer(
+    tokenizer: &tokenizers::Tokenizer,
+    text: &str,
+    instruction: &str,
+) -> Result<Vec<u32>> {
+    if text.trim().is_empty() {
+        return Err(Error::Config("请输入要合成的文本".into()));
+    }
+    let rendered = if instruction.trim().is_empty() {
+        format!("[S0]{text}")
+    } else {
+        format!("[S0]<ins_bos>{instruction}<ins_eos>{text}")
+    };
+    let ids = script::render(tokenizer, &rendered)?;
+    if ids.iter().any(|id| matches!(id, 262144 | 262145)) {
+        return Err(Error::Config("文本不能包含音频占位符".into()));
+    }
+    Ok(ids)
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct SynthesisReport {
     pub frames: usize,
@@ -347,19 +369,13 @@ impl Model {
     /// Length is not checked here: `frame_ceiling` shares one sequence budget
     /// between the prompt and the frames, as upstream's loop does.
     pub fn prompt_ids(&self, text: &str, instruction: &str) -> Result<Vec<u32>> {
-        if text.trim().is_empty() {
-            return Err(Error::Config("请输入要合成的文本".into()));
-        }
-        let rendered = if instruction.trim().is_empty() {
-            format!("[S0]{text}")
-        } else {
-            format!("[S0]<ins_bos>{instruction}<ins_eos>{text}")
-        };
-        let ids = script::render(&self.tokenizer, &rendered)?;
-        if ids.iter().any(|id| matches!(id, 262144 | 262145)) {
-            return Err(Error::Config("文本不能包含音频占位符".into()));
-        }
-        Ok(ids)
+        prompt_ids_with_tokenizer(&self.tokenizer, text, instruction)
+    }
+
+    /// Check whether an enhanced `(speech_text, voice_instruction)` pair satisfies
+    /// Breeze-TTS's token legality and sequence-position budget across all split segments.
+    pub fn enhancement_within_budget(&self, text: &str, instruction: &str) -> bool {
+        enhancement::within_tokenizer_budget(&self.tokenizer, text, instruction)
     }
 
     /// Split a speech script into speech texts; see [`script::Splitter`].

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the two native workspaces, disclosure, draft transfer and responsive layout."""
+"""Validate the three native workspaces (Omni, Speech, Image), disclosure, draft transfer and responsive layout."""
 import argparse
 import hashlib
 import importlib.util
@@ -10,9 +10,9 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-spec = importlib.util.spec_from_file_location("music_ui", HERE / "validate-music.py")
-helper = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(helper)
+spec = importlib.util.spec_from_file_location("startup", HERE / "validate-startup.py")
+startup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(startup)
 
 
 def main():
@@ -23,17 +23,19 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     report = {"complete": False, "checks": [], "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest()}
-    env = dict(os.environ, MAKEPAD_HIDE_WINDOWS="1", R2T2_TRACE_EVENTS="1", BREEZE_TTS_MUTE="1", OMNI_MUSIC_MUTE="1",
+    env = dict(os.environ, MAKEPAD_HIDE_WINDOWS="1", R2T2_TRACE_EVENTS="1", BREEZE_TTS_MUTE="1",
+               OMNI_SETTINGS_PATH=str(out / "app-settings.json"),
+               OMNI_CREDENTIALS_PATH=str(out / "credentials.json"),
                R2T2_SETTINGS_PATH=str(out / "asr.json"), BREEZE_TTS_SETTINGS_PATH=str(out / "tts.json"),
                QWEN_IMAGE_SETTINGS_PATH=str(out / "image.json"), HY_MT_SETTINGS_PATH=str(out / "translation.json"),
-               MUSIC_SETTINGS_PATH=str(out / "music.json"), R2T2_MODEL_DIR=str(ROOT / "models/Confucius4-R2T2"))
+               R2T2_MODEL_DIR=str(ROOT / "models/Confucius4-R2T2"))
     for key in ("MAKEPAD_FOCUS", "DYLD_INSERT_LIBRARIES", "R2T2_PICKER_TEST_PLAN"):
         env.pop(key, None)
     app = None
     with (out / "app.log").open("w") as log:
         process = subprocess.Popen([str(args.binary), "--remote"], cwd=ROOT, env=env, stdout=log, stderr=log)
         try:
-            app = helper.startup.App(process, out / "app.log", out)
+            app = startup.App(process, out / "app.log", out)
 
             def check(message):
                 report["checks"].append(message)
@@ -50,83 +52,93 @@ def main():
                 px, py, pw, ph = app.widget("pages")["r"]
                 assert height > 0 and width > 0 and px <= x and x+width <= px+pw+1 and py <= y and y+height <= py+ph+1, (name, (x,y,width,height), (px,py,pw,ph))
 
+            # 1. Startup lands on Omni top-level workspace; retired tabs do not exist.
+            for name in ("omni_tab", "speech_tab", "image_tab"):
+                assert app.widget(name) and app.widget(name)["r"][3] > 0, name
+            for name in ("omni_draft", "omni_send"):
+                fits(name)
+            assert not app.events("breeze") and not app.events("qwen-image") and not app.events("lfm3-omni")
+            startup.fill(app, "omni_draft", "保留这份全能对话草稿。")
+            app.screenshot("omni-default")
+            check("three top-level navigation tabs (Omni / Speech / Image); Omni opens cold and ready")
+
+            # 2. Switch to Speech workspace: ASR + TTS side-by-side + collapsible inline translation.
             app.ready()
             for name in ("transcribe", "tts_synthesize", "transcript", "tts_text",
-                         "asr_translate"):
+                         "speech_translate_toggle"):
                 fits(name)
-            assert app.widget("asr_translation_to_tts")["r"][3] == 0  # Appears after a translation exists.
+            assert app.widget("speech_translation_panel")["r"][3] == 0
             assert app.widget("asr_page")["r"][0] < app.widget("tts_page")["r"][0]
-            assert not app.events("breeze") and not app.events("qwen-image") and not app.events("music")
-            assert all(app.widget(name) is None for name in ("asr_tab", "tts_tab", "image_tab", "music_tab"))
-            app.screenshot("language-default")
-            check("exactly two navigation entries; ASR and TTS share the first screen; other models remain cold")
+            assert not app.events("breeze") and not app.events("qwen-image")
+            app.screenshot("speech-default")
 
             app.click("transcribe")
             app.ready()
             original = app.widget("transcript")["val"]
-            # ASR's exact punctuation is checked by validate-native.py. This
-            # workspace check verifies that the recognized text is transferred.
             assert original.rstrip("。") == "之前有顾客自己带酒水也没加收钱或者不让喝", original
             app.click("asr_to_tts")
             assert app.widget("tts_text")["val"] == original
-            helper.fill(app, "tts_text", "保留这份朗读草稿。")
+            startup.fill(app, "tts_text", "保留这份朗读草稿。")
             app.click("tts_details_toggle")
-            helper.fill(app, "tts_instruction", "年轻女性，清晰自然。")
+            startup.fill(app, "tts_instruction", "年轻女性，清晰自然。")
             app.click("tts_details_toggle")
-            app.click("creative_tab")
-            for name in ("music_style", "music_lyrics", "music_generate", "image_prompt", "image_generate"):
-                fits(name)
-            assert app.widget("music_page")["r"][0] < app.widget("image_page")["r"][0]
-            app.screenshot("creative-default")
-            check("real ASR result transfers to TTS; music and image generation are both visible without scrolling")
 
-            drafts = {"music_style": "温暖的钢琴与弦乐，90 BPM", "music_lyrics": "[Verse]\n沿着海岸慢慢走\n[Chorus]\n让每一个声音留下来",
-                      "music_score": "X:1\nT:Native draft\nM:4/4\nL:1/4\nK:C\nC D E F |", "image_prompt": "雨后的海边，一座玻璃音乐厅，暖色灯光。"}
-            for name, value in drafts.items():
-                helper.fill(app, name, value)
-            app.click("music_details_toggle")
+            # 3. Switch to Image workspace: Edit-first controls + quality tiers + sticker preset.
+            app.click("image_tab")
+            for name in ("image_prompt", "image_tier_fast", "image_tier_standard",
+                         "image_tier_high", "image_sticker_preset", "image_generate"):
+                fits(name)
+            app.screenshot("image-default")
+            check("real ASR result transfers to TTS; Image edit-first controls fit without scrolling")
+
+            image_draft = "雨后的海边，一座玻璃音乐厅，暖色灯光。"
+            startup.fill(app, "image_prompt", image_draft)
             app.click("image_settings_toggle")
-            helper.fill(app, "image_width", "512")
-            helper.fill(app, "image_height", "512")
+            startup.fill(app, "image_width", "512")
+            startup.fill(app, "image_height", "512")
             app.reveal("image_prompt")
             assert app.widget("image_prompt")["r"][3] > 0
             app.click("image_settings_toggle")
-            app.click("language_tab")
+
+            # 4. Cross-tab draft preservation without loading cold models.
+            app.click("omni_tab")
+            assert app.widget("omni_draft")["val"] == "保留这份全能对话草稿。"
+            app.click("speech_tab")
             assert app.widget("tts_text")["val"] == "保留这份朗读草稿。"
             assert app.widget("tts_instruction")["val"] == "年轻女性，清晰自然。"
             assert app.widget("transcript")["val"] == original
-            app.click("creative_tab")
-            assert all(app.widget(name)["val"] == value for name, value in drafts.items())
+            app.click("image_tab")
+            assert app.widget("image_prompt")["val"] == image_draft
             assert app.widget("image_width")["val"] == "512"
-            assert not app.events("breeze") and not app.events("qwen-image") and not app.events("music")
+            assert not app.events("breeze") and not app.events("qwen-image") and not app.events("lfm3-omni")
             top()
-            app.screenshot("creative-drafts")
-            check("all four tools preserve drafts across both pages; disclosure keeps image description present and never loads models")
+            app.screenshot("image-drafts")
+            check("all three workspaces preserve drafts across navigation without loading cold models")
 
+            # 5. Responsive breakpoint at 900 / 899 / 800 on Speech two-column layout.
+            app.click("speech_tab")
             for width in (900, 899, 800):
                 seq = app.request("/activity")["user_seq"]
                 app.request("/w", k="resize", width=width, height=700, wait=1, if_user_seq=seq)
                 top()
-                left, right = app.widget("music_page")["r"], app.widget("image_page")["r"]
+                left, right = app.widget("asr_page")["r"], app.widget("tts_page")["r"]
                 if width == 900:
                     assert right[0] > left[0]
                 else:
-                    # Scroll to draw the second column after its vertical reflow.
-                    app.reveal("image_generate")
-                    right = app.widget("image_page")["r"]
+                    app.reveal("tts_synthesize")
+                    right = app.widget("tts_page")["r"]
                     assert abs(right[0] - left[0]) < 2, (width, left, right)
-                app.reveal("image_generate")
-                fits("image_generate")
-                app.reveal("music_generate")
-                fits("music_generate")
+                app.reveal("tts_synthesize")
+                fits("tts_synthesize")
+                app.reveal("transcribe")
+                fits("transcribe")
             top()
-            app.screenshot("creative-narrow")
-            app.click("language_tab")
-            for name in ("transcribe", "tts_text", "tts_synthesize"):
-                app.reveal(name)
-                fits(name)
-            app.screenshot("language-narrow-scrolled")
-            check("900/899 breakpoint and 800×700 layout keep both workspaces usable and every primary action reachable")
+            app.screenshot("speech-narrow")
+            app.click("image_tab")
+            app.reveal("image_generate")
+            fits("image_generate")
+            app.screenshot("image-narrow")
+            check("900/899 breakpoint and 800×700 layout keep all three workspaces usable and every primary action reachable")
             report["complete"] = True
         finally:
             (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))

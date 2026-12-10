@@ -64,10 +64,10 @@ def main():
         try:
             app = startup.App(process, log_path, out)
             app.ready()
-            app.click("creative_tab");app.click("image_generate")
+            app.click("image_tab");app.click("image_generate")
             app.wait(lambda: app.widget("image_generate")["enabled"], 240)
             app.screenshot("default-controls")
-            assert tuple(int(app.widget("image_" + axis)["val"]) for axis in ["width", "height"]) == (2048, 2048)
+            assert tuple(int(app.widget("image_" + axis)["val"]) for axis in ["width", "height"]) == (1024, 1024)
             for name, dims in [("portrait", (1792, 2400)), ("landscape", (2400, 1792)), ("square", (2048, 2048)),
                 ("photo_landscape", (2528, 1696)), ("photo_portrait", (1696, 2528)),
                 ("widescreen", (2752, 1536)), ("vertical", (1536, 2752))]:
@@ -188,7 +188,7 @@ def main():
                 for index in range(3):
                     generate(f"large-warm-{index+1}", False, save=False)
                 checks.append("warm 1024-square benchmark after CFG and multi-reference shape switches")
-            app.click("language_tab")
+            app.click("speech_tab")
             offset = len(app.events())
             app.click("transcribe")
             result = app.wait(lambda: next((e for e in app.events()[offset:] if e["kind"] in ["done", "error", "fatal"]), None), 180)

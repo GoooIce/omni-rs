@@ -142,6 +142,17 @@ pub struct Worker {
     duration_history: DurationHistory,
 }
 
+impl Worker {
+    fn prepare_for_load(&mut self, path: &Path) {
+        self.pcm.clear();
+        self.completed_design = None;
+        if !self.model_path.as_os_str().is_empty() && self.model_path != path {
+            self.designed_reference = None;
+        }
+        self.model_path = path.to_owned();
+    }
+}
+
 impl crate::engine_harness::Adapter for Worker {
     type Command = Command;
     type Update = Update;
@@ -171,7 +182,9 @@ impl crate::engine_harness::Adapter for Worker {
         self.model = None;
         self.reference_encoder = None;
         self.reference_cache = None;
-        self.designed_reference = None;
+        // Retain lightweight CPU-only `designed_reference` across LRU eviction so
+        // reloading the same Breeze checkpoint (e.g. after local text_encoder runs)
+        // keeps the active designed voice usable.
         self.duration_history = DurationHistory::default();
     }
     fn load_path(command: &Command) -> Option<&Path> {
@@ -190,15 +203,8 @@ impl crate::engine_harness::Adapter for Worker {
         path: &Path,
         context: &crate::engine_harness::Context<Update>,
     ) -> Result<Update, Failure> {
-        self.pcm.clear();
-        self.completed_design = None;
-        let Self {
-            device,
-            model,
-            model_path,
-            ..
-        } = self;
-        *model_path = path.to_owned();
+        self.prepare_for_load(path);
+        let Self { device, model, .. } = self;
         let start = Instant::now();
         let dev = device.get_or_insert_with(gpu::device);
         *model = Some(
@@ -272,7 +278,7 @@ impl crate::engine_harness::Adapter for Worker {
                     &source,
                     seed,
                     stop,
-                    |speech, instruction| model.prompt_ids(speech, instruction).is_ok(),
+                    |speech, instruction| model.enhancement_within_budget(speech, instruction),
                 )
                 .map_err(|err| match err {
                     CompleteError::Cancelled => Failure::Cancelled,
@@ -386,6 +392,9 @@ impl crate::engine_harness::Adapter for Worker {
                         "reference_cached",
                         "使用已设计音色 · 正在生成首段音频",
                     ));
+                } else if !design {
+                    // User explicitly cleared or replaced the designed voice with a WAV file.
+                    *designed_reference = None;
                 }
                 if let Some(ReferenceInput::File { path, text }) = reference {
                     sender.publish(Update::status("reference", "读取参考 WAV…"));
@@ -699,5 +708,38 @@ mod external_tts_tests {
         let input = vec![0.1f32; 1600]; // 100ms at 16 kHz
         let out = resample_to_24k(&input, 16_000).unwrap();
         assert!((out.len() as isize - 2400).abs() <= 48, "got {}", out.len());
+    }
+
+    #[test]
+    fn designed_reference_survives_lru_unload_for_same_checkpoint_reload() {
+        use crate::engine_harness::Adapter;
+
+        let mut worker = Worker::new();
+        worker.model_path = PathBuf::from("/models/Breeze-TTS-2");
+        worker.designed_reference = Some(ReferenceAudio {
+            text: "你好，这是设计好的音色参考文本。".to_owned(),
+            codes: vec![[1u32; 16]; 8],
+        });
+
+        // Simulated LRU eviction by local Qwen-Image/text_encoder must NOT drop designed_reference.
+        worker.unload();
+        assert!(
+            worker.designed_reference.is_some(),
+            "designed_reference must survive LRU unload so Breeze reload can synthesize with it"
+        );
+
+        // Reloading the same checkpoint path preserves designed_reference.
+        worker.prepare_for_load(Path::new("/models/Breeze-TTS-2"));
+        assert!(
+            worker.designed_reference.is_some(),
+            "reloading the same checkpoint path must preserve designed_reference"
+        );
+
+        // Loading a different checkpoint path clears designed_reference.
+        worker.prepare_for_load(Path::new("/models/Breeze-TTS-2-other"));
+        assert!(
+            worker.designed_reference.is_none(),
+            "loading a different checkpoint path must clear stale designed_reference"
+        );
     }
 }

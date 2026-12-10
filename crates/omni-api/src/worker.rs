@@ -390,6 +390,22 @@ impl<D: Driver> Models<D> {
             self.evict_kind(victim);
         }
     }
+    fn run_omni_task(
+        &mut self,
+        run: impl FnOnce(&mut D) -> Result<Output, Failure>,
+    ) -> Result<Output, Failure> {
+        self.evict_for(Kind::Omni);
+        self.residency.set_active(Kind::Omni, true);
+        let result = run(&mut self.driver);
+        if self.driver.is_omni_loaded() {
+            self.residency
+                .record_loaded(Kind::Omni, Kind::Omni.estimated_bytes());
+            self.residency.set_active(Kind::Omni, false);
+        } else {
+            self.residency.record_unloaded(Kind::Omni);
+        }
+        result
+    }
     pub fn unload(&mut self) {
         self.resident.clear();
         self.driver.unload_omni();
@@ -543,31 +559,9 @@ impl<D: Driver> Executor for Models<D> {
     }
     fn run(&mut self, command: Command, context: &Context) -> Result<Output, Failure> {
         match command {
-            Command::Omni(job) => {
-                self.evict_for(Kind::Omni);
-                self.residency.set_active(Kind::Omni, true);
-                let result = self.driver.run_omni(job, context);
-                if self.driver.is_omni_loaded() {
-                    self.residency
-                        .record_loaded(Kind::Omni, Kind::Omni.estimated_bytes());
-                    self.residency.set_active(Kind::Omni, false);
-                } else {
-                    self.residency.record_unloaded(Kind::Omni);
-                }
-                result
-            }
+            Command::Omni(job) => self.run_omni_task(|driver| driver.run_omni(job, context)),
             Command::OmniLive(job) => {
-                self.evict_for(Kind::Omni);
-                self.residency.set_active(Kind::Omni, true);
-                let result = self.driver.run_omni_live(job, context);
-                if self.driver.is_omni_loaded() {
-                    self.residency
-                        .record_loaded(Kind::Omni, Kind::Omni.estimated_bytes());
-                    self.residency.set_active(Kind::Omni, false);
-                } else {
-                    self.residency.record_unloaded(Kind::Omni);
-                }
-                result
+                self.run_omni_task(|driver| driver.run_omni_live(job, context))
             }
             Command::OmniForget(id) => Ok(Output::new(
                 json!({"removed":self.driver.forget_omni(&id)}),

@@ -3,7 +3,7 @@ use omni_api::{Jobs, ModelPathOverrides, ModelPaths, ResolvedModelDirs, router};
 use omni_hub::residency::ResidencyPolicy;
 use std::path::{Path, PathBuf};
 #[derive(Parser)]
-#[command(about = "Local Burn inference HTTP API and browser interface")]
+#[command(about = "Local Burn headless HTTP inference API")]
 struct Args {
     #[arg(long, default_value_t = 8848)]
     port: u16,

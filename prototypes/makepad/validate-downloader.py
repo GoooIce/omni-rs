@@ -28,7 +28,6 @@ def load_module(name, filename):
 
 
 startup = load_module("dl_startup", "validate-startup.py")
-music_helper = load_module("dl_music", "validate-music.py")
 
 
 def sha256_hex(data: bytes) -> str:
@@ -211,60 +210,55 @@ def main():
                     x, y, width, height = w["r"]
                     app.request("/click", x=x + width / 2, y=y + height / 2, wait=1, if_user_seq=seq)
 
-                # 1. ASR inline recovery card on missing startup model (no involuntary modal dialog).
+                # 1. Omni inline recovery card on startup (LFM3-Omni-2B is now pinned & auto-downloadable).
+                app.wait(lambda: (w := app.widget("omni_recovery_info")) and w["r"][3] > 0, 20)
+                assert app.widget("omni_download_model")["enabled"]
+                assert "LFM3-Omni-2B" in app.widget("omni_recovery_info")["t"]
+                app.screenshot("01-omni-recovery-card")
+
+                # Switch to Speech tab: ASR inline recovery card (no involuntary modal dialog).
+                app.click("speech_tab")
                 app.wait(lambda: (w := app.widget("asr_download_model")) and w["r"][3] > 0, 20)
                 assert app.widget("choose_model")["enabled"]
                 assert app.widget("asr_open_settings")["enabled"]
                 assert app.widget("retry_model")["enabled"]
                 assert "Confucius4-R2T2" in app.widget("asr_recovery_info")["t"]
-                app.screenshot("01-asr-recovery-card")
+                app.screenshot("02-asr-recovery-card")
 
                 # Trigger TTS & Translation missing-model inline recovery cards.
                 app.click("tts_synthesize")
                 app.wait(lambda: (w := app.widget("tts_download_model")) and w["r"][3] > 0, 15)
                 assert "Breeze-TTS-2" in app.widget("tts_recovery_info")["t"]
 
-                app.click("asr_translate")
+                app.click("translation_run")
                 app.wait(lambda: any(e["kind"] == "missing" for e in app.events("translation")), 15)
                 app.reveal("translation_download_model")
                 assert app.widget("translation_download_model")["r"][3] > 0
                 assert "Hy-MT2-7B" in app.widget("translation_recovery_info")["t"]
-                app.screenshot("02-language-recovery-cards")
+                app.screenshot("03-speech-recovery-cards")
 
-                # Check Omni inline recovery card (unpinned -> disabled download with adjacent explanation).
-                app.click("omni_toggle")
-                app.wait(lambda: (w := app.widget("omni_recovery_info")) and w["r"][3] > 0, 15)
-                assert not app.widget("omni_download_model")["enabled"]
-                assert "尚未锁定" in app.widget("omni_recovery_hint")["t"]
-                app.click("omni_back")
-
-                # Switch to Creative page and trigger Image & Music inline recovery cards.
-                app.click("creative_tab")
+                # Switch to Image tab and trigger Image inline recovery card.
+                app.click("image_tab")
                 app.click("image_generate")
                 app.wait(lambda: any(e["kind"] == "missing" for e in app.events("qwen-image")), 15)
                 app.reveal("image_download_model")
                 assert "Qwen-Image-2.1-Turbo" in app.widget("image_recovery_info")["t"]
-
-                music_helper.fill(app, "music_style", "piano solo")
-                app.click("music_generate")
-                app.wait(lambda: any(e["kind"] in ("missing", "error") for e in app.events("music")), 15)
-                app.reveal("music_download_model")
-                app.screenshot("03-creative-recovery-cards")
-                check("inline missing-model recovery cards verified across all 6 workbench panels")
+                app.screenshot("04-image-recovery-card")
+                check("inline missing-model recovery cards verified across all 5 desktop checkpoints")
 
                 # 2. Open unified Models & Download Settings panel.
                 click_fixed("settings_toggle")
                 app.wait(lambda: (w := app.widget("settings_save_route")) and w["r"][3] > 0, 15)
-                app.screenshot("04-settings-top")
+                app.screenshot("05-settings-top")
 
                 # 3. Unsaved form preservation across connectivity test and page switch.
                 app.click("route_custom_mirror")
-                music_helper.fill(app, "mirror_url_input", base_url)
+                startup.fill(app, "mirror_url_input", base_url)
                 app.click("settings_test_connection")
                 app.wait(lambda: "连接正常" in app.widget("connectivity_status")["t"], 15)
                 # Switch back to workbench and re-open settings without saving.
                 click_fixed("settings_toggle")
-                app.wait(lambda: (w := app.widget("creative_page")) and w["r"][3] > 0, 10)
+                app.wait(lambda: (w := app.widget("image_page_root")) and w["r"][3] > 0, 10)
                 click_fixed("settings_toggle")
                 app.wait(lambda: (w := app.widget("mirror_url_input")) and w["r"][3] > 0, 10)
                 assert app.widget("mirror_url_input")["val"] == base_url
@@ -273,7 +267,7 @@ def main():
                 # 4. Masked token save (0600) -> reveal -> re-mask -> clear.
                 secret = "hf_native_e2e_secret_777"
                 app.reveal("hf_token_input")
-                music_helper.fill(app, "hf_token_input", secret)
+                startup.fill(app, "hf_token_input", secret)
                 app.click("hf_token_save")
                 app.wait(lambda: app.widget("hf_token_input")["val"] == "••••••••", 10)
                 assert creds_file.is_file()
@@ -317,8 +311,8 @@ def main():
                 # Verify Range resume actually occurred.
                 assert any(r["range"] for r in recorded), "expected Range resume after pause"
 
-                # Return to Language workspace and confirm TTS recovery card auto-cleared!
-                app.click("language_tab")
+                # Return to Speech workspace and confirm TTS recovery card auto-cleared!
+                app.click("speech_tab")
                 assert app.widget("tts_recovery")["r"][3] == 0
                 assert "下载并校验完成" in app.widget("tts_status")["t"]
                 app.screenshot("07-tts-auto-refreshed")

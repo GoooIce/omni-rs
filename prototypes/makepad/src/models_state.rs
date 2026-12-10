@@ -1346,4 +1346,52 @@ mod tests {
 
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn auto_route_saves_cleanly_even_with_hidden_use_custom_mirror_fallback_and_empty_mirror() {
+        let root = temp_workspace("auto-hidden-fallback");
+        let store: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::with_env(
+            root.join("credentials.json"),
+            MapEnv::default(),
+        ));
+        let mut ctrl = ModelsController::with_dependencies(
+            root.clone(),
+            root.join("app-settings.json"),
+            Arc::clone(&store),
+            DownloadOptions::default(),
+            || {},
+        );
+
+        // User previously picked ModelScope + UseCustomMirror, then switched to Auto and cleared mirror URL.
+        ctrl.handle_download(DownloadCommand::SelectRoute(RoutePreset::ModelScope));
+        ctrl.handle_download(DownloadCommand::SelectFallback(
+            FallbackPreset::UseCustomMirror,
+        ));
+        assert!(
+            !ctrl.downloads_view().can_save,
+            "ModelScope + UseCustomMirror without mirror URL must block saving"
+        );
+
+        ctrl.handle_download(DownloadCommand::SelectRoute(RoutePreset::Auto));
+        ctrl.handle_download(DownloadCommand::EditMirrorUrl(String::new()));
+        let view = ctrl.downloads_view();
+        assert!(
+            view.can_save,
+            "Auto route with hidden UseCustomMirror fallback must allow saving: {}",
+            view.route_status
+        );
+        ctrl.handle_download(DownloadCommand::SaveRoute);
+        let after = ctrl.downloads_view();
+        assert!(
+            !after.route_status.contains("无法保存") && !after.route_status.contains("失败"),
+            "saving Auto route failed: {}",
+            after.route_status
+        );
+        assert_eq!(
+            ctrl.settings.download.route,
+            omni_hub::config::DownloadRoute::Auto
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

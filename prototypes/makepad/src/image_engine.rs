@@ -1,7 +1,7 @@
 use crate::gpu;
 use crate::speech_enhancer::{FnTextCompleter, local_tts_generate_options};
 use omni_breeze_tts::enhancement::{
-    self, CompleteError, Pair as SpeechPair, Source as SpeechSource,
+    self, CompleteError, Pair as SpeechPair, PromptBudget, Source as SpeechSource,
 };
 use omni_hub::providers::ExternalProviderTarget;
 use omni_qwen_image::rewrite::{
@@ -10,13 +10,13 @@ use omni_qwen_image::rewrite::{
     openai::OpenAiRewriter,
     resolve_canvas,
 };
-use omni_qwen_image::text::DEFAULT_LOCAL_MAX_NEW_TOKENS;
+use omni_qwen_image::text::{DEFAULT_LOCAL_MAX_NEW_TOKENS, GenerateOptions, GenerationOutput};
 use omni_qwen_image::{Config, Error, GeneratedImage, Model, Options, Progress};
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -85,6 +85,7 @@ pub enum Command {
     },
     EnhanceSpeech {
         checkpoint: PathBuf,
+        breeze_checkpoint: PathBuf,
         source: SpeechSource,
         prompt: String,
         seed: u64,
@@ -314,24 +315,7 @@ impl crate::engine_harness::Adapter for Worker {
                     })?;
                     reference::dimensions(image.width(), image.height(), 1024)?;
                     if preview.is_none() {
-                        let scale = 160.0 / image.width().max(image.height()) as f64;
-                        let w = (image.width() as f64 * scale).round().max(1.0) as usize;
-                        let h = (image.height() as f64 * scale).round().max(1.0) as usize;
-                        let thumb = reference::resize(&image, w, h, &stop)?;
-                        let pixels = thumb
-                            .enumerate_pixels()
-                            .map(|(x, y, p)| {
-                                let matte = if (x / 8 + y / 8) % 2 == 0 {
-                                    225u32
-                                } else {
-                                    195
-                                };
-                                let a = p[3] as u32;
-                                let c = |v: u8| (v as u32 * a + matte * (255 - a) + 127) / 255;
-                                0xff000000 | (c(p[0]) << 16) | (c(p[1]) << 8) | c(p[2])
-                            })
-                            .collect();
-                        preview = Some((w, h, pixels));
+                        preview = Some(render_reference_thumbnail(&image, stop)?);
                     }
                 }
                 let (width, height, pixels) = preview.unwrap();
@@ -348,34 +332,16 @@ impl crate::engine_harness::Adapter for Worker {
                 Ok(update)
             }
             Command::UseGeneratedAsReference(generated) => {
-                use omni_qwen_image::reference;
                 let path = write_scratch_reference_png(&generated, &scratch_reference_dir())?;
-                let image = &generated.image;
-                let scale = 160.0 / image.width().max(image.height()).max(1) as f64;
-                let w = (image.width() as f64 * scale).round().max(1.0) as usize;
-                let h = (image.height() as f64 * scale).round().max(1.0) as usize;
-                let thumb = reference::resize(image, w, h, stop)?;
-                let pixels = thumb
-                    .enumerate_pixels()
-                    .map(|(x, y, p)| {
-                        let matte = if (x / 8 + y / 8) % 2 == 0 {
-                            225u32
-                        } else {
-                            195
-                        };
-                        let a = p[3] as u32;
-                        let c = |v: u8| (v as u32 * a + matte * (255 - a) + 127) / 255;
-                        0xff000000 | (c(p[0]) << 16) | (c(p[1]) << 8) | c(p[2])
-                    })
-                    .collect();
+                let (width, height, pixels) = render_reference_thumbnail(&generated.image, stop)?;
                 let mut update = Update::status(
                     "reference_ready",
                     "已将当前生成图设为参考图 · 请填写修改要求继续编辑",
                 );
                 update.reference = Some(Arc::new(ReferencePreview {
                     paths: vec![path],
-                    width: w,
-                    height: h,
+                    width,
+                    height,
                     pixels,
                 }));
                 Ok(update)
@@ -389,10 +355,10 @@ impl crate::engine_harness::Adapter for Worker {
                 let editing = !options.images.is_empty();
                 for path in &options.images {
                     if let Err(err) = std::fs::metadata(path) {
-                        return Err(Error::Config(crate::ui_feedback::format_file_io_error(
+                        return Err(Error::Config(crate::ui_feedback::format_std_file_io_error(
                             "参考图",
                             path,
-                            &err.to_string(),
+                            &err,
                         )));
                     }
                 }
@@ -498,6 +464,7 @@ impl crate::engine_harness::Adapter for Worker {
             }
             Command::EnhanceSpeech {
                 checkpoint,
+                breeze_checkpoint,
                 source,
                 prompt,
                 seed,
@@ -506,50 +473,37 @@ impl crate::engine_harness::Adapter for Worker {
                     "speech_enhance_progress",
                     "正在通过本地 Qwen-Image/text_encoder 增强朗读提示…",
                 ));
-                let result: Result<SpeechPair, CompleteError> = if let Some(model) =
-                    self.model.as_mut()
-                {
-                    let mut completer = FnTextCompleter::new(|sys, user, s, cancel| {
-                        let opts = local_tts_generate_options(s);
-                        model
-                            .complete_text(sys, user, &opts, cancel)
-                            .map(|out| out.text)
-                            .map_err(|err| match err {
-                                Error::Cancelled => CompleteError::Cancelled,
-                                other => CompleteError::Failed(other.to_string()),
-                            })
-                    });
-                    enhancement::enhance(&mut completer, &prompt, &source, seed, stop, |_, _| true)
-                } else {
-                    match self.ensure_local_rewriter(
-                        &checkpoint,
-                        context,
-                        "speech_enhance_progress",
-                    ) {
-                        Ok(rewriter) => {
-                            let mut completer = FnTextCompleter::new(|sys, user, s, cancel| {
-                                let opts = local_tts_generate_options(s);
-                                rewriter
-                                    .complete_text(sys, user, &opts, cancel)
-                                    .map(|out| out.text)
-                                    .map_err(|err| match err {
-                                        Error::Cancelled => CompleteError::Cancelled,
-                                        other => CompleteError::Failed(other.to_string()),
-                                    })
-                            });
-                            enhancement::enhance(
-                                &mut completer,
+                let budget = PromptBudget::from_checkpoint_dir(&breeze_checkpoint);
+                let result: Result<SpeechPair, CompleteError> =
+                    if let Some(model) = self.model.as_mut() {
+                        enhance_speech_with_budget(
+                            &prompt,
+                            &source,
+                            seed,
+                            stop,
+                            &budget,
+                            |sys, user, opts, cancel| model.complete_text(sys, user, opts, cancel),
+                        )
+                    } else {
+                        match self.ensure_local_rewriter(
+                            &checkpoint,
+                            context,
+                            "speech_enhance_progress",
+                        ) {
+                            Ok(rewriter) => enhance_speech_with_budget(
                                 &prompt,
                                 &source,
                                 seed,
                                 stop,
-                                |_, _| true,
-                            )
+                                &budget,
+                                |sys, user, opts, cancel| {
+                                    rewriter.complete_text(sys, user, opts, cancel)
+                                },
+                            ),
+                            Err(Error::Cancelled) => Err(CompleteError::Cancelled),
+                            Err(other) => Err(CompleteError::Failed(other.to_string())),
                         }
-                        Err(Error::Cancelled) => Err(CompleteError::Cancelled),
-                        Err(other) => Err(CompleteError::Failed(other.to_string())),
-                    }
-                };
+                    };
                 match result {
                     Ok(pair) => {
                         let mut update =
@@ -568,6 +522,65 @@ impl crate::engine_harness::Adapter for Worker {
             }
         }
     }
+}
+
+fn render_reference_thumbnail(
+    image: &omni_qwen_image::reference::RgbaImage,
+    stop: &AtomicBool,
+) -> omni_qwen_image::Result<(usize, usize, Vec<u32>)> {
+    let scale = 160.0 / image.width().max(image.height()).max(1) as f64;
+    let width = (image.width() as f64 * scale).round().max(1.0) as usize;
+    let height = (image.height() as f64 * scale).round().max(1.0) as usize;
+    let thumb = omni_qwen_image::reference::resize(image, width, height, stop)?;
+    let pixels = thumb
+        .enumerate_pixels()
+        .map(|(x, y, p)| {
+            let matte = if (x / 8 + y / 8) % 2 == 0 {
+                225u32
+            } else {
+                195
+            };
+            let a = p[3] as u32;
+            let c = |v: u8| (v as u32 * a + matte * (255 - a) + 127) / 255;
+            0xff000000 | (c(p[0]) << 16) | (c(p[1]) << 8) | c(p[2])
+        })
+        .collect();
+    Ok((width, height, pixels))
+}
+
+fn enhance_speech_with_budget<F>(
+    prompt: &str,
+    source: &SpeechSource,
+    seed: u64,
+    stop: &AtomicBool,
+    budget: &PromptBudget,
+    mut complete: F,
+) -> Result<SpeechPair, CompleteError>
+where
+    F: FnMut(
+        &str,
+        &str,
+        &GenerateOptions,
+        &AtomicBool,
+    ) -> omni_qwen_image::Result<GenerationOutput>,
+{
+    let mut completer = FnTextCompleter::new(|sys, user, s, cancel| {
+        let opts = local_tts_generate_options(s);
+        complete(sys, user, &opts, cancel)
+            .map(|out| out.text)
+            .map_err(|err| match err {
+                Error::Cancelled => CompleteError::Cancelled,
+                other => CompleteError::Failed(other.to_string()),
+            })
+    });
+    enhancement::enhance(
+        &mut completer,
+        prompt,
+        source,
+        seed,
+        stop,
+        |speech, instr| budget.within_budget(speech, instr),
+    )
 }
 
 #[derive(Default)]
@@ -750,5 +763,71 @@ mod tests {
         assert_eq!(std::fs::read(&second).unwrap(), b"second-image-bytes");
 
         std::fs::remove_dir_all(scratch_dir).unwrap();
+    }
+
+    #[test]
+    fn local_speech_enhancement_enforces_breeze_prompt_budget_instead_of_accepting_oversized_output()
+     {
+        use omni_qwen_image::text::FinishReason;
+
+        let source = SpeechSource {
+            speech_text: "明天上午九点开会".into(),
+            voice_instruction: "温柔女声".into(),
+        };
+        let cancel = AtomicBool::new(false);
+        let budget = PromptBudget::fallback();
+
+        let huge_instruction = "温柔自然".repeat(400);
+        let oversized_json = format!(
+            r#"{{"speech_text":"明天上午九点开会","voice_instruction":"{huge_instruction}"}}"#
+        );
+        let err = enhance_speech_with_budget(
+            "sys",
+            &source,
+            42,
+            &cancel,
+            &budget,
+            |_sys, _user, _opts, _cancel| {
+                Ok(GenerationOutput {
+                    text: oversized_json.clone(),
+                    generated_tokens: 1,
+                    token_ids: vec![1],
+                    prompt_tokens: 1,
+                    finish_reason: FinishReason::Eos,
+                    prefill_seconds: 0.0,
+                    decode_seconds: 0.0,
+                    elapsed_seconds: 0.0,
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CompleteError::Failed(ref msg) if msg.contains("上限")),
+            "expected token/length ceiling rejection, got: {err:?}"
+        );
+
+        let valid_json = r#"{"speech_text":"明天上午九点开会[笑]","voice_instruction":"一位温柔自然的年轻女性"}"#;
+        let pair = enhance_speech_with_budget(
+            "sys",
+            &source,
+            42,
+            &cancel,
+            &budget,
+            |_sys, _user, _opts, _cancel| {
+                Ok(GenerationOutput {
+                    text: valid_json.to_owned(),
+                    generated_tokens: 1,
+                    token_ids: vec![1],
+                    prompt_tokens: 1,
+                    finish_reason: FinishReason::Eos,
+                    prefill_seconds: 0.0,
+                    decode_seconds: 0.0,
+                    elapsed_seconds: 0.0,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(pair.speech_text, "明天上午九点开会[笑]");
+        assert_eq!(pair.voice_instruction, "一位温柔自然的年轻女性");
     }
 }

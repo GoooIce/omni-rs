@@ -271,7 +271,7 @@ impl<A: Adapter> Engine<A> {
         let (sender, updates) = mpsc::sync_channel(128);
         let stop = Arc::new(AtomicBool::new(false));
         let busy = Arc::new(AtomicBool::new(false));
-        let (default_bytes, default_label, is_transient) =
+        let (default_bytes, default_label) =
             crate::desktop_runtime::default_engine_metadata(A::NAME);
         let estimated_bytes = A::estimated_bytes().unwrap_or(default_bytes);
         let display_label = A::display_label().unwrap_or(default_label);
@@ -346,7 +346,6 @@ impl<A: Adapter> Engine<A> {
                             stop: worker_stop.clone(),
                         };
                         let loading = A::load_path(&command).is_some();
-                        let uses_model = A::uses_model(&command);
                         if !loading && worker_runtime.is_model_resident(slot_id) {
                             worker_runtime.set_model_active(slot_id, true);
                         }
@@ -373,8 +372,6 @@ impl<A: Adapter> Engine<A> {
                                 }
                                 context.loading(0.0, "正在初始化加速器…");
                                 A::initialize();
-                            } else if uses_model && is_transient && estimated_bytes > 0 {
-                                worker_runtime.evict_for_load(slot_id, estimated_bytes);
                             }
                             let worker = adapter.get_or_insert_with(A::new);
                             let update = if let Some(path) = A::load_path(&command) {

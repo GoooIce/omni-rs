@@ -75,34 +75,29 @@ impl ResidencySnapshot {
     }
 }
 
-pub fn default_engine_metadata(name: &'static str) -> (u64, &'static str, bool) {
+pub fn default_engine_metadata(name: &'static str) -> (u64, &'static str) {
     match name {
         "r2t2" => (
             estimated_bytes_for_checkpoint(CheckpointId::Confucius4R2t2),
             "语音转写 (ASR)",
-            false,
         ),
         "breeze" => (
             estimated_bytes_for_checkpoint(CheckpointId::BreezeTts2),
             "语音合成 (TTS)",
-            false,
         ),
         "qwen-image" => (
             estimated_bytes_for_checkpoint(CheckpointId::QwenImage21Turbo),
             "图像生成",
-            false,
         ),
         "translation" => (
             estimated_bytes_for_checkpoint(CheckpointId::HyMt2_7b),
             "文本翻译",
-            false,
         ),
         "lfm3-omni" => (
             estimated_bytes_for_checkpoint(CheckpointId::Lfm3Omni2b),
             "全能对话 (Omni)",
-            false,
         ),
-        other => (0, other, false),
+        other => (0, other),
     }
 }
 

@@ -118,7 +118,9 @@ impl DownloadSettings {
         } else if !self.custom_mirror_url.trim().is_empty() {
             validate_http_url("自定义镜像地址", &self.custom_mirror_url, false)?;
         }
-        if let HfFallbackPolicy::UseCustomMirror { base_url } = &self.hf_fallback {
+        if matches!(self.route, DownloadRoute::ModelScope)
+            && let HfFallbackPolicy::UseCustomMirror { base_url } = &self.hf_fallback
+        {
             let candidate = if base_url.trim().is_empty() {
                 &self.custom_mirror_url
             } else {
@@ -412,5 +414,45 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_auto.validate().is_err());
+    }
+
+    #[test]
+    fn auto_route_ignores_stale_use_custom_mirror_fallback_without_mirror_url() {
+        let stale_auto = DownloadSettings {
+            route: DownloadRoute::Auto,
+            custom_mirror_url: String::new(),
+            hf_fallback: HfFallbackPolicy::UseCustomMirror {
+                base_url: String::new(),
+            },
+            ..Default::default()
+        };
+        assert!(
+            stale_auto.validate().is_ok(),
+            "Auto route must not fail validation on hidden UseCustomMirror fallback: {:?}",
+            stale_auto.validate()
+        );
+
+        let stale_hf = DownloadSettings {
+            route: DownloadRoute::HuggingFace,
+            custom_mirror_url: String::new(),
+            hf_fallback: HfFallbackPolicy::UseCustomMirror {
+                base_url: String::new(),
+            },
+            ..Default::default()
+        };
+        assert!(stale_hf.validate().is_ok());
+
+        let ms_missing_mirror = DownloadSettings {
+            route: DownloadRoute::ModelScope,
+            custom_mirror_url: String::new(),
+            hf_fallback: HfFallbackPolicy::UseCustomMirror {
+                base_url: String::new(),
+            },
+            ..Default::default()
+        };
+        assert!(
+            ms_missing_mirror.validate().is_err(),
+            "ModelScope + UseCustomMirror still requires a valid mirror URL"
+        );
     }
 }
