@@ -3,9 +3,8 @@ use omni_hub::providers::ExternalProviderTarget;
 use omni_qwen_image::rewrite::{
     RewriteOutcome, Rewriter, TaskProfile, openai::OpenAiRewriter, resolve_canvas,
 };
-use omni_qwen_image::{Config, Error, GeneratedImage, Model, ObservationRow, Options, Progress};
+use omni_qwen_image::{Config, Error, GeneratedImage, Model, Options, Progress};
 use std::{
-    cell::RefCell,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -34,14 +33,6 @@ pub struct ReferencePreview {
     pub pixels: Vec<u32>,
 }
 
-pub struct ObservationPreview {
-    pub row: ObservationRow,
-    pub step: usize,
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Vec<u8>,
-}
-
 #[derive(serde::Serialize)]
 pub struct Update {
     pub kind: &'static str,
@@ -51,8 +42,6 @@ pub struct Update {
     pub image: Option<Arc<GeneratedImage>>,
     #[serde(skip)]
     pub reference: Option<Arc<ReferencePreview>>,
-    #[serde(skip)]
-    pub observation: Option<ObservationPreview>,
     #[serde(skip)]
     pub rewrite: Option<RewriteOutcome>,
     #[serde(skip)]
@@ -66,7 +55,6 @@ impl Update {
             progress: 0.0,
             image: None,
             reference: None,
-            observation: None,
             rewrite: None,
             rewrite_canvas: None,
         }
@@ -214,9 +202,6 @@ impl crate::engine_harness::Adapter for Worker {
                 Ok(update)
             }
             Command::Generate(options) => {
-                if options.observation {
-                    return self.observe(options, context);
-                }
                 let model = self
                     .model
                     .as_mut()
@@ -262,7 +247,7 @@ impl crate::engine_harness::Adapter for Worker {
                     }
                     RewriteTarget::Local { .. } => {
                         return Err(Error::Config(
-                            "本地 MiniCPM-V 提示词改写模型已移除，请在设置里切换到外部 OpenAI 兼容网关"
+                            "本地提示词改写尚未接入桌面端，请在设置里切换到外部 OpenAI 兼容网关"
                                 .into(),
                         ));
                     }
@@ -285,55 +270,6 @@ impl crate::engine_harness::Adapter for Worker {
                 Ok(update)
             }
         }
-    }
-}
-
-impl Worker {
-    fn observe(
-        &mut self,
-        options: Options,
-        context: &crate::engine_harness::Context<Update>,
-    ) -> omni_qwen_image::Result<Update> {
-        let stop = &context.stop;
-        let model = self
-            .model
-            .as_mut()
-            .ok_or_else(|| Error::Config("图像模型尚未载入".into()))?;
-        let total = model.config.sigmas.len();
-        let track = RefCell::new(ProgressTrack::default());
-        let observation = model.observe(
-            &options,
-            stop,
-            |p: Progress| {
-                report_progress(context, &options, total, &mut track.borrow_mut(), p);
-            },
-            |row, step, image| {
-                let name = match row {
-                    ObservationRow::Official => "官方文本条件",
-                };
-                let mut update = Update::status(
-                    "observation",
-                    format!("去噪观察 · {name} · 第 {step} / {total} 步"),
-                );
-                update.progress = track.borrow().fraction_seen;
-                update.observation = Some(ObservationPreview {
-                    row,
-                    step,
-                    width: image.width() as usize,
-                    height: image.height() as usize,
-                    rgba: image.as_raw().to_vec(),
-                });
-                context.updates.publish(update);
-            },
-        )?;
-        let (width, height) = observation.trajectories()[0].canvas();
-        let official = observation.cells(ObservationRow::Official).len();
-        let mut update = Update::status(
-            "done",
-            format!("去噪观察完成 · 官方 {official} 格 · {width} × {height}"),
-        );
-        update.progress = 1.0;
-        Ok(update)
     }
 }
 
@@ -406,15 +342,7 @@ fn report_progress(
             track.step = p.current;
             (
                 base + 0.08 + (0.82 - base) * (track.step - 1) as f64 / total as f64,
-                format!(
-                    "{} · 第 {} / {total} 步",
-                    if options.observation {
-                        "去噪观察"
-                    } else {
-                        "生成图像"
-                    },
-                    track.step
-                ),
+                format!("生成图像 · 第 {} / {total} 步", track.step),
             )
         }
         "denoise_layer" | "negative_denoise_layer" => (
@@ -429,27 +357,13 @@ fn report_progress(
                             / branches)
                     / total as f64,
             format!(
-                "{} · 第 {} / {total} 步 · {}{} / {}",
-                if options.observation {
-                    "去噪观察"
-                } else {
-                    "生成图像"
-                },
+                "生成图像 · 第 {} / {total} 步 · {}{} / {}",
                 track.step,
                 if p.stage == "negative_denoise_layer" {
                     "负向 "
                 } else {
                     ""
                 },
-                p.current,
-                p.total
-            ),
-        ),
-        _ if options.observation => (
-            base + 0.08 + (0.92 - base) * track.step.max(1) as f64 / total.max(1) as f64,
-            format!(
-                "解码观察格 · 第 {} / {total} 步 · {} / {}",
-                track.step.max(1),
                 p.current,
                 p.total
             ),

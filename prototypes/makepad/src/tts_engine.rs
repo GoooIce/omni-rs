@@ -4,12 +4,12 @@ use crate::{
     playback::{DeviceAudio, Playback, PlaybackStats},
     playback_buffer::DurationHistory,
     resampler::NativeResampler,
-    speech_enhancer::{ExternalSpeechEnhancer, TextCompleter},
+    speech_enhancer::ExternalSpeechEnhancer,
     tts_script_schedule::{ScriptNotice, ScriptPlayback, duration_voice, estimate_script_segments},
 };
 use omni_breeze_tts::{
     Model, ReferenceAudio, SAMPLE_RATE, ScriptBudget, ScriptOptions, SynthesisOptions,
-    enhancement::{self, Consideration, Source},
+    enhancement::{self, CompleteError, Pair, Source},
     reference::{self, ReferenceEncoder},
 };
 use omni_hub::catalog::CheckpointId;
@@ -24,10 +24,7 @@ use std::{
 };
 
 pub enum EnhancementTarget {
-    Local {
-        checkpoint: PathBuf,
-        prefill: enhancement::Prefill,
-    },
+    Local,
     External(ExternalProviderTarget),
 }
 
@@ -37,8 +34,6 @@ pub enum Command {
         options: SynthesisOptions,
         reference: Option<ReferenceInput>,
         design: bool,
-        /// Capture audio without playing it. Used for a blind trio.
-        hold: bool,
     },
     SynthesizeExternal {
         text: String,
@@ -47,18 +42,8 @@ pub enum Command {
     Enhance {
         source: Source,
         prompt: String,
-        seeds: [u64; 3],
-        backend: EnhancementTarget,
-    },
-    Draft {
-        request: enhancement::DraftRequest,
         seed: u64,
         backend: EnhancementTarget,
-    },
-    Remember {
-        audio: Arc<[f32]>,
-        text: String,
-        seed: u64,
     },
     Replay(Arc<[f32]>),
     UseDesign,
@@ -93,9 +78,7 @@ pub struct Update {
     #[serde(skip)]
     pub audio: Option<Arc<[f32]>>,
     #[serde(skip)]
-    pub consideration: Option<Consideration>,
-    #[serde(skip)]
-    pub draft_text: Option<String>,
+    pub enhanced_pair: Option<Pair>,
 }
 impl Update {
     fn status(kind: &'static str, message: impl Into<String>) -> Self {
@@ -112,8 +95,7 @@ impl Update {
             playback: None,
             opening_playback: None,
             audio: None,
-            consideration: None,
-            draft_text: None,
+            enhanced_pair: None,
         }
     }
 }
@@ -271,80 +253,39 @@ impl crate::engine_harness::Adapter for Worker {
             Command::Enhance {
                 source,
                 prompt,
-                seeds,
-                backend,
-            } => {
-                let model = model.as_ref().ok_or("语音合成模型尚未就绪")?;
-                let samples = match backend {
-                    EnhancementTarget::Local { .. } => {
-                        return Err(Failure::Error(
-                            "本地 MiniCPM-V 增强模型已移除，请在设置里切换到外部 OpenAI 兼容网关"
-                                .into(),
-                        ));
-                    }
-                    EnhancementTarget::External(target) => {
-                        sender.publish(Update::status(
-                            "progress",
-                            format!("正在通过 {} 采样三份增强方案…", target.display_badge()),
-                        ));
-                        let mut external = ExternalSpeechEnhancer::from_target(&target)?;
-                        crate::speech_enhancer::sample_three(
-                            &mut external,
-                            &prompt,
-                            &source,
-                            seeds,
-                            enhancement::Prefill::Dense,
-                            stop,
-                        )?
-                    }
-                };
-                let consideration =
-                    enhancement::consider(&prompt, &source, samples, |speech, instruction| {
-                        model.prompt_ids(speech, instruction).is_ok()
-                    });
-                let mut update = Update::status(
-                    "enhanced",
-                    match &consideration {
-                        Consideration::Speak(_) => "增强结果一致，开始合成".into(),
-                        Consideration::Choose { .. } => "请把甲、乙、丙都听完再选择".into(),
-                        Consideration::Failed(reason) => reason.clone(),
-                    },
-                );
-                update.consideration = Some(consideration);
-                Ok(update)
-            }
-            Command::Draft {
-                request,
                 seed,
                 backend,
             } => {
-                let text = match backend {
-                    EnhancementTarget::Local { .. } => {
+                let model = model.as_ref().ok_or("语音合成模型尚未就绪")?;
+                let pair = match backend {
+                    EnhancementTarget::Local => {
                         return Err(Failure::Error(
-                            "本地 MiniCPM-V 增强模型已移除，请在设置里切换到外部 OpenAI 兼容网关"
+                            "本地提示词增强尚未接入桌面端，请在设置里切换到外部 OpenAI 兼容网关"
                                 .into(),
                         ));
                     }
                     EnhancementTarget::External(target) => {
                         sender.publish(Update::status(
                             "progress",
-                            format!("正在通过 {} 起草增强提示…", target.display_badge()),
+                            format!("正在通过 {} 增强朗读提示…", target.display_badge()),
                         ));
                         let mut external = ExternalSpeechEnhancer::from_target(&target)?;
-                        external.complete(
-                            &request.system,
-                            &request.user,
+                        enhancement::enhance(
+                            &mut external,
+                            &prompt,
+                            &source,
                             seed,
-                            enhancement::Prefill::Dense,
                             stop,
-                        )?
+                            |speech, instruction| model.prompt_ids(speech, instruction).is_ok(),
+                        )
+                        .map_err(|err| match err {
+                            CompleteError::Cancelled => Failure::Cancelled,
+                            CompleteError::Failed(reason) => Failure::Error(reason),
+                        })?
                     }
                 };
-                if text.trim().is_empty() {
-                    return Err("起草没有得到增强提示".into());
-                }
-                let mut update = Update::status("drafted", "增强提示草稿已显示，可修改后接受");
-                update.draft_text = Some(text);
+                let mut update = Update::status("enhanced", "提示词增强完成，开始合成");
+                update.enhanced_pair = Some(pair);
                 Ok(update)
             }
             Command::SynthesizeExternal { text, target } => {
@@ -428,19 +369,10 @@ impl crate::engine_harness::Adapter for Worker {
                 u.playback = playback_stats;
                 Ok(u)
             }
-            Command::Remember { audio, text, seed } => {
-                *pcm = audio.to_vec();
-                *completed_design = Some(Design { text, seed });
-                let mut update = Update::status("remembered", "已选定这一版音色");
-                update.reusable = true;
-                update.design_seed = Some(seed);
-                Ok(update)
-            }
             Command::Synthesize {
                 mut options,
                 reference,
                 design,
-                hold,
             } => {
                 let model = model.as_ref().ok_or("语音合成模型尚未就绪")?;
                 pcm.clear();
@@ -552,7 +484,7 @@ impl crate::engine_harness::Adapter for Worker {
                     DeviceAudio,
                     stop.clone(),
                     speech_texts,
-                    hold,
+                    false,
                     start,
                     estimates,
                     &mut |notice| sender.publish(script_notice_to_update(notice)),
@@ -568,33 +500,6 @@ impl crate::engine_harness::Adapter for Worker {
                 let first = playback.first_audio();
                 let audio_seconds = playback.audio_seconds();
                 *pcm = playback.take_pcm();
-                if hold {
-                    let end = if stop.load(Ordering::Acquire) || report.stopped {
-                        enhancement::CandidateEnd::Stopped
-                    } else if report.reached_limit.is_some() {
-                        enhancement::CandidateEnd::ReachedLimit
-                    } else {
-                        enhancement::CandidateEnd::Normal {
-                            delivered_audio: !pcm.is_empty(),
-                        }
-                    };
-                    let choosable = enhancement::candidate_is_choosable(end);
-                    let mut held = Update::status(
-                        if choosable { "held" } else { "done" },
-                        if choosable {
-                            "已合成一段待选音频"
-                        } else {
-                            "这一段没有正常结束 · 未完成的盲选已作废"
-                        },
-                    );
-                    if choosable {
-                        held.audio = Some(Arc::from(pcm.as_slice()));
-                    }
-                    held.audio_seconds = report.audio_seconds;
-                    held.elapsed = elapsed;
-                    held.first_audio = first;
-                    return Ok(held);
-                }
                 let pcm_empty = pcm.is_empty();
                 let mut generated = Update::status("generated", "生成完成 · 可保存音频");
                 if !pcm_empty {

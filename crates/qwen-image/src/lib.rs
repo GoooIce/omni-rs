@@ -15,7 +15,6 @@ pub mod kernels {
 }
 mod ops;
 pub mod pipeline;
-pub mod projection;
 pub mod reference;
 pub mod rewrite;
 pub mod text;
@@ -23,17 +22,7 @@ pub mod vae;
 pub mod vision;
 pub use config::Config;
 pub use ops::apple_kernels_compiled;
-pub use pipeline::{
-    BatchStats, DEFAULT_TURBO_STEPS, DenoisingObservation, GeneratedImage, ImageBatch, Model,
-    ObservationCell, ObservationRequest, ObservationRow, OfficialObservation, Options, Report,
-    RequestKind, Trajectory,
-};
-pub use projection::{
-    CONDITION_WIDTH, ConditionProjection, MiniCpm35bProjection, Sequence,
-    default_35b_projection_weights_path, default_official_condition_cache,
-    default_projection_weights_path, matching_cache_file, text_to_image_split,
-    write_prompt_manifest,
-};
+pub use pipeline::{BatchStats, GeneratedImage, ImageBatch, Model, Options, Report};
 
 pub use omni_r2t2::Precision;
 use std::sync::atomic::{AtomicBool, Ordering};

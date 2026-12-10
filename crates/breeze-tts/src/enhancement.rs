@@ -1,15 +1,12 @@
-//! Desktop speech-enhancement session.
+//! Speech-enhancement text-completer and inline vocal-event validation seam.
 //!
-//! Callers that leave the session disabled never sample. Command-line and HTTP
-//! synthesis do not use this module. A draw is one enhancer answer; tests pass
-//! answers directly and never load a checkpoint.
+//! Callers that leave [`Session`] disabled never invoke a completer. Command-line
+//! and HTTP synthesis do not use this module. Tests pass a [`TextCompleter`]
+//! double or raw answers directly and never load a checkpoint.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
-
-/// Same default MiniCPM-V checkpoint the image prompt rewrite uses.
-pub const DEFAULT_CHECKPOINT: &str = "models/MiniCPM-V-4.7-35B-A3B-int4";
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const EVENTS_EN: [&str; 4] = ["(laugh)", "(cough)", "(clears throat)", "(sigh)"];
 const EVENTS_ZH: [&str; 4] = ["[笑]", "[咳嗽]", "[清嗓子]", "[叹气]"];
@@ -37,49 +34,41 @@ pub struct Source {
     pub voice_instruction: String,
 }
 
-/// One rewritten pair. Synthesis consumes only these two strings.
+/// One validated rewritten pair. Synthesis consumes only these two strings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pair {
     pub speech_text: String,
     pub voice_instruction: String,
 }
 
-/// One enhancer draw. `Err` is a failed call, not a pair.
-#[derive(Clone, Debug)]
-pub struct Sample {
-    pub answer: Result<String, String>,
-}
-
+/// Error returned by a [`TextCompleter`] or single-pass enhancement call.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Consideration {
-    Speak(Pair),
-    Choose {
-        alternatives: [Pair; 3],
-        enhancer_prompt: String,
-    },
+pub enum CompleteError {
+    Cancelled,
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpeechChoice {
-    pub alternatives: [Pair; 3],
-    pub winner: usize,
-    pub enhancer_prompt: String,
+impl std::fmt::Display for CompleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("已取消"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Hearing {
-    alternatives: [Pair; 3],
-    heard: [bool; 3],
-    enhancer_prompt: String,
-}
+impl std::error::Error for CompleteError {}
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Prefill {
-    #[default]
-    Dense,
-    Latent,
+/// Text-only completion seam shared by local (`Qwen-Image/text_encoder`) and
+/// external OpenAI-compatible speech prompt enhancers.
+pub trait TextCompleter {
+    fn complete(
+        &mut self,
+        system: &str,
+        user: &str,
+        seed: u64,
+        cancel: &AtomicBool,
+    ) -> Result<String, CompleteError>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,23 +78,7 @@ pub struct Session {
     #[serde(default = "default_enhancer_prompt")]
     prompt: String,
     #[serde(default)]
-    previous: Option<String>,
-    #[serde(default)]
-    choices: Vec<SpeechChoice>,
-    #[serde(default)]
-    draft: Option<String>,
-    #[serde(default)]
     sample_cursor: u64,
-    #[serde(default)]
-    prefill: Prefill,
-    #[serde(skip)]
-    hearing: Option<Hearing>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DraftRequest {
-    pub system: String,
-    pub user: String,
 }
 
 pub fn default_enhancer_prompt() -> String {
@@ -114,12 +87,6 @@ speech_text 保持用户朗读文字的原词和词序，只能插入官方行�
 voice_instruction 用与朗读文字相同的语言扩写声音描述；用户没写时必须是空字符串，用户写了就必须仍然非空。\
 不要输出 [S0] 到 [S9]、<ins_bos>、<ins_eos>、<|AUDIO|>、<|audio_eos|>。不要编造新的叙述。"
         .into()
-}
-
-pub fn draft_system_prompt() -> String {
-    "你根据历次语音选择改写增强提示。只输出下一版增强提示全文，不要解释。\
-新提示仍要求：朗读文字保持原词和词序，只插入官方行内声音事件；声音描述与朗读文字同语言；空描述保持为空。\
-不要要求模型改写参考文字，也不要把朗读文字扩成另一段叙述。".into()
 }
 
 impl Default for Session {
@@ -133,15 +100,11 @@ impl Session {
         Self {
             enabled: false,
             prompt: default_enhancer_prompt(),
-            previous: None,
-            choices: Vec::new(),
-            draft: None,
             sample_cursor: 0,
-            prefill: Prefill::Dense,
-            hearing: None,
         }
     }
 
+    /// Unknown legacy fields from older persisted files are ignored cleanly.
     pub fn load(bytes: &[u8]) -> Self {
         serde_json::from_slice(bytes).unwrap_or_else(|_| Self::new())
     }
@@ -158,189 +121,60 @@ impl Session {
         self.enabled = enabled;
     }
 
-    pub fn prefill(&self) -> Prefill {
-        self.prefill
-    }
-
-    pub fn set_prefill(&mut self, prefill: Prefill) {
-        self.prefill = prefill;
-    }
-
     pub fn enhancer_prompt(&self) -> &str {
         &self.prompt
     }
 
-    pub fn previous_prompt(&self) -> Option<&str> {
-        self.previous.as_deref()
+    /// Next deterministic enhancer seed. Disabled sessions are not sampled;
+    /// this cursor only advances when a caller requests a seed.
+    pub fn next_seed(&mut self) -> u64 {
+        let seed = self.sample_cursor;
+        self.sample_cursor = self.sample_cursor.wrapping_add(1);
+        seed
     }
 
-    pub fn choices(&self) -> &[SpeechChoice] {
-        &self.choices
-    }
-
-    pub fn draft(&self) -> Option<&str> {
-        self.draft.as_deref()
-    }
-
-    pub fn can_choose(&self) -> bool {
-        self.hearing
-            .as_ref()
-            .is_some_and(|hearing| hearing.heard.iter().all(|heard| *heard))
-    }
-
-    pub fn hearing(&self) -> bool {
-        self.hearing.is_some()
-    }
-
-    /// Three independent enhancer seeds. Disabled sessions are not sampled by
-    /// the desktop; this cursor only advances when a caller asks for seeds.
-    pub fn next_sample_seeds(&mut self) -> [u64; 3] {
-        let base = self.sample_cursor;
-        self.sample_cursor = self.sample_cursor.wrapping_add(3);
-        [base, base.wrapping_add(1), base.wrapping_add(2)]
-    }
-
-    pub fn consider<F>(
-        &self,
+    /// Run one validated enhancement pass through `completer`. Never falls
+    /// back silently to the unrewritten input on error or invalid JSON.
+    pub fn enhance<C, F>(
+        &mut self,
+        completer: &mut C,
         source: &Source,
-        samples: [Sample; 3],
+        cancel: &AtomicBool,
         within_budget: F,
-    ) -> Consideration
+    ) -> Result<Pair, CompleteError>
     where
+        C: TextCompleter + ?Sized,
         F: Fn(&str, &str) -> bool,
     {
-        consider(&self.prompt, source, samples, within_budget)
-    }
-
-    /// Replaces an unfinished hearing and does not record a speech choice.
-    pub fn start_hearing(&mut self, alternatives: [Pair; 3], enhancer_prompt: &str) {
-        self.hearing = Some(Hearing {
-            alternatives,
-            heard: [false; 3],
-            enhancer_prompt: enhancer_prompt.to_string(),
-        });
-    }
-
-    pub fn mark_heard(&mut self, index: usize) -> Result<(), &'static str> {
-        let hearing = self.hearing.as_mut().ok_or("没有进行中的盲选")?;
-        let heard = hearing.heard.get_mut(index).ok_or("没有这一段")?;
-        *heard = true;
-        Ok(())
-    }
-
-    pub fn choose(&mut self, index: usize) -> Result<Pair, &'static str> {
-        let hearing = self.hearing.as_ref().ok_or("没有进行中的盲选")?;
-        if hearing.heard.iter().any(|heard| !heard) {
-            return Err("三段都播放到结束才能选择");
-        }
-        if index > 2 {
-            return Err("没有这一段");
-        }
-        let choice = SpeechChoice {
-            alternatives: hearing.alternatives.clone(),
-            winner: index,
-            enhancer_prompt: hearing.enhancer_prompt.clone(),
-        };
-        let winner = hearing.alternatives[index].clone();
-        self.choices.push(choice);
-        self.hearing = None;
-        Ok(winner)
-    }
-
-    pub fn abandon(&mut self) {
-        self.hearing = None;
-    }
-
-    pub fn draft_request(&self) -> Result<DraftRequest, &'static str> {
-        if self.choices.is_empty() {
-            return Err("至少有一条语音选择才能起草");
-        }
-        let mut user = String::new();
-        user.push_str("当前增强提示：\n");
-        user.push_str(&self.prompt);
-        user.push('\n');
-        for (index, choice) in self.choices.iter().enumerate() {
-            user.push_str(&format!("\n语音选择 {}，产生它的增强提示：\n", index + 1));
-            user.push_str(&choice.enhancer_prompt);
-            for (label, pair) in ["甲", "乙", "丙"].into_iter().zip(&choice.alternatives) {
-                user.push_str(&format!(
-                    "\n{label}\n朗读文字：{}\n声音描述：{}\n",
-                    pair.speech_text, pair.voice_instruction
-                ));
-            }
-            user.push_str(&format!("选中：{}\n", ["甲", "乙", "丙"][choice.winner]));
-        }
-        Ok(DraftRequest {
-            system: draft_system_prompt(),
-            user,
-        })
-    }
-
-    pub fn stage_draft(&mut self, text: String) {
-        self.draft = Some(text);
-    }
-
-    pub fn accept_displayed(&mut self, displayed: &str) -> Result<(), &'static str> {
-        if self.draft.is_none() {
-            return Err("没有可接受的草稿");
-        }
-        self.previous = Some(std::mem::replace(&mut self.prompt, displayed.to_string()));
-        self.draft = None;
-        Ok(())
-    }
-
-    pub fn discard_draft(&mut self) {
-        self.draft = None;
-    }
-
-    pub fn restore_prompt(&mut self) -> Result<(), &'static str> {
-        let previous = self.previous.take().ok_or("没有可恢复的上一版增强提示")?;
-        self.prompt = previous;
-        Ok(())
+        let seed = self.next_seed();
+        enhance(completer, &self.prompt, source, seed, cancel, within_budget)
     }
 }
 
-pub fn consider<F>(
+/// Run a single prompt-enhancement call and enforce all Breeze-TTS invariants
+/// (exact word order, script-matched inline vocal events, no template tokens,
+/// language-consistent voice instruction, and token budget).
+pub fn enhance<C, F>(
+    completer: &mut C,
     enhancer_prompt: &str,
     source: &Source,
-    samples: [Sample; 3],
+    seed: u64,
+    cancel: &AtomicBool,
     within_budget: F,
-) -> Consideration
+) -> Result<Pair, CompleteError>
 where
+    C: TextCompleter + ?Sized,
     F: Fn(&str, &str) -> bool,
 {
-    let draws: Vec<Result<Pair, String>> = samples
-        .into_iter()
-        .map(|sample| validate(source, sample, &within_budget))
-        .collect();
-    let valid: Vec<Pair> = draws
-        .iter()
-        .filter_map(|draw| draw.as_ref().ok())
-        .cloned()
-        .collect();
-    if valid.len() != 3 {
-        let reasons: Vec<_> = draws
-            .iter()
-            .filter_map(|draw| draw.as_ref().err().map(String::as_str))
-            .collect();
-        return Consideration::Failed(format!("有效改写不足三份。{}", reasons.join(" ")));
+    if cancel.load(Ordering::Acquire) {
+        return Err(CompleteError::Cancelled);
     }
-    let mut distinct: Vec<Pair> = Vec::new();
-    for pair in &valid {
-        if !distinct.contains(pair) {
-            distinct.push(pair.clone());
-        }
+    let user = sample_user_message(source);
+    let answer = completer.complete(enhancer_prompt, &user, seed, cancel)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(CompleteError::Cancelled);
     }
-    if distinct.len() == 1 {
-        return Consideration::Speak(distinct.remove(0));
-    }
-    if distinct.len() < 3 {
-        return Consideration::Failed("只有两种不同结果，无法盲选".into());
-    }
-    Consideration::Choose {
-        alternatives: [valid[0].clone(), valid[1].clone(), valid[2].clone()],
-        enhancer_prompt: enhancer_prompt.to_string(),
-    }
+    validate_answer(source, &answer, within_budget).map_err(CompleteError::Failed)
 }
 
 pub fn sample_user_message(source: &Source) -> String {
@@ -351,51 +185,15 @@ pub fn sample_user_message(source: &Source) -> String {
     )
 }
 
-/// How one blind alternative ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CandidateEnd {
-    /// The synthesizer finished on its own.
-    Normal { delivered_audio: bool },
-    /// The person or the runtime stopped it.
-    Stopped,
-    /// The frame ceiling ended it.
-    ReachedLimit,
-}
-
-/// A blind alternative can be chosen only after a normal end that delivered audio.
-/// A stop, a ceiling, or an empty buffer discards the set.
-pub fn candidate_is_choosable(end: CandidateEnd) -> bool {
-    matches!(
-        end,
-        CandidateEnd::Normal {
-            delivered_audio: true
-        }
-    )
-}
-
-/// Read-only check. A missing directory is an error and is not created.
-pub fn checkpoint_available(dir: &Path) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Err(format!("找不到 35B 检查点：{}", dir.display()));
-    }
-    for name in ["config.json", "tokenizer.json"] {
-        if !dir.join(name).is_file() {
-            return Err(format!("35B 检查点缺少 {name}：{}", dir.display()));
-        }
-    }
-    Ok(())
-}
-
-fn validate<F>(source: &Source, sample: Sample, within_budget: &F) -> Result<Pair, String>
+pub fn validate_answer<F>(source: &Source, answer: &str, within_budget: F) -> Result<Pair, String>
 where
     F: Fn(&str, &str) -> bool,
 {
-    let answer = sample.answer?;
-    let value = extract_pair(&answer).ok_or("一次采样得不到朗读文字和声音描述")?;
+    let value = extract_pair(answer).ok_or("改写结果未包含有效的朗读文字和声音描述 JSON")?;
     let speech_text = value
         .get("speech_text")
         .and_then(Value::as_str)
-        .ok_or("一次采样得不到朗读文字和声音描述")?
+        .ok_or("改写结果未包含有效的朗读文字和声音描述 JSON")?
         .to_string();
     let voice_instruction = value
         .get("voice_instruction")
@@ -560,10 +358,10 @@ fn strip_think(text: &str) -> String {
 
 fn balanced_object(text: &str, start: usize) -> Option<usize> {
     let mut depth = 0;
-    let mut chars = text[start..].char_indices();
+    let chars = text[start..].char_indices();
     let mut in_string = false;
     let mut escape = false;
-    while let Some((offset, ch)) = chars.next() {
+    for (offset, ch) in chars {
         if in_string {
             if escape {
                 escape = false;
@@ -593,6 +391,27 @@ fn balanced_object(text: &str, start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    struct StubCompleter {
+        response: Result<String, CompleteError>,
+        calls: usize,
+    }
+
+    impl TextCompleter for StubCompleter {
+        fn complete(
+            &mut self,
+            _system: &str,
+            _user: &str,
+            _seed: u64,
+            cancel: &AtomicBool,
+        ) -> Result<String, CompleteError> {
+            if cancel.load(Ordering::Acquire) {
+                return Err(CompleteError::Cancelled);
+            }
+            self.calls += 1;
+            self.response.clone()
+        }
+    }
+
     fn source() -> Source {
         Source {
             speech_text: "明天上午九点开会".into(),
@@ -600,223 +419,168 @@ mod tests {
         }
     }
 
-    fn sample(speech: &str, instruction: &str) -> Sample {
-        Sample {
-            answer: Ok(format!(
-                r#"{{"speech_text":{speech:?},"voice_instruction":{instruction:?}}}"#
-            )),
-        }
+    fn json_answer(speech: &str, instruction: &str) -> String {
+        format!(r#"{{"speech_text":{speech:?},"voice_instruction":{instruction:?}}}"#)
     }
 
     fn always(_speech: &str, _instruction: &str) -> bool {
         true
     }
 
-    fn consider_three(samples: [Sample; 3]) -> Consideration {
-        consider(&default_enhancer_prompt(), &source(), samples, always)
-    }
-
     #[test]
-    fn switch_starts_off_and_is_remembered() {
+    fn switch_starts_off_persists_and_loads_legacy_session_files() {
         let mut session = Session::new();
         assert!(!session.enabled());
         session.set_enabled(true);
-        session.set_prefill(Prefill::Latent);
+        assert_eq!(session.next_seed(), 0);
+        assert_eq!(session.next_seed(), 1);
         let restored = Session::load(&session.store());
         assert!(restored.enabled());
-        assert_eq!(restored.prefill(), Prefill::Latent);
         assert_eq!(restored.enhancer_prompt(), session.enhancer_prompt());
+
+        // Legacy persisted JSON with retired prefill/choices/draft fields still loads.
+        let legacy = r#"{"enabled":true,"prompt":"自定义","prefill":"latent","choices":[],"draft":"old","sample_cursor":5}"#.as_bytes();
+        let loaded = Session::load(legacy);
+        assert!(loaded.enabled());
+        assert_eq!(loaded.enhancer_prompt(), "自定义");
     }
 
     #[test]
-    fn meeting_text_keeps_its_words_and_may_gain_a_chinese_event() {
-        let rewritten = sample("明天上午九点开会[轻笑]", "一位年轻女性，声音温柔");
-        let result = consider_three([rewritten.clone(), rewritten.clone(), rewritten]);
-        assert!(matches!(result, Consideration::Failed(reason) if reason.contains("朗读文字")));
+    fn meeting_text_keeps_its_words_and_may_gain_script_matched_events() {
+        let invented = json_answer("明天上午九点开会[轻笑]", "一位年轻女性，声音温柔");
+        assert!(
+            validate_answer(&source(), &invented, always)
+                .unwrap_err()
+                .contains("朗读文字")
+        );
 
-        let kept = sample("明天上午九点开会[笑]", "一位年轻女性，声音温柔");
-        let result = consider_three([kept.clone(), kept.clone(), kept]);
-        match result {
-            Consideration::Speak(pair) => {
-                assert_eq!(pair.speech_text, "明天上午九点开会[笑]");
-                assert_eq!(pair.voice_instruction, "一位年轻女性，声音温柔");
-            }
-            other => panic!("expected one synthesis, got {other:?}"),
-        }
+        let kept = format!(
+            "<think>plan</think>{}",
+            json_answer("明天上午九点开会[笑]", "一位年轻女性，声音温柔")
+        );
+        let pair = validate_answer(&source(), &kept, always).unwrap();
+        assert_eq!(pair.speech_text, "明天上午九点开会[笑]");
+        assert_eq!(pair.voice_instruction, "一位年轻女性，声音温柔");
+
+        let cross_script = json_answer("明天上午九点开会(laugh)", "一位年轻女性，声音温柔");
+        assert!(
+            validate_answer(&source(), &cross_script, always)
+                .unwrap_err()
+                .contains("朗读文字")
+        );
 
         let english = Source {
             speech_text: "Meet at nine.".into(),
             voice_instruction: "A young woman".into(),
         };
-        let laugh = sample("Meet at nine.(laugh)", "A warm young woman");
-        let result = consider(
-            "prompt",
-            &english,
-            [laugh.clone(), laugh.clone(), laugh],
-            always,
+        let laugh = json_answer("Meet at nine.(laugh)", "A warm young woman");
+        let pair = validate_answer(&english, &laugh, always).unwrap();
+        assert_eq!(pair.speech_text, "Meet at nine.(laugh)");
+    }
+
+    #[test]
+    fn narration_foreign_instruction_and_empty_instruction_rules_hold() {
+        let narrated = json_answer("明天上午九点，请大家准时开会", "一位年轻女性，声音温柔");
+        assert!(validate_answer(&source(), &narrated, always).is_err());
+
+        let english = json_answer("明天上午九点开会", "A young woman");
+        assert!(
+            validate_answer(&source(), &english, always)
+                .unwrap_err()
+                .contains("语言")
         );
-        match result {
-            Consideration::Speak(pair) => assert_eq!(pair.speech_text, "Meet at nine.(laugh)"),
-            other => panic!("expected the english event to stay, got {other:?}"),
-        }
-    }
 
-    #[test]
-    fn narration_and_foreign_instruction_are_invalid() {
-        let narrated = sample("明天上午九点，请大家准时开会", "一位年轻女性，声音温柔");
-        let english = sample("明天上午九点开会", "A young woman");
-        let japanese = sample("明天上午九点开会", "優しい声");
-        let result = consider_three([narrated, english, japanese]);
-        assert!(matches!(result, Consideration::Failed(reason) if reason.contains("不足三份")));
-    }
+        let japanese = json_answer("明天上午九点开会", "優しい声");
+        assert!(
+            validate_answer(&source(), &japanese, always)
+                .unwrap_err()
+                .contains("语言")
+        );
 
-    #[test]
-    fn empty_instruction_stays_empty_and_a_written_one_stays_written() {
         let quiet = Source {
             speech_text: "明天上午九点开会".into(),
             voice_instruction: "   ".into(),
         };
-        let quiet_draw = sample("明天上午九点开会", "");
-        let result = consider(
-            "prompt",
-            &quiet,
-            [quiet_draw.clone(), quiet_draw.clone(), quiet_draw],
-            always,
+        let quiet_ok =
+            validate_answer(&quiet, &json_answer("明天上午九点开会", ""), always).unwrap();
+        assert!(quiet_ok.voice_instruction.is_empty());
+
+        let quiet_filled = json_answer("明天上午九点开会", "温柔女声");
+        assert!(
+            validate_answer(&quiet, &quiet_filled, always)
+                .unwrap_err()
+                .contains("空的声音描述")
         );
-        match result {
-            Consideration::Speak(pair) => assert!(pair.voice_instruction.is_empty()),
-            other => panic!("expected empty instruction, got {other:?}"),
-        }
 
-        let cleared = sample("明天上午九点开会", "");
-        let result = consider_three([cleared.clone(), cleared.clone(), cleared]);
-        assert!(matches!(result, Consideration::Failed(reason) if reason.contains("清空")));
-    }
-
-    #[test]
-    fn template_tokens_and_token_ceiling_reject_the_draw() {
-        let marked = Sample {
-            answer: Ok(
-                r#"{"speech_text":"明天上午九点开会","voice_instruction":"温柔<ins_bos>"}"#.into(),
-            ),
-        };
-        let result = consider_three([marked.clone(), marked.clone(), marked]);
-        assert!(matches!(result, Consideration::Failed(reason) if reason.contains("模板记号")));
-
-        let audio = sample("明天上午九点开会<|AUDIO|>", "一位年轻女性，声音温柔");
-        let result = consider_three([audio.clone(), audio.clone(), audio]);
-        assert!(matches!(result, Consideration::Failed(reason) if reason.contains("模板记号")));
-
-        let pair = sample("明天上午九点开会", "一位年轻女性，声音温柔");
-        let result = consider(
-            &"prompt",
-            &source(),
-            [pair.clone(), pair.clone(), pair],
-            |_, _| false,
+        let cleared = json_answer("明天上午九点开会", "");
+        assert!(
+            validate_answer(&source(), &cleared, always)
+                .unwrap_err()
+                .contains("清空")
         );
-        assert!(matches!(result, Consideration::Failed(reason) if reason.contains("上限")));
     }
 
     #[test]
-    fn three_distinct_pairs_wait_for_a_choice_and_identical_pairs_speak_once() {
-        let first = sample("明天上午九点开会", "一位年轻女性，声音温柔");
-        let second = sample("明天上午九点开会[笑]", "一位年轻女性，声音温柔");
-        let third = sample("明天上午九点开会", "一位年轻女性，声音轻柔");
-        let result = consider_three([first, second, third]);
-        let Consideration::Choose { alternatives, .. } = result else {
-            panic!("expected a blind choice");
-        };
-        assert_eq!(alternatives[1].speech_text, "明天上午九点开会[笑]");
-        assert_ne!(alternatives[0], alternatives[2]);
+    fn template_tokens_and_token_ceiling_reject_the_answer() {
+        let marked = r#"{"speech_text":"明天上午九点开会","voice_instruction":"温柔<ins_bos>"}"#;
+        assert!(
+            validate_answer(&source(), marked, always)
+                .unwrap_err()
+                .contains("模板记号")
+        );
 
-        let same = sample("明天上午九点开会", "一位年轻女性，声音温柔");
-        let result = consider_three([same.clone(), same.clone(), same]);
-        assert!(matches!(result, Consideration::Speak(_)));
+        let audio = json_answer("明天上午九点开会<|AUDIO|>", "一位年轻女性，声音温柔");
+        assert!(
+            validate_answer(&source(), &audio, always)
+                .unwrap_err()
+                .contains("模板记号")
+        );
+
+        let valid = json_answer("明天上午九点开会", "一位年轻女性，声音温柔");
+        assert!(
+            validate_answer(&source(), &valid, |_, _| false)
+                .unwrap_err()
+                .contains("上限")
+        );
     }
 
     #[test]
-    fn two_distinct_results_and_a_failed_call_do_not_speak_the_original() {
-        let one = sample("明天上午九点开会", "一位年轻女性，声音温柔");
-        let two = sample("明天上午九点开会[笑]", "一位年轻女性，声音温柔");
-        let result = consider_three([one.clone(), two, one]);
-        assert!(matches!(result, Consideration::Failed(reason) if reason.contains("两种")));
-
-        let broken = Sample {
-            answer: Err("找不到 35B 检查点：missing".into()),
-        };
-        let result = consider_three([
-            broken,
-            sample("明天上午九点开会", "年轻女性，温柔"),
-            sample("明天上午九点开会", "年轻女性，温柔"),
-        ]);
-        match result {
-            Consideration::Failed(reason) => {
-                assert!(reason.contains("不足三份"));
-                assert!(reason.contains("找不到 35B"));
-            }
-            Consideration::Speak(pair) => panic!("fell back to synthesis: {pair:?}"),
-            Consideration::Choose { .. } => panic!("opened a panel without three draws"),
-        }
-    }
-
-    #[test]
-    fn a_choice_keeps_the_prompt_that_produced_it_and_an_abandoned_panel_does_not() {
+    fn text_completer_seam_propagates_success_error_and_cancellation_without_fallback() {
+        let cancel = AtomicBool::new(false);
         let mut session = Session::new();
-        let alternatives = [
-            Pair {
-                speech_text: "明天上午九点开会".into(),
-                voice_instruction: "甲".into(),
-            },
-            Pair {
-                speech_text: "明天上午九点开会[笑]".into(),
-                voice_instruction: "乙".into(),
-            },
-            Pair {
-                speech_text: "明天上午九点开会".into(),
-                voice_instruction: "丙".into(),
-            },
-        ];
-        session.start_hearing(alternatives.clone(), "第一份提示");
-        session.start_hearing(alternatives.clone(), "第二份提示");
-        assert!(session.choices().is_empty());
-        assert!(session.choose(0).is_err());
-        assert!(session.choices().is_empty());
-        for index in 0..3 {
-            session.mark_heard(index).unwrap();
-        }
-        let winner = session.choose(1).unwrap();
-        assert_eq!(winner.voice_instruction, "乙");
-        assert_eq!(session.choices()[0].enhancer_prompt, "第二份提示");
-        assert_eq!(session.choices()[0].winner, 1);
-        session.abandon();
-        assert_eq!(session.choices().len(), 1);
-    }
 
-    #[test]
-    fn drafting_sees_every_choice_and_acceptance_keeps_the_previous_prompt() {
-        let mut session = Session::new();
-        assert!(session.draft_request().is_err());
-        session.choices.push(SpeechChoice {
-            alternatives: [pair("甲"), pair("乙"), pair("丙")],
-            winner: 0,
-            enhancer_prompt: "旧提示全文".into(),
-        });
-        let request = session.draft_request().unwrap();
-        assert!(request.user.contains("旧提示全文"));
-        assert!(request.user.contains("甲"));
-        assert!(request.user.contains("选中：甲"));
-        let original = session.enhancer_prompt().to_string();
-        session.stage_draft("模型草稿".into());
-        session.accept_displayed("人改过的提示").unwrap();
-        assert_eq!(session.enhancer_prompt(), "人改过的提示");
-        assert_eq!(session.previous_prompt(), Some(original.as_str()));
-        assert_eq!(session.choices()[0].enhancer_prompt, "旧提示全文");
-        session.discard_draft();
-        assert_eq!(session.enhancer_prompt(), "人改过的提示");
-        session.restore_prompt().unwrap();
-        assert_eq!(session.enhancer_prompt(), original);
-        assert!(session.restore_prompt().is_err());
-        assert!(session.accept_displayed("没有草稿").is_err());
+        let mut ok_completer = StubCompleter {
+            response: Ok(json_answer(
+                "明天上午九点开会[笑]",
+                "一位温柔自然的年轻女性",
+            )),
+            calls: 0,
+        };
+        let pair = session
+            .enhance(&mut ok_completer, &source(), &cancel, always)
+            .unwrap();
+        assert_eq!(ok_completer.calls, 1);
+        assert_eq!(pair.speech_text, "明天上午九点开会[笑]");
+
+        let mut err_completer = StubCompleter {
+            response: Err(CompleteError::Failed("gateway timeout".into())),
+            calls: 0,
+        };
+        assert_eq!(
+            session.enhance(&mut err_completer, &source(), &cancel, always),
+            Err(CompleteError::Failed("gateway timeout".into()))
+        );
+
+        let mut cancelled_completer = StubCompleter {
+            response: Ok(json_answer("明天上午九点开会", "温柔")),
+            calls: 0,
+        };
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            session.enhance(&mut cancelled_completer, &source(), &cancelled, always),
+            Err(CompleteError::Cancelled)
+        );
+        assert_eq!(cancelled_completer.calls, 0);
     }
 
     #[test]
@@ -825,42 +589,5 @@ mod tests {
         assert!(message.contains("明天上午九点开会"));
         assert!(message.contains("年轻女性，温柔"));
         assert!(!message.contains("参考文字"));
-    }
-
-    #[test]
-    fn a_missing_checkpoint_is_reported_without_creating_it() {
-        let path = std::env::temp_dir().join(format!(
-            "omni-enhancement-missing-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        let error = checkpoint_available(&path).unwrap_err();
-        assert!(error.contains("找不到 35B"));
-        assert!(!path.exists());
-        let mut session = Session::new();
-        session.stage_draft("草稿".into());
-        session.accept_displayed("新提示").unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn a_blind_alternative_is_choosable_only_after_a_normal_end_with_audio() {
-        use CandidateEnd::*;
-        assert!(candidate_is_choosable(Normal {
-            delivered_audio: true
-        }));
-        assert!(!candidate_is_choosable(Normal {
-            delivered_audio: false
-        }));
-        assert!(!candidate_is_choosable(Stopped));
-        assert!(!candidate_is_choosable(ReachedLimit));
-    }
-
-    fn pair(instruction: &str) -> Pair {
-        Pair {
-            speech_text: "明天上午九点开会".into(),
-            voice_instruction: instruction.into(),
-        }
     }
 }

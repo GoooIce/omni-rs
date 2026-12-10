@@ -19,28 +19,19 @@ enum Pending {
         design: bool,
         speech_seed: u64,
     },
-    Drafting,
-    Holding {
-        next: usize,
-        pairs: [omni_breeze_tts::enhancement::Pair; 3],
-        reference: Option<crate::tts_engine::ReferenceInput>,
-        design: bool,
-        speech_seed: u64,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExternalErrorOrigin {
     TtsSynthesize,
     PromptEnhance,
-    PromptDraft,
 }
 
 impl ExternalErrorOrigin {
     fn slot(self) -> CapabilitySlot {
         match self {
             Self::TtsSynthesize => CapabilitySlot::Tts,
-            Self::PromptEnhance | Self::PromptDraft => CapabilitySlot::PromptEnhancement,
+            Self::PromptEnhance => CapabilitySlot::PromptEnhancement,
         }
     }
 
@@ -48,7 +39,6 @@ impl ExternalErrorOrigin {
         match self {
             Self::TtsSynthesize => "重试合成",
             Self::PromptEnhance => "重试增强",
-            Self::PromptDraft => "重试起草",
         }
     }
 }
@@ -64,8 +54,7 @@ fn classify_external_error_origin(
     if enhance_external {
         return match pending {
             Pending::Sampling { .. } => Some(ExternalErrorOrigin::PromptEnhance),
-            Pending::Drafting => Some(ExternalErrorOrigin::PromptDraft),
-            Pending::Idle | Pending::Holding { .. } => None,
+            Pending::Idle => None,
         };
     }
     None
@@ -101,13 +90,10 @@ pub struct State {
     design: bool,
     reusable: bool,
     candidate: u64,
-    controls: Option<[bool; 20]>,
+    controls: Option<[bool; 11]>,
     session: omni_breeze_tts::enhancement::Session,
-    checkpoint: PathBuf,
     enhancement_settings: Option<PathBuf>,
     pending: Pending,
-    hearing_audio: [Option<std::sync::Arc<[f32]>>; 3],
-    hearing_play: Option<usize>,
     external_error_origin: Option<ExternalErrorOrigin>,
 }
 impl State {
@@ -123,9 +109,6 @@ impl State {
     pub fn needs_model(&self) -> bool {
         !self.ready && !self.loading
     }
-    pub fn enhancement_checkpoint(&self) -> &Path {
-        &self.checkpoint
-    }
     pub fn set_directory_ready_for_load(&mut self, dir: PathBuf) {
         self.path = dir;
         self.needs_directory = false;
@@ -133,12 +116,8 @@ impl State {
         self.ready = false;
         self.controls = None;
     }
-    pub fn set_enhancement_checkpoint(&mut self, dir: PathBuf) {
-        self.checkpoint = dir;
-        self.controls = None;
-    }
 
-    pub fn new(root: &Path, path: PathBuf, runtime: crate::desktop_runtime::Runtime) -> Self {
+    pub fn new(_root: &Path, path: PathBuf, runtime: crate::desktop_runtime::Runtime) -> Self {
         let enhancement_settings = model_location::tts_enhancement_settings_path();
         let session = enhancement_settings
             .as_ref()
@@ -170,11 +149,8 @@ impl State {
             candidate: 1,
             controls: None,
             session,
-            checkpoint: root.join(omni_breeze_tts::enhancement::DEFAULT_CHECKPOINT),
             enhancement_settings,
             pending: Pending::Idle,
-            hearing_audio: [None, None, None],
-            hearing_play: None,
             external_error_origin: None,
         }
     }
@@ -361,10 +337,10 @@ impl App {
         let origin = self.tts.as_ref().and_then(|t| {
             classify_external_error_origin(tts_external, enhance_external, &t.pending)
         });
-        self.drop_unfinished_hearing(cx);
         let Some(t) = self.tts.as_mut() else {
             return;
         };
+        t.pending = Pending::Idle;
         if t.loading || fatal {
             t.ready = false;
         }
@@ -416,15 +392,6 @@ impl App {
             dialog_busy,
             self.workspace.language(),
             t.session.enabled(),
-            t.session.hearing(),
-            t.session.can_choose(),
-            !t.session.choices().is_empty(),
-            t.session.draft().is_some(),
-            t.session.previous_prompt().is_some(),
-            t.session.prefill() == omni_breeze_tts::enhancement::Prefill::Latent,
-            t.hearing_audio[0].is_some(),
-            t.hearing_audio[1].is_some(),
-            t.hearing_audio[2].is_some(),
             tts_external,
             enhance_external,
         ];
@@ -528,64 +495,34 @@ impl App {
                 "提示词增强"
             },
         );
-        let latent = t.session.prefill() == omni_breeze_tts::enhancement::Prefill::Latent;
-        let local_35b_prefill = local_breeze && !enhance_external;
         self.ui
             .button(cx, ids!(tts_prefill_dense))
-            .set_text(cx, if latent { "稠密 KV" } else { "● 稠密 KV" });
+            .set_visible(cx, false);
         self.ui
             .button(cx, ids!(tts_prefill_latent))
-            .set_text(cx, if latent { "● 隐向量" } else { "隐向量" });
-        self.ui
-            .button(cx, ids!(tts_prefill_dense))
-            .set_action_enabled(cx, idle && local_35b_prefill);
-        self.ui
-            .button(cx, ids!(tts_prefill_latent))
-            .set_action_enabled(cx, idle && local_35b_prefill);
+            .set_visible(cx, false);
         self.ui.label(cx, ids!(tts_prefill_hint)).set_text(
             cx,
             if tts_external {
-                "外部 TTS 已禁用 Breeze 语音事件增强与本地 35B 预填充选项。"
+                "外部 TTS 已禁用 Breeze 语音事件增强。"
             } else if enhance_external {
-                "当前使用外部提示词增强网关，本地 35B 稠密 KV / 隐向量预填充选项已禁用。"
+                "当前使用外部提示词增强网关。"
             } else {
-                "隐向量缩短 35B 长提示的预填充，需要已拟合的因子文件。"
+                "提示词增强支持已配置的外部网关或后续接入的本地文本编码器。"
             },
         );
         self.ui
             .button(cx, ids!(tts_enhance))
             .set_action_enabled(cx, idle && local_breeze);
-        self.ui
-            .view(cx, ids!(tts_hearing))
-            .set_visible(cx, local_breeze && t.session.hearing());
-        for (index, id) in [ids!(tts_hear_0), ids!(tts_hear_1), ids!(tts_hear_2)]
-            .into_iter()
-            .enumerate()
-        {
-            self.ui
-                .button(cx, id)
-                .set_action_enabled(cx, idle && local_breeze && t.hearing_audio[index].is_some());
+        self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
+        for id in [
+            ids!(tts_draft),
+            ids!(tts_draft_accept),
+            ids!(tts_draft_discard),
+            ids!(tts_draft_restore),
+        ] {
+            self.ui.button(cx, id).set_visible(cx, false);
         }
-        for id in [ids!(tts_pick_0), ids!(tts_pick_1), ids!(tts_pick_2)] {
-            self.ui
-                .button(cx, id)
-                .set_action_enabled(cx, idle && local_breeze && t.session.can_choose());
-        }
-        self.ui
-            .button(cx, ids!(tts_draft))
-            .set_action_enabled(cx, idle && local_breeze && !t.session.choices().is_empty());
-        self.ui
-            .button(cx, ids!(tts_draft_accept))
-            .set_action_enabled(cx, idle && local_breeze && t.session.draft().is_some());
-        self.ui
-            .button(cx, ids!(tts_draft_discard))
-            .set_action_enabled(cx, idle && local_breeze && t.session.draft().is_some());
-        self.ui
-            .button(cx, ids!(tts_draft_restore))
-            .set_action_enabled(
-                cx,
-                idle && local_breeze && t.session.previous_prompt().is_some(),
-            );
     }
     pub fn poll_tts(&mut self, cx: &mut Cx) {
         if let Some(t) = self.tts.as_mut() {
@@ -603,32 +540,7 @@ impl App {
             .unwrap_or_default();
         for mut update in updates {
             if update.kind == "enhanced" {
-                self.enhanced_ready(cx, update.consideration.take());
-                continue;
-            }
-            if update.kind == "held" {
-                self.held_ready(cx, update.audio.take());
-                continue;
-            }
-            if update.kind == "drafted" {
-                if let Some(text) = update.draft_text.take() {
-                    if let Some(t) = self.tts.as_mut() {
-                        t.session.stage_draft(text.clone());
-                        t.pending = Pending::Idle;
-                        t.external_error_origin = None;
-                        t.busy = false;
-                        t.stopping = false;
-                        t.controls = None;
-                    }
-                    self.ui
-                        .view(cx, ids!(tts_external_error))
-                        .set_visible(cx, false);
-                    self.ui
-                        .text_input(cx, ids!(tts_draft_text))
-                        .set_text(cx, &text);
-                    self.reveal_tts_details(cx);
-                    self.tts_status(cx, "增强提示草稿已显示，可修改后接受");
-                }
+                self.enhanced_ready(cx, update.enhanced_pair.take());
                 continue;
             }
             let Some(t) = self.tts.as_mut() else {
@@ -685,27 +597,10 @@ impl App {
                     self.tts_status(cx, &update.message);
                     self.notify_panel_missing(cx, omni_hub::catalog::CheckpointId::BreezeTts2);
                 }
-                "remembered" => {
-                    if let Some(t) = self.tts.as_mut() {
-                        t.reusable = true;
-                        t.busy = false;
-                        t.stopping = false;
-                        t.controls = None;
-                    }
-                    self.tts_status(cx, "已选定这一版");
-                }
                 "audio" | "draining" | "done" => {
                     t.has_audio = t.output.is_some();
                     if update.kind == "done" {
-                        let unfinished = !matches!(t.pending, Pending::Idle);
-                        if unfinished {
-                            t.session.abandon();
-                            t.pending = Pending::Idle;
-                            t.hearing_audio = [None, None, None];
-                            t.hearing_play = None;
-                            t.controls = None;
-                            self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
-                        }
+                        t.pending = Pending::Idle;
                         t.playing = false;
                         t.busy = false;
                         t.stopping = false;
@@ -753,43 +648,11 @@ impl App {
                     }
                 }
                 "replayed" | "voice_cancelled" => {
-                    let played_to_end = update.message == "试听结束";
-                    let hearing = t.session.hearing();
-                    let index = t.hearing_play.take();
-                    let keep =
-                        omni_breeze_tts::enhancement::candidate_is_choosable(if played_to_end {
-                            omni_breeze_tts::enhancement::CandidateEnd::Normal {
-                                delivered_audio: true,
-                            }
-                        } else {
-                            omni_breeze_tts::enhancement::CandidateEnd::Stopped
-                        });
-                    if keep {
-                        if let Some(index) = index {
-                            let _ = t.session.mark_heard(index);
-                        }
-                    }
                     t.playing = false;
                     t.busy = false;
                     t.stopping = false;
                     t.controls = None;
-                    let abandon = hearing && !keep;
-                    let ready = t.session.can_choose();
-                    if abandon {
-                        t.session.abandon();
-                        t.pending = Pending::Idle;
-                        t.hearing_audio = [None, None, None];
-                        t.controls = None;
-                        self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
-                    }
-                    let message: &str = if abandon {
-                        "已停止 · 未完成的盲选已作废"
-                    } else if ready {
-                        "三段都已听完，可以选择"
-                    } else {
-                        update.message.as_str()
-                    };
-                    self.tts_status(cx, message);
+                    self.tts_status(cx, &update.message);
                 }
                 "voice_ready" => {
                     t.busy = false;
@@ -816,8 +679,8 @@ impl App {
                     self.tts_status(cx, &update.message);
                 }
                 "load_cancelled" | "cancelled" => {
-                    self.drop_unfinished_hearing(cx);
                     if let Some(t) = self.tts.as_mut() {
+                        t.pending = Pending::Idle;
                         if t.loading {
                             t.ready = false;
                         }
@@ -1142,11 +1005,7 @@ impl App {
             t.session.set_enabled(enabled);
             t.controls = None;
             if !enabled {
-                t.session.abandon();
                 t.pending = Pending::Idle;
-                t.hearing_audio = [None, None, None];
-                t.hearing_play = None;
-                self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
             }
             self.remember_enhancement();
             self.tts_status(
@@ -1157,178 +1016,6 @@ impl App {
                     "提示词增强已关闭"
                 },
             );
-            return;
-        }
-        if self.ui.button(cx, ids!(tts_prefill_dense)).clicked(actions) {
-            if t.session.prefill() != omni_breeze_tts::enhancement::Prefill::Dense {
-                t.session
-                    .set_prefill(omni_breeze_tts::enhancement::Prefill::Dense);
-                t.controls = None;
-                self.remember_enhancement();
-                self.tts_status(cx, "填充方式已改为稠密 KV");
-            }
-            return;
-        }
-        if self
-            .ui
-            .button(cx, ids!(tts_prefill_latent))
-            .clicked(actions)
-        {
-            self.tts_status(cx, "本地 MiniCPM-V 隐向量增强已移除，请使用外部网关");
-            return;
-        }
-        for (index, id) in [ids!(tts_hear_0), ids!(tts_hear_1), ids!(tts_hear_2)]
-            .into_iter()
-            .enumerate()
-        {
-            if self.ui.button(cx, id).clicked(actions) {
-                let Some(audio) = t.hearing_audio[index].clone() else {
-                    return;
-                };
-                if let Some(m) = &mut self.music {
-                    m.stop_playback();
-                }
-                t.hearing_play = Some(index);
-                t.playing = true;
-                t.busy = true;
-                t.stopping = false;
-                t.controls = None;
-                if let Err(error) = t.engine.submit(Command::Replay(audio)) {
-                    self.tts_error(cx, &error.to_string(), false);
-                }
-                return;
-            }
-        }
-        for (index, id) in [ids!(tts_pick_0), ids!(tts_pick_1), ids!(tts_pick_2)]
-            .into_iter()
-            .enumerate()
-        {
-            if self.ui.button(cx, id).clicked(actions) && t.session.can_choose() {
-                let design = t.design;
-                let seed = t.candidate.wrapping_add(41);
-                match t.session.choose(index) {
-                    Ok(pair) => {
-                        let audio = t.hearing_audio[index].clone();
-                        t.output = audio.clone();
-                        t.has_audio = audio.is_some();
-                        t.hearing_audio = [None, None, None];
-                        t.hearing_play = None;
-                        t.controls = None;
-                        let submit = if design {
-                            audio.map(|audio| {
-                                t.busy = true;
-                                t.engine.submit(Command::Remember {
-                                    audio,
-                                    text: pair.speech_text,
-                                    seed,
-                                })
-                            })
-                        } else {
-                            None
-                        };
-                        self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
-                        self.remember_enhancement();
-                        if let Some(Err(error)) = submit {
-                            self.tts_error(cx, &error.to_string(), false);
-                        }
-                        self.tts_status(cx, "已选定这一版");
-                    }
-                    Err(error) => self.tts_status(cx, error),
-                }
-                return;
-            }
-        }
-        if self.ui.button(cx, ids!(tts_draft)).clicked(actions)
-            || ext_retry_origin == Some(ExternalErrorOrigin::PromptDraft)
-        {
-            if let Some(t) = self.tts.as_mut() {
-                t.pending = Pending::Drafting;
-                t.external_error_origin = None;
-            }
-            self.ui
-                .view(cx, ids!(tts_external_error))
-                .set_visible(cx, false);
-            let backend = if enhance_external {
-                match self.resolve_slot_external(CapabilitySlot::PromptEnhancement) {
-                    Ok(Some(target)) => EnhancementTarget::External(target),
-                    Ok(None) => EnhancementTarget::Local {
-                        checkpoint: self.tts.as_ref().unwrap().checkpoint.clone(),
-                        prefill: self.tts.as_ref().unwrap().session.prefill(),
-                    },
-                    Err(err) => {
-                        self.tts_error(cx, &err, false);
-                        return;
-                    }
-                }
-            } else {
-                let t = self.tts.as_ref().unwrap();
-                EnhancementTarget::Local {
-                    checkpoint: t.checkpoint.clone(),
-                    prefill: t.session.prefill(),
-                }
-            };
-            let enhance_badge = self.slot_badge(CapabilitySlot::PromptEnhancement);
-            let t = self.tts.as_mut().unwrap();
-            match t.session.draft_request() {
-                Ok(request) => {
-                    let seed = t.session.next_sample_seeds()[0];
-                    t.busy = true;
-                    t.stopping = false;
-                    t.controls = None;
-                    if let Err(error) = t.engine.submit(Command::Draft {
-                        request,
-                        seed,
-                        backend,
-                    }) {
-                        self.tts_error(cx, &error.to_string(), false);
-                    } else {
-                        self.tts_status(
-                            cx,
-                            &if enhance_external {
-                                format!("正在通过 {enhance_badge} 起草增强提示…")
-                            } else {
-                                "正在根据语音选择起草增强提示".to_owned()
-                            },
-                        );
-                    }
-                }
-                Err(error) => {
-                    t.pending = Pending::Idle;
-                    self.tts_status(cx, error);
-                }
-            }
-            return;
-        }
-        if self.ui.button(cx, ids!(tts_draft_accept)).clicked(actions) {
-            let displayed = self.ui.text_input(cx, ids!(tts_draft_text)).text();
-            match t.session.accept_displayed(&displayed) {
-                Ok(()) => {
-                    t.controls = None;
-                    self.remember_enhancement();
-                    self.tts_status(cx, "已换上增强提示");
-                }
-                Err(error) => self.tts_status(cx, error),
-            }
-            return;
-        }
-        if self.ui.button(cx, ids!(tts_draft_discard)).clicked(actions) {
-            t.session.discard_draft();
-            t.controls = None;
-            self.ui
-                .text_input(cx, ids!(tts_draft_text))
-                .set_text(cx, "");
-            self.tts_status(cx, "未接受草稿，当前增强提示不变");
-            return;
-        }
-        if self.ui.button(cx, ids!(tts_draft_restore)).clicked(actions) {
-            match t.session.restore_prompt() {
-                Ok(()) => {
-                    t.controls = None;
-                    self.remember_enhancement();
-                    self.tts_status(cx, "已恢复上一版增强提示");
-                }
-                Err(error) => self.tts_status(cx, error),
-            }
             return;
         }
 
@@ -1389,15 +1076,11 @@ impl App {
             let design = t.design;
             let enhance = t.session.enabled();
             if enhance {
-                t.session.abandon();
-                t.hearing_audio = [None, None, None];
-                t.hearing_play = None;
                 t.pending = Pending::Sampling {
                     reference: reference.clone(),
                     design,
                     speech_seed: seed,
                 };
-                self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
             }
             t.external_error_origin = None;
             t.busy = true;
@@ -1411,21 +1094,14 @@ impl App {
                 if enhance_external {
                     match self.resolve_slot_external(CapabilitySlot::PromptEnhancement) {
                         Ok(Some(target)) => Some(EnhancementTarget::External(target)),
-                        Ok(None) => Some(EnhancementTarget::Local {
-                            checkpoint: self.tts.as_ref().unwrap().checkpoint.clone(),
-                            prefill: self.tts.as_ref().unwrap().session.prefill(),
-                        }),
+                        Ok(None) => Some(EnhancementTarget::Local),
                         Err(err) => {
                             self.tts_error(cx, &err, false);
                             return;
                         }
                     }
                 } else {
-                    let t = self.tts.as_ref().unwrap();
-                    Some(EnhancementTarget::Local {
-                        checkpoint: t.checkpoint.clone(),
-                        prefill: t.session.prefill(),
-                    })
+                    Some(EnhancementTarget::Local)
                 }
             } else {
                 None
@@ -1436,7 +1112,7 @@ impl App {
             let enhance_badge = self.slot_badge(CapabilitySlot::PromptEnhancement);
             let t = self.tts.as_mut().unwrap();
             let result = if let Some(backend) = enhance_backend {
-                let seeds = t.session.next_sample_seeds();
+                let seed = t.session.next_seed();
                 let prompt = t.session.enhancer_prompt().to_string();
                 t.engine.submit(Command::Enhance {
                     source: omni_breeze_tts::enhancement::Source {
@@ -1444,7 +1120,7 @@ impl App {
                         voice_instruction: instruction,
                     },
                     prompt,
-                    seeds,
+                    seed,
                     backend,
                 })
             } else {
@@ -1460,7 +1136,6 @@ impl App {
                     },
                     reference,
                     design,
-                    hold: false,
                 })
             };
             self.tts_status(
@@ -1493,26 +1168,7 @@ impl App {
         let _ = std::fs::write(path, t.session.store());
     }
 
-    fn drop_unfinished_hearing(&mut self, cx: &mut Cx) {
-        let Some(t) = self.tts.as_mut() else {
-            return;
-        };
-        if matches!(t.pending, Pending::Idle) && !t.session.hearing() {
-            return;
-        }
-        t.session.abandon();
-        t.pending = Pending::Idle;
-        t.hearing_audio = [None, None, None];
-        t.hearing_play = None;
-        t.controls = None;
-        self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, false);
-    }
-
-    fn enhanced_ready(
-        &mut self,
-        cx: &mut Cx,
-        consideration: Option<omni_breeze_tts::enhancement::Consideration>,
-    ) {
+    fn enhanced_ready(&mut self, cx: &mut Cx, pair: Option<omni_breeze_tts::enhancement::Pair>) {
         let step = {
             let Some(t) = self.tts.as_mut() else {
                 return;
@@ -1528,34 +1184,8 @@ impl App {
                 t.controls = None;
                 return;
             };
-            match consideration {
-                Some(omni_breeze_tts::enhancement::Consideration::Failed(reason)) => {
-                    t.busy = false;
-                    t.stopping = false;
-                    t.controls = None;
-                    Err(reason)
-                }
-                Some(omni_breeze_tts::enhancement::Consideration::Speak(pair)) => {
-                    Ok((pair, reference, design, speech_seed, false))
-                }
-                Some(omni_breeze_tts::enhancement::Consideration::Choose {
-                    alternatives,
-                    enhancer_prompt,
-                }) => {
-                    t.session
-                        .start_hearing(alternatives.clone(), &enhancer_prompt);
-                    t.hearing_audio = [None, None, None];
-                    let pair = alternatives[0].clone();
-                    t.pending = Pending::Holding {
-                        next: 0,
-                        pairs: alternatives,
-                        reference: reference.clone(),
-                        design,
-                        speech_seed,
-                    };
-                    t.controls = None;
-                    Ok((pair, reference, design, speech_seed, true))
-                }
+            match pair {
+                Some(pair) => (pair, reference, design, speech_seed),
                 None => {
                     t.busy = false;
                     t.controls = None;
@@ -1563,79 +1193,16 @@ impl App {
                 }
             }
         };
-        match step {
-            Err(reason) => self.tts_status(cx, &reason),
-            Ok((pair, reference, design, seed, hold)) => {
-                if hold {
-                    self.ui.view(cx, ids!(tts_hearing)).set_visible(cx, true);
-                    self.tts_status(cx, "正在准备甲、乙、丙");
-                } else {
-                    self.tts_status(cx, "增强结果一致，开始合成");
-                }
-                self.submit_pair(
-                    cx,
-                    pair.speech_text,
-                    pair.voice_instruction,
-                    seed,
-                    reference,
-                    design,
-                    hold,
-                );
-            }
-        }
-    }
-
-    fn held_ready(&mut self, cx: &mut Cx, audio: Option<std::sync::Arc<[f32]>>) {
-        let next = {
-            let Some(t) = self.tts.as_mut() else {
-                return;
-            };
-            let Pending::Holding {
-                next,
-                pairs,
-                reference,
-                design,
-                speech_seed,
-            } = &mut t.pending
-            else {
-                t.busy = false;
-                t.controls = None;
-                return;
-            };
-            if let Some(audio) = audio {
-                if *next < 3 {
-                    t.hearing_audio[*next] = Some(audio);
-                }
-            }
-            *next += 1;
-            if *next >= 3 {
-                t.pending = Pending::Idle;
-                t.busy = false;
-                t.stopping = false;
-                t.controls = None;
-                None
-            } else {
-                let index = *next;
-                Some((
-                    pairs[index].clone(),
-                    reference.clone(),
-                    *design,
-                    speech_seed.wrapping_add(index as u64),
-                ))
-            }
-        };
-        match next {
-            None => self.tts_status(cx, "请把甲、乙、丙都听完再选择"),
-            Some((pair, reference, design, seed)) => self.submit_pair(
-                cx,
-                pair.speech_text,
-                pair.voice_instruction,
-                seed,
-                reference,
-                design,
-                true,
-            ),
-        }
+        let (pair, reference, design, seed) = step;
+        self.tts_status(cx, "提示词增强完成，开始合成");
+        self.submit_pair(
+            cx,
+            pair.speech_text,
+            pair.voice_instruction,
+            seed,
+            reference,
+            design,
+        );
     }
 
     fn submit_pair(
@@ -1646,7 +1213,6 @@ impl App {
         seed: u64,
         reference: Option<ReferenceInput>,
         design: bool,
-        hold: bool,
     ) {
         let Some(t) = self.tts.as_mut() else {
             return;
@@ -1667,7 +1233,6 @@ impl App {
             },
             reference,
             design,
-            hold,
         }) {
             self.tts_error(cx, &error.to_string(), false);
         }
@@ -1752,41 +1317,8 @@ mod tests {
     }
 
     #[test]
-    fn external_draft_error_surfaces_banner_retry_and_switch_prompt_enhancement_to_local() {
-        let (dir, mut ctrl) = temp_controller("draft-err");
-        ctrl.handle_provider(ProviderCommand::ApplyMagpiePreset);
-        ctrl.handle_provider(ProviderCommand::SaveProfile);
-        ctrl.handle_provider(ProviderCommand::SetSlotModel {
-            slot: CapabilitySlot::PromptEnhancement,
-            model: "qwen-pe".to_owned(),
-        });
-        ctrl.handle_provider(ProviderCommand::SetSlotMode {
-            slot: CapabilitySlot::PromptEnhancement,
-            external: true,
-        });
-
-        let origin = classify_external_error_origin(
-            ctrl.is_slot_external(CapabilitySlot::Tts),
-            ctrl.is_slot_external(CapabilitySlot::PromptEnhancement),
-            &Pending::Drafting,
-        )
-        .expect("async external Draft failure must classify via Pending::Drafting");
-        assert_eq!(origin, ExternalErrorOrigin::PromptDraft);
-        assert_eq!(origin.slot(), CapabilitySlot::PromptEnhancement);
-        assert_eq!(origin.retry_button_label(), "重试起草");
-
-        let banner = external_error_banner_text(origin, "HTTP 401 Unauthorized");
-        assert!(banner.contains("提示词增强"));
-        assert!(banner.contains("不会静默回退本地"));
-
-        ctrl.handle_provider(ProviderCommand::SwitchSlotToLocal(origin.slot()));
-        assert!(!ctrl.is_slot_external(CapabilitySlot::PromptEnhancement));
-
-        // Local enhance/draft failures must not surface the external error banner.
-        assert_eq!(
-            classify_external_error_origin(false, false, &Pending::Drafting),
-            None
-        );
+    fn local_enhance_and_external_tts_error_classification_respects_slot_boundaries() {
+        // Local enhance failures must not surface the external error banner.
         assert_eq!(
             classify_external_error_origin(
                 false,
@@ -1804,7 +1336,6 @@ mod tests {
         let tts_origin = classify_external_error_origin(true, false, &Pending::Idle).unwrap();
         assert_eq!(tts_origin, ExternalErrorOrigin::TtsSynthesize);
         assert_eq!(tts_origin.slot(), CapabilitySlot::Tts);
-
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(tts_origin.retry_button_label(), "重试合成");
     }
 }

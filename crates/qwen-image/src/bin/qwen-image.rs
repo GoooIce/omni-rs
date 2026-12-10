@@ -224,7 +224,6 @@ fn run(args: Args, device: Device, cancel: Arc<AtomicBool>) -> Result<()> {
                 seed,
                 images,
                 reference_resolution,
-                observation: false,
             };
             options.validate()?;
             let resolved = options.output_dimensions()?;
