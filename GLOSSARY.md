@@ -133,10 +133,6 @@ _Avoid_: per-speech-text reference, anchor segment, voice drift
 The standing instructions for rewriting a speech text and a voice instruction. It is neither the speech text nor the voice instruction.
 _Avoid_: speech text, voice instruction, prompt
 
-**Speech choice**:
-A person's selection of one completed speech synthesis from the alternatives produced together for the same speech text and voice-conditioning.
-_Avoid_: rating, score
-
 **Speech synthesis**:
 One generation of speech from a speech text and voice-conditioning snapshot, including its independent sampling, generated frames and delivered audio. A single request and a continuous synthesis batch stop at the same frame ceiling: pending audio is delivered, and the backbone is not continued past that frame. An interruption retains audio already delivered and discards audio that has not been delivered.
 
@@ -145,10 +141,6 @@ Time from the start of speech synthesis to the beginning of its first successful
 
 **Diffusion trajectory**:
 One image request's evolving latent, timestep, conditioning and optional negative-guidance branch. Several trajectories can share DiT projections and MLPs even when their dimensions or timesteps differ; their attention histories remain separate.
-
-**Observation row**:
-One diffusion trajectory inside a denoising observation. The rows share one prompt, seed, canvas and initial noise, and stay in order: official text conditioning, then the fitted MiniCPM-V-4.7-1B conditioning, then the fitted MiniCPM-V-4.7-35B conditioning.
-_Avoid_: a separate image request
 
 **Inference job**:
 One admitted HTTP request with its own progress, result and cancellation handle. Execution returns the result value and any files still to be written; it does not mark the job terminal. The terminal state is published once, after execution releases request resources and any result file is published. A cancellation can retain completed partial output; an execution or publication failure remains an error.
@@ -177,16 +169,24 @@ _Avoid_: Neural Accelerator, NAX
 ## 模型获取与外部提供方
 
 **Download route**:
-The configured checkpoint source preset (ModelScope, Hugging Face, or a custom mirror endpoint) plus optional HTTP(S) proxy used to fetch checkpoint files and resolve per-model source availability.
+The configured checkpoint acquisition strategy—automatic best-source selection per checkpoint with the target host disclosed before transfer, or a pinned source preset (ModelScope, Hugging Face, or a custom mirror endpoint)—plus optional HTTP(S) proxy.
 _Avoid_: mirror URL, source flag
 
+**Checkpoint bundle**:
+A named task-oriented group of checkpoints acquired together as one unit, such as the weights required for music generation.
+_Avoid_: multi-model pack, weight zip
+
 **Capability slot**:
-An independently switchable task boundary in the desktop workflow—prompt enhancement, speech recognition, speech synthesis, or translation—whose provider selection never silently alters another slot or crosses the local/external boundary.
+An independently switchable task boundary in the desktop workflow—prompt enhancement, speech recognition, speech synthesis, or translation—whose provider selection never silently alters another slot or crosses the local/external boundary. Prompt enhancement activates locally only when a compatible local text encoder is present on disk, or via an explicitly configured external provider.
 _Avoid_: global provider, model mode
 
 **Capability provider**:
-Either the default local Burn model or an explicitly selected OpenAI-compatible external endpoint (such as a local Magpie gateway) bound to one capability slot.
+Either a local model available for a capability slot or an explicitly selected OpenAI-compatible external endpoint bound to that slot.
 _Avoid_: cloud fallback, remote engine
+
+**Residency budget**:
+The share of host memory allocated to keeping idle checkpoints loaded across modalities; when a new modality exceeds it, idle checkpoints are unloaded least-recently-used first.
+_Avoid_: infinite cache, VRAM leak
 
 ## 自改进与模型定制
 

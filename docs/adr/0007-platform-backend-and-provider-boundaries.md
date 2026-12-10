@@ -2,6 +2,8 @@
 
 2026-11-26：承接 [ADR-0005](0005-burn-dependency-boundaries.md) 与 [ADR-0006](0006-unified-cargo-workspace-and-artifact-lifecycle.md)，明确平台解耦与可选外部 API 接入的两条架构边界。
 
+> 注：第 1 条已由 [ADR-0013](0013-architecture-subtraction-and-deep-seams.md) 退场 `burn-ane`/`mtl4`/`coreml` 局部更新；第 2、3 条已由 [ADR-0014](0014-product-surface-subtraction-and-capability-boundaries.md) 局部更新（默认 `Download route` 改为显式标明目标站点的智能直达，第 1 `Capability slot` 改为按本地权重可用性或外部网关激活）。
+
 ## 决定
 
 1. **通用计算后端与 Apple 加速层分离**：模型 crate、`omni-kernel`、`omni-api` 与桌面端通过清晰的特征与接口边界分离可移植的计算后端（通用 `wgpu` / `cpu`）和 Apple 专属加速层（`burn-ane`、`objc2-metal`、MSL passthrough、TensorOps、`mtl4`、CoreML）。通用后端下的定制算子沿用显式拒绝并回退通用 Burn/CubeCL 实现的契约，确无通用等价实现的 Apple 专属路径仅在 Apple 特征下编译或运行期显式报错。Apple Silicon macOS 的默认构建、性能路径与验收门槛不变；是否进一步开展 Windows 专项适配与打包留待解耦后另行决定。
