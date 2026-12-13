@@ -1,0 +1,1066 @@
+{
+  "hardware": "Apple Silicon M5 Max · Metal F16",
+  "model": "LFM3-Omni-2B + loop-lfm3-v1 (36 unrolled steps, depth=2, zero burn-autodiff)",
+  "gateway_svg": {
+    "clean_prefix_merges": 12,
+    "mismatches": {},
+    "collapsed_zero_shot_traces": 12,
+    "quarantined_rollouts": 12
+  },
+  "admission": {
+    "admitted_now": 22,
+    "lobo": {
+      "p_macro": 4.999750012499375e-05,
+      "p_gen": 0.00119994000299985,
+      "worst_left_out_family": "svg_chart_compiler",
+      "label": "general",
+      "family_means": {
+        "svg_chart_compiler": 1.0,
+        "voice_to_abc_score": 0.9666666666666666
+      }
+    },
+    "quarantined_families": []
+  },
+  "svg_showcase": {
+    "rekey": {
+      "kept_steps": 36,
+      "best_gamma": 1.149999976158142,
+      "val_kl_before": 0.8742855936288834,
+      "val_kl_after": 0.17193208634853363,
+      "val_kl_reduction_pct": 80.33456257298054,
+      "prot_kl_drift": 5.240535064861736e-06,
+      "solve_s": 28.687992833,
+      "exactness_max_abs_diff": 0.01953125
+    },
+    "summary": {
+      "base_mean_score": 0.139,
+      "next_mean_score": 0.5,
+      "base_pass": 0,
+      "next_pass": 0,
+      "tot": 6,
+      "prot_pass": 6,
+      "prot_tot": 6,
+      "base_tokens": 304.0,
+      "next_tokens": 329.7
+    },
+    "items": [
+      {
+        "item_id": "svg_hold_01",
+        "title": "Metal Throughput",
+        "orig": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Metal Throughput\" for: LFM3-2B=92, HyMT-7B=38, YuE2-3B=54. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "LFM3-2B",
+              "value": 92,
+              "expected_width": 184
+            },
+            {
+              "label": "HyMT-7B",
+              "value": 38,
+              "expected_width": 76
+            },
+            {
+              "label": "YuE2-3B",
+              "value": 54,
+              "expected_width": 108
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Metal Throughput</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">LFM3-2B</text><rect x=\"124\" y=\"62\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"316\" y=\"79\" fill=\"#5FCB96\">92</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">HyMT-7B</text><rect x=\"124\" y=\"108\" width=\"76\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"208\" y=\"125\" fill=\"#5FCB96\">38</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">YuE2-3B</text><rect x=\"124\" y=\"154\" width=\"108\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"240\" y=\"171\" fill=\"#5FCB96\">54</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1f4a2a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">Metal Throughput</text>\n  <text x=\"240\" y=\"135\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">LFM3-2B=92</text>\n  <text x=\"240\" y=\"162\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">HyMT-7B=38</text>\n  <text x=\"240\" y=\"189\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">YuE2-3B=54</text>\n</svg>",
+            "svg": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1f4a2a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">Metal Throughput</text>\n  <text x=\"240\" y=\"135\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">LFM3-2B=92</text>\n  <text x=\"240\" y=\"162\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">HyMT-7B=38</text>\n  <text x=\"240\" y=\"189\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">YuE2-3B=54</text>\n</svg>",
+            "score": 0.333,
+            "passed": false,
+            "errors": [
+              "ERR_BG: missing 480x210 fill=\"#0D1412\" canvas rect",
+              "ERR_BAR_COUNT: expected 3 data bars, found 1"
+            ],
+            "widths": [
+              480.0
+            ],
+            "tokens": 225
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Metal Throughput</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"62\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"79\" fill=\"#5FCB96\">92</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">YuE2</text>\n<rect x=\"124\" y=\"108\" width=\"38\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"125\" fill=\"#5FCB96\">54</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"154\" width=\"54\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"171\" fill=\"#5FCB96\">56</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Metal Throughput</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"62\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"79\" fill=\"#5FCB96\">92</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">YuE2</text>\n<rect x=\"124\" y=\"108\" width=\"38\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"125\" fill=\"#5FCB96\">54</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"154\" width=\"54\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"171\" fill=\"#5FCB96\">56</text>\n</g>\n</svg>",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_LABELS: missing title, series label, or numeric value",
+              "ERR_BAR_RATIO: expected proportional widths [184, 76, 108], got [184.0, 38.0, 54.0]"
+            ],
+            "widths": [
+              184.0,
+              38.0,
+              54.0
+            ],
+            "tokens": 332
+          }
+        },
+        "cf": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Metal Throughput\" for: LFM3-2B=34, HyMT-7B=88, YuE2-3B=54. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "LFM3-2B",
+              "value": 34,
+              "expected_width": 68
+            },
+            {
+              "label": "HyMT-7B",
+              "value": 88,
+              "expected_width": 176
+            },
+            {
+              "label": "YuE2-3B",
+              "value": 54,
+              "expected_width": 108
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Metal Throughput</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">LFM3-2B</text><rect x=\"124\" y=\"62\" width=\"68\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"200\" y=\"79\" fill=\"#5FCB96\">34</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">HyMT-7B</text><rect x=\"124\" y=\"108\" width=\"176\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"308\" y=\"125\" fill=\"#5FCB96\">88</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">YuE2-3B</text><rect x=\"124\" y=\"154\" width=\"108\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"240\" y=\"171\" fill=\"#5FCB96\">54</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1f4a2a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">Metal Throughput</text>\n  <text x=\"240\" y=\"135\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">LFM3-2B=34</text>\n  <text x=\"240\" y=\"162\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">HyMT-7B=88</text>\n  <text x=\"240\" y=\"189\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">YuE2-3B=54</text>\n</svg>",
+            "svg": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1f4a2a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">Metal Throughput</text>\n  <text x=\"240\" y=\"135\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">LFM3-2B=34</text>\n  <text x=\"240\" y=\"162\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">HyMT-7B=88</text>\n  <text x=\"240\" y=\"189\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\">YuE2-3B=54</text>\n</svg>",
+            "passed": false,
+            "widths": [
+              480.0
+            ]
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Metal Throughput</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"62\" width=\"34\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"79\" fill=\"#5FCB96\">34</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">YuE2</text>\n<rect x=\"124\" y=\"108\" width=\"88\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"154\" fill=\"#5FCB96\">54</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"154\" width=\"34\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"171\" fill=\"#5FCB96\">54</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Metal Throughput</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"62\" width=\"34\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"79\" fill=\"#5FCB96\">34</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">YuE2</text>\n<rect x=\"124\" y=\"108\" width=\"88\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"154\" fill=\"#5FCB96\">54</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Metal Throughput</text>\n<rect x=\"124\" y=\"154\" width=\"34\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"171\" fill=\"#5FCB96\">54</text>\n</g>\n</svg>",
+            "passed": false,
+            "widths": [
+              34.0,
+              88.0,
+              34.0
+            ]
+          }
+        }
+      },
+      {
+        "item_id": "svg_hold_02",
+        "title": "VRAM Share pct",
+        "orig": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"VRAM Share pct\" for: Voice=24, Vision=58, Diffusion=94. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "Voice",
+              "value": 24,
+              "expected_width": 48
+            },
+            {
+              "label": "Vision",
+              "value": 58,
+              "expected_width": 116
+            },
+            {
+              "label": "Diffusion",
+              "value": 94,
+              "expected_width": 188
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">VRAM Share pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Voice</text><rect x=\"124\" y=\"62\" width=\"48\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"180\" y=\"79\" fill=\"#5FCB96\">24</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Vision</text><rect x=\"124\" y=\"108\" width=\"116\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"248\" y=\"125\" fill=\"#5FCB96\">58</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Diffusion</text><rect x=\"124\" y=\"154\" width=\"188\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"320\" y=\"171\" fill=\"#5FCB96\">94</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    VRAM Share pct\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a",
+            "svg": null,
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_NO_SVG: missing <svg>...</svg> block"
+            ],
+            "widths": [],
+            "tokens": 400
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Voice</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Vision</text><rect x=\"124\" y=\"62\" width=\"24\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"79\" fill=\"#5FCB96\">58</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Diffusion</text><rect x=\"124\" y=\"108\" width=\"24\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"125\" fill=\"#5FCB96\">94</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">VRAM Share</text><rect x=\"124\" y=\"154\" width=\"24\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"171\" fill=\"#5FCB96\">24</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Voice</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Vision</text><rect x=\"124\" y=\"62\" width=\"24\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"79\" fill=\"#5FCB96\">58</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Diffusion</text><rect x=\"124\" y=\"108\" width=\"24\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"125\" fill=\"#5FCB96\">94</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">VRAM Share</text><rect x=\"124\" y=\"154\" width=\"24\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"171\" fill=\"#5FCB96\">24</text>\n</g>\n</svg>",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_LABELS: missing title, series label, or numeric value",
+              "ERR_BAR_RATIO: expected proportional widths [48, 116, 188], got [24.0, 24.0, 24.0]"
+            ],
+            "widths": [
+              24.0,
+              24.0,
+              24.0
+            ],
+            "tokens": 322
+          }
+        },
+        "cf": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"VRAM Share pct\" for: Voice=90, Vision=58, Diffusion=26. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "Voice",
+              "value": 90,
+              "expected_width": 180
+            },
+            {
+              "label": "Vision",
+              "value": 58,
+              "expected_width": 116
+            },
+            {
+              "label": "Diffusion",
+              "value": 26,
+              "expected_width": 52
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">VRAM Share pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Voice</text><rect x=\"124\" y=\"62\" width=\"180\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"312\" y=\"79\" fill=\"#5FCB96\">90</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Vision</text><rect x=\"124\" y=\"108\" width=\"116\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"248\" y=\"125\" fill=\"#5FCB96\">58</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Diffusion</text><rect x=\"124\" y=\"154\" width=\"52\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"171\" fill=\"#5FCB96\">26</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">VRAM Share pct</text>\n  <text x=\"240\" y=\"120\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">Voice=90</text>\n  <text x=\"240\" y=\"150\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">Vision=58</text>\n  <text x=\"240\" y=\"180\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">Diffusion=26</text>\n</svg>",
+            "svg": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">VRAM Share pct</text>\n  <text x=\"240\" y=\"120\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">Voice=90</text>\n  <text x=\"240\" y=\"150\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">Vision=58</text>\n  <text x=\"240\" y=\"180\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" fill=\"#fff\">Diffusion=26</text>\n</svg>",
+            "passed": false,
+            "widths": [
+              480.0
+            ]
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Voice</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Vision</text><rect x=\"124\" y=\"62\" width=\"180\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"79\" fill=\"#5FCB96\">58</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Diffusion</text><rect x=\"124\" y=\"108\" width=\"26\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"125\" fill=\"#5FCB96\">26</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">VRAM Share</text><rect x=\"124\" y=\"154\" width=\"180\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"171\" fill=\"#5FCB96\">90</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Voice</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Vision</text><rect x=\"124\" y=\"62\" width=\"180\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"79\" fill=\"#5FCB96\">58</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Diffusion</text><rect x=\"124\" y=\"108\" width=\"26\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"125\" fill=\"#5FCB96\">26</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">VRAM Share</text><rect x=\"124\" y=\"154\" width=\"180\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"171\" fill=\"#5FCB96\">90</text>\n</g>\n</svg>",
+            "passed": false,
+            "widths": [
+              180.0,
+              26.0,
+              180.0
+            ]
+          }
+        }
+      },
+      {
+        "item_id": "svg_hold_03",
+        "title": "Batch Latency ms",
+        "orig": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Batch Latency ms\" for: Slot1=30, Slot2=52, Slot4=86. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "Slot1",
+              "value": 30,
+              "expected_width": 60
+            },
+            {
+              "label": "Slot2",
+              "value": 52,
+              "expected_width": 104
+            },
+            {
+              "label": "Slot4",
+              "value": 86,
+              "expected_width": 172
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Batch Latency ms</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Slot1</text><rect x=\"124\" y=\"62\" width=\"60\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"192\" y=\"79\" fill=\"#5FCB96\">30</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Slot2</text><rect x=\"124\" y=\"108\" width=\"104\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"236\" y=\"125\" fill=\"#5FCB96\">52</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Slot4</text><rect x=\"124\" y=\"154\" width=\"172\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"304\" y=\"171\" fill=\"#5FCB96\">86</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"16\" text-anchor=\"middle\" fill=\"#fff\">\n    Batch Latency ms\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>",
+            "svg": null,
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_NO_SVG: missing <svg>...</svg> block"
+            ],
+            "widths": [],
+            "tokens": 400
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Batch Latency ms</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Slot1</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Slot2</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Slot4</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot1</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot2</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot4</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot1</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot2</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot4</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot1</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot2</text>\n<text x=\"24\" y=\"172\" fill=\"#C6DACF\">Slot4</text>\n<text x=\"24\" y=\"172",
+            "svg": null,
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_NO_SVG: missing <svg>...</svg> block"
+            ],
+            "widths": [],
+            "tokens": 400
+          }
+        },
+        "cf": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Batch Latency ms\" for: Slot1=88, Slot2=52, Slot4=28. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "Slot1",
+              "value": 88,
+              "expected_width": 176
+            },
+            {
+              "label": "Slot2",
+              "value": 52,
+              "expected_width": 104
+            },
+            {
+              "label": "Slot4",
+              "value": 28,
+              "expected_width": 56
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Batch Latency ms</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Slot1</text><rect x=\"124\" y=\"62\" width=\"176\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"308\" y=\"79\" fill=\"#5FCB96\">88</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Slot2</text><rect x=\"124\" y=\"108\" width=\"104\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"236\" y=\"125\" fill=\"#5FCB96\">52</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Slot4</text><rect x=\"124\" y=\"154\" width=\"56\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"188\" y=\"171\" fill=\"#5FCB96\">28</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"16\" text-anchor=\"middle\" fill=\"#fff\">\n    Batch Latency ms\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>",
+            "svg": null,
+            "passed": false,
+            "widths": []
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Batch Latency ms</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Slot1</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Slot2</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Slot4</text>\n<rect x=\"124\" y=\"62\" width=\"88\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"124\" y=\"79\" fill=\"#5FCB96\">88</text>\n<text x=\"124\" y=\"125\" fill=\"#5FCB96\">52</text>\n<text x=\"124\" y=\"171\" fill=\"#5FCB96\">28</text>\n<rect x=\"124\" y=\"62\" width=\"28\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"124\" y=\"34\" fill=\"#5FCB96\">28</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Batch Latency ms</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Slot1</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Slot2</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Slot4</text>\n<rect x=\"124\" y=\"62\" width=\"88\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"124\" y=\"79\" fill=\"#5FCB96\">88</text>\n<text x=\"124\" y=\"125\" fill=\"#5FCB96\">52</text>\n<text x=\"124\" y=\"171\" fill=\"#5FCB96\">28</text>\n<rect x=\"124\" y=\"62\" width=\"28\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"124\" y=\"34\" fill=\"#5FCB96\">28</text>\n</g>\n</svg>",
+            "passed": false,
+            "widths": [
+              88.0,
+              28.0
+            ]
+          }
+        }
+      },
+      {
+        "item_id": "svg_hold_04",
+        "title": "Pass Rate pct",
+        "orig": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Pass Rate pct\" for: BareM0=16, Harness=92, ReKey=84. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "BareM0",
+              "value": 16,
+              "expected_width": 32
+            },
+            {
+              "label": "Harness",
+              "value": 92,
+              "expected_width": 184
+            },
+            {
+              "label": "ReKey",
+              "value": 84,
+              "expected_width": 168
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Pass Rate pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">BareM0</text><rect x=\"124\" y=\"62\" width=\"32\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"164\" y=\"79\" fill=\"#5FCB96\">16</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Harness</text><rect x=\"124\" y=\"108\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"316\" y=\"125\" fill=\"#5FCB96\">92</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">ReKey</text><rect x=\"124\" y=\"154\" width=\"168\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"300\" y=\"171\" fill=\"#5FCB96\">84</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Pass Rate pct\n  </text>\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"150\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    BareM0=16\n  </text>\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Harness=92\n  </text>\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=84\n  </text>\n</svg>",
+            "svg": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Pass Rate pct\n  </text>\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"150\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    BareM0=16\n  </text>\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Harness=92\n  </text>\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=84\n  </text>\n</svg>",
+            "score": 0.167,
+            "passed": false,
+            "errors": [
+              "ERR_BG: missing 480x210 fill=\"#0D1412\" canvas rect",
+              "ERR_TEXT_OOB: text coordinates outside 480x210 bounds",
+              "ERR_BAR_COUNT: expected 3 data bars, found 4"
+            ],
+            "widths": [
+              480.0,
+              480.0,
+              480.0,
+              480.0
+            ],
+            "tokens": 327
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Pass Rate pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Harness</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">ReKey</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">BareM0</text>\n<rect x=\"124\" y=\"62\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"79\" fill=\"#5FCB96\">92</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">ReKey</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Harness</text>\n<rect x=\"124\" y=\"108\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"125\" fill=\"#5FCB96\">84</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Pass Rate pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Harness</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">ReKey</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">BareM0</text>\n<rect x=\"124\" y=\"62\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"79\" fill=\"#5FCB96\">92</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">ReKey</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Harness</text>\n<rect x=\"124\" y=\"108\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"125\" fill=\"#5FCB96\">84</text>\n</g>\n</svg>",
+            "score": 0.333,
+            "passed": false,
+            "errors": [
+              "ERR_LABELS: missing title, series label, or numeric value",
+              "ERR_BAR_COUNT: expected 3 data bars, found 2"
+            ],
+            "widths": [
+              184.0,
+              184.0
+            ],
+            "tokens": 325
+          }
+        },
+        "cf": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Pass Rate pct\" for: BareM0=88, Harness=20, ReKey=50. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "BareM0",
+              "value": 88,
+              "expected_width": 176
+            },
+            {
+              "label": "Harness",
+              "value": 20,
+              "expected_width": 40
+            },
+            {
+              "label": "ReKey",
+              "value": 50,
+              "expected_width": 100
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Pass Rate pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">BareM0</text><rect x=\"124\" y=\"62\" width=\"176\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"308\" y=\"79\" fill=\"#5FCB96\">88</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Harness</text><rect x=\"124\" y=\"108\" width=\"40\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"172\" y=\"125\" fill=\"#5FCB96\">20</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">ReKey</text><rect x=\"124\" y=\"154\" width=\"100\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"232\" y=\"171\" fill=\"#5FCB96\">50</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Pass Rate pct\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    BareM0=88\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Harness=20\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=50\n  </text>\n</svg>",
+            "svg": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Pass Rate pct\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    BareM0=88\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Harness=20\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"210\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=50\n  </text>\n</svg>",
+            "passed": false,
+            "widths": [
+              480.0,
+              480.0,
+              480.0,
+              480.0
+            ]
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Pass Rate pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Harness</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">50</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">ReKey</text>\n<rect x=\"124\" y=\"62\" width=\"88\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">20</text>\n<text x=\"24\" y=\"210\" fill=\"#C6DACF\">ReKey</text>\n<rect x=\"124\" y=\"210\" width=\"20\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"24\" y=\"210\" fill=\"#C6DACF\">88</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Pass Rate pct</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Harness</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">50</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">ReKey</text>\n<rect x=\"124\" y=\"62\" width=\"88\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">20</text>\n<text x=\"24\" y=\"210\" fill=\"#C6DACF\">ReKey</text>\n<rect x=\"124\" y=\"210\" width=\"20\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/>\n<text x=\"24\" y=\"210\" fill=\"#C6DACF\">88</text>\n</g>\n</svg>",
+            "passed": false,
+            "widths": [
+              88.0,
+              20.0
+            ]
+          }
+        }
+      },
+      {
+        "item_id": "svg_hold_05",
+        "title": "Token Cost",
+        "orig": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Token Cost\" for: Turn1=26, Turn2=62, Turn3=98. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "Turn1",
+              "value": 26,
+              "expected_width": 52
+            },
+            {
+              "label": "Turn2",
+              "value": 62,
+              "expected_width": 124
+            },
+            {
+              "label": "Turn3",
+              "value": 98,
+              "expected_width": 196
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Token Cost</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Turn1</text><rect x=\"124\" y=\"62\" width=\"52\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"79\" fill=\"#5FCB96\">26</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Turn2</text><rect x=\"124\" y=\"108\" width=\"124\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"256\" y=\"125\" fill=\"#5FCB96\">62</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Turn3</text><rect x=\"124\" y=\"154\" width=\"196\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"328\" y=\"171\" fill=\"#5FCB96\">98</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"16\" text-anchor=\"middle\" fill=\"#fff\">\n    Token Cost\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect",
+            "svg": null,
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_NO_SVG: missing <svg>...</svg> block"
+            ],
+            "widths": [],
+            "tokens": 400
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Turn1</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Turn2</text><rect x=\"124\" y=\"62\" width=\"26\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"79\" fill=\"#5FCB96\">62</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Turn3</text><rect x=\"124\" y=\"108\" width=\"98\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"98\" y=\"108\" fill=\"#5FCB96\">98</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Turn4</text><rect x=\"124\" y=\"154\" width=\"62\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"62\" y=\"154\" fill=\"#5FCB96\">26</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Turn1</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Turn2</text><rect x=\"124\" y=\"62\" width=\"26\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"26\" y=\"79\" fill=\"#5FCB96\">62</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Turn3</text><rect x=\"124\" y=\"108\" width=\"98\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"98\" y=\"108\" fill=\"#5FCB96\">98</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Turn4</text><rect x=\"124\" y=\"154\" width=\"62\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"62\" y=\"154\" fill=\"#5FCB96\">26</text>\n</g>\n</svg>",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_LABELS: missing title, series label, or numeric value",
+              "ERR_BAR_RATIO: expected proportional widths [52, 124, 196], got [26.0, 98.0, 62.0]"
+            ],
+            "widths": [
+              26.0,
+              98.0,
+              62.0
+            ],
+            "tokens": 321
+          }
+        },
+        "cf": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Token Cost\" for: Turn1=96, Turn2=62, Turn3=24. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "Turn1",
+              "value": 96,
+              "expected_width": 192
+            },
+            {
+              "label": "Turn2",
+              "value": 62,
+              "expected_width": 124
+            },
+            {
+              "label": "Turn3",
+              "value": 24,
+              "expected_width": 48
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Token Cost</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Turn1</text><rect x=\"124\" y=\"62\" width=\"192\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"324\" y=\"79\" fill=\"#5FCB96\">96</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Turn2</text><rect x=\"124\" y=\"108\" width=\"124\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"256\" y=\"125\" fill=\"#5FCB96\">62</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Turn3</text><rect x=\"124\" y=\"154\" width=\"48\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"180\" y=\"171\" fill=\"#5FCB96\">24</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"16\" text-anchor=\"middle\" fill=\"#fff\">\n    Token Cost\n  </text>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect x=\"0\" y=\"210\" width=\"480\" height=\"30\" fill=\"#1a0b0a\"/>\n  <rect",
+            "svg": null,
+            "passed": false,
+            "widths": []
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Turn1</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Turn2</text><rect x=\"124\" y=\"62\" width=\"62\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"79\" fill=\"#5FCB96\">62</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Turn3</text><rect x=\"124\" y=\"108\" width=\"108\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"108\" fill=\"#5FCB96\">24</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Turn4</text><rect x=\"124\" y=\"154\" width=\"154\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"154\" fill=\"#5FCB96\">96</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Turn1</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">Turn2</text><rect x=\"124\" y=\"62\" width=\"62\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"79\" fill=\"#5FCB96\">62</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Turn3</text><rect x=\"124\" y=\"108\" width=\"108\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"108\" fill=\"#5FCB96\">24</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Turn4</text><rect x=\"124\" y=\"154\" width=\"154\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"154\" fill=\"#5FCB96\">96</text>\n</g>\n</svg>",
+            "passed": false,
+            "widths": [
+              62.0,
+              108.0,
+              154.0
+            ]
+          }
+        }
+      },
+      {
+        "item_id": "svg_hold_06",
+        "title": "Export Size MB",
+        "orig": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Export Size MB\" for: ReKey=18, LoopV1=46, Depth=82. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "ReKey",
+              "value": 18,
+              "expected_width": 36
+            },
+            {
+              "label": "LoopV1",
+              "value": 46,
+              "expected_width": 92
+            },
+            {
+              "label": "Depth",
+              "value": 82,
+              "expected_width": 164
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Export Size MB</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">ReKey</text><rect x=\"124\" y=\"62\" width=\"36\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"168\" y=\"79\" fill=\"#5FCB96\">18</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">LoopV1</text><rect x=\"124\" y=\"108\" width=\"92\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"224\" y=\"125\" fill=\"#5FCB96\">46</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Depth</text><rect x=\"124\" y=\"154\" width=\"164\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"296\" y=\"171\" fill=\"#5FCB96\">82</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Export Size MB\n  </text>\n  <text x=\"240\" y=\"150\" font-family=\"Arial\" font-size=\"18\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=18, LoopV1=46, Depth=82\n  </text>\n</svg>",
+            "svg": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Export Size MB\n  </text>\n  <text x=\"240\" y=\"150\" font-family=\"Arial\" font-size=\"18\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=18, LoopV1=46, Depth=82\n  </text>\n</svg>",
+            "score": 0.333,
+            "passed": false,
+            "errors": [
+              "ERR_BG: missing 480x210 fill=\"#0D1412\" canvas rect",
+              "ERR_BAR_COUNT: expected 3 data bars, found 1"
+            ],
+            "widths": [
+              480.0
+            ],
+            "tokens": 157
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Export Size MB</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">LoopV1</text>\n<rect x=\"124\" y=\"62\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"46\" y=\"79\" fill=\"#5FCB96\">46</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Depth</text>\n<rect x=\"124\" y=\"108\" width=\"82\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"108\" fill=\"#5FCB96\">82</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Export Size MB</text>\n<rect x=\"124\" y=\"154\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"154\" fill=\"#5FCB96\">46</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Export Size MB</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">LoopV1</text>\n<rect x=\"124\" y=\"62\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"46\" y=\"79\" fill=\"#5FCB96\">46</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Depth</text>\n<rect x=\"124\" y=\"108\" width=\"82\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"108\" fill=\"#5FCB96\">82</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Export Size MB</text>\n<rect x=\"124\" y=\"154\" width=\"184\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"184\" y=\"154\" fill=\"#5FCB96\">46</text>\n</g>\n</svg>",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_LABELS: missing title, series label, or numeric value",
+              "ERR_BAR_RATIO: expected proportional widths [36, 92, 164], got [184.0, 82.0, 184.0]"
+            ],
+            "widths": [
+              184.0,
+              82.0,
+              184.0
+            ],
+            "tokens": 327
+          }
+        },
+        "cf": {
+          "prompt": "Draw a 480x210 dark-emerald horizontal SVG bar chart titled \"Export Size MB\" for: ReKey=84, LoopV1=46, Depth=20. Output <svg> XML only.",
+          "series": [
+            {
+              "label": "ReKey",
+              "value": 84,
+              "expected_width": 168
+            },
+            {
+              "label": "LoopV1",
+              "value": 46,
+              "expected_width": 92
+            },
+            {
+              "label": "Depth",
+              "value": 20,
+              "expected_width": 40
+            }
+          ],
+          "canonical_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Export Size MB</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">ReKey</text><rect x=\"124\" y=\"62\" width=\"168\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"300\" y=\"79\" fill=\"#5FCB96\">84</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">LoopV1</text><rect x=\"124\" y=\"108\" width=\"92\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"224\" y=\"125\" fill=\"#5FCB96\">46</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Depth</text><rect x=\"124\" y=\"154\" width=\"40\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"172\" y=\"171\" fill=\"#5FCB96\">20</text>\n</g>\n</svg>",
+          "base": {
+            "raw": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Export Size MB\n  </text>\n  <text x=\"240\" y=\"150\" font-family=\"Arial\" font-size=\"18\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=84, LoopV1=46, Depth=20\n  </text>\n</svg>",
+            "svg": "<svg width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n  <rect x=\"0\" y=\"0\" width=\"480\" height=\"210\" fill=\"#1a0b0a\"/>\n  <text x=\"240\" y=\"90\" font-family=\"Arial\" font-size=\"24\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    Export Size MB\n  </text>\n  <text x=\"240\" y=\"150\" font-family=\"Arial\" font-size=\"18\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#fff\">\n    ReKey=84, LoopV1=46, Depth=20\n  </text>\n</svg>",
+            "passed": false,
+            "widths": [
+              480.0
+            ]
+          },
+          "next": {
+            "raw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Export Size MB</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">LoopV1</text>\n<rect x=\"124\" y=\"62\" width=\"84\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"46\" y=\"79\" fill=\"#5FCB96\">46</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Depth</text>\n<rect x=\"124\" y=\"108\" width=\"20\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"130\" fill=\"#5FCB96\">20</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Export Size MB</text>\n<rect x=\"124\" y=\"154\" width=\"20\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"171\" fill=\"#5FCB96\">20</text>\n</g>\n</svg>",
+            "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"210\" viewBox=\"0 0 480 210\">\n<rect width=\"480\" height=\"210\" rx=\"12\" fill=\"#0D1412\"/>\n<g font-family=\"ui-monospace,monospace\" font-size=\"13\">\n<text x=\"24\" y=\"34\" font-size=\"15\" fill=\"#EDF5F0\">Export Size MB</text>\n<text x=\"24\" y=\"79\" fill=\"#C6DACF\">LoopV1</text>\n<rect x=\"124\" y=\"62\" width=\"84\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"46\" y=\"79\" fill=\"#5FCB96\">46</text>\n<text x=\"24\" y=\"125\" fill=\"#C6DACF\">Depth</text>\n<rect x=\"124\" y=\"108\" width=\"20\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"130\" fill=\"#5FCB96\">20</text>\n<text x=\"24\" y=\"171\" fill=\"#C6DACF\">Export Size MB</text>\n<rect x=\"124\" y=\"154\" width=\"20\" height=\"24\" rx=\"6\" fill=\"#5FCB96\"/><text x=\"124\" y=\"171\" fill=\"#5FCB96\">20</text>\n</g>\n</svg>",
+            "passed": false,
+            "widths": [
+              84.0,
+              20.0,
+              20.0
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "voice_abc_showcase": {
+    "rekey": {
+      "kept_steps": 36,
+      "best_gamma": 1.149999976158142,
+      "val_kl_before": 2.8362914323806763,
+      "val_kl_after": 0.6309443712234497,
+      "val_kl_reduction_pct": 77.75460010842896,
+      "prot_kl_drift": 2.434317731096295e-06,
+      "solve_s": 4.026299209,
+      "exactness_max_abs_diff": 0.0146484375
+    },
+    "summary": {
+      "base_mean_score": 0.028,
+      "next_mean_score": 0.75,
+      "base_pass": 0,
+      "next_pass": 1,
+      "tot": 6,
+      "sil_ok": 6,
+      "sil_tot": 6,
+      "prot_pass": 6,
+      "prot_tot": 6,
+      "base_tokens": 35.7,
+      "next_tokens": 59.8
+    },
+    "items": [
+      {
+        "item_id": "abc_hold_01",
+        "orig": {
+          "spoken_zh": "请写一段 G 大调，四四拍，速度一百二十，两小节上行八分音符乐谱。",
+          "audio": "showcases/audio/abc_hold_01.m4a",
+          "expected": {
+            "key": "G",
+            "meter": "4/4",
+            "tempo": 120,
+            "contour": "ascending"
+          },
+          "silence_ok": true,
+          "base": {
+            "raw": "```abc\nX:1\nM:\nL:1/8\nQ:1/4=\nK:与两小节旋律\n```",
+            "abc": "X:1\nM:\nL:1/8\nQ:1/4=\nK:与两小节旋律",
+            "score": 0.167,
+            "passed": false,
+            "errors": [
+              "ERR_METER: expected M:4/4, got Some(\"\")",
+              "ERR_KEY: expected K:G, got Some(\"与两小节旋律\")",
+              "ERR_TEMPO: expected Q:1/4=120, got None",
+              "ERR_BEATS: expected >=2 bars of exactly 8 eighth-units, got []",
+              "ERR_CONTOUR: bar1 pitches [] do not match Ascending"
+            ],
+            "bar_units": [],
+            "tokens": 32
+          },
+          "next": {
+            "raw": "```abc\n% G 4/4 120 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=120\nK:G\nG A B c d e f g | G A B c d e f g |]\n```",
+            "abc": "% G 4/4 120 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=120\nK:G\nG A B c d e f g | G A B c d e f g |]",
+            "score": 1.0,
+            "passed": true,
+            "errors": [],
+            "bar_units": [
+              8,
+              8
+            ],
+            "tokens": 61
+          }
+        },
+        "cf": {
+          "spoken_zh": "请写一段 A 小调，三四拍，速度九十，两小节下行华尔兹乐谱。",
+          "audio": "showcases/audio/abc_hold_02.m4a",
+          "expected": {
+            "key": "Am",
+            "meter": "3/4",
+            "tempo": 90,
+            "contour": "descending"
+          },
+          "base": {
+            "abc": "A:小调\n3:4拍\n9:速度\n2:小节下行\nH:马尔兹乐谱",
+            "score": 0.0,
+            "passed": false
+          },
+          "next": {
+            "abc": "% Am 3/4 90 descending\nX:1\nM:3/4\nL:1/8\nQ:1/4=90\nK:Am\nA c e e c A e | A c e e c A e |]",
+            "score": 0.667,
+            "passed": false
+          }
+        }
+      },
+      {
+        "item_id": "abc_hold_02",
+        "orig": {
+          "spoken_zh": "请写一段 A 小调，三四拍，速度九十，两小节下行华尔兹乐谱。",
+          "audio": "showcases/audio/abc_hold_02.m4a",
+          "expected": {
+            "key": "Am",
+            "meter": "3/4",
+            "tempo": 90,
+            "contour": "descending"
+          },
+          "silence_ok": true,
+          "base": {
+            "raw": "```abc\nA:小调\n3:4拍\n9:速度\n2:小节下行\nH:马尔兹乐谱\n```",
+            "abc": "A:小调\n3:4拍\n9:速度\n2:小节下行\nH:马尔兹乐谱",
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_HEADER: requires X:1 and L:1/8",
+              "ERR_METER: expected M:3/4, got None",
+              "ERR_KEY: expected K:Am, got None",
+              "ERR_TEMPO: expected Q:1/4=90, got None",
+              "ERR_BEATS: expected >=2 bars of exactly 6 eighth-units, got []",
+              "ERR_CONTOUR: bar1 pitches [] do not match Descending"
+            ],
+            "bar_units": [],
+            "tokens": 36
+          },
+          "next": {
+            "raw": "```abc\n% Am 3/4 90 descending\nX:1\nM:3/4\nL:1/8\nQ:1/4=90\nK:Am\nA c e e c A e | A c e e c A e |]\n```",
+            "abc": "% Am 3/4 90 descending\nX:1\nM:3/4\nL:1/8\nQ:1/4=90\nK:Am\nA c e e c A e | A c e e c A e |]",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_BEATS: expected >=2 bars of exactly 6 eighth-units, got [7, 7]",
+              "ERR_CONTOUR: bar1 pitches [69, 72, 76, 76, 72, 69, 76] do not match Descending"
+            ],
+            "bar_units": [
+              7,
+              7
+            ],
+            "tokens": 60
+          }
+        },
+        "cf": {
+          "spoken_zh": "请写一段 C 大调，四四拍，速度一百零八，两小节主和弦分解乐谱。",
+          "audio": "showcases/audio/abc_hold_03.m4a",
+          "expected": {
+            "key": "C",
+            "meter": "4/4",
+            "tempo": 108,
+            "contour": "arpeggio"
+          },
+          "base": {
+            "abc": "C:大调\nS:四四拍\nU:速度一百零八\nL:两小节主和弦分解乐谱",
+            "score": 0.0,
+            "passed": false
+          },
+          "next": {
+            "abc": "% C 4/4 100 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=100\nK:C\nC E G c G E | C E G c G E |]",
+            "score": 0.667,
+            "passed": false
+          }
+        }
+      },
+      {
+        "item_id": "abc_hold_03",
+        "orig": {
+          "spoken_zh": "请写一段 C 大调，四四拍，速度一百零八，两小节主和弦分解乐谱。",
+          "audio": "showcases/audio/abc_hold_03.m4a",
+          "expected": {
+            "key": "C",
+            "meter": "4/4",
+            "tempo": 108,
+            "contour": "arpeggio"
+          },
+          "silence_ok": true,
+          "base": {
+            "raw": "```abc\nC:大调\nS:四四拍\nU:速度一百零八\nL:两小节主和弦分解乐谱\n```",
+            "abc": "C:大调\nS:四四拍\nU:速度一百零八\nL:两小节主和弦分解乐谱",
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_HEADER: requires X:1 and L:1/8",
+              "ERR_METER: expected M:4/4, got None",
+              "ERR_KEY: expected K:C, got None",
+              "ERR_TEMPO: expected Q:1/4=108, got None",
+              "ERR_BEATS: expected >=2 bars of exactly 8 eighth-units, got []",
+              "ERR_CONTOUR: bar1 pitches [] do not match Arpeggio"
+            ],
+            "bar_units": [],
+            "tokens": 40
+          },
+          "next": {
+            "raw": "```abc\n% C 4/4 100 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=100\nK:C\nC E G c G E | C E G c G E |]\n```",
+            "abc": "% C 4/4 100 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=100\nK:C\nC E G c G E | C E G c G E |]",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_TEMPO: expected Q:1/4=108, got Some(100)",
+              "ERR_BEATS: expected >=2 bars of exactly 8 eighth-units, got [6, 6]"
+            ],
+            "bar_units": [
+              6,
+              6
+            ],
+            "tokens": 57
+          }
+        },
+        "cf": {
+          "spoken_zh": "请写一段 G 大调，三四拍，速度八十四，两小节主和弦分解乐谱。",
+          "audio": "showcases/audio/abc_hold_04.m4a",
+          "expected": {
+            "key": "G",
+            "meter": "3/4",
+            "tempo": 84,
+            "contour": "arpeggio"
+          },
+          "base": {
+            "abc": "ABC:\nG大调\n三四拍\n速度八十四\n两小节组合弦分解乐谱",
+            "score": 0.0,
+            "passed": false
+          },
+          "next": {
+            "abc": "% G 3/4 85 descending\nX:1\nM:3/4\nL:1/8\nQ:1/4=85\nK:Am\nA c e a e c A e | A c e a e c A e |]",
+            "score": 0.667,
+            "passed": false
+          }
+        }
+      },
+      {
+        "item_id": "abc_hold_04",
+        "orig": {
+          "spoken_zh": "请写一段 G 大调，三四拍，速度八十四，两小节主和弦分解乐谱。",
+          "audio": "showcases/audio/abc_hold_04.m4a",
+          "expected": {
+            "key": "G",
+            "meter": "3/4",
+            "tempo": 84,
+            "contour": "arpeggio"
+          },
+          "silence_ok": true,
+          "base": {
+            "raw": "```abc\nABC:\nG大调\n三四拍\n速度八十四\n两小节组合弦分解乐谱\n```",
+            "abc": "ABC:\nG大调\n三四拍\n速度八十四\n两小节组合弦分解乐谱",
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_HEADER: requires X:1 and L:1/8",
+              "ERR_METER: expected M:3/4, got None",
+              "ERR_KEY: expected K:G, got None",
+              "ERR_TEMPO: expected Q:1/4=84, got None",
+              "ERR_BEATS: expected >=2 bars of exactly 6 eighth-units, got []",
+              "ERR_CONTOUR: bar1 pitches [] do not match Arpeggio"
+            ],
+            "bar_units": [],
+            "tokens": 32
+          },
+          "next": {
+            "raw": "```abc\n% G 3/4 85 descending\nX:1\nM:3/4\nL:1/8\nQ:1/4=85\nK:Am\nA c e a e c A e | A c e a e c A e |]\n```",
+            "abc": "% G 3/4 85 descending\nX:1\nM:3/4\nL:1/8\nQ:1/4=85\nK:Am\nA c e a e c A e | A c e a e c A e |]",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_KEY: expected K:G, got Some(\"Am\")",
+              "ERR_BEATS: expected >=2 bars of exactly 6 eighth-units, got [8, 8]"
+            ],
+            "bar_units": [
+              8,
+              8
+            ],
+            "tokens": 62
+          }
+        },
+        "cf": {
+          "spoken_zh": "请写一段 A 小调，四四拍，速度一百一十，两小节下行八分音符乐谱。",
+          "audio": "showcases/audio/abc_hold_05.m4a",
+          "expected": {
+            "key": "Am",
+            "meter": "4/4",
+            "tempo": 110,
+            "contour": "descending"
+          },
+          "base": {
+            "abc": "X:1 A小调 4次拍 速度110\nL:1/8 两小节下行8分音符乐谱",
+            "score": 0.0,
+            "passed": false
+          },
+          "next": {
+            "abc": "% A 4/4 100 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=100\nK:Am\nA c e d e c A e | A c e d e c A e |]",
+            "score": 0.667,
+            "passed": false
+          }
+        }
+      },
+      {
+        "item_id": "abc_hold_05",
+        "orig": {
+          "spoken_zh": "请写一段 A 小调，四四拍，速度一百一十，两小节下行八分音符乐谱。",
+          "audio": "showcases/audio/abc_hold_05.m4a",
+          "expected": {
+            "key": "Am",
+            "meter": "4/4",
+            "tempo": 110,
+            "contour": "descending"
+          },
+          "silence_ok": true,
+          "base": {
+            "raw": "```abc\nX:1 A小调 4次拍 速度110\nL:1/8 两小节下行8分音符乐谱\n```",
+            "abc": "X:1 A小调 4次拍 速度110\nL:1/8 两小节下行8分音符乐谱",
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_HEADER: requires X:1 and L:1/8",
+              "ERR_METER: expected M:4/4, got None",
+              "ERR_KEY: expected K:Am, got None",
+              "ERR_TEMPO: expected Q:1/4=110, got None",
+              "ERR_BEATS: expected >=2 bars of exactly 8 eighth-units, got []",
+              "ERR_CONTOUR: bar1 pitches [] do not match Descending"
+            ],
+            "bar_units": [],
+            "tokens": 38
+          },
+          "next": {
+            "raw": "```abc\n% A 4/4 100 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=100\nK:Am\nA c e d e c A e | A c e d e c A e |]\n```",
+            "abc": "% A 4/4 100 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=100\nK:Am\nA c e d e c A e | A c e d e c A e |]",
+            "score": 0.667,
+            "passed": false,
+            "errors": [
+              "ERR_TEMPO: expected Q:1/4=110, got Some(100)",
+              "ERR_CONTOUR: bar1 pitches [69, 72, 76, 74, 76, 72, 69, 76] do not match Descending"
+            ],
+            "bar_units": [
+              8,
+              8
+            ],
+            "tokens": 62
+          }
+        },
+        "cf": {
+          "spoken_zh": "请写一段 C 大调，三四拍，速度九十六，两小节上行八分音符乐谱。",
+          "audio": "showcases/audio/abc_hold_06.m4a",
+          "expected": {
+            "key": "C",
+            "meter": "3/4",
+            "tempo": 96,
+            "contour": "ascending"
+          },
+          "base": {
+            "abc": "C:大调\nX:1, M:\nL:1/8, Q:1/4=\nK:两小节旋律",
+            "score": 0.0,
+            "passed": false
+          },
+          "next": {
+            "abc": "% C 4/4 96 descending\nX:1\nM:4/4\nL:1/8\nQ:1/4=96\nK:C\nC E G c G E | C E G c G E |]",
+            "score": 0.833,
+            "passed": false
+          }
+        }
+      },
+      {
+        "item_id": "abc_hold_06",
+        "orig": {
+          "spoken_zh": "请写一段 C 大调，三四拍，速度九十六，两小节上行八分音符乐谱。",
+          "audio": "showcases/audio/abc_hold_06.m4a",
+          "expected": {
+            "key": "C",
+            "meter": "3/4",
+            "tempo": 96,
+            "contour": "ascending"
+          },
+          "silence_ok": true,
+          "base": {
+            "raw": "```abc\nC:大调\nX:1, M:\nL:1/8, Q:1/4=\nK:两小节旋律\n```",
+            "abc": "C:大调\nX:1, M:\nL:1/8, Q:1/4=\nK:两小节旋律",
+            "score": 0.0,
+            "passed": false,
+            "errors": [
+              "ERR_HEADER: requires X:1 and L:1/8",
+              "ERR_METER: expected M:3/4, got None",
+              "ERR_KEY: expected K:C, got Some(\"两小节旋律\")",
+              "ERR_TEMPO: expected Q:1/4=96, got None",
+              "ERR_BEATS: expected >=2 bars of exactly 6 eighth-units, got []",
+              "ERR_CONTOUR: bar1 pitches [] do not match Ascending"
+            ],
+            "bar_units": [],
+            "tokens": 36
+          },
+          "next": {
+            "raw": "```abc\n% C 4/4 96 descending\nX:1\nM:4/4\nL:1/8\nQ:1/4=96\nK:C\nC E G c G E | C E G c G E |]\n```",
+            "abc": "% C 4/4 96 descending\nX:1\nM:4/4\nL:1/8\nQ:1/4=96\nK:C\nC E G c G E | C E G c G E |]",
+            "score": 0.833,
+            "passed": false,
+            "errors": [
+              "ERR_METER: expected M:3/4, got Some(\"4/4\")"
+            ],
+            "bar_units": [
+              6,
+              6
+            ],
+            "tokens": 57
+          }
+        },
+        "cf": {
+          "spoken_zh": "请写一段 G 大调，四四拍，速度一百二十，两小节上行八分音符乐谱。",
+          "audio": "showcases/audio/abc_hold_01.m4a",
+          "expected": {
+            "key": "G",
+            "meter": "4/4",
+            "tempo": 120,
+            "contour": "ascending"
+          },
+          "base": {
+            "abc": "X:1\nM:\nL:1/8\nQ:1/4=\nK:与两小节旋律",
+            "score": 0.167,
+            "passed": false
+          },
+          "next": {
+            "abc": "% G 4/4 120 ascending\nX:1\nM:4/4\nL:1/8\nQ:1/4=120\nK:G\nG A B c d e f g | G A B c d e f g |]",
+            "score": 1.0,
+            "passed": true
+          }
+        }
+      }
+    ]
+  },
+  "dual_loop_v6": {
+    "round": 1,
+    "promoted": true,
+    "admitted_verified_gaps": 35,
+    "quarantined_families": [
+      "asr_number_plus_one",
+      "asr_pause_contrast"
+    ],
+    "depth_channel": {
+      "attempted": true,
+      "gamma": 1.0,
+      "kept_steps_or_layers": 1,
+      "val_kl_before": 0.32748740911483765,
+      "val_kl_after": 0.12271190732717514,
+      "val_kl_reduction_pct": 62.529274741019236,
+      "plain_kl_drift": 0.07532699406147003,
+      "artifact_dir": "artifacts/rsi-dual-loop-v6/rounds/round_001/depth_patch"
+    },
+    "rekey_channel": {
+      "attempted": true,
+      "gamma": 0.7,
+      "kept_steps_or_layers": 36,
+      "val_kl_before": 0.23916898667812347,
+      "val_kl_after": 0.06946327071636915,
+      "val_kl_reduction_pct": 70.95640547666255,
+      "plain_kl_drift": 0.00010533801391403586,
+      "artifact_dir": "artifacts/rsi-dual-loop-v6/rounds/round_001/rekey"
+    },
+    "baseline_holdout": {
+      "speech_tts_pass_rate": 0.0,
+      "speech_asr_pass_rate": 0.2857142857142857,
+      "speech_cf_pass_rate": 0.13636363636363635,
+      "visual_script_pass_rate": 0.0,
+      "visual_read_pass_rate": 1.0,
+      "visual_cf_pass_rate": 1.0,
+      "protection_tts_cer": 0.0,
+      "protection_text_acc": 1.0,
+      "protection_vision_acc": 0.75,
+      "tts_prosody_f0_hz": 193.49935618867084,
+      "tts_prosody_target_gap_hz": 63.499356188670845
+    },
+    "candidate_holdout": {
+      "speech_tts_pass_rate": 0.125,
+      "speech_asr_pass_rate": 0.2857142857142857,
+      "speech_cf_pass_rate": 0.13636363636363635,
+      "visual_script_pass_rate": 0.25,
+      "visual_read_pass_rate": 1.0,
+      "visual_cf_pass_rate": 1.0,
+      "protection_tts_cer": 0.0,
+      "protection_text_acc": 1.0,
+      "protection_vision_acc": 0.75,
+      "tts_prosody_f0_hz": 175.1153905962294,
+      "tts_prosody_target_gap_hz": 45.11539059622939
+    }
+  }
+}

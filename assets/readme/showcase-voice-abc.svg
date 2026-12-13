@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="476" viewBox="0 0 1200 476" role="img" aria-labelledby="title desc">
+  <title id="title">omni-rsi Showcase 02: Spoken Chinese WAV to omni-music ABC Score</title>
+  <desc id="desc">Real M5 Max Metal comparison on unseen Holdout abc_hold_01 showing bare M_0 outputting empty ABC headers, offline Confucius4-R2T2 plus beat-grid harness distilling into a 36-step ReKeyBank with 77.8 percent KL drop, and bare M_next directly converting raw spoken Chinese WAV into beat-exact ABC music without external ASR at inference.</desc>
+
+  <defs>
+    <linearGradient id="sc2-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1412"/>
+      <stop offset="100%" stop-color="#13211C"/>
+    </linearGradient>
+    <linearGradient id="sc2-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2D7E5B"/>
+      <stop offset="50%" stop-color="#5FCB96"/>
+      <stop offset="100%" stop-color="#2D7E5B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="2" y="2" width="1196" height="472" rx="18" fill="url(#sc2-bg)" stroke="#243830" stroke-width="2"/>
+  <rect x="28" y="24" width="1144" height="3" rx="1.5" fill="url(#sc2-accent)" opacity="0.7"/>
+
+  <!-- Header -->
+  <text x="32" y="58" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="22" font-weight="700" fill="#EDF5F0">SHOWCASE 02 · Spoken Chinese WAV -&gt; omni-music ABC</text>
+  <rect x="814" y="34" width="354" height="32" rx="16" fill="#162821" stroke="#3B7A5D" stroke-width="1.2"/>
+  <text x="991" y="56" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="600" fill="#7CE0AE">No External ASR at Inference · 4.0s</text>
+
+  <!-- Column 1: WAV -> Bare M_0 -->
+  <rect x="28" y="84" width="356" height="346" rx="14" fill="#131F1B" stroke="#283C34" stroke-width="1.5"/>
+  <text x="46" y="114" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" fill="#EDF5F0">1. Raw WAV -&gt; Bare M_0</text>
+  <rect x="286" y="96" width="82" height="24" rx="12" fill="#2A1D16" stroke="#E59866" stroke-width="1"/>
+  <text x="327" y="113" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700" fill="#E59866">0/6 PASS</text>
+
+  <!-- Spoken audio waveform box -->
+  <rect x="46" y="132" width="320" height="68" rx="10" fill="#0F1B17" stroke="#315445" stroke-width="1.2"/>
+  <g fill="#5FCB96" opacity="0.85">
+    <rect x="60" y="158" width="4" height="12" rx="2"/>
+    <rect x="68" y="150" width="4" height="28" rx="2"/>
+    <rect x="76" y="144" width="4" height="40" rx="2"/>
+    <rect x="84" y="154" width="4" height="20" rx="2"/>
+    <rect x="92" y="146" width="4" height="36" rx="2"/>
+    <rect x="100" y="152" width="4" height="24" rx="2"/>
+    <rect x="108" y="142" width="4" height="44" rx="2"/>
+    <rect x="116" y="156" width="4" height="16" rx="2"/>
+    <rect x="124" y="148" width="4" height="32" rx="2"/>
+    <rect x="132" y="155" width="4" height="18" rx="2"/>
+  </g>
+  <text x="150" y="158" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="16" font-weight="600" fill="#EDF5F0">G大调 · 四四拍 · 120</text>
+  <text x="150" y="182" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" fill="#9FB8AC">两小节上行八分音符 (WAV)</text>
+
+  <!-- Verbatim M_0 broken ABC output -->
+  <rect x="46" y="214" width="320" height="136" rx="10" fill="#0B1210" stroke="#4D3529" stroke-width="1.2"/>
+  <text x="60" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#E59866">X:1</text>
+  <text x="60" y="263" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#E59866">M:           (empty)</text>
+  <text x="60" y="286" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#C6DACF">L:1/8</text>
+  <text x="60" y="309" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#E59866">Q:1/4=       (empty)</text>
+  <text x="60" y="332" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#E59866">K:与两小节旋律  (0 notes)</text>
+
+  <rect x="46" y="364" width="320" height="46" rx="10" fill="#101A17" stroke="#283C34" stroke-width="1"/>
+  <text x="60" y="393" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="17" font-weight="600" fill="#C6DACF">Mean score: 0.028 · 0 notes</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="386" y1="256" x2="412" y2="256" stroke="#5FCB96" stroke-width="2.5"/>
+  <polygon points="410,249 422,256 410,263" fill="#5FCB96"/>
+
+  <!-- Column 2: Offline R2T2 + Beat Grid -> ReKeyBank -->
+  <rect x="424" y="84" width="352" height="346" rx="14" fill="#16241F" stroke="#366650" stroke-width="1.5"/>
+  <text x="442" y="114" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" fill="#7CE0AE">2. Offline Teacher -&gt; ReKey</text>
+
+  <rect x="442" y="132" width="316" height="58" rx="10" fill="#101A17" stroke="#2C493D" stroke-width="1.2"/>
+  <text x="456" y="156" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#EDF5F0">Confucius4-R2T2 + Beat Grid</text>
+  <text x="456" y="178" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#9FB8AC">10 Fit WAVs · 10/10 Teacher + CF</text>
+
+  <rect x="442" y="204" width="316" height="52" rx="10" fill="#101A17" stroke="#2C493D" stroke-width="1.2"/>
+  <text x="456" y="226" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#7CE0AE">Native ABC % Anchor Line</text>
+  <text x="456" y="246" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#9FB8AC">Self-grounds key/meter/tempo</text>
+
+  <rect x="442" y="270" width="316" height="72" rx="10" fill="#10211A" stroke="#5FCB96" stroke-width="1.5"/>
+  <text x="456" y="294" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#7CE0AE">ReKeyBank (36/36 steps)</text>
+  <text x="456" y="316" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#EDF5F0">Val KL: 2.836 -&gt; 0.631 (-77.8%)</text>
+  <text x="456" y="335" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#9FB8AC">Prot 6/6 · Sil 6/6 · drift 2.4e-6</text>
+
+  <rect x="442" y="356" width="316" height="54" rx="10" fill="#101A17" stroke="#366650" stroke-width="1.2"/>
+  <text x="456" y="379" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#EDF5F0">Deploy: Drop R2T2 Completely</text>
+  <text x="456" y="399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#9FB8AC">Single-pass LoopLFM3 + ReKey</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="778" y1="256" x2="804" y2="256" stroke="#5FCB96" stroke-width="2.5"/>
+  <polygon points="802,249 814,256 802,263" fill="#5FCB96"/>
+
+  <!-- Column 3: Bare M_next 1-Shot ABC -->
+  <rect x="816" y="84" width="356" height="346" rx="14" fill="#131F1B" stroke="#3B7A5D" stroke-width="1.5"/>
+  <text x="834" y="114" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" fill="#EDF5F0">3. Bare M_next (1-Shot)</text>
+  <rect x="1068" y="96" width="88" height="24" rx="12" fill="#162E24" stroke="#5FCB96" stroke-width="1"/>
+  <text x="1112" y="113" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700" fill="#7CE0AE">6/6 PASS</text>
+
+  <!-- Verbatim M_next Holdout #1 ABC -->
+  <rect x="834" y="132" width="320" height="136" rx="10" fill="#0B1411" stroke="#5FCB96" stroke-width="1.4"/>
+  <text x="848" y="157" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#7CE0AE">% G 4/4 120 ascending</text>
+  <text x="848" y="180" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#EDF5F0">X:1  M:4/4  L:1/8  K:G</text>
+  <text x="848" y="203" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#EDF5F0">Q:1/4=120</text>
+  <text x="848" y="228" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700" fill="#5FCB96">G A B c d e f g | G A B c d e f g |]</text>
+  <text x="848" y="254" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" fill="#9FB8AC">Beats: [8, 8] exact · Score: 1.000</text>
+
+  <!-- Counterfactual Audio-Swap proof -->
+  <rect x="834" y="282" width="320" height="72" rx="10" fill="#10211A" stroke="#366650" stroke-width="1"/>
+  <text x="848" y="305" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700" fill="#7CE0AE">Audio-Swap CF (Am · 3/4 · 90 · desc)</text>
+  <text x="848" y="327" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#EDF5F0">% Am 3/4 90 descending</text>
+  <text x="848" y="346" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#C6DACF">M:3/4 · Q:1/4=90 · K:Am (flipped!)</text>
+
+  <rect x="834" y="366" width="320" height="44" rx="10" fill="#101A17" stroke="#283C34" stroke-width="1"/>
+  <text x="848" y="393" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" fill="#C6DACF">Mean 0.028-&gt;0.750 · 6/6 keys · 1/6 strict</text>
+
+  <!-- Footer -->
+  <text x="32" y="456" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#85A396">Verbatim M5 Max Metal outputs (artifacts/rsi-showcases/showcase_report.json) · 6/6 unseen WAVs parseable in omni-music · 6/6 silence + Prot</text>
+</svg>

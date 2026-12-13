@@ -34,6 +34,22 @@ _Avoid_: contrastive logits, hidden steering
 An evaluation mode that zeroes all state read from previous loop passes while keeping adapter projections active, separating true recurrent-depth gains from extra LoRA parameter capacity.
 _Avoid_: adapter ablation, zero-loop test
 
+**Memory-over-loop attention (MoLA)**:
+An encoder global-attention layer (`L2`, `L6`, `L10` in `U-LFM3-Omni`) that on feedback traversals (`r >= 2` and single-traversal `MoL` / `MoL-Hybrid` decoding) replaces prefix sequence keys and values (`j < t`) with memory keys and values projected from the normalized cut-plane representation `z_(<t)` and concatenates them with current-loop local depth keys and values at `j = t` inside one unified Softmax without a loop gate (`mola_mode = "unified"`). A legacy dual-softmax gated mode (`mola_mode = "legacy_gated"`) is retained only for historical v1–v3 checkpoints.
+_Avoid_: dual-softmax gated memory, cross-pass KV merge, loop self-attention
+
+**MoL-Hybrid decoding**:
+An inference schedule for `U-LFM3-Omni` (`mol_hybrid_1` or `mol_hybrid_2`) that runs `k in {1, 2}` parallel encoder loop passes on the prompt, freezes Loop-`k` local `ShortConv` and sliding-window states while projecting prompt memory keys and values from `z^(k)_(<P)`, and executes one recursive feedback traversal `F_t` (`MoLA` active) per generated token at `1x` decode cost and `12 KiB/tok` FP16 global KV (`3` encoder memory-KV layers + `3` decoder cross-KV layers). Setting `R = 1` with `mola_layers = ()` disables loop feedback and yields a non-looped 12/12 causal encoder-decoder (`CED-Hybrid`) rather than looped `U-MoLT`.
+_Avoid_: prompt-only loop with MoLA-off decode, multi-pass KV cache
+
+**Cross-global decoder layer**:
+A non-recurrent decoder global-attention layer (`L14`, `L18`, `L22` in `U-LFM3-Omni`) whose queries come from the decoder stream while its keys and values are projected from the encoder cut-plane representation `z^R`, optionally annealed from stock self-attention via `alpha in [0, 1]`.
+_Avoid_: decoder self-attention, encoder residual skip
+
+**Decoder tail window**:
+The exact bounded local receptive field of the `U-LFM3-Omni` decoder (`6 * 6 + 3 * 255 = 801` past positions / 802 tokens in hybrid mode, or `6 * 6 = 36` past positions / 37 tokens in strict-cross mode), allowing long-context prefill and chunked streaming to skip earlier decoder positions without numerical error on the active suffix.
+_Avoid_: approximate prefix drop, sliding-window truncation
+
 **KV cache**:
 Attention keys and values retained for already processed positions in one decoding history. Reusing a prefix is valid only while the corresponding history remains unchanged.
 
@@ -229,6 +245,22 @@ _Avoid_: weight patching, full fine-tuning
 **Residual key bank**:
 A switchable side-branch artifact (`ReKeyBank`, `rekey-lfm3-v1`) produced by harness internalization and attached per unrolled backbone step after post-FFN normalization when layers cannot absorb the edit directly into base weights; composes with a loop adapter and is mutually exclusive with a speech adapter.
 _Avoid_: LoRA adapter, loop adapter
+
+**View edit**:
+A zero-backprop vision checkpoint and runtime edit (`view-edit-lfm3-v1`) that resamples the spatial patchifier linear kernel via flat-patch-preserving box aggregation while scaling image and video processor pixel bounds in lockstep.
+_Avoid_: vision LoRA, image super-resolution
+
+**Rollout capture gateway**:
+An ephemeral loopback OpenAI-compatible HTTP proxy paired with a single-owner model queue and an inflight drain barrier that intercepts multi-turn external agent calls, records exact prompt and response token IDs with top-K log-probability support, and projects verified trajectories into shared-suffix turn policies or collapsed single-turn code traces.
+_Avoid_: remote API server, background daemon
+
+**Finale cost frontier**:
+The deployment-time inference budget per request—measured in generated text tokens, synthesized speech frames, and encoded vision patch tokens—enforced independently of one-time outer proposer development budget so candidate promotion never trades runaway runtime cost for score gains.
+_Avoid_: training budget, raw score threshold
+
+**Inputs fingerprint**:
+The canonical cryptographic digest binding an evolution ledger and exported edit receipt to the exact base checkpoint files, active loop adapter, dataset split manifest, and closed-form solver hyperparameters that produced them.
+_Avoid_: build lock, git commit pin
 
 **Speech adapter**:
 The legacy gradient-trained adapter for on-device Chinese speech adaptation, distinct from a loop adapter and frozen against new task work.

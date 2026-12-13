@@ -92,6 +92,46 @@ impl ImageConfig {
         }
         Ok(())
     }
+
+    /// Derive a synchronized `ImageConfig` for a `View edit` (`new_patch_size` and image token bounds).
+    /// Each post-merge vision token covers `(new_patch_size * merge_size)^2` pixels.
+    pub fn scaled_for_view(
+        &self,
+        new_patch_size: usize,
+        min_image_tokens: usize,
+        max_image_tokens: usize,
+    ) -> Result<Self> {
+        if new_patch_size == 0
+            || max_image_tokens == 0
+            || (min_image_tokens > 0 && min_image_tokens > max_image_tokens)
+        {
+            return Err(Error::Config(
+                "invalid view-edit image patch size or token bounds".into(),
+            ));
+        }
+        let side = new_patch_size
+            .checked_mul(self.merge_size)
+            .ok_or_else(|| Error::Config("view-edit image side overflow".into()))?;
+        let cell = side
+            .checked_mul(side)
+            .ok_or_else(|| Error::Config("view-edit image cell overflow".into()))?;
+        let max_pixels = max_image_tokens
+            .checked_mul(cell)
+            .ok_or_else(|| Error::Config("view-edit max_pixels overflow".into()))?;
+        let min_pixels = if min_image_tokens > 0 {
+            min_image_tokens
+                .checked_mul(cell)
+                .ok_or_else(|| Error::Config("view-edit min_pixels overflow".into()))?
+        } else {
+            self.min_pixels.min(max_pixels).max(cell)
+        };
+        let mut out = self.clone();
+        out.patch_size = new_patch_size;
+        out.min_pixels = min_pixels;
+        out.max_pixels = max_pixels;
+        out.validate()?;
+        Ok(out)
+    }
 }
 /// Flattened normalized patches in merge-block order.
 pub struct ImagePatches {

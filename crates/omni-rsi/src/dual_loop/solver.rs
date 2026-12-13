@@ -15,7 +15,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{DepthLayerPatch, ReKeyStepHost, UnrolledStep, rekey::unit_gate_scale};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 // ---------------------------------------------------------------------------
 // Statistics: One-sided paired sign-flip test, Holm adjustment, KL divergence
@@ -60,6 +60,197 @@ pub fn holm_adjust(p_values: &[f64]) -> Vec<f64> {
         adj[idx] = running;
     }
     adj
+}
+
+/// One-sided paired sign-flip p-value aggregated by independent source clusters (`(cluster_id, delta)`),
+/// preventing correlated counterfactual/multi-question items on the same rendered scene or audio
+/// asset from inflating statistical significance.
+pub fn cluster_paired_sign_flip_p(
+    cluster_items: &[(String, f64)],
+    n_flips: usize,
+    seed: u64,
+) -> f64 {
+    if cluster_items.is_empty() || n_flips == 0 {
+        return 1.0;
+    }
+    let mut by_cluster: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
+    for (cid, delta) in cluster_items {
+        if !delta.is_finite() {
+            return 1.0;
+        }
+        let entry = by_cluster.entry(cid.as_str()).or_insert((0.0, 0));
+        entry.0 += *delta;
+        entry.1 += 1;
+    }
+    let cluster_means: Vec<f64> = by_cluster
+        .values()
+        .map(|&(sum, cnt)| sum / (cnt.max(1) as f64))
+        .collect();
+    paired_sign_flip_p(&cluster_means, n_flips, seed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralizationLabel {
+    /// Improvement remains significant across held-out peer families (`p_gen <= alpha`).
+    General,
+    /// Significant pooled or on its originating family without peer regression, routed locally.
+    FamilySpecific,
+    /// Fails statistical precheck or regresses peer families.
+    Unproven,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct LoboVerdict {
+    pub p_macro: f64,
+    pub p_gen: f64,
+    pub worst_left_out_family: Option<String>,
+    pub label: GeneralizationLabel,
+    pub family_means: BTreeMap<String, f64>,
+}
+
+/// Leave-One-Family-Out (`LOBO`) cluster sign-flip generalization test across `family -> [(cluster_id, delta)]`.
+pub fn lobo_generalization_test(
+    family_clusters: &BTreeMap<String, Vec<(String, f64)>>,
+    n_flips: usize,
+    seed: u64,
+    alpha: f64,
+) -> LoboVerdict {
+    let active: Vec<(&String, Vec<f64>)> = family_clusters
+        .iter()
+        .filter_map(|(fid, rows)| {
+            if rows.is_empty() {
+                return None;
+            }
+            let mut by_c: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
+            for (cid, d) in rows {
+                if !d.is_finite() {
+                    return None;
+                }
+                let e = by_c.entry(cid.as_str()).or_insert((0.0, 0));
+                e.0 += *d;
+                e.1 += 1;
+            }
+            let means: Vec<f64> = by_c.values().map(|&(s, c)| s / (c.max(1) as f64)).collect();
+            (!means.is_empty()).then_some((fid, means))
+        })
+        .collect();
+
+    if active.is_empty() || n_flips == 0 {
+        return LoboVerdict {
+            p_macro: 1.0,
+            p_gen: 1.0,
+            worst_left_out_family: None,
+            label: GeneralizationLabel::Unproven,
+            family_means: BTreeMap::new(),
+        };
+    }
+
+    let k = active.len();
+    let mut family_means = BTreeMap::new();
+    let mut obs_by_fam = Vec::with_capacity(k);
+    for (fid, c_means) in &active {
+        let m = c_means.iter().sum::<f64>() / (c_means.len() as f64);
+        family_means.insert((*fid).clone(), m);
+        obs_by_fam.push(m);
+    }
+
+    let obs_macro = obs_by_fam.iter().sum::<f64>() / (k as f64);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut ge_macro = 0usize;
+    let mut ge_lobo = vec![0usize; k];
+    let mut le_neg = vec![0usize; k];
+    let tol = 1e-12;
+
+    for _ in 0..n_flips {
+        let mut flipped_fam = Vec::with_capacity(k);
+        for (_, c_means) in &active {
+            let mut s = 0.0_f64;
+            for &cm in c_means {
+                let sign = if rng.random::<bool>() { 1.0 } else { -1.0 };
+                s += sign * cm;
+            }
+            flipped_fam.push(s / (c_means.len() as f64));
+        }
+        let flip_total: f64 = flipped_fam.iter().sum();
+        if flip_total / (k as f64) >= obs_macro - tol {
+            ge_macro += 1;
+        }
+        if k >= 2 {
+            let obs_total: f64 = obs_by_fam.iter().sum();
+            let denom = (k - 1) as f64;
+            for j in 0..k {
+                let flip_other = (flip_total - flipped_fam[j]) / denom;
+                let obs_other = (obs_total - obs_by_fam[j]) / denom;
+                if flip_other >= obs_other - tol {
+                    ge_lobo[j] += 1;
+                }
+            }
+        }
+        for j in 0..k {
+            if flipped_fam[j] <= obs_by_fam[j] + tol {
+                le_neg[j] += 1;
+            }
+        }
+    }
+
+    let p_macro = if obs_macro > 0.0 {
+        (ge_macro as f64 + 1.0) / (n_flips as f64 + 1.0)
+    } else {
+        1.0
+    };
+
+    let (p_gen, worst_left_out_family) = if k >= 2 {
+        let obs_total: f64 = obs_by_fam.iter().sum();
+        let mut worst_p = -1.0_f64;
+        let mut worst_who = None;
+        for j in 0..k {
+            let obs_other = (obs_total - obs_by_fam[j]) / ((k - 1) as f64);
+            let p_j = if obs_other > 0.0 {
+                (ge_lobo[j] as f64 + 1.0) / (n_flips as f64 + 1.0)
+            } else {
+                1.0
+            };
+            if p_j > worst_p {
+                worst_p = p_j;
+                worst_who = Some(active[j].0.clone());
+            }
+        }
+        (worst_p.max(0.0), worst_who)
+    } else {
+        (1.0, None)
+    };
+
+    let any_family_regressed = (0..k).any(|j| {
+        let p_neg = (le_neg[j] as f64 + 1.0) / (n_flips as f64 + 1.0);
+        obs_by_fam[j] < -1e-6 && p_neg <= alpha
+    });
+
+    let single_family_sig = (0..k).any(|j| {
+        paired_sign_flip_p(
+            &active[j].1,
+            n_flips,
+            seed.wrapping_add((j as u64 + 1) * 131),
+        ) <= alpha
+    });
+
+    let label = if any_family_regressed {
+        GeneralizationLabel::Unproven
+    } else if k >= 2 && p_macro <= alpha && p_gen <= alpha {
+        GeneralizationLabel::General
+    } else if p_macro <= alpha || single_family_sig {
+        GeneralizationLabel::FamilySpecific
+    } else {
+        GeneralizationLabel::Unproven
+    };
+
+    LoboVerdict {
+        p_macro,
+        p_gen,
+        worst_left_out_family,
+        label,
+        family_means,
+    }
 }
 
 /// Numerically stable row-wise log-softmax on `[rows, vocab]`.
@@ -1122,8 +1313,30 @@ pub fn fit_rekey_step_with<A: MatmulAccel + ?Sized>(
     opts: &FitReKeyOptions,
     accel: &A,
 ) -> Result<(ReKeyStepHost, StepFitDiagnostics), String> {
+    fit_rekey_step_weighted_with(step, hidden, gap_records, None, route_batch, opts, accel)
+}
+
+/// Closed-form BaseRSI step fit supporting optional non-negative per-record weights
+/// (e.g., Score-Centered positive rollout advantages `A_i = R_i - mean(R) > 0`).
+/// When `record_weights` is `None` or uniform, reduces identically to unweighted Dual Woodbury / Primal Cholesky.
+pub fn fit_rekey_step_weighted_with<A: MatmulAccel + ?Sized>(
+    step: UnrolledStep,
+    hidden: usize,
+    gap_records: &[StepGapRecord],
+    record_weights: Option<&[f64]>,
+    route_batch: &StepRouteBatch,
+    opts: &FitReKeyOptions,
+    accel: &A,
+) -> Result<(ReKeyStepHost, StepFitDiagnostics), String> {
     if gap_records.is_empty() {
         return Err("fit_rekey_step requires at least one gap record".into());
+    }
+    if let Some(ws) = record_weights {
+        if ws.len() != gap_records.len() || ws.iter().any(|&w| !w.is_finite() || w < 0.0) {
+            return Err(
+                "record_weights must match gap_records length and be finite non-negative".into(),
+            );
+        }
     }
     let rank = opts.rank.min(hidden).max(1);
 
@@ -1145,6 +1358,7 @@ pub fn fit_rekey_step_with<A: MatmulAccel + ?Sized>(
 
     let mut x_tr = Vec::<f64>::new();
     let mut y_tr = Vec::<f64>::new();
+    let mut w_tr_raw = Vec::<f64>::new();
     let mut tail_tr = Vec::<bool>::new();
     let mut x_va = Vec::<f64>::new();
     let mut y_va = Vec::<f64>::new();
@@ -1154,6 +1368,7 @@ pub fn fit_rekey_step_with<A: MatmulAccel + ?Sized>(
         if rec.mlpin.len() != tokens * hidden || rec.gap.len() != tokens * hidden {
             return Err(format!("step {} gap record length mismatch", step.step_idx));
         }
+        let rec_w = record_weights.map_or(1.0, |ws| ws[rec_idx]).max(1e-6);
         let is_va = is_val_rec[rec_idx];
         for t in 0..tokens {
             let slice_x = &rec.mlpin[t * hidden..(t + 1) * hidden];
@@ -1164,6 +1379,7 @@ pub fn fit_rekey_step_with<A: MatmulAccel + ?Sized>(
             } else {
                 x_tr.extend(slice_x.iter().map(|&v| f64::from(v)));
                 y_tr.extend(slice_y.iter().map(|&v| f64::from(v)));
+                w_tr_raw.push(rec_w);
                 tail_tr.push(t < rec.tail_len);
             }
         }
@@ -1178,12 +1394,24 @@ pub fn fit_rekey_step_with<A: MatmulAccel + ?Sized>(
         return Err("empty train or val gap tokens".into());
     }
 
+    let has_custom_weights = record_weights.is_some();
+    let w_sum: f64 = w_tr_raw.iter().sum::<f64>().max(1e-12);
+    let w_norm: Vec<f64> = if has_custom_weights {
+        w_tr_raw
+            .iter()
+            .map(|&w| w * (n_tr as f64) / w_sum)
+            .collect()
+    } else {
+        vec![1.0_f64; n_tr]
+    };
+
     // 2. Input mean direction `x_dir` and non-tail target `bias`
     let mut x_mean = vec![0.0_f64; hidden];
     for i in 0..n_tr {
+        let wi = w_norm[i];
         let row = &x_tr[i * hidden..(i + 1) * hidden];
         for j in 0..hidden {
-            x_mean[j] += row[j];
+            x_mean[j] += wi * row[j];
         }
     }
     for v in &mut x_mean {
@@ -1195,15 +1423,18 @@ pub fn fit_rekey_step_with<A: MatmulAccel + ?Sized>(
     let non_tail_cnt = tail_tr.iter().filter(|&&t| !t).count();
     let mut bias = vec![0.0_f64; hidden];
     let use_all = non_tail_cnt == 0;
-    let denom = if use_all { n_tr } else { non_tail_cnt } as f64;
+    let mut bias_w_sum = 0.0_f64;
     for i in 0..n_tr {
         if use_all || !tail_tr[i] {
+            let wi = w_norm[i];
+            bias_w_sum += wi;
             let row = &y_tr[i * hidden..(i + 1) * hidden];
             for j in 0..hidden {
-                bias[j] += row[j];
+                bias[j] += wi * row[j];
             }
         }
     }
+    let denom = bias_w_sum.max(1e-12);
     for v in &mut bias {
         *v /= denom;
     }
@@ -1237,8 +1468,17 @@ pub fn fit_rekey_step_with<A: MatmulAccel + ?Sized>(
         out
     };
 
-    let xc = project_x(&x_tr, n_tr);
-    let yc = center_y(&y_tr, n_tr);
+    let mut xc = project_x(&x_tr, n_tr);
+    let mut yc = center_y(&y_tr, n_tr);
+    if has_custom_weights {
+        for i in 0..n_tr {
+            let sw = w_norm[i].sqrt();
+            for j in 0..hidden {
+                xc[i * hidden + j] *= sw;
+                yc[i * hidden + j] *= sw;
+            }
+        }
+    }
     let xvc = project_x(&x_va, n_va);
     let yvc = center_y(&y_va, n_va);
 
@@ -1511,6 +1751,30 @@ pub fn fit_rekey_steps_parallel(
     hidden: usize,
     opts: &FitReKeyOptions,
 ) -> Result<Vec<(ReKeyStepHost, StepFitDiagnostics)>, String> {
+    let weighted_jobs: Vec<(
+        UnrolledStep,
+        Vec<StepGapRecord>,
+        Option<Vec<f64>>,
+        StepRouteBatch,
+    )> = jobs
+        .iter()
+        .map(|(s, g, r)| (*s, g.clone(), None, r.clone()))
+        .collect();
+    fit_rekey_steps_parallel_weighted(&weighted_jobs, hidden, opts)
+}
+
+/// Solve multiple independent unrolled `ReKey` steps in parallel with optional Score-Centered
+/// positive advantage weights per gap record.
+pub fn fit_rekey_steps_parallel_weighted(
+    jobs: &[(
+        UnrolledStep,
+        Vec<StepGapRecord>,
+        Option<Vec<f64>>,
+        StepRouteBatch,
+    )],
+    hidden: usize,
+    opts: &FitReKeyOptions,
+) -> Result<Vec<(ReKeyStepHost, StepFitDiagnostics)>, String> {
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1522,7 +1786,9 @@ pub fn fit_rekey_steps_parallel(
     if n_threads <= 1 {
         return jobs
             .iter()
-            .map(|(st, g, r)| fit_rekey_step_with(*st, hidden, g, r, opts, &FastCpuMatmul))
+            .map(|(st, g, w, r)| {
+                fit_rekey_step_weighted_with(*st, hidden, g, w.as_deref(), r, opts, &FastCpuMatmul)
+            })
             .collect();
     }
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -1539,8 +1805,16 @@ pub fn fit_rekey_steps_parallel(
                     if idx >= jobs.len() {
                         break;
                     }
-                    let (st, ref g, ref r) = jobs[idx];
-                    let res = fit_rekey_step_with(st, hidden, g, r, opts, &FastCpuMatmul);
+                    let (st, ref g, ref w, ref r) = jobs[idx];
+                    let res = fit_rekey_step_weighted_with(
+                        st,
+                        hidden,
+                        g,
+                        w.as_deref(),
+                        r,
+                        opts,
+                        &FastCpuMatmul,
+                    );
                     *results[idx].lock().unwrap() = Some(res);
                 }
             });

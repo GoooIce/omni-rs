@@ -3,6 +3,192 @@
 记录日期：2026-10-15（历史基线保留原日期）。设备：Apple M5 Max，40 核 GPU，128 GB RAM，macOS 27.0.1。
 工具链：rustc/cargo 1.99.0，Burn 0.21.0；依赖版本保存在 Cargo.lock。
 
+## 2026-12-10：U-LFM3-Omni（ADR-0015）Phase 0 与 Phase 1 退火及 MoLA 消融验证
+
+在 Apple M5 Max（128 GB RAM，MPS `fp32`/`bf16`，离线 Python 环境 `artifacts/looplfm3/.venv`；Rust/Burn Metal `fp32`/`fp16`）上对本地官方 `LFM3-Omni-2B` 执行 [ADR-0015](docs/adr/0015-u-lfm3-omni-architecture.md) 的 Phase 0 精确性校验、Phase 1（档位 1 退火、MoLA 消融与单遍 Stage-1c 复核）以及单遍 `R=1` 的 Phase 3 `crates/lfm3-omni` Rust/Metal 移植验收。
+
+### Phase 0：拓扑精确性与静态/运行时测试（通过）
+
+- 真实 `LFM3-Omni-2B`（MPS FP32，[u_lfm3.py](experiments/looplfm3/u_lfm3.py)）：
+  - `α=0, R=1` 对照原生 `Lfm3Model`（`P=320`）：hidden 最大绝对误差 `0.000e+00`，logits 最大绝对误差 `0.000e+00`。
+  - 802-tok 尾窗跳算（`P=920`，`α=1, R=2`，Decoder 跳过前 116 token）：stateless `6.71e-5`、cached prefill `7.34e-5`、incremental decode `5.19e-5`（均 `< 1e-4`）。
+  - `ablate_memory=True` 对照 `R=1`：`0.000e+00`。
+- 单测与仓库守卫：`scripts/check_repo.py`（Python 3.13）通过；`python3 -m unittest experiments/looplfm3/test_looplfm3_smoke.py experiments/looplfm3/test_u_lfm3_phase0.py` 与 venv 全量 [test_u_lfm3_phase0.py](experiments/looplfm3/test_u_lfm3_phase0.py)（12/12，覆盖 `j<=t`、Pass-2 Encoder FFN LoRA 梯度检查点、非对称 `--prompt-loop-only` 与单遍 `R=1` Prompt-Encoder-LoRA `< 1e-5` 精确一致）全部通过。
+
+### Phase 1 Gate 1：12/12 `R=1` 退火（Stage-1a vs 单遍 Stage-1c，通过）
+
+在完整五模态 `v2` 缓存池（`artifacts/looplfm3/v2_cache/v2_s2_pools_bf16_f300.pt`：`sup_train=1144`、`ret_train=1162` 含 `ret_asr_real=234`、`speech_train=17`）上训练 Stage-1a（400 步，461.6s，Decoder Cross-Global Overlay 6.30M + Decoder LoRA 3.78M，`α: 0→1`，冻结 Encoder 与 MoLA）；并另训单遍 `R=1` 的 Stage-1c（260 步，13m18s，`mola_layers=[]` + 2.80M Prompt-Only Encoder FFN LoRA，结合 v3 长链验证蒸馏池与 TTS 保留）。两套 `R=1` 权重在全量 9 项公开基准（`scale=0.5`，n=482）与三语 TTS（n=9，[eval_u_lfm3_speech.py](experiments/looplfm3/eval_u_lfm3_speech.py)）实测如下：
+
+| 基准 (n) | 指标 | `T1_stock` | `U_R1` Stage-1a `r=8`（10.08M） | `U_R1` Stage-1a `r=32`（21.44M，零推理额外开销） | `U_R1` Stage-1c（+2.80M Prompt EncLoRA，12.88M） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GSM8K (40) | Acc ↑ | 62.50% | **67.50%** (+5.00 pp) | 60.00% (-2.50 pp) | 60.00% (-2.50 pp) |
+| MathVista (50) | Acc ↑ | 52.00% | **58.00%** (+6.00 pp) | 56.00% (+4.00 pp) | 56.00% (+4.00 pp) |
+| POPE (90) | F1 ↑ | 88.37% | **89.66%** (+1.29 pp) | 88.37% (0.00 pp) | 88.37% (0.00 pp) |
+| MMStar (60) | Acc ↑ | **48.33%** | 45.00% (-3.33 pp) | **48.33%** (0.00 pp) | **48.33%** (0.00 pp) |
+| MMLU-Pro (60) | Acc ↑ | **25.00%** | 16.67% (-8.33 pp) | **25.00%** (0.00 pp) | 16.67% (-8.33 pp) |
+| VoiceBench MMSU (48) | Acc ↑ | **31.25%** | **31.25%** (0.00 pp) | **31.25%** (0.00 pp) | 27.08% (-4.17 pp) |
+| MMAR (49) | Acc ↑ | 48.98% | 48.98% (0.00 pp) | **55.10%** (+6.12 pp) | 48.98% (0.00 pp) |
+| LibriSpeech EN (40) | WER ↓ | **2.24%** | 2.86% (+0.62 pp) | 3.21% (+0.97 pp) | 2.86% (+0.62 pp) |
+| FLEURS EN/ZH/JA (45) | WER/CER ↓ | **9.72%** | 10.56% (+0.84 pp) | 10.57% (+0.85 pp) | **10.39%** (+0.67 pp) |
+| Trilingual TTS (9) | 回环 ASR ERR ↓ / Stop | 7.11% / 100% | 7.11% / 100%（DepthKL 0.1353） | **3.56%** / 100%（DepthKL 0.1419） | 9.28% / 100%（DepthKL 0.1442） |
+
+- **后 12 层 Decoder LoRA 秩消融（`r=8` vs `r=32`，同配方 400 步 / `v2_s2_pools_bf16_f300.pt`，`artifacts/looplfm3/u_lfm3_stage1a_r32/final`，82 MB）**：仅将 `decoder_lora_rank` 从 `8`（3.78M）提至 `32`（15.14M，其中 74% 为 `feed_forward.{w1,w2,w3}` FFN，26% 为 `conv`/`attn` LoRA，`alpha/r=2.0` 不变）。结果 **完全收回** 原 `r=8` 在 `MMLU-Pro`（`16.67% → 25.00%`, `+8.33 pp`）和 `MMStar`（`45.00% → 48.33%`, `+3.33 pp`）的掉点，同时 `MMAR` 升至 `55.10%`（`+6.12 pp`）、三语 TTS 回环 ERR 降至 `3.56%`（中/英均为 `0.0%`）；但 **ASR（`FLEURS 10.57%` / `LibriSpeech 3.21%`）与训练保留 KL（`0.1347` vs `0.1269`）未改善**，且 `GSM8K` 回落至 `60.00%`（`-2.50 pp` vs stock，`n=40` 差 1 题）。因 Rust 侧加载期融合 Decoder LoRA，`r=32` 零推理额外开销并已在 `./target/release/lfm3-omni --precision f16 --u-adapter artifacts/looplfm3/u_lfm3_stage1a_r32/final` 实测通过（数学题输出 `#### 49`）。未拆分 FFN-only `r=32` 与 Conv/Attn `r=8` 单独消融，也未测更长步数或 `scale=1.0`。
+- Python MPS `bf16` 长上下文 Prefill 测速（Stage-1c，未融合 LoRA）：`P=512: 0.81×`、`P=1024: 0.89×`（跳过 222）、`P=2048: 1.20×`（跳过 1,246）、`P=4096: 1.45×`（跳过 3,294）。
+
+### 2026-12-11：`ret_kl` / `GSM8K` / `FLEURS` 联合拉回微实验系列（E1–E8，冠军 E4）
+
+针对 `Stage-1a r=32` 虽收回 `MMLU-Pro`/`MMStar` 但 `ret_kl`（`0.1347`）、`GSM8K`（`60.0%`）和 `FLEURS`（`10.57%`）未改善的问题，先做基线谱与逐层隐状态诊断，再在本地 Apple M5 Max MPS（`LFM3-Omni-2B` `bf16`、`v2_s2_pools_bf16_f300.pt`、同切分 `scale=0.5`）完成 8 组受控微实验（[u_lfm3.py](experiments/looplfm3/u_lfm3.py)、[train_u_lfm3_omni.py](experiments/looplfm3/train_u_lfm3_omni.py)）：
+
+- **根因诊断**：纯 logit 稀疏 KL（`r=8` / `r=32`）反而把 `L23` 隐状态 MSE 拉坏到比未训练冷启动（`alpha=1.0` cold `1.01 / 0.72`）更差（`r=32` 达 `1.35 / 1.02`），且在 Cross-Global 出口 `L14`（MCQ `0.0896`、ASR `0.0554`）与 `L22`（MCQ `0.0812`、ASR `0.0505`）出现明显相对误差尖峰；同时 `r=8` 60 个 Decoder LoRA 有效秩普遍饱和（FFN `7.14/8`），扩至 `r=32` 后有效秩立即展开至 `24.20/32`。
+- **8 组微实验对照**（全部为单遍 `R=1`、保持 802-tok 尾窗跳算与 `12 KiB/tok` Global KV，且所有 LoRA 均在 Rust 载入期合并，零推理额外算力）：
+
+| 实验 | 关键改动（相对 `Stage-1a r=32`） | `ret_kl` ↓（`asr/aud/mcq/txt/vis`） | `h23` MSE (p/r) | `GSM8K` (40) ↑ | `FLEURS` (45) ↓ | `LibriSpeech` (40) ↓ | `MMLU-Pro` (60) ↑ | `MMStar` (60) ↑ | `MMAR` (49) ↑ |
+| --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `T1_stock` | 冻结原底座（冷 `α=1`: `0.2390`） | `0.052/0.104/0.612/0.050/0.395` | `1.01/0.72` | 62.50% | **9.72%** | **2.24%** | **25.00%** | **48.33%** | 48.98% |
+| `Stage-1a r=32` | 400s，`r=32`，仅 logit-KL | `0.1347` (`0.019/0.195/0.456/0.034/0.024`) | `1.35/1.02` | 60.00% | 10.57% | 3.21% | **25.00%** | **48.33%** | **55.10%** |
+| **E1** (`e1_hidden`) | + `L14/18/22+L23` 隐层对齐（`lam_hid=1.0`） | `0.0664` (`0.014/0.176/0.145/0.030/0.015`) | `0.39/0.53` | 65.00% | 10.16% | 2.94% | 16.67% | 46.67% | 44.90% |
+| **E2** (`e2_800s`) | 800s，2× LR（`2e-4/3e-4`）+ `--asr-every-micro` | `0.1624` (`0.015/0.579/0.349/0.029/0.024`) | `0.39/0.71` | 55.00% | 10.03% | 3.08% | 18.33% | 45.00% | 44.90% |
+| **E3a** (`e3a_bal`) | 600s，低 LR + 1:2 平衡隐层 + 每步 ASR | `0.0944` (`0.013/0.079/0.358/0.025/0.016`) | **0.39/0.34** | 62.50% | 10.22% | **2.83%** | 20.00% | 45.00% | 44.90% |
+| **E3b** (`e3b_ffn_only`) | 400s，仅 Decoder FFN `r=32`（冻 Conv/Attn） | `0.0591` (`0.014/0.106/0.160/0.028/0.014`) | `0.44/0.38` | 60.00% | 10.34% | 2.96% | 13.33% | 43.33% | 53.06% |
+| **E4（冠军）** (`e4_joint_enc`) | **+ Always-On Enc FFN `L0..11 r=16`** + 平衡隐层（`0.9` 恒定）+ 每步 ASR，450s | **`0.0520`**（`0.013/0.103/0.133/0.026/0.011`） | `0.43/0.40` | **67.50%** | **9.99%** | **2.83%** | 21.67% | 43.33% | 46.94% |
+| **E5** (`e5_enc32_v3ret`) | Enc `L0..11 r=32` + `v3` 额外池 + `lam_hid=0.55`，600s | `0.1109` (`0.011/0.538/0.139/0.023/0.015`) | `0.45/0.44` | 65.00% | 10.03% | **2.83%** | 23.33% | 38.33% | 36.73% |
+| **E6** (`e6_top_enc_strat`) | 冻 `L0..7` 仅 `L8..11 r=16` + `v2+v3` 1:1:1:1 分层 + `lam_hid 0.9→0.35`，500s | `0.1067` (`0.015/0.323/0.258/0.024/0.014`) | `0.45/0.44` | 57.50% | **9.92%** | **2.83%** | 20.00% | 45.00% | 44.90% |
+| **E7** (`e7_half_enc_v2`) | E4 同纯 `v2` 配方仅冻 `L0..5`（`L6..11 r=16`）+ 强 ASR，450s | `0.0587` (`0.013/0.105/0.162/0.027/0.012`) | `0.43/0.40` | **67.50%** | 10.22% | **2.83%** | 20.00% | 43.33% | 46.94% |
+| **E8** (`e8_e4_polish`) | E4 热启 + 冻 Enc + 150s 低 LR logit 精修（`lam_hid=0.35`） | `0.0351`*（换 seed 验证集，同集仅 `-0.0019`） | `0.44/0.41` | 65.00% | 10.10% | **2.83%** | 21.67% | 40.00% | 46.94% |
+
+- **冠军 E4（`artifacts/looplfm3/u_lfm3_exp_e4_joint_enc/final`，27.04M：`5.60M` Always-On Enc FFN `r=16` + `6.30M` Cross-Global + `15.14M` Dec LoRA `r=32`）完整 10 项基准实测**：
+  - 其余 4 项护栏基准补齐：`MathVista (50)` **`58.00%`**（`+6.00 pp` vs stock `52.00%`）、`POPE (90)` **`88.37%`**（`0.00 pp` vs stock）、`VoiceBench MMSU (48)` `29.17%`（`-2.08 pp`，差 1 题）、`Trilingual TTS (9)` Stop `100.0%` / `DepthKL 0.1439` / 中英回环 ERR 均为 `0.0%`（日文单句失误致整体 `8.89%`）。
+  - **三项核心目标首次同步回拉**：相对 `Stage-1a r=32`，`ret_kl_r1_mean` 下降 `61.4%`（`0.1347 → 0.0520`，五类子集全部优于冷启动）、`GSM8K` 提升 `+7.50 pp`（`60.00% → 67.50%`，高出原底座 `+5.00 pp`）、`FLEURS` 降至 `9.99%`（`cmn 15.30 / en 5.15 / ja 9.50`，收回与 stock `9.72%` 差距的 `68%`，日文已优于 stock `9.62%`）、`LibriSpeech` 降至 `2.83%`（`-0.38 pp`）；代价仅是 `MMStar`（`43.33%` vs `48.33%`，差 3 题）与 `MMLU-Pro`（`21.67%` vs `25.00%`，差 2 题，但较 `r=8` 回升 `+5.00 pp`）较冻结 Encoder 的 `Stage-1a r=32` 略低。
+  - **关键机制结论**：(1) `L14/18/22+L23` 隐层对齐是压缩 `ret_kl` 与拉回 `GSM8K`/`FLEURS` 的主因；(2) `always_encoder_lora` 联合微调 `L0..11` FFN（有效秩 `14.82/16`）消除 `z_enc` 切面失配，且与解码步共享权重无 prefill/decode 接缝；(3) `r=32` 下 LR 须控制 `<= 1e-4`（E2 证明 `2e-4` 引发范数爆炸至 `2.14`）；(4) 需保持纯 On-Policy `v2` 池与恒定隐层正则（E5/E6 证明混入旧学生 `v3` 额外池或衰减 `lam_hidden` 会导致 `audio_qa`/`mcq` KL 反弹，且放开 `L0..7` 到 `r=32` 范数 `0.58` 会单调压低 OOD 视觉 `MMStar`）；(5) 仅冻 `L12..23` Conv/Attn（E3b）或仅冻 `L0..5`（E7）均弱于联合训练的 E4。未覆盖范围：全部公开基准仍为 `scale=0.5` 子集（`n=40–90`），未在全量 `scale=1.0` 或多随机种子重训复测。
+
+### Phase 1 Gate 2：冻结主干后训练 `R=2` MoLA 四组消融（未通过 / No-Go）
+
+基于同一冻结 Stage-1a 检查点（`R=1` 逐位不变），完成四组 Stage-1b 对照训练与 6 项公开基准重评（n=334）：
+
+- **v1**（`u_lfm3_v2_stage1b`，400 步 / 791.7s）：严格前缀 `j<t`，冻结 Encoder，仅训 6.30M MoLA；评测 `decode_depth=2`。`val_ce` 从 `2.310` 降至 `0.816`，但 GSM8K 输出从 `144.3` 缩至 `99.6` tok 并掉分。
+- **v2**（`u_lfm3_v2_stage1b_r2fix`，300 步 / 1418.3s）：改为 `j<=t` + Pass-2 Encoder FFN LoRA `r=8`（2.80M）+ 非终结 EOS 防护 + 提高保留权重（`lam_ret_r2=1.25 / lam_asr_kl=0.85 / lam_sup_ce=0.50`）。在 `decode_depth=2` 下开启 MoLA 相对 `U_R2_ablate` 为 0 胜 1 平 5 负；改用原生 `decode_depth=1` 后 GSM8K 升至 `70.0%`、MathVista 升至 `60.0%`，揭示了全序列 `depth=2` 训练与自回归解码不匹配问题。
+- **v3 长链校验蒸馏池**（[build_u_lfm3_v3_distill.py](experiments/looplfm3/build_u_lfm3_v3_distill.py)，`artifacts/looplfm3/v3_distill/v3_long_chain_sup_bf16.pt`）：完全剔除离线短解，由 Stage-1a `U_R1` 并行 `B=6` On-Policy Rejection Sampling（179 条）+ 本机 `Gemma-4-12B-it + mmproj` 对剩余错题的严格校验蒸馏（50 条）构成 `229` 条长链样本（Text 中位 `518` 字符、Vision 中位 `406` 字符），外加 `892` 条 On-Policy 正确保留轨迹。预训 `val_ce_r1` 由 v2 的 `2.310` 降至 `0.398`。
+- **v3-A**（`u_lfm3_v3a_mola_only`，240 步 / 546s）与 **v3-B**（`u_lfm3_v3b_mola_enclora`，240 步 / 609s）：启用非对称 `--prompt-loop-only`（仅 prompt `0..P-1` 走 Pass 2，与 `prefill=2 / decode=1` 逐位一致）、MoLA dropout `0.10` 与 `lam_sup_kl=0.15` 信任域；两组保留 KL 均低于 `R=1`（`ret_kl_r2 = 0.1006 / 0.1101` vs `ret_kl_r1 = 0.1269`）。
+
+| 基准 (n) | 指标 | `T1_stock` | `U_R1` | `v1` `U_R2` (dec=2) | `v2` `U_R2` (dec=2) | `v2` `U_R2` (dec=1) | `v3-A` 纯 MoLA (dec=1) | `v3-B` `U_R2` (dec=1) | `v3-B` `U_R2_ablate` (dec=1, 等价单遍) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GSM8K (40) | Acc ↑ | 62.50% | 67.50% | 60.00% | 52.50% | 70.00% | 60.00% | 65.00% | 65.00% |
+| MathVista (50) | Acc ↑ | 52.00% | 58.00% | 44.00% | 52.00% | 60.00% | 54.00% | 56.00% | 60.00% |
+| MMStar (60) | Acc ↑ | 48.33% | 45.00% | 40.00% | 48.33% | 43.33% | 46.67% | 45.00% | 51.67% |
+| POPE (90) | F1 ↑ | 88.37% | 89.66% | 86.96% | 86.36% | 86.36% | 86.67% | 86.67% | 88.37% |
+| MMAR (49) | Acc ↑ | 48.98% | 48.98% | 51.02% | 48.98% | 48.98% | 46.94% | 48.98% | 46.94% |
+| FLEURS (45) | WER/CER ↓ | 9.72% | 10.56% | 10.81% | 10.57% | 10.59% | 10.76% | 10.56% | 10.56% |
+
+结论与边界：
+- **Gate 2 判定 No-Go**：排除 exposure bias 与训练/推理失配后，纯 MoLA（`v3-A`）相对 `U_R1` 仍为 1 胜 5 负，`v3-B` 开启 MoLA 相对 `U_R2_ablate` 在 3 项视觉基准上均退化（MathVista `-4.0 pp`、MMStar `-6.67 pp`、POPE `-1.70 pp`）。按 ADR-0015 止损，不将后训练 `R=2` MoLA 引入 `crates/lfm3-omni`。
+- **附带发现**：`v3-B U_R2_ablate` 因屏蔽 MoLA 且无轮间残差传递，实际等价于单遍 `R=1` 12/12 + `2.80M` Prompt-Only Encoder FFN LoRA（无多轮开销、无 MoLA KV），在 MathVista（`+8.0 pp` vs stock）、MMStar（`+3.34 pp` vs stock，`+6.67 pp` vs `U_R1`）、GSM8K（`+2.5 pp` vs stock）和 POPE（`+0/-0`）上整体最优。
+- **边界与结论**：上述公开基准均为 `scale=0.5` 子集（样本量 `40–90`，配对 McNemar `p > 0.25`）；`omnibench` 因本机 `libsndfile` 临时 `.mp3` 解码报错未产出；v3-A/v3-B 未复测 `MMLU-Pro`、`LibriSpeech`、`VoiceBench` 与三语 TTS；未在 Apple Silicon 以外设备实测。原始报告位于 `artifacts/looplfm3/{u_lfm3_v2_official_eval,u_lfm3_v2_official_eval_r2fix,u_lfm3_v2_diag_dec1,u_lfm3_v3a_eval_dec1,u_lfm3_v3b_eval_dec1,u_lfm3_r1_stage1c_eval}/`（本地 gitignored）。
+
+### 2026-12-11：原论文单 Softmax `MoLA` 与 `MoL-Hybrid-1/2` 纠偏重验（`arXiv:2611.34923` 对齐）
+
+回查 `arXiv:2611.34923`（*Mixture-of-Loops Transformer*）与 `arXiv:2612.00514`（*LFM3 Technical Report*）后，定位并修复早期 `u_lfm3.py` 的三处结构偏差：(1) 将 `MoLA` 从“保留 $j \le t$ 因果自注意力 + 独立双 Softmax `tanh(mem_gate)` + 随机 `mem_v_proj`”纠偏为原论文 Eq. 5 的 **单一无门控 Softmax**（严格前缀 $j < t$ 切面记忆 KV 与当前位置 $j = t$ 局部深度 KV 同场归一化，`mem_v_proj` 从预训练 `v_proj` 精确初始化，支持 $\beta: 0.05 \to 1.0$ 记忆退火）；(2) 实现真正的单遍递归 **`MoL` / `MoL-Hybrid-1` / `MoL-Hybrid-2`** 解码调度（`MoL-Hybrid-k` 在 $k$ 遍 Prompt Prefill 后冻结第 $k$ 轮局部 `ShortConv`/`SWA` 态并将 $z^{(k)}_{<P}$ 写入单一 `mem_kv`，每个解码步运行 1 遍带 `MoLA` 的反馈映射 $F_t$，克服旧 `prefill=2/decode=1` 在解码步关闭 `MoLA` 的缺陷）；(3) 明确既有 `R=1, mola_layers=[]`（如 `E4` 及 `crates/lfm3-omni` `--u-adapter`）在分类学上属无循环 **12/12 因果编解码器（CED-Hybrid + 802-tok 尾窗）**。
+
+1. **定理与拓扑精确性单测（[test_u_lfm3_phase0.py](experiments/looplfm3/test_u_lfm3_phase0.py) 17/17 与 `./scripts/check quick` 24/24 通过）**：
+   - $\beta = 0, \text{depth\_source}=\text{own}$ 下 `Fixed-1`、`Fixed-2`、`MoL`、`MoL-Hybrid-1`、`MoL-Hybrid-2` 全序列一致（`< 5e-5`）；解码期 `MoL-Hybrid-1/2` 释放 `enc_passes` 后严格仅驻留 `3` 层 `mem_kv`（`L2/6/10`）+ `3` 层 `cross_kv`（`L14/18/22`）= **`6` 层 Global KV（`12 KiB/tok` FP16）**。
+   - **Proposition 1 / Corollary 1**：24 层 Tri-Hybrid 模型上空缓存逐 token `MoL` 与深度 $r = T + 1$ 并行展开在 `own` 与 `x_layer` 下误差均 `< 5e-5`。
+   - **Corollary 2 + Proposition 2 + 分块 `MoL-Hybrid` BPTT 等价性**：`MoL-Hybrid-1` 与 `MoL-Hybrid-2`（开启 Decoder 尾窗跳算）与固定 Prompt 深度 $s = M$ 并行续写展开误差均 `< 5e-5`；`forward_mol_hybrid_for_training(chunk_size=1)` 与逐步 `MoL-Hybrid-2` 输出误差 `< 5e-5` 且 `chunk_size=4` 端到端 BPTT 梯度有限非零；梯度检查点与非检查点反向传播参数梯度误差 `< 1e-5`（含 `q_pos = 0` 无 NaN）。
+
+2. **两组 M5 Max MPS 初轮受控训练与 Table-6 匹配续写 PPL（[eval_umolt_continuation.py](experiments/looplfm3/eval_umolt_continuation.py)，112 条留出样本 / 8,577 续写 token）**：
+   - 均由 `E4` 热启动，开启 `L0..11` 全算子共享 LoRA（`conv` + `self_attn q/o` + `ffn`, `r=16`, `7.63M`）+ `MoLA`（`6.30M`）+ `Cross-Global`（`6.30M`）+ `Decoder LoRA r=32`（`15.14M`，总可训 `35.37M`），合并 `v2` 五模态池与 `v3` 长链池（`sup_train=1355, ret_train=2054`），各训 300 步（`grad_accum=4`）：
+     - **U1（`u_lfm3_umolt_own`）**：`mola_depth_source=own`，$D=3$ Loop Forcing（`1:2:2`）+ 切面收缩 `lam_contract=0.05`（耗时 `38.5 min`）。
+     - **U2（`u_lfm3_umolt_xlayer`）**：`mola_depth_source=x_layer`（`{2,6,10}` 兼容 Partial-RoPE 跨层深度 KV），$D=2$ Loop Forcing（`1:2`，无第 3 轮收缩，耗时 `28.7 min`）。
+
+| 留出切分（题数 / 续写 token） | `T1_stock` PPL | `E4` (`CED R=1`) PPL | `U1 Fixed-1` PPL | `U1 MoL-Hyb-1` PPL | `U1 Fixed-2` PPL | `U1 MoL` PPL | **`U1 MoL-Hyb-2` PPL**（vs `Fixed-1` 胜/负） | `U1 mem_shuffled` PPL | `U2 Fixed-2` / `MoL-Hyb-2` PPL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **零重叠 `gsm8k_test` (40 / 3,258)** | 6.9917 | 7.4679 | 2.7186 | 2.5921 | 2.4935 | 2.4888 | **2.4683** (**33W / 7L**) | 2.9426 | 2.6687 / 2.9542 (20W/20L) |
+| **多模态 `v2_sup_val` (24 / 1,700)** | 6.1139 | 6.2650 | 2.2719 | 2.3073 | **2.1676** | 2.2262 | **2.2150** (**18W / 6L**) | 2.5887 | 2.3490 / 2.7267 (7W/17L) |
+| 五模态保留 `v2_ret_val` (30 / 1,228) | **1.1958** | 1.2121 | 1.2292 | 1.3408 | 1.3309 | 1.3629 | 1.3548 (13W / 17L) | 1.6386 | 1.3119 / 1.3697 |
+| 长链蒸馏 `v3_longcot_val` (18 / 2,391) | 1.6083 | 1.5554 | **1.5317** | 1.7335 | 1.7709 | 1.7935 | 1.7924 (2W / 16L) | 2.5425 | 1.7898 / 1.8675 |
+| **全量汇总 (112 / 8,577)** | 3.5101 | 3.5899 | **1.9956** | 2.0603 | 2.0150 | 2.0384 | **2.0278** | 2.5328 | 2.1028 / 2.2921 |
+| 按续写偏移：`pos_0_15` (1,657 tok) | 10.2637 | — | 3.3721 | 3.1418 | **2.9115** | 2.9787 | **2.9378** | 3.0933 | 3.3535 / 3.4123 |
+| 按续写偏移：`pos_16_47` (2,709 tok) | 3.8103 | — | **2.0019** | 2.0537 | 2.0239 | 2.0253 | **2.0148** | 2.4411 | 2.0826 / 2.2278 |
+| 按续写偏移：`pos_48_plus` (4,211 tok) | 2.1829 | — | **1.6202** | 1.7488 | 1.7385 | 1.7630 | 1.7599 | 2.3974 | 1.7609 / 1.9961 |
+
+3. **Python MPS `bf16` 实测延迟与 Global KV 账本（`U1`，预热后同步计时，48 步解码）**：
+   - `P = 2048`：`UMoLT_Hyb1` Prefill **`216.64 ms`**（较 `T1_stock` `314.62 ms` 快 **`1.45×`**，Decoder 跳过 `1,246` token）、解码 `43.95–50.19 tok/s`、驻留 **`6` 层 Global KV（`12 KiB/tok`）**；`UMoLT_Hyb2` Prefill `369.54 ms`、解码 **`49.11–51.64 tok/s`**（较 `UMoLT_Fixed2` 的 `34.60–36.97 tok/s` 快 **`1.42×`**，接近 `T1_stock` `51.35 tok/s`）、驻留 **`6` 层 Global KV（`12 KiB/tok`，较 `UMoLT_Fixed2` 的 `9` 层 / `18 KiB/tok` 节省 33%）**。
+
+4. **评测与语料审计重构：停用旧三语 TTS、`v4` 零泄漏 `> 802`-tok 四模态语料与分块 `MoL-Hybrid` 递归训练**：
+   - **停用旧 9 句三语 TTS 探针与修复多模态音视频解码**：审计确认 `LFM3-Omni-2B` 语音输出仅支持中/英而不支持日语（原 `eval_u_lfm3_speech.py` `evaluate_tts_suite` 中 `T1_stock` 在 3 句日语上自身 CER 即达 `21.33%`，且使用 `temperature=0.0` 与自回环 ASR，导致宏平均误差主要由 3 句日语假名/汉字噪声主导）。已在 [eval_u_lfm3_speech.py](experiments/looplfm3/eval_u_lfm3_speech.py) 与 [train_u_lfm3_omni.py](experiments/looplfm3/train_u_lfm3_omni.py) 默认关闭三语 TTS 评测与语音 DepthDecoder 蒸馏项并剔除全部 `ja` 语音轨迹；同时在 [eval_official_benchmarks.py](experiments/looplfm3/eval_official_benchmarks.py) 改用 `ffmpeg` `f32le` 16 kHz 单声道与视频抽帧替代 `libsndfile`，打通本机 macOS 上的 `OmniBench`（图文音）与 `Daily-Omni`（音视频）评测。
+   - **`v4` 语料与两层评测集（[build_umolt_v4_corpus.py](experiments/looplfm3/build_umolt_v4_corpus.py)、[eval_umolt_tier_a.py](experiments/looplfm3/eval_umolt_tier_a.py)）**：审计旧 `v2+v3` 池发现 `100%` 样本 `prompt_len <= 564`（从未触发 `> 802` token 尾窗外检索）、含 `48` 条外部 `Gemma-4` 异分布草稿及 `[rec]*3` 重复且无视频模态。新构 `v4` 语料（`sup_train=360, sup_val=50, ret_train=780, ret_asr=123`，`ja_tts_clips=0`，训练/验证/测试种子与实体词库严格隔离）：(a) 剔除全部异模型蒸馏与人工散文草稿，保留纯 `LFM3` On-Policy `B=6` 校验正确轨迹；(b) 新增 `132` 条训练 / `60` 条留出测试 `> 802` token 长上下文样本（`P = 1,563..2,669` token：`L1_backward_hop` 逆向两跳档案、`L2_long_ledger` 跨节账本状态更新、`L3_mm_long_ctx` 首屏柱状图 + 千字附录跨模态算术）；(c) 新增第 4 模态 `video_av`（6 帧 RGB 视频卡 + 16 kHz 语音指令）。
+   - **分块 `MoL-Hybrid` 递归训练（`V4: u_lfm3_v4_umolt_chunked`）**：同样从 `E4` 热启动，在 `v4` 语料上以 `--mol-hybrid-chunk 12`（Prompt 2 遍并行 + 续写按 12 token 分块沿 `MoL-Hybrid-2` 递归轨迹端到端 BPTT，长 Prompt 训练期同步开启 802-tok Decoder 尾窗跳算，并将 `long_gt802` 纳入 `L14/18/22+L23` 隐层对齐轮转桶）训练 320 步（`56.8 min`）。
+
+5. **Tier-A 五域续写与 `> 802`-tok 自回归探针对照（`U1` 旧短语料并行展开 vs `V4` 长语料分块 `MoL-Hybrid`）**：
+
+| Tier-A 指标 / 探针 | `T1_stock` | `U1 Fixed-1` / `U_R1` | `U1 MoL-Hyb-1` / `U_Hyb1` | `U1 MoL-Hyb-2` / `U_Hyb2` | `U1 Fixed-2` | **`V4 Fixed-1` / `U_R1`** | **`V4 MoL-Hyb-1` / `U_Hyb1`** | **`V4 MoL-Hyb-2` / `U_Hyb2`** | `V4 Fixed-2` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `long_ctx_gt802` 续写 PPL (`n=50, P=1567..2380`) ↓ | 3.0318 | 2.5460 | 2.9422 | 3.3350 (6W/44L) | 3.1643 | 1.3854 | 1.4390 | **1.1259** (**50W/0L**) | 1.4204 |
+| `audio_video` 续写 PPL (`n=28, P=260..489`) ↓ | 7.1482 | 3.9688 | 4.0121 | 3.6703 (14W/14L) | 4.0276 | 1.8830 | 2.1840 | **1.1970** (< shuf `1.350`) | 2.0670 |
+| `real_asr` 续写 PPL (`n=12`) ↓ | 1.4900 | 1.4381 | 1.4451 | **1.4030** | 1.4138 | 1.4420 | 1.4760 | 1.5060 | 1.4290 |
+| 五域续写偏移 `pos_0_15` / `pos_16_47` PPL ↓ | 14.54 / 3.39 | 5.27 / **2.21** | 4.60 / 2.41 | 4.50 / 2.36 | 4.43 / 2.43 | 4.86 / 2.57 | 5.20 / 2.86 | **3.78 / 2.40** | 4.63 / 2.81 |
+| **`L1_backward_hop` 自回归 Acc** (`n=20, skip=1469`) ↑ | **95.0%** | 65.0% | 15.0% | 0.0% | 0.0% | 75.0% | 90.0% | **95.0%** (+95.0 pp vs `U1`) | 90.0% |
+| **`L2_long_ledger` 自回归 Acc** (`n=20, skip=1231`) ↑ | 35.0% | 35.0% | 10.0% | 0.0% | 0.0% | **80.0%** | 10.0% | **55.0%** (+20.0 pp vs stock) | 55.0% |
+| **`L3_mm_long_ctx` 自回归 Acc** (`n=20, skip=1036`) ↑ | **95.0%** | **100.0%** | 90.0% | 45.0% | 85.0% | 85.0% | 75.0% | 70.0% (+25.0 pp vs `U1`) | 90.0% |
+| **`video_av_test` 音视频卡 Acc** (`n=16`) ↑ | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 93.8% | **100.0%** | **100.0%** | **100.0%** | **100.0%** |
+| **四探针总自回归 Acc (`n=76`)** ↑ | 80.26% | 73.68% | 51.32% | 32.89% | 42.11% | **84.21%** | 67.11% | **78.95%** (+46.06 pp vs `U1`) | 82.89% |
+
+6. **Tier-B 10 项公开四模态基准（`scale=0.5`, n=539，含 `OmniBench` 与 `Daily-Omni`，零三语 TTS）配对实测**：
+
+| 基准 (n) | 模态 | 指标 | `T1_stock` | `E4`（旧单遍） | `U1 U_R1` / `U1 U_Hyb2` | **`V4 U_R1` (`Fixed-1`)** | **`V4 U_Hyb1` (`MoL-Hyb-1`)** | **`V4 U_Hyb2` (`MoL-Hyb-2`)** | `V4 U_Fixed2` (`Fixed-2`) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GSM8K (40) | Text CoT | Acc ↑ | 62.50% | 67.50% | **72.50%** / 52.50% | **70.00%** | 57.50% | **60.00%** (+7.50 pp vs `U1`, > `Fixed2`) | 55.00% |
+| MMLU-Pro (60) | Text MCQ | Acc ↑ | **25.00%** | 21.67% | **25.00%** / **25.00%** | 18.33% | 18.33% | 11.67% | 11.67% |
+| MMStar (60) | Vision MCQ | Acc ↑ | **48.33%** | 43.33% | 46.67% / 40.00% | 45.00% | 45.00% | **45.00%** (+5.00 pp vs `U1`) | 45.00% |
+| MathVista (50) | Vision Math | Acc ↑ | 52.00% | **58.00%** | — | **54.00%** | 52.00% | **46.00%** (> `Fixed2`) | 42.00% |
+| POPE (90) | Vision F1 | F1 ↑ | **88.37%** | **88.37%** | 87.36% / 88.17% | 85.39% | 85.39% | **88.10%** (`net 0` vs stock) | 88.10% |
+| LibriSpeech EN (40) | Speech ASR | WER ↓ | **2.24%** | **2.83%** | **2.83%** / 3.49% | **2.83%** | 4.18% | 4.47% | 3.59% |
+| FLEURS EN/ZH/JA (45) | Speech ASR | WER/CER ↓ | **9.72%** | 9.99% | **9.88%** / 11.53% | 10.17% | 11.74% | **11.36%** (< `Fixed2`) | 11.86% |
+| MMAR (49) | Audio MCQ | Acc ↑ | **48.98%** | 46.94% | 42.86% / 44.90% | 40.82% | 38.78% | 36.73% | 38.78% |
+| OmniBench (75) | Image+Audio | Acc ↑ | **46.67%** | — | — | 40.00% | 40.00% | 33.33% | 33.33% |
+| Daily-Omni (30) | Video+Audio | Acc ↑ | **70.00%** | — | — | 66.67% | **66.67%** (`net -1, p=1.0`) | 53.33% | 56.67% |
+
+7. **实测结论与验证范围边界**：
+   - **长前缀（`> 802` tok）配分校准与分块 `MoL-Hybrid` BPTT 的因果作用已验证**：仅在 `<= 564` token 上训练的 `U1` 在 `P = 1,567..2,380` token 时因单 Softmax `MoLA` 的长前缀键数跃迁（$T_{\text{seq}}$ 扩大 4–15 倍）导致多遍推理全面崩溃（`L1/L2` 自回归 `0.0%`）；加入 `> 802` token 长上下文数据与 `--mol-hybrid-chunk 12` 递归训练后，`V4` 在跳过 `1,036–1,469` 个 Decoder token 的前提下将 `long_ctx_gt802` 续写翻转为 `50/50` 全胜（PPL `1.1259 vs 1.3854`），`L1_backward_hop` 从 `0.0%` 拉升至 `95.0%`（高于 `V4 U_R1 = 75.0%` 达 `+20.0 pp`，追平全注意力 `T1_stock`），并在 `GSM8K` 自回归长链上令 `U_Hyb2` 从 `52.50%` 升至 `60.00%`（反超 `U_Fixed2 = 55.00%` 与 `U_Hyb1 = 57.50%`）。（注：`V4` 完全剔除人工 OpenAI GSM8K 散文草稿、仅训 `LFM3` 原生编号步骤轨迹，故在人工散文续写 `gsm8k_test` 上 `V4` PPL `7.35–8.78` 与 `T1_stock` `7.12` 同处原生态分布，不再虚低。）
+   - **冻结 2B 主干 + 320 步 Overlay 微调的容量边界**：在固定 `35.37M` Overlay 预算下向 `> 802` token 多跳与账本任务倾斜监督/保持权重后，通用单 token 知识与跨模态选择题（`MMLU-Pro`、`OmniBench`、`Daily-Omni`）在 2 遍 Prefill（`U_Hyb2` / `U_Fixed2`）下出现子空间偏移，此时 1 遍 Prefill 的 `U_R1` 或 `U_Hyb1`（`Daily-Omni 66.67%`、`MathVista 52.00%`、`L1_backward_hop 90.0%` 且 Prefill 快 `1.45×`）显著更稳。要在不损失通用 MCQ/ASR 的同时在全任务上吃满 2 遍 `MoL-Hybrid-2` 收益，仍需原论文 §4.5 量级的十亿至百亿 token 全主干解冻中训（而非百步冻结主干 LoRA）。
+   - **生产架构决策维持不变**：`crates/lfm3-omni` 生产运行时继续维持零额外解码开销的单遍 `R = 1` 12/12 CED-Hybrid。公开基准仍为本机 MPS `bf16` `scale=0.5` 子集（`n=30–90`），未在全量 `scale=1.0` 或解冻主干大规模语料上复测。完整报告位于 `artifacts/looplfm3/{v4_corpus,u_lfm3_umolt_own_eval,u_lfm3_v4_umolt_chunked,u_lfm3_v4_umolt_chunked_eval}/`（gitignored）。
+
+### Phase 2：BaseRSI 12 步 Decoder-only `ReKeyBank`（`L12..23`）叠加验证（通过）
+
+在已缓存的 `#82` 跨音色数字+1 基准（[basersi_u_lfm3.py](experiments/looplfm3/basersi_u_lfm3.py)，`fit=36+6 LFM3-female` / `val=15+4 LFM3-male` / `test=15+6 Breeze-TTS-2` + 1-to-1 Swapped 反事实 + 非路由中文 QA/ASR 保护流，合成跨音色探索集，不替代真实人声或 `#90` 盲保留门禁）上，以 `u-lfm3-v1` `stage1a_clean`（`R=1`, `alpha=1.0`）为底座，对照验证 **12 步 Decoder-only (`L12..23`)** 与 **24 步全层 (`L0..23`)** 叠加 `rekey-lfm3-v1`（`rank=48`, 2 轮，报告位于 `artifacts/looplfm3/basersi_u_lfm3_82/report.json`）：
+
+- **伸缩精确性（边界吸收 vs 朴素采集）**：12 步 Decoder-only 在 `L12` 入口改用 `h_hyb_in = z_s` 吸收 Encoder 偏移后，`H3_privileged` 与 `H1_sys_strict` 残差伸缩还原率均为 **`100.00%`**（`residual_exact_max_abs = 0.0`）；未做边界吸收的朴素 `hybridize(z_s, z_t)` 仅还原 `61.26%` / `56.86%`。
+
+| 轨道 / 挂载范围 | 步数 | 伸缩还原率 | `val_kl_task` (base → best) | 非路由 KL 漂移 | `best_γ` | Test `strict` ↑ (`p`) | Test `swap` ↑ (`p`) | 静音数字幻觉 ↓ (`p`) | 保护流 QA / ASR CER | 判定 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `U_R1` 基线（无 ReKey） | 0 | — | 5.1062 / 5.0233 | 0.0000 | — | 0.0% | 0.0% | 100.0% | 50.0% / 25.00% | 基线 |
+| `H3_privileged` `L12..23` | **12** | **100.00%** | **5.1062 → 0.8701** (-83.0%) | **0.0003** | 1.00 | **46.67%** (0.0084) | **46.67%** (0.0078) | **0.0%** (0.0174) | **50.0% / 25.00%** | **PASS** |
+| `H3_privileged` `L0..23` | 24 | 100.00% | 5.1062 → 1.7327 (-66.1%) | 0.0011 | 1.25 | 53.33% (0.0041) | 53.33% (0.0040) | 83.33% (0.5049) | 50.0% / 25.00% | PASS（静音弱） |
+| `H1_sys_strict` `L12..23` | 12 | 100.00% | 5.0233 → 0.1908 (-96.2%) | 0.0006 | 1.25 | 26.67% (0.0623) | 26.67% (0.0601) | 100.0% (1.000) | 50.0% / 25.00% | REJECT（`n=15` 边缘） |
+| `H1_sys_strict` `L0..23` | 24 | 100.00% | 5.0233 → 0.1625 (-96.8%) | 0.0018 | 1.25 | 33.33% (0.0318) | 33.33% (0.0303) | 100.0% (1.000) | 50.0% / 25.00% | PASS |
+
+结论：12 步 Decoder-only（`L12..23`）冻结 Encoder 以避免低秩误差污染 `L14/18/22` Cross-Global KV，在跨模态 `H3_privileged` 上验证 KL 仅为 24 步的一半（`0.8701` vs `1.7327`）、非路由漂移降为 `1/3.7`、并将静音幻觉压至 `0.0%`（24 步仍为 `83.33%`），同时参数量减半（为 `LoopLFM3 T=2` 36 步的 `1/3`）。
+
+### Phase 3：Rust/Burn Metal 生产运行时移植与实测（`crates/lfm3-omni`，通过）
+
+在 `crates/lfm3-omni` 新增 [umolt_adapter.rs](crates/lfm3-omni/src/umolt_adapter.rs)（`u-lfm3-v1` 加载与 SHA-256/有限性校验、加载期融合 Decoder LoRA、可选 Prompt-Only Encoder FFN LoRA、基于 `omni_kernel::paged` 的零拷贝 `CrossPagedCache`）、[text.rs](crates/lfm3-omni/src/text.rs) 12/12 Cross-Global、802-tok 尾窗跳算与 `rekey-lfm3-v1` 叠加/伸缩采集路径以及 `--u-adapter` / `--u-no-tail-skip` CLI 开关（与 `--loop-adapter` / `--speech-adapter` 互斥，与 `--rekey` 正交叠加，默认关闭）：
+
+- **合成 6 层 PyTorch↔Rust 精确对齐（CPU，[umolt_reference.rs](crates/lfm3-omni/tests/umolt_reference.rs)）**：5/5 通过（含 `stage1a`、`stage1c`、新增 `umolt_always_encoder_lora_applies_to_prefill_and_decode_with_tail_skip` 验证 `always_encoder_lora` 在 prefill 与 decode 均零接缝启用且精确尾窗跳算 `< 1.5e-4`、多轮续聊、篡改拒绝以及 `umolt_rekey_composition_tail_skip_and_telescopic_regap`）。
+- **真实 `LFM3-Omni-2B` Metal FP32 精确对齐**（`P=920` 跳过 118 token + 3 步解码，[umolt_reference.rs](crates/lfm3-omni/tests/umolt_reference.rs)）：
+  - `u_lfm3_r1_stage1a_clean`（10.08M）vs PyTorch FP32：4/4 步 `top1` 完全一致（`[281, 469, 281, 7995]`），`top_err <= 1.6e-5`，前 16 logit 最大误差 `<= 3.1e-5`。
+  - `u_lfm3_r1_stage1c/final`（12.88M）vs PyTorch FP32：4/4 步 `top1` 完全一致，`top_err <= 2.2e-5`，前 16 logit 最大误差 `<= 3.2e-5`。
+  - **`u_lfm3_exp_e4_joint_enc/final`（E4 冠军，27.04M，`always_encoder_lora r=16` + `dec r=32` 全部加载期融合）vs PyTorch FP32**（`umolt_e4_always_enc_real_metal_parity_and_speed`）：4/4 步 `top1` 完全一致（`[281, 469, 281, 959]`），`top_err <= 3.5e-5`，前 16 logit 最大误差 `<= 3.0e-5`。
+  - **`stage1a_clean` + 12 步 `rekey_H3_privileged_decoder_12`（`rank=48, γ=1.0`）802-tok 尾窗跳算 vs 全序列**（`umolt_rekey_real_metal_parity_and_speed`）：4/4 步 `top1` 完全一致（`[94, 3204, 100, 345]`），最大 logit 误差 `prefill 1.2e-5`、`decode 4e-6–6e-6`。
+- **真实 `LFM3-Omni-2B` Metal FP16 长上下文 Prefill 与解码测速**（预热后 3 轮中位，加载期融合 Encoder/Decoder LoRA + `CrossPagedCache`）：
+
+| 场景 | 原底座 `LFM3-Omni-2B` (FP16) | `stage1a_clean` `r=8` (FP16) | **E4 冠军 `Enc r=16 + Dec r=32` (FP16)** | `stage1a` + 12 步 `ReKeyBank` (FP16) | 相对原底座加速比（E4 / `stage1a`） | Decoder 跳过 token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prefill `P=512` | 116.7–118.3 ms | 118.8 ms | **116.6 ms** | 120.5 ms | **1.00×** / 1.00× | 0 |
+| Prefill `P=1024` | 238.9–241.1 ms | 217.3 ms | **215.2 ms** | 225.6 ms | **1.11×** / 1.11× | 222 |
+| Prefill `P=2048` | 502.5–509.0 ms | 353.9 ms | **350.5 ms** | 355.6 ms | **1.43×** / 1.44× | 1,246 |
+| Prefill `P=4096` | 1,137.7–1,152.0 ms | 686.5 ms | **752.6 ms** | 732.8 ms | **1.53×** / 1.66× | 3,294 |
+| Decode @ `P=2048`（3 预热 + 32 步） | 8.52–8.56 ms/tok (116.8–117.3 tok/s) | 8.39 ms/tok (119.2 tok/s) | **8.51 ms/tok (117.5 tok/s)** | 9.08 ms/tok (110.1 tok/s) | **1.01×** / 1.02× | — |
+
+- **Release CLI 端到端实测**：`./target/release/lfm3-omni --precision f16 --u-adapter artifacts/looplfm3/u_lfm3_r1_stage1a_clean` 在文本数学推理题上正确输出 `#### 31`，中文 TTS 输出 24 kHz WAV（510.1 KiB）；**E4 冠军** `--u-adapter artifacts/looplfm3/u_lfm3_exp_e4_joint_enc/final` 正确输出分步算术与 `#### 49`，在 `crates/lfm3-omni/examples/chinese-tts.json`（`--mode audio`）上正常生成 24 kHz WAV（480 KiB）；叠加 `--rekey artifacts/looplfm3/basersi_u_lfm3_82/rekey_H3_privileged_decoder_12` 在留出 `test_04.wav`（Breeze-TTS-2 朗读「四」）上输出从「四加一等于五。」收敛为严格单数字「五」。未在 CLI 侧做人工听音或 8K/32K 超长上下文与 `--live-pcm` 实机压测。
+
 ## 2026-11-24：TTS 长稿切段与单段上限对齐上游
 
 长稿按句切成多个 speech text 逐段合成，开头音频录成各段共用的参考；单段上限改为上游的 1500 帧与 2048 个位置。实跑用 release CLI、FP16 生成网络、种子 42、温度 0.9、无声音描述，Apple M5 Max。每条命令只跑了一次，不是统计。原始 WAV、JSON 报告与分析在 `artifacts/tts-long-form/`。

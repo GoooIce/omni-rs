@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="540" viewBox="0 0 1200 540"
+     role="img" aria-labelledby="rsi-loop-title rsi-loop-desc">
+  <title id="rsi-loop-title">omni-rsi 双验证外环、三通道无梯度内化与硬短板分流流水线</title>
+  <desc id="rsi-loop-desc">阶段一通过 RolloutGateway 与 LocalReconciler 捕获多轮轨迹，投影为 TurnPolicy 与 CollapsedZeroShot 后经 LeakGuard、簇级 SignFlip 与 LOBO 过滤；阶段二从冻结 M_0 全量闭式重拟 DepthDecoder 原地改写、36 步 ReKeyBank 与视觉 ViewEdit 三条正交通道，同时将硬短板隔离导出为 Score-Centering JSONL；阶段三经独立留出集、双模态反事实、保护流与 FinaleCost 校验后，执行 SafeTensors 重读 byte_check 导出标准检查点。</desc>
+
+  <rect width="1200" height="540" rx="18" fill="#0D1412"/>
+
+  <!-- ============ STAGE 1: Capture, Projection & LeakGuard ============ -->
+  <g id="stage-capture">
+    <text x="56" y="46" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" font-weight="600" fill="#5FCB96">01 · 轨迹捕获、代码/控制流投影与防泄漏准入（仅允许 Fit 样本进入）</text>
+
+    <g id="card-gateway">
+      <rect x="56" y="64" width="332" height="100" rx="12" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+      <text x="76" y="94" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="21" font-weight="700" fill="#EDF5F0">RolloutGateway + 协调器</text>
+      <text x="76" y="122" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#C6DACF">axum 回环拦截 · 429 暂停排空</text>
+      <text x="76" y="146" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="18" fill="#8BA79B">POSIX 进程组回收 · 中心化 A_i</text>
+    </g>
+
+    <line x1="388" y1="114" x2="424" y2="114" stroke="#5FCB96" stroke-width="2"/>
+    <polygon points="423,109 423,119 433,114" fill="#5FCB96"/>
+
+    <g id="card-projection">
+      <rect x="434" y="64" width="332" height="100" rx="12" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+      <text x="454" y="94" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="21" font-weight="700" fill="#EDF5F0">共享后缀代码/控制流投影</text>
+      <text x="454" y="122" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#C6DACF">TurnPolicy：看报错单步修复策略</text>
+      <text x="454" y="146" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#8BA79B">CollapsedZeroShot：多轮折叠直出</text>
+    </g>
+
+    <line x1="766" y1="114" x2="802" y2="114" stroke="#5FCB96" stroke-width="2"/>
+    <polygon points="801,109 801,119 811,114" fill="#5FCB96"/>
+
+    <g id="card-admission">
+      <rect x="812" y="64" width="332" height="100" rx="12" fill="#16221D" stroke="#5FCB96" stroke-width="2"/>
+      <text x="832" y="94" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="21" font-weight="700" fill="#EDF5F0">LeakGuard + 统计泛化门禁</text>
+      <text x="832" y="122" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#C6DACF">拦截留出集 ID / 文本 / 媒体哈希</text>
+      <text x="832" y="146" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="18" fill="#5FCB96">Cluster SignFlip p≤0.05 · LOBO</text>
+    </g>
+  </g>
+
+  <!-- Routing connectors from Stage 1 to Stage 2A & 2B -->
+  <path d="M910,164 L910,186 L772,186 L772,220" fill="none" stroke="#5FCB96" stroke-width="2"/>
+  <polygon points="767,219 777,219 772,229" fill="#5FCB96"/>
+
+  <path d="M1104,164 L1104,220" fill="none" stroke="#E59866" stroke-width="2"/>
+  <polygon points="1099,219 1109,219 1104,229" fill="#E59866"/>
+
+  <!-- ============ STAGE 2: 3-Channel Refit from Frozen M_0 vs Quarantine ============ -->
+  <g id="stage-channels">
+    <text x="56" y="212" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" font-weight="600" fill="#5FCB96">02A · VerifiedCorpus → 从冻结 M_0 全量闭式重拟（不跨轮叠改）</text>
+    <text x="884" y="212" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" font-weight="600" fill="#E59866">02B · 硬短板隔离分流</text>
+
+    <!-- Channel A -->
+    <g id="channel-a">
+      <rect x="56" y="230" width="256" height="156" rx="12" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+      <text x="76" y="260" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="19" font-weight="600" fill="#5FCB96">Channel A · Depth</text>
+      <text x="76" y="290" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="21" font-weight="700" fill="#EDF5F0">休眠神经元原地改写</text>
+      <text x="76" y="318" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#C6DACF">3 层 SwiGLU · 最低活跃列</text>
+      <text x="76" y="344" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#8BA79B">TTS 播报规范与低频音色</text>
+      <text x="76" y="370" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="18" fill="#5FCB96">推理开销：0 额外 FLOPs</text>
+    </g>
+
+    <!-- Channel B -->
+    <g id="channel-b">
+      <rect x="328" y="230" width="264" height="156" rx="12" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+      <text x="348" y="260" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="19" font-weight="600" fill="#5FCB96">Channel B · ReKey</text>
+      <text x="348" y="290" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="21" font-weight="700" fill="#EDF5F0">36 步展开残差键库</text>
+      <text x="348" y="318" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#C6DACF">优势加权 Cholesky 岭回归</text>
+      <text x="348" y="344" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#8BA79B">代码生成 · 听觉与空间推理</text>
+      <text x="348" y="370" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="18" fill="#5FCB96">3 类路由：保护流 p95 隔离</text>
+    </g>
+
+    <!-- Channel C -->
+    <g id="channel-c">
+      <rect x="608" y="230" width="252" height="156" rx="12" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+      <text x="628" y="260" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="19" font-weight="600" fill="#5FCB96">Channel C · ViewEdit</text>
+      <text x="628" y="290" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="21" font-weight="700" fill="#EDF5F0">面积守恒块重采样</text>
+      <text x="628" y="318" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#C6DACF">patchifier 16→8 盒式核</text>
+      <text x="628" y="344" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#8BA79B">Image/Video 像素界同步</text>
+      <text x="628" y="370" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="18" fill="#5FCB96">细粒度图表与局部空间</text>
+    </g>
+
+    <!-- Quarantined Weakness -->
+    <g id="quarantine-slot">
+      <rect x="884" y="230" width="260" height="156" rx="12" fill="#16221D" stroke="#E59866" stroke-width="2" stroke-dasharray="6 4"/>
+      <text x="904" y="260" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="19" font-weight="600" fill="#E59866">QuarantinedCorpus</text>
+      <text x="904" y="290" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="21" font-weight="700" fill="#EDF5F0">拒绝硬拟 · 导出云端</text>
+      <text x="904" y="318" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#C6DACF">Teacher 亦败或 Holm 拒绝</text>
+      <text x="904" y="344" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+            font-size="18" fill="#8BA79B">精确 token_ids + top-K 分布</text>
+      <text x="904" y="370" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+            font-size="18" fill="#E59866">→ Colab 梯度训练 loop-v1</text>
+    </g>
+  </g>
+
+  <line x1="184" y1="386" x2="184" y2="414" stroke="#5FCB96" stroke-width="2"/>
+  <polygon points="179,413 189,413 184,423" fill="#5FCB96"/>
+
+  <line x1="460" y1="386" x2="460" y2="414" stroke="#5FCB96" stroke-width="2"/>
+  <polygon points="455,413 465,413 460,423" fill="#5FCB96"/>
+
+  <line x1="734" y1="386" x2="734" y2="414" stroke="#5FCB96" stroke-width="2"/>
+  <polygon points="729,413 739,413 734,423" fill="#5FCB96"/>
+
+  <!-- ============ STAGE 3: Holdout Counterfactual Gate & Byte-Checked Export ============ -->
+  <g id="stage-export">
+    <rect x="56" y="424" width="1088" height="86" rx="12" fill="#16221D" stroke="#5FCB96" stroke-width="2"/>
+    <text x="80" y="456" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#EDF5F0">
+      <tspan font-family="ui-monospace, 'SF Mono', Menlo, monospace" fill="#5FCB96">03 · 晋级与交付  </tspan>独立 Holdout 净提升 · 180° 旋转/静音反事实 · 保护流零退步 · FinaleCost 防膨胀
+    </text>
+    <text x="80" y="488" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" fill="#C6DACF">dual-export → 重读 model.safetensors 逐张量 byte_check → 标准检查点直供 r2t2-makepad / omni-api</text>
+  </g>
+</svg>

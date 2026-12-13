@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="476" viewBox="0 0 1200 476" role="img" aria-labelledby="title desc">
+  <title id="title">omni-rsi Showcase 01: Multi-Turn SVG Compiler Collapse to 1-Shot ReKeyBank</title>
+  <desc id="desc">Real M5 Max Metal comparison on unseen Holdout svg_hold_01 showing bare M_0 emitting zero bars, RolloutGateway collapsing 12 two-turn repairs into a 36-step ReKeyBank with 80.3 percent KL drop, and bare M_next emitting dark-emerald horizontal bars that respond to value-swap counterfactuals.</desc>
+
+  <defs>
+    <linearGradient id="sc1-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1412"/>
+      <stop offset="100%" stop-color="#13211C"/>
+    </linearGradient>
+    <linearGradient id="sc1-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2D7E5B"/>
+      <stop offset="50%" stop-color="#5FCB96"/>
+      <stop offset="100%" stop-color="#2D7E5B"/>
+    </linearGradient>
+    <clipPath id="clip-m0">
+      <rect x="46" y="138" width="320" height="140" rx="10"/>
+    </clipPath>
+    <clipPath id="clip-mnext">
+      <rect x="834" y="138" width="320" height="140" rx="10"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="2" y="2" width="1196" height="472" rx="18" fill="url(#sc1-bg)" stroke="#243830" stroke-width="2"/>
+  <rect x="28" y="24" width="1144" height="3" rx="1.5" fill="url(#sc1-accent)" opacity="0.7"/>
+
+  <!-- Header -->
+  <text x="32" y="58" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="22" font-weight="700" fill="#EDF5F0">SHOWCASE 01 · SVG Layout Compiler Collapse (Bare 1-Shot)</text>
+  <rect x="814" y="34" width="354" height="32" rx="16" fill="#162821" stroke="#3B7A5D" stroke-width="1.2"/>
+  <text x="991" y="56" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="600" fill="#7CE0AE">M5 Max · LoopLFM3-2B · 28.7s Ridge</text>
+
+  <!-- Column 1: Bare M_0 -->
+  <rect x="28" y="84" width="356" height="346" rx="14" fill="#131F1B" stroke="#283C34" stroke-width="1.5"/>
+  <text x="46" y="114" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" fill="#EDF5F0">1. Bare M_0 (Holdout #1)</text>
+  <rect x="286" y="96" width="82" height="24" rx="12" fill="#2A1D16" stroke="#E59866" stroke-width="1"/>
+  <text x="327" y="113" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700" fill="#E59866">0/6 PASS</text>
+
+  <!-- Verbatim M_0 SVG render inside clipped 320x140 viewport -->
+  <g clip-path="url(#clip-m0)">
+    <svg x="46" y="138" width="320" height="140" viewBox="0 0 480 210">
+      <rect x="0" y="0" width="480" height="210" fill="#1f4a2a"/>
+      <text x="240" y="90" font-family="Arial,Helvetica,sans-serif" font-size="24" font-weight="bold" text-anchor="middle" fill="#000000">Metal Throughput</text>
+      <text x="240" y="135" font-family="Arial,Helvetica,sans-serif" font-size="24" font-weight="bold" text-anchor="middle" fill="#000000">LFM3-2B=92</text>
+      <text x="240" y="162" font-family="Arial,Helvetica,sans-serif" font-size="24" font-weight="bold" text-anchor="middle" fill="#000000">HyMT-7B=38</text>
+      <text x="240" y="189" font-family="Arial,Helvetica,sans-serif" font-size="24" font-weight="bold" text-anchor="middle" fill="#000000">YuE2-3B=54</text>
+    </svg>
+  </g>
+  <rect x="46" y="138" width="320" height="140" rx="10" fill="none" stroke="#375146" stroke-width="1.2"/>
+
+  <!-- M_0 diagnostics -->
+  <rect x="46" y="294" width="320" height="54" rx="10" fill="#101A17" stroke="#283C34" stroke-width="1"/>
+  <text x="60" y="317" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#E59866">ERR_BAR_COUNT: 0 data bars</text>
+  <text x="60" y="339" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#9FB8AC">4/6 charts enter &lt;rect&gt; loop</text>
+
+  <rect x="46" y="362" width="320" height="48" rx="10" fill="#101A17" stroke="#283C34" stroke-width="1"/>
+  <text x="60" y="392" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="17" font-weight="600" fill="#C6DACF">Mean score: 0.139 · Tok: 304</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="386" y1="256" x2="412" y2="256" stroke="#5FCB96" stroke-width="2.5"/>
+  <polygon points="410,249 422,256 410,263" fill="#5FCB96"/>
+
+  <!-- Column 2: RolloutGateway + ReKeyBank -->
+  <rect x="424" y="84" width="352" height="346" rx="14" fill="#16241F" stroke="#366650" stroke-width="1.5"/>
+  <text x="442" y="114" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" fill="#7CE0AE">2. RolloutGateway -&gt; ReKey</text>
+
+  <rect x="442" y="132" width="316" height="50" rx="10" fill="#101A17" stroke="#2C493D" stroke-width="1.2"/>
+  <text x="456" y="153" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#EDF5F0">12 Fit · 2-Turn Repair</text>
+  <text x="456" y="174" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#9FB8AC">12/12 clean merges · 12 Collapsed</text>
+
+  <rect x="442" y="194" width="316" height="50" rx="10" fill="#101A17" stroke="#2C493D" stroke-width="1.2"/>
+  <text x="456" y="215" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#7CE0AE">LeakGuard + LOBO Gate</text>
+  <text x="456" y="236" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#9FB8AC">General (p_gen = 0.0012)</text>
+
+  <rect x="442" y="256" width="316" height="72" rx="10" fill="#10211A" stroke="#5FCB96" stroke-width="1.5"/>
+  <text x="456" y="280" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#7CE0AE">ReKeyBank (36/36 steps)</text>
+  <text x="456" y="302" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#EDF5F0">Val KL: 0.874 -&gt; 0.172 (-80.3%)</text>
+  <text x="456" y="321" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#9FB8AC">Prot 6/6 · KL drift 5.2e-6</text>
+
+  <rect x="442" y="340" width="316" height="74" rx="10" fill="#1C1914" stroke="#E59866" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="456" y="364" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#E59866">QuarantinedCorpus (12)</text>
+  <text x="456" y="385" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#D5B8A4">Failed bare drafts exported</text>
+  <text x="456" y="404" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" fill="#B69984">for offline Colab RL / SFT</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="778" y1="256" x2="804" y2="256" stroke="#5FCB96" stroke-width="2.5"/>
+  <polygon points="802,249 814,256 802,263" fill="#5FCB96"/>
+
+  <!-- Column 3: Bare M_next -->
+  <rect x="816" y="84" width="356" height="346" rx="14" fill="#131F1B" stroke="#3B7A5D" stroke-width="1.5"/>
+  <text x="834" y="114" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" fill="#EDF5F0">3. Bare M_next (1-Shot)</text>
+  <rect x="1062" y="96" width="94" height="24" rx="12" fill="#162E24" stroke="#5FCB96" stroke-width="1"/>
+  <text x="1109" y="113" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700" fill="#7CE0AE">3.6x SCORE</text>
+
+  <!-- Verbatim M_next SVG render inside clipped 320x140 viewport -->
+  <g clip-path="url(#clip-mnext)">
+    <svg x="834" y="138" width="320" height="140" viewBox="0 0 480 210">
+      <rect width="480" height="210" rx="12" fill="#0D1412"/>
+      <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">
+        <text x="24" y="34" font-size="15" fill="#EDF5F0">Metal Throughput</text>
+        <text x="24" y="79" fill="#C6DACF">Metal Throughput</text>
+        <rect x="124" y="62" width="184" height="24" rx="6" fill="#5FCB96"/><text x="184" y="79" fill="#5FCB96">92</text>
+        <text x="24" y="125" fill="#C6DACF">YuE2</text>
+        <rect x="124" y="108" width="38" height="24" rx="6" fill="#5FCB96"/><text x="184" y="125" fill="#5FCB96">54</text>
+        <text x="24" y="171" fill="#C6DACF">Metal Throughput</text>
+        <rect x="124" y="154" width="54" height="24" rx="6" fill="#5FCB96"/><text x="184" y="171" fill="#5FCB96">56</text>
+      </g>
+    </svg>
+  </g>
+  <rect x="834" y="138" width="320" height="140" rx="10" fill="none" stroke="#5FCB96" stroke-width="1.2"/>
+
+  <!-- Counterfactual Value-Swap proof -->
+  <rect x="834" y="294" width="320" height="60" rx="10" fill="#10211A" stroke="#366650" stroke-width="1"/>
+  <text x="848" y="317" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" fill="#7CE0AE">Value-Swap CF (92&lt;-&gt;34, 38&lt;-&gt;88)</text>
+  <text x="848" y="341" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#EDF5F0">Widths: [184,38,54] -&gt; [34,88,34]</text>
+
+  <rect x="834" y="366" width="320" height="44" rx="10" fill="#101A17" stroke="#283C34" stroke-width="1"/>
+  <text x="848" y="393" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" fill="#C6DACF">Mean: 0.139-&gt;0.500 · Strict: 0/6</text>
+
+  <!-- Footer -->
+  <text x="32" y="456" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#85A396">Verbatim M5 Max Metal outputs (artifacts/rsi-showcases/showcase_report.json) · No prompt scaffold at inference · Honest 1-round ridge boundary</text>
+</svg>

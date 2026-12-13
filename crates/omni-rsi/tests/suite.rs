@@ -1,5 +1,6 @@
 //! Consolidated integration test harness for omni-rsi.
 
+mod agentic_rsi;
 mod alimeeting_screen;
 mod alimeeting_screen_unsupported;
 mod child;

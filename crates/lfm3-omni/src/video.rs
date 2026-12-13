@@ -108,6 +108,35 @@ impl VideoConfig {
         }
         Ok(())
     }
+
+    /// Scale `VideoConfig` pixel bounds by `(new_patch_size / old_patch_size)^2` so per-frame
+    /// post-merge video token counts remain invariant when `VisionEncoder`'s patch size changes.
+    pub fn scaled_for_patch_size(&self, new_patch_size: usize) -> Result<Self> {
+        if new_patch_size == 0 {
+            return Err(Error::Config(
+                "view-edit video patch size cannot be zero".into(),
+            ));
+        }
+        let old_side = (self.patch_size as u128)
+            .checked_mul(self.merge_size as u128)
+            .ok_or_else(|| Error::Config("video side overflow".into()))?;
+        let new_side = (new_patch_size as u128)
+            .checked_mul(self.merge_size as u128)
+            .ok_or_else(|| Error::Config("video side overflow".into()))?;
+        let num = new_side * new_side;
+        let den = (old_side * old_side).max(1);
+        let max_pixels = usize::try_from(((self.max_pixels as u128) * num / den).max(num))
+            .map_err(|_| Error::Config("scaled video max_pixels overflow".into()))?;
+        let min_pixels = usize::try_from(((self.min_pixels as u128) * num / den).max(1))
+            .map_err(|_| Error::Config("scaled video min_pixels overflow".into()))?
+            .min(max_pixels);
+        let mut out = self.clone();
+        out.patch_size = new_patch_size;
+        out.min_pixels = min_pixels;
+        out.max_pixels = max_pixels;
+        out.validate()?;
+        Ok(out)
+    }
 }
 /// One decoded RGB frame, in row-major interleaved channel order.
 pub struct RgbFrame {

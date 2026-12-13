@@ -160,6 +160,171 @@ impl HarnessProvider for R2T2TranscriptHarness {
     }
 }
 
+pub const HARNESS_CATALOG_FORMAT: &str = "omni-rsi-harness-catalog-v1";
+
+/// JSON-serializable declarative `Teacher harness` entry editable by an outer Coding Agent or
+/// Proposer without recompiling Rust. Must pass `LeakGuard` before evaluation or internalization.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct DeclarativeHarnessEntry {
+    pub harness_id: String,
+    pub kind: HarnessKind,
+    /// Target task families (`["*"]` or specific `family_id`s).
+    pub target_families: Vec<String>,
+    /// Human/proposer rationale or activation condition note.
+    #[serde(default)]
+    pub condition: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub context_prefix: String,
+    #[serde(default)]
+    pub context_suffix: String,
+    /// Optional Channel C `View edit` candidate (`patch_size`, `min_image_tokens`, `max_image_tokens`).
+    #[serde(default)]
+    pub view_override: Option<omni_lfm3::ViewEditSpec>,
+    /// Allowed deterministic context hooks (`"forma_truth"`, `"r2t2_transcript"`, `"repair_checklist"`).
+    #[serde(default)]
+    pub ops: Vec<String>,
+}
+
+impl DeclarativeHarnessEntry {
+    pub fn matches_family(&self, family_id: &str) -> bool {
+        self.target_families
+            .iter()
+            .any(|f| f == "*" || f == family_id)
+    }
+}
+
+impl HarnessProvider for DeclarativeHarnessEntry {
+    fn id(&self) -> &str {
+        &self.harness_id
+    }
+
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn build_teacher_prompt(&self, input: &HarnessInput<'_>) -> Result<PrivilegedPrompt, String> {
+        let mut segments = Vec::new();
+        if !self.context_prefix.trim().is_empty() {
+            if let Some(hint) = input.deterministic_hint.filter(|h| !h.trim().is_empty()) {
+                segments.push(format!("{}{}", self.context_prefix, hint));
+            } else {
+                segments.push(self.context_prefix.clone());
+            }
+        } else if let Some(hint) = input.deterministic_hint.filter(|h| !h.trim().is_empty()) {
+            segments.push(hint.to_string());
+        }
+        segments.push(input.student_user_text.to_string());
+        if !self.context_suffix.trim().is_empty() {
+            segments.push(self.context_suffix.clone());
+        }
+        Ok(PrivilegedPrompt {
+            harness_id: self.harness_id.clone(),
+            kind: self.kind,
+            system_prompt: self
+                .system_prompt
+                .clone()
+                .or_else(|| input.student_system.map(str::to_string)),
+            user_text: segments.join("\n"),
+            provenance_note: format!("declarative_catalog:{}", self.harness_id),
+        })
+    }
+}
+
+/// Declarative catalog of `Teacher harness` entries persisted as JSON.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct HarnessCatalog {
+    pub format: String,
+    pub version: u32,
+    pub entries: Vec<DeclarativeHarnessEntry>,
+}
+
+impl HarnessCatalog {
+    pub fn default_builtin() -> Self {
+        Self {
+            format: HARNESS_CATALOG_FORMAT.into(),
+            version: 1,
+            entries: vec![
+                DeclarativeHarnessEntry {
+                    harness_id: "forma_scene_truth_z".into(),
+                    kind: HarnessKind::DeterministicTruth,
+                    target_families: vec!["visual_spatial_reading".into()],
+                    condition: "Inject exact trusted Forma renderer SceneTruth JSON".into(),
+                    system_prompt: None,
+                    context_prefix: "Verified 3D scene geometry truth (from Forma renderer): "
+                        .into(),
+                    context_suffix: String::new(),
+                    view_override: None,
+                    ops: vec!["forma_truth".into()],
+                },
+                DeclarativeHarnessEntry {
+                    harness_id: "forma_script_repair_checklist".into(),
+                    kind: HarnessKind::DeterministicRule,
+                    target_families: vec!["visual_script_authoring".into()],
+                    condition: "Enforce Forma-Pipe Z-up coordinates, watertight primitives, and exact RGB tuples".into(),
+                    system_prompt: None,
+                    context_prefix: "Checklist before writing ```forma: use only `box`/`cyl` with `z0=0.0`, exact `at=(-1.30, 0.0, 0.0)` and `at=(1.30, 0.0, 0.0)`, exact RGB floats, and no extra prose.".into(),
+                    context_suffix: String::new(),
+                    view_override: None,
+                    ops: vec!["repair_checklist".into()],
+                },
+                DeclarativeHarnessEntry {
+                    harness_id: "external_r2t2_transcript".into(),
+                    kind: HarnessKind::ExternalAuxiliaryModel,
+                    target_families: vec![
+                        "asr_number_plus_one".into(),
+                        "asr_pause_contrast".into(),
+                    ],
+                    condition: "Upstream Confucius4-R2T2 audio transcript context".into(),
+                    system_prompt: None,
+                    context_prefix: "外部语音识别参考转写：".into(),
+                    context_suffix: String::new(),
+                    view_override: None,
+                    ops: vec!["r2t2_transcript".into()],
+                },
+            ],
+        }
+    }
+
+    pub fn load_json(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("read harness catalog {}: {e}", path.display()))?;
+        let cat: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("parse harness catalog {}: {e}", path.display()))?;
+        if cat.format != HARNESS_CATALOG_FORMAT || cat.version != 1 {
+            return Err(format!(
+                "unsupported harness catalog format `{}` v{}",
+                cat.format, cat.version
+            ));
+        }
+        Ok(cat)
+    }
+
+    pub fn save_json(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_for_family(&self, family_id: &str) -> Option<&DeclarativeHarnessEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.target_families.iter().any(|f| f == family_id))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|e| e.target_families.iter().any(|f| f == "*"))
+            })
+    }
+
+    pub fn active_view_override(&self) -> Option<&omni_lfm3::ViewEditSpec> {
+        self.entries.iter().find_map(|e| e.view_override.as_ref())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

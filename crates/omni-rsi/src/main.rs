@@ -67,6 +67,84 @@ enum Command {
         lm_rank: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Optional declarative HarnessCatalog JSON (e.g. `<state>/verified_harness_catalog.json`).
+        #[arg(long)]
+        harness_catalog: Option<PathBuf>,
+        /// Optional pre-tokenized rollout traces JSONL captured via `dual-capture`.
+        #[arg(long)]
+        teacher_traces: Option<PathBuf>,
+        /// Enable Channel C Vision `View edit` (patchifier box resample + Image/VideoConfig scaling).
+        #[arg(long)]
+        enable_view_edit: bool,
+        /// Maximum holdout text output token inflation ratio allowed under FinaleCostPolicy.
+        #[arg(long, default_value_t = 1.15)]
+        max_token_inflation: f64,
+        /// Maximum holdout TTS codec frame inflation ratio allowed under FinaleCostPolicy.
+        #[arg(long, default_value_t = 1.15)]
+        max_tts_frame_inflation: f64,
+        /// Maximum encoded vision token budget per image allowed under FinaleCostPolicy.
+        #[arg(long, default_value_t = 1024.0)]
+        max_vision_tokens: f64,
+        /// Archive stale ledger and start clean if `InputsFingerprint` changed.
+        #[arg(long)]
+        reset_on_stale: bool,
+    },
+    /// Run built-in axum/tokio `RolloutGateway` + `LocalReconciler` to capture pre-tokenized traces.
+    DualCapture {
+        #[arg(long)]
+        loop_adapter: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long)]
+        forma_bin: Option<PathBuf>,
+        /// Agent binary invoked per rollout episode against ephemeral loopback `OPENAI_BASE_URL`.
+        #[arg(long)]
+        agent_cmd: PathBuf,
+        /// Arguments forwarded to `--agent-cmd`.
+        #[arg(long = "agent-arg")]
+        agent_args: Vec<String>,
+        #[arg(long, default_value_t = 4)]
+        rollouts_per_task: usize,
+        #[arg(long, default_value_t = 8)]
+        limit_tasks: usize,
+        #[arg(long, default_value_t = 2)]
+        pool_size: usize,
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Run budget-tracked AGL-SKILL outer `Proposer` loop to evolve `verified_harness_catalog.json`.
+    DualPropose {
+        #[arg(long)]
+        loop_adapter: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long)]
+        forma_bin: Option<PathBuf>,
+        #[arg(long)]
+        harness_catalog: Option<PathBuf>,
+        /// Optional external coding agent subprocess; omit to propose in-process on `LoopLFM3`.
+        #[arg(long)]
+        agent_cmd: Option<PathBuf>,
+        #[arg(long = "agent-arg")]
+        agent_args: Vec<String>,
+        #[arg(long, default_value_t = 4)]
+        max_iters: usize,
+        #[arg(long, default_value_t = 2)]
+        patience: usize,
+        #[arg(long, default_value_t = 16)]
+        budget_calls: usize,
+        #[arg(long, default_value_t = 32768)]
+        budget_tokens: usize,
+        #[arg(long)]
+        enable_view_edit: bool,
+        #[arg(long, default_value_t = 1024.0)]
+        max_vision_tokens: f64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
     },
     /// Inspect dual-loop weakness weights, verified gaps, quarantined families, and active snapshot.
     DualStatus,
@@ -76,7 +154,7 @@ enum Command {
         #[arg(long)]
         round: Option<usize>,
     },
-    /// Export promoted dual-loop artifacts (standalone in-place DepthDecoder checkpoint + rekey-lfm3-v1).
+    /// Export promoted dual-loop artifacts (standalone checkpoint + byte_check + rekey-lfm3-v1).
     DualExport {
         #[arg(long)]
         round: Option<usize>,
@@ -127,6 +205,13 @@ fn execute() -> Result<(), String> {
             dd_rank,
             lm_rank,
             seed,
+            harness_catalog,
+            teacher_traces,
+            enable_view_edit,
+            max_token_inflation,
+            max_tts_frame_inflation,
+            max_vision_tokens,
+            reset_on_stale,
         } => {
             let model = model_directory(args.model)?;
             let mut cfg = omni_rsi::dual_loop::engine::DualLoopConfig::default_with_paths(
@@ -148,12 +233,120 @@ fn execute() -> Result<(), String> {
             cfg.dd_rank = dd_rank;
             cfg.lm_rank = lm_rank;
             cfg.seed = seed;
+            cfg.harness_catalog_path = harness_catalog;
+            cfg.teacher_traces_path = teacher_traces;
+            cfg.enable_view_edit = enable_view_edit;
+            cfg.reset_on_stale = reset_on_stale;
+            cfg.finale_cost_policy = omni_rsi::dual_loop::planner::FinaleCostPolicy {
+                max_text_token_inflation: max_token_inflation,
+                max_tts_frame_inflation,
+                max_vision_token_budget: max_vision_tokens,
+            };
             let device = model_device();
             let ledger =
                 omni_rsi::dual_loop::engine::run_dual_loop(&cfg, precision(), &device, &shutdown)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Command::DualCapture {
+            loop_adapter,
+            depth,
+            forma_bin,
+            agent_cmd,
+            agent_args,
+            rollouts_per_task,
+            limit_tasks,
+            pool_size,
+            timeout_secs,
+            output,
+            seed,
+        } => {
+            let model = model_directory(args.model)?;
+            let base = omni_rsi::dual_loop::engine::DualLoopConfig::default_with_paths(
+                model.clone(),
+                args.state.clone(),
+            );
+            let cap_cfg = omni_rsi::dual_loop::engine::DualCaptureConfig {
+                model_dir: model,
+                loop_adapter_dir: loop_adapter.or(base.loop_adapter_dir),
+                loop_depth: depth,
+                state_dir: args.state.clone(),
+                forma_bin: forma_bin.unwrap_or(base.forma_bin),
+                agent_program: agent_cmd,
+                agent_args,
+                rollouts_per_task,
+                limit_tasks,
+                pool_size,
+                timeout_secs,
+                output_path: output.unwrap_or_else(|| args.state.join("teacher_traces.jsonl")),
+                seed,
+            };
+            let device = model_device();
+            let summary = omni_rsi::dual_loop::engine::run_dual_capture(
+                &cap_cfg,
+                precision(),
+                &device,
+                &shutdown,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Command::DualPropose {
+            loop_adapter,
+            depth,
+            forma_bin,
+            harness_catalog,
+            agent_cmd,
+            agent_args,
+            max_iters,
+            patience,
+            budget_calls,
+            budget_tokens,
+            enable_view_edit,
+            max_vision_tokens,
+            seed,
+        } => {
+            let model = model_directory(args.model)?;
+            let mut dcfg = omni_rsi::dual_loop::engine::DualLoopConfig::default_with_paths(
+                model,
+                args.state.clone(),
+            );
+            if loop_adapter.is_some() {
+                dcfg.loop_adapter_dir = loop_adapter;
+            }
+            dcfg.loop_depth = depth;
+            if let Some(fb) = forma_bin {
+                dcfg.forma_bin = fb;
+            }
+            dcfg.harness_catalog_path = harness_catalog;
+            dcfg.enable_view_edit = enable_view_edit;
+            dcfg.finale_cost_policy.max_vision_token_budget = max_vision_tokens;
+            dcfg.seed = seed;
+            let prop_cfg = omni_rsi::dual_loop::engine::DualProposeConfig {
+                dual_cfg: dcfg,
+                agent_cmd,
+                agent_args,
+                max_iters,
+                patience,
+                budget_calls,
+                budget_tokens,
+            };
+            let device = model_device();
+            let report = omni_rsi::dual_loop::engine::run_dual_propose(
+                &prop_cfg,
+                precision(),
+                &device,
+                &shutdown,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
             );
             Ok(())
         }

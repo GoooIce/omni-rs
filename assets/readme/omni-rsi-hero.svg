@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="380" viewBox="0 0 1200 380"
+     role="img" aria-labelledby="rsi-hero-title rsi-hero-desc">
+  <title id="rsi-hero-title">omni-rsi · LoopLFM3 纯 Rust 无梯度自演化与分流引擎</title>
+  <desc id="rsi-hero-desc">在 Apple Silicon 本机捕获多轮工具纠错与特权上下文轨迹，经 LeakGuard、簇级 SignFlip 与 LOBO 检验后，将可内化能力通过 Cholesky 闭式编译进 DepthDecoder、36 步 ReKeyBank 与视觉 ViewEdit，硬短板自动导出至 Colab 梯度强化学习。</desc>
+
+  <rect width="1200" height="380" rx="18" fill="#0D1412"/>
+
+  <!-- ============ Left: Title & Concrete Value ============ -->
+  <g id="title-block">
+    <text x="60" y="72" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="16" letter-spacing="2.5" fill="#8BA79B">CRATES/OMNI-RSI · LOOPLFM3 · ZERO-BACKPROP</text>
+
+    <text x="58" y="152" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="74" font-weight="800" fill="#EDF5F0">omni<tspan fill="#5FCB96">-rsi</tspan></text>
+
+    <text x="60" y="198" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="22" fill="#EDF5F0" opacity="0.94">把多轮工具纠错、辅助模型与局部高清视觉</text>
+    <text x="60" y="230" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="22" fill="#EDF5F0" opacity="0.94">无梯度编译进单个 2B 模型，硬短板自动分流云端 RL</text>
+  </g>
+
+  <g id="cli-chips" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="18" fill="#C6DACF">
+    <rect x="60" y="256" width="146" height="38" rx="10" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+    <text x="133" y="281" text-anchor="middle">dual-capture</text>
+
+    <rect x="216" y="256" width="146" height="38" rx="10" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+    <text x="289" y="281" text-anchor="middle">dual-propose</text>
+
+    <rect x="372" y="256" width="112" height="38" rx="10" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+    <text x="428" y="281" text-anchor="middle">dual-run</text>
+
+    <rect x="494" y="256" width="138" height="38" rx="10" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+    <text x="563" y="281" text-anchor="middle">dual-export</text>
+  </g>
+
+  <g id="proof-metrics" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="18">
+    <text x="60" y="338" fill="#8BA79B">
+      <tspan fill="#5FCB96">0</tspan> burn-autodiff · <tspan fill="#5FCB96">0-FLOPs</tspan> Depth · <tspan fill="#5FCB96">36 步</tspan> ReKey · <tspan fill="#5FCB96">16→8</tspan> View
+    </text>
+  </g>
+
+  <!-- ============ Right: Project-Native Mechanism Split ============ -->
+  <g id="mechanism-proof">
+    <!-- Top input scaffold -->
+    <rect x="688" y="38" width="456" height="80" rx="12" fill="#16221D" stroke="#27392F" stroke-width="2"/>
+    <text x="710" y="70" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="20" font-weight="600" fill="#EDF5F0">开发期脚手架 · Teacher(M_0 + Harness)</text>
+    <text x="710" y="98" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="18" fill="#8BA79B">多轮沙箱报错修复 · R2T2 转写 · 渲染器几何真值</text>
+
+    <line x1="916" y1="118" x2="916" y2="140" stroke="#5FCB96" stroke-width="2"/>
+    <polygon points="911,138 921,138 916,147" fill="#5FCB96"/>
+
+    <!-- Middle admission gate -->
+    <rect x="688" y="148" width="456" height="44" rx="10" fill="#16221D" stroke="#5FCB96" stroke-width="2"/>
+    <text x="916" y="176" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" fill="#EDF5F0">LeakGuard · Cluster SignFlip · LOBO</text>
+
+    <!-- Bifurcation connectors with explicit cross-renderer arrowheads -->
+    <path d="M798,192 L798,214" fill="none" stroke="#5FCB96" stroke-width="2"/>
+    <polygon points="793,212 803,212 798,221" fill="#5FCB96"/>
+
+    <path d="M1034,192 L1034,214" fill="none" stroke="#E59866" stroke-width="2"/>
+    <polygon points="1029,212 1039,212 1034,221" fill="#E59866"/>
+
+    <!-- Left branch: Closed-form 3-channel internalization -->
+    <rect x="688" y="222" width="220" height="124" rx="12" fill="#16221D" stroke="#5FCB96" stroke-width="2"/>
+    <text x="708" y="250" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" font-weight="600" fill="#5FCB96">VerifiedCorpus</text>
+    <text x="708" y="278" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#EDF5F0">三通道闭式编译</text>
+    <text x="708" y="304" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" fill="#C6DACF">Depth · ReKey · View</text>
+    <text x="708" y="330" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="18" fill="#5FCB96">→ 单模型直出 M_next</text>
+
+    <!-- Right branch: Quarantined Colab RL export -->
+    <rect x="924" y="222" width="220" height="124" rx="12" fill="#16221D" stroke="#E59866" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="944" y="250" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" font-weight="600" fill="#E59866">Quarantined</text>
+    <text x="944" y="278" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#EDF5F0">硬短板隔离分流</text>
+    <text x="944" y="304" font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+          font-size="18" fill="#C6DACF">token_ids + top-K</text>
+    <text x="944" y="330" font-family="-apple-system, 'PingFang SC', 'Segoe UI', sans-serif"
+          font-size="18" fill="#E59866">→ Colab 梯度 RL</text>
+  </g>
+</svg>

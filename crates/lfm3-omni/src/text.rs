@@ -8,6 +8,10 @@ use crate::{
         LoadedReKeyBank, ReGapPairCapture, RouteKeyCapture, UnrolledStage, UnrolledStep,
         unrolled_steps,
     },
+    umolt_adapter::{
+        CrossPagedCache, LayerUMoltLoRA, LoadedUMoltAdapter, SimpleLoRA, UMoltConfig,
+        UMoltRuntimeOptions,
+    },
 };
 use burn::tensor::{
     Device, FloatDType, Tensor, TensorData,
@@ -43,12 +47,22 @@ pub(crate) fn fast_linear<const D: usize>(linear: &Linear, x: Tensor<D>) -> Tens
     linear.forward(x)
 }
 
-fn concat_linear_outputs(linears: &[&Linear]) -> Linear {
+pub(crate) fn concat_linear_outputs(linears: &[&Linear]) -> Linear {
     let rows: Vec<Tensor<2>> = linears
         .iter()
         .map(|l| l.weight().clone().transpose())
         .collect();
     Linear::from_parts(Tensor::cat(rows, 0), None)
+}
+
+fn merge_linear_with_simple_lora(base: &Linear, lora: Option<&SimpleLoRA>) -> Linear {
+    let Some(lora) = lora else {
+        return Linear::from_parts(base.weight().clone().transpose(), None);
+    };
+    let out_dtype = tensor::dtype(base.weight());
+    let w_f32 = base.weight().clone().transpose().cast(FloatDType::F32);
+    let delta = lora.merged_delta_out_in();
+    Linear::from_parts((w_f32 + delta).cast(out_dtype), None)
 }
 
 fn merge_linear_with_lora(
@@ -109,6 +123,13 @@ enum CacheStorage {
         core_passes: Vec<Vec<LayerState>>,
         coda: Vec<LayerState>,
     },
+    UMolt {
+        encoder: Vec<LayerState>,
+        decoder_local: Vec<LayerState>,
+        cross_kv: Vec<Option<CrossPagedCache>>,
+        decoder_pos: usize,
+        decoder_skipped_tokens: usize,
+    },
 }
 
 /// Request-owned incremental state. Create a separate cache for each conversation.
@@ -123,6 +144,16 @@ impl TextCache {
     }
     pub fn is_empty(&self) -> bool {
         self.length == 0
+    }
+    /// Total prefix tokens skipped in the Decoder by the `u-lfm3-v1` bounded tail window.
+    pub fn decoder_skipped_tokens(&self) -> usize {
+        match &self.storage {
+            CacheStorage::UMolt {
+                decoder_skipped_tokens,
+                ..
+            } => *decoder_skipped_tokens,
+            _ => 0,
+        }
     }
     fn clear_states(states: &mut [LayerState]) {
         for layer in states {
@@ -147,6 +178,21 @@ impl TextCache {
                     Self::clear_states(pass);
                 }
                 Self::clear_states(coda);
+            }
+            CacheStorage::UMolt {
+                encoder,
+                decoder_local,
+                cross_kv,
+                decoder_pos,
+                decoder_skipped_tokens,
+            } => {
+                Self::clear_states(encoder);
+                Self::clear_states(decoder_local);
+                for kv in cross_kv.iter_mut().flatten() {
+                    kv.clear();
+                }
+                *decoder_pos = 0;
+                *decoder_skipped_tokens = 0;
             }
         }
         self.length = 0;
@@ -562,11 +608,111 @@ impl Attention {
             )
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cross(
+        &self,
+        x: Tensor<3>,
+        state: &mut LayerState,
+        cross_kv: &mut CrossPagedCache,
+        position: usize,
+        alpha: f32,
+        cross_window: Option<usize>,
+        q_gate_override: Option<&Linear>,
+        merged_override: Option<(&Linear, &Linear)>,
+    ) -> Tensor<3> {
+        let [b, n, _] = x.dims();
+        let (heads, kv, dim) = (self.heads, self.kv_heads, self.head_dim);
+        let q_w = heads * dim;
+        let kv_w = kv * dim;
+        let output_dtype = tensor::dtype(&x);
+        let device = x.device();
+
+        let (attended, gate_raw) = if alpha >= 1.0 {
+            let (q_raw, gate_raw) = if let Some(qg) = q_gate_override {
+                let proj = fast_linear(qg, x);
+                (
+                    proj.clone().slice([0..b, 0..n, 0..q_w]),
+                    proj.slice([0..b, 0..n, q_w..q_w + heads]),
+                )
+            } else {
+                let q = fast_linear(&self.q, x.clone());
+                let g = fast_linear(&self.gate, x);
+                (q, g)
+            };
+            let q_normed = self
+                .q_norm
+                .forward(q_raw.reshape([b, n, heads, dim]), output_dtype);
+            let (cos2, sin2) = self.rope_slice(position, n, &device);
+            let q = self.apply_rope_bnhd(q_normed, &cos2, &sin2, output_dtype);
+            let att = cross_kv.attend_pure(q, position, cross_window);
+            (att, gate_raw)
+        } else {
+            let (k_cross_all, v_cross_all) = cross_kv
+                .dense_snapshot()
+                .expect("u-lfm3 dense cross_kv must be populated for soft blend");
+            let proj = if let Some((qkv_m, _)) = merged_override {
+                fast_linear(qkv_m, x)
+            } else {
+                fast_linear(&self.qkv_gate, x)
+            };
+            let q_raw = proj.clone().slice([0..b, 0..n, 0..q_w]);
+            let k_raw = proj.clone().slice([0..b, 0..n, q_w..q_w + kv_w]);
+            let v_raw = proj.clone().slice([0..b, 0..n, q_w + kv_w..q_w + 2 * kv_w]);
+            let gate_raw = proj.slice([0..b, 0..n, q_w + 2 * kv_w..q_w + 2 * kv_w + heads]);
+
+            let q_normed = self
+                .q_norm
+                .forward(q_raw.reshape([b, n, heads, dim]), output_dtype);
+            let k_normed = self
+                .k_norm
+                .forward(k_raw.reshape([b, n, kv, dim]), output_dtype);
+            let v_self = v_raw.reshape([b, n, kv, dim]).swap_dims(1, 2);
+            let (cos2, sin2) = self.rope_slice(position, n, &device);
+            let q = self.apply_rope_bnhd(q_normed, &cos2, &sin2, output_dtype);
+            let k_self = self.apply_rope_bnhd(k_normed, &cos2, &sin2, output_dtype);
+
+            let LayerState::WindowedAttention(self_kv) = state else {
+                unreachable!("u-lfm3 soft-blend cross layer uses WindowedAttention state");
+            };
+            let prev = self_kv.len();
+            let (k_self_all, v_self_all) = self_kv.append(k_self, v_self, prev);
+            let total_k = k_self_all.dims()[2];
+            let k_c = k_cross_all.clone().slice([0..b, 0..kv, 0..total_k, 0..dim]);
+            let v_c = v_cross_all.clone().slice([0..b, 0..kv, 0..total_k, 0..dim]);
+            let k_blend = (k_self_all.cast(FloatDType::F32) * (1.0 - alpha)
+                + k_c.cast(FloatDType::F32) * alpha)
+                .cast(output_dtype);
+            let v_blend = (v_self_all.cast(FloatDType::F32) * (1.0 - alpha)
+                + v_c.cast(FloatDType::F32) * alpha)
+                .cast(output_dtype);
+            let att = tensor::attention(
+                q,
+                k_blend,
+                v_blend,
+                AttentionOptions {
+                    causal: true,
+                    offset: position,
+                    window: cross_window,
+                    ..Default::default()
+                },
+            );
+            (att, gate_raw)
+        };
+
+        let gated = attended.swap_dims(1, 2) * sigmoid(gate_raw).reshape([b, n, heads, 1]);
+        let gated_flat = gated.reshape([b, n, q_w]);
+        if let Some((_, out_m)) = merged_override {
+            fast_linear(out_m, gated_flat)
+        } else {
+            fast_linear(&self.out, gated_flat)
+        }
+    }
 }
 
 struct MergedLayerLinears {
     op_in: Linear,
     op_out: Linear,
+    cross_q_gate: Option<Linear>,
     w1_w3: Linear,
     w2: Linear,
 }
@@ -921,9 +1067,165 @@ impl Layer {
         MergedLayerLinears {
             op_in,
             op_out,
+            cross_q_gate: None,
             w1_w3,
             w2,
         }
+    }
+    fn build_merged_umolt_linears(
+        &self,
+        lora: &LayerUMoltLoRA,
+        is_cross_layer: bool,
+    ) -> MergedLayerLinears {
+        let (op_in, op_out, cross_q_gate) = match &self.operator {
+            Operator::Conv(conv) => (
+                merge_linear_with_simple_lora(&conv.input, lora.conv_in.as_ref()),
+                merge_linear_with_simple_lora(&conv.output, lora.conv_out.as_ref()),
+                None,
+            ),
+            Operator::Attention(attn) => {
+                let q_m = merge_linear_with_simple_lora(&attn.q, lora.q_proj.as_ref());
+                let k_m = Linear::from_parts(attn.k.weight().clone().transpose(), None);
+                let v_m = Linear::from_parts(attn.v.weight().clone().transpose(), None);
+                let cross_qg = is_cross_layer.then(|| concat_linear_outputs(&[&q_m, &attn.gate]));
+                (
+                    concat_linear_outputs(&[&q_m, &k_m, &v_m, &attn.gate]),
+                    merge_linear_with_simple_lora(&attn.out, lora.o_proj.as_ref()),
+                    cross_qg,
+                )
+            }
+        };
+        let w1_m = merge_linear_with_simple_lora(&self.w1, lora.w1.as_ref());
+        let w3_m = merge_linear_with_simple_lora(&self.w3, lora.w3.as_ref());
+        let w1_w3 = concat_linear_outputs(&[&w1_m, &w3_m]);
+        let w2 = merge_linear_with_simple_lora(&self.w2, lora.w2.as_ref());
+        MergedLayerLinears {
+            op_in,
+            op_out,
+            cross_q_gate,
+            w1_w3,
+            w2,
+        }
+    }
+    fn base_cross_q_gate(&self) -> Option<Linear> {
+        match &self.operator {
+            Operator::Attention(attn) => Some(concat_linear_outputs(&[&attn.q, &attn.gate])),
+            Operator::Conv(_) => None,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn forward_umolt_decoder(
+        &self,
+        x: Tensor<3>,
+        state: &mut LayerState,
+        cross_kv: Option<&mut CrossPagedCache>,
+        position: usize,
+        alpha: f32,
+        cross_window: Option<usize>,
+        q_gate_override: Option<&Linear>,
+        merged: Option<&MergedLayerLinears>,
+        rekey: Option<(&LoadedReKeyBank, usize)>,
+        capture_mlpin: Option<&mut MlpInCapture>,
+    ) -> Tensor<3> {
+        let dtype = tensor::dtype(&x);
+        let normalized = self.operator_norm.forward(x.clone(), dtype);
+        let op_override = merged.map(|m| (&m.op_in, &m.op_out));
+        let y = match (&self.operator, cross_kv) {
+            (Operator::Attention(attn), Some(ckv)) if alpha > 0.0 => attn.forward_cross(
+                normalized,
+                state,
+                ckv,
+                position,
+                alpha,
+                cross_window,
+                q_gate_override,
+                op_override,
+            ),
+            (Operator::Conv(conv), _) => {
+                let LayerState::Conv(cs) = state else {
+                    unreachable!("conv layer state");
+                };
+                conv.forward_with_lora(normalized, cs, None, None, op_override)
+            }
+            (Operator::Attention(attn), _) => {
+                attn.forward_with_lora(normalized, state, position, true, None, None, op_override)
+            }
+        };
+        let y = self
+            .post_operator_norm
+            .as_ref()
+            .map_or(y.clone(), |norm| norm.forward(y, dtype));
+        let x = x + y;
+        let normalized = self.ffn_norm.forward(x.clone(), dtype);
+        if let Some(cap) = capture_mlpin {
+            let [_, seq_len, h] = normalized.dims();
+            if cap.start < seq_len {
+                cap.tensor = Some(
+                    normalized
+                        .clone()
+                        .slice([0..1, cap.start..seq_len, 0..h])
+                        .cast(FloatDType::F32),
+                );
+            }
+        }
+        let rekey_mlpin = rekey.map(|_| normalized.clone());
+        let y = if let Some(m) = merged {
+            let gate_up = fast_linear(&m.w1_w3, normalized);
+            let act = {
+                #[cfg(any(feature = "wgpu", feature = "metal"))]
+                {
+                    crate::metal_ops::try_swiglu_split_f16(&gate_up).unwrap_or_else(|| {
+                        let [b, n, two_m] = gate_up.dims();
+                        let half = two_m / 2;
+                        silu(gate_up.clone().slice([0..b, 0..n, 0..half]))
+                            * gate_up.slice([0..b, 0..n, half..two_m])
+                    })
+                }
+                #[cfg(not(any(feature = "wgpu", feature = "metal")))]
+                {
+                    let [b, n, two_m] = gate_up.dims();
+                    let half = two_m / 2;
+                    silu(gate_up.clone().slice([0..b, 0..n, 0..half]))
+                        * gate_up.slice([0..b, 0..n, half..two_m])
+                }
+            };
+            fast_linear(&m.w2, act)
+        } else if let Some(w13) = &self.fused_w1_w3 {
+            let gate_up = fast_linear(w13, normalized);
+            let act = {
+                #[cfg(any(feature = "wgpu", feature = "metal"))]
+                {
+                    crate::metal_ops::try_swiglu_split_f16(&gate_up).unwrap_or_else(|| {
+                        let [b, n, two_m] = gate_up.dims();
+                        let half = two_m / 2;
+                        silu(gate_up.clone().slice([0..b, 0..n, 0..half]))
+                            * gate_up.slice([0..b, 0..n, half..two_m])
+                    })
+                }
+                #[cfg(not(any(feature = "wgpu", feature = "metal")))]
+                {
+                    let [b, n, two_m] = gate_up.dims();
+                    let half = two_m / 2;
+                    silu(gate_up.clone().slice([0..b, 0..n, 0..half]))
+                        * gate_up.slice([0..b, 0..n, half..two_m])
+                }
+            };
+            fast_linear(&self.w2, act)
+        } else {
+            let gate = silu(fast_linear(&self.w1, normalized.clone()));
+            let up = fast_linear(&self.w3, normalized);
+            fast_linear(&self.w2, gate * up)
+        };
+        let y = self
+            .post_ffn_norm
+            .as_ref()
+            .map_or(y.clone(), |norm| norm.forward(y, dtype));
+        let y = if let Some((bank, step_idx)) = rekey {
+            bank.apply_step(step_idx, rekey_mlpin.expect("mlpin saved for rekey"), y)
+        } else {
+            y
+        };
+        x + y
     }
     pub(crate) fn new_state(&self) -> LayerState {
         match &self.operator {
@@ -1079,12 +1381,17 @@ impl Layer {
 pub struct TextModel {
     id: u64,
     config: TextConfig,
+    precision: Precision,
     embeddings: Embedding,
     layers: Vec<Layer>,
     final_norm: RmsNorm,
     loop_adapter: Option<LoadedLoopAdapter>,
     merged_core_passes: Vec<Vec<MergedLayerLinears>>,
     merged_coda: Vec<Option<MergedLayerLinears>>,
+    umolt_adapter: Option<LoadedUMoltAdapter>,
+    merged_umolt_enc_prompt: Vec<Option<MergedLayerLinears>>,
+    merged_umolt_dec: Vec<Option<MergedLayerLinears>>,
+    base_cross_q_gate: Vec<Option<Linear>>,
     rekey_bank: Option<LoadedReKeyBank>,
     device: Device,
 }
@@ -1103,6 +1410,16 @@ impl TextModel {
                 device,
             )?;
             model.install_loop_adapter(embedded)?;
+        } else if directory.join("umolt_config.json").is_file() {
+            let embedded = LoadedUMoltAdapter::load_embedded(
+                directory,
+                &weights,
+                &config.text_config,
+                precision,
+                None,
+                device,
+            )?;
+            model.install_umolt_adapter(embedded)?;
         }
         Ok(model)
     }
@@ -1140,12 +1457,17 @@ impl TextModel {
         Ok(Self {
             id: NEXT_MODEL.fetch_add(1, Ordering::Relaxed),
             config: c,
+            precision,
             embeddings,
             layers,
             final_norm,
             loop_adapter: None,
             merged_core_passes: Vec::new(),
             merged_coda: Vec::new(),
+            umolt_adapter: None,
+            merged_umolt_enc_prompt: Vec::new(),
+            merged_umolt_dec: Vec::new(),
+            base_cross_q_gate: Vec::new(),
             rekey_bank: None,
             device: device.clone(),
         })
@@ -1164,6 +1486,32 @@ impl TextModel {
                 prelude,
                 core_passes,
                 coda,
+            }
+        } else if let Some(adapter) = &self.umolt_adapter {
+            let split = adapter.config.split_layer;
+            let encoder = self.layers[..split].iter().map(Layer::new_state).collect();
+            let decoder_local = self.layers[split..]
+                .iter()
+                .enumerate()
+                .map(|(d_idx, layer)| {
+                    if adapter.cross_overlays[d_idx].is_some() {
+                        LayerState::WindowedAttention(KvCache::default())
+                    } else {
+                        layer.new_state()
+                    }
+                })
+                .collect();
+            let cross_kv = adapter
+                .cross_overlays
+                .iter()
+                .map(|ov| ov.as_ref().map(|_| CrossPagedCache::default()))
+                .collect();
+            CacheStorage::UMolt {
+                encoder,
+                decoder_local,
+                cross_kv,
+                decoder_pos: 0,
+                decoder_skipped_tokens: 0,
             }
         } else {
             CacheStorage::Linear(self.layers.iter().map(Layer::new_state).collect())
@@ -1241,9 +1589,10 @@ impl TextModel {
     }
     /// Attach an already-validated `LoadedLoopAdapter` and invalidate prior caches.
     pub fn install_loop_adapter(&mut self, adapter: LoadedLoopAdapter) -> Result<()> {
-        if self.has_any_conv_lora() {
+        if self.has_any_conv_lora() || self.umolt_adapter.is_some() {
             return Err(Error::Config(
-                "cannot install loop adapter while a speech ConvLoRA is active".into(),
+                "cannot install loop adapter while a speech ConvLoRA or u-lfm3 adapter is active"
+                    .into(),
             ));
         }
         adapter.config.validate(&self.config)?;
@@ -1308,7 +1657,8 @@ impl TextModel {
         }
     }
     /// Load and attach a validated `rekey-lfm3-v1` residual key bank directory.
-    /// Composes with `loop-lfm3-v1`; mutually exclusive with speech `ConvLoRA`.
+    /// Composes with `loop-lfm3-v1` and `u-lfm3-v1` (`loop_depth = 1`, e.g. 12-step Decoder `L12..23`);
+    /// mutually exclusive with legacy speech `ConvLoRA`.
     pub fn install_rekey_bank_from_dir(&mut self, directory: &Path) -> Result<()> {
         if self.has_any_conv_lora() {
             return Err(Error::Config(
@@ -1358,6 +1708,115 @@ impl TextModel {
         if self.rekey_bank.take().is_some() {
             self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn rebuild_merged_umolt_weights(&mut self) {
+        self.merged_umolt_enc_prompt.clear();
+        self.merged_umolt_dec.clear();
+        self.base_cross_q_gate.clear();
+        let Some(adapter) = &self.umolt_adapter else {
+            return;
+        };
+        let split = adapter.config.split_layer;
+        self.merged_umolt_enc_prompt = self.layers[..split]
+            .iter()
+            .enumerate()
+            .map(|(l, layer)| {
+                adapter.encoder_ffn_loras[l]
+                    .as_ref()
+                    .map(|lora| layer.build_merged_umolt_linears(lora, false))
+            })
+            .collect();
+        self.merged_umolt_dec = self.layers[split..]
+            .iter()
+            .enumerate()
+            .map(|(d_idx, layer)| {
+                let is_cross = adapter.cross_overlays[d_idx].is_some();
+                adapter.decoder_loras[d_idx]
+                    .as_ref()
+                    .map(|lora| layer.build_merged_umolt_linears(lora, is_cross))
+            })
+            .collect();
+        self.base_cross_q_gate = self.layers[split..]
+            .iter()
+            .enumerate()
+            .map(|(d_idx, layer)| {
+                adapter.cross_overlays[d_idx]
+                    .as_ref()
+                    .and_then(|_| layer.base_cross_q_gate())
+            })
+            .collect();
+    }
+
+    /// Load and attach a validated `u-lfm3-v1` adapter directory (12/12 Cross-Global + 802-tok tail skip).
+    /// Composes with `rekey-lfm3-v1` (`loop_depth = 1`); mutually exclusive with `ConvLoRA` and `loop-lfm3-v1`.
+    pub fn install_umolt_adapter_from_dir(
+        &mut self,
+        directory: &Path,
+        runtime_override: Option<UMoltRuntimeOptions>,
+    ) -> Result<()> {
+        if self.has_any_conv_lora() || self.loop_adapter.is_some() {
+            return Err(Error::Config(
+                "cannot install u-lfm3 adapter while ConvLoRA or loop_adapter is active".into(),
+            ));
+        }
+        let adapter = LoadedUMoltAdapter::load(
+            directory,
+            &self.config,
+            self.precision,
+            runtime_override,
+            &self.device,
+        )?;
+        self.install_umolt_adapter(adapter)
+    }
+
+    /// Attach an already-validated `LoadedUMoltAdapter` and invalidate prior caches.
+    pub fn install_umolt_adapter(&mut self, adapter: LoadedUMoltAdapter) -> Result<()> {
+        if self.has_any_conv_lora() || self.loop_adapter.is_some() {
+            return Err(Error::Config(
+                "cannot install u-lfm3 adapter while ConvLoRA or loop_adapter is active".into(),
+            ));
+        }
+        adapter.config.validate(&self.config)?;
+        adapter.runtime.validate()?;
+        if let Some(bank) = &self.rekey_bank {
+            bank.config.validate(&self.config, None, 1)?;
+        }
+        self.umolt_adapter = Some(adapter);
+        self.rebuild_merged_umolt_weights();
+        self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Update `u-lfm3-v1` inference controls and invalidate prior caches.
+    pub fn set_umolt_runtime(&mut self, runtime: UMoltRuntimeOptions) -> Result<()> {
+        runtime.validate()?;
+        let adapter = self
+            .umolt_adapter
+            .as_mut()
+            .ok_or_else(|| Error::Config("no u-lfm3 adapter is installed".into()))?;
+        adapter.runtime = runtime;
+        self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Remove any active `u-lfm3-v1` adapter, restoring the stock 24-layer path and invalidating caches.
+    pub fn clear_umolt_adapter(&mut self) {
+        if self.umolt_adapter.take().is_some() {
+            self.merged_umolt_enc_prompt.clear();
+            self.merged_umolt_dec.clear();
+            self.base_cross_q_gate.clear();
+            self.rekey_bank = None;
+            self.id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn umolt_adapter_config(&self) -> Option<&UMoltConfig> {
+        self.umolt_adapter.as_ref().map(|a| &a.config)
+    }
+
+    pub fn umolt_runtime(&self) -> Option<UMoltRuntimeOptions> {
+        self.umolt_adapter.as_ref().map(|a| a.runtime)
     }
     pub fn rekey_bank(&self) -> Option<&LoadedReKeyBank> {
         self.rekey_bank.as_ref()
@@ -1409,9 +1868,10 @@ impl TextModel {
         left: Tensor<2>,
         right: Tensor<2>,
     ) -> Result<()> {
-        if self.loop_adapter.is_some() || self.rekey_bank.is_some() {
+        if self.loop_adapter.is_some() || self.rekey_bank.is_some() || self.umolt_adapter.is_some()
+        {
             return Err(Error::Config(
-                "cannot install speech ConvLoRA while a loop adapter or rekey bank is active"
+                "cannot install speech ConvLoRA while a loop adapter, rekey bank, or u-lfm3 adapter is active"
                     .into(),
             ));
         }
@@ -1513,7 +1973,19 @@ impl TextModel {
         let hidden = hidden.slice([0..1, length - 1..length - 1 + targets.len(), 0..width]);
         Ok(self.logits(hidden))
     }
-    pub fn forward_embeddings(&self, mut x: Tensor<3>, cache: &mut TextCache) -> Result<Tensor<3>> {
+    pub fn forward_embeddings(&self, x: Tensor<3>, cache: &mut TextCache) -> Result<Tensor<3>> {
+        self.forward_embeddings_tail(x, cache, false)
+    }
+    /// Run text embeddings through the backbone. When `tail_only` is true and a `u-lfm3-v1`
+    /// adapter is active at `cross_alpha == 1.0` with `use_tail_skip == true`, Decoder layers
+    /// skip prefix tokens earlier than `total_len - 1 - tail_receptive_field` and return `[1, 1, H]`
+    /// for the final token (bit-exact with full decoding for that position and all subsequent decode steps).
+    pub fn forward_embeddings_tail(
+        &self,
+        mut x: Tensor<3>,
+        cache: &mut TextCache,
+        tail_only: bool,
+    ) -> Result<Tensor<3>> {
         let [batch, n, width] = x.dims();
         if cache.model_id != self.id {
             return Err(Error::Inference(
@@ -1529,6 +2001,137 @@ impl TextModel {
             .saturating_sub(cache.length)
         {
             return Err(Error::Inference("LFM3 context limit exceeded".into()));
+        }
+        if let Some(adapter) = &self.umolt_adapter {
+            let CacheStorage::UMolt {
+                encoder,
+                decoder_local,
+                cross_kv,
+                decoder_pos,
+                decoder_skipped_tokens,
+            } = &mut cache.storage
+            else {
+                return Err(Error::Inference(
+                    "text cache layout does not match u-lfm3 adapter".into(),
+                ));
+            };
+            let split = adapter.config.split_layer;
+            let pos = cache.length;
+            let total_len = pos + n;
+            let alpha = adapter.effective_alpha();
+            let use_dec_lora = adapter.runtime.use_decoder_lora;
+            let is_prefill = (pos == 0) || (n > 1);
+            let use_enc_lora = match adapter.runtime.use_encoder_lora {
+                Some(v) => v,
+                None => {
+                    (adapter.config.always_encoder_lora
+                        || (adapter.config.prompt_encoder_lora && is_prefill))
+                        && use_dec_lora
+                        && alpha > 0.0
+                }
+            };
+
+            // 1. Single-pass Encoder (`L0..split-1`) + optional ReKeyBank (no-op for 12-step Decoder-only banks)
+            let rk = self.rekey_bank.as_ref();
+            for (l, (layer, state)) in self.layers[..split]
+                .iter()
+                .zip(encoder.iter_mut())
+                .enumerate()
+            {
+                let merged = if use_enc_lora {
+                    self.merged_umolt_enc_prompt.get(l).and_then(|m| m.as_ref())
+                } else {
+                    None
+                };
+                let step_rk = rk.map(|b| (b, l));
+                x = layer
+                    .forward_with_adapters(x, state, pos, true, None, None, merged, step_rk, None);
+            }
+            let z_new = x;
+            let dtype = tensor::dtype(&z_new);
+            let device = z_new.device();
+
+            // 2. Project & cache Cross-KV (`L14/L18/L22` + optional Cross-SWA) over all `n` new tokens
+            if alpha > 0.0 {
+                for (d_idx, overlay_opt) in adapter.cross_overlays.iter().enumerate() {
+                    let Some(overlay) = overlay_opt else {
+                        continue;
+                    };
+                    let Operator::Attention(attn) = &self.layers[split + d_idx].operator else {
+                        unreachable!("u-lfm3 cross overlay must target attention layer");
+                    };
+                    let (k_normed, v_new) = overlay.project_kv_prenorm(z_new.clone());
+                    let (cos2, sin2) = attn.rope_slice(pos, n, &device);
+                    let k_new = attn.apply_rope_bnhd(k_normed, &cos2, &sin2, dtype);
+                    let kv_slot = cross_kv[d_idx]
+                        .as_mut()
+                        .expect("u-lfm3 cross_kv slot initialized");
+                    let paged_ok = alpha >= 1.0 && overlay.window.is_none();
+                    kv_slot.write_kv(k_new, v_new, pos, paged_ok);
+                }
+            }
+
+            // 3. Exact 802-token Decoder tail-window skip when `tail_only && use_tail_skip && alpha >= 1.0`
+            let can_skip = tail_only && adapter.runtime.use_tail_skip && alpha >= 1.0 && n > 1;
+            let (mut dec_in, dec_start, skipped_now) = if can_skip {
+                let t_start = total_len - 1;
+                let needed_start = t_start.saturating_sub(adapter.tail_receptive_field);
+                if *decoder_pos < needed_start && needed_start > pos {
+                    let skip = needed_start - *decoder_pos;
+                    TextCache::clear_states(decoder_local);
+                    *decoder_skipped_tokens += skip;
+                    *decoder_pos = needed_start;
+                    let rel = needed_start - pos;
+                    (z_new.slice([0..1, rel..n, 0..width]), needed_start, true)
+                } else {
+                    (z_new, pos, false)
+                }
+            } else {
+                (z_new, pos, false)
+            };
+
+            // 4. Decoder (`Lsplit..L-1`) with pre-merged Decoder LoRA, Cross-Global KV, and optional ReKeyBank
+            for (d_idx, (layer, state)) in self.layers[split..]
+                .iter()
+                .zip(decoder_local.iter_mut())
+                .enumerate()
+            {
+                let merged = if use_dec_lora {
+                    self.merged_umolt_dec.get(d_idx).and_then(|m| m.as_ref())
+                } else {
+                    None
+                };
+                let q_gate_ov = merged
+                    .and_then(|m| m.cross_q_gate.as_ref())
+                    .or_else(|| self.base_cross_q_gate.get(d_idx).and_then(|q| q.as_ref()));
+                let cross_win = adapter.cross_overlays[d_idx]
+                    .as_ref()
+                    .and_then(|ov| ov.window);
+                let step_rk = rk.map(|b| (b, split + d_idx));
+                dec_in = layer.forward_umolt_decoder(
+                    dec_in,
+                    state,
+                    cross_kv[d_idx].as_mut(),
+                    dec_start,
+                    alpha,
+                    cross_win,
+                    q_gate_ov,
+                    merged,
+                    step_rk,
+                    None,
+                );
+            }
+            *decoder_pos = total_len;
+            cache.length = total_len;
+
+            let out = if skipped_now {
+                let dec_n = dec_in.dims()[1];
+                dec_in.slice([0..1, dec_n - 1..dec_n, 0..width])
+            } else {
+                dec_in
+            };
+            let out_dtype = tensor::dtype(&out);
+            return Ok(self.final_norm.forward(out, out_dtype));
         }
         if let Some(adapter) = &self.loop_adapter {
             let CacheStorage::Looped {
@@ -1845,11 +2448,46 @@ impl TextModel {
         )
     }
 
-    /// Exact telescopic paired Student/Teacher ReGap capture on the unrolled `LoopLFM3` graph.
+    fn precompute_umolt_cross_kv(
+        &self,
+        adapter: &LoadedUMoltAdapter,
+        z_enc: &Tensor<3>,
+        alpha: f32,
+    ) -> Vec<Option<CrossPagedCache>> {
+        let split = adapter.config.split_layer;
+        let [_, n, _] = z_enc.dims();
+        let dtype = tensor::dtype(z_enc);
+        let device = z_enc.device();
+        adapter
+            .cross_overlays
+            .iter()
+            .enumerate()
+            .map(|(d_idx, overlay_opt)| {
+                let overlay = overlay_opt.as_ref()?;
+                let mut slot = CrossPagedCache::default();
+                if alpha > 0.0 {
+                    let Operator::Attention(attn) = &self.layers[split + d_idx].operator else {
+                        unreachable!("u-lfm3 cross overlay must target attention layer");
+                    };
+                    let (k_normed, v_new) = overlay.project_kv_prenorm(z_enc.clone());
+                    let (cos2, sin2) = attn.rope_slice(0, n, &device);
+                    let k_new = attn.apply_rope_bnhd(k_normed, &cos2, &sin2, dtype);
+                    slot.write_kv(k_new, v_new, 0, false);
+                }
+                Some(slot)
+            })
+            .collect()
+    }
+
+    /// Exact telescopic paired Student/Teacher ReGap capture on `LoopLFM3`, `U-LFM3-Omni`,
+    /// or the linear 24-layer backbone.
     ///
     /// Uses `use_rekey = false` on the Teacher stream (frozen base `M_0`), and evaluates the
     /// hybrid stream `concat(h_s[:, :cut_s], h_t[:, cut_t:])` at every step so the captured
     /// residual gaps `g_res = h_t[:, cut_t:] - h_hyb_out[:, cut_s:]` telescope across layers.
+    /// For `u-lfm3-v1`, when all `target_steps` lie in Decoder `Lsplit..L-1`, `Lsplit` enters
+    /// on Student `z_s` so `g_res[Lsplit]` absorbs the Encoder shift `z_t - z_s` and preserves
+    /// exactness with Encoder `L0..Lsplit-1` untouched.
     pub fn capture_regap_pair(
         &self,
         student_embeds: Tensor<3>,
@@ -1900,8 +2538,278 @@ impl TextModel {
             }
         };
 
-        let steps = self.unrolled_steps();
         let target_set: HashSet<usize> = target_steps.iter().copied().collect();
+
+        if let Some(adapter) = &self.umolt_adapter {
+            let split = adapter.config.split_layer;
+            let alpha = adapter.effective_alpha();
+            let use_dec_lora = adapter.runtime.use_decoder_lora;
+            let use_enc_lora = match adapter.runtime.use_encoder_lora {
+                Some(v) => v,
+                None => {
+                    (adapter.config.always_encoder_lora || adapter.config.prompt_encoder_lora)
+                        && use_dec_lora
+                        && alpha > 0.0
+                }
+            };
+            let decoder_only = !target_steps.is_empty() && target_steps.iter().all(|&s| s >= split);
+
+            let mut h_s = student_embeds.clone();
+            let mut h_t = teacher_embeds;
+            let mut h_sum_res = check_exactness.then_some(student_embeds);
+            let mut captured_steps: Vec<usize> = Vec::new();
+            let mut mlpin_tensors: Vec<Tensor<3>> = Vec::new();
+            let mut gap_tensors: Vec<Tensor<3>> = Vec::new();
+
+            let (mut kv_s, mut kv_t, mut kv_hyb, mut kv_sum) = if decoder_only {
+                // Run unedited Encoder `L0..split-1` once for Student and Teacher.
+                for (l, layer) in self.layers[..split].iter().enumerate() {
+                    let merged = if use_enc_lora {
+                        self.merged_umolt_enc_prompt.get(l).and_then(|m| m.as_ref())
+                    } else {
+                        None
+                    };
+                    let mut st_s = layer.new_state();
+                    h_s = layer.forward_with_adapters(
+                        h_s, &mut st_s, 0, true, None, None, merged, None, None,
+                    );
+                    let mut st_t = layer.new_state();
+                    h_t = layer.forward_with_adapters(
+                        h_t, &mut st_t, 0, true, None, None, merged, None, None,
+                    );
+                }
+                if check_exactness {
+                    h_sum_res = Some(h_s.clone());
+                }
+                let kv_s = self.precompute_umolt_cross_kv(adapter, &h_s, alpha);
+                let kv_t = self.precompute_umolt_cross_kv(adapter, &h_t, alpha);
+                (kv_s, kv_t, None, None)
+            } else {
+                // Telescopic Encoder `L0..split-1`.
+                for (l, layer) in self.layers[..split].iter().enumerate() {
+                    let merged = if use_enc_lora {
+                        self.merged_umolt_enc_prompt.get(l).and_then(|m| m.as_ref())
+                    } else {
+                        None
+                    };
+                    let h_hyb_in = hybridize(&h_s, &h_t);
+                    let mut cap = MlpInCapture {
+                        start: cut_s,
+                        tensor: None,
+                    };
+                    let capture_this = target_set.contains(&l);
+                    let mut st_h = layer.new_state();
+                    let h_hyb_out = layer.forward_with_adapters(
+                        h_hyb_in,
+                        &mut st_h,
+                        0,
+                        true,
+                        None,
+                        None,
+                        merged,
+                        None,
+                        capture_this.then_some(&mut cap),
+                    );
+                    let mut st_s = layer.new_state();
+                    h_s = layer.forward_with_adapters(
+                        h_s, &mut st_s, 0, true, None, None, merged, None, None,
+                    );
+                    let mut st_t = layer.new_state();
+                    h_t = layer.forward_with_adapters(
+                        h_t, &mut st_t, 0, true, None, None, merged, None, None,
+                    );
+                    let g_res = h_t
+                        .clone()
+                        .slice([0..1, cut_t..t_t, 0..h])
+                        .cast(FloatDType::F32)
+                        - h_hyb_out
+                            .slice([0..1, cut_s..t_s, 0..h])
+                            .cast(FloatDType::F32);
+                    if capture_this && let Some(u_t) = cap.tensor.take() {
+                        captured_steps.push(l);
+                        mlpin_tensors.push(u_t);
+                        gap_tensors.push(g_res.clone());
+                    }
+                    if let Some(hr_in) = h_sum_res.take() {
+                        let mut st_r = layer.new_state();
+                        let hr_step = layer.forward_with_adapters(
+                            hr_in, &mut st_r, 0, true, None, None, merged, None, None,
+                        );
+                        let hr_dtype = hr_step.dtype();
+                        let patched = (hr_step
+                            .clone()
+                            .slice([0..1, cut_s..t_s, 0..h])
+                            .cast(FloatDType::F32)
+                            + g_res)
+                            .cast(hr_dtype);
+                        h_sum_res = Some(if cut_s == 0 {
+                            patched
+                        } else {
+                            Tensor::cat(vec![hr_step.slice([0..1, 0..cut_s, 0..h]), patched], 1)
+                        });
+                    }
+                }
+                let z_hyb = hybridize(&h_s, &h_t);
+                let kv_s = self.precompute_umolt_cross_kv(adapter, &h_s, alpha);
+                let kv_t = self.precompute_umolt_cross_kv(adapter, &h_t, alpha);
+                let kv_hyb = self.precompute_umolt_cross_kv(adapter, &z_hyb, alpha);
+                let kv_sum = h_sum_res
+                    .as_ref()
+                    .map(|hr| self.precompute_umolt_cross_kv(adapter, hr, alpha));
+                (kv_s, kv_t, Some(kv_hyb), kv_sum)
+            };
+
+            // Telescopic Decoder `Lsplit..L-1`.
+            for (d_idx, layer) in self.layers[split..].iter().enumerate() {
+                let l = split + d_idx;
+                let merged = if use_dec_lora {
+                    self.merged_umolt_dec.get(d_idx).and_then(|m| m.as_ref())
+                } else {
+                    None
+                };
+                let q_gate_ov = merged
+                    .and_then(|m| m.cross_q_gate.as_ref())
+                    .or_else(|| self.base_cross_q_gate.get(d_idx).and_then(|q| q.as_ref()));
+                let cross_win = adapter.cross_overlays[d_idx]
+                    .as_ref()
+                    .and_then(|ov| ov.window);
+
+                let h_hyb_in = if decoder_only && d_idx == 0 {
+                    h_s.clone()
+                } else {
+                    hybridize(&h_s, &h_t)
+                };
+                let mut cap = MlpInCapture {
+                    start: cut_s,
+                    tensor: None,
+                };
+                let capture_this = target_set.contains(&l);
+                let mut st_h = layer.new_state();
+                let hyb_kv = match kv_hyb.as_mut() {
+                    Some(kvh) => kvh[d_idx].as_mut(),
+                    None => kv_s[d_idx].as_mut(),
+                };
+                let h_hyb_out = layer.forward_umolt_decoder(
+                    h_hyb_in,
+                    &mut st_h,
+                    hyb_kv,
+                    0,
+                    alpha,
+                    cross_win,
+                    q_gate_ov,
+                    merged,
+                    None,
+                    capture_this.then_some(&mut cap),
+                );
+                if decoder_only && d_idx == 0 {
+                    h_s = h_hyb_out.clone();
+                } else {
+                    let mut st_s = layer.new_state();
+                    h_s = layer.forward_umolt_decoder(
+                        h_s,
+                        &mut st_s,
+                        kv_s[d_idx].as_mut(),
+                        0,
+                        alpha,
+                        cross_win,
+                        q_gate_ov,
+                        merged,
+                        None,
+                        None,
+                    );
+                }
+                let mut st_t = layer.new_state();
+                h_t = layer.forward_umolt_decoder(
+                    h_t,
+                    &mut st_t,
+                    kv_t[d_idx].as_mut(),
+                    0,
+                    alpha,
+                    cross_win,
+                    q_gate_ov,
+                    merged,
+                    None,
+                    None,
+                );
+                let g_res = h_t
+                    .clone()
+                    .slice([0..1, cut_t..t_t, 0..h])
+                    .cast(FloatDType::F32)
+                    - h_hyb_out
+                        .slice([0..1, cut_s..t_s, 0..h])
+                        .cast(FloatDType::F32);
+                if capture_this && let Some(u_t) = cap.tensor.take() {
+                    captured_steps.push(l);
+                    mlpin_tensors.push(u_t);
+                    gap_tensors.push(g_res.clone());
+                }
+                if let Some(hr_in) = h_sum_res.take() {
+                    let mut st_r = layer.new_state();
+                    let sum_kv = match kv_sum.as_mut() {
+                        Some(kvs) => kvs[d_idx].as_mut(),
+                        None => kv_s[d_idx].as_mut(),
+                    };
+                    let hr_step = layer.forward_umolt_decoder(
+                        hr_in, &mut st_r, sum_kv, 0, alpha, cross_win, q_gate_ov, merged, None,
+                        None,
+                    );
+                    let hr_dtype = hr_step.dtype();
+                    let patched = (hr_step
+                        .clone()
+                        .slice([0..1, cut_s..t_s, 0..h])
+                        .cast(FloatDType::F32)
+                        + g_res)
+                        .cast(hr_dtype);
+                    h_sum_res = Some(if cut_s == 0 {
+                        patched
+                    } else {
+                        Tensor::cat(vec![hr_step.slice([0..1, 0..cut_s, 0..h]), patched], 1)
+                    });
+                }
+            }
+
+            let mut mlpin_by_step: HashMap<usize, Vec<f32>> =
+                HashMap::with_capacity(captured_steps.len());
+            let mut gap_by_step: HashMap<usize, Vec<f32>> =
+                HashMap::with_capacity(captured_steps.len());
+            if !captured_steps.is_empty() {
+                let chunk_elems = stream_len * h;
+                let all_mlpin = Tensor::cat(mlpin_tensors, 0)
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .map_err(|e| Error::Inference(format!("read batched mlpin tensors: {e}")))?;
+                let all_gaps = Tensor::cat(gap_tensors, 0)
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .map_err(|e| Error::Inference(format!("read batched gap tensors: {e}")))?;
+                for (i, &sid) in captured_steps.iter().enumerate() {
+                    let off = i * chunk_elems;
+                    mlpin_by_step.insert(sid, all_mlpin[off..off + chunk_elems].to_vec());
+                    gap_by_step.insert(sid, all_gaps[off..off + chunk_elems].to_vec());
+                }
+            }
+            let exact_max_abs_diff = if let Some(hr) = h_sum_res {
+                let diff = (hr.slice([0..1, cut_s..t_s, 0..h]).cast(FloatDType::F32)
+                    - h_t.slice([0..1, cut_t..t_t, 0..h]).cast(FloatDType::F32))
+                .abs()
+                .max()
+                .into_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| Error::Inference(format!("read exactness diff: {e}")))?;
+                diff.into_iter().next()
+            } else {
+                None
+            };
+            return Ok(ReGapPairCapture {
+                stream_len,
+                tail_len: tail,
+                mlpin_by_step,
+                gap_by_step,
+                exact_max_abs_diff,
+            });
+        }
+
+        let steps = self.unrolled_steps();
         let depth = self.active_depth();
         let use_mixer = self
             .loop_adapter
@@ -2149,8 +3057,109 @@ impl TextModel {
             *c = stream_cls;
         }
 
-        let steps = self.unrolled_steps();
         let target_set: HashSet<usize> = target_steps.iter().copied().collect();
+
+        if let Some(adapter) = &self.umolt_adapter {
+            let split = adapter.config.split_layer;
+            let alpha = adapter.effective_alpha();
+            let use_dec_lora = adapter.runtime.use_decoder_lora;
+            let use_enc_lora = match adapter.runtime.use_encoder_lora {
+                Some(v) => v,
+                None => {
+                    (adapter.config.always_encoder_lora || adapter.config.prompt_encoder_lora)
+                        && use_dec_lora
+                        && alpha > 0.0
+                }
+            };
+            let mut x = embeds;
+            let mut captured_steps: Vec<usize> = Vec::new();
+            let mut mlpin_tensors: Vec<Tensor<3>> = Vec::new();
+            for (l, layer) in self.layers[..split].iter().enumerate() {
+                let merged = if use_enc_lora {
+                    self.merged_umolt_enc_prompt.get(l).and_then(|m| m.as_ref())
+                } else {
+                    None
+                };
+                let mut cap = MlpInCapture {
+                    start: 0,
+                    tensor: None,
+                };
+                let capture_this = target_set.contains(&l);
+                let mut st = layer.new_state();
+                x = layer.forward_with_adapters(
+                    x,
+                    &mut st,
+                    0,
+                    true,
+                    None,
+                    None,
+                    merged,
+                    None,
+                    capture_this.then_some(&mut cap),
+                );
+                if capture_this && let Some(u_t) = cap.tensor.take() {
+                    captured_steps.push(l);
+                    mlpin_tensors.push(u_t);
+                }
+            }
+            let mut kv = self.precompute_umolt_cross_kv(adapter, &x, alpha);
+            for (d_idx, layer) in self.layers[split..].iter().enumerate() {
+                let l = split + d_idx;
+                let merged = if use_dec_lora {
+                    self.merged_umolt_dec.get(d_idx).and_then(|m| m.as_ref())
+                } else {
+                    None
+                };
+                let q_gate_ov = merged
+                    .and_then(|m| m.cross_q_gate.as_ref())
+                    .or_else(|| self.base_cross_q_gate.get(d_idx).and_then(|q| q.as_ref()));
+                let cross_win = adapter.cross_overlays[d_idx]
+                    .as_ref()
+                    .and_then(|ov| ov.window);
+                let mut cap = MlpInCapture {
+                    start: 0,
+                    tensor: None,
+                };
+                let capture_this = target_set.contains(&l);
+                let mut st = layer.new_state();
+                x = layer.forward_umolt_decoder(
+                    x,
+                    &mut st,
+                    kv[d_idx].as_mut(),
+                    0,
+                    alpha,
+                    cross_win,
+                    q_gate_ov,
+                    merged,
+                    None,
+                    capture_this.then_some(&mut cap),
+                );
+                if capture_this && let Some(u_t) = cap.tensor.take() {
+                    captured_steps.push(l);
+                    mlpin_tensors.push(u_t);
+                }
+            }
+            let mut mlpin_by_step: HashMap<usize, Vec<f32>> =
+                HashMap::with_capacity(captured_steps.len());
+            if !captured_steps.is_empty() {
+                let chunk_elems = total * h;
+                let all_mlpin = Tensor::cat(mlpin_tensors, 0)
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .map_err(|e| Error::Inference(format!("read batched route mlpin: {e}")))?;
+                for (i, &sid) in captured_steps.iter().enumerate() {
+                    let off = i * chunk_elems;
+                    mlpin_by_step.insert(sid, all_mlpin[off..off + chunk_elems].to_vec());
+                }
+            }
+            return Ok(RouteKeyCapture {
+                total_tokens: total,
+                classes,
+                mlpin_by_step,
+            });
+        }
+
+        let steps = self.unrolled_steps();
         let depth = self.active_depth();
         let use_mixer = self
             .loop_adapter

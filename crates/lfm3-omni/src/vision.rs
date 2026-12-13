@@ -427,4 +427,143 @@ impl VisionEncoder {
         let x = tensor::gelu(x, GeluApproximation::Erf, dtype);
         Ok(self.projector_2.forward(x))
     }
+
+    /// `(hidden_size, in_channels, temporal_patch_size, patch_size)` of the loaded patchifier.
+    pub fn patch_shape(&self) -> (usize, usize, usize, usize) {
+        let c = &self.config.vision_config;
+        (
+            c.hidden_size,
+            c.in_channels,
+            c.temporal_patch_size,
+            c.patch_size,
+        )
+    }
+
+    pub fn spatial_merge_size(&self) -> usize {
+        self.config.vision_config.spatial_merge_size
+    }
+
+    /// Capture an O(1) reversible backup of the base `patchifier` and `patch_size`.
+    pub fn snapshot_patchifier(&self) -> VisionPatchBackup {
+        VisionPatchBackup {
+            patch_size: self.config.vision_config.patch_size,
+            checkpoint_weight: self.patchifier.weight().clone().transpose(),
+        }
+    }
+
+    /// Restore the base `patchifier` and `patch_size` from a backup.
+    pub fn restore_patchifier(&mut self, backup: &VisionPatchBackup) {
+        self.config.vision_config.patch_size = backup.patch_size;
+        self.patchifier = Linear::from_parts(backup.checkpoint_weight.clone(), None);
+    }
+
+    /// Apply a `View edit` spatial box resampling from `base` onto `self.patchifier`,
+    /// returning the measured `flat_patch_response_change`.
+    pub fn apply_patch_resample(
+        &mut self,
+        base: &VisionPatchBackup,
+        new_patch: usize,
+    ) -> Result<f64> {
+        if new_patch == base.patch_size {
+            self.restore_patchifier(base);
+            return Ok(0.0);
+        }
+        let c = &self.config.vision_config;
+        let h = c.hidden_size;
+        let ch = c.in_channels;
+        let t = c.temporal_patch_size;
+        let old_p = base.patch_size;
+        let raw = base
+            .checkpoint_weight
+            .clone()
+            .cast(FloatDType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| Error::Inference(format!("read base patchifier weights: {e}")))?;
+        let (resampled, flat_diff) = box_resample_patchifier(&raw, h, ch, t, old_p, new_patch)?;
+        let new_dim = ch * t * new_patch * new_patch;
+        let device = base.checkpoint_weight.device();
+        let tensor = Tensor::<2>::from_data(TensorData::new(resampled, [h, new_dim]), &device)
+            .cast(self.precision.dtype());
+        self.patchifier = Linear::from_parts(tensor, None);
+        self.config.vision_config.patch_size = new_patch;
+        Ok(flat_diff)
+    }
+}
+
+/// Reversible backup of `VisionEncoder`'s spatial patchifier weight (`[hidden_size, patch_dim]`).
+#[derive(Clone)]
+pub struct VisionPatchBackup {
+    patch_size: usize,
+    checkpoint_weight: Tensor<2>,
+}
+
+/// Resample a `[hidden_size, in_channels * temporal * old_patch * old_patch]` patchifier weight
+/// to `new_patch` (`old_patch % new_patch == 0`) via 2D spatial box summation (`factor x factor`
+/// sum), preserving uniform/flat patch responses (`W_new * 1 == W_old * 1`).
+pub fn box_resample_patchifier(
+    weight: &[f32],
+    hidden_size: usize,
+    in_channels: usize,
+    temporal_patch_size: usize,
+    old_patch: usize,
+    new_patch: usize,
+) -> Result<(Vec<f32>, f64)> {
+    if hidden_size == 0
+        || in_channels == 0
+        || temporal_patch_size == 0
+        || old_patch == 0
+        || new_patch == 0
+        || !old_patch.is_multiple_of(new_patch)
+    {
+        return Err(Error::Config(format!(
+            "box resampling requires new_patch ({new_patch}) > 0 dividing old_patch ({old_patch})"
+        )));
+    }
+    let planes = hidden_size
+        .checked_mul(in_channels)
+        .and_then(|n| n.checked_mul(temporal_patch_size))
+        .ok_or_else(|| Error::Config("patchifier plane count overflow".into()))?;
+    let old_area = old_patch
+        .checked_mul(old_patch)
+        .ok_or_else(|| Error::Config("old patch area overflow".into()))?;
+    let expected = planes
+        .checked_mul(old_area)
+        .ok_or_else(|| Error::Config("patchifier element count overflow".into()))?;
+    if weight.len() != expected || weight.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Config(
+            "patchifier weight shape mismatch or non-finite values".into(),
+        ));
+    }
+    if new_patch == old_patch {
+        return Ok((weight.to_vec(), 0.0));
+    }
+    let factor = old_patch / new_patch;
+    let new_area = new_patch * new_patch;
+    let mut out = vec![0.0_f32; planes * new_area];
+    let mut max_flat_diff = 0.0_f64;
+
+    for plane in 0..planes {
+        let src = &weight[plane * old_area..(plane + 1) * old_area];
+        let dst = &mut out[plane * new_area..(plane + 1) * new_area];
+        let old_sum: f64 = src.iter().map(|&v| f64::from(v)).sum();
+        let mut new_sum = 0.0_f64;
+        for ny in 0..new_patch {
+            for nx in 0..new_patch {
+                let mut block = 0.0_f64;
+                for fy in 0..factor {
+                    let oy = ny * factor + fy;
+                    for fx in 0..factor {
+                        let ox = nx * factor + fx;
+                        block += f64::from(src[oy * old_patch + ox]);
+                    }
+                }
+                let val = block as f32;
+                dst[ny * new_patch + nx] = val;
+                new_sum += f64::from(val);
+            }
+        }
+        max_flat_diff = max_flat_diff.max((new_sum - old_sum).abs());
+    }
+    Ok((out, max_flat_diff))
 }

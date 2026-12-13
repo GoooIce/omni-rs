@@ -8,7 +8,7 @@
 
 架构上按 [ADR-0007](docs/adr/0007-platform-backend-and-provider-boundaries.md)、[ADR-0013](docs/adr/0013-architecture-subtraction-and-deep-seams.md) 与 [ADR-0014](docs/adr/0014-product-surface-subtraction-and-capability-boundaries.md) 分离通用计算后端（`wgpu` / `cpu`）与 Apple 加速层（`metal`，经 `crates/omni-kernel` 统一封装 Metal 设备工厂、Neural Accelerator TensorOps 与预编译 MSL）；默认运行与本机验收平台为 Apple Silicon macOS（融合 Metal FP16），实验性 ANE 与浏览器 WASM/WebGPU 已退役。
 
-每个模块都用官方完整权重在本机 M5 Max 上跑通，并与官方 PyTorch / transformers 做了数值对照。条件、性能和范围见 [VALIDATION.md](VALIDATION.md)。
+每个模块都用官方完整权重在本机 M5 Max 上跑通，并与官方 PyTorch / transformers 做了数值对照。条件、性能和范围见 [VALIDATION.md](VALIDATION.md)；`omni-rsi` 交互式实测演示页（可实时切换 6 组未见样本、试听原始中文语音 WAV 与生成 ABC 旋律）：**[在线 GitHub Pages 演示](https://goooice.github.io/omni-rs/)**（源文件 [docs/index.html](docs/index.html)，开启 GitHub Pages `main / docs` 后生效）。
 
 ## 入口与分层
 
@@ -36,8 +36,8 @@
 
 </details>
 
-**科研与评测工具（2 个，归入 `docs/`，不进入桌面 GUI）**：
-- `omni-rsi`（`crates/omni-rsi`）：LoopLFM3 纯 Rust 双验证外循环与无梯度 BaseRSI（`ReKeyBank` / `rekey-lfm3-v1`）演化实验工具，见 [ADR-0011](docs/adr/0011-pure-rust-dual-loop-and-rekey-lfm3-v1.md)、[ADR-0013](docs/adr/0013-architecture-subtraction-and-deep-seams.md) 与 [数字听答实验](docs/number-audio-rsi.md)。
+**科研与评测工具（2 个，不进入桌面 GUI）**：
+- `omni-rsi`（`crates/omni-rsi`）：`LoopLFM3` 纯 Rust 双验证外循环、Agent 轨迹捕获网关与三通道无梯度闭式编译引擎（`dual-capture` / `dual-propose` / `dual-run` / `dual-export`），见 [模块主页](crates/omni-rsi/README.md)、[ADR-0011](docs/adr/0011-pure-rust-dual-loop-and-rekey-lfm3-v1.md)、[ADR-0016](docs/adr/0016-pure-rust-agentic-proposer-gateway-and-view-edit.md) 与 [数字听答实验](docs/number-audio-rsi.md)。
 - `alimeeting-screen`（`crates/omni-rsi`）：AliMeeting 训练 TextGrid 数字候选离线筛查工具，见 [筛查说明](docs/alimeeting-number-screening.md)。
 
 ## 能力总览
@@ -172,6 +172,40 @@ python3 prototypes/makepad/build-native.py && ./target/release/r2t2-makepad
 ```sh
 ./scripts/cargo run --release --manifest-path crates/omni-hub/Cargo.toml -- download music-all
 ./scripts/cargo run --release --manifest-path crates/omni-api/Cargo.toml -- --port 8848
+```
+
+## 本机无梯度模型演化 · omni-rsi
+
+<p align="center">
+  <img src="assets/readme/omni-rsi-loop.svg" width="100%" alt="omni-rsi 三阶段无梯度演化与分流流水线：回环网关捕获多轮修复轨迹并经 LeakGuard、簇级 SignFlip 与 LOBO 准入，从冻结 M_0 闭式重拟 DepthDecoder 休眠神经元改写、36 步 ReKeyBank 与视觉 ViewEdit，硬短板自动分流导出至 Colab 梯度强化学习">
+</p>
+
+`crates/omni-rsi` 在零 `burn-autodiff`（无反向传播）条件下，把开发期高开销的外挂能力闭式编译进单个 2B `LoopLFM3`，并将闭式改不动的硬短板自动分流给云端强化学习。典型落地场景与边界见 [omni-rsi 说明](crates/omni-rsi/README.md)：
+
+- **多轮工具 / DSL 试错折叠为单步直出**：通过内置 `axum` 回环网关（`dual-capture`）拦截外部 Agent 的“草稿 → 沙箱报错 → 修复通过”轨迹，按共享后缀投影为单步纠错策略（`TurnPolicy`）与零样本折叠（`CollapsedZeroShot`），压入 36 步 `ReKeyBank`，省去线上长规范提示词与重试往返。
+- **辅助大模型与模拟器真值离线蒸馏**：离线利用 `Confucius4-R2T2` 转写、声学测量或 `Forma` 3D 渲染器几何真值构造同坐标系 `Verified gap`，使线上仅需常驻单个 `LFM3-Omni-2B`。
+- **TTS 规范零开销固化与细粒度视觉适配**：Channel A 原地改写 `DepthDecoder` 休眠 SwiGLU 神经元（`0` 额外推理 FLOPs）；Channel C 以面积守恒盒式核将视觉 `patchifier` 从 `16` 重采样至 `8` 并同步图像/视频像素边界，改善小字图表与局部空间识别。
+- **防泄漏自动调优与云端 RL 分流**：`dual-propose` 在 `LeakGuard`、簇级 `SignFlip`（`p <= 0.05`）、`LOBO` 与 `FinaleCostPolicy` 下自动演化声明式 `HarnessCatalog`；连 `M_0 + Harness` 都失败的硬短板绝不硬塞进闭式回归，而是导出含精确 `token_ids` 与 top-`K` 分布的 `quarantined_sc_rollouts.jsonl` 交由 Colab 训练 `loop-lfm3-v1`。
+
+<p align="center">
+  <img src="assets/readme/showcase-voice-abc.svg" width="100%" alt="omni-rsi 本机实测：中文语音直出 omni-music 兼容 ABC 乐谱，离线由 Confucius4-R2T2 与节拍网格蒸馏进 36 步 ReKeyBank（Val KL 降低 77.8%，保护流漂移 2.4e-6），部署期撤掉外挂 ASR，裸机单步听懂调性、拍号与音频替换反事实">
+</p>
+
+本机 M5 Max Metal 两组端到端实测（零梯度、单轮 36 步 `ReKeyBank`，完整对比图与边界见 [omni-rsi 实测案例](crates/omni-rsi/README.md#本机实测案例m5-max--looplfm3-2b)，交互式网页版含音频试听与 6 组未见样本切换见 **[GitHub Pages 演示页](https://goooice.github.io/omni-rs/)** / [docs/index.html](docs/index.html)）：`SVG` 编译器折叠（`12` 条修复，`28.7 s`，`Val KL -80.3%`，未见 Holdout 均分 `0.139 → 0.500` 且响应数值互换）；中文语音直出 `omni-music` ABC 乐谱（`10` 条 WAV，`4.0 s`，`Val KL -77.8%`，部署期零外挂 ASR，均分 `0.028 → 0.750`，`6/6` 通用问答与静音反事实零退化）。
+
+```sh
+# 复现本机 Metal 两组端到端实测案例（SVG 编译器折叠 + 中文语音直出 ABC）
+./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml \
+  --example run_showcases -- --out artifacts/rsi-showcases
+
+# 或运行完整四步演化：HarnessCatalog 演化 → 三通道闭式拟合 → byte_check 导出
+./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml -- \
+  --model models/LFM3-Omni-2B --state artifacts/rsi dual-propose --enable-view-edit
+./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml -- \
+  --model models/LFM3-Omni-2B --state artifacts/rsi dual-run --rounds 2 --enable-view-edit \
+  --harness-catalog artifacts/rsi/verified_harness_catalog.json
+./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml -- \
+  --state artifacts/rsi dual-export --output artifacts/rsi/exported
 ```
 
 ## 本地 HTTP API

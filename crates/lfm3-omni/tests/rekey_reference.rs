@@ -344,3 +344,236 @@ fn depth_inplace_patch_roundtrip_apply_and_restore() {
         "depth restore_weights failed: max_diff={diff_restored}"
     );
 }
+
+#[test]
+fn view_edit_box_resample_video_token_invariance_and_export_byte_check() {
+    use omni_lfm3::{
+        BASERSI_EDIT_MARKER, InternalizationBundle, RolloutSampling, ViewEditSpec,
+        box_resample_patchifier, export_internalized_checkpoint,
+        generate::sample_step_from_logits,
+        image::ImageConfig,
+        verify_safetensors_byte_check,
+        video::{RgbFrame, VideoConfig, preprocess_video},
+    };
+    use safetensors::{Dtype as SafeDtype, tensor::TensorView};
+    use std::collections::BTreeMap;
+
+    // 1. Flat-patch response conservation for 16 -> 8 spatial box resampling.
+    let (h, ch, temp, old_p, new_p) = (8usize, 3usize, 2usize, 16usize, 8usize);
+    let src: Vec<f32> = (0..h * ch * temp * old_p * old_p)
+        .map(|i| ((i as f32 * 0.037).sin() * 0.5) + 0.05)
+        .collect();
+    let (resampled, flat_diff) = box_resample_patchifier(&src, h, ch, temp, old_p, new_p).unwrap();
+    assert_eq!(resampled.len(), h * ch * temp * new_p * new_p);
+    assert!(
+        flat_diff < 1e-4,
+        "flat-patch response drifted after box resampling: {flat_diff}"
+    );
+
+    // 2. ImageConfig & VideoConfig synchronized scaling preserves post-merge video token counts.
+    let base_img = ImageConfig::default();
+    let scaled_img = base_img.scaled_for_view(8, 64, 512).unwrap();
+    assert_eq!(scaled_img.patch_size, 8);
+    assert_eq!(scaled_img.min_pixels, 64 * (8 * 2) * (8 * 2));
+    assert_eq!(scaled_img.max_pixels, 512 * (8 * 2) * (8 * 2));
+
+    let mut base_vid = VideoConfig::default();
+    base_vid.max_pixels = 4 * 320 * 256; // Ceiling-bound video (320 total post-merge tokens across 4 frames)
+    let scaled_vid = base_vid.scaled_for_patch_size(8).unwrap();
+    assert_eq!(
+        base_vid.max_pixels / (base_vid.patch_size * base_vid.merge_size).pow(2),
+        scaled_vid.max_pixels / (scaled_vid.patch_size * scaled_vid.merge_size).pow(2),
+        "video max token ceiling must stay invariant across View edit"
+    );
+    let frames: Vec<RgbFrame> = (0..4)
+        .map(|_| RgbFrame {
+            width: 640,
+            height: 512,
+            rgb: vec![128u8; 640 * 512 * 3],
+        })
+        .collect();
+    let vp_old = preprocess_video(&frames, &base_vid).unwrap();
+    let vp_new = preprocess_video(&frames, &scaled_vid).unwrap();
+    let old_tokens = (vp_old.grid_h / base_vid.merge_size) * (vp_old.grid_w / base_vid.merge_size);
+    let new_tokens =
+        (vp_new.grid_h / scaled_vid.merge_size) * (vp_new.grid_w / scaled_vid.merge_size);
+    assert_eq!(
+        old_tokens, new_tokens,
+        "ceiling-bound video post-merge spatial token count changed across View edit"
+    );
+
+    // 3. Miniature synthetic checkpoint export + post-write byte_check + tamper rejection.
+    let base_dir = tempfile::tempdir().unwrap();
+    let inter = 6usize;
+    let to_bytes =
+        |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let untouched_vals: Vec<f32> = (0..32).map(|i| i as f32 * 0.125 - 1.0).collect();
+    let w1_vals: Vec<f32> = (0..inter * h).map(|i| (i as f32 + 1.0) * 0.01).collect();
+    let w3_vals: Vec<f32> = (0..inter * h).map(|i| (i as f32 + 2.0) * -0.01).collect();
+    let w2_vals: Vec<f32> = (0..h * inter).map(|i| (i as f32 + 3.0) * 0.02).collect();
+
+    let untouched_b = to_bytes(&untouched_vals);
+    let w1_b = to_bytes(&w1_vals);
+    let w3_b = to_bytes(&w3_vals);
+    let w2_b = to_bytes(&w2_vals);
+    let patch_b = to_bytes(&src);
+
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "model.text_model.embed_tokens.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![4, 8], &untouched_b).unwrap(),
+    );
+    tensors.insert(
+        "model.depth_decoder.model.layers.0.feed_forward.w1.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![inter, h], &w1_b).unwrap(),
+    );
+    tensors.insert(
+        "model.depth_decoder.model.layers.0.feed_forward.w3.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![inter, h], &w3_b).unwrap(),
+    );
+    tensors.insert(
+        "model.depth_decoder.model.layers.0.feed_forward.w2.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![h, inter], &w2_b).unwrap(),
+    );
+    tensors.insert(
+        "model.vision_tower.patchifier.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![h, ch * temp * old_p * old_p], &patch_b).unwrap(),
+    );
+    safetensors::serialize_to_file(&tensors, None, &base_dir.path().join("model.safetensors"))
+        .unwrap();
+    fs::write(
+        base_dir.path().join("config.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "vision_config": {
+                "in_channels": ch,
+                "temporal_patch_size": temp,
+                "patch_size": old_p,
+                "spatial_merge_size": 2
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        base_dir.path().join("processor_config.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "image_processor": {
+                "patch_size": old_p,
+                "temporal_patch_size": temp,
+                "merge_size": 2,
+                "size": { "shortest_edge": 65536, "longest_edge": 2097152 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        base_dir.path().join("video_preprocessor_config.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "patch_size": old_p,
+            "temporal_patch_size": temp,
+            "merge_size": 2,
+            "size": { "shortest_edge": 4096, "longest_edge": 25165824 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let model = load_looped_text();
+    let rekey = make_synthetic_rekey(&model, 0.5);
+    let depth_patch = DepthInplacePatch {
+        hidden_size: h,
+        intermediate_size: inter,
+        num_layers: 1,
+        layers: vec![DepthLayerPatch {
+            layer_idx: 0,
+            gamma: 1.0,
+            neuron_indices: vec![1, 4],
+            w1_rows: vec![0.77; 2 * h],
+            w3_rows: vec![-0.33; 2 * h],
+            w2_cols: vec![0.44; h * 2],
+        }],
+        metadata: serde_json::json!({"unit_test": true}),
+    };
+    let view_spec = ViewEditSpec::new(8, 64, 512);
+    let bundle = InternalizationBundle {
+        depth: Some(depth_patch.clone()),
+        rekey: Some((rekey, 0.5)),
+        view: Some(view_spec.clone()),
+    };
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let receipt =
+        export_internalized_checkpoint(base_dir.path(), &bundle, out_dir.path(), false).unwrap();
+    let ckpt_dir = receipt.checkpoint_dir.as_ref().unwrap();
+    assert!(ckpt_dir.join(BASERSI_EDIT_MARKER).is_file());
+    assert!(
+        receipt
+            .rekey_dir
+            .as_ref()
+            .unwrap()
+            .join("rekey.safetensors")
+            .is_file()
+    );
+    let report = receipt.byte_check.as_ref().unwrap();
+    assert_eq!(report.tensors_total, 5);
+    assert_eq!(report.tensors_touched, 4);
+    assert!(report.flat_patch_response_change.unwrap() < 1e-4);
+
+    // Deliberately perturbing 1 untouched neuron row or untouched tensor byte MUST fail byte_check!
+    let base_raw = fs::read(base_dir.path().join("model.safetensors")).unwrap();
+    let mut bad_w1 = w1_vals.clone();
+    bad_w1[0] += 0.5; // row 0 is NOT in neuron_indices [1, 4]!
+    let bad_w1_b = to_bytes(&bad_w1);
+    let mut bad_tensors = BTreeMap::new();
+    bad_tensors.insert(
+        "model.text_model.embed_tokens.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![4, 8], &untouched_b).unwrap(),
+    );
+    bad_tensors.insert(
+        "model.depth_decoder.model.layers.0.feed_forward.w1.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![inter, h], &bad_w1_b).unwrap(),
+    );
+    bad_tensors.insert(
+        "model.depth_decoder.model.layers.0.feed_forward.w3.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![inter, h], &w3_b).unwrap(),
+    );
+    bad_tensors.insert(
+        "model.depth_decoder.model.layers.0.feed_forward.w2.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![h, inter], &w2_b).unwrap(),
+    );
+    bad_tensors.insert(
+        "model.vision_tower.patchifier.weight".to_string(),
+        TensorView::new(SafeDtype::F32, vec![h, ch * temp * old_p * old_p], &patch_b).unwrap(),
+    );
+    let bad_raw = safetensors::serialize(&bad_tensors, None).unwrap();
+    let err = verify_safetensors_byte_check(
+        &base_raw,
+        &bad_raw,
+        Some(&depth_patch),
+        None,
+        Some((ch, temp)),
+    );
+    assert!(
+        err.is_err(),
+        "unauthorized row modification should fail byte_check"
+    );
+
+    // 4. Positive-temperature rollout step sampling & Score-Centering top-K support logprobs.
+    let logits = [1.5_f32, -0.5, 3.0, 0.2, 2.2, -4.0];
+    let sc_cfg = RolloutSampling {
+        max_tokens: 16,
+        temperature: 0.8,
+        top_p: 1.0,
+        top_k: 0,
+        support_top_k: 3,
+        seed: 7,
+    };
+    let (tok, lp, sup) = sample_step_from_logits(&logits, &[5], &sc_cfg, 0.01).unwrap();
+    assert_eq!(sup.len(), 3);
+    assert_eq!(sup[0].token_id, 2);
+    assert_eq!(sup[1].token_id, 4);
+    assert_eq!(sup[2].token_id, 0);
+    assert_eq!(tok, 2);
+    assert!((lp - sup[0].logprob).abs() < 1e-6);
+}

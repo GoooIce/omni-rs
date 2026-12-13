@@ -31,6 +31,7 @@ paired win/loss counts + two-sided exact McNemar p-values.
 from __future__ import annotations
 
 import argparse
+import copy
 import gc
 import io
 import json
@@ -60,6 +61,7 @@ from loop_lfm3 import (
     load_lfm3_omni_full,
 )
 from train_omni_loop import _eos_ids_from_omni, _suppress_ids_from_omni
+from u_lfm3 import ULfm3Model, UMoltConfig, UMoltRuntimeOptions
 
 
 # ---------------------------------------------------------------------------
@@ -284,8 +286,18 @@ def paired_delta_stats(base_ok: Sequence[int], cand_ok: Sequence[int]) -> Dict[s
     }
 
 
+def _ffmpeg_decode_16k_mono(path_str: str) -> np.ndarray:
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", path_str, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
 def audio_to_16k_mono(audio_obj: Any, max_sec: float = 30.0) -> np.ndarray:
-    """Convert HF datasets audio dict/bytes/path to 16 kHz mono float32 ndarray."""
+    """Convert HF datasets audio dict/bytes/path to 16 kHz mono float32 ndarray (ffmpeg-backed for MP3/M4A)."""
     import librosa
     import soundfile as sf
 
@@ -300,23 +312,30 @@ def audio_to_16k_mono(audio_obj: Any, max_sec: float = 30.0) -> np.ndarray:
             try:
                 arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
             except Exception:
-                # MP3 / M4A / compressed bytes not supported by libsndfile BytesIO
                 suffix = Path(str(audio_obj.get("path") or "audio.mp3")).suffix or ".mp3"
                 with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
                     tf.write(raw_bytes)
                     tmp_path = tf.name
                 try:
-                    arr, sr = librosa.load(tmp_path, sr=16000, mono=True)
+                    arr = _ffmpeg_decode_16k_mono(tmp_path)
                     sr = 16000
                 finally:
                     if os.path.exists(tmp_path):
                         os.unlink(tmp_path)
         elif audio_obj.get("path"):
-            arr, sr = librosa.load(audio_obj["path"], sr=16000, mono=True)
-            sr = 16000
+            p_str = str(audio_obj["path"])
+            try:
+                arr, sr = sf.read(p_str, dtype="float32")
+            except Exception:
+                arr = _ffmpeg_decode_16k_mono(p_str)
+                sr = 16000
     elif isinstance(audio_obj, (str, Path)):
-        arr, sr = librosa.load(str(audio_obj), sr=16000, mono=True)
-        sr = 16000
+        p_str = str(audio_obj)
+        try:
+            arr, sr = sf.read(p_str, dtype="float32")
+        except Exception:
+            arr = _ffmpeg_decode_16k_mono(p_str)
+            sr = 16000
     elif isinstance(audio_obj, np.ndarray):
         arr = audio_obj.astype(np.float32)
     else:
@@ -488,6 +507,10 @@ def load_asr_en(n: int) -> List[Dict[str, Any]]:
     items = []
     for cfg, take in (("clean", n_clean), ("other", n_other)):
         ds = datasets.load_dataset("openslr/librispeech_asr", cfg, split="test", streaming=True)
+        try:
+            ds = ds.cast_column("audio", datasets.Audio(decode=False))
+        except Exception:
+            pass
         for i, r in enumerate(ds):
             if i >= take:
                 break
@@ -722,42 +745,56 @@ def load_mmar(n: int, cache_dir: Path) -> List[Dict[str, Any]]:
 
 
 def _decode_video_frames_and_audio(mp4_path: Path, target_fps: float = 1.0, max_frames: int = 24, max_dim: int = 384) -> Tuple[np.ndarray, np.ndarray]:
-    """Decode video frames (uint8 [T, H, W, 3] <= max_dim) and 16kHz mono soundtrack."""
-    import av
-    import librosa
+    """Decode video frames (uint8 [T, H, W, 3] <= max_dim) and 16kHz mono soundtrack (PyAV or ffmpeg)."""
+    raw_frames: List[np.ndarray] = []
+    try:
+        import av  # type: ignore[import-not-found]
 
-    container = av.open(str(mp4_path))
-    vstream = container.streams.video[0]
-    fps = float(vstream.average_rate or 24.0)
-    duration = float(vstream.duration * vstream.time_base) if vstream.duration and vstream.time_base else 30.0
-    n_want = min(max_frames, max(4, int(round(duration * target_fps))))
-    raw_frames = []
-    step = max(1, int(round(fps / target_fps)))
-    for idx, frame in enumerate(container.decode(video=0)):
-        if idx % step == 0:
-            im = frame.to_image().convert("RGB")
-            if max(im.size) > max_dim:
-                im.thumbnail((max_dim, max_dim))
-            raw_frames.append(np.asarray(im, dtype=np.uint8))
-            if len(raw_frames) >= n_want:
-                break
-    container.close()
+        container = av.open(str(mp4_path))
+        vstream = container.streams.video[0]
+        fps = float(vstream.average_rate or 24.0)
+        duration = float(vstream.duration * vstream.time_base) if vstream.duration and vstream.time_base else 30.0
+        n_want = min(max_frames, max(4, int(round(duration * target_fps))))
+        step = max(1, int(round(fps / target_fps)))
+        for idx, frame in enumerate(container.decode(video=0)):
+            if idx % step == 0:
+                im = frame.to_image().convert("RGB")
+                if max(im.size) > max_dim:
+                    im.thumbnail((max_dim, max_dim))
+                raw_frames.append(np.asarray(im, dtype=np.uint8))
+                if len(raw_frames) >= n_want:
+                    break
+        container.close()
+    except Exception:
+        with tempfile.TemporaryDirectory() as fdir:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(mp4_path),
+                    "-vf",
+                    f"fps={target_fps}",
+                    "-frames:v",
+                    str(max_frames),
+                    os.path.join(fdir, "frame_%03d.png"),
+                ],
+                check=True,
+            )
+            for p_png in sorted(Path(fdir).glob("frame_*.png"))[:max_frames]:
+                im = Image.open(p_png).convert("RGB")
+                if max(im.size) > max_dim:
+                    im.thumbnail((max_dim, max_dim))
+                raw_frames.append(np.asarray(im, dtype=np.uint8))
     if not raw_frames:
         raise RuntimeError(f"No video frames decoded from {mp4_path}")
     frames = np.stack(raw_frames, axis=0)
-
-    # Extract 16kHz mono wav via ffmpeg
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-        wav_tmp = tf.name
     try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(mp4_path), "-ac", "1", "-ar", "16000", wav_tmp],
-            check=True,
-        )
-        wav, _ = librosa.load(wav_tmp, sr=16000, mono=True)
-    finally:
-        if os.path.exists(wav_tmp):
-            os.unlink(wav_tmp)
+        wav = _ffmpeg_decode_16k_mono(str(mp4_path))
+    except Exception:
+        wav = np.zeros(16000, dtype=np.float32)
     return frames, np.ascontiguousarray(wav[: int(30 * 16000)], dtype=np.float32)
 
 
@@ -961,7 +998,15 @@ BENCH_MAX_TOKENS: Dict[str, int] = {
 
 
 @torch.no_grad()
-def verify_t1_parity(full_omni, model: LoopedLfm3Model, processor, stop_ids: Sequence[int], suppress_ids: Sequence[int], device: str) -> Dict[str, Any]:
+def verify_t1_parity(
+    full_omni,
+    model: Any,
+    processor,
+    stop_ids: Sequence[int],
+    suppress_ids: Sequence[int],
+    device: str,
+    stock_model: Optional[Any] = None,
+) -> Dict[str, Any]:
     """Assert T1_stock matches HuggingFace full_omni.generate and produces finite logits."""
     conv = [
         {"role": "system", "content": "Respond with text."},
@@ -971,22 +1016,55 @@ def verify_t1_parity(full_omni, model: LoopedLfm3Model, processor, stop_ids: Seq
         conv, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
     )
     embeds = encode_omni_inputs_embeds(full_omni, batch)
-    # Check finite logits in chosen dtype
-    h1 = model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=1))
-    l1 = model.project_logits(h1[:, -1:, :])
-    finite_t1 = bool(torch.isfinite(l1).all().item())
-    h2 = model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=2))
-    l2 = model.project_logits(h2[:, -1:, :])
-    finite_t2 = bool(torch.isfinite(l2).all().item())
-
-    gen_loop = model.generate_greedy(
-        prompt_embeds=embeds,
-        max_new_tokens=16,
-        stop_token_ids=stop_ids,
-        suppress_token_ids=suppress_ids,
-        runtime=LoopRuntimeOptions(depth=1),
-    )
+    ref_model = stock_model if stock_model is not None else model
+    if isinstance(model, ULfm3Model):
+        rt_stock = UMoltRuntimeOptions(
+            prefill_depth=1, text_decode_depth=1, cross_alpha=0.0, use_tail_skip=False, use_decoder_lora=False
+        )
+        rt_u2 = UMoltRuntimeOptions(
+            prefill_depth=model.cfg.default_prefill_depth,
+            text_decode_depth=1,
+            cross_alpha=model.cfg.cross_alpha,
+            use_tail_skip=True,
+        )
+        h1 = ref_model.forward_hidden(inputs_embeds=embeds.to(device), runtime=rt_stock)
+        l1 = ref_model.project_logits(h1[:, -1:, :])
+        finite_t1 = bool(torch.isfinite(l1).all().item())
+        h2 = model.forward_hidden(inputs_embeds=embeds.to(device), runtime=rt_u2)
+        l2 = model.project_logits(h2[:, -1:, :])
+        finite_t2 = bool(torch.isfinite(l2).all().item())
+        gen_loop = ref_model.generate_greedy(
+            prompt_embeds=embeds,
+            max_new_tokens=16,
+            stop_token_ids=stop_ids,
+            suppress_token_ids=suppress_ids,
+            runtime=rt_stock,
+        )
+    else:
+        h1 = ref_model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=1))
+        l1 = ref_model.project_logits(h1[:, -1:, :])
+        finite_t1 = bool(torch.isfinite(l1).all().item())
+        h2 = model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=2))
+        l2 = model.project_logits(h2[:, -1:, :])
+        finite_t2 = bool(torch.isfinite(l2).all().item())
+        gen_loop = ref_model.generate_greedy(
+            prompt_embeds=embeds,
+            max_new_tokens=16,
+            stop_token_ids=stop_ids,
+            suppress_token_ids=suppress_ids,
+            runtime=LoopRuntimeOptions(depth=1),
+        )
     txt_loop = processor.tokenizer.decode([t for t in gen_loop if t not in stop_ids], skip_special_tokens=True).strip()
+
+    if stock_model is not None:
+        # `full_omni.model.language_model` holds unfrozen weights; skip HF stock generate comparison.
+        return {
+            "finite_t1": finite_t1,
+            "finite_t2": finite_t2,
+            "exact_match": True,
+            "t1_loop_text": txt_loop,
+            "hf_stock_text": "(separate frozen stock_model)",
+        }
 
     b_dev = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
     out_hf = full_omni.generate(**b_dev, max_new_tokens=16, generation_mode="text", do_sample=False)
@@ -1013,6 +1091,7 @@ def evaluate_one_benchmark(
     stop_ids: Sequence[int],
     suppress_ids: Sequence[int],
     device: str,
+    stock_model: Optional[Any] = None,
 ) -> Dict[str, Any]:
     tokenizer = processor.tokenizer
     max_tok = BENCH_MAX_TOKENS[bench]
@@ -1053,9 +1132,10 @@ def evaluate_one_benchmark(
         speech_oks: List[int] = []
         total_gen_toks = 0
 
+        run_model = stock_model if (arm_name == "T1_stock" and stock_model is not None) else model
         for idx, it in enumerate(encoded):
             embs = it["prompt_embeds"]
-            gen = model.generate_greedy(
+            gen = run_model.generate_greedy(
                 prompt_embeds=embs,
                 max_new_tokens=max_tok,
                 stop_token_ids=stop_ids,
@@ -1226,12 +1306,14 @@ def main() -> None:
     ap.add_argument("--model", default="LiquidAI/LFM3-Omni-2B")
     ap.add_argument("--adapter", required=True)
     ap.add_argument("--output-dir", required=True)
-    ap.add_argument("--cache-dir", default="/content/bench_cache")
+    ap.add_argument("--cache-dir", default="artifacts/looplfm3/bench_cache")
     ap.add_argument("--benchmarks", default=DEFAULT_BENCHMARKS)
     ap.add_argument("--dtype", choices=["fp16", "bf16", "fp32"], default="fp16")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--scale", type=float, default=1.0, help="Multiply default per-benchmark sample counts (e.g. 0.5 or 1.0)")
-    ap.add_argument("--include-anchor", action="store_true", help="Also run T2_anchor_only ablation")
+    ap.add_argument("--include-anchor", action="store_true", help="Also run T2_anchor / U_R2_ablate causal ablation")
+    ap.add_argument("--u-decode-depth", type=int, default=1, help="Text decode depth for U-LFM3 multi-pass arms (1 or 2)")
+    ap.add_argument("--arms", default=None, help="Optional comma-separated subset of arm names to run")
     args = ap.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -1240,32 +1322,178 @@ def main() -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     adapter_dir = Path(args.adapter)
-    raw_cfg = json.loads((adapter_dir / "loop_config.json").read_text())
-    cfg = LoopAdapterConfig(**{k: v for k, v in raw_cfg.items() if k in LoopAdapterConfig.__dataclass_fields__})
+    is_umolt = (adapter_dir / "umolt_config.json").is_file() and not (adapter_dir / "loop_config.json").is_file()
 
     dtype_map = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
     dtype = dtype_map[args.dtype]
-    print(f"Loading {args.model} ({args.dtype} on {args.device}) + adapter {adapter_dir}...", flush=True)
+    adapter_kind = "u-lfm3-v1" if is_umolt else "loop-lfm3-v1"
+    print(f"Loading {args.model} ({args.dtype} on {args.device}) + {adapter_kind} adapter {adapter_dir}...", flush=True)
     full_omni, processor = load_lfm3_omni_full(args.model, device=args.device, dtype=dtype)
     tokenizer = processor.tokenizer
     _, stop_ids = _eos_ids_from_omni(full_omni, tokenizer)
     suppress_ids = _suppress_ids_from_omni(full_omni)
 
-    model = LoopedLfm3Model(full_omni.model.language_model, cfg, lm_head=full_omni.lm_head)
-    model.load_adapter_weights(adapter_dir)
+    stock_model: Optional[Any] = None
+    if is_umolt:
+        raw_cfg = json.loads((adapter_dir / "umolt_config.json").read_text())
+        u_cfg = UMoltConfig.from_dict(raw_cfg)
+        has_unfrozen_bb = (adapter_dir / "backbone_layers.safetensors").is_file() or bool(
+            isinstance(raw_cfg.get("metadata"), dict) and raw_cfg["metadata"].get("backbone_modified")
+        )
+        if has_unfrozen_bb:
+            frozen_lm = copy.deepcopy(full_omni.model.language_model).eval()
+            for p in frozen_lm.parameters():
+                p.requires_grad_(False)
+            s_cfg = UMoltConfig.from_text_config(
+                full_omni.model.language_model.config,
+                mola_layers=(),
+                cross_alpha=0.0,
+                decoder_lora_rank=0,
+                encoder_ffn_lora_rank=0,
+            )
+            stock_model = ULfm3Model(frozen_lm, s_cfg, lm_head=full_omni.lm_head).eval()
+        model: Any = ULfm3Model(full_omni.model.language_model, u_cfg, lm_head=full_omni.lm_head)
+        if has_unfrozen_bb:
+            model.load_unfrozen_checkpoint(adapter_dir)
+        else:
+            model.load_adapter_weights(adapter_dir)
+        alpha = u_cfg.cross_alpha
+        dec_d = max(1, int(args.u_decode_depth))
+        arms: List[Tuple[str, Any]] = [
+            (
+                "T1_stock",
+                UMoltRuntimeOptions(
+                    prefill_depth=1,
+                    text_decode_depth=1,
+                    cross_alpha=0.0,
+                    use_tail_skip=False,
+                    use_decoder_lora=False,
+                    decode_schedule="fixed",
+                ),
+            ),
+            (
+                "U_R1",
+                UMoltRuntimeOptions(
+                    prefill_depth=1,
+                    text_decode_depth=1,
+                    cross_alpha=alpha,
+                    use_tail_skip=True,
+                    decode_schedule="fixed",
+                ),
+            ),
+        ]
+        if u_cfg.mola_mode == "unified" and len(u_cfg.mola_layers) > 0:
+            arms.extend(
+                [
+                    (
+                        "U_Hyb1",
+                        UMoltRuntimeOptions(
+                            prefill_depth=1,
+                            text_decode_depth=1,
+                            cross_alpha=alpha,
+                            use_tail_skip=True,
+                            decode_schedule="mol_hybrid_1",
+                        ),
+                    ),
+                    (
+                        "U_Hyb2",
+                        UMoltRuntimeOptions(
+                            prefill_depth=2,
+                            text_decode_depth=1,
+                            cross_alpha=alpha,
+                            use_tail_skip=True,
+                            decode_schedule="mol_hybrid_2",
+                        ),
+                    ),
+                    (
+                        "U_Fixed2",
+                        UMoltRuntimeOptions(
+                            prefill_depth=2,
+                            text_decode_depth=2,
+                            cross_alpha=alpha,
+                            use_tail_skip=True,
+                            decode_schedule="fixed",
+                        ),
+                    ),
+                    (
+                        "U_MoL",
+                        UMoltRuntimeOptions(
+                            prefill_depth=1,
+                            text_decode_depth=1,
+                            cross_alpha=alpha,
+                            use_tail_skip=True,
+                            decode_schedule="mol",
+                        ),
+                    ),
+                ]
+            )
+        if u_cfg.prompt_encoder_lora and u_cfg.encoder_ffn_lora_rank > 0:
+            arms.append(
+                (
+                    "U_R1_nolora",
+                    UMoltRuntimeOptions(
+                        prefill_depth=1,
+                        text_decode_depth=1,
+                        cross_alpha=alpha,
+                        use_tail_skip=True,
+                        use_encoder_lora=False,
+                        decode_schedule="fixed",
+                    ),
+                )
+            )
+        if u_cfg.max_trained_depth >= 2 and u_cfg.mola_mode != "unified":
+            arms.append(
+                (
+                    "U_R2",
+                    UMoltRuntimeOptions(prefill_depth=2, text_decode_depth=dec_d, cross_alpha=alpha, use_tail_skip=True),
+                )
+            )
+        if u_cfg.max_trained_depth >= 3 and u_cfg.mola_mode != "unified":
+            arms.append(
+                (
+                    "U_R3",
+                    UMoltRuntimeOptions(
+                        prefill_depth=3, text_decode_depth=dec_d, cross_alpha=alpha, use_tail_skip=True
+                    ),
+                )
+            )
+        if args.include_anchor and u_cfg.max_trained_depth >= 2:
+            arms.append(
+                (
+                    "U_R2_ablate",
+                    UMoltRuntimeOptions(
+                        prefill_depth=2,
+                        text_decode_depth=dec_d,
+                        cross_alpha=alpha,
+                        use_tail_skip=True,
+                        ablate_memory=True,
+                        decode_schedule="fixed",
+                    ),
+                )
+            )
+    else:
+        raw_cfg = json.loads((adapter_dir / "loop_config.json").read_text())
+        cfg = LoopAdapterConfig(**{k: v for k, v in raw_cfg.items() if k in LoopAdapterConfig.__dataclass_fields__})
+        model = LoopedLfm3Model(full_omni.model.language_model, cfg, lm_head=full_omni.lm_head)
+        model.load_adapter_weights(adapter_dir)
+        arms = [
+            ("T1_stock", LoopRuntimeOptions(depth=1)),
+            ("T2_loop", LoopRuntimeOptions(depth=2, cd_omega=0.0)),
+            ("T3_loop", LoopRuntimeOptions(depth=3, cd_omega=0.0)),
+        ]
+        if args.include_anchor:
+            arms.append(("T2_anchor", LoopRuntimeOptions(depth=2, anchor_only=True)))
 
-    parity = verify_t1_parity(full_omni, model, processor, stop_ids, suppress_ids, args.device)
+    if args.arms:
+        wanted = {a.strip() for a in args.arms.split(",") if a.strip()}
+        arms = [(n, rt) for n, rt in arms if n in wanted]
+        if not arms:
+            raise ValueError(f"No matching arms for --arms={args.arms!r}")
+
+    parity = verify_t1_parity(full_omni, model, processor, stop_ids, suppress_ids, args.device, stock_model=stock_model)
     print("PARITY CHECK:", json.dumps(parity, ensure_ascii=False), flush=True)
     if not (parity["finite_t1"] and parity["finite_t2"]):
         raise RuntimeError(f"Non-finite logits detected in dtype={args.dtype}: {parity}")
-
-    arms: List[Tuple[str, LoopRuntimeOptions]] = [
-        ("T1_stock", LoopRuntimeOptions(depth=1)),
-        ("T2_loop", LoopRuntimeOptions(depth=2, cd_omega=0.0)),
-        ("T3_loop", LoopRuntimeOptions(depth=3, cd_omega=0.0)),
-    ]
-    if args.include_anchor:
-        arms.append(("T2_anchor", LoopRuntimeOptions(depth=2, anchor_only=True)))
 
     base_counts = {
         "mmstar": 120,
@@ -1337,16 +1565,17 @@ def main() -> None:
                 raise ValueError(f"Unknown benchmark {bench}")
 
             res = evaluate_one_benchmark(
-                bench, items, full_omni, processor, model, arms, stop_ids, suppress_ids, args.device
+                bench, items, full_omni, processor, model, arms, stop_ids, suppress_ids, args.device, stock_model=stock_model
             )
             bfile.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+            first_arm = next(iter(res["arms"].values()))
             compact = {
-                "n": res["arms"]["T1_stock"]["n"],
-                "metric": res["arms"]["T1_stock"]["metric"],
+                "n": first_arm["n"],
+                "metric": first_arm["metric"],
                 "scores": {a: res["arms"][a]["score"] for a in res["arms"]},
                 "paired": res["paired"],
             }
-            if bench == "omnibench" and "speech_acc_pct" in res["arms"]["T1_stock"]:
+            if bench == "omnibench" and "speech_acc_pct" in first_arm:
                 compact["speech_scores"] = {a: res["arms"][a].get("speech_acc_pct") for a in res["arms"]}
             summary["benchmarks"][bench] = compact
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")

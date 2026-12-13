@@ -25,12 +25,18 @@ pub mod speech_adapter;
 pub mod speech_inbox;
 pub mod stable;
 pub mod text;
+pub mod umolt_adapter;
 pub mod video;
 pub mod vision;
+pub use generate::{RolloutSampling, SampledRollout, TokenLogprob};
 pub use loop_adapter::{LoadedLoopAdapter, LoopAdapterConfig, LoopCdRef, LoopRuntimeOptions};
 pub use omni_r2t2::{Error, Precision, Result};
 pub use rekey::{
-    DepthInplacePatch, DepthLayerPatch, LoadedReKeyBank, ReKeyBankHost, ReKeyConfig, ReKeyStepHost,
-    UnrolledStage, UnrolledStep,
+    BASERSI_EDIT_MARKER, ByteCheckReport, DepthInplacePatch, DepthLayerPatch, ExportReceipt,
+    InternalizationBundle, LoadedReKeyBank, ReKeyBankHost, ReKeyConfig, ReKeyStepHost,
+    UnrolledStage, UnrolledStep, VIEW_EDIT_FORMAT_NAME, VIEW_EDIT_FORMAT_VERSION, ViewEditSpec,
+    export_internalized_checkpoint, verify_safetensors_byte_check,
 };
 pub use text::{TextCache, TextModel};
+pub use umolt_adapter::{LoadedUMoltAdapter, UMoltConfig, UMoltRuntimeOptions};
+pub use vision::{VisionPatchBackup, box_resample_patchifier};

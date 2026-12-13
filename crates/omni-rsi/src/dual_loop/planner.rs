@@ -2,7 +2,10 @@
 //! `Quarantined weakness` isolation ledger, cumulative verified replay pool,
 //! `Controlled self-replay` separation guard, and atomic snapshot promotion/rollback.
 
-use crate::dual_loop::solver::{holm_adjust, paired_sign_flip_p};
+use crate::dual_loop::solver::{
+    GeneralizationLabel, LoboVerdict, cluster_paired_sign_flip_p, holm_adjust,
+    lobo_generalization_test, paired_sign_flip_p,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -119,6 +122,31 @@ pub struct ChannelOutcome {
     pub artifact_dir: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct FinaleCostMetrics {
+    pub mean_text_tokens: f64,
+    pub mean_tts_frames: f64,
+    pub mean_vision_tokens: f64,
+    pub mean_wall_ms: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct FinaleCostPolicy {
+    pub max_text_token_inflation: f64,
+    pub max_tts_frame_inflation: f64,
+    pub max_vision_token_budget: f64,
+}
+
+impl Default for FinaleCostPolicy {
+    fn default() -> Self {
+        Self {
+            max_text_token_inflation: 1.15,
+            max_tts_frame_inflation: 1.15,
+            max_vision_token_budget: 1024.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HoldoutSummary {
     pub speech_tts_pass_rate: f64,
@@ -132,6 +160,8 @@ pub struct HoldoutSummary {
     pub protection_vision_acc: f64,
     pub tts_prosody_f0_hz: Option<f64>,
     pub tts_prosody_target_gap_hz: Option<f64>,
+    #[serde(default)]
+    pub finale_cost: FinaleCostMetrics,
 }
 
 impl HoldoutSummary {
@@ -159,6 +189,10 @@ pub struct RoundSnapshot {
     pub controlled_replay_added: usize,
     pub depth_channel: ChannelOutcome,
     pub rekey_channel: ChannelOutcome,
+    #[serde(default)]
+    pub view_channel: ChannelOutcome,
+    #[serde(default)]
+    pub lobo_verdict: Option<LoboVerdict>,
     pub baseline_holdout: HoldoutSummary,
     pub candidate_holdout: HoldoutSummary,
 }
@@ -168,6 +202,8 @@ pub struct RoundSnapshot {
 pub struct DualLoopLedger {
     pub format: String,
     pub version: u32,
+    #[serde(default)]
+    pub inputs_fingerprint: Option<String>,
     pub base_model_path: String,
     pub loop_adapter_path: Option<String>,
     pub loop_depth: usize,
@@ -210,6 +246,7 @@ impl DualLoopLedger {
         Self {
             format: LEDGER_FORMAT.into(),
             version: 1,
+            inputs_fingerprint: None,
             base_model_path,
             loop_adapter_path,
             loop_depth,
@@ -229,22 +266,71 @@ impl DualLoopLedger {
         loop_depth: usize,
         initial_families: &[(&str, LoopModality)],
     ) -> Result<Self, String> {
-        let path = state_dir.join("ledger.json");
-        if path.is_file() {
-            let bytes = fs::read(&path).map_err(|e| format!("read ledger: {e}"))?;
-            let ledger: Self =
-                serde_json::from_slice(&bytes).map_err(|e| format!("parse ledger: {e}"))?;
-            if ledger.format != LEDGER_FORMAT {
-                return Err(format!("unexpected ledger format: {}", ledger.format));
-            }
-            return Ok(ledger);
-        }
-        Ok(Self::new(
+        Self::load_or_create_checked(
+            state_dir,
             base_model_path,
             loop_adapter_path,
             loop_depth,
             initial_families,
-        ))
+            None,
+            false,
+        )
+    }
+
+    /// Load an existing ledger while enforcing runtime `Inputs fingerprint` parity.
+    /// If `expected_fingerprint` differs from the recorded ledger's `inputs_fingerprint`, fails
+    /// closed unless `reset_on_stale` is true (which archives the stale ledger and starts clean).
+    pub fn load_or_create_checked(
+        state_dir: &Path,
+        base_model_path: String,
+        loop_adapter_path: Option<String>,
+        loop_depth: usize,
+        initial_families: &[(&str, LoopModality)],
+        expected_fingerprint: Option<&str>,
+        reset_on_stale: bool,
+    ) -> Result<Self, String> {
+        let path = state_dir.join("ledger.json");
+        if path.is_file() {
+            let bytes = fs::read(&path).map_err(|e| format!("read ledger: {e}"))?;
+            let mut ledger: Self =
+                serde_json::from_slice(&bytes).map_err(|e| format!("parse ledger: {e}"))?;
+            if ledger.format != LEDGER_FORMAT {
+                return Err(format!("unexpected ledger format: {}", ledger.format));
+            }
+            if let Some(exp) = expected_fingerprint {
+                if let Some(ref have) = ledger.inputs_fingerprint {
+                    if have != exp {
+                        if reset_on_stale {
+                            let archive =
+                                state_dir.join(format!("ledger.stale.{}.json", now_unix_secs()));
+                            let _ = fs::rename(&path, archive);
+                            let mut fresh = Self::new(
+                                base_model_path,
+                                loop_adapter_path,
+                                loop_depth,
+                                initial_families,
+                            );
+                            fresh.inputs_fingerprint = Some(exp.to_string());
+                            return Ok(fresh);
+                        }
+                        return Err(format!(
+                            "stale ledger inputs_fingerprint mismatch (recorded `{have}` != current `{exp}`); pass --reset-on-stale to archive and rebuild"
+                        ));
+                    }
+                } else {
+                    ledger.inputs_fingerprint = Some(exp.to_string());
+                }
+            }
+            return Ok(ledger);
+        }
+        let mut fresh = Self::new(
+            base_model_path,
+            loop_adapter_path,
+            loop_depth,
+            initial_families,
+        );
+        fresh.inputs_fingerprint = expected_fingerprint.map(str::to_string);
+        Ok(fresh)
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<PathBuf, String> {
@@ -471,6 +557,172 @@ impl DualLoopLedger {
         (admitted_now, quarantined_now)
     }
 
+    /// Cluster-aggregated `Verified gap` filter + Holm precheck + cross-family `LOBO` (`p_gen`)
+    /// generalization verdict. Groups items sharing a source `cluster_id` (extracted from
+    /// `payload["cluster_id"]` or prefix before `_cf`/`_rot`) into one independent cluster.
+    pub fn filter_and_admit_clustered(
+        &mut self,
+        round: usize,
+        outcomes: &[PairedDiagnosticOutcome],
+        seed: u64,
+    ) -> (usize, Vec<String>, LoboVerdict) {
+        let cluster_of = |o: &PairedDiagnosticOutcome| -> String {
+            if let Some(c) = o.payload.get("cluster_id").and_then(|v| v.as_str())
+                && !c.is_empty()
+            {
+                return c.to_string();
+            }
+            o.item_id
+                .split("__")
+                .next()
+                .unwrap_or(&o.item_id)
+                .to_string()
+        };
+
+        let mut by_family: BTreeMap<String, Vec<&PairedDiagnosticOutcome>> = BTreeMap::new();
+        let mut family_clusters: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+        for o in outcomes {
+            by_family.entry(o.family_id.clone()).or_default().push(o);
+            family_clusters
+                .entry(o.family_id.clone())
+                .or_default()
+                .push((cluster_of(o), o.teacher_score - o.student_score));
+        }
+
+        let lobo = lobo_generalization_test(
+            &family_clusters,
+            SIGN_FLIP_ITERS,
+            seed.wrapping_add(7919),
+            HOLM_ALPHA,
+        );
+
+        let family_ids: Vec<String> = by_family.keys().cloned().collect();
+        let mut raw_ps = Vec::with_capacity(family_ids.len());
+        let mut family_stats_tmp = Vec::with_capacity(family_ids.len());
+        for (i, fid) in family_ids.iter().enumerate() {
+            let items = &by_family[fid];
+            let n = items.len();
+            let s_pass = items.iter().filter(|x| x.student_passed).count();
+            let t_pass = items.iter().filter(|x| x.teacher_passed).count();
+            let raw_p = cluster_paired_sign_flip_p(
+                &family_clusters[fid],
+                SIGN_FLIP_ITERS,
+                seed + (i as u64) * 97,
+            );
+            raw_ps.push(raw_p);
+            family_stats_tmp.push((fid.clone(), n, s_pass, t_pass, raw_p));
+        }
+        let holm_ps = holm_adjust(&raw_ps);
+
+        let mut existing_ids: HashSet<String> = self
+            .verified_replay
+            .iter()
+            .map(|v| format!("{}:{}", v.family_id, v.item_id))
+            .collect();
+        let mut admitted_now = 0usize;
+        let mut quarantined_now = Vec::new();
+
+        for ((fid, n, s_pass, t_pass, raw_p), holm_p) in family_stats_tmp.into_iter().zip(holm_ps) {
+            let items = &by_family[&fid];
+            let modality = items[0].modality;
+            let failures = n - s_pass;
+            let err_rate = if n == 0 {
+                0.0
+            } else {
+                failures as f64 / n as f64
+            };
+            let s_rate = if n == 0 {
+                0.0
+            } else {
+                s_pass as f64 / n as f64
+            };
+            let t_rate = if n == 0 {
+                0.0
+            } else {
+                t_pass as f64 / n as f64
+            };
+            let verified_items: Vec<&PairedDiagnosticOutcome> = items
+                .iter()
+                .copied()
+                .filter(|x| !x.student_passed && x.teacher_passed && x.counterfactual_passed)
+                .collect();
+
+            let passed_precheck = holm_p <= HOLM_ALPHA
+                && !verified_items.is_empty()
+                && lobo.label != GeneralizationLabel::Unproven;
+
+            let fam = self
+                .families
+                .entry(fid.clone())
+                .or_insert_with(|| FamilyState {
+                    family_id: fid.clone(),
+                    modality,
+                    attempts: 0,
+                    failures: 0,
+                    error_rate: err_rate,
+                    sampling_weight: 1.0,
+                    sampling_prob: 0.25,
+                    last_holm_p: None,
+                    status: FamilyStatus::Active,
+                    quarantine_reason: None,
+                });
+            fam.attempts += n;
+            fam.failures += failures;
+            fam.error_rate = err_rate;
+            fam.last_holm_p = Some(holm_p);
+
+            if passed_precheck {
+                fam.status = FamilyStatus::Active;
+                fam.quarantine_reason = None;
+                for v in verified_items {
+                    let key = format!("{}:{}", v.family_id, v.item_id);
+                    if existing_ids.insert(key) {
+                        self.verified_replay.push(VerifiedGapEntry {
+                            item_id: v.item_id.clone(),
+                            round_discovered: round,
+                            family_id: v.family_id.clone(),
+                            modality: v.modality,
+                            harness_id: v.harness_id.clone(),
+                            student_score: v.student_score,
+                            teacher_score: v.teacher_score,
+                            counterfactual_passed: v.counterfactual_passed,
+                            payload: v.payload.clone(),
+                        });
+                        admitted_now += 1;
+                    }
+                }
+            } else if failures > 0 {
+                let reason = if verified_items.is_empty() {
+                    format!(
+                        "teacher_or_counterfactual_failed (student={s_pass}/{n}, teacher={t_pass}/{n})"
+                    )
+                } else {
+                    format!(
+                        "cluster_holm_or_lobo_rejected (raw_p={raw_p:.4}, holm_p={holm_p:.4}, lobo={:?})",
+                        lobo.label
+                    )
+                };
+                fam.status = FamilyStatus::Quarantined;
+                fam.quarantine_reason = Some(reason.clone());
+                quarantined_now.push(fid.clone());
+                self.quarantined.push(QuarantinedWeaknessEntry {
+                    round,
+                    family_id: fid,
+                    modality,
+                    reason,
+                    n_pairs: n,
+                    student_pass_rate: s_rate,
+                    teacher_pass_rate: t_rate,
+                    raw_p,
+                    holm_p,
+                });
+            }
+        }
+
+        self.recompute_weakness_weights();
+        (admitted_now, quarantined_now, lobo)
+    }
+
     /// Register an independently verified self-generated artifact for opposite-modality
     /// `Controlled self-replay`. Enforces that holdout item IDs can never collide with replay.
     pub fn add_controlled_replay(
@@ -506,12 +758,72 @@ impl DualLoopLedger {
         depth: &ChannelOutcome,
         rekey: &ChannelOutcome,
     ) -> (bool, String) {
+        Self::decide_promotion_with_policy(
+            baseline,
+            candidate,
+            depth,
+            rekey,
+            &ChannelOutcome::default(),
+            &FinaleCostPolicy::default(),
+        )
+    }
+
+    /// Evaluate 3-channel promotion (`DepthDecoder` + `ReKeyBank` + `View edit`) with strict
+    /// protection non-regression AND `Finale cost frontier` inflation guards.
+    pub fn decide_promotion_with_policy(
+        baseline: &HoldoutSummary,
+        candidate: &HoldoutSummary,
+        depth: &ChannelOutcome,
+        rekey: &ChannelOutcome,
+        view: &ChannelOutcome,
+        cost_policy: &FinaleCostPolicy,
+    ) -> (bool, String) {
         let depth_active = depth.attempted && depth.gamma > 0.0 && depth.kept_steps_or_layers > 0;
         let rekey_active = rekey.attempted && rekey.gamma > 0.0 && rekey.kept_steps_or_layers > 0;
-        if !depth_active && !rekey_active {
+        let view_active = view.attempted && view.gamma > 0.0 && view.kept_steps_or_layers > 0;
+        if !depth_active && !rekey_active && !view_active {
             return (
                 false,
                 "no_channel_selected_nonzero_gamma (honest gamma=0 auto-reject)".into(),
+            );
+        }
+
+        // Finale cost frontier enforcement (only enforced when baseline recorded positive metrics)
+        if baseline.finale_cost.mean_text_tokens > 0.0
+            && candidate.finale_cost.mean_text_tokens
+                > baseline.finale_cost.mean_text_tokens * cost_policy.max_text_token_inflation
+        {
+            return (
+                false,
+                format!(
+                    "finale_cost_text_tokens_inflated ({:.1} -> {:.1}, max_ratio={:.2})",
+                    baseline.finale_cost.mean_text_tokens,
+                    candidate.finale_cost.mean_text_tokens,
+                    cost_policy.max_text_token_inflation
+                ),
+            );
+        }
+        if baseline.finale_cost.mean_tts_frames > 0.0
+            && candidate.finale_cost.mean_tts_frames
+                > baseline.finale_cost.mean_tts_frames * cost_policy.max_tts_frame_inflation
+        {
+            return (
+                false,
+                format!(
+                    "finale_cost_tts_frames_inflated ({:.1} -> {:.1}, max_ratio={:.2})",
+                    baseline.finale_cost.mean_tts_frames,
+                    candidate.finale_cost.mean_tts_frames,
+                    cost_policy.max_tts_frame_inflation
+                ),
+            );
+        }
+        if candidate.finale_cost.mean_vision_tokens > cost_policy.max_vision_token_budget {
+            return (
+                false,
+                format!(
+                    "finale_cost_vision_tokens_exceeded ({:.1} > {:.1})",
+                    candidate.finale_cost.mean_vision_tokens, cost_policy.max_vision_token_budget
+                ),
             );
         }
 
@@ -574,7 +886,8 @@ impl DualLoopLedger {
             _ => false,
         };
         let kl_improved = (depth_active && depth.val_kl_reduction_pct >= 5.0)
-            || (rekey_active && rekey.val_kl_reduction_pct >= 5.0);
+            || (rekey_active && rekey.val_kl_reduction_pct >= 5.0)
+            || (view_active && view.val_kl_reduction_pct >= 5.0);
 
         if comp_delta >= 0.01 || (comp_delta >= -1e-6 && (prosody_improved || kl_improved)) {
             let mut tags = Vec::new();
@@ -588,6 +901,12 @@ impl DualLoopLedger {
                 tags.push(format!(
                     "rekey(g={:.2},kl={:+.1}%)",
                     rekey.gamma, rekey.val_kl_reduction_pct
+                ));
+            }
+            if view_active {
+                tags.push(format!(
+                    "view(g={:.2},kl={:+.1}%)",
+                    view.gamma, view.val_kl_reduction_pct
                 ));
             }
             return (
@@ -732,6 +1051,7 @@ mod tests {
             protection_vision_acc: 0.85,
             tts_prosody_f0_hz: Some(220.0),
             tts_prosody_target_gap_hz: Some(80.0),
+            finale_cost: FinaleCostMetrics::default(),
         };
         let depth_ok = ChannelOutcome {
             attempted: true,

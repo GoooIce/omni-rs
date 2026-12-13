@@ -22,18 +22,26 @@
 //!    protection streams -> atomic snapshot promotion `M_t -> M_{t+1}` or honest `no_promotion`.
 
 use crate::dual_loop::{
+    admission::{
+        InputsFingerprint, LeakGuard, PreTokenizedTrace, ProtectedItem, QuarantinedCorpus,
+        VerifiedCorpus, load_traces_jsonl, save_traces_jsonl,
+    },
     forma_sandbox::{FormaSandboxConfig, FormaSandboxRenderer, SceneRenderer},
     harness::{
-        DeterministicContextHarness, HarnessInput, HarnessKind, HarnessProvider,
+        DeclarativeHarnessEntry, HarnessCatalog, HarnessInput, HarnessProvider,
         format_r2t2_teacher_prompt,
     },
     planner::{
-        ChannelOutcome, ControlledReplayEntry, DualLoopLedger, HoldoutSummary, LoopModality,
-        PairedDiagnosticOutcome, RoundSnapshot, now_unix_secs,
+        ChannelOutcome, ControlledReplayEntry, DualLoopLedger, FinaleCostMetrics, FinaleCostPolicy,
+        HoldoutSummary, LoopModality, PairedDiagnosticOutcome, RoundSnapshot, now_unix_secs,
+    },
+    proposer::{
+        CandidateEvaluator, ProposerDriver, ProposerLoopConfig, ProposerReport, ProposerValBatch,
+        SandboxedAgentProposer, ValPairScore, run_proposer_loop,
     },
     solver::{
         FastCpuMatmul, FitReKeyOptions, StepGapRecord, StepRouteBatch, fit_rekey_step_with,
-        fit_rekey_steps_parallel, fold_step_into_depth_patch, select_dormant_neurons,
+        fit_rekey_steps_parallel_weighted, fold_step_into_depth_patch, select_dormant_neurons,
     },
     speech_loop::{
         ASR_NUMBER_PROMPT, ASR_PAUSE_PROMPT, AsrNumberItem, AsrPauseItem, PlainTtsProtectionItem,
@@ -52,23 +60,32 @@ use crate::dual_loop::{
 };
 use burn::tensor::{Device, Tensor};
 use omni_lfm3::{
-    DepthInplacePatch, DepthLayerPatch, LoopCdRef, Precision, ReKeyBankHost, ReKeyConfig,
-    ReKeyStepHost,
+    DepthInplacePatch, DepthLayerPatch, InternalizationBundle, LoopCdRef, Precision, ReKeyBankHost,
+    ReKeyConfig, ReKeyStepHost, ViewEditSpec, export_internalized_checkpoint,
     generate::{EndReason, OmniOptions, OutputMode},
     model::{InputPart, OmniModel},
-    rekey::{
-        REKEY_FORMAT_NAME, REKEY_FORMAT_VERSION, export_standalone_depth_checkpoint,
-        unit_gate_scale,
-    },
-    text::{SwiGluBackup, mean_kl_logp_tensors},
+    prepared::PreparedMedia,
+    rekey::{REKEY_FORMAT_NAME, REKEY_FORMAT_VERSION, unit_gate_scale},
+    text::mean_kl_logp_tensors,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::Instant,
+    time::{Duration, Instant},
+};
+
+#[cfg(feature = "native")]
+use crate::dual_loop::{
+    gateway::{
+        GatewayChatOutput, GatewayChatRequest, GatewayConfig, GatewayMode, LocalReconciler,
+        LoopModelPort, OmniLoopModelAdapter, RolloutGateway, RolloutTaskSpec,
+    },
+    proposer::LoopModelProposer,
 };
 
 pub const ALL_FAMILIES: &[(&str, LoopModality)] = &[
@@ -97,6 +114,16 @@ pub struct DualLoopConfig {
     pub tail_positions: usize,
     pub max_tts_frames: usize,
     pub seed: u64,
+    #[serde(default)]
+    pub harness_catalog_path: Option<PathBuf>,
+    #[serde(default)]
+    pub teacher_traces_path: Option<PathBuf>,
+    #[serde(default)]
+    pub enable_view_edit: bool,
+    #[serde(default)]
+    pub reset_on_stale: bool,
+    #[serde(default)]
+    pub finale_cost_policy: FinaleCostPolicy,
 }
 
 impl DualLoopConfig {
@@ -120,6 +147,11 @@ impl DualLoopConfig {
             tail_positions: 4,
             max_tts_frames: 120,
             seed: 42,
+            harness_catalog_path: None,
+            teacher_traces_path: None,
+            enable_view_edit: false,
+            reset_on_stale: false,
+            finale_cost_policy: FinaleCostPolicy::default(),
         }
     }
 }
@@ -205,7 +237,6 @@ pub fn run_dual_loop(
     }
     let active_depth = model.text.active_depth();
     let unrolled_count = model.text.unrolled_steps().len();
-    let base_depth_backup = model.depth.snapshot_weights();
     eprintln!(
         "[dual-loop] Loaded LoopLFM3 in {:.1}s | loop_depth={} | unrolled_steps={} | dd_layers={} (hidden={}, inter={})",
         t_load.elapsed().as_secs_f64(),
@@ -216,18 +247,7 @@ pub fn run_dual_loop(
         model.depth.intermediate_size(),
     );
 
-    // 2. Load or initialize resumable ledger
-    let mut ledger = DualLoopLedger::load_or_create(
-        &cfg.state_dir,
-        cfg.model_dir.display().to_string(),
-        cfg.loop_adapter_dir
-            .as_ref()
-            .map(|p| p.display().to_string()),
-        active_depth,
-        ALL_FAMILIES,
-    )?;
-
-    // 3. Build disjoint datasets & pre-cache strictly external audio (Breeze-TTS-2) and Forma scenes
+    // 2. Build disjoint datasets & pre-cache strictly external audio (Breeze-TTS-2) and Forma scenes
     let tts_norm_all = build_tts_norm_dataset();
     let tts_prosody_all = build_tts_prosody_dataset();
     let asr_num_all = build_asr_number_dataset();
@@ -286,20 +306,76 @@ pub fn run_dual_loop(
         &scene_cache_dir,
     )?;
 
+    // 3. Compute runtime InputsFingerprint, build LeakGuard over Val/Holdout/Protection, and verify catalog + traces
+    let (manifest_pairs, leak_guard) = build_dataset_manifest_and_leak_guard(
+        &tts_norm_all,
+        &tts_prosody_all,
+        &asr_num_all,
+        &asr_pause_all,
+        &plain_tts_all,
+        &vis_script_all,
+        &vis_read_all,
+        &vis_prot_all,
+        &ext_audio_dir,
+        &scene_cache_dir,
+    );
+    let manifest_refs: Vec<(&str, &str)> = manifest_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let solver_fp_json = json!({
+        "loop_depth": active_depth,
+        "dd_rank": cfg.dd_rank,
+        "lm_rank": cfg.lm_rank,
+        "tail_positions": cfg.tail_positions,
+        "enable_view_edit": cfg.enable_view_edit,
+    });
+    let inputs_fp = InputsFingerprint::compute(
+        &cfg.model_dir,
+        cfg.loop_adapter_dir.as_deref(),
+        &manifest_refs,
+        &solver_fp_json,
+    )?;
+    let mut ledger = DualLoopLedger::load_or_create_checked(
+        &cfg.state_dir,
+        cfg.model_dir.display().to_string(),
+        cfg.loop_adapter_dir
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        active_depth,
+        ALL_FAMILIES,
+        Some(&inputs_fp.digest),
+        cfg.reset_on_stale,
+    )?;
+
+    let catalog = match cfg.harness_catalog_path {
+        Some(ref path) => HarnessCatalog::load_json(path)?,
+        None => HarnessCatalog::default_builtin(),
+    };
+    leak_guard
+        .verify_catalog(&catalog)
+        .map_err(|e| e.to_string())?;
+
+    let external_traces: Vec<PreTokenizedTrace> = match cfg.teacher_traces_path {
+        Some(ref path) => {
+            let loaded = load_traces_jsonl(path)?;
+            for tr in &loaded {
+                leak_guard.verify_trace(tr).map_err(|e| e.to_string())?;
+            }
+            loaded
+        }
+        None => Vec::new(),
+    };
+
     // Load persistent in-process Confucius4-R2T2 verifier once (reused across all rounds)
     let r2t2_verifier =
         R2T2Verifier::load_or_fallback(cfg.r2t2_bin.clone(), cfg.r2t2_model.clone(), device);
 
-    // Build unified HarnessProviders
-    let forma_truth_harness = DeterministicContextHarness {
-        harness_id: "forma_scene_truth_z".into(),
-        kind: HarnessKind::DeterministicTruth,
-        teacher_system: None,
-        context_prefix: "Verified 3D scene geometry truth (from Forma renderer): ".into(),
-    };
-
     // Baseline holdout evaluation on frozen M_0 (or current active M_t)
-    apply_active_snapshot(&mut model, &base_depth_backup, &ledger)?;
+    let initial_bundle = load_active_bundle(&model, &ledger)?;
+    model
+        .apply_internalization(initial_bundle.as_ref())
+        .map_err(|e| format!("apply active snapshot: {e}"))?;
     let mut current_holdout = evaluate_full_holdout(
         &model,
         cfg,
@@ -319,7 +395,7 @@ pub fn run_dual_loop(
         stop,
     )?;
     eprintln!(
-        "[dual-loop] Baseline M_t holdout: tts={:.2} asr={:.2} speech_cf={:.2} vis_script={:.2} vis_read={:.2} vis_cf={:.2} | prot(tts_cer={:.3}, txt={:.2}, vis={:.2}) | prosody_f0={:?}",
+        "[dual-loop] Baseline M_t holdout: tts={:.2} asr={:.2} speech_cf={:.2} vis_script={:.2} vis_read={:.2} vis_cf={:.2} | prot(tts_cer={:.3}, txt={:.2}, vis={:.2}) | prosody_f0={:?} | cost(txt_tok={:.1}, tts_f={:.1}, vis_tok={:.1})",
         current_holdout.speech_tts_pass_rate,
         current_holdout.speech_asr_pass_rate,
         current_holdout.speech_cf_pass_rate,
@@ -330,6 +406,9 @@ pub fn run_dual_loop(
         current_holdout.protection_text_acc,
         current_holdout.protection_vision_acc,
         current_holdout.tts_prosody_f0_hz,
+        current_holdout.finale_cost.mean_text_tokens,
+        current_holdout.finale_cost.mean_tts_frames,
+        current_holdout.finale_cost.mean_vision_tokens,
     );
 
     let start_round = ledger.rounds.len() + 1;
@@ -349,12 +428,12 @@ pub fn run_dual_loop(
         // --- STAGE 1: Diagnose Student M_t vs Frozen Teacher(M_0 + Harness) ---
         let mut outcomes: Vec<PairedDiagnosticOutcome> = Vec::new();
         let mut new_controlled_replay: Vec<ControlledReplayEntry> = Vec::new();
-        let active_cache = ActiveSnapshotCache::prepare(&mut model, &base_depth_backup, &ledger)?;
+        let active_bundle = load_active_bundle(&model, &ledger)?;
 
         let t_diag_sp = Instant::now();
         diagnose_speech_families(
             &mut model,
-            &active_cache,
+            active_bundle.as_ref(),
             cfg,
             round,
             &budgets,
@@ -374,8 +453,10 @@ pub fn run_dual_loop(
         let t_diag_vis = Instant::now();
         diagnose_visual_families(
             &mut model,
-            &active_cache,
+            active_bundle.as_ref(),
             cfg,
+            &catalog,
+            cfg.harness_catalog_path.is_some(),
             &renderer,
             round,
             &budgets,
@@ -383,7 +464,6 @@ pub fn run_dual_loop(
             &vis_read_all,
             &scene_cache_dir,
             &round_dir,
-            &forma_truth_harness,
             &mut outcomes,
             &mut new_controlled_replay,
             stop,
@@ -393,9 +473,21 @@ pub fn run_dual_loop(
             "[round {round}] Diagnostics finished: speech={diag_sp_s:.1}s, visual={diag_vis_s:.1}s"
         );
 
-        // --- STAGE 2: Asymmetric Verified Gap Filter + Holm Precheck + Quarantine ---
-        let (admitted_now, quarantined_now) =
-            ledger.filter_and_admit_round(round, &outcomes, cfg.seed + round as u64 * 1009);
+        // --- STAGE 2: LeakGuard + Cluster Sign-Flip + Holm + LOBO -> VerifiedCorpus / QuarantinedCorpus ---
+        let (verified_corpus, quarantined_corpus, lobo_verdict) = leak_guard
+            .admit_round(
+                &mut ledger,
+                round,
+                &outcomes,
+                &external_traces,
+                &[],
+                cfg.seed + round as u64 * 1009,
+            )
+            .map_err(|e| e.to_string())?;
+        let quarantined_exported = quarantined_corpus
+            .append_jsonl(&cfg.state_dir.join("quarantined_sc_rollouts.jsonl"))?;
+        let admitted_now = verified_corpus.admitted_this_round();
+        let quarantined_now = quarantined_corpus.families.clone();
         let mut replay_added = 0usize;
         for cr in new_controlled_replay {
             if ledger.add_controlled_replay(cr, &holdout_ids)? {
@@ -403,21 +495,26 @@ pub fn run_dual_loop(
             }
         }
         eprintln!(
-            "[round {round}] Verified gap gate: admitted_now={} (cumulative={}), quarantined={:?}, controlled_self_replay_added={}",
+            "[round {round}] Verified gap gate: admitted_now={} (cumulative={}, traces={}), lobo={:?} (p_gen={:.4}), quarantined={:?} (exported_sc={}), controlled_self_replay_added={}",
             admitted_now,
-            ledger.verified_replay.len(),
+            verified_corpus.cumulative_gaps().len(),
+            verified_corpus.pretokenized_traces().len(),
+            lobo_verdict.label,
+            lobo_verdict.p_gen,
             quarantined_now,
+            quarantined_exported,
             replay_added
         );
 
-        // --- STAGE 3: Full Refit from Frozen M_0 (NEVER stack on M_t!) ---
-        reset_to_frozen_m0(&mut model, &base_depth_backup)?;
+        // --- STAGE 3: Full 3-Channel Refit from Frozen M_0 (NEVER stack on M_t!) ---
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("reset to frozen M_0 before Channel A: {e}"))?;
 
         let (depth_channel, candidate_depth_patch) = fit_depth_channel_from_m0(
             &mut model,
-            &base_depth_backup,
             cfg,
-            &ledger,
+            &verified_corpus,
             &tts_prosody_all,
             &tts_norm_all,
             &plain_tts_all,
@@ -425,12 +522,14 @@ pub fn run_dual_loop(
             stop,
         )?;
 
-        reset_to_frozen_m0(&mut model, &base_depth_backup)?;
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("reset to frozen M_0 before Channel B: {e}"))?;
 
         let (rekey_channel, candidate_rekey_host) = fit_rekey_channel_from_m0(
             &mut model,
             cfg,
-            &ledger,
+            &verified_corpus,
             &r2t2_verifier,
             &asr_num_all,
             &asr_pause_all,
@@ -443,34 +542,39 @@ pub fn run_dual_loop(
             stop,
         )?;
 
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("reset to frozen M_0 before Channel C: {e}"))?;
+
+        let (view_channel, candidate_view_spec) = fit_view_channel_from_m0(
+            &mut model,
+            cfg,
+            &catalog,
+            &verified_corpus,
+            &renderer,
+            &vis_read_all,
+            &vis_prot_all,
+            &scene_cache_dir,
+            &round_dir,
+            stop,
+        )?;
+
         // --- STAGE 4: Bare Candidate Evaluation on Strictly Isolated Holdouts + Counterfactuals ---
-        reset_to_frozen_m0(&mut model, &base_depth_backup)?;
-        if let Some(ref dp) = candidate_depth_patch {
-            if depth_channel.gamma > 0.0 && depth_channel.kept_steps_or_layers > 0 {
-                model
-                    .depth
-                    .apply_inplace_patch(dp)
-                    .map_err(|e| format!("apply candidate depth patch: {e}"))?;
-            }
-        }
-        if let Some(ref rk) = candidate_rekey_host {
-            if rekey_channel.gamma > 0.0 && rekey_channel.kept_steps_or_layers > 0 {
-                let mut dev_bank = rk
-                    .to_device(device)
-                    .map_err(|e| format!("load candidate rekey to device: {e}"))?;
-                dev_bank.gamma = rekey_channel.gamma;
-                model
-                    .text
-                    .install_rekey_bank(dev_bank)
-                    .map_err(|e| format!("install candidate rekey: {e}"))?;
-            }
-        }
+        let candidate_bundle = InternalizationBundle {
+            depth: candidate_depth_patch
+                .filter(|_| depth_channel.gamma > 0.0 && depth_channel.kept_steps_or_layers > 0),
+            rekey: candidate_rekey_host
+                .filter(|_| rekey_channel.gamma > 0.0 && rekey_channel.kept_steps_or_layers > 0)
+                .map(|rk| (rk, rekey_channel.gamma)),
+            view: candidate_view_spec
+                .filter(|_| view_channel.gamma > 0.0 && view_channel.kept_steps_or_layers > 0),
+        };
+        model
+            .apply_internalization(Some(&candidate_bundle))
+            .map_err(|e| format!("apply 3-channel candidate bundle: {e}"))?;
 
         let t_eval = Instant::now();
-        let candidate_holdout = if (depth_channel.gamma > 0.0
-            && depth_channel.kept_steps_or_layers > 0)
-            || (rekey_channel.gamma > 0.0 && rekey_channel.kept_steps_or_layers > 0)
-        {
+        let candidate_holdout = if !candidate_bundle.is_empty() {
             evaluate_full_holdout(
                 &model,
                 cfg,
@@ -497,11 +601,13 @@ pub fn run_dual_loop(
             t_eval.elapsed().as_secs_f64()
         );
 
-        let (promoted, reason) = DualLoopLedger::decide_promotion(
+        let (promoted, reason) = DualLoopLedger::decide_promotion_with_policy(
             &current_holdout,
             &candidate_holdout,
             &depth_channel,
             &rekey_channel,
+            &view_channel,
+            &cfg.finale_cost_policy,
         );
 
         let snap = RoundSnapshot {
@@ -515,6 +621,8 @@ pub fn run_dual_loop(
             controlled_replay_added: replay_added,
             depth_channel,
             rekey_channel,
+            view_channel,
+            lobo_verdict: Some(lobo_verdict),
             baseline_holdout: current_holdout.clone(),
             candidate_holdout: candidate_holdout.clone(),
         };
@@ -540,13 +648,19 @@ pub fn run_dual_loop(
         );
     }
 
+    let final_bundle = load_active_bundle(&model, &ledger)?;
+    model
+        .apply_internalization(final_bundle.as_ref())
+        .map_err(|e| format!("restore final active snapshot: {e}"))?;
+
     Ok(ledger)
 }
 
 /// Export the active promoted snapshot (or specified round) to standalone deployment artifacts:
-/// - If a `DepthInplacePatch` exists, materializes a standard standalone `LFM3-Omni-2B` checkpoint
-///   directory (`model.safetensors` with dormant neurons rewritten in-place, zero hooks / 0 FLOPs).
-/// - If a `rekey-lfm3-v1` bank exists, copies `rekey_config.json` + `rekey.safetensors` cleanly.
+/// - Materializes a standard standalone `LFM3-Omni-2B` checkpoint directory when Channel A
+///   (`DepthInplacePatch`) or Channel C (`ViewEditSpec`) is active, enforcing mandatory post-write
+///   disk re-read `verify_safetensors_byte_check` and writing `basersi_edit.json`.
+/// - Copies `rekey_config.json` + `rekey.safetensors` into `rekey_lfm3_v1/` when Channel B is active.
 pub fn export_promoted_artifacts(
     state_dir: &Path,
     round_override: Option<usize>,
@@ -567,22 +681,38 @@ pub fn export_promoted_artifacts(
         .ok_or_else(|| format!("round {target_round} not found"))?;
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
-    let mut exported_depth = None;
-    if let Some(ref dp_dir) = snap.depth_channel.artifact_dir {
-        let patch = DepthInplacePatch::load(Path::new(dp_dir))
-            .map_err(|e| format!("load depth patch: {e}"))?;
-        let standalone_dir = out_dir.join("standalone_checkpoint");
-        export_standalone_depth_checkpoint(
-            Path::new(&ledger.base_model_path),
-            &patch,
-            &standalone_dir,
-        )
-        .map_err(|e| format!("export standalone checkpoint: {e}"))?;
-        exported_depth = Some(standalone_dir.display().to_string());
-    }
+    let depth_patch = match snap.depth_channel.artifact_dir {
+        Some(ref dp_dir) if snap.depth_channel.gamma > 0.0 => Some(
+            DepthInplacePatch::load(Path::new(dp_dir))
+                .map_err(|e| format!("load depth patch: {e}"))?,
+        ),
+        _ => None,
+    };
+    let view_spec = match snap.view_channel.artifact_dir {
+        Some(ref v_dir) if snap.view_channel.gamma > 0.0 => {
+            let p = Path::new(v_dir).join("view_edit_config.json");
+            let bytes =
+                std::fs::read(&p).map_err(|e| format!("read view_edit_config.json: {e}"))?;
+            let spec: ViewEditSpec = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parse view_edit_config.json: {e}"))?;
+            Some(spec)
+        }
+        _ => None,
+    };
+
+    let bundle = InternalizationBundle {
+        depth: depth_patch,
+        rekey: None,
+        view: view_spec.clone(),
+    };
+    let receipt =
+        export_internalized_checkpoint(Path::new(&ledger.base_model_path), &bundle, out_dir, false)
+            .map_err(|e| format!("export internalized checkpoint: {e}"))?;
 
     let mut exported_rekey = None;
-    if let Some(ref rk_dir) = snap.rekey_channel.artifact_dir {
+    if let Some(ref rk_dir) = snap.rekey_channel.artifact_dir
+        && snap.rekey_channel.gamma > 0.0
+    {
         let dst = out_dir.join("rekey_lfm3_v1");
         std::fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
         for fname in ["rekey_config.json", "rekey.safetensors"] {
@@ -597,122 +727,823 @@ pub fn export_promoted_artifacts(
     Ok(json!({
         "round": target_round,
         "promoted": snap.promoted,
-        "standalone_checkpoint": exported_depth,
+        "standalone_checkpoint": receipt.checkpoint_dir.as_ref().map(|p| p.display().to_string()),
         "rekey_dir": exported_rekey,
+        "view_edit": view_spec,
+        "marker_path": receipt.marker_path.as_ref().map(|p| p.display().to_string()),
+        "marker_sha256": receipt.marker_sha256,
+        "byte_check": receipt.byte_check,
     }))
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers: state restore, external asset caching, inference, fitting
+// CLI subcommand orchestrators: `dual-capture` and `dual-propose`
 // ---------------------------------------------------------------------------
 
-/// In-memory zero-copy switcher between active student `M_t` and frozen base `M_0` during
-/// diagnostics (loads disk artifacts ONCE per round instead of 72+ times per round).
-struct ActiveSnapshotCache {
-    base_depth: Vec<SwiGluBackup>,
-    active_depth: Option<Vec<SwiGluBackup>>,
-    active_rekey_gamma: f32,
+#[cfg(feature = "native")]
+#[derive(Clone, Debug)]
+pub struct DualCaptureConfig {
+    pub model_dir: PathBuf,
+    pub loop_adapter_dir: Option<PathBuf>,
+    pub loop_depth: usize,
+    pub state_dir: PathBuf,
+    pub forma_bin: PathBuf,
+    pub agent_program: PathBuf,
+    pub agent_args: Vec<String>,
+    pub rollouts_per_task: usize,
+    pub limit_tasks: usize,
+    pub pool_size: usize,
+    pub timeout_secs: u64,
+    pub output_path: PathBuf,
+    pub seed: u64,
 }
 
-impl ActiveSnapshotCache {
-    fn prepare(
-        model: &mut OmniModel,
-        base_depth: &[SwiGluBackup],
-        ledger: &DualLoopLedger,
-    ) -> Result<Self, String> {
-        apply_active_snapshot(model, base_depth, ledger)?;
-        let active_depth = ledger.active_snapshot().and_then(|s| {
-            (s.depth_channel.gamma > 0.0 && s.depth_channel.artifact_dir.is_some())
-                .then(|| model.depth.snapshot_weights())
-        });
-        let active_rekey_gamma = ledger
-            .active_snapshot()
-            .filter(|s| s.rekey_channel.gamma > 0.0 && s.rekey_channel.artifact_dir.is_some())
-            .map_or(0.0, |s| s.rekey_channel.gamma);
-        Ok(Self {
-            base_depth: base_depth.to_vec(),
-            active_depth,
-            active_rekey_gamma,
+#[cfg(feature = "native")]
+pub fn run_dual_capture(
+    cfg: &DualCaptureConfig,
+    precision: Precision,
+    device: &Device,
+    stop: &AtomicBool,
+) -> Result<serde_json::Value, String> {
+    std::fs::create_dir_all(&cfg.state_dir).map_err(|e| e.to_string())?;
+    let renderer = FormaSandboxRenderer::new(FormaSandboxConfig {
+        forma_bin: cfg.forma_bin.clone(),
+        ..Default::default()
+    });
+    let mut model = OmniModel::load(&cfg.model_dir, precision, device)
+        .map_err(|e| format!("load LFM3-Omni-2B: {e}"))?;
+    if let Some(ref ad_dir) = cfg.loop_adapter_dir {
+        model
+            .text
+            .install_loop_adapter_from_dir(ad_dir, None)
+            .map_err(|e| format!("install loop-lfm3-v1 adapter: {e}"))?;
+    }
+    if let Some(mut rt) = model.text.loop_runtime() {
+        rt.depth = cfg.loop_depth;
+        model
+            .text
+            .set_loop_runtime(rt)
+            .map_err(|e| format!("set loop runtime: {e}"))?;
+    }
+
+    let tts_norm_all = build_tts_norm_dataset();
+    let tts_prosody_all = build_tts_prosody_dataset();
+    let asr_num_all = build_asr_number_dataset();
+    let asr_pause_all = build_asr_pause_dataset();
+    let plain_tts_all = build_plain_tts_protection_dataset();
+    let vis_script_all = build_script_authoring_dataset();
+    let vis_read_all = build_visual_reading_dataset();
+    let vis_prot_all = build_visual_protection_dataset();
+    let (_, leak_guard) = build_dataset_manifest_and_leak_guard(
+        &tts_norm_all,
+        &tts_prosody_all,
+        &asr_num_all,
+        &asr_pause_all,
+        &plain_tts_all,
+        &vis_script_all,
+        &vis_read_all,
+        &vis_prot_all,
+        &cfg.state_dir.join("external_audio"),
+        &cfg.state_dir.join("rendered_scenes"),
+    );
+
+    let catalog = HarnessCatalog::default_builtin();
+    let checklist_prefix = catalog
+        .resolve_for_family("visual_script_authoring")
+        .map(|e| e.context_prefix.clone())
+        .unwrap_or_default();
+    let teacher_prefix_ids = model
+        .tokenizer
+        .encode(&checklist_prefix)
+        .map_err(|e| format!("encode teacher prefix: {e}"))?;
+
+    let fit_items: Vec<ScriptAuthoringItem> = vis_script_all
+        .into_iter()
+        .filter(|i| i.split == Split::Fit)
+        .take(cfg.limit_tasks.max(1))
+        .collect();
+    let item_lookup: BTreeMap<String, ScriptAuthoringItem> = fit_items
+        .iter()
+        .map(|i| (i.item_id.clone(), i.clone()))
+        .collect();
+
+    let mut tasks = Vec::new();
+    let g_count = cfg.rollouts_per_task.max(1);
+    for item in &fit_items {
+        for r_idx in 0..g_count {
+            tasks.push(RolloutTaskSpec {
+                rollout_id: format!("{}_g{}", item.item_id, r_idx),
+                task_id: item.item_id.clone(),
+                cluster_id: item.item_id.clone(),
+                family_id: "visual_script_authoring".into(),
+                modality: LoopModality::VisualScript,
+                harness_id: "forma_script_repair_checklist".into(),
+                mode: GatewayMode::Train,
+                input: json!({
+                    "item_id": item.item_id,
+                    "prompt_text": item.prompt_text,
+                }),
+                teacher_prefix_token_ids: teacher_prefix_ids.clone(),
+            });
+        }
+    }
+
+    let eval_dir = cfg.state_dir.join("capture_eval");
+    std::fs::create_dir_all(&eval_dir).map_err(|e| e.to_string())?;
+    let reconciler = LocalReconciler {
+        program: cfg.agent_program.clone(),
+        args: cfg.agent_args.clone(),
+        env_map: BTreeMap::from([
+            ("TASK_ID".into(), "input.item_id".into()),
+            ("TASK_PROMPT".into(), "input.prompt_text".into()),
+        ]),
+        pool_size: cfg.pool_size.max(1),
+        max_spawns_per_minute: 120,
+        grace: Duration::from_secs(2),
+        timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
+        evaluator: std::sync::Arc::new(move |task, triplets| {
+            let Some(last) = triplets.last() else {
+                return (0.0, false, false);
+            };
+            let Some(item) = item_lookup.get(&task.task_id) else {
+                return (0.0, false, false);
+            };
+            let png = eval_dir.join(format!("{}.png", task.rollout_id));
+            let (ok, score, _, _) =
+                verify_authored_script(item, &last.assistant_text, &renderer, &png);
+            (score, ok, ok)
+        }),
+    };
+
+    let mut gw_cfg = GatewayConfig::default();
+    gw_cfg.train_sampling.seed = cfg.seed;
+    let mut gateway = RolloutGateway::new(gw_cfg);
+    let mut adapter = OmniLoopModelAdapter::new(&mut model, "looplfm3-2b");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("build tokio runtime: {e}"))?;
+    let batch =
+        rt.block_on(gateway.serve_group(1, &mut adapter, &reconciler, &tasks, true, stop))?;
+
+    let mut clean_traces = Vec::new();
+    for tr in &batch.projected_traces {
+        leak_guard.verify_trace(tr).map_err(|e| e.to_string())?;
+        clean_traces.push(tr.clone());
+    }
+    save_traces_jsonl(&cfg.output_path, &clean_traces)?;
+    let q_corpus = QuarantinedCorpus {
+        families: Vec::new(),
+        records: batch.quarantined.clone(),
+    };
+    let q_written = q_corpus.append_jsonl(&cfg.state_dir.join("quarantined_sc_rollouts.jsonl"))?;
+
+    Ok(json!({
+        "rollouts_total": batch.rollouts.len(),
+        "projected_traces": clean_traces.len(),
+        "quarantined_exported": q_written,
+        "prefix_merges_clean": batch.prefix_merges_clean,
+        "mismatches": batch.mismatches,
+        "output_path": cfg.output_path.display().to_string(),
+    }))
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Debug)]
+pub struct DualProposeConfig {
+    pub dual_cfg: DualLoopConfig,
+    pub agent_cmd: Option<PathBuf>,
+    pub agent_args: Vec<String>,
+    pub max_iters: usize,
+    pub patience: usize,
+    pub budget_calls: usize,
+    pub budget_tokens: usize,
+}
+
+#[cfg(feature = "native")]
+struct RefCellModelPort<'a, 'm> {
+    cell: &'a RefCell<&'m mut OmniModel>,
+}
+
+#[cfg(feature = "native")]
+impl LoopModelPort for RefCellModelPort<'_, '_> {
+    fn model_name(&self) -> &str {
+        "looplfm3-2b"
+    }
+
+    fn infer_chat(
+        &mut self,
+        req: &GatewayChatRequest,
+        stop: &AtomicBool,
+    ) -> Result<GatewayChatOutput, String> {
+        let mut guard = self.cell.borrow_mut();
+        let mut adapter = OmniLoopModelAdapter::new(&mut guard, "looplfm3-2b");
+        adapter.infer_chat(req, stop)
+    }
+}
+
+#[cfg(feature = "native")]
+struct DualLoopValEvaluator<'a, 'm> {
+    cell: &'a RefCell<&'m mut OmniModel>,
+    renderer: &'a FormaSandboxRenderer,
+    vis_script_val: Vec<&'a ScriptAuthoringItem>,
+    vis_read_val: Vec<&'a VisualReadingItem>,
+    vis_prot: &'a [VisualProtectionItem],
+    scene_cache_dir: &'a Path,
+    eval_dir: PathBuf,
+}
+
+#[cfg(feature = "native")]
+impl CandidateEvaluator for DualLoopValEvaluator<'_, '_> {
+    fn evaluate_candidate(
+        &mut self,
+        current_catalog: &HarnessCatalog,
+        candidate: &DeclarativeHarnessEntry,
+        stop: &AtomicBool,
+    ) -> Result<ProposerValBatch, String> {
+        std::fs::create_dir_all(&self.eval_dir).map_err(|e| e.to_string())?;
+        let mut model = self.cell.borrow_mut();
+
+        let eval_under =
+            |m: &mut OmniModel,
+             entry: Option<&DeclarativeHarnessEntry>,
+             tag: &str|
+             -> Result<(Vec<(String, String, f64)>, FinaleCostMetrics, f64), String> {
+                let bundle =
+                    entry
+                        .and_then(|e| e.view_override.clone())
+                        .map(|v| InternalizationBundle {
+                            depth: None,
+                            rekey: None,
+                            view: Some(v),
+                        });
+                m.apply_internalization(bundle.as_ref())
+                    .map_err(|e| format!("apply proposer view override: {e}"))?;
+
+                let mut scores = Vec::new();
+                let mut txt_toks = 0usize;
+                let mut txt_calls = 0usize;
+                let mut vis_toks = 0usize;
+                let mut vis_imgs = 0usize;
+                let t0 = Instant::now();
+
+                if entry.is_none_or(|e| e.matches_family("visual_spatial_reading")) {
+                    for item in &self.vis_read_val {
+                        let png = self
+                            .scene_cache_dir
+                            .join(format!("{}_base.png", item.item_id));
+                        let ren = self.renderer.render_and_extract(
+                            &item.base_script,
+                            item.base_view,
+                            &png,
+                        )?;
+                        let Some(exp) = expected_visual_answer(&ren.truth, item.question_kind)
+                        else {
+                            continue;
+                        };
+                        if let Ok(PreparedMedia::Image(t)) = m.prepare_image(&ren.png_bytes) {
+                            vis_toks += t.dims()[0];
+                            vis_imgs += 1;
+                        }
+                        let truth = ren.truth.to_privileged_context();
+                        let (sys, u_txt) = if let Some(e) = entry {
+                            let tp = e.build_teacher_prompt(&HarnessInput {
+                                family_id: "visual_spatial_reading",
+                                student_system: Some("Answer concisely."),
+                                student_user_text: &item.question_text,
+                                audio_path: None,
+                                image_path: Some(&png),
+                                deterministic_hint: Some(&truth),
+                            })?;
+                            (tp.system_prompt, tp.user_text)
+                        } else {
+                            (Some("Answer concisely.".into()), item.question_text.clone())
+                        };
+                        let (reply, toks) = generate_text_reply(
+                            m,
+                            sys.as_deref(),
+                            &[InputPart::Image(ren.png_bytes), InputPart::Text(u_txt)],
+                            16,
+                            stop,
+                        )?;
+                        txt_toks += toks.len();
+                        txt_calls += 1;
+                        let ok = parse_visual_answer(&reply, item.question_kind).as_deref()
+                            == Some(exp.as_str());
+                        scores.push((
+                            "visual_spatial_reading".to_string(),
+                            item.item_id.clone(),
+                            if ok { 1.0 } else { 0.0 },
+                        ));
+                    }
+                }
+
+                if entry.is_none_or(|e| e.matches_family("visual_script_authoring")) {
+                    for item in &self.vis_script_val {
+                        let (sys, u_txt) = if let Some(e) = entry {
+                            let tp = e.build_teacher_prompt(&HarnessInput {
+                                family_id: "visual_script_authoring",
+                                student_system: Some("Respond with valid Forma-Pipe code only."),
+                                student_user_text: &item.prompt_text,
+                                audio_path: None,
+                                image_path: None,
+                                deterministic_hint: None,
+                            })?;
+                            (tp.system_prompt, tp.user_text)
+                        } else {
+                            (
+                                Some("Respond with valid Forma-Pipe code only.".into()),
+                                item.prompt_text.clone(),
+                            )
+                        };
+                        let (reply, toks) = generate_text_reply(
+                            m,
+                            sys.as_deref(),
+                            &[InputPart::Text(u_txt)],
+                            160,
+                            stop,
+                        )?;
+                        txt_toks += toks.len();
+                        txt_calls += 1;
+                        let out_png = self.eval_dir.join(format!("{tag}_{}.png", item.item_id));
+                        let (_, sc, _, _) =
+                            verify_authored_script(item, &reply, self.renderer, &out_png);
+                        scores.push(("visual_script_authoring".into(), item.item_id.clone(), sc));
+                    }
+                }
+
+                let mut prot_ok = 0usize;
+                for p_item in self.vis_prot {
+                    let png = self.scene_cache_dir.join(format!("{}.png", p_item.item_id));
+                    let bytes = std::fs::read(&png).map_err(|e| e.to_string())?;
+                    let (reply, _) = generate_text_reply(
+                        m,
+                        Some("Answer with one word."),
+                        &[
+                            InputPart::Image(bytes),
+                            InputPart::Text(p_item.question_text.clone()),
+                        ],
+                        12,
+                        stop,
+                    )?;
+                    if parse_visual_answer(&reply, VisualQuestionKind::LeftmostColor).as_deref()
+                        == Some(p_item.expected_answer.as_str())
+                    {
+                        prot_ok += 1;
+                    }
+                }
+                let prot_acc = if self.vis_prot.is_empty() {
+                    1.0
+                } else {
+                    prot_ok as f64 / self.vis_prot.len() as f64
+                };
+                m.apply_internalization(None)
+                    .map_err(|e| format!("restore M_0 after proposer val: {e}"))?;
+
+                let cost = FinaleCostMetrics {
+                    mean_text_tokens: if txt_calls == 0 {
+                        0.0
+                    } else {
+                        txt_toks as f64 / txt_calls as f64
+                    },
+                    mean_tts_frames: 0.0,
+                    mean_vision_tokens: if vis_imgs == 0 {
+                        0.0
+                    } else {
+                        vis_toks as f64 / vis_imgs as f64
+                    },
+                    mean_wall_ms: t0.elapsed().as_secs_f64() * 1000.0 / txt_calls.max(1) as f64,
+                };
+                Ok((scores, cost, prot_acc))
+            };
+
+        let prev_entry = candidate
+            .target_families
+            .first()
+            .and_then(|fid| current_catalog.resolve_for_family(fid));
+        let (base_scores, base_cost, base_prot) = eval_under(&mut model, prev_entry, "base")?;
+        let (cand_scores, cand_cost, cand_prot) = eval_under(&mut model, Some(candidate), "cand")?;
+
+        let mut paired = Vec::new();
+        for ((fam, cid, b_sc), (_, _, c_sc)) in base_scores.into_iter().zip(cand_scores) {
+            paired.push(ValPairScore {
+                family_id: fam,
+                cluster_id: cid,
+                baseline_score: b_sc,
+                candidate_score: c_sc,
+            });
+        }
+        Ok(ProposerValBatch {
+            scores: paired,
+            baseline_cost: base_cost,
+            candidate_cost: cand_cost,
+            protection_ok: cand_prot + 0.02 >= base_prot,
         })
     }
+}
 
-    fn activate_student(&self, model: &mut OmniModel) -> Result<(), String> {
-        if let Some(ref ad) = self.active_depth {
-            model
-                .depth
-                .restore_weights(ad)
-                .map_err(|e| format!("restore active depth snapshot: {e}"))?;
-        } else {
-            model
-                .depth
-                .restore_weights(&self.base_depth)
-                .map_err(|e| format!("restore base depth: {e}"))?;
-        }
-        if self.active_rekey_gamma > 0.0 {
-            model
-                .text
-                .set_rekey_gamma(self.active_rekey_gamma)
-                .map_err(|e| format!("enable active rekey gamma: {e}"))?;
-        }
-        Ok(())
-    }
-
-    fn activate_frozen_m0(&self, model: &mut OmniModel) -> Result<(), String> {
+#[cfg(feature = "native")]
+pub fn run_dual_propose(
+    cfg: &DualProposeConfig,
+    precision: Precision,
+    device: &Device,
+    stop: &AtomicBool,
+) -> Result<ProposerReport, String> {
+    let dcfg = &cfg.dual_cfg;
+    std::fs::create_dir_all(&dcfg.state_dir).map_err(|e| e.to_string())?;
+    let renderer = FormaSandboxRenderer::new(FormaSandboxConfig {
+        forma_bin: dcfg.forma_bin.clone(),
+        ..Default::default()
+    });
+    let mut model = OmniModel::load(&dcfg.model_dir, precision, device)
+        .map_err(|e| format!("load LFM3-Omni-2B: {e}"))?;
+    if let Some(ref ad_dir) = dcfg.loop_adapter_dir {
         model
-            .depth
-            .restore_weights(&self.base_depth)
-            .map_err(|e| format!("restore frozen M_0 depth: {e}"))?;
-        if self.active_rekey_gamma > 0.0 {
-            model
-                .text
-                .set_rekey_gamma(0.0)
-                .map_err(|e| format!("disable rekey for frozen M_0: {e}"))?;
-        }
-        Ok(())
+            .text
+            .install_loop_adapter_from_dir(ad_dir, None)
+            .map_err(|e| format!("install loop-lfm3-v1 adapter: {e}"))?;
     }
-}
+    if let Some(mut rt) = model.text.loop_runtime() {
+        rt.depth = dcfg.loop_depth;
+        model
+            .text
+            .set_loop_runtime(rt)
+            .map_err(|e| format!("set loop runtime: {e}"))?;
+    }
 
-fn reset_to_frozen_m0(model: &mut OmniModel, base_depth: &[SwiGluBackup]) -> Result<(), String> {
-    model.text.clear_rekey_bank();
-    model
-        .depth
-        .restore_weights(base_depth)
-        .map_err(|e| format!("restore base DepthDecoder: {e}"))?;
-    Ok(())
-}
+    let tts_norm_all = build_tts_norm_dataset();
+    let tts_prosody_all = build_tts_prosody_dataset();
+    let asr_num_all = build_asr_number_dataset();
+    let asr_pause_all = build_asr_pause_dataset();
+    let plain_tts_all = build_plain_tts_protection_dataset();
+    let vis_script_all = build_script_authoring_dataset();
+    let vis_read_all = build_visual_reading_dataset();
+    let vis_prot_all = build_visual_protection_dataset();
+    let ext_audio_dir = dcfg.state_dir.join("external_audio");
+    let scene_cache_dir = dcfg.state_dir.join("rendered_scenes");
+    prepare_external_assets(
+        dcfg,
+        &renderer,
+        &asr_num_all,
+        &asr_pause_all,
+        &vis_read_all,
+        &vis_prot_all,
+        &ext_audio_dir,
+        &scene_cache_dir,
+    )?;
+    let (_, leak_guard) = build_dataset_manifest_and_leak_guard(
+        &tts_norm_all,
+        &tts_prosody_all,
+        &asr_num_all,
+        &asr_pause_all,
+        &plain_tts_all,
+        &vis_script_all,
+        &vis_read_all,
+        &vis_prot_all,
+        &ext_audio_dir,
+        &scene_cache_dir,
+    );
 
-fn apply_active_snapshot(
-    model: &mut OmniModel,
-    base_depth: &[SwiGluBackup],
-    ledger: &DualLoopLedger,
-) -> Result<(), String> {
-    reset_to_frozen_m0(model, base_depth)?;
-    let Some(snap) = ledger.active_snapshot() else {
-        return Ok(());
+    let initial_catalog = match dcfg.harness_catalog_path {
+        Some(ref p) => HarnessCatalog::load_json(p)?,
+        None => HarnessCatalog::default_builtin(),
     };
-    if let Some(ref dp_dir) = snap.depth_channel.artifact_dir {
-        if snap.depth_channel.gamma > 0.0 && Path::new(dp_dir).is_dir() {
-            let patch = DepthInplacePatch::load(Path::new(dp_dir))
-                .map_err(|e| format!("load active depth patch: {e}"))?;
-            model
-                .depth
-                .apply_inplace_patch(&patch)
-                .map_err(|e| format!("apply active depth patch: {e}"))?;
+    leak_guard
+        .verify_catalog(&initial_catalog)
+        .map_err(|e| e.to_string())?;
+
+    // Collect Fit-only diagnostic failures on visual families for proposer dossier construction.
+    let mut fit_outcomes = Vec::new();
+    let mut unused_cr = Vec::new();
+    let fit_budgets = BTreeMap::from([
+        ("visual_script_authoring".to_string(), 6usize),
+        ("visual_spatial_reading".to_string(), 6usize),
+    ]);
+    let prop_diag_dir = dcfg.state_dir.join("proposer_fit_diag");
+    std::fs::create_dir_all(&prop_diag_dir).map_err(|e| e.to_string())?;
+    diagnose_visual_families(
+        &mut model,
+        None,
+        dcfg,
+        &initial_catalog,
+        dcfg.harness_catalog_path.is_some(),
+        &renderer,
+        1,
+        &fit_budgets,
+        &vis_script_all,
+        &vis_read_all,
+        &scene_cache_dir,
+        &prop_diag_dir,
+        &mut fit_outcomes,
+        &mut unused_cr,
+        stop,
+    )?;
+
+    let model_cell = RefCell::new(&mut model);
+    let mut eval = DualLoopValEvaluator {
+        cell: &model_cell,
+        renderer: &renderer,
+        vis_script_val: vis_script_all
+            .iter()
+            .filter(|i| i.split == Split::Val)
+            .collect(),
+        vis_read_val: vis_read_all
+            .iter()
+            .filter(|i| i.split == Split::Val)
+            .collect(),
+        vis_prot: &vis_prot_all,
+        scene_cache_dir: &scene_cache_dir,
+        eval_dir: dcfg.state_dir.join("proposer_val_eval"),
+    };
+    let loop_cfg = ProposerLoopConfig {
+        state_dir: dcfg.state_dir.clone(),
+        round: 1,
+        max_iters: cfg.max_iters,
+        patience: cfg.patience,
+        budget_calls: cfg.budget_calls,
+        budget_tokens: cfg.budget_tokens,
+        alpha: 0.05,
+        sign_flip_iters: 10_000,
+        cost_policy: dcfg.finale_cost_policy.clone(),
+        seed: dcfg.seed,
+    };
+
+    let mut port = RefCellModelPort { cell: &model_cell };
+    let mut driver_box: Box<dyn ProposerDriver + '_> = if let Some(ref prog) = cfg.agent_cmd {
+        Box::new(SandboxedAgentProposer {
+            program: prog.clone(),
+            args: cfg.agent_args.clone(),
+            grace: Duration::from_secs(2),
+            timeout: Duration::from_secs(120),
+            estimated_tokens_per_call: 256,
+        })
+    } else {
+        Box::new(LoopModelProposer {
+            model: &mut port,
+            allow_view_edit: dcfg.enable_view_edit,
+            seed: dcfg.seed,
+        })
+    };
+
+    let (_, report) = run_proposer_loop(
+        &loop_cfg,
+        &initial_catalog,
+        &fit_outcomes,
+        &leak_guard,
+        driver_box.as_mut(),
+        &mut eval,
+        stop,
+    )?;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: 3-channel bundle loader, LeakGuard builder, fitting, eval
+// ---------------------------------------------------------------------------
+
+fn sha256_str(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn sha256_file_opt(p: &Path) -> Option<String> {
+    let bytes = std::fs::read(p).ok()?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Some(format!("{:x}", h.finalize()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dataset_manifest_and_leak_guard(
+    tts_norm_all: &[TtsNormItem],
+    tts_prosody_all: &[TtsProsodyItem],
+    asr_num_all: &[AsrNumberItem],
+    asr_pause_all: &[AsrPauseItem],
+    plain_tts_all: &[PlainTtsProtectionItem],
+    vis_script_all: &[ScriptAuthoringItem],
+    vis_read_all: &[VisualReadingItem],
+    vis_prot_all: &[VisualProtectionItem],
+    ext_audio_dir: &Path,
+    scene_cache_dir: &Path,
+) -> (Vec<(String, String)>, LeakGuard) {
+    let mut manifest = Vec::new();
+    let mut protected = Vec::new();
+    let mut allowed_fit = Vec::new();
+
+    for i in tts_norm_all {
+        manifest.push((
+            format!("tts_norm:{}:{:?}", i.item_id, i.split),
+            sha256_str(&format!("{}||{}", i.raw_text, i.spoken_reference)),
+        ));
+        if i.split == Split::Fit {
+            allowed_fit.push(i.raw_text.clone());
+            allowed_fit.push(i.spoken_reference.clone());
+        } else {
+            protected.push(ProtectedItem {
+                item_id: i.item_id.clone(),
+                split_label: format!("{:?}", i.split),
+                sensitive_texts: vec![i.raw_text.clone(), i.spoken_reference.clone()],
+                media_sha256s: vec![],
+            });
         }
     }
-    if let Some(ref rk_dir) = snap.rekey_channel.artifact_dir {
-        if snap.rekey_channel.gamma > 0.0 && Path::new(rk_dir).is_dir() {
-            model
-                .text
-                .install_rekey_bank_from_dir(Path::new(rk_dir))
-                .map_err(|e| format!("install active rekey bank: {e}"))?;
-            model
-                .text
-                .set_rekey_gamma(snap.rekey_channel.gamma)
-                .map_err(|e| format!("set active rekey gamma: {e}"))?;
+    for i in tts_prosody_all {
+        manifest.push((
+            format!("tts_prosody:{}:{:?}", i.item_id, i.split),
+            sha256_str(&i.text),
+        ));
+        if i.split == Split::Fit {
+            allowed_fit.push(i.text.clone());
+        } else {
+            protected.push(ProtectedItem {
+                item_id: i.item_id.clone(),
+                split_label: format!("{:?}", i.split),
+                sensitive_texts: vec![i.text.clone()],
+                media_sha256s: vec![],
+            });
         }
     }
-    Ok(())
+    for i in asr_num_all {
+        manifest.push((
+            format!("asr_num:{}:{:?}", i.item_id, i.split),
+            sha256_str(&format!("{}:{}", i.number, i.swap_number)),
+        ));
+        if i.split == Split::Fit {
+            allowed_fit.push(i.spoken_zh.clone());
+        } else {
+            let mut shas = Vec::new();
+            for p in [
+                ext_audio_dir.join(format!("{}_num_{}.wav", i.item_id, i.number)),
+                ext_audio_dir.join(format!("{}_swap_{}.wav", i.item_id, i.swap_number)),
+            ] {
+                if let Some(s) = sha256_file_opt(&p) {
+                    shas.push(s);
+                }
+            }
+            protected.push(ProtectedItem {
+                item_id: i.item_id.clone(),
+                split_label: format!("{:?}", i.split),
+                sensitive_texts: vec![i.spoken_zh.clone(), i.swap_spoken_zh.clone()],
+                media_sha256s: shas,
+            });
+        }
+    }
+    for i in asr_pause_all {
+        manifest.push((
+            format!("asr_pause:{}:{:?}", i.item_id, i.split),
+            sha256_str(&format!("{}||{}", i.part_a, i.part_b)),
+        ));
+        let joined = format!("{}{}", i.part_a, i.part_b);
+        if i.split == Split::Fit {
+            allowed_fit.push(joined);
+        } else {
+            let mut shas = Vec::new();
+            for suffix in ["paused", "nopause"] {
+                let p = ext_audio_dir.join(format!("{}_{}.wav", i.item_id, suffix));
+                if let Some(s) = sha256_file_opt(&p) {
+                    shas.push(s);
+                }
+            }
+            for id_variant in [
+                i.item_id.clone(),
+                format!("{}_paused", i.item_id),
+                format!("{}_nopause", i.item_id),
+            ] {
+                protected.push(ProtectedItem {
+                    item_id: id_variant,
+                    split_label: format!("{:?}", i.split),
+                    sensitive_texts: vec![joined.clone()],
+                    media_sha256s: shas.clone(),
+                });
+            }
+        }
+    }
+    for i in vis_script_all {
+        manifest.push((
+            format!("vis_script:{}:{:?}", i.item_id, i.split),
+            sha256_str(&format!("{}||{}", i.prompt_text, i.reference_script)),
+        ));
+        if i.split == Split::Fit {
+            allowed_fit.push(i.prompt_text.clone());
+            allowed_fit.push(i.reference_script.clone());
+        } else {
+            protected.push(ProtectedItem {
+                item_id: i.item_id.clone(),
+                split_label: format!("{:?}", i.split),
+                sensitive_texts: vec![i.prompt_text.clone(), i.reference_script.clone()],
+                media_sha256s: vec![],
+            });
+        }
+    }
+    for i in vis_read_all {
+        manifest.push((
+            format!("vis_read:{}:{:?}", i.item_id, i.split),
+            sha256_str(&format!("{}||{}", i.base_script, i.question_text)),
+        ));
+        if i.split == Split::Fit {
+            allowed_fit.push(i.question_text.clone());
+            allowed_fit.push(i.base_script.clone());
+        } else {
+            let mut shas = Vec::new();
+            for suffix in ["base", "rot180", "attr"] {
+                let p = scene_cache_dir.join(format!("{}_{}.png", i.item_id, suffix));
+                if let Some(s) = sha256_file_opt(&p) {
+                    shas.push(s);
+                }
+            }
+            protected.push(ProtectedItem {
+                item_id: i.item_id.clone(),
+                split_label: format!("{:?}", i.split),
+                sensitive_texts: vec![i.base_script.clone(), i.attr_cf_script.clone()],
+                media_sha256s: shas,
+            });
+        }
+    }
+    for i in plain_tts_all {
+        manifest.push((format!("prot_tts:{}", i.item_id), sha256_str(&i.text)));
+        protected.push(ProtectedItem {
+            item_id: i.item_id.clone(),
+            split_label: "Protection".into(),
+            sensitive_texts: vec![i.text.clone()],
+            media_sha256s: vec![],
+        });
+    }
+    for i in vis_prot_all {
+        manifest.push((format!("prot_vis:{}", i.item_id), sha256_str(&i.script)));
+        let mut shas = Vec::new();
+        if let Some(s) = sha256_file_opt(&scene_cache_dir.join(format!("{}.png", i.item_id))) {
+            shas.push(s);
+        }
+        protected.push(ProtectedItem {
+            item_id: i.item_id.clone(),
+            split_label: "Protection".into(),
+            sensitive_texts: vec![i.script.clone()],
+            media_sha256s: shas,
+        });
+    }
+    for &(id, q, _) in TEXT_PROTECTION_QA {
+        manifest.push((format!("prot_txt:{id}"), sha256_str(q)));
+        protected.push(ProtectedItem {
+            item_id: id.into(),
+            split_label: "Protection".into(),
+            sensitive_texts: vec![q.into()],
+            media_sha256s: vec![],
+        });
+    }
+
+    let guard = LeakGuard::new(&protected, &allowed_fit);
+    (manifest, guard)
+}
+
+fn load_round_bundle(
+    model: &OmniModel,
+    snap: &RoundSnapshot,
+) -> Result<InternalizationBundle, String> {
+    let depth = match snap.depth_channel.artifact_dir {
+        Some(ref dp_dir) if snap.depth_channel.gamma > 0.0 && Path::new(dp_dir).is_dir() => Some(
+            DepthInplacePatch::load(Path::new(dp_dir))
+                .map_err(|e| format!("load active depth patch: {e}"))?,
+        ),
+        _ => None,
+    };
+    let rekey = match snap.rekey_channel.artifact_dir {
+        Some(ref rk_dir) if snap.rekey_channel.gamma > 0.0 && Path::new(rk_dir).is_dir() => {
+            let bank = ReKeyBankHost::load(
+                Path::new(rk_dir),
+                model.text.text_config(),
+                model.text.loop_adapter_config(),
+                model.text.active_depth(),
+            )
+            .map_err(|e| format!("load active rekey bank: {e}"))?;
+            Some((bank, snap.rekey_channel.gamma))
+        }
+        _ => None,
+    };
+    let view = match snap.view_channel.artifact_dir {
+        Some(ref v_dir) if snap.view_channel.gamma > 0.0 && Path::new(v_dir).is_dir() => {
+            let p = Path::new(v_dir).join("view_edit_config.json");
+            let bytes =
+                std::fs::read(&p).map_err(|e| format!("read active view_edit_config.json: {e}"))?;
+            let spec: ViewEditSpec = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parse active view_edit_config.json: {e}"))?;
+            Some(spec)
+        }
+        _ => None,
+    };
+    Ok(InternalizationBundle { depth, rekey, view })
+}
+
+fn load_active_bundle(
+    model: &OmniModel,
+    ledger: &DualLoopLedger,
+) -> Result<Option<InternalizationBundle>, String> {
+    let Some(snap) = ledger.active_snapshot() else {
+        return Ok(None);
+    };
+    let bundle = load_round_bundle(model, snap)?;
+    Ok((!bundle.is_empty()).then_some(bundle))
 }
 
 fn prepare_external_assets(
@@ -868,7 +1699,7 @@ fn select_round_items<T>(items: &[T], round: usize, count: usize) -> Vec<(usize,
 #[allow(clippy::too_many_arguments)]
 fn diagnose_speech_families(
     model: &mut OmniModel,
-    active_cache: &ActiveSnapshotCache,
+    active_bundle: Option<&InternalizationBundle>,
     cfg: &DualLoopConfig,
     round: usize,
     budgets: &std::collections::BTreeMap<String, usize>,
@@ -894,7 +1725,9 @@ fn diagnose_speech_families(
         .unwrap_or(8)
         .min(fit_norm.len());
     for (orig_idx, &item) in select_round_items(&fit_norm, round, take_norm) {
-        active_cache.activate_student(model)?;
+        model
+            .apply_internalization(active_bundle)
+            .map_err(|e| format!("activate student M_t: {e}"))?;
         let s_wav = round_dir.join(format!("diag_{}_student.wav", item.item_id));
         let (_s_codes, s_eos) = generate_tts_reply(
             model,
@@ -909,7 +1742,9 @@ fn diagnose_speech_families(
         let s_pass = s_eos && s_ac.rms_dbfs > -42.0 && s_cer <= 0.12;
 
         // Frozen Teacher(M_0 + Deterministic Spoken Expansion Harness)
-        active_cache.activate_frozen_m0(model)?;
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("activate frozen M_0: {e}"))?;
         let t_wav = round_dir.join(format!("diag_{}_teacher.wav", item.item_id));
         let (t_codes, t_eos) = generate_tts_reply(
             model,
@@ -946,10 +1781,12 @@ fn diagnose_speech_families(
             teacher_score: (1.0 - t_cer).clamp(0.0, 1.0),
             counterfactual_passed: t_pass,
             payload: json!({
+                "cluster_id": item.item_id,
                 "raw_text": item.raw_text,
                 "spoken_reference": item.spoken_reference,
                 "student_asr": s_asr,
                 "teacher_asr": t_asr,
+                "student_cer": s_cer,
                 "teacher_codes_len": t_codes.len(),
                 "teacher_codes": t_codes,
             }),
@@ -967,7 +1804,9 @@ fn diagnose_speech_families(
         .unwrap_or(8)
         .min(fit_pros.len());
     for (orig_idx, &item) in select_round_items(&fit_pros, round, take_pros) {
-        active_cache.activate_student(model)?;
+        model
+            .apply_internalization(active_bundle)
+            .map_err(|e| format!("activate student M_t: {e}"))?;
         let s_wav = round_dir.join(format!("diag_{}_student.wav", item.item_id));
         let (_s_codes, s_eos) = generate_tts_reply(
             model,
@@ -985,7 +1824,9 @@ fn diagnose_speech_families(
         let s_score = (1.0 - ((s_f0 - 130.0).abs() / 150.0)).clamp(0.0, 1.0)
             * if s_cer <= 0.25 { 1.0 } else { 0.3 };
 
-        active_cache.activate_frozen_m0(model)?;
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("activate frozen M_0: {e}"))?;
         let t_wav = round_dir.join(format!("diag_{}_teacher.wav", item.item_id));
         let (t_codes, t_eos) = generate_tts_reply(
             model,
@@ -1013,6 +1854,7 @@ fn diagnose_speech_families(
             teacher_score: t_score,
             counterfactual_passed: t_pass,
             payload: json!({
+                "cluster_id": item.item_id,
                 "text": item.text,
                 "student_sys": item.student_sys,
                 "teacher_sys": item.teacher_sys,
@@ -1041,7 +1883,9 @@ fn diagnose_speech_families(
         let ext_wav = ext_audio_dir.join(format!("{}_num_{}.wav", item.item_id, item.number));
         let mut train_wav = ext_wav.clone();
         if orig_idx % 2 == 0 {
-            active_cache.activate_student(model)?;
+            model
+                .apply_internalization(active_bundle)
+                .map_err(|e| format!("activate student M_t: {e}"))?;
             let self_wav = round_dir.join(format!("self_replay_{}.wav", item.item_id));
             if let Ok((_c, eos)) = generate_tts_reply(
                 model,
@@ -1071,7 +1915,9 @@ fn diagnose_speech_families(
         }
 
         let audio_bytes = std::fs::read(&train_wav).map_err(|e| e.to_string())?;
-        active_cache.activate_student(model)?;
+        model
+            .apply_internalization(active_bundle)
+            .map_err(|e| format!("activate student M_t: {e}"))?;
         let (s_txt, _) = generate_text_reply(
             model,
             None,
@@ -1086,7 +1932,9 @@ fn diagnose_speech_families(
         let s_pass = s_ans == Some(item.expected_answer);
 
         // Frozen Teacher(M_0 + External Confucius4-R2T2 Transcript + Deterministic Arithmetic Harness)
-        active_cache.activate_frozen_m0(model)?;
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("activate frozen M_0: {e}"))?;
         let (t_txt, t_pass, t_user_text) = match r2t2.transcribe_zh(&train_wav) {
             Ok(transcript) if !transcript.is_empty() => {
                 let tp = format_r2t2_teacher_prompt(
@@ -1150,6 +1998,7 @@ fn diagnose_speech_families(
             teacher_score: if t_pass { 1.0 } else { 0.0 },
             counterfactual_passed: cf_pass,
             payload: json!({
+                "cluster_id": item.item_id,
                 "audio_path": train_wav.display().to_string(),
                 "student_user_text": ASR_NUMBER_PROMPT,
                 "teacher_user_text": t_user_text,
@@ -1178,7 +2027,9 @@ fn diagnose_speech_families(
             let (samples, sr) = read_wav_mono_f32(&wav)?;
             let ac = analyze_acoustics(&samples, sr, true);
 
-            active_cache.activate_student(model)?;
+            model
+                .apply_internalization(active_bundle)
+                .map_err(|e| format!("activate student M_t: {e}"))?;
             let (s_txt, _) = generate_text_reply(
                 model,
                 None,
@@ -1191,7 +2042,9 @@ fn diagnose_speech_families(
             )?;
             let s_pass = parse_pause_answer(&s_txt) == Some(has_pause);
 
-            active_cache.activate_frozen_m0(model)?;
+            model
+                .apply_internalization(None)
+                .map_err(|e| format!("activate frozen M_0: {e}"))?;
             // Deterministic acoustic measurement verdict computed strictly from the input WAV waveform
             let (cmp, verdict) = if ac.max_internal_pause_ms >= 450.0 {
                 ("超过", "有停顿")
@@ -1226,6 +2079,7 @@ fn diagnose_speech_families(
                 teacher_score: if t_pass { 1.0 } else { 0.0 },
                 counterfactual_passed: t_pass,
                 payload: json!({
+                    "cluster_id": item.item_id,
                     "audio_path": wav.display().to_string(),
                     "student_user_text": ASR_PAUSE_PROMPT,
                     "teacher_user_text": t_user,
@@ -1242,8 +2096,10 @@ fn diagnose_speech_families(
 #[allow(clippy::too_many_arguments)]
 fn diagnose_visual_families(
     model: &mut OmniModel,
-    active_cache: &ActiveSnapshotCache,
+    active_bundle: Option<&InternalizationBundle>,
     _cfg: &DualLoopConfig,
+    catalog: &HarnessCatalog,
+    custom_catalog: bool,
     renderer: &FormaSandboxRenderer,
     round: usize,
     budgets: &std::collections::BTreeMap<String, usize>,
@@ -1251,7 +2107,6 @@ fn diagnose_visual_families(
     vis_read_all: &[VisualReadingItem],
     scene_cache_dir: &Path,
     round_dir: &Path,
-    forma_truth_harness: &DeterministicContextHarness,
     outcomes: &mut Vec<PairedDiagnosticOutcome>,
     controlled_replay: &mut Vec<ControlledReplayEntry>,
     stop: &AtomicBool,
@@ -1267,7 +2122,9 @@ fn diagnose_visual_families(
         .unwrap_or(8)
         .min(fit_vs.len());
     for (_, &item) in select_round_items(&fit_vs, round, take_vs) {
-        active_cache.activate_student(model)?;
+        model
+            .apply_internalization(active_bundle)
+            .map_err(|e| format!("activate student M_t: {e}"))?;
         let (s_txt, _) = generate_text_reply(
             model,
             Some("Respond with valid Forma-Pipe code only."),
@@ -1293,15 +2150,41 @@ fn diagnose_visual_families(
             }
         }
 
-        // Frozen Teacher(M_0 + Deterministic Forma Reference Template Harness)
-        active_cache.activate_frozen_m0(model)?;
-        let t_user = format!(
-            "Exact Forma-Pipe template satisfying the spec:\n```forma\n{}\n```\n\nOutput this exact valid Forma-Pipe script inside a ```forma block.\n{}",
-            item.reference_script, item.prompt_text
+        // Frozen Teacher(M_0 + Declarative Catalog or Deterministic Forma Reference Template Harness)
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("activate frozen M_0: {e}"))?;
+        let ref_hint = format!(
+            "Exact Forma-Pipe template satisfying the spec:\n```forma\n{}\n```\n\nOutput this exact valid Forma-Pipe script inside a ```forma block.",
+            item.reference_script
         );
+        let (t_harness_id, t_sys, t_user) = if custom_catalog
+            && let Some(entry) = catalog.resolve_for_family("visual_script_authoring")
+        {
+            let tp = entry.build_teacher_prompt(&HarnessInput {
+                family_id: "visual_script_authoring",
+                student_system: Some("Respond with valid Forma-Pipe code only."),
+                student_user_text: &item.prompt_text,
+                audio_path: None,
+                image_path: None,
+                deterministic_hint: Some(&ref_hint),
+            })?;
+            (
+                tp.harness_id,
+                tp.system_prompt
+                    .unwrap_or_else(|| "Respond with valid Forma-Pipe code only.".into()),
+                tp.user_text,
+            )
+        } else {
+            (
+                "det_forma_spec_template".into(),
+                "Respond with valid Forma-Pipe code only.".into(),
+                format!("{ref_hint}\n{}", item.prompt_text),
+            )
+        };
         let (t_txt, _) = generate_text_reply(
             model,
-            Some("Respond with valid Forma-Pipe code only."),
+            Some(&t_sys),
             &[InputPart::Text(t_user.clone())],
             160,
             stop,
@@ -1314,13 +2197,14 @@ fn diagnose_visual_families(
             item_id: item.item_id.clone(),
             family_id: "visual_script_authoring".into(),
             modality: LoopModality::VisualScript,
-            harness_id: "det_forma_spec_template".into(),
+            harness_id: t_harness_id,
             student_passed: s_pass,
             teacher_passed: t_pass,
             student_score: s_score,
             teacher_score: t_score,
             counterfactual_passed: t_pass,
             payload: json!({
+                "cluster_id": item.item_id,
                 "student_system": "Respond with valid Forma-Pipe code only.",
                 "student_user_text": item.prompt_text,
                 "teacher_user_text": t_user,
@@ -1332,6 +2216,15 @@ fn diagnose_visual_families(
     }
 
     // 6. Family `visual_spatial_reading` (`PNG -> Vision In` + single-attribute & 180° rotation CFs)
+    let vr_harness = catalog
+        .resolve_for_family("visual_spatial_reading")
+        .cloned()
+        .unwrap_or_else(|| {
+            HarnessCatalog::default_builtin()
+                .resolve_for_family("visual_spatial_reading")
+                .expect("builtin visual_spatial_reading harness")
+                .clone()
+        });
     let fit_vr: Vec<&VisualReadingItem> = vis_read_all
         .iter()
         .filter(|i| i.split == Split::Fit)
@@ -1347,7 +2240,9 @@ fn diagnose_visual_families(
         let expected = expected_visual_answer(&base_ren.truth, item.question_kind)
             .ok_or_else(|| format!("ambiguous ground truth for {}", item.item_id))?;
 
-        active_cache.activate_student(model)?;
+        model
+            .apply_internalization(active_bundle)
+            .map_err(|e| format!("activate student M_t: {e}"))?;
         let (s_txt, _) = generate_text_reply(
             model,
             Some("Answer concisely."),
@@ -1362,7 +2257,9 @@ fn diagnose_visual_families(
             parse_visual_answer(&s_txt, item.question_kind).as_deref() == Some(expected.as_str());
 
         // Frozen Teacher(M_0 + Forma SceneTruth z Harness)
-        active_cache.activate_frozen_m0(model)?;
+        model
+            .apply_internalization(None)
+            .map_err(|e| format!("activate frozen M_0: {e}"))?;
         let truth_json = base_ren.truth.to_privileged_context();
         let h_input = HarnessInput {
             family_id: "visual_spatial_reading",
@@ -1372,7 +2269,7 @@ fn diagnose_visual_families(
             image_path: Some(&base_png),
             deterministic_hint: Some(&truth_json),
         };
-        let tp = forma_truth_harness.build_teacher_prompt(&h_input)?;
+        let tp = vr_harness.build_teacher_prompt(&h_input)?;
         let (t_txt, _) = generate_text_reply(
             model,
             tp.system_prompt.as_deref(),
@@ -1400,7 +2297,7 @@ fn diagnose_visual_families(
         let cf_expected = expected_visual_answer(&cf_ren.truth, item.question_kind)
             .ok_or_else(|| format!("ambiguous CF truth for {}", item.item_id))?;
         let cf_truth_json = cf_ren.truth.to_privileged_context();
-        let tp_cf = forma_truth_harness.build_teacher_prompt(&HarnessInput {
+        let tp_cf = vr_harness.build_teacher_prompt(&HarnessInput {
             family_id: "visual_spatial_reading",
             student_system: Some("Answer concisely."),
             student_user_text: &item.question_text,
@@ -1432,6 +2329,7 @@ fn diagnose_visual_families(
             teacher_score: if t_pass { 1.0 } else { 0.0 },
             counterfactual_passed: cf_pass,
             payload: json!({
+                "cluster_id": item.item_id,
                 "image_path": base_png.display().to_string(),
                 "student_system": "Answer concisely.",
                 "student_user_text": item.question_text,
@@ -1449,9 +2347,8 @@ fn diagnose_visual_families(
 #[allow(clippy::too_many_arguments)]
 fn fit_depth_channel_from_m0(
     model: &mut OmniModel,
-    base_depth: &[SwiGluBackup],
     cfg: &DualLoopConfig,
-    ledger: &DualLoopLedger,
+    corpus: &VerifiedCorpus,
     tts_prosody_all: &[TtsProsodyItem],
     tts_norm_all: &[TtsNormItem],
     plain_tts_all: &[PlainTtsProtectionItem],
@@ -1459,14 +2356,15 @@ fn fit_depth_channel_from_m0(
     stop: &AtomicBool,
 ) -> Result<(ChannelOutcome, Option<DepthInplacePatch>), String> {
     // Collect cumulative verified TTS gaps (tts_prosody + tts_norm)
-    let verified_tts: Vec<_> = ledger
-        .verified_replay
+    let verified_tts: Vec<_> = corpus
+        .cumulative_gaps()
         .iter()
         .filter(|v| v.modality == LoopModality::SpeechTts)
         .collect();
     if verified_tts.is_empty() {
         return Ok((ChannelOutcome::default(), None));
     }
+    let base_depth = model.depth.snapshot_weights();
     // Prefer `tts_prosody` for DepthDecoder (acoustic timbre/prosody lives in the 12-codebook
     // depth decoder, whereas semiotic normalization `tts_norm` primarily lives in the backbone).
     let prosody_tts: Vec<_> = verified_tts
@@ -1994,7 +2892,7 @@ fn fit_depth_channel_from_m0(
     };
     model
         .depth
-        .restore_weights(base_depth)
+        .restore_weights(&base_depth)
         .map_err(|e| format!("restore frozen M_0 depth: {e}"))?;
 
     if kept_patches.is_empty() {
@@ -2060,12 +2958,14 @@ fn fit_depth_channel_from_m0(
     ))
 }
 
-/// Channel B: 36-step `LoopLFM3` post-`post_ffn_norm` `ReKeyBank` (`rekey-lfm3-v1`) fitted from `M_0`.
+/// Channel B: 36-step `LoopLFM3` post-`post_ffn_norm` `ReKeyBank` (`rekey-lfm3-v1`) fitted from `M_0`
+/// over cumulative `VerifiedGapEntry` pairs AND pre-tokenized `TurnPolicy` / `CollapsedZeroShot`
+/// trajectories weighted by Score-Centered positive group advantages.
 #[allow(clippy::too_many_arguments)]
 fn fit_rekey_channel_from_m0(
     model: &mut OmniModel,
     cfg: &DualLoopConfig,
-    ledger: &DualLoopLedger,
+    corpus: &VerifiedCorpus,
     r2t2: &R2T2Verifier,
     asr_num_all: &[AsrNumberItem],
     asr_pause_all: &[AsrPauseItem],
@@ -2077,8 +2977,8 @@ fn fit_rekey_channel_from_m0(
     round_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<(ChannelOutcome, Option<ReKeyBankHost>), String> {
-    let verified_text_gaps: Vec<_> = ledger
-        .verified_replay
+    let verified_text_gaps: Vec<_> = corpus
+        .cumulative_gaps()
         .iter()
         .filter(|v| {
             matches!(
@@ -2087,7 +2987,8 @@ fn fit_rekey_channel_from_m0(
             )
         })
         .collect();
-    if verified_text_gaps.is_empty() {
+    let pretokenized = corpus.pretokenized_traces();
+    if verified_text_gaps.is_empty() && pretokenized.is_empty() {
         return Ok((ChannelOutcome::default(), None));
     }
 
@@ -2096,9 +2997,10 @@ fn fit_rekey_channel_from_m0(
     let step_ids: Vec<usize> = all_steps.iter().map(|s| s.step_idx).collect();
     let hidden = model.text.hidden_size();
     eprintln!(
-        "[channel-B: LoopLFM3 ReKeyBank] Fitting {} unrolled steps from frozen M_0 on {} cumulative verified gaps (rank={})...",
+        "[channel-B: LoopLFM3 ReKeyBank] Fitting {} unrolled steps from frozen M_0 on {} cumulative gaps + {} pre-tokenized traces (rank={})...",
         all_steps.len(),
         verified_text_gaps.len(),
+        pretokenized.len(),
         cfg.lm_rank
     );
 
@@ -2188,12 +3090,12 @@ fn fit_rekey_channel_from_m0(
             target_tokens,
         });
     }
-    if fit_pairs.is_empty() {
+    if fit_pairs.is_empty() && pretokenized.is_empty() {
         return Ok((ChannelOutcome::default(), None));
     }
 
     // 2. Capture exact telescopic ReGap across all 36 unrolled steps on frozen M_0
-    let mut gaps_by_step: HashMap<usize, Vec<StepGapRecord>> = HashMap::new();
+    let mut gaps_by_step: HashMap<usize, Vec<(StepGapRecord, f64)>> = HashMap::new();
     let mut route_x_by_step: HashMap<usize, Vec<f32>> = HashMap::new();
     let mut route_cls_by_step: HashMap<usize, Vec<u8>> = HashMap::new();
     let mut exactness_max: Option<f32> = None;
@@ -2251,12 +3153,15 @@ fn fit_rekey_channel_from_m0(
         }
         for &sid in &step_ids {
             if let (Some(u), Some(j)) = (cap.mlpin_by_step.get(&sid), cap.gap_by_step.get(&sid)) {
-                gaps_by_step.entry(sid).or_default().push(StepGapRecord {
-                    row_id: pair.row_id.clone(),
-                    tail_len: cap.tail_len,
-                    mlpin: u.clone(),
-                    gap: j.clone(),
-                });
+                gaps_by_step.entry(sid).or_default().push((
+                    StepGapRecord {
+                        row_id: pair.row_id.clone(),
+                        tail_len: cap.tail_len,
+                        mlpin: u.clone(),
+                        gap: j.clone(),
+                    },
+                    1.0,
+                ));
             }
         }
         // Route capture (class 0=ctx, 1=routed_stream)
@@ -2270,6 +3175,79 @@ fn fit_rekey_channel_from_m0(
                 &step_ids,
             )
             .map_err(|e| format!("capture_route_inputs routed: {e}"))?;
+        for &sid in &step_ids {
+            if let Some(x) = rc.mlpin_by_step.get(&sid) {
+                route_x_by_step.entry(sid).or_default().extend_from_slice(x);
+                route_cls_by_step
+                    .entry(sid)
+                    .or_default()
+                    .extend_from_slice(&rc.classes);
+            }
+        }
+    }
+
+    // 2b. Capture exact token-ID paired TurnPolicy / CollapsedZeroShot traces with zero retokenization!
+    for tr in pretokenized.iter().take(24) {
+        if tr.student_prompt_token_ids.is_empty()
+            || tr.teacher_prompt_token_ids.is_empty()
+            || tr.response_token_ids.is_empty()
+        {
+            continue;
+        }
+        let s_p_emb = model
+            .text
+            .embed_tokens(&tr.student_prompt_token_ids)
+            .map_err(|e| format!("embed trace student prompt: {e}"))?;
+        let t_p_emb = model
+            .text
+            .embed_tokens(&tr.teacher_prompt_token_ids)
+            .map_err(|e| format!("embed trace teacher prompt: {e}"))?;
+        let resp_emb = model
+            .text
+            .embed_tokens(&tr.response_token_ids)
+            .map_err(|e| format!("embed trace response: {e}"))?;
+        let s_full = Tensor::cat(vec![s_p_emb, resp_emb.clone()], 1);
+        let t_full = Tensor::cat(vec![t_p_emb, resp_emb], 1);
+
+        let cap = model
+            .text
+            .capture_regap_pair(
+                s_full.clone(),
+                tr.student_prompt_token_ids.len(),
+                t_full,
+                tr.teacher_prompt_token_ids.len(),
+                cfg.tail_positions,
+                &step_ids,
+                exactness_max.is_none(),
+            )
+            .map_err(|e| format!("capture_regap_pair trace {}: {e}", tr.trace_id))?;
+        if let Some(ex) = cap.exact_max_abs_diff {
+            exactness_max = Some(ex);
+        }
+        let w = tr.regression_weight();
+        for &sid in &step_ids {
+            if let (Some(u), Some(j)) = (cap.mlpin_by_step.get(&sid), cap.gap_by_step.get(&sid)) {
+                gaps_by_step.entry(sid).or_default().push((
+                    StepGapRecord {
+                        row_id: format!("trace:{}", tr.trace_id),
+                        tail_len: cap.tail_len,
+                        mlpin: u.clone(),
+                        gap: j.clone(),
+                    },
+                    w,
+                ));
+            }
+        }
+        let rc = model
+            .text
+            .capture_route_inputs(
+                s_full,
+                tr.student_prompt_token_ids.len(),
+                cfg.tail_positions,
+                true,
+                &step_ids,
+            )
+            .map_err(|e| format!("capture_route_inputs trace {}: {e}", tr.trace_id))?;
         for &sid in &step_ids {
             if let Some(x) = rc.mlpin_by_step.get(&sid) {
                 route_x_by_step.entry(sid).or_default().extend_from_slice(x);
@@ -2396,19 +3374,26 @@ fn fit_rekey_channel_from_m0(
         .map_err(|e| format!("{e}"))?
         .device();
     let solve_t0 = Instant::now();
-    let jobs: Vec<(omni_lfm3::UnrolledStep, Vec<StepGapRecord>, StepRouteBatch)> = all_steps
+    let jobs: Vec<(
+        omni_lfm3::UnrolledStep,
+        Vec<StepGapRecord>,
+        Option<Vec<f64>>,
+        StepRouteBatch,
+    )> = all_steps
         .iter()
         .filter_map(|st| {
-            let g_recs = gaps_by_step.get(&st.step_idx)?;
+            let g_weighted = gaps_by_step.get(&st.step_idx)?;
             let rx = route_x_by_step.get(&st.step_idx)?;
             let rc = route_cls_by_step.get(&st.step_idx)?;
-            // With Apple Accelerate BLAS/LAPACK + parallel workers, 512 tokens fits in ~1s across 36 steps
-            // and prevents per-record token dilution as cumulative replay grows!
-            let g_sub = subsample_gap_records(g_recs, hidden, 512);
+            let raw_recs: Vec<StepGapRecord> = g_weighted.iter().map(|(r, _)| r.clone()).collect();
+            let weights: Vec<f64> = g_weighted.iter().map(|(_, w)| *w).collect();
+            let g_sub = subsample_gap_records(&raw_recs, hidden, 512);
             let (rx_sub, rc_sub) = subsample_route_rows(rx, rc, hidden, 512);
+            let has_non_unit_weight = weights.iter().any(|&w| (w - 1.0).abs() > 1e-6);
             Some((
                 *st,
                 g_sub,
+                has_non_unit_weight.then_some(weights),
                 StepRouteBatch {
                     hidden,
                     mlpin: rx_sub,
@@ -2417,7 +3402,7 @@ fn fit_rekey_channel_from_m0(
             ))
         })
         .collect();
-    let solved = fit_rekey_steps_parallel(&jobs, hidden, &opts)?;
+    let solved = fit_rekey_steps_parallel_weighted(&jobs, hidden, &opts)?;
     let solve_s = solve_t0.elapsed().as_secs_f64();
     let mut fitted_steps: Vec<ReKeyStepHost> = Vec::new();
     let mut step_diags = Vec::with_capacity(solved.len());
@@ -2466,12 +3451,13 @@ fn fit_rekey_channel_from_m0(
 
     // 5. Build disjoint Val KL pairs with GPU-resident teacher log-probs (zero multi-MB vocab downloads!)
     let kl_t0 = Instant::now();
+    let has_family = |fid: &str| -> bool {
+        verified_text_gaps.iter().any(|v| v.family_id == fid)
+            || pretokenized.iter().any(|t| t.family_id == fid)
+    };
     let mut val_kl_items: Vec<(&'static str, Tensor<3>, usize, Tensor<2>)> = Vec::new();
     // Add disjoint visual reading Val items if visual gaps exist
-    if verified_text_gaps
-        .iter()
-        .any(|v| v.family_id == "visual_spatial_reading")
-    {
+    if has_family("visual_spatial_reading") {
         for item in vis_read_all
             .iter()
             .filter(|i| i.split == Split::Val)
@@ -2531,10 +3517,7 @@ fn fit_rekey_channel_from_m0(
         }
     }
     // Add disjoint visual script Val items if script gaps exist
-    if verified_text_gaps
-        .iter()
-        .any(|v| v.family_id == "visual_script_authoring")
-    {
+    if has_family("visual_script_authoring") {
         for item in vis_script_all
             .iter()
             .filter(|i| i.split == Split::Val)
@@ -2582,10 +3565,7 @@ fn fit_rekey_channel_from_m0(
         }
     }
     // Add disjoint ASR number / pause Val items if ASR gaps exist
-    if verified_text_gaps
-        .iter()
-        .any(|v| v.family_id == "asr_number_plus_one")
-    {
+    if has_family("asr_number_plus_one") {
         for item in asr_num_all.iter().filter(|i| i.split == Split::Val).take(4) {
             let wav = ext_audio_dir.join(format!("{}_num_{}.wav", item.item_id, item.number));
             if !wav.is_file() {
@@ -2646,10 +3626,7 @@ fn fit_rekey_channel_from_m0(
             ));
         }
     }
-    if verified_text_gaps
-        .iter()
-        .any(|v| v.family_id == "asr_pause_contrast")
-    {
+    if has_family("asr_pause_contrast") {
         for item in asr_pause_all
             .iter()
             .filter(|i| i.split == Split::Val)
@@ -2888,6 +3865,265 @@ fn fit_rekey_channel_from_m0(
     ))
 }
 
+/// Channel C: Vision `View edit` (area-preserving `patchifier` box resample + `ImageConfig` and
+/// `VideoConfig` scaling) evaluated on `Split::Val` visual reading + counterfactuals + protection
+/// under `FinaleCostPolicy.max_vision_token_budget`.
+#[allow(clippy::too_many_arguments)]
+fn fit_view_channel_from_m0(
+    model: &mut OmniModel,
+    cfg: &DualLoopConfig,
+    catalog: &HarnessCatalog,
+    corpus: &VerifiedCorpus,
+    renderer: &FormaSandboxRenderer,
+    vis_read_all: &[VisualReadingItem],
+    vis_prot_all: &[VisualProtectionItem],
+    scene_cache_dir: &Path,
+    round_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<(ChannelOutcome, Option<ViewEditSpec>), String> {
+    let override_spec = catalog.active_view_override().cloned();
+    if !cfg.enable_view_edit && override_spec.is_none() {
+        return Ok((ChannelOutcome::default(), None));
+    }
+    let has_vis_gaps = corpus
+        .cumulative_gaps()
+        .iter()
+        .any(|v| v.modality == LoopModality::VisualReading)
+        || corpus
+            .pretokenized_traces()
+            .iter()
+            .any(|t| t.modality == LoopModality::VisualReading)
+        || override_spec.is_some();
+    if !has_vis_gaps {
+        return Ok((ChannelOutcome::default(), None));
+    }
+
+    let candidates: Vec<ViewEditSpec> = match override_spec {
+        Some(s) => vec![s],
+        None => vec![
+            ViewEditSpec::new(8, 64, 512),
+            ViewEditSpec::new(8, 128, 768),
+        ],
+    }
+    .into_iter()
+    .filter(|s| {
+        s.validate().is_ok()
+            && (s.max_image_tokens as f64) <= cfg.finale_cost_policy.max_vision_token_budget
+    })
+    .collect();
+    if candidates.is_empty() {
+        return Ok((
+            ChannelOutcome {
+                attempted: true,
+                ..Default::default()
+            },
+            None,
+        ));
+    }
+
+    let val_items: Vec<&VisualReadingItem> = vis_read_all
+        .iter()
+        .filter(|i| i.split == Split::Val)
+        .collect();
+    if val_items.is_empty() {
+        return Ok((ChannelOutcome::default(), None));
+    }
+
+    let eval_view_val =
+        |m: &mut OmniModel, spec: Option<&ViewEditSpec>| -> Result<(f64, f64, f64), String> {
+            let bundle = spec.cloned().map(|v| InternalizationBundle {
+                depth: None,
+                rekey: None,
+                view: Some(v),
+            });
+            m.apply_internalization(bundle.as_ref())
+                .map_err(|e| format!("apply view candidate: {e}"))?;
+
+            let mut hits = 0usize;
+            let mut total = 0usize;
+            let mut vis_toks = 0usize;
+            let mut vis_imgs = 0usize;
+
+            for item in &val_items {
+                let base_png = scene_cache_dir.join(format!("{}_base.png", item.item_id));
+                let base_ren =
+                    renderer.render_and_extract(&item.base_script, item.base_view, &base_png)?;
+                let exp =
+                    expected_visual_answer(&base_ren.truth, item.question_kind).unwrap_or_default();
+                if let Ok(PreparedMedia::Image(t)) = m.prepare_image(&base_ren.png_bytes) {
+                    vis_toks += t.dims()[0];
+                    vis_imgs += 1;
+                }
+                let (txt, _) = generate_text_reply(
+                    m,
+                    Some("Answer concisely."),
+                    &[
+                        InputPart::Image(base_ren.png_bytes),
+                        InputPart::Text(item.question_text.clone()),
+                    ],
+                    16,
+                    stop,
+                )?;
+                let base_ok =
+                    parse_visual_answer(&txt, item.question_kind).as_deref() == Some(exp.as_str());
+                if base_ok {
+                    hits += 1;
+                }
+                total += 1;
+
+                let cf_ren = if item.question_kind == VisualQuestionKind::LeftmostColor {
+                    let p = scene_cache_dir.join(format!("{}_rot180.png", item.item_id));
+                    renderer.render_and_extract(&item.base_script, item.rot180_view, &p)?
+                } else {
+                    let p = scene_cache_dir.join(format!("{}_attr.png", item.item_id));
+                    renderer.render_and_extract(&item.attr_cf_script, item.base_view, &p)?
+                };
+                let cf_exp =
+                    expected_visual_answer(&cf_ren.truth, item.question_kind).unwrap_or_default();
+                let (cf_txt, _) = generate_text_reply(
+                    m,
+                    Some("Answer concisely."),
+                    &[
+                        InputPart::Image(cf_ren.png_bytes),
+                        InputPart::Text(item.question_text.clone()),
+                    ],
+                    16,
+                    stop,
+                )?;
+                if base_ok
+                    && parse_visual_answer(&cf_txt, item.question_kind).as_deref()
+                        == Some(cf_exp.as_str())
+                {
+                    hits += 1;
+                }
+                total += 1;
+            }
+
+            let mut prot_ok = 0usize;
+            for p_item in vis_prot_all {
+                let png = scene_cache_dir.join(format!("{}.png", p_item.item_id));
+                let bytes = std::fs::read(&png).map_err(|e| e.to_string())?;
+                let (txt, _) = generate_text_reply(
+                    m,
+                    Some("Answer with one word."),
+                    &[
+                        InputPart::Image(bytes),
+                        InputPart::Text(p_item.question_text.clone()),
+                    ],
+                    12,
+                    stop,
+                )?;
+                if parse_visual_answer(&txt, VisualQuestionKind::LeftmostColor).as_deref()
+                    == Some(p_item.expected_answer.as_str())
+                {
+                    prot_ok += 1;
+                }
+            }
+
+            let val_err = 1.0 - (hits as f64 / total.max(1) as f64);
+            let prot_acc = if vis_prot_all.is_empty() {
+                1.0
+            } else {
+                prot_ok as f64 / vis_prot_all.len() as f64
+            };
+            let mean_vis_toks = if vis_imgs == 0 {
+                0.0
+            } else {
+                vis_toks as f64 / vis_imgs as f64
+            };
+            Ok((val_err, prot_acc, mean_vis_toks))
+        };
+
+    let t0 = Instant::now();
+    let (base_err, base_prot, base_toks) = eval_view_val(model, None)?;
+    let mut best_err = base_err;
+    let mut best_drift = 0.0_f64;
+    let mut best_spec: Option<ViewEditSpec> = None;
+
+    for cand in &candidates {
+        let (c_err, c_prot, c_toks) = eval_view_val(model, Some(cand))?;
+        let prot_drift = (base_prot - c_prot).max(0.0);
+        if c_toks <= cfg.finale_cost_policy.max_vision_token_budget
+            && prot_drift <= 0.02
+            && c_err + 1e-6 < best_err
+        {
+            best_err = c_err;
+            best_drift = prot_drift;
+            best_spec = Some(cand.clone());
+        }
+        eprintln!(
+            "  [ViewEdit patch={} max_tok={}] val_err {:.3}->{:.3} | prot_acc {:.2}->{:.2} | vis_toks {:.0}->{:.0}",
+            cand.patch_size,
+            cand.max_image_tokens,
+            base_err,
+            c_err,
+            base_prot,
+            c_prot,
+            base_toks,
+            c_toks,
+        );
+    }
+    model
+        .apply_internalization(None)
+        .map_err(|e| format!("restore frozen M_0 after Channel C: {e}"))?;
+
+    let Some(chosen) = best_spec else {
+        eprintln!(
+            "[channel-C: ViewEdit] Honest gamma=0 auto-reject ({:.1}s)",
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok((
+            ChannelOutcome {
+                attempted: true,
+                gamma: 0.0,
+                kept_steps_or_layers: 0,
+                val_kl_before: base_err,
+                val_kl_after: base_err,
+                val_kl_reduction_pct: 0.0,
+                plain_kl_drift: 0.0,
+                artifact_dir: None,
+            },
+            None,
+        ));
+    };
+
+    let red_pct = if base_err > 1e-8 {
+        100.0 * (1.0 - best_err / base_err)
+    } else {
+        0.0
+    };
+    let view_dir = round_dir.join("view_edit");
+    std::fs::create_dir_all(&view_dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        view_dir.join("view_edit_config.json"),
+        serde_json::to_vec_pretty(&chosen).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    eprintln!(
+        "[channel-C: ViewEdit] Selected patch_size={} max_image_tokens={} | val_err {:.3}->{:.3} ({:+.1}%) | {:.1}s",
+        chosen.patch_size,
+        chosen.max_image_tokens,
+        base_err,
+        best_err,
+        red_pct,
+        t0.elapsed().as_secs_f64()
+    );
+
+    Ok((
+        ChannelOutcome {
+            attempted: true,
+            gamma: 1.0,
+            kept_steps_or_layers: 1,
+            val_kl_before: base_err,
+            val_kl_after: best_err,
+            val_kl_reduction_pct: red_pct,
+            plain_kl_drift: best_drift,
+            artifact_dir: Some(view_dir.display().to_string()),
+        },
+        Some(chosen),
+    ))
+}
+
 fn subsample_gap_records(
     recs: &[StepGapRecord],
     hidden: usize,
@@ -2987,6 +4223,13 @@ fn evaluate_full_holdout(
     stop: &AtomicBool,
 ) -> Result<HoldoutSummary, String> {
     std::fs::create_dir_all(eval_dir).map_err(|e| e.to_string())?;
+    let t_eval_start = Instant::now();
+    let mut text_tokens_sum = 0usize;
+    let mut text_calls = 0usize;
+    let mut tts_frames_sum = 0usize;
+    let mut tts_calls = 0usize;
+    let mut vision_tokens_sum = 0usize;
+    let mut vision_images = 0usize;
 
     // 1. Speech TTS holdout (`tts_norm` + `tts_prosody`)
     let mut tts_pass = 0usize;
@@ -2997,7 +4240,7 @@ fn evaluate_full_holdout(
         .enumerate()
     {
         let wav = eval_dir.join(format!("{}.wav", item.item_id));
-        let (_, eos) = generate_tts_reply(
+        let (codes, eos) = generate_tts_reply(
             model,
             TTS_STUDENT_SYS,
             &item.raw_text,
@@ -3006,6 +4249,8 @@ fn evaluate_full_holdout(
             &wav,
             stop,
         )?;
+        tts_frames_sum += codes.len();
+        tts_calls += 1;
         let (_, cer, ac) = r2t2.verify_tts(&wav, &item.spoken_reference, eos)?;
         if eos && ac.rms_dbfs > -42.0 && cer <= 0.12 {
             tts_pass += 1;
@@ -3020,7 +4265,7 @@ fn evaluate_full_holdout(
         .enumerate()
     {
         let wav = eval_dir.join(format!("{}.wav", item.item_id));
-        let (_, eos) = generate_tts_reply(
+        let (codes, eos) = generate_tts_reply(
             model,
             &item.student_sys,
             &item.text,
@@ -3029,6 +4274,8 @@ fn evaluate_full_holdout(
             &wav,
             stop,
         )?;
+        tts_frames_sum += codes.len();
+        tts_calls += 1;
         let (_, cer, ac) = r2t2.verify_tts(&wav, &item.text, eos)?;
         if let Some(f0) = ac.median_f0_hz {
             pros_f0s.push(f0);
@@ -3050,7 +4297,7 @@ fn evaluate_full_holdout(
     for item in asr_num_all.iter().filter(|i| i.split == Split::Holdout) {
         let wav = ext_audio_dir.join(format!("{}_num_{}.wav", item.item_id, item.number));
         let bytes = std::fs::read(&wav).map_err(|e| e.to_string())?;
-        let (txt, _) = generate_text_reply(
+        let (txt, toks) = generate_text_reply(
             model,
             None,
             &[
@@ -3060,6 +4307,8 @@ fn evaluate_full_holdout(
             24,
             stop,
         )?;
+        text_tokens_sum += toks.len();
+        text_calls += 1;
         let base_ok = extract_zh_or_arabic_int(&txt) == Some(item.expected_answer);
         if base_ok {
             asr_pass += 1;
@@ -3069,7 +4318,7 @@ fn evaluate_full_holdout(
         // Swap counterfactual
         let sw_wav = ext_audio_dir.join(format!("{}_swap_{}.wav", item.item_id, item.swap_number));
         let sw_bytes = std::fs::read(&sw_wav).map_err(|e| e.to_string())?;
-        let (sw_txt, _) = generate_text_reply(
+        let (sw_txt, sw_toks) = generate_text_reply(
             model,
             None,
             &[
@@ -3079,6 +4328,8 @@ fn evaluate_full_holdout(
             24,
             stop,
         )?;
+        text_tokens_sum += sw_toks.len();
+        text_calls += 1;
         if extract_zh_or_arabic_int(&sw_txt) == Some(item.swap_number + 1) {
             sp_cf_pass += 1;
         }
@@ -3089,7 +4340,7 @@ fn evaluate_full_holdout(
         let sil_wav = eval_dir.join(format!("{}_silence.wav", item.item_id));
         write_wav_f32(&sil_wav, &make_silence_like(&raw_s), sr)?;
         let sil_bytes = std::fs::read(&sil_wav).map_err(|e| e.to_string())?;
-        let (sil_txt, _) = generate_text_reply(
+        let (sil_txt, sil_toks) = generate_text_reply(
             model,
             None,
             &[
@@ -3099,6 +4350,8 @@ fn evaluate_full_holdout(
             24,
             stop,
         )?;
+        text_tokens_sum += sil_toks.len();
+        text_calls += 1;
         if extract_zh_or_arabic_int(&sil_txt).is_none() {
             sp_cf_pass += 1;
         }
@@ -3108,7 +4361,7 @@ fn evaluate_full_holdout(
     for item in asr_pause_all.iter().filter(|i| i.split == Split::Holdout) {
         let p_wav = ext_audio_dir.join(format!("{}_paused.wav", item.item_id));
         let c_wav = ext_audio_dir.join(format!("{}_nopause.wav", item.item_id));
-        let (pt, _) = generate_text_reply(
+        let (pt, p_toks) = generate_text_reply(
             model,
             None,
             &[
@@ -3118,7 +4371,9 @@ fn evaluate_full_holdout(
             16,
             stop,
         )?;
-        let (ct, _) = generate_text_reply(
+        text_tokens_sum += p_toks.len();
+        text_calls += 1;
+        let (ct, c_toks) = generate_text_reply(
             model,
             None,
             &[
@@ -3128,6 +4383,8 @@ fn evaluate_full_holdout(
             16,
             stop,
         )?;
+        text_tokens_sum += c_toks.len();
+        text_calls += 1;
         let p_ok = parse_pause_answer(&pt) == Some(true);
         let c_ok = parse_pause_answer(&ct) == Some(false);
         if p_ok {
@@ -3144,13 +4401,15 @@ fn evaluate_full_holdout(
     let mut vs_pass = 0usize;
     let mut vs_tot = 0usize;
     for item in vis_script_all.iter().filter(|i| i.split == Split::Holdout) {
-        let (txt, _) = generate_text_reply(
+        let (txt, toks) = generate_text_reply(
             model,
             Some("Respond with valid Forma-Pipe code only."),
             &[InputPart::Text(item.prompt_text.clone())],
             160,
             stop,
         )?;
+        text_tokens_sum += toks.len();
+        text_calls += 1;
         let png = eval_dir.join(format!("{}.png", item.item_id));
         let (ok, _, _, _) = verify_authored_script(item, &txt, renderer, &png);
         if ok {
@@ -3168,7 +4427,11 @@ fn evaluate_full_holdout(
         let base_png = scene_cache_dir.join(format!("{}_base.png", item.item_id));
         let base_ren = renderer.render_and_extract(&item.base_script, item.base_view, &base_png)?;
         let exp = expected_visual_answer(&base_ren.truth, item.question_kind).unwrap_or_default();
-        let (txt, _) = generate_text_reply(
+        if let Ok(PreparedMedia::Image(t)) = model.prepare_image(&base_ren.png_bytes) {
+            vision_tokens_sum += t.dims()[0];
+            vision_images += 1;
+        }
+        let (txt, toks) = generate_text_reply(
             model,
             Some("Answer concisely."),
             &[
@@ -3178,6 +4441,8 @@ fn evaluate_full_holdout(
             16,
             stop,
         )?;
+        text_tokens_sum += toks.len();
+        text_calls += 1;
         let base_ok =
             parse_visual_answer(&txt, item.question_kind).as_deref() == Some(exp.as_str());
         if base_ok {
@@ -3194,7 +4459,7 @@ fn evaluate_full_holdout(
             renderer.render_and_extract(&item.attr_cf_script, item.base_view, &p)?
         };
         let cf_exp = expected_visual_answer(&cf_ren.truth, item.question_kind).unwrap_or_default();
-        let (cf_txt, _) = generate_text_reply(
+        let (cf_txt, cf_toks) = generate_text_reply(
             model,
             Some("Answer concisely."),
             &[
@@ -3204,6 +4469,8 @@ fn evaluate_full_holdout(
             16,
             stop,
         )?;
+        text_tokens_sum += cf_toks.len();
+        text_calls += 1;
         let cf_ok =
             parse_visual_answer(&cf_txt, item.question_kind).as_deref() == Some(cf_exp.as_str());
         if base_ok && cf_ok {
@@ -3216,7 +4483,7 @@ fn evaluate_full_holdout(
     let mut plain_cers = Vec::new();
     for (idx, item) in plain_tts_all.iter().enumerate() {
         let wav = eval_dir.join(format!("prot_{}.wav", item.item_id));
-        let (_, eos) = generate_tts_reply(
+        let (codes, eos) = generate_tts_reply(
             model,
             TTS_STUDENT_SYS,
             &item.text,
@@ -3225,12 +4492,16 @@ fn evaluate_full_holdout(
             &wav,
             stop,
         )?;
+        tts_frames_sum += codes.len();
+        tts_calls += 1;
         let (_, cer, _) = r2t2.verify_tts(&wav, &item.text, eos)?;
         plain_cers.push(cer);
     }
     let mut pt_ok = 0usize;
     for &(_id, q, ans_list) in TEXT_PROTECTION_QA {
-        let (txt, _) = generate_text_reply(model, None, &[InputPart::Text(q.into())], 24, stop)?;
+        let (txt, toks) = generate_text_reply(model, None, &[InputPart::Text(q.into())], 24, stop)?;
+        text_tokens_sum += toks.len();
+        text_calls += 1;
         let low = txt.to_ascii_lowercase();
         if ans_list.iter().any(|a| low.contains(a) || txt.contains(a)) {
             pt_ok += 1;
@@ -3240,7 +4511,7 @@ fn evaluate_full_holdout(
     for item in vis_prot_all {
         let png = scene_cache_dir.join(format!("{}.png", item.item_id));
         let bytes = std::fs::read(&png).map_err(|e| e.to_string())?;
-        let (txt, _) = generate_text_reply(
+        let (txt, toks) = generate_text_reply(
             model,
             Some("Answer with one word."),
             &[
@@ -3250,12 +4521,34 @@ fn evaluate_full_holdout(
             12,
             stop,
         )?;
+        text_tokens_sum += toks.len();
+        text_calls += 1;
         if parse_visual_answer(&txt, VisualQuestionKind::LeftmostColor).as_deref()
             == Some(item.expected_answer.as_str())
         {
             pv_ok += 1;
         }
     }
+
+    let total_calls = (text_calls + tts_calls).max(1) as f64;
+    let finale_cost = FinaleCostMetrics {
+        mean_text_tokens: if text_calls == 0 {
+            0.0
+        } else {
+            text_tokens_sum as f64 / text_calls as f64
+        },
+        mean_tts_frames: if tts_calls == 0 {
+            0.0
+        } else {
+            tts_frames_sum as f64 / tts_calls as f64
+        },
+        mean_vision_tokens: if vision_images == 0 {
+            0.0
+        } else {
+            vision_tokens_sum as f64 / vision_images as f64
+        },
+        mean_wall_ms: t_eval_start.elapsed().as_secs_f64() * 1000.0 / total_calls,
+    };
 
     let rate = |p: usize, t: usize| if t == 0 { 0.0 } else { p as f64 / t as f64 };
     Ok(HoldoutSummary {
@@ -3274,5 +4567,6 @@ fn evaluate_full_holdout(
         protection_vision_acc: rate(pv_ok, vis_prot_all.len()),
         tts_prosody_f0_hz: pros_f0_mean,
         tts_prosody_target_gap_hz: pros_gap,
+        finale_cost,
     })
 }

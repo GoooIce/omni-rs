@@ -1,0 +1,36 @@
+{
+  "format": "u-lfm3-v1",
+  "version": 1,
+  "base_model_type": "lfm3_omni",
+  "hidden_size": 16,
+  "intermediate_size": 32,
+  "num_hidden_layers": 6,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "head_dim": 4,
+  "conv_cache_length": 3,
+  "sliding_window": 4,
+  "norm_eps": 1e-05,
+  "split_layer": 3,
+  "mola_layers": [],
+  "cross_global_layers": [
+    5
+  ],
+  "cross_swa_layers": [
+    4
+  ],
+  "decoder_mode": "hybrid",
+  "default_prefill_depth": 1,
+  "default_text_decode_depth": 1,
+  "default_audio_decode_depth": 1,
+  "max_trained_depth": 1,
+  "cross_alpha": 1.0,
+  "decoder_lora_rank": 4,
+  "decoder_lora_alpha": 8.0,
+  "mola_causal_inclusive": false,
+  "encoder_ffn_lora_rank": 4,
+  "encoder_ffn_lora_alpha": 8.0,
+  "prompt_encoder_lora": true,
+  "weights_file": "umolt_adapter.safetensors",
+  "weights_sha256": "1e0f0c5aacb551ad196ecf4cab896ee51ee8acec383eee6bbd2dae9fd5901b99"
+}

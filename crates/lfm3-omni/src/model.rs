@@ -105,6 +105,15 @@ pub struct OmniModel {
     eos_ids: Vec<u32>,
     codebook_embedding: Embedding,
     device: Device,
+    base_backup: Option<BaseInternalizationBackup>,
+}
+
+#[derive(Clone)]
+struct BaseInternalizationBackup {
+    depth: Vec<crate::text::SwiGluBackup>,
+    vision: crate::vision::VisionPatchBackup,
+    image_config: ImageConfig,
+    video_config: VideoConfig,
 }
 
 /// Conversation-owned language and speech history. An interrupted or
@@ -328,6 +337,16 @@ impl OmniModel {
                 device,
             )?;
             text.install_loop_adapter(embedded)?;
+        } else if directory.join("umolt_config.json").is_file() {
+            let embedded = crate::umolt_adapter::LoadedUMoltAdapter::load_embedded(
+                directory,
+                &weights,
+                &text_config,
+                precision,
+                None,
+                device,
+            )?;
+            text.install_umolt_adapter(embedded)?;
         }
         let audio = AudioEncoder::from_weights(&weights, audio_config, precision, device)?;
         let vision = VisionEncoder::from_weights(&weights, vision_config, precision, device)?;
@@ -370,6 +389,7 @@ impl OmniModel {
             eos_ids,
             codebook_embedding,
             device: device.clone(),
+            base_backup: None,
         })
     }
     pub fn new_text_cache(&self) -> TextCache {
@@ -912,7 +932,9 @@ impl OmniModel {
         } else {
             prompt.embeddings
         };
-        let hidden = self.text.forward_embeddings(prompt_embeddings, cache)?;
+        let hidden = self
+            .text
+            .forward_embeddings_tail(prompt_embeddings, cache, true)?;
         let [_, n, width] = hidden.dims();
         let mut hidden = hidden.slice([0..1, n - 1..n, 0..width]);
         let mut rng = StdRng::seed_from_u64(options.seed);
@@ -1115,5 +1137,195 @@ impl OmniModel {
             }
         }
         Ok(result)
+    }
+
+    pub fn image_config(&self) -> &ImageConfig {
+        &self.image_config
+    }
+
+    pub fn video_config(&self) -> &VideoConfig {
+        &self.video_config
+    }
+
+    /// Atomically apply a 3-channel `InternalizationBundle` onto frozen `M_0`, or pass `None`
+    /// to restore bit-exact frozen `M_0` across `DepthDecoder`, `ReKeyBank`, and `VisionEncoder`
+    /// (`ImageConfig` & `VideoConfig`). Never stacks edits on top of a previous candidate.
+    pub fn apply_internalization(
+        &mut self,
+        bundle: Option<&crate::rekey::InternalizationBundle>,
+    ) -> Result<()> {
+        let Some(bundle) = bundle.filter(|b| !b.is_empty()) else {
+            self.text.clear_rekey_bank();
+            if let Some(ref base) = self.base_backup {
+                self.depth.restore_weights(&base.depth)?;
+                self.vision.restore_patchifier(&base.vision);
+                self.image_config = base.image_config.clone();
+                self.video_config = base.video_config.clone();
+            }
+            return Ok(());
+        };
+
+        if self.base_backup.is_none() {
+            self.base_backup = Some(BaseInternalizationBackup {
+                depth: self.depth.snapshot_weights(),
+                vision: self.vision.snapshot_patchifier(),
+                image_config: self.image_config.clone(),
+                video_config: self.video_config.clone(),
+            });
+        }
+        let base = self.base_backup.as_ref().expect("base_backup initialized");
+
+        // 1. Always reset all 3 channels strictly to frozen M_0 first.
+        self.text.clear_rekey_bank();
+        self.depth.restore_weights(&base.depth)?;
+        self.vision.restore_patchifier(&base.vision);
+        self.image_config = base.image_config.clone();
+        self.video_config = base.video_config.clone();
+
+        // 2. Apply Channel A: DepthDecoder In-place neuron rewrite.
+        if let Some(ref dp) = bundle.depth {
+            self.depth.apply_inplace_patch(dp)?;
+        }
+
+        // 3. Apply Channel B: 36-step LoopLFM3 Residual key bank.
+        if let Some((ref rk_host, gamma)) = bundle.rekey
+            && gamma > 0.0
+            && !rk_host.steps.is_empty()
+        {
+            let mut dev_bank = rk_host.to_device(&self.device)?;
+            dev_bank.gamma = gamma;
+            self.text.install_rekey_bank(dev_bank)?;
+        }
+
+        // 4. Apply Channel C: Vision View edit (patchifier box resample + Image/VideoConfig scale).
+        if let Some(ref vs) = bundle.view {
+            vs.validate()?;
+            let new_img = base.image_config.scaled_for_view(
+                vs.patch_size,
+                vs.min_image_tokens,
+                vs.max_image_tokens,
+            )?;
+            let new_vid = base.video_config.scaled_for_patch_size(vs.patch_size)?;
+            self.vision
+                .apply_patch_resample(&base.vision, vs.patch_size)?;
+            self.image_config = new_img;
+            self.video_config = new_vid;
+        }
+        Ok(())
+    }
+
+    /// Run a forward-only text rollout capturing exact `prompt_token_ids`, `output_token_ids`,
+    /// `sampled_log_probs`, top-`K` Score-Centering support, and encoded media token counts.
+    pub fn sample_rollout(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        media: &[PreparedMedia],
+        sampling: &crate::generate::RolloutSampling,
+        cancelled: &AtomicBool,
+    ) -> Result<crate::generate::SampledRollout> {
+        sampling.validate()?;
+        let render = RenderOptions {
+            enable_thinking: false,
+            ..RenderOptions::default()
+        };
+        let prompt = self.prepare_prompt_with_options(messages, tools, media, render)?;
+        if prompt.ids.is_empty() {
+            return Err(Error::Inference("rollout prompt is empty".into()));
+        }
+        let mut vision_tokens = 0usize;
+        let mut audio_input_tokens = 0usize;
+        for item in media {
+            match item {
+                PreparedMedia::Image(t) => vision_tokens += t.dims()[0],
+                PreparedMedia::Audio(t) => audio_input_tokens += t.dims()[0],
+                PreparedMedia::Video {
+                    frames, soundtrack, ..
+                } => {
+                    vision_tokens += frames.iter().map(|f| f.dims()[0]).sum::<usize>();
+                    if let Some(a) = soundtrack {
+                        audio_input_tokens += a.dims()[0];
+                    }
+                }
+            }
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(crate::generate::SampledRollout {
+                prompt_token_ids: prompt.ids,
+                output_token_ids: Vec::new(),
+                sampled_log_probs: Vec::new(),
+                top_k_support: Vec::new(),
+                vision_tokens,
+                audio_input_tokens,
+                reason: EndReason::Cancelled,
+            });
+        }
+
+        let suppress = [
+            self.media_ids.image,
+            self.media_ids.audio,
+            self.media_ids.video,
+            self.settings.audio_out_token_id,
+            self.settings.audio_start_token_id,
+            self.settings.mixed_start_token_id,
+        ];
+        let mut cache = self.new_text_cache();
+        let hidden = self
+            .text
+            .forward_embeddings_tail(prompt.embeddings, &mut cache, true)?;
+        let [_, n, width] = hidden.dims();
+        let mut hidden = hidden.slice([0..1, n - 1..n, 0..width]);
+        let mut rng = StdRng::seed_from_u64(sampling.seed);
+
+        let mut output_token_ids = Vec::new();
+        let mut sampled_log_probs = Vec::new();
+        let mut top_k_support = Vec::new();
+        let mut reason = EndReason::Limit;
+
+        for _ in 0..sampling.max_tokens {
+            if cancelled.load(Ordering::Relaxed) {
+                reason = EndReason::Cancelled;
+                break;
+            }
+            let logits_t = self
+                .text
+                .logits(hidden)
+                .reshape([1, self.text.vocab_size()]);
+
+            let raw = logits_t
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .map_err(|e| Error::Inference(format!("read logits: {e}")))?;
+            let draw = if sampling.temperature == 0.0 {
+                0.0
+            } else {
+                rng.random::<f64>()
+            };
+            let (token, logp, support) =
+                crate::generate::sample_step_from_logits(&raw, &suppress, sampling, draw)?;
+
+            output_token_ids.push(token);
+            sampled_log_probs.push(logp);
+            if sampling.support_top_k > 0 {
+                top_k_support.push(support);
+            }
+            if token == self.settings.text_end_token_id || self.eos_ids.contains(&token) {
+                reason = EndReason::Stop(token);
+                break;
+            }
+            let next_emb = self.text.embed_tokens(&[token])?;
+            hidden = self.text.forward_embeddings(next_emb, &mut cache)?;
+        }
+
+        Ok(crate::generate::SampledRollout {
+            prompt_token_ids: prompt.ids,
+            output_token_ids,
+            sampled_log_probs,
+            top_k_support,
+            vision_tokens,
+            audio_input_tokens,
+            reason,
+        })
     }
 }

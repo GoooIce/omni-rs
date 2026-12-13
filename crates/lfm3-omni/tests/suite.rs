@@ -30,5 +30,6 @@ mod stable_metal;
 mod stable_text;
 mod stop_barrier;
 mod text_reference;
+mod umolt_reference;
 mod video_reference;
 mod vision_encoder_reference;

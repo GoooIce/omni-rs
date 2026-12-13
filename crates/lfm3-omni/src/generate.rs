@@ -9,7 +9,7 @@ pub struct GenerationOptions {
     pub stop_tokens: Vec<u32>,
     pub suppress_tokens: Vec<u32>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EndReason {
     Stop(u32),
     Limit,
@@ -48,7 +48,7 @@ pub fn generate_greedy(
             reason: EndReason::Cancelled,
         });
     }
-    let mut hidden = model.forward_embeddings(prompt, cache)?;
+    let mut hidden = model.forward_embeddings_tail(prompt, cache, true)?;
     for _ in 0..options.max_tokens {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(GenerationResult {
@@ -176,4 +176,191 @@ pub struct OmniGenerationResult {
     pub audio_frames: Vec<Vec<u32>>,
     pub samples: Vec<f32>,
     pub reason: EndReason,
+}
+
+/// One token candidate and its temperature-scaled log-probability (`ln p(token)`).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TokenLogprob {
+    pub token_id: u32,
+    pub logprob: f32,
+}
+
+/// Text rollout sampling & Score-Centering support-capture configuration.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RolloutSampling {
+    pub max_tokens: usize,
+    /// `0.0` runs deterministic argmax; `> 0.0` runs seeded categorical sampling.
+    pub temperature: f32,
+    /// Nucleus threshold in `(0.0, 1.0]`; `1.0` keeps the full support.
+    pub top_p: f32,
+    /// `0` keeps the full vocabulary; `> 0` restricts sampling to top-`k` tokens.
+    pub top_k: usize,
+    /// Top-`K` (`0..=128`) pre-truncation log-probability support recorded per token for Score-Centering.
+    pub support_top_k: u8,
+    pub seed: u64,
+}
+
+impl Default for RolloutSampling {
+    fn default() -> Self {
+        Self {
+            max_tokens: 256,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            support_top_k: 0,
+            seed: 0,
+        }
+    }
+}
+
+impl RolloutSampling {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_tokens == 0
+            || !self.temperature.is_finite()
+            || self.temperature < 0.0
+            || !self.top_p.is_finite()
+            || !(0.0 < self.top_p && self.top_p <= 1.0)
+            || self.support_top_k > 128
+        {
+            return Err(Error::Config(
+                "invalid rollout sampling configuration".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exact token-level rollout record eliminating client retokenization drift.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SampledRollout {
+    pub prompt_token_ids: Vec<u32>,
+    pub output_token_ids: Vec<u32>,
+    pub sampled_log_probs: Vec<f32>,
+    pub top_k_support: Vec<Vec<TokenLogprob>>,
+    pub vision_tokens: usize,
+    pub audio_input_tokens: usize,
+    pub reason: EndReason,
+}
+
+/// Draw one token from raw `[vocab]` logits while computing exact temperature-scaled `log_softmax`
+/// and top-`support_top_k` support candidates (`draw in [0, 1)`).
+pub fn sample_step_from_logits(
+    logits: &[f32],
+    suppress: &[u32],
+    sampling: &RolloutSampling,
+    draw: f64,
+) -> Result<(u32, f32, Vec<TokenLogprob>)> {
+    sampling.validate()?;
+    if logits.is_empty() || !draw.is_finite() || !(0.0..1.0).contains(&draw) {
+        return Err(Error::Inference(
+            "invalid logits or uniform draw for rollout step".into(),
+        ));
+    }
+    let scale = if sampling.temperature > 0.0 {
+        f64::from(sampling.temperature)
+    } else {
+        1.0
+    };
+    let mut scaled = vec![f64::NEG_INFINITY; logits.len()];
+    let mut max_s = f64::NEG_INFINITY;
+    let mut best_id: Option<u32> = None;
+    for (i, &v) in logits.iter().enumerate() {
+        let id = i as u32;
+        if !v.is_finite() || suppress.contains(&id) {
+            continue;
+        }
+        let s = f64::from(v) / scale;
+        if !s.is_finite() {
+            return Err(Error::Inference(
+                "temperature scaling overflowed text logits".into(),
+            ));
+        }
+        scaled[i] = s;
+        if s > max_s {
+            max_s = s;
+            best_id = Some(id);
+        }
+    }
+    let best_id =
+        best_id.ok_or_else(|| Error::Inference("no finite unsuppressed text logits".into()))?;
+    let sum_exp: f64 = scaled
+        .iter()
+        .filter(|s| s.is_finite())
+        .map(|&s| (s - max_s).exp())
+        .sum();
+    let log_z = max_s + sum_exp.ln();
+
+    // Rank unsuppressed tokens descending by log-prob when needed for support_top_k, top_k, top_p, or sampling.
+    let need_ranked = sampling.support_top_k > 0 || sampling.temperature > 0.0;
+    if !need_ranked {
+        let lp = (scaled[best_id as usize] - log_z) as f32;
+        return Ok((best_id, lp, Vec::new()));
+    }
+
+    let mut ranked: Vec<(u32, f64)> = scaled
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &s)| s.is_finite().then_some((i as u32, s - log_z)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let sup_k = (sampling.support_top_k as usize).min(ranked.len());
+    let support: Vec<TokenLogprob> = ranked[..sup_k]
+        .iter()
+        .map(|&(token_id, lp)| TokenLogprob {
+            token_id,
+            logprob: lp as f32,
+        })
+        .collect();
+
+    if sampling.temperature == 0.0 {
+        let (tok, lp) = ranked[0];
+        return Ok((tok, lp as f32, support));
+    }
+
+    let k_cap = if sampling.top_k > 0 {
+        sampling.top_k.min(ranked.len())
+    } else {
+        ranked.len()
+    };
+    let mut kept = &ranked[..k_cap];
+    if sampling.top_p < 1.0 {
+        let mut mass = 0.0_f64;
+        let mut cut = 0usize;
+        for &(_, lp) in kept {
+            mass += lp.exp();
+            cut += 1;
+            if mass >= f64::from(sampling.top_p) {
+                break;
+            }
+        }
+        kept = &kept[..cut.max(1)];
+    }
+
+    let mut weights: Vec<f64> = kept.iter().map(|&(_, lp)| lp.exp()).collect();
+    let w_sum: f64 = weights.iter().sum();
+    if !w_sum.is_finite() || w_sum <= 0.0 {
+        return Err(Error::Inference(
+            "invalid rollout sampling probability mass".into(),
+        ));
+    }
+    for w in &mut weights {
+        *w /= w_sum;
+    }
+    let mut cum = 0.0_f64;
+    let mut chosen = kept[kept.len() - 1];
+    for (&cand, &w) in kept.iter().zip(&weights) {
+        cum += w;
+        if draw < cum {
+            chosen = cand;
+            break;
+        }
+    }
+    // Report the chosen token's sampling log-probability (after top_k / top_p renormalization if active).
+    let chosen_lp = if k_cap == ranked.len() && sampling.top_p >= 1.0 {
+        chosen.1 as f32
+    } else {
+        (chosen.1 - w_sum.ln()) as f32
+    };
+    Ok((chosen.0, chosen_lp, support))
 }
