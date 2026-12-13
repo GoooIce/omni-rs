@@ -12,8 +12,8 @@
       }
     } catch (_) {}
   </script>
-  <title>omni-rsi 本机无梯度模型演化演示 · omni-rs</title>
-  <meta name="description" content="在单台 Apple Silicon Mac 上零反向传播运行 omni-rsi：交互式对比多轮 SVG 编译器折叠、中文语音直出 omni-music ABC 乐谱与双验证外环实测数据。">
+  <title>不用显卡训练，让 2B 小模型在 Mac 上学会新技能 · omni-rsi</title>
+  <meta name="description" content="在单台 Mac 上不用反向传播，让 2B 多模态模型直接学会画图和听中文写乐谱。打开页面就能看真实前后对比、换题测试并试听旋律。">
   <link rel="stylesheet" href="showcases/styles.css">
 </head>
 <body>
@@ -21,35 +21,34 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="omni-rs omni-rsi 演示页首页">
+      <a class="brand" href="#top" aria-label="omni-rs 演示页首页">
         <span class="brand-mark" aria-hidden="true">RS</span>
         <span class="brand-name">omni-rs <span class="brand-sep">/</span> omni-rsi</span>
       </a>
 
       <nav class="site-nav" aria-label="页面导航">
-        <a href="#svg-showcase">SVG 编译器折叠</a>
-        <a href="#voice-abc-showcase">语音直出 ABC</a>
-        <a href="#benchmarks">全量实测</a>
-        <a href="#reproduce">复现命令</a>
-        <a href="rsi-overview.html">流程总览</a>
+        <a href="#svg-showcase">案例一：画柱状图</a>
+        <a href="#voice-abc-showcase">案例二：听语音写乐谱</a>
+        <a href="#benchmarks">完整数据</a>
+        <a href="#reproduce">自己跑一遍</a>
       </nav>
 
       <div class="header-actions">
         <a class="repo-link" href="https://github.com/GoooIce/omni-rs" target="_blank" rel="noopener noreferrer">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>
           </svg>
           <span>GitHub</span>
         </a>
         <button type="button" id="theme-toggle" class="icon-btn" aria-label="切换浅色或深色主题">
           <span class="theme-opt theme-to-dark">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
             </svg>
             <span class="sr-only">切换到深色模式</span>
           </span>
           <span class="theme-opt theme-to-light">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4"/>
               <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
             </svg>
@@ -62,116 +61,123 @@
 
   <main id="main-content">
     <section id="top" class="hero">
-      <div class="container hero-grid">
+      <div class="container">
         <div class="hero-copy">
-          <h1>在单台 Mac 上无梯度演化 2B 多模态模型</h1>
+          <h1>不用显卡训练，在 Mac 上让 2B 模型学会新技能</h1>
           <p class="lead">
-            <code>omni-rsi</code> 面向 <code>LoopLFM3</code>（<code>LFM3-Omni-2B</code> + 36 步循环适配器），在零 <code>burn-autodiff</code> 条件下把开发期昂贵的多轮编译器修复与外部辅助模型转写闭式编译进单个 2B 模型；本页全部画面、音频与指标均直接读取 M5 Max Metal 实测产物，不修饰失败项。
+            平时用小模型做专业任务，往往要靠很长的提示词、多轮报错重试，或者在外面再挂一个大模型帮忙。<code>omni-rsi</code> 把这些临时的外部帮手，在本地用几秒到几十秒直接算成一小块轻量补丁装进模型里。上线后拿掉所有帮手，只给一句短指令或一段录音，模型就能一步出结果，而且原来的通用问答能力不变。
           </p>
           <div class="hero-actions">
-            <a class="btn-primary" href="#svg-showcase">交互对比 SVG 折叠</a>
-            <a class="btn-secondary" href="#voice-abc-showcase">试听语音直出 ABC</a>
+            <a class="btn-primary" href="#svg-showcase">先看案例一：画图前后对比</a>
+            <a class="btn-secondary" href="#voice-abc-showcase">直接去听案例二：语音写乐谱</a>
           </div>
         </div>
 
-        <dl class="run-spec" aria-label="本页实测环境摘要">
-          <div>
-            <dt>实测硬件与精度</dt>
-            <dd id="meta-hardware">Apple Silicon M5 Max · Metal F16</dd>
-          </div>
-          <div>
-            <dt>冻结基座与通道</dt>
-            <dd id="meta-model">LFM3-Omni-2B + loop-lfm3-v1（36 步 ReKeyBank）</dd>
-          </div>
-          <div>
-            <dt>反泄漏与保护门禁</dt>
-            <dd id="meta-gate">LOBO General（p_gen = 0.0012）· 保护流 6/6 零退化</dd>
-          </div>
-          <div>
-            <dt>原始数据来源</dt>
-            <dd><code>artifacts/rsi-showcases/showcase_report.json</code></dd>
-          </div>
-        </dl>
+        <ol class="how-it-works" aria-label="三步工作原理">
+          <li>
+            <strong>1. 离线练习：让外部帮手把错修对</strong>
+            <p>只在训练题上，让程序检查器或外部语音识别把模型写错的地方指出并改对。</p>
+          </li>
+          <li>
+            <strong>2. 本机吸收：几十秒算出轻量补丁</strong>
+            <p>不跑反向传播、不改原模型权重，只在 Apple Silicon Mac 上用数学公式算出一个小补丁。</p>
+          </li>
+          <li>
+            <strong>3. 公平测试：拿掉所有帮手考新题</strong>
+            <p>下面展示的 12 道测试题在练习时从未见过，评测时<strong>绝不给参考答案</strong>，只给模型最短的原始输入。</p>
+          </li>
+        </ol>
+
+        <p class="env-footnote">
+          以下全部图像、音频和数字都来自一台 Apple Silicon M5 Max 上的真实运行记录（模型 <code>LFM3-Omni-2B</code>，原始文件 <code>artifacts/rsi-showcases/showcase_report.json</code>），做对和没做对的地方都会直接展示。
+        </p>
       </div>
     </section>
 
     <section id="svg-showcase" class="lab-section" aria-labelledby="svg-heading">
       <div class="container">
         <div class="section-head">
-          <div>
-            <h2 id="svg-heading">案例一：多轮 SVG 布局编译器自愈折叠为单步直出</h2>
+          <div class="section-intro">
+            <h2 id="svg-heading">案例一：一句话让模型直接画出规范的柱状图</h2>
             <p class="section-desc">
-              开发期通过 <code>RolloutGateway</code> 捕获 12 条“草稿 → 几何/XML 编译器报错 → 修复通过”两轮轨迹，投影为 <code>CollapsedZeroShot</code> 并用 28.7 秒闭式拟合 36 步 <code>ReKeyBank</code>（验证集 KL <code>0.874 → 0.172</code>，降幅 <code>-80.3%</code>）。点击下方 6 条未见 Holdout 样本并切换<strong>数值互换反事实</strong>，直接查看模型原生输出的 SVG。
+              以前让原版 2B 模型直接写 SVG 柱状图，它要么只写几行黑字、一根柱子都不画，要么卡在死循环里。我们先在 12 道练习题上让程序检查器帮它改对，用了 <strong>28.7 秒</strong>把这套画图经验装进模型里；下面这 6 道新题，测试时只给它一句短指令，看看改造前后的真实区别。
             </p>
           </div>
-          <div class="mode-switch" role="group" aria-label="SVG 样本模式切换">
-            <button type="button" class="seg-btn" id="svg-mode-orig" aria-pressed="true">原始 Holdout</button>
-            <button type="button" class="seg-btn" id="svg-mode-cf" aria-pressed="false">数值互换反事实 (CF)</button>
+          <div class="mode-switch" role="group" aria-label="是否对调题目数字">
+            <button type="button" class="seg-btn" id="svg-mode-orig" aria-pressed="true">看原题</button>
+            <button type="button" class="seg-btn" id="svg-mode-cf" aria-pressed="false">把数字对调（测是不是背答案）</button>
           </div>
         </div>
 
-        <div class="tablist-bar" id="svg-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="SVG Holdout 样本切换"></div>
+        <div class="tablist-bar" id="svg-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="选择 6 道 SVG 新题"></div>
 
         <div class="workbench" id="svg-panel" role="tabpanel" aria-live="polite">
-          <div class="prompt-strip">
-            <span class="strip-label">裸机单步输入 Prompt</span>
-            <code id="svg-prompt">加载实测样本中…</code>
-          </div>
-
-          <div class="compare-grid compare-three">
-            <article class="stage-pane">
-              <div class="pane-head">
-                <div>
-                  <h3>冻结基座 M_0（裸机 1-Shot）</h3>
-                  <p class="pane-sub" id="svg-base-meta">等待数据</p>
-                </div>
-                <span class="status-pill is-fail" id="svg-base-pill">FAIL</span>
-              </div>
-              <div class="svg-stage" id="svg-base-render" aria-label="M_0 生成的 SVG 渲染预览"></div>
-              <ul class="diag-list" id="svg-base-errors"></ul>
-            </article>
-
-            <article class="stage-pane is-highlight">
-              <div class="pane-head">
-                <div>
-                  <h3>闭式更新 M_next（36 步 ReKey）</h3>
-                  <p class="pane-sub" id="svg-next-meta">等待数据</p>
-                </div>
-                <span class="status-pill is-warn" id="svg-next-pill">PARTIAL</span>
-              </div>
-              <div class="svg-stage" id="svg-next-render" aria-label="M_next 生成的 SVG 渲染预览"></div>
-              <div class="width-ruler" id="svg-width-ruler"></div>
-              <ul class="diag-list" id="svg-next-errors"></ul>
-            </article>
-
-            <article class="stage-pane is-reference">
-              <div class="pane-head">
-                <div>
-                  <h3>确定性目标参考（Canonical）</h3>
-                  <p class="pane-sub" id="svg-target-meta">480×210 · 宽度 = value × 2</p>
-                </div>
-                <span class="status-pill is-ok">TARGET</span>
-              </div>
-              <div class="svg-stage" id="svg-target-render" aria-label="目标参考 SVG 渲染预览"></div>
-              <p class="boundary-note">
-                <strong>单轮岭回归边界：</strong>12 条 Fit 已使 5/6 样本脱离 <code>&lt;rect&gt;</code> 死循环、均分提升 <code>3.6×</code>（<code>0.139 → 0.500</code>）并响应数值互换，但严格 6/6 全检仍为 <code>0/6</code>；12 条失败草稿已自动落盘 <code>quarantined_sc_rollouts.jsonl</code> 交由 Colab RL 继续训练。
-              </p>
-            </article>
-          </div>
-
-          <details class="code-drawer">
-            <summary>展开查看当前样本的 M_0 与 M_next 原始 XML 输出</summary>
-            <div class="code-split">
-              <div>
-                <div class="code-label">M_0 原始输出</div>
-                <pre><code id="svg-base-raw"></code></pre>
-              </div>
-              <div>
-                <div class="code-label">M_next 原始输出</div>
-                <pre><code id="svg-next-raw"></code></pre>
-              </div>
+          <div class="input-banner">
+            <div class="input-banner-head">
+              <span class="input-tag">发给两个模型的全部输入</span>
+              <span class="fairness-note">只给这一句话，不给参考图、色号或坐标</span>
             </div>
-          </details>
+            <p class="prompt-text"><code id="svg-prompt">正在读取实测数据…</code></p>
+          </div>
+
+          <div class="compare-two">
+            <article class="result-col">
+              <div class="col-head">
+                <div>
+                  <h3>改造前 · 原版 2B 模型</h3>
+                  <p class="col-sub" id="svg-base-meta">等待数据</p>
+                </div>
+                <span class="status-pill is-fail" id="svg-base-pill">未通过</span>
+              </div>
+              <div class="svg-stage" id="svg-base-render" aria-label="改造前模型输出的 SVG 画面"></div>
+              <p class="plain-verdict" id="svg-base-verdict"></p>
+            </article>
+
+            <article class="result-col is-improved">
+              <div class="col-head">
+                <div>
+                  <h3>改造后 · 吸收经验一步直出</h3>
+                  <p class="col-sub" id="svg-next-meta">等待数据</p>
+                </div>
+                <span class="status-pill is-warn" id="svg-next-pill">已画出骨架</span>
+              </div>
+              <div class="svg-stage" id="svg-next-render" aria-label="改造后模型输出的 SVG 画面"></div>
+              <p class="plain-verdict" id="svg-next-verdict"></p>
+              <div class="width-compare" id="svg-width-ruler"></div>
+            </article>
+          </div>
+
+          <div class="honest-strip">
+            <strong>真实进展与目前还没做完的地方：</strong>
+            <span>经过这一轮 28.7 秒的本机改造，6 道新题里的 5 道脱离了死循环，平均分从 <code>0.139</code> 升到 <code>0.500</code>（<code>3.6×</code>），把题里的数字对调时柱子长度也会跟着翻转，通用问答 <code>6/6</code> 没受影响。但因为只练了 12 道题，部分标签重复、第二/三行宽度没按 2 倍算准，按最严格标准 6 项全对还是 <code>0/6</code>；系统会自动把这 12 条没修完的草稿单独存下来，留给云端继续训练。</span>
+          </div>
+
+          <div class="disclosure-row">
+            <details class="drawer">
+              <summary>对照标准答案图（仅供人眼核对，从未发给模型）</summary>
+              <div class="target-reveal">
+                <div class="svg-stage target-stage" id="svg-target-render" aria-label="标准答案参考图"></div>
+                <div class="target-copy">
+                  <p>这张图是按题面数字用程序算出来的理想效果（画布 <code>480×210</code>、柱宽等于数值乘以 2）。</p>
+                  <p><strong>它只在离线练习阶段用于给 12 道训练题纠错；这 6 道展示题测试时，模型从头到尾都没见过这张图。</strong></p>
+                </div>
+              </div>
+            </details>
+
+            <details class="drawer">
+              <summary>查看模型输出的原始 SVG 代码与检查器报错</summary>
+              <div class="code-split">
+                <div>
+                  <div class="code-label">改造前原始输出</div>
+                  <pre><code id="svg-base-raw"></code></pre>
+                </div>
+                <div>
+                  <div class="code-label">改造后原始输出</div>
+                  <pre><code id="svg-next-raw"></code></pre>
+                </div>
+              </div>
+            </details>
+          </div>
         </div>
       </div>
     </section>
@@ -179,69 +185,77 @@
     <section id="voice-abc-showcase" class="lab-section" aria-labelledby="abc-heading">
       <div class="container">
         <div class="section-head">
-          <div>
-            <h2 id="abc-heading">案例二：中文口播 WAV 直出 omni-music 兼容 ABC 乐谱</h2>
+          <div class="section-intro">
+            <h2 id="abc-heading">案例二：听一段中文语音，直接写出能播放的乐谱</h2>
             <p class="section-desc">
-              开发期由进程内 <code>Confucius4-R2T2</code> 听写并经确定性节拍网格构造 10 条 <code>Verified gap</code>，4.0 秒闭式拟合 36 步 <code>ReKeyBank</code>（验证集 KL <code>2.836 → 0.631</code>，降幅 <code>-77.8%</code>）。<strong>部署期彻底撤掉 R2T2</strong>，下方可先听模型收到的真实中文 WAV，再用浏览器 Web Audio 合成器直接试听 <code>M_next</code> 单步生成的 ABC 旋律。
+              想让小模型听懂中文指令并直接写出 <code>ABC</code> 文本乐谱，以前必须先接一个独立的中文语音识别模型（<code>Confucius4-R2T2</code>）把话转成字。现在只在离线练习时借它教了 10 段录音、花 <strong>4.0 秒</strong>算好补丁，<strong>上线测试时彻底关掉语音识别</strong>，直接把原始录音交给 2B 模型。你可以先听录音，再听它写出的旋律。
             </p>
           </div>
-          <div class="mode-switch" role="group" aria-label="语音 ABC 样本模式切换">
-            <button type="button" class="seg-btn" id="abc-mode-orig" aria-pressed="true">原始语音 WAV</button>
-            <button type="button" class="seg-btn" id="abc-mode-cf" aria-pressed="false">音频替换反事实 (CF)</button>
+          <div class="mode-switch" role="group" aria-label="是否换成另一段录音">
+            <button type="button" class="seg-btn" id="abc-mode-orig" aria-pressed="true">听原录音</button>
+            <button type="button" class="seg-btn" id="abc-mode-cf" aria-pressed="false">换一段录音（测是不是真听懂）</button>
           </div>
         </div>
 
-        <div class="tablist-bar" id="abc-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="语音转 ABC Holdout 样本切换"></div>
+        <div class="tablist-bar" id="abc-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="选择 6 段中文语音新题"></div>
 
         <div class="workbench" id="abc-panel" role="tabpanel" aria-live="polite">
-          <div class="audio-bar">
-            <div class="audio-meta">
-              <div class="strip-label">输入语音（Breeze-TTS-2 实测 WAV → M4A）</div>
-              <p class="spoken-line" id="abc-spoken">加载语音样本中…</p>
+          <div class="audio-banner">
+            <div class="audio-copy">
+              <div class="input-banner-head">
+                <span class="input-tag">第一步：听发给模型的真实中文录音</span>
+                <span class="fairness-note">模型只收到这段声音，不给下方文字，也不接外部语音识别</span>
+              </div>
+              <p class="spoken-line" id="abc-spoken">正在读取录音信息…</p>
               <div class="chip-row" id="abc-expected-chips"></div>
             </div>
-            <div class="audio-controls">
+            <div class="audio-player-wrap">
               <audio id="abc-audio" controls preload="metadata"></audio>
-              <span class="silence-tag" id="abc-silence-tag">静音反事实 6/6 零幻觉</span>
+              <span class="silence-note">另外测了 6 段静音音频，模型全部按要求拒绝乱编（6/6）</span>
             </div>
           </div>
 
-          <div class="compare-grid compare-two">
-            <article class="stage-pane">
-              <div class="pane-head">
+          <div class="compare-two">
+            <article class="result-col">
+              <div class="col-head">
                 <div>
-                  <h3>冻结基座 M_0（裸机 1-Shot）</h3>
-                  <p class="pane-sub" id="abc-base-meta">等待数据</p>
+                  <h3>改造前 · 原版 2B 模型</h3>
+                  <p class="col-sub" id="abc-base-meta">等待数据</p>
                 </div>
-                <span class="status-pill is-fail" id="abc-base-pill">0/6</span>
+                <span class="status-pill is-fail" id="abc-base-pill">写不出音符</span>
               </div>
               <pre class="abc-box is-broken"><code id="abc-base-code"></code></pre>
-              <ul class="diag-list" id="abc-base-errors"></ul>
+              <p class="plain-verdict" id="abc-base-verdict"></p>
             </article>
 
-            <article class="stage-pane is-highlight">
-              <div class="pane-head">
+            <article class="result-col is-improved">
+              <div class="col-head">
                 <div>
-                  <h3>闭式更新 M_next（部署期零外挂 ASR）</h3>
-                  <p class="pane-sub" id="abc-next-meta">等待数据</p>
+                  <h3>改造后 · 不接语音识别，直接出谱</h3>
+                  <p class="col-sub" id="abc-next-meta">等待数据</p>
                 </div>
-                <span class="status-pill is-ok" id="abc-next-pill">PASS</span>
+                <span class="status-pill is-ok" id="abc-next-pill">6/6 全对</span>
               </div>
               <pre class="abc-box is-valid"><code id="abc-next-code"></code></pre>
 
-              <div class="synth-bar">
+              <div class="synth-controls">
                 <button type="button" id="abc-play-btn" class="btn-primary btn-compact">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                     <polygon points="6,4 20,12 6,20"/>
                   </svg>
-                  <span id="abc-play-label">试听 M_next 生成的 ABC 旋律</span>
+                  <span id="abc-play-label">第二步：试听它写出的旋律</span>
                 </button>
-                <span class="synth-meta" id="abc-synth-meta">纯 Web Audio 合成 · 遵循生成拍号与速度</span>
+                <span class="synth-meta" id="abc-synth-meta">浏览器实时合成播放</span>
               </div>
 
-              <div class="note-roll" id="abc-note-roll" aria-label="生成乐谱音符序列"></div>
-              <ul class="diag-list" id="abc-next-errors"></ul>
+              <div class="note-roll" id="abc-note-roll" aria-label="模型写出的音符序列"></div>
+              <p class="plain-verdict" id="abc-next-verdict"></p>
             </article>
+          </div>
+
+          <div class="honest-strip">
+            <strong>真实进展与目前还没做完的地方：</strong>
+            <span>平均分从 <code>0.028</code> 提升到 <code>0.750</code>，6 段从未听过的新录音里，模型全部听对了调性并写出了能被 <code>omni-music</code> 解析的音符；第 1 题 6 项全对，换一段录音时调性、拍号、速度会立刻跟着改写（从 <code>G 大调 4/4 拍 120</code> 翻成 <code>Am 小调 3/4 拍 90</code>）。其余 5 题偶有拍数多 1 拍或速度差几拍的误差，因为练习集只给了 10 段录音。</span>
           </div>
         </div>
       </div>
@@ -250,45 +264,50 @@
     <section id="benchmarks" class="lab-section" aria-labelledby="bench-heading">
       <div class="container">
         <div class="section-head">
-          <div>
-            <h2 id="bench-heading">M5 Max 全量实测指标与边界汇总</h2>
+          <div class="section-intro">
+            <h2 id="bench-heading">完整实测数据与技术原理</h2>
             <p class="section-desc">
-              包含两组新实测案例与已晋级的 <code>Dual-Loop v6</code> 第 1 轮账本（<code>artifacts/rsi-dual-loop-v6/ledger.json</code>），全部数值均可从仓库原始 JSON 核对。
+              上面两组演示加上我们之前跑通的双验证外环第 1 轮（<code>Dual-Loop v6</code>），所有核心指标汇总在下表。如果你关心底层机制，可以展开查看架构图。
             </p>
           </div>
         </div>
 
         <div tabindex="0" role="region" aria-labelledby="bench-table-caption" class="table-wrapper">
           <table class="data-table">
-            <caption id="bench-table-caption" class="sr-only">omni-rsi 在 M5 Max Metal 上的实测指标汇总表</caption>
+            <caption id="bench-table-caption" class="sr-only">M5 Max 本机实测数据汇总表</caption>
             <thead>
               <tr>
-                <th scope="col">实验流 / 通道</th>
-                <th scope="col">拟合样本与耗时</th>
-                <th scope="col">验证集 KL 变化</th>
-                <th scope="col">保护流漂移 / 问答</th>
-                <th scope="col">未见 Holdout 实测</th>
-                <th scope="col">边界与分流去向</th>
+                <th scope="col">实验项目</th>
+                <th scope="col">练习量与耗时</th>
+                <th scope="col">拟合贴合度（KL 降幅）</th>
+                <th scope="col">原能力保持（保护流）</th>
+                <th scope="col">未见新题实测结果</th>
+                <th scope="col">当前边界与后续去向</th>
               </tr>
             </thead>
             <tbody id="bench-tbody"></tbody>
           </table>
         </div>
 
-        <figure class="pipeline-figure">
-          <img src="showcases/omni-rsi-loop.svg" width="1200" height="540" loading="lazy" alt="omni-rsi 三阶段无梯度演化与分流流水线：阶段一通过 RolloutGateway 捕获轨迹并经 LeakGuard 与 LOBO 过滤；阶段二从冻结 M_0 闭式重拟 DepthDecoder、36 步 ReKeyBank 与视觉 ViewEdit，同时将硬短板导出为 Colab RL 数据；阶段三经独立留出集反事实与 byte_check 导出">
-          <figcaption>三阶段演化与本地/云端 RL 分流架构：所有闭式更新严格从冻结 <code>M_0</code> 全量重拟，硬短板导出至 <code>quarantined_sc_rollouts.jsonl</code>。</figcaption>
-        </figure>
+        <details class="drawer arch-drawer">
+          <summary>展开查看底层三通道编译与云端分流架构图（含技术术语）</summary>
+          <figure class="pipeline-figure">
+            <img src="showcases/omni-rsi-loop.svg" width="1200" height="540" loading="lazy" alt="omni-rsi 三阶段无梯度演化与分流流水线图">
+            <figcaption>
+              完整流水线对应文档：<a href="https://github.com/GoooIce/omni-rs/blob/main/docs/adr/0016-pure-rust-agentic-proposer-gateway-and-view-edit.md" target="_blank" rel="noopener noreferrer">ADR-0016 架构决策</a> 与 <a href="rsi-overview.html">RSI 双验证流程交互总览</a>。
+            </figcaption>
+          </figure>
+        </details>
       </div>
     </section>
 
     <section id="reproduce" class="lab-section" aria-labelledby="repro-heading">
       <div class="container">
         <div class="section-head">
-          <div>
-            <h2 id="repro-heading">本机复现与延伸文档</h2>
+          <div class="section-intro">
+            <h2 id="repro-heading">在自己的 Mac 上复现这些结果</h2>
             <p class="section-desc">
-              无权重即可在数秒内跑通完整网关、防泄漏准入与三通道 <code>byte_check</code> 集成测试；具备本地 <code>LFM3-Omni-2B</code> 权重后可一键重跑本页全部实测。
+              不需要先下大模型也能在几秒内跑通核心测试；下载本地 <code>LFM3-Omni-2B</code> 权重后，一条命令就能重新跑出本页全部图表与音频。
             </p>
           </div>
         </div>
@@ -296,7 +315,7 @@
         <div class="repro-grid">
           <div class="cmd-card">
             <div class="cmd-head">
-              <h3>1. 复现本页两组 Metal 实测案例</h3>
+              <h3>重跑本页两组真实演示（需本地权重）</h3>
               <button type="button" class="copy-btn" data-copy-target="cmd-showcases">复制</button>
             </div>
             <pre><code id="cmd-showcases">./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml \
@@ -305,33 +324,18 @@
 
           <div class="cmd-card">
             <div class="cmd-head">
-              <h3>2. 无 2B 权重的全链路集成验证（CPU）</h3>
+              <h3>零权重快速验证（纯 CPU，数秒跑完）</h3>
               <button type="button" class="copy-btn" data-copy-target="cmd-test">复制</button>
             </div>
             <pre><code id="cmd-test">./scripts/cargo test --locked --manifest-path crates/omni-rsi/Cargo.toml \
   --no-default-features --features native,cpu --test suite -- agentic_rsi</code></pre>
           </div>
-
-          <div class="cmd-card">
-            <div class="cmd-head">
-              <h3>3. 四步完整演化与 byte_check 导出</h3>
-              <button type="button" class="copy-btn" data-copy-target="cmd-dual">复制</button>
-            </div>
-            <pre><code id="cmd-dual">./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml -- \
-  --model models/LFM3-Omni-2B --state artifacts/rsi dual-propose --enable-view-edit
-./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml -- \
-  --model models/LFM3-Omni-2B --state artifacts/rsi dual-run --rounds 2 --enable-view-edit \
-  --harness-catalog artifacts/rsi/verified_harness_catalog.json
-./scripts/cargo run --release --manifest-path crates/omni-rsi/Cargo.toml -- \
-  --state artifacts/rsi dual-export --output artifacts/rsi/exported</code></pre>
-          </div>
         </div>
 
         <div class="doc-links">
-          <a href="https://github.com/GoooIce/omni-rs/blob/main/crates/omni-rsi/README.md" target="_blank" rel="noopener noreferrer">omni-rsi 模块说明</a>
-          <a href="https://github.com/GoooIce/omni-rs/blob/main/docs/adr/0016-pure-rust-agentic-proposer-gateway-and-view-edit.md" target="_blank" rel="noopener noreferrer">ADR-0016 架构决策</a>
-          <a href="rsi-overview.html">RSI 双验证流程交互总览</a>
-          <a href="https://github.com/GoooIce/omni-rs/blob/main/README.md" target="_blank" rel="noopener noreferrer">omni-rs 项目主页</a>
+          <a href="https://github.com/GoooIce/omni-rs/blob/main/crates/omni-rsi/README.md" target="_blank" rel="noopener noreferrer">阅读 omni-rsi 模块说明</a>
+          <a href="https://github.com/GoooIce/omni-rs/blob/main/README.md" target="_blank" rel="noopener noreferrer">返回 omni-rs 仓库主页</a>
+          <a href="rsi-overview.html">查看 RSI 流程总览页</a>
         </div>
       </div>
     </section>
@@ -339,8 +343,8 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>omni-rs · 纯 Rust 端侧多模态推理与无梯度演化引擎（Apache-2.0）</span>
-      <span>本页由 <code>docs/index.html</code> 静态托管 · 零外部依赖</span>
+      <span>omni-rs · 纯 Rust 端侧多模态推理与无梯度演化（Apache-2.0）</span>
+      <span>静态托管于 GitHub Pages · 全部数据来自真实本机实测</span>
     </div>
   </footer>
 

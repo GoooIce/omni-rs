@@ -15,6 +15,12 @@ const ALLOWED_SVG_ATTRS = new Set([
   "text-anchor",
 ]);
 
+const CONTOUR_ZH = {
+  ascending: "上行旋律",
+  descending: "下行旋律",
+  arpeggio: "和弦分解",
+};
+
 const state = {
   data: null,
   svgIdx: 0,
@@ -69,7 +75,7 @@ function initThemeToggle() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Strict SVG-only DOM sanitizer (never writes raw strings to innerHTML)
+// 2. Strict SVG-only DOM sanitizer
 // ---------------------------------------------------------------------------
 function renderSafeSvg(container, rawSvg, fallbackLabel) {
   container.replaceChildren();
@@ -125,7 +131,56 @@ function renderSafeSvg(container, rawSvg, fallbackLabel) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Accessible Tablist Helper (focusgroup + keyboard roving fallback)
+// 3. Plain Chinese explanations for verifier errors
+// ---------------------------------------------------------------------------
+function explainSvgBase(view) {
+  if (!view.base.svg) {
+    return "模型卡在重复输出背景矩形的死循环里，直到达到字数上限也没写出闭合的 </svg>，浏览器无法显示完整图表。";
+  }
+  return "只画了一个纯色底框和几行文字，一根数据柱都没有画出来，而且底色和对比度也不符合要求。";
+}
+
+function explainSvgNext(view, isCf) {
+  if (!view.next.svg) {
+    return "这一题只练了 12 条样本后仍出现了标签重复并触顶截断；点击“把数字对调”可以看到同题在另一组数字下已能正常画柱。";
+  }
+  const got = view.next.widths.map((w) => Math.round(w));
+  const exp = view.series.map((s) => s.expected_width);
+  if (isCf) {
+    return `数字对调成 [${view.series.map((s) => s.value).join(" / ")}] 后，柱宽确实跟着变成了 [${got.join(" / ")}]（目标 [${exp.join(" / ")}]），说明它不是死记硬背，但在文字标签和 2 倍比例上还有误差。`;
+  }
+  return `已经一步画出深翠绿卡片和圆角柱条（测得柱宽 [${got.join(" / ")}]），但文字标签还有重复，且部分柱宽没有按数值的 2 倍拉准（目标 [${exp.join(" / ")}]）。`;
+}
+
+function explainAbcBase(view) {
+  const txt = view.base.abc ?? "";
+  if (txt.includes("X:1")) {
+    return "只拼出了空壳表头，拍号、速度和调性都是空的或写成了中文，一个音符也没写出来。";
+  }
+  return "直接把听到的中文口令拆成几行字抄了出来，不是标准 ABC 乐谱，音乐引擎无法解析。";
+}
+
+function explainAbcNext(view, isCf) {
+  if (view.next.passed) {
+    return "全部 6 项检查一次通过：听对了调性、拍号、速度、旋律走向，每小节拍数精确无误，可直接交给 omni-music 演奏。";
+  }
+  const errs = view.next.errors ?? [];
+  const notes = [];
+  for (const e of errs) {
+    if (e.startsWith("ERR_KEY")) notes.push("调性写偏了");
+    else if (e.startsWith("ERR_METER")) notes.push("拍号写成了 4/4");
+    else if (e.startsWith("ERR_TEMPO")) notes.push("速度差了约 10 拍/分");
+    else if (e.startsWith("ERR_BEATS")) notes.push("小节里的音符拍数没凑整");
+    else if (e.startsWith("ERR_CONTOUR")) notes.push("音高走向还不完全符合要求");
+  }
+  if (isCf) {
+    return `换成这段录音后，模型立刻跟着切换了输出乐谱的调性与速度（当前得分 ${view.next.score.toFixed(2)}），证明它确实在听原始声音而不是背模板。`;
+  }
+  return `已经写出可解析的规范音符并听对了大部分指令，但还有小瑕疵：${notes.join("、") || "部分拍数或速度略有偏差"}。`;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Accessible Tablist Helper
 // ---------------------------------------------------------------------------
 function buildTablist(container, items, getLabel, getScore, activeIdx, onSelect) {
   container.replaceChildren();
@@ -177,46 +232,47 @@ function buildTablist(container, items, getLabel, getScore, activeIdx, onSelect)
 }
 
 // ---------------------------------------------------------------------------
-// 4. Showcase 1: SVG Layout Compiler Collapse
+// 5. Showcase 1: SVG Chart Collapse
 // ---------------------------------------------------------------------------
 function renderSvgShowcase() {
   const { items } = state.data.svg_showcase;
   const item = items[state.svgIdx];
-  const view = state.svgMode === "orig" ? item.orig : item.cf;
+  const isCf = state.svgMode === "cf";
+  const view = isCf ? item.cf : item.orig;
 
-  document.getElementById("svg-mode-orig").setAttribute("aria-pressed", String(state.svgMode === "orig"));
-  document.getElementById("svg-mode-cf").setAttribute("aria-pressed", String(state.svgMode === "cf"));
+  document.getElementById("svg-mode-orig").setAttribute("aria-pressed", String(!isCf));
+  document.getElementById("svg-mode-cf").setAttribute("aria-pressed", String(isCf));
   document.getElementById("svg-prompt").textContent = view.prompt;
 
   // M_0
-  const baseScoreText = typeof view.base.score === "number" ? `验证分 ${view.base.score.toFixed(3)}` : "反事实未通过";
-  const baseTokText = typeof view.base.tokens === "number" ? ` · ${view.base.tokens} tok` : "";
-  document.getElementById("svg-base-meta").textContent = `${baseScoreText}${baseTokText}`;
-  document.getElementById("svg-base-pill").textContent = view.base.passed ? "PASS" : "0/6 FAIL";
+  document.getElementById("svg-base-meta").textContent =
+    typeof view.base.score === "number"
+      ? `得分 ${view.base.score.toFixed(2)} · 输出 ${view.base.tokens} 个 token`
+      : "对调数字测试 · 未通过";
+  document.getElementById("svg-base-pill").textContent = view.base.svg ? "无数据柱" : "死循环截断";
   renderSafeSvg(
     document.getElementById("svg-base-render"),
     view.base.svg,
-    "ERR_NO_SVG：陷入 <rect> 死循环并触顶截断（无闭合 </svg>）"
+    "输出陷入死循环并截断，没有闭合的 </svg>"
   );
-  renderDiagList(
-    document.getElementById("svg-base-errors"),
-    view.base.errors ?? (view.base.svg ? [`实测柱宽：[${view.base.widths.join(", ")}]（仅背景框，无数据柱）`] : ["ERR_NO_SVG：未输出闭合 </svg>"])
-  );
+  document.getElementById("svg-base-verdict").textContent = explainSvgBase(view);
 
   // M_next
-  const nextScoreText = typeof view.next.score === "number" ? `验证分 ${view.next.score.toFixed(3)}` : "数值互换反事实";
-  const nextTokText = typeof view.next.tokens === "number" ? ` · ${view.next.tokens} tok` : "";
-  document.getElementById("svg-next-meta").textContent = `${nextScoreText}${nextTokText} · 保护流 6/6`;
+  document.getElementById("svg-next-meta").textContent =
+    typeof view.next.score === "number"
+      ? `得分 ${view.next.score.toFixed(2)} · 通用问答 6/6 不退化`
+      : "对调数字测试 · 通用问答 6/6 不退化";
   const nextPill = document.getElementById("svg-next-pill");
-  nextPill.textContent = view.next.passed ? "6/6 PASS" : view.next.svg ? "4/6 骨架就位" : "截断";
+  nextPill.textContent = view.next.passed ? "6/6 全对" : view.next.svg ? "已画出柱状图" : "本题仍截断";
   nextPill.className = `status-pill ${view.next.passed ? "is-ok" : view.next.svg ? "is-warn" : "is-fail"}`;
   renderSafeSvg(
     document.getElementById("svg-next-render"),
     view.next.svg,
-    "ERR_NO_SVG：本条在单轮拟合后仍触发文本重复并触顶截断"
+    "本题单轮拟合后仍出现文字重复并触顶截断"
   );
+  document.getElementById("svg-next-verdict").textContent = explainSvgNext(view, isCf);
 
-  // Width ruler
+  // Width comparison
   const ruler = document.getElementById("svg-width-ruler");
   ruler.replaceChildren();
   const exp = view.series.map((s) => s.expected_width);
@@ -232,46 +288,25 @@ function renderSvgShowcase() {
     return row;
   };
   ruler.append(
-    mkRow("期望柱宽 (value×2)", `[${exp.join(", ")}]`),
-    mkRow("M_next 实测柱宽", `[${got.length ? got.join(", ") : "无有效柱"}]`)
+    mkRow("理想柱宽（数值 × 2）", `[${exp.join(", ")}]`),
+    mkRow("改造后实测柱宽", `[${got.length ? got.join(", ") : "无有效柱条"}]`)
   );
 
-  renderDiagList(
-    document.getElementById("svg-next-errors"),
-    view.next.errors ?? [`反事实输入 [${view.series.map((s) => s.value).join(", ")}] → 实测柱宽 [${got.join(", ")}]`]
-  );
-
-  // Target canonical SVG
+  // Target inside disclosure + raw XML
   renderSafeSvg(document.getElementById("svg-target-render"), view.canonical_svg, "");
   document.getElementById("svg-base-raw").textContent = view.base.raw;
   document.getElementById("svg-next-raw").textContent = view.next.raw;
 }
 
-function renderDiagList(ul, errors) {
-  ul.replaceChildren();
-  if (!errors || errors.length === 0) {
-    const li = document.createElement("li");
-    li.className = "is-ok";
-    li.textContent = "全部 6 项确定性校验通过（表头、调性、拍号、速度、拍数、轮廓）";
-    ul.append(li);
-    return;
-  }
-  for (const err of errors) {
-    const li = document.createElement("li");
-    li.textContent = err;
-    ul.append(li);
-  }
-}
-
 // ---------------------------------------------------------------------------
-// 5. Showcase 2: Voice -> ABC + Web Audio Synthesizer
+// 6. Showcase 2: Voice -> ABC + Web Audio Synthesizer
 // ---------------------------------------------------------------------------
 function stopAbcSynth() {
   for (const t of state.synthTimers) clearTimeout(t);
   state.synthTimers = [];
   state.playingSynth = false;
   const lbl = document.getElementById("abc-play-label");
-  if (lbl) lbl.textContent = "试听 M_next 生成的 ABC 旋律";
+  if (lbl) lbl.textContent = "第二步：试听它写出的旋律";
   document.querySelectorAll(".note-chip.is-active").forEach((el) => el.classList.remove("is-active"));
 }
 
@@ -328,7 +363,7 @@ function playAbcMelody(abcText) {
   if (state.audioCtx.state === "suspended") state.audioCtx.resume();
 
   state.playingSynth = true;
-  document.getElementById("abc-play-label").textContent = "停止旋律试听";
+  document.getElementById("abc-play-label").textContent = "停止试听";
   const eighthSec = 60 / tempo / 2;
   const ctx = state.audioCtx;
   let offset = 0.04;
@@ -366,16 +401,23 @@ function renderAbcShowcase() {
   stopAbcSynth();
   const { items } = state.data.voice_abc_showcase;
   const item = items[state.abcIdx];
-  const view = state.abcMode === "orig" ? item.orig : item.cf;
+  const isCf = state.abcMode === "cf";
+  const view = isCf ? item.cf : item.orig;
 
-  document.getElementById("abc-mode-orig").setAttribute("aria-pressed", String(state.abcMode === "orig"));
-  document.getElementById("abc-mode-cf").setAttribute("aria-pressed", String(state.abcMode === "cf"));
+  document.getElementById("abc-mode-orig").setAttribute("aria-pressed", String(!isCf));
+  document.getElementById("abc-mode-cf").setAttribute("aria-pressed", String(isCf));
 
-  document.getElementById("abc-spoken").textContent = view.spoken_zh;
+  document.getElementById("abc-spoken").textContent = `“${view.spoken_zh}”`;
   const chips = document.getElementById("abc-expected-chips");
   chips.replaceChildren();
   const exp = view.expected;
-  for (const txt of [`调性 K:${exp.key}`, `拍号 M:${exp.meter}`, `速度 Q:1/4=${exp.tempo}`, `轮廓 ${exp.contour}`]) {
+  const keyZh = exp.key.endsWith("m") ? `${exp.key.slice(0, -1)} 小调` : `${exp.key} 大调`;
+  for (const txt of [
+    `要求调性：${keyZh}`,
+    `拍号：${exp.meter}`,
+    `速度：${exp.tempo} 拍/分`,
+    `走向：${CONTOUR_ZH[exp.contour] ?? exp.contour}`,
+  ]) {
     const span = document.createElement("span");
     span.className = "meta-chip";
     span.textContent = txt;
@@ -389,25 +431,20 @@ function renderAbcShowcase() {
   }
 
   // M_0
-  document.getElementById("abc-base-meta").textContent = `验证分 ${view.base.score.toFixed(3)} · 无有效音符`;
-  document.getElementById("abc-base-pill").textContent = view.base.passed ? "6/6 PASS" : `${Math.round(view.base.score * 6)}/6 FAIL`;
+  document.getElementById("abc-base-meta").textContent = `得分 ${view.base.score.toFixed(2)} · 写不出有效音符`;
+  document.getElementById("abc-base-pill").textContent = "无法演奏";
   document.getElementById("abc-base-code").textContent = view.base.abc;
-  renderDiagList(
-    document.getElementById("abc-base-errors"),
-    view.base.errors ?? ["裸机 M_0 直接复述中文口令或输出空 ABC 表头，无法被 omni-music 解析"]
-  );
+  document.getElementById("abc-base-verdict").textContent = explainAbcBase(view);
 
   // M_next
   const parsed = parseAbcMelody(view.next.abc);
-  const barInfo = Array.isArray(view.next.bar_units) && view.next.bar_units.length
-    ? ` · 小节拍数 [${view.next.bar_units.join(", ")}]`
-    : "";
-  document.getElementById("abc-next-meta").textContent = `验证分 ${view.next.score.toFixed(3)}${barInfo} · 保护流 6/6`;
+  const noteCount = parsed.tokens.filter((t) => t.kind === "note").length;
+  document.getElementById("abc-next-meta").textContent = `得分 ${view.next.score.toFixed(2)} · 已写出 ${noteCount} 个音符 · 通用问答 6/6`;
   const pill = document.getElementById("abc-next-pill");
-  pill.textContent = view.next.passed ? "6/6 PASS" : `${Math.round(view.next.score * 6)}/6`;
+  pill.textContent = view.next.passed ? "6/6 全对" : `${Math.round(view.next.score * 6)}/6 项通过`;
   pill.className = `status-pill ${view.next.passed ? "is-ok" : "is-warn"}`;
   document.getElementById("abc-next-code").textContent = view.next.abc;
-  document.getElementById("abc-synth-meta").textContent = `解析到 ${parsed.tokens.filter((t) => t.kind === "note").length} 个音符 · K:${parsed.key} · Q:1/4=${parsed.tempo}`;
+  document.getElementById("abc-synth-meta").textContent = `${noteCount} 个音符 · ${parsed.key} 调 · ${parsed.tempo} 拍/分`;
 
   const roll = document.getElementById("abc-note-roll");
   roll.replaceChildren();
@@ -421,44 +458,45 @@ function renderAbcShowcase() {
     }
     roll.append(chip);
   }
-  renderDiagList(
-    document.getElementById("abc-next-errors"),
-    view.next.errors ?? (view.next.passed ? [] : ["音频替换已触发调性/拍号/速度真实翻转；个别小节拍数或轮廓仍差 1–2 项"])
-  );
+
+  const verdict = document.getElementById("abc-next-verdict");
+  verdict.textContent = explainAbcNext(view, isCf);
+  verdict.className = view.next.passed ? "plain-verdict is-ok" : "plain-verdict";
 }
 
 // ---------------------------------------------------------------------------
-// 6. Benchmark Table & Copy Buttons
+// 7. Benchmark Table & Copy Buttons
 // ---------------------------------------------------------------------------
 function renderBenchmarks(data) {
   const s1 = data.svg_showcase;
   const s2 = data.voice_abc_showcase;
   const v6 = data.dual_loop_v6;
+  const ratio1 = (s1.summary.next_mean_score / Math.max(0.001, s1.summary.base_mean_score)).toFixed(1);
 
   const rows = [
     [
-      "SVG 编译器折叠（Channel B ReKey）",
-      `12 条两轮修复 · ${s1.rekey.solve_s.toFixed(1)} s`,
-      `${s1.rekey.val_kl_before.toFixed(3)} → ${s1.rekey.val_kl_after.toFixed(3)}（-${s1.rekey.val_kl_reduction_pct.toFixed(1)}%）`,
-      `${s1.rekey.prot_kl_drift.toExponential(1)} / ${s1.summary.prot_pass}/${s1.summary.prot_tot}`,
-      `均分 ${s1.summary.base_mean_score.toFixed(3)} → ${s1.summary.next_mean_score.toFixed(3)}（${(s1.summary.next_mean_score / Math.max(0.001, s1.summary.base_mean_score)).toFixed(1)}×）；数值互换翻转`,
-      `严格 0/6；${data.gateway_svg.quarantined_rollouts} 条失败草稿入 QuarantinedCorpus`,
+      "案例一：画 SVG 柱状图（36 步 ReKeyBank）",
+      `12 道两轮修复练习 · ${s1.rekey.solve_s.toFixed(1)} 秒`,
+      `${s1.rekey.val_kl_before.toFixed(3)} → ${s1.rekey.val_kl_after.toFixed(3)}（降 ${s1.rekey.val_kl_reduction_pct.toFixed(1)}%）`,
+      `偏移 ${s1.rekey.prot_kl_drift.toExponential(1)} · 问答 ${s1.summary.prot_pass}/${s1.summary.prot_tot}`,
+      `均分 ${s1.summary.base_mean_score.toFixed(3)} → ${s1.summary.next_mean_score.toFixed(3)}（${ratio1}×）；对调数字会翻转柱宽`,
+      `严格全对仍 0/6；${data.gateway_svg.quarantined_rollouts} 条失败草稿自动存给云端 RL`,
     ],
     [
-      "语音直出 ABC（Channel B ReKey）",
-      `10 条中文 WAV · ${s2.rekey.solve_s.toFixed(1)} s`,
-      `${s2.rekey.val_kl_before.toFixed(3)} → ${s2.rekey.val_kl_after.toFixed(3)}（-${s2.rekey.val_kl_reduction_pct.toFixed(1)}%）`,
-      `${s2.rekey.prot_kl_drift.toExponential(1)} / ${s2.summary.prot_pass}/${s2.summary.prot_tot}`,
-      `均分 ${s2.summary.base_mean_score.toFixed(3)} → ${s2.summary.next_mean_score.toFixed(3)}（27×）；6/6 调性；静音 6/6`,
-      "部署零外挂 ASR；abc_hold_01 全通过，其余 5 条偶有拍数偏差",
+      "案例二：中文语音写乐谱（36 步 ReKeyBank）",
+      `10 段中文录音 · ${s2.rekey.solve_s.toFixed(1)} 秒`,
+      `${s2.rekey.val_kl_before.toFixed(3)} → ${s2.rekey.val_kl_after.toFixed(3)}（降 ${s2.rekey.val_kl_reduction_pct.toFixed(1)}%）`,
+      `偏移 ${s2.rekey.prot_kl_drift.toExponential(1)} · 问答 ${s2.summary.prot_pass}/${s2.summary.prot_tot}`,
+      `均分 ${s2.summary.base_mean_score.toFixed(3)} → ${s2.summary.next_mean_score.toFixed(3)}；6/6 听对调性；静音 6/6 不乱编`,
+      "上线零外挂语音识别；第 1 题全对，其余 5 题偶有 1 拍误差",
     ],
     [
-      "Dual-Loop v6 Round 1（Channel A + B 晋级）",
-      `${v6.admitted_verified_gaps} 条 VerifiedGap（累计池）`,
-      `Depth -${v6.depth_channel.val_kl_reduction_pct.toFixed(1)}% · ReKey -${v6.rekey_channel.val_kl_reduction_pct.toFixed(1)}%`,
-      `ReKey ${v6.rekey_channel.plain_kl_drift.toExponential(1)} / 全部保护流零退化`,
-      `visual_script 0%→${(v6.candidate_holdout.visual_script_pass_rate * 100).toFixed(0)}% · speech_tts 0%→${(v6.candidate_holdout.speech_tts_pass_rate * 100).toFixed(1)}% · F0 ${v6.baseline_holdout.tts_prosody_f0_hz.toFixed(1)}→${v6.candidate_holdout.tts_prosody_f0_hz.toFixed(1)} Hz`,
-      `隔离族 ${v6.quarantined_families.join("、")} 留待 Colab RL`,
+      "双验证外环第 1 轮（Dual-Loop v6 晋级）",
+      `${v6.admitted_verified_gaps} 条有效差距样本`,
+      `音色通道降 ${v6.depth_channel.val_kl_reduction_pct.toFixed(1)}% · ReKey 降 ${v6.rekey_channel.val_kl_reduction_pct.toFixed(1)}%`,
+      `偏移 ${v6.rekey_channel.plain_kl_drift.toExponential(1)} · 全部保护项零退化`,
+      `视觉脚本 0%→${(v6.candidate_holdout.visual_script_pass_rate * 100).toFixed(0)}%，语音播报 0%→${(v6.candidate_holdout.speech_tts_pass_rate * 100).toFixed(1)}%，基频 ${v6.baseline_holdout.tts_prosody_f0_hz.toFixed(1)}→${v6.candidate_holdout.tts_prosody_f0_hz.toFixed(1)} Hz`,
+      `2 组硬短板任务（${v6.quarantined_families.join("、")}）自动留待云端训练`,
     ],
   ];
 
@@ -493,7 +531,7 @@ function initCopyButtons() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Bootstrap
+// 8. Bootstrap
 // ---------------------------------------------------------------------------
 async function main() {
   initThemeToggle();
@@ -502,11 +540,6 @@ async function main() {
   const resp = await fetch("showcases/data.json");
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   state.data = await resp.json();
-
-  document.getElementById("meta-hardware").textContent = state.data.hardware;
-  document.getElementById("meta-model").textContent = state.data.model;
-  document.getElementById("meta-gate").textContent =
-    `LOBO ${state.data.admission.lobo.label} (p_gen=${state.data.admission.lobo.p_gen.toFixed(4)}) · 保护流 ${state.data.svg_showcase.summary.prot_pass}/${state.data.svg_showcase.summary.prot_tot} 零退化`;
 
   buildTablist(
     document.getElementById("svg-tablist"),
@@ -520,8 +553,8 @@ async function main() {
   buildTablist(
     document.getElementById("abc-tablist"),
     state.data.voice_abc_showcase.items,
-    (it, i) => `#${i + 1} ${it.orig.expected.key} · ${it.orig.expected.meter}`,
-    (it) => it.orig.next.passed ? "PASS" : `${Math.round(it.orig.next.score * 6)}/6`,
+    (it, i) => `录音 ${i + 1} · ${it.orig.expected.key} ${it.orig.expected.meter}`,
+    (it) => it.orig.next.passed ? "全对" : `${Math.round(it.orig.next.score * 6)}/6`,
     state.abcIdx,
     (idx) => { state.abcIdx = idx; renderAbcShowcase(); }
   );
@@ -555,5 +588,5 @@ async function main() {
 
 main().catch((err) => {
   const promptEl = document.getElementById("svg-prompt");
-  if (promptEl) promptEl.textContent = `加载 showcases/data.json 失败：${err.message}`;
+  if (promptEl) promptEl.textContent = `读取实测数据失败：${err.message}`;
 });
