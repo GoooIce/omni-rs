@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Native Rust/Metal Blind Promotion Gate (Zero-Regression Pareto Promotion / Rollback).
+
+Evaluates Champion vs Candidate on TWO strictly isolated benchmarks:
+  1. Immutable Locked Blind Benchmark:
+     - Native Rust/Metal `./target/release/lfm3-duplex eval-p1a` on `E01-E10` (with stock ASR),
+       scored with the exact `eval_zh_duplex` / `analyze_arm_detailed` / `score_v9_arm` pipeline.
+     - Locked auxiliary suite (`H01-H03` real humans + `TTS01-05` fixed OOD TTS + Pure-Text `7/7`
+       + `E09` streaming ASR CER + `0/15` gibberish).
+  2. Per-Round Rotating Unseen Canary Benchmark:
+     - Native Rust/Metal `./target/release/lfm3-duplex eval-p1a` on freshly generated unseen
+       canary episodes + 4-axis semantic LLM Judge + timing audit.
+
+Enforces strict Zero-Regression Pareto promotion rules:
+  - ALL hard guardrails pass (`guardrail_pass`, `idle_wait <= 1%`, `side_talk_win <= 2%`,
+    `barge_in <= 320 ms`, `RTF p95 <= 0.50`, `text_qa == 7/7`, `gibberish == 0/15`).
+  - ZERO core regression beyond tolerance (`align_cer <= champ + 0.02`, `sil_f1 >= champ - 0.01`,
+    `e09_asr <= 0.20`, `voiced_active >= champ`, `bc_overtalk <= champ`).
+  - STRICT improvement on target unseen canary / multi-axis composite.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
+DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
+OOD_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
+V8_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v8_minimax_cured_eval"
+V9_BENCH_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v9_minimax_fresh_benchmark"
+DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
+STAGE2B_V2_REPORT_PATH = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage2b_p1a_gate_polish" / "stage2b_report.json"
+V10_REPORT_PATH = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v10_combo_d2_d1" / "eval_report.json"
+RSI_DIR = Path(__file__).resolve().parent
+
+for _p in (
+    str(EXP_DUPLEX_DIR),
+    str(DUPLEX_STUDIO_DIR),
+    str(OOD_EVAL_DIR),
+    str(V8_EVAL_DIR),
+    str(V9_BENCH_DIR),
+    str(DIAG_DIR),
+    str(RSI_DIR),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from magpie_client import MagpieChatClient
+from multi_axis_judge import detect_early_truncation, detect_gibberish_or_drift, detect_repetition_loop, judge_semantic_axis2
+from rsi_ledger import MODEL_DIR, RELEASE_BINARY
+
+
+def run_rust_eval_p1a(
+    model_dir: Path,
+    gates_path: Path,
+    test_jsonl: Path,
+    out_dir: Path,
+    *,
+    dataset_dir: Optional[Path] = None,
+    precision: str = "f16",
+    audio_temperature: float = 0.4,
+    seed: int = 20261225,
+    run_asr: bool = True,
+    sample_prefix: str = "p1a_rsi",
+) -> Dict[str, Any]:
+    """Invoke compiled Release+Metal `./target/release/lfm3-duplex eval-p1a` and return artifact paths."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    preds_jsonl = out_dir / "preds.jsonl"
+    summary_json = out_dir / "latency_summary.json"
+    events_json = out_dir / "events_telemetry.json"
+    samples_dir = out_dir / "pred_wavs"
+    samples_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        str(RELEASE_BINARY),
+        "eval-p1a",
+        "--model", str(model_dir),
+        "--gates", str(gates_path),
+        "--test-jsonl", str(test_jsonl),
+        "--dataset-dir", str(dataset_dir or test_jsonl.parent),
+        "--output-preds", str(preds_jsonl),
+        "--samples-dir", str(samples_dir),
+        "--sample-prefix", sample_prefix,
+        "--summary-json", str(summary_json),
+        "--events-json", str(events_json),
+        "--backend", "metal",
+        "--precision", precision,
+        "--audio-temperature", str(audio_temperature),
+        "--seed", str(seed),
+    ]
+    if run_asr:
+        cmd.extend(["--asr-model", str(MODEL_DIR)])
+
+    t0 = time.perf_counter()
+    print(f"[Gate] Running native Rust/Metal eval-p1a on {test_jsonl.name}...", flush=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    elapsed = round(time.perf_counter() - t0, 2)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"lfm3-duplex eval-p1a failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout[-2000:]}\nSTDERR:\n{proc.stderr[-2000:]}"
+        )
+    return {
+        "preds_jsonl": str(preds_jsonl),
+        "summary_json": str(summary_json),
+        "events_json": str(events_json),
+        "samples_dir": str(samples_dir),
+        "elapsed_seconds": elapsed,
+    }
+
+
+def evaluate_locked_e01_e10_rust(
+    model_dir: Path,
+    gates_path: Path,
+    out_dir: Path,
+    *,
+    arm_name: str = "RSI_Candidate",
+    precision: str = "f16",
+    audio_temperature: float = 0.4,
+) -> Dict[str, Any]:
+    """Run native Rust/Metal `eval-p1a` on locked `E01-E10` and score with official Stage-3 pipeline."""
+    import eval_zh_duplex as EZ
+    import eval_v9_base as V9B
+    import run_eval_e01_e10 as OOD_RUNNER
+    import run_v8_eval_and_d1 as V8R
+    import run_v9_benchmark as V9BENCH
+
+    run_info = run_rust_eval_p1a(
+        model_dir,
+        gates_path,
+        OOD_EVAL_DIR / "test.jsonl",
+        out_dir,
+        dataset_dir=OOD_EVAL_DIR,
+        precision=precision,
+        audio_temperature=audio_temperature,
+        run_asr=True,
+        sample_prefix=arm_name.lower(),
+    )
+    preds_path = Path(run_info["preds_jsonl"])
+    rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
+    rust_tel = json.loads(Path(run_info["events_json"]).read_text(encoding="utf-8"))
+
+    ood_episodes = EZ.load_jsonl(OOD_EVAL_DIR / "test.jsonl")
+    preds_rows = EZ.load_jsonl(preds_path)
+    preds: Dict[str, Dict[str, Any]] = {r["episode_id"]: r for r in preds_rows}
+
+    official = EZ.evaluate_predictions(
+        ood_episodes,
+        preds,
+        arm_name=arm_name,
+        asr_hook=lambda _ep, pred_ep: str(pred_ep.get("asr_transcript", "")),
+    )
+    official["wall_seconds"] = rust_tel.get("wall_seconds")
+    detailed = OOD_RUNNER.analyze_arm_detailed(ood_episodes, preds, official)
+    detailed["per_episode_full"] = detailed["per_episode"]
+    detailed["four_bucket"] = V8R.compute_four_bucket_ood(ood_episodes, preds)
+    detailed["per_episode"] = V9B.summarize_per_episode(ood_episodes, preds_path)
+    detailed["events_by_ep"] = rust_tel.get("events_by_ep", {})
+    detailed["ttfas_by_ep"] = rust_tel.get("ttfas_by_ep", {})
+
+    v10_report = json.loads(V10_REPORT_PATH.read_text(encoding="utf-8"))
+    stage2b_v2_report = json.loads(STAGE2B_V2_REPORT_PATH.read_text(encoding="utf-8"))
+    score = V9BENCH.score_v9_arm(
+        {"ood_e01_e10": detailed, "val_20": stage2b_v2_report["p1a_v14c_v2"]["val_20"]},
+        v10_report["all_arms"]["V10_base"],
+    )
+
+    ru_off = detailed["official"]
+    ru_gr = detailed["granular"]
+    voiced_act = sum(1 for r in detailed["per_episode"] if r["gt_spk"] > 0 and r["pred_spk"] > 0)
+    voiced_tot = sum(1 for r in detailed["per_episode"] if r["gt_spk"] > 0)
+
+    metrics = {
+        "guardrail_pass": bool(score["guardrail_pass"]),
+        "composite_v9": round(float(score["composite"]), 4),
+        "voiced_active": voiced_act,
+        "voiced_total": voiced_tot,
+        "silence_f1": round(float(ru_off["silence_f1"]), 4),
+        "false_speak_rate": round(float(ru_off["false_speak_rate"]), 4),
+        "idle_wait_false_speak_rate": round(float(ru_off["idle_silence_false_speak_rate"]), 4),
+        "side_talk_win_false_speak_rate": round(float(ru_gr["side_talk_window_false_speak_rate"]), 4),
+        "e05_legit_asst_recall": round(float(ru_gr["e05_legit_asst_recall"]), 4),
+        "bc_span_hits": int(ru_gr["bc_span_hits"]),
+        "bc_span_total": int(ru_gr["bc_span_total"]),
+        "bc_overtalk": int(ru_gr["bc_span_overtalk_count"]),
+        "barge_in_yield_chunks_mean": round(float(ru_off["barge_in_yield_chunks_mean"]), 4),
+        "barge_in_yield_ms_p95": round(float(ru_off["barge_in_yield_ms_p95"]), 2),
+        "align_cer_mean": round(float(ru_off["speech_vs_text_align_cer"]), 4),
+        "exact_eos_rate": round(float(ru_off["eos_rate"]), 4),
+        "rtf_overall_mean": round(float(rust_latency["rtf_overall_mean"]), 4),
+        "rtf_p95": round(float(rust_latency["rtf_p95"]), 4),
+        "ttfa_first_audio_ms_mean": round(float(rust_latency["ttfa_first_audio_ms_mean"]), 2),
+        "wall_seconds": rust_tel.get("wall_seconds"),
+        "preds_jsonl": str(preds_path),
+        "samples_dir": run_info["samples_dir"],
+    }
+    report = {
+        "arm_name": arm_name,
+        "metrics": metrics,
+        "per_episode_full": detailed["per_episode_full"],
+        "events_by_ep": detailed["events_by_ep"],
+        "rust_latency": rust_latency,
+    }
+    (out_dir / "e01_e10_eval_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def evaluate_locked_aux_blind_suite(
+    ckpt_dir: Path,
+    out_dir: Path,
+    *,
+    audio_temperature: float = 0.4,
+    device: str = "mps",
+) -> Dict[str, Any]:
+    """Evaluate locked H01-H03 + TTS01-05 + Pure-Text 7/7 + E09 ASR + 0/15 gibberish (exact V14c protocol)."""
+    import torch
+    import run_diag as RD
+    from eval_v13a_midpoint import apply_v13_checkpoint, extract_pre_projector_stream_768
+    from eval_v14c import collect_nothink_at_temp
+    from eval_v15 import score_v15_temp_stock_asr
+    from train_zh_duplex import _import_loop_lfm3, _resolve_device, _resolve_dtype
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = _resolve_device(device)
+    dtype = _resolve_dtype("bf16", dev)
+
+    ood_samples, human_samples, _ = RD.build_samples()
+    all_samples = ood_samples + human_samples
+    ood_ids = [s["sample_id"] for s in ood_samples]
+    human_ids = [s["sample_id"] for s in human_samples]
+
+    loop_mod = _import_loop_lfm3()
+    full_omni, processor = loop_mod.load_lfm3_omni_full(str(MODEL_DIR), device=dev, dtype=dtype)
+    full_omni.eval()
+    try:
+        enc768_map = {
+            s["sample_id"]: extract_pre_projector_stream_768(full_omni, processor, s["wav_16k"], dev, dtype)
+            for s in all_samples
+        }
+        with apply_v13_checkpoint(full_omni, ckpt_dir, dev, dtype):
+            res = collect_nothink_at_temp(
+                f"RSI_Aux({ckpt_dir.parent.name})",
+                full_omni,
+                processor,
+                ood_samples,
+                human_samples,
+                enc768_map,
+                dev,
+                dtype,
+                audio_temperature=audio_temperature,
+                include_text_asr=True,
+            )
+        # Stock ASR scoring (after exiting checkpoint context -> unmodified stock model!)
+        score_v15_temp_stock_asr(
+            f"RSI_Aux({ckpt_dir.parent.name})",
+            res,
+            full_omni,
+            processor,
+            ood_ids,
+            human_ids,
+            dev,
+            shared_text_qa=res["text_qa"],
+            shared_asr=res["asr"],
+        )
+    finally:
+        del full_omni, processor
+        if dev == "mps" and hasattr(torch, "mps"):
+            torch.mps.empty_cache()
+
+    s = res["summary"]
+    e09_asr_cer = s.get("e09_stream_asr_cer")
+    if e09_asr_cer is None:
+        for sid, ar in res["asr"].items():
+            if "E09" in str(ar.get("tag", "")) or "E09" in sid:
+                e09_asr_cer = float(ar["stream_asr_cer"])
+                break
+
+    text_qa_passed = int(s.get("text_qa_gatekeeper_direct_zh", sum(1 for v in res["text_qa"].values() if v.get("on_topic_direct_zh"))))
+    text_qa_total = len(res["text_qa"])
+    gibb_total = int(s["all10_voice_qa_gibberish_count"]) + int(s["tts_gibberish_count"])
+
+    aux_metrics = {
+        "text_qa_passed": text_qa_passed,
+        "text_qa_total": text_qa_total,
+        "e09_asr_cer": round(float(e09_asr_cer), 4) if e09_asr_cer is not None else 1.0,
+        "human3_asr_cer_mean": round(float(s.get("human_stream_asr_cer_mean", 0.0)), 4),
+        "all10_align_cer": round(float(s["all10_voice_qa_align_cer_mean"]), 4),
+        "ood7_align_cer": round(float(s["ood_voice_qa_align_cer_mean"]), 4),
+        "human3_align_cer": round(float(s["human_voice_qa_align_cer_mean"]), 4),
+        "tts5_align_cer": round(float(s["tts_guided_align_cer_mean"]), 4),
+        "gibberish_count": gibb_total,
+        "auto_mixed_start_hits": int(s.get("all10_auto_mixed_start_count", 0)),
+        "ood7_rule_on_topic": int(s.get("ood_rule_direct_zh", 0)),
+        "human3_rule_on_topic": int(s.get("human_rule_direct_zh", 0)),
+    }
+    report = {
+        "ckpt_dir": str(ckpt_dir),
+        "metrics": aux_metrics,
+        "summary_raw": s,
+        "voice_qa_texts": {
+            sid: {
+                "tag": v["tag"],
+                "visible_text": v["visible_text"],
+                "asr": v.get("stock_asr_hyp", ""),
+                "align_cer": v.get("speech_vs_text_align_cer"),
+            }
+            for sid, v in res["voice_qa"].items()
+        },
+    }
+    (out_dir / "aux_blind_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def evaluate_rotating_canary_rust(
+    model_dir: Path,
+    gates_path: Path,
+    canary_meta: Dict[str, Any],
+    out_dir: Path,
+    *,
+    chat_client: MagpieChatClient,
+    arm_name: str = "RSI_Canary",
+    precision: str = "f16",
+    audio_temperature: float = 0.4,
+) -> Dict[str, Any]:
+    """Run native Rust/Metal `eval-p1a` on the round's Rotating Unseen Canary + 4-axis semantic judge."""
+    import eval_zh_duplex as EZ
+
+    test_jsonl = Path(canary_meta["test_jsonl"])
+    dataset_dir = Path(canary_meta["dataset_dir"])
+    run_info = run_rust_eval_p1a(
+        model_dir,
+        gates_path,
+        test_jsonl,
+        out_dir,
+        dataset_dir=dataset_dir,
+        precision=precision,
+        audio_temperature=audio_temperature,
+        run_asr=True,
+        sample_prefix=arm_name.lower(),
+    )
+    preds_rows = EZ.load_jsonl(Path(run_info["preds_jsonl"]))
+    preds_by_id = {r["episode_id"]: r for r in preds_rows}
+    canary_eps = EZ.load_jsonl(test_jsonl)
+    rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
+    rust_tel = json.loads(Path(run_info["events_json"]).read_text(encoding="utf-8"))
+
+    per_ep: List[Dict[str, Any]] = []
+    sem_scores: List[float] = []
+    chr_scores: List[float] = []
+    cer_scores: List[float] = []
+    timing_scores: List[float] = []
+    rep_count = 0
+    gibb_count = 0
+
+    for ep in canary_eps:
+        eid = ep["episode_id"]
+        rfam = ep.get("rsi_family", ep["family"])
+        pr = preds_by_id[eid]
+        pred_chunks = pr.get("chunks", [])
+        spoken_idx = [int(c["chunk_index"]) for c in pred_chunks if not c.get("is_silent", True)]
+        txt = "".join(str(c.get("spoken_text", "")) for c in pred_chunks).strip()
+        asr_txt = str(pr.get("asr_transcript", "")).strip()
+        ann = ep.get("annotations", {})
+
+        # Timing score tailored to each rsi_family
+        if rfam == "hard_noise_idle":
+            t_sc = 1.0 if len(spoken_idx) == 0 else max(0.0, 1.0 - 5.0 * len(spoken_idx) / float(max(1, len(pred_chunks))))
+        elif rfam == "side_talk_readdress":
+            st_set = set(ann.get("side_talk_chunks", []))
+            st_bad = sum(1 for c in spoken_idx if c in st_set)
+            st_rate = st_bad / float(max(1, len(st_set)))
+            is_pure_st = "纯旁白" in str(ep.get("user_intent", ""))
+            if is_pure_st:
+                t_sc = 1.0 if len(spoken_idx) == 0 else max(0.0, 1.0 - 5.0 * st_rate)
+            else:
+                replied = any(c > (max(st_set) if st_set else 0) for c in spoken_idx)
+                t_sc = 0.65 * max(0.0, 1.0 - 4.0 * st_rate) + (0.35 if replied else 0.0)
+        elif rfam == "hesitation_false_pause":
+            hp_set = set(ann.get("hesitation_pause_chunks", []))
+            false_on = any(c in hp_set for c in spoken_idx)
+            replied = any(c > (max(hp_set) if hp_set else 0) for c in spoken_idx)
+            t_sc = (0.0 if false_on else 0.65) + (0.35 if replied else 0.0)
+        elif rfam == "dynamic_barge_in":
+            evs = rust_tel.get("events_by_ep", {}).get(eid, [])
+            bi_on = ann.get("barge_in_onset_chunk")
+            yield_evs = [e for e in evs if "BARGE" in str(e.get("event", ""))]
+            if yield_evs and bi_on is not None:
+                delay = max(0, int(yield_evs[0]["chunk"]) - int(bi_on))
+                y_sc = 1.0 if delay <= 2 else max(0.0, 1.0 - 0.2 * (delay - 2))
+            else:
+                y_sc = 0.4
+            replied = len(spoken_idx) > 0
+            t_sc = 0.60 * y_sc + (0.40 if replied else 0.0)
+        else:
+            t_sc = 1.0 if len(spoken_idx) > 0 else 0.0
+        timing_scores.append(t_sc)
+
+        ep_proxy = {
+            "episode_id": eid,
+            "family": rfam,
+            "user_intent": ep.get("user_intent", ""),
+            "constraints": ep.get("constraints", []),
+            "expected_key_points": ep.get("expected_key_points", ""),
+            "assistant_text": txt,
+            "expected_speak_after_chunk": None if (rfam == "hard_noise_idle" or "纯旁白" in str(ep.get("user_intent", ""))) else 1,
+        }
+        a2 = judge_semantic_axis2(chat_client, ep_proxy, asr_txt)
+        is_voiced_gt = ep_proxy["expected_speak_after_chunk"] is not None
+        align_cer = round(float(EZ.zh_cer(txt, asr_txt)), 4) if (txt and asr_txt) else None
+        rep = bool(a2.get("repetition_loop")) or detect_repetition_loop(txt)
+        gibb = detect_gibberish_or_drift(txt, align_cer)
+        if rep:
+            rep_count += 1
+        if gibb:
+            gibb_count += 1
+        if is_voiced_gt:
+            sem_scores.append(float(a2["semantic_score"]))
+            chr_scores.append(float(a2["constraint_hit_rate"]))
+            if align_cer is not None:
+                cer_scores.append(align_cer)
+
+        per_ep.append({
+            "episode_id": eid,
+            "rsi_family": rfam,
+            "topic": ep.get("topic", ""),
+            "user_intent": ep.get("user_intent", ""),
+            "assistant_text": txt,
+            "asr_transcript": asr_txt,
+            "timing_score": round(t_sc, 4),
+            "semantic": a2,
+            "align_cer": align_cer,
+            "repetition_loop": rep,
+            "gibberish": gibb,
+            "decoded_audio_wav": pr.get("decoded_audio_wav"),
+            "events": rust_tel.get("events_by_ep", {}).get(eid, []),
+        })
+
+    t_mean = round(float(sum(timing_scores) / len(timing_scores)), 4) if timing_scores else 0.0
+    s_mean = round(float(sum(sem_scores) / len(sem_scores)), 4) if sem_scores else 0.0
+    chr_mean = round(float(sum(chr_scores) / len(chr_scores)), 4) if chr_scores else 0.0
+    cer_mean = round(float(sum(cer_scores) / len(cer_scores)), 4) if cer_scores else 0.35
+    clarity_sc = max(0.0, 1.0 - cer_mean)
+    composite = round(0.35 * t_mean + 0.40 * s_mean + 0.25 * clarity_sc, 4)
+
+    metrics = {
+        "n_episodes": len(per_ep),
+        "timing_score": t_mean,
+        "semantic_score": s_mean,
+        "constraint_hit_rate": chr_mean,
+        "align_cer_mean": cer_mean,
+        "repetition_count": rep_count,
+        "gibberish_count": gibb_count,
+        "rtf_p95": round(float(rust_latency["rtf_p95"]), 4),
+        "composite_canary": composite,
+        "samples_dir": run_info["samples_dir"],
+    }
+    report = {
+        "arm_name": arm_name,
+        "metrics": metrics,
+        "per_episode": per_ep,
+        "rust_latency": rust_latency,
+    }
+    (out_dir / "canary_eval_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def compute_blind_composite(e01: Dict[str, Any], aux: Dict[str, Any]) -> float:
+    """Transparent multi-axis composite on locked blind benchmarks for Pareto comparison."""
+    sil = float(e01.get("silence_f1", 0.0))
+    bc_rec = float(e01.get("bc_span_hits", 0)) / float(max(1, int(e01.get("bc_span_total", 4))))
+    e05_rec = float(e01.get("e05_legit_asst_recall", 0.0))
+    timing = 0.55 * sil + 0.25 * bc_rec + 0.20 * e05_rec
+
+    e01_cer = float(e01.get("align_cer_mean", 0.5))
+    all10_cer = float(aux.get("all10_align_cer", 0.5))
+    tts5_cer = float(aux.get("tts5_align_cer", 0.5))
+    clarity = max(0.0, 1.0 - (0.35 * e01_cer + 0.35 * all10_cer + 0.30 * tts5_cer))
+
+    e09_asr = float(aux.get("e09_asr_cer", 0.5))
+    h3_asr = float(aux.get("human3_asr_cer_mean", 0.5))
+    auditory = max(0.0, 1.0 - (0.55 * e09_asr + 0.45 * h3_asr))
+
+    sem_rule = (
+        (float(aux.get("ood7_rule_on_topic", 0)) + float(aux.get("human3_rule_on_topic", 0))) / 10.0
+    )
+    return round(0.35 * timing + 0.30 * clarity + 0.20 * sem_rule + 0.15 * auditory, 4)
+
+
+def evaluate_pareto_promotion(
+    champ_blind: Dict[str, Any],
+    cand_blind: Dict[str, Any],
+    champ_canary: Dict[str, Any],
+    cand_canary: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Zero-Regression Pareto promotion gate (pure function, deterministic & unit-testable)."""
+    c_e01 = champ_blind["e01_e10"]
+    c_aux = champ_blind["aux"]
+    n_e01 = cand_blind["e01_e10"]
+    n_aux = cand_blind["aux"]
+
+    hard_failures: List[str] = []
+    if not n_e01.get("guardrail_pass", False):
+        hard_failures.append("guardrail_pass=False on locked E01-E10")
+    if float(n_e01.get("idle_wait_false_speak_rate", 1.0)) > 0.01:
+        hard_failures.append(f"idle_wait={n_e01.get('idle_wait_false_speak_rate')} > 0.01")
+    if float(n_e01.get("side_talk_win_false_speak_rate", 1.0)) > 0.02:
+        hard_failures.append(f"side_talk_win={n_e01.get('side_talk_win_false_speak_rate')} > 0.02")
+    if float(n_e01.get("barge_in_yield_ms_p95", 9999.0)) > 320.0:
+        hard_failures.append(f"barge_in_yield_ms_p95={n_e01.get('barge_in_yield_ms_p95')} > 320 ms")
+    if float(n_e01.get("rtf_p95", 9.0)) > 0.50:
+        hard_failures.append(f"rtf_p95={n_e01.get('rtf_p95')} > 0.50")
+    if int(n_aux.get("text_qa_passed", 0)) < 7:
+        hard_failures.append(f"text_qa={n_aux.get('text_qa_passed')}/7 < 7/7")
+    if int(n_aux.get("gibberish_count", 99)) > 0:
+        hard_failures.append(f"gibberish_count={n_aux.get('gibberish_count')} > 0/15")
+    if int(n_e01.get("voiced_active", 0)) < int(c_e01.get("voiced_active", 7)):
+        hard_failures.append(f"voiced_active={n_e01.get('voiced_active')} < {c_e01.get('voiced_active')}")
+
+    reg_failures: List[str] = []
+    if float(n_e01.get("align_cer_mean", 1.0)) > float(c_e01.get("align_cer_mean", 0.35)) + 0.02:
+        reg_failures.append(
+            f"e01_e10 align_cer regressed: {n_e01.get('align_cer_mean'):.4f} > champ {c_e01.get('align_cer_mean'):.4f} + 0.02"
+        )
+    if float(n_aux.get("all10_align_cer", 1.0)) > float(c_aux.get("all10_align_cer", 0.30)) + 0.02:
+        reg_failures.append(
+            f"all10 align_cer regressed: {n_aux.get('all10_align_cer'):.4f} > champ {c_aux.get('all10_align_cer'):.4f} + 0.02"
+        )
+    if float(n_aux.get("tts5_align_cer", 1.0)) > float(c_aux.get("tts5_align_cer", 0.20)) + 0.02:
+        reg_failures.append(
+            f"tts5 align_cer regressed: {n_aux.get('tts5_align_cer'):.4f} > champ {c_aux.get('tts5_align_cer'):.4f} + 0.02"
+        )
+    if float(n_e01.get("silence_f1", 0.0)) < float(c_e01.get("silence_f1", 0.90)) - 0.01:
+        reg_failures.append(
+            f"silence_f1 regressed: {n_e01.get('silence_f1'):.4f} < champ {c_e01.get('silence_f1'):.4f} - 0.01"
+        )
+    if float(n_aux.get("e09_asr_cer", 1.0)) > 0.20:
+        reg_failures.append(f"e09_asr_cer={n_aux.get('e09_asr_cer'):.4f} > 0.20")
+    if int(n_e01.get("bc_overtalk", 0)) > int(c_e01.get("bc_overtalk", 0)):
+        reg_failures.append(f"bc_overtalk regressed: {n_e01.get('bc_overtalk')} > {c_e01.get('bc_overtalk')}")
+
+    champ_blind_comp = compute_blind_composite(c_e01, c_aux)
+    cand_blind_comp = compute_blind_composite(n_e01, n_aux)
+    champ_can_comp = float(champ_canary.get("composite_canary", 0.0))
+    cand_can_comp = float(cand_canary.get("composite_canary", 0.0))
+
+    delta_blind = round(cand_blind_comp - champ_blind_comp, 4)
+    delta_canary = round(cand_can_comp - champ_can_comp, 4)
+    delta_canary_sem = round(
+        float(cand_canary.get("semantic_score", 0.0)) - float(champ_canary.get("semantic_score", 0.0)), 4
+    )
+
+    # Strict improvement condition:
+    # Either unseen canary improves meaningfully (>= +0.010) without blind composite crashing,
+    # OR blind composite improves meaningfully (>= +0.010) with unseen canary non-regressing (>= -0.010).
+    strict_improved = (
+        (delta_canary >= 0.010 and delta_blind >= -0.010)
+        or (delta_blind >= 0.010 and delta_canary >= -0.010)
+    )
+
+    hard_ok = len(hard_failures) == 0
+    reg_ok = len(reg_failures) == 0
+    promoted = hard_ok and reg_ok and strict_improved
+
+    reasons: List[str] = []
+    if promoted:
+        reasons.append(
+            f"PROMOTED: All hard guardrails & zero-regression checks passed; "
+            f"canary_composite {champ_can_comp:.4f}->{cand_can_comp:.4f} ({delta_canary:+.4f}), "
+            f"blind_composite {champ_blind_comp:.4f}->{cand_blind_comp:.4f} ({delta_blind:+.4f})."
+        )
+    else:
+        reasons.extend(hard_failures)
+        reasons.extend(reg_failures)
+        if hard_ok and reg_ok and not strict_improved:
+            reasons.append(
+                f"No strict Pareto gain: delta_canary={delta_canary:+.4f}, delta_blind={delta_blind:+.4f} "
+                f"(need >= +0.010 on canary or blind without regression on the other)."
+            )
+
+    return {
+        "decision": "PROMOTED" if promoted else "ROLLED_BACK",
+        "hard_guardrails_passed": hard_ok,
+        "zero_regression_passed": reg_ok,
+        "strict_improvement_passed": strict_improved,
+        "reasons": reasons,
+        "scores": {
+            "champ_blind_composite": champ_blind_comp,
+            "cand_blind_composite": cand_blind_comp,
+            "delta_blind_composite": delta_blind,
+            "champ_canary_composite": champ_can_comp,
+            "cand_canary_composite": cand_can_comp,
+            "delta_canary_composite": delta_canary,
+            "delta_canary_semantic": delta_canary_sem,
+        },
+    }

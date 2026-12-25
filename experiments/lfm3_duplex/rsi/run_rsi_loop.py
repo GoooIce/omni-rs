@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""Master CLI Orchestrator for the Continuous Multi-Round Full-Duplex RSI Closed Loop.
+
+Supports:
+  - `--rounds N`: continuously run N self-improvement rounds with automatic promotion/rollback
+  - `--mode full|gates-only|backbone-only`: control phase routing
+  - `--sim-episodes K`: number of dynamic adversarial episodes per round (default 24)
+  - `--canary-episodes M`: number of rotating unseen canary episodes per round (default 6)
+  - `--resume`: resume from `champion.json` & existing round artifacts
+  - `--dry-run`: validate config, disk, Magpie, leakage guards, and champion registry without training
+  - `--round0-only`: only register Round 0 baseline champion & exit
+
+Example:
+  artifacts/looplfm3/.venv/bin/python experiments/lfm3_duplex/rsi/run_rsi_loop.py --rounds 1 --sim-episodes 24
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
+OOD_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
+RSI_DIR = Path(__file__).resolve().parent
+for _p in (str(EXP_DUPLEX_DIR), str(OOD_EVAL_DIR), str(RSI_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from decoupled_trainer import export_static_merged_candidate, run_phase_a_and_b, run_phase_c_gates_sync
+from magpie_client import MagpieChatClient, MagpieTtsClient
+from multi_axis_judge import judge_simulation_suite
+from promotion_gate import (
+    compute_blind_composite,
+    evaluate_locked_aux_blind_suite,
+    evaluate_locked_e01_e10_rust,
+    evaluate_pareto_promotion,
+    evaluate_rotating_canary_rust,
+)
+from rsi_ledger import (
+    DEFAULT_RSI_ROOT,
+    READONLY_V14C_CKPT,
+    READONLY_V14C_GATES,
+    READONLY_V14C_MERGED,
+    append_ledger_entry,
+    check_disk_space,
+    cleanup_merged_model_weights,
+    enforce_weight_budget,
+    get_free_disk_gb,
+    init_round0_champion,
+    load_champion,
+    now_iso,
+    save_champion,
+    summarize_past_pitfalls,
+)
+from targeted_synthesizer import synthesize_backbone_hard_cases, synthesize_timing_hard_cases
+from user_simulator import build_rotating_unseen_canary, run_simulation_suite
+
+DEFAULT_PREVIEW_DIR = Path(
+    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
+    "eb3163b78e2daf94b3dfcf4579e7a423/rsi_round1_preview"
+)
+
+
+def ensure_round0_baseline(
+    rsi_root: Path,
+    *,
+    device: str = "mps",
+    precision: str = "f16",
+    audio_temperature: float = 0.4,
+) -> Dict[str, Any]:
+    """Run and register Round 0 (V14c + P1aGatesV2 postproj) locked blind metrics if not yet initialized."""
+    existing = load_champion(rsi_root)
+    if existing is not None:
+        print(f"[Round 0] Reusing registered champion: {existing['label']} (round {existing['round_id']})", flush=True)
+        return existing
+
+    r0_dir = rsi_root / "rounds" / "round_00_baseline"
+    r0_dir.mkdir(parents=True, exist_ok=True)
+
+    print("\n==================== ROUND 0: BASELINE CHAMPION REGISTRATION ====================", flush=True)
+    e01_rep = evaluate_locked_e01_e10_rust(
+        READONLY_V14C_MERGED,
+        READONLY_V14C_GATES,
+        r0_dir / "eval_e01_e10",
+        arm_name="Round0_V14c_P1aV2",
+        precision=precision,
+        audio_temperature=audio_temperature,
+    )
+    aux_rep = evaluate_locked_aux_blind_suite(
+        READONLY_V14C_CKPT,
+        r0_dir / "eval_aux",
+        audio_temperature=audio_temperature,
+        device=device,
+    )
+    blind_metrics = {
+        "e01_e10": e01_rep["metrics"],
+        "aux": aux_rep["metrics"],
+        "blind_composite": compute_blind_composite(e01_rep["metrics"], aux_rep["metrics"]),
+    }
+    champ = init_round0_champion(
+        blind_metrics,
+        rsi_root=rsi_root,
+        merged_model_dir=READONLY_V14C_MERGED,
+        gates_path=READONLY_V14C_GATES,
+        ckpt_dir=READONLY_V14C_CKPT,
+    )
+    print(f"[Round 0] Champion registered: blind_composite={blind_metrics['blind_composite']}", flush=True)
+    return champ
+
+
+def render_before_after_previews(
+    preview_dir: Path,
+    r0_e01_samples_dir: Path,
+    r1_e01_samples_dir: Path,
+    canary_meta: Dict[str, Any],
+    r0_canary_rep: Dict[str, Any],
+    r1_canary_rep: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Render 8 mobile-playable 48 kHz stereo 128 kbps AAC `+faststart` `.m4a` clips comparing R0 vs R1."""
+    import eval_zh_duplex as EZ
+    import run_eval_e01_e10 as OOD_RUNNER
+
+    preview_dir = Path(preview_dir)
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    rendered: List[Dict[str, Any]] = []
+
+    ood_eps = {e["episode_id"]: e for e in EZ.load_jsonl(OOD_EVAL_DIR / "test.jsonl")}
+    r0_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r0_e01_samples_dir.parent / "preds.jsonl")}
+    r1_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r1_e01_samples_dir.parent / "preds.jsonl")}
+
+    # 1. Locked blind E01 (barge_in multi-constraint), E05 (side_talk), E09 (open_qa): R0 vs R1 (6 clips -> pick 2 pairs + 2 canary pairs = 8 clips)
+    e01_targets = [
+        ("test_E01_barge_in", "E01_barge_in"),
+        ("test_E05_side_talk", "E05_side_talk"),
+        ("test_E09_open_qa", "E09_open_qa"),
+    ]
+    for eid, stem in e01_targets:
+        u_wav = OOD_EVAL_DIR / ood_eps[eid]["audio_in_wav"]
+        for tag, preds_map in (("r0_champ", r0_e01_preds), ("r1_cand", r1_e01_preds)):
+            asst_wav = Path(preds_map[eid]["decoded_audio_wav"])
+            out_m4a = preview_dir / f"{stem}_{tag}.m4a"
+            meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
+            meta.update({
+                "episode_id": eid,
+                "arm": tag,
+                "suite": "locked_blind",
+                "pred_text": "".join(c.get("spoken_text", "") for c in preds_map[eid].get("chunks", [])),
+                "asr_transcript": preds_map[eid].get("asr_transcript", ""),
+            })
+            rendered.append(meta)
+
+    # 2. Rotating Unseen Canary hardest multi_constraint_qa (or first voiced canary ep): R0 vs R1 (2 clips -> total 8 clips!)
+    can_eps = {e["episode_id"]: e for e in EZ.load_jsonl(Path(canary_meta["test_jsonl"]))}
+    can_dir = Path(canary_meta["dataset_dir"])
+    r0_can_by_id = {r["episode_id"]: r for r in r0_canary_rep.get("per_episode", [])}
+    r1_can_by_id = {r["episode_id"]: r for r in r1_canary_rep.get("per_episode", [])}
+
+    # Prefer a multi_constraint_qa or dynamic_barge_in canary episode
+    pick_cid = None
+    for pref_fam in ("multi_constraint_qa", "dynamic_barge_in", "hesitation_false_pause"):
+        for r in r0_canary_rep.get("per_episode", []):
+            if r.get("rsi_family") == pref_fam and r.get("decoded_audio_wav"):
+                pick_cid = r["episode_id"]
+                break
+        if pick_cid:
+            break
+
+    if pick_cid and pick_cid in can_eps:
+        u_wav = can_dir / can_eps[pick_cid]["audio_in_wav"]
+        for tag, cmap in (("r0_champ", r0_can_by_id), ("r1_cand", r1_can_by_id)):
+            asst_wav = Path(cmap[pick_cid]["decoded_audio_wav"])
+            out_m4a = preview_dir / f"canary_{can_eps[pick_cid].get('rsi_family', 'qa')}_{tag}.m4a"
+            meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
+            meta.update({
+                "episode_id": pick_cid,
+                "arm": tag,
+                "suite": "rotating_unseen_canary",
+                "topic": can_eps[pick_cid].get("topic", ""),
+                "pred_text": cmap[pick_cid].get("assistant_text", ""),
+                "asr_transcript": cmap[pick_cid].get("asr_transcript", ""),
+            })
+            rendered.append(meta)
+
+    (preview_dir / "preview_manifest.json").write_text(
+        json.dumps(rendered, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return rendered
+
+
+def run_single_round(
+    round_id: int,
+    *,
+    rsi_root: Path,
+    chat_client: MagpieChatClient,
+    tts_client: MagpieTtsClient,
+    mode: str = "full",
+    sim_episodes: int = 24,
+    canary_episodes: int = 6,
+    backbone_synth_count: int = 44,
+    timing_synth_count: int = 30,
+    phase_a_steps: int = 240,
+    phase_b_steps: int = 100,
+    phase_c_epochs: int = 22,
+    device: str = "mps",
+    precision: str = "f16",
+    audio_temperature: float = 0.4,
+    seed: int = 20261225,
+    preview_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Execute one complete atomic RSI round: Canary -> Sim -> 4-Axis Judge -> Synth -> 3-Phase Train -> Gate -> Promote/Rollback."""
+    t_round = time.perf_counter()
+    champ = load_champion(rsi_root)
+    assert champ is not None, "Round 0 champion must be initialized first."
+
+    pitfalls = summarize_past_pitfalls(rsi_root)
+    lr_scale = float(pitfalls["recommended_lr_scale"])
+    free_gb_start = check_disk_space(min_free_gb=15.0, path=rsi_root)
+
+    round_dir = rsi_root / "rounds" / f"round_{round_id:02d}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    print(
+        f"\n==================== RSI ROUND {round_id} START (champ={champ['label']}, "
+        f"free={free_gb_start:.1f} GiB, lr_scale={lr_scale:.2f}) ====================",
+        flush=True,
+    )
+
+    champ_model_dir = Path(champ["merged_model_dir"])
+    champ_gates_path = Path(champ["gates_path"])
+    champ_ckpt_dir = Path(champ["ckpt_dir"])
+
+    # 1. Build Round-specific Rotating Unseen Canary FIRST (so its texts are locked out of training synthesis!)
+    canary_dir = round_dir / "rotating_canary"
+    canary_meta = build_rotating_unseen_canary(
+        canary_dir,
+        chat_client=chat_client,
+        tts_client=tts_client,
+        round_id=round_id,
+        n_episodes=canary_episodes,
+        seed=seed + round_id * 1009,
+    )
+    canary_forbidden_norms: Set[str] = set(canary_meta.get("canary_norm_texts", []))
+
+    # Evaluate current Champion on this round's Rotating Unseen Canary
+    champ_can_rep_path = round_dir / "eval_canary_champion" / "canary_eval_report.json"
+    if champ_can_rep_path.is_file():
+        print(f"[Round {round_id}] Reusing existing Champion canary eval {champ_can_rep_path}", flush=True)
+        champ_canary_rep = json.loads(champ_can_rep_path.read_text(encoding="utf-8"))
+    else:
+        print(f"\n[Round {round_id}] Scoring current Champion on Rotating Unseen Canary ({canary_episodes} eps)...", flush=True)
+        champ_canary_rep = evaluate_rotating_canary_rust(
+            champ_model_dir,
+            champ_gates_path,
+            canary_meta,
+            round_dir / "eval_canary_champion",
+            chat_client=chat_client,
+            arm_name=f"R{round_id}_Champ_Canary",
+            precision=precision,
+            audio_temperature=audio_temperature,
+        )
+
+    # 2. Run live dynamic user simulation against Champion over native Rust/Metal `serve-p1a` WebSocket!
+    sim_dir = round_dir / "sim_episodes"
+    sim_json = sim_dir / "sim_trajectories.json"
+    if sim_json.is_file():
+        print(f"[Round {round_id}] Reusing existing simulation trajectories from {sim_json}", flush=True)
+        sim_manifest = json.loads(sim_json.read_text(encoding="utf-8"))
+    else:
+        print(f"\n[Round {round_id}] Running {sim_episodes}-episode live WS dynamic simulation...", flush=True)
+        sim_manifest = run_simulation_suite(
+            champ_model_dir,
+            champ_gates_path,
+            sim_dir,
+            chat_client=chat_client,
+            tts_client=tts_client,
+            total_episodes=sim_episodes,
+            round_id=round_id,
+            seed=seed + round_id * 313,
+            extra_forbidden_norms=canary_forbidden_norms,
+            precision=precision,
+            audio_temperature=audio_temperature,
+        )
+
+    # 3. 4-Axis Anti-Goodhart Judge & Failure Clustering
+    judge_path = round_dir / "failure_clusters.json"
+    if judge_path.is_file():
+        print(f"[Round {round_id}] Reusing existing 4-axis judge report {judge_path}", flush=True)
+        judge_rep = json.loads(judge_path.read_text(encoding="utf-8"))
+    else:
+        print(f"\n[Round {round_id}] Running 4-axis anti-Goodhart judge & failure clustering...", flush=True)
+        judge_rep = judge_simulation_suite(
+            sim_manifest,
+            chat_client=chat_client,
+            out_dir=round_dir,
+            device=device,
+            run_stock_asr=True,
+            mode=mode,
+        )
+    phases = judge_rep["phases_to_trigger"]
+    clusters = judge_rep["failure_clusters"]
+    print(f"[Round {round_id}] Failure clusters ({len(clusters)}): {[c['cluster_id'] for c in clusters[:5]]}", flush=True)
+    print(f"[Round {round_id}] Phase routing: {json.dumps(phases, ensure_ascii=False)}", flush=True)
+
+    # 4. Anti-Collapse Targeted Synthesis (zero leakage vs locked blind AND vs current round canary!)
+    synth_dir = round_dir / "targeted_synth"
+    backbone_meta: Optional[Dict[str, Any]] = None
+    timing_meta: Optional[Dict[str, Any]] = None
+
+    if phases["phase_a"] or phases["phase_b"]:
+        backbone_meta = synthesize_backbone_hard_cases(
+            synth_dir / "backbone",
+            chat_client=chat_client,
+            tts_client=tts_client,
+            failure_clusters=clusters,
+            target_count=backbone_synth_count,
+            round_id=round_id,
+            seed=seed + round_id * 521,
+            extra_forbidden_norms=canary_forbidden_norms,
+            device=device,
+        )
+    if phases["phase_c"]:
+        timing_meta = synthesize_timing_hard_cases(
+            synth_dir / "timing",
+            chat_client=chat_client,
+            tts_client=tts_client,
+            failure_clusters=clusters,
+            target_count=timing_synth_count,
+            round_id=round_id,
+            seed=seed + round_id * 613,
+            extra_forbidden_norms=canary_forbidden_norms,
+        )
+
+    # 5. Decoupled 3-Phase Atomic Training
+    train_dir = round_dir / "train"
+    backbone_changed = bool(phases["phase_a"] or phases["phase_b"])
+    cand_ckpt_dir = champ_ckpt_dir
+    cand_merged_dir = champ_model_dir
+    phase_ab_rep: Optional[Dict[str, Any]] = None
+    merge_rep: Optional[Dict[str, Any]] = None
+
+    if backbone_changed:
+        assert backbone_meta is not None
+        pab_summary_p = train_dir / "ckpt_backbone" / "phase_ab_summary.json"
+        if pab_summary_p.is_file() and (train_dir / "ckpt_backbone" / "best" / "v13_config.json").is_file():
+            print(f"[Round {round_id}] Reusing completed Phase A/B checkpoint from {pab_summary_p}", flush=True)
+            phase_ab_rep = json.loads(pab_summary_p.read_text(encoding="utf-8"))
+        else:
+            phase_ab_rep = run_phase_a_and_b(
+                champ_ckpt_dir,
+                backbone_meta,
+                train_dir / "ckpt_backbone",
+                run_phase_a=bool(phases["phase_a"]),
+                run_phase_b=bool(phases["phase_b"]),
+                phase_a_steps=phase_a_steps,
+                phase_b_steps=phase_b_steps,
+                lm_lr=2.2e-5 * lr_scale,
+                depth_lr=2.8e-5 * lr_scale,
+                anneal_depth_lr=2.5e-5 * lr_scale,
+                seed=seed + round_id * 701,
+                device=device,
+            )
+        cand_ckpt_dir = Path(phase_ab_rep["best_ckpt_dir"])
+        cand_merged_dir = round_dir / "candidate_merged_model"
+        if (cand_merged_dir / "model.safetensors").is_file() and (cand_merged_dir / "model.safetensors").stat().st_size > 4_000_000_000:
+            print(f"[Round {round_id}] Reusing verified candidate merged model at {cand_merged_dir}", flush=True)
+            merge_rep = {"reused": True, "merged_model_dir": str(cand_merged_dir)}
+        else:
+            merge_rep = export_static_merged_candidate(cand_ckpt_dir, cand_merged_dir)
+
+    cand_gates_path = champ_gates_path
+    phase_c_rep: Optional[Dict[str, Any]] = None
+    if phases["phase_c"]:
+        phase_c_rep = run_phase_c_gates_sync(
+            cand_ckpt_dir,
+            timing_meta,
+            train_dir / "gates_v2_postproj",
+            backbone_changed=backbone_changed,
+            listen_epochs=phase_c_epochs,
+            barge_epochs=phase_c_epochs + 2,
+            seed=seed + round_id * 809,
+            device=device,
+        )
+        cand_gates_path = Path(phase_c_rep["gates_path"])
+
+    # 6. Native Rust/Metal Blind Promotion Gate (Locked E01-E10 + Locked Aux + Rotating Unseen Canary)
+    print(f"\n[Round {round_id}] Running Native Rust/Metal Blind Promotion Gate...", flush=True)
+    cand_e01_rep = evaluate_locked_e01_e10_rust(
+        cand_merged_dir,
+        cand_gates_path,
+        round_dir / "eval_e01_e10_candidate",
+        arm_name=f"R{round_id}_Cand",
+        precision=precision,
+        audio_temperature=audio_temperature,
+    )
+    if backbone_changed:
+        cand_aux_rep = evaluate_locked_aux_blind_suite(
+            cand_ckpt_dir,
+            round_dir / "eval_aux_candidate",
+            audio_temperature=audio_temperature,
+            device=device,
+        )
+    else:
+        # Backbone weights untouched -> aux metrics identical to champion
+        cand_aux_rep = {"metrics": dict(champ["locked_blind_metrics"]["aux"]), "reused_from_champion": True}
+
+    cand_canary_rep = evaluate_rotating_canary_rust(
+        cand_merged_dir,
+        cand_gates_path,
+        canary_meta,
+        round_dir / "eval_canary_candidate",
+        chat_client=chat_client,
+        arm_name=f"R{round_id}_Cand_Canary",
+        precision=precision,
+        audio_temperature=audio_temperature,
+    )
+
+    cand_blind_metrics = {
+        "e01_e10": cand_e01_rep["metrics"],
+        "aux": cand_aux_rep["metrics"],
+        "blind_composite": compute_blind_composite(cand_e01_rep["metrics"], cand_aux_rep["metrics"]),
+    }
+
+    verdict = evaluate_pareto_promotion(
+        champ["locked_blind_metrics"],
+        cand_blind_metrics,
+        champ_canary_rep["metrics"],
+        cand_canary_rep["metrics"],
+    )
+    decision = verdict["decision"]
+    print(f"\n[Round {round_id} VERDICT] {decision}: {verdict['reasons']}", flush=True)
+
+    # 7. Render before/after mobile `.m4a` previews BEFORE cleanup (WAVs are small & preserved anyway)
+    rendered_previews: List[Dict[str, Any]] = []
+    if preview_dir is not None:
+        r0_samples = rsi_root / "rounds" / "round_00_baseline" / "eval_e01_e10" / "pred_wavs"
+        r1_samples = round_dir / "eval_e01_e10_candidate" / "pred_wavs"
+        if r0_samples.is_dir() and r1_samples.is_dir():
+            rendered_previews = render_before_after_previews(
+                preview_dir, r0_samples, r1_samples, canary_meta, champ_canary_rep, cand_canary_rep
+            )
+
+    # 8. Atomic Champion Promotion OR Rollback + Disk Cleanup
+    cleanup_info: Dict[str, Any] = {}
+    if decision == "PROMOTED":
+        old_merged = Path(champ["merged_model_dir"])
+        new_champ = {
+            "schema_version": "lfm3-duplex-rsi-champion-v1",
+            "round_id": round_id,
+            "label": f"Round{round_id}_RSI_Promoted",
+            "updated_utc": now_iso(),
+            "merged_model_dir": str(cand_merged_dir.resolve()),
+            "gates_path": str(cand_gates_path.resolve()),
+            "ckpt_dir": str(cand_ckpt_dir.resolve()),
+            "readonly_anchor": False,
+            "locked_blind_metrics": cand_blind_metrics,
+            "last_canary_metrics": cand_canary_rep["metrics"],
+        }
+        save_champion(new_champ, rsi_root)
+        # Clean up superseded RSI merged model (never deletes readonly Stage-3 Round 0!)
+        if old_merged.resolve() != cand_merged_dir.resolve():
+            cleanup_info["superseded_cleanup"] = cleanup_merged_model_weights(old_merged)
+        cleanup_info["budget_sweep"] = enforce_weight_budget(rsi_root, keep_model_dirs=[cand_merged_dir])
+    else:
+        # Rollback: keep champion unchanged, immediately delete unpromoted ~4.33 GB model.safetensors!
+        if backbone_changed and cand_merged_dir.resolve() != champ_model_dir.resolve():
+            cleanup_info["candidate_cleanup"] = cleanup_merged_model_weights(cand_merged_dir)
+        cleanup_info["budget_sweep"] = enforce_weight_budget(rsi_root, keep_model_dirs=[champ_model_dir])
+
+    ledger_entry = {
+        "round_id": round_id,
+        "label": f"Round{round_id}_{decision}",
+        "mode": mode,
+        "decision": decision,
+        "decision_reasons": verdict["reasons"],
+        "verdict_details": verdict,
+        "phases_triggered": [k for k in ("phase_a", "phase_b", "phase_c") if phases.get(k)],
+        "phase_routing": phases,
+        "sim_summary": judge_rep["summary"],
+        "failure_clusters": [
+            {"cluster_id": c["cluster_id"], "axis": c["axis"], "count": c["count"], "severity": c["severity"]}
+            for c in clusters
+        ],
+        "synthesis_counts": {
+            "backbone_hard": backbone_meta["count"] if backbone_meta else 0,
+            "timing_hard": timing_meta["count"] if timing_meta else 0,
+        },
+        "champion_before": champ["label"],
+        "locked_blind_metrics_champion": champ["locked_blind_metrics"],
+        "locked_blind_metrics_candidate": cand_blind_metrics,
+        "canary_metrics_champion": champ_canary_rep["metrics"],
+        "canary_metrics_candidate": cand_canary_rep["metrics"],
+        "cleanup": cleanup_info,
+        "rendered_previews": [p.get("path") for p in rendered_previews],
+        "elapsed_seconds": round(time.perf_counter() - t_round, 2),
+        "free_disk_gb": round(get_free_disk_gb(rsi_root), 2),
+    }
+    append_ledger_entry(ledger_entry, rsi_root)
+    (round_dir / "round_report.json").write_text(
+        json.dumps(ledger_entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return ledger_entry
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Continuous Multi-Round Full-Duplex RSI Orchestrator")
+    parser.add_argument("--rounds", type=int, default=1, help="Number of RSI rounds to run")
+    parser.add_argument("--mode", choices=["full", "gates-only", "backbone-only"], default="full")
+    parser.add_argument("--sim-episodes", type=int, default=24)
+    parser.add_argument("--canary-episodes", type=int, default=6)
+    parser.add_argument("--backbone-synth", type=int, default=44)
+    parser.add_argument("--timing-synth", type=int, default=30)
+    parser.add_argument("--phase-a-steps", type=int, default=240)
+    parser.add_argument("--phase-b-steps", type=int, default=100)
+    parser.add_argument("--phase-c-epochs", type=int, default=22)
+    parser.add_argument("--rsi-root", type=Path, default=DEFAULT_RSI_ROOT)
+    parser.add_argument("--preview-dir", type=Path, default=DEFAULT_PREVIEW_DIR)
+    parser.add_argument("--device", type=str, default="mps")
+    parser.add_argument("--precision", choices=["f16", "f32"], default="f16")
+    parser.add_argument("--audio-temperature", type=float, default=0.4)
+    parser.add_argument("--seed", type=int, default=20261225)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--round0-only", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    free_gb = check_disk_space(min_free_gb=15.0, path=args.rsi_root)
+    chat_client = MagpieChatClient()
+    probe = chat_client.probe()
+    tts_client = MagpieTtsClient(cache_dir=args.rsi_root / "tts_cache")
+
+    print(
+        f"[RSI Init] rsi_root={args.rsi_root} | free_disk={free_gb:.2f} GiB | "
+        f"magpie_chat={json.dumps(probe, ensure_ascii=False)}",
+        flush=True,
+    )
+
+    if args.dry_run:
+        champ = load_champion(args.rsi_root)
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "free_disk_gb": free_gb,
+                    "magpie_chat": probe,
+                    "champion_exists": champ is not None,
+                    "champion_label": champ["label"] if champ else None,
+                    "planned_rounds": args.rounds,
+                    "mode": args.mode,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    champ = ensure_round0_baseline(
+        args.rsi_root,
+        device=args.device,
+        precision=args.precision,
+        audio_temperature=args.audio_temperature,
+    )
+    if args.round0_only:
+        return 0
+
+    # Determine starting round_id
+    start_round = int(champ.get("round_id", 0)) + 1 if args.resume else 1
+    if args.resume:
+        # Also advance past any already-recorded rolled-back rounds in ledger
+        from rsi_ledger import read_ledger
+        led = read_ledger(args.rsi_root)
+        if led:
+            max_r = max(int(r.get("round_id", 0)) for r in led)
+            start_round = max(start_round, max_r + 1)
+
+    for offset in range(args.rounds):
+        rid = start_round + offset
+        run_single_round(
+            rid,
+            rsi_root=args.rsi_root,
+            chat_client=chat_client,
+            tts_client=tts_client,
+            mode=args.mode,
+            sim_episodes=args.sim_episodes,
+            canary_episodes=args.canary_episodes,
+            backbone_synth_count=args.backbone_synth,
+            timing_synth_count=args.timing_synth,
+            phase_a_steps=args.phase_a_steps,
+            phase_b_steps=args.phase_b_steps,
+            phase_c_epochs=args.phase_c_epochs,
+            device=args.device,
+            precision=args.precision,
+            audio_temperature=args.audio_temperature,
+            seed=args.seed,
+            preview_dir=args.preview_dir if offset == args.rounds - 1 else None,
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

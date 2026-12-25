@@ -1,0 +1,14 @@
+"""Recursive Self-Improvement (RSI) closed-loop engine for omni-rs LFM3-Omni full-duplex."""
+
+from __future__ import annotations
+
+__all__ = [
+    "rsi_ledger",
+    "magpie_client",
+    "user_simulator",
+    "multi_axis_judge",
+    "targeted_synthesizer",
+    "decoupled_trainer",
+    "promotion_gate",
+    "run_rsi_loop",
+]
