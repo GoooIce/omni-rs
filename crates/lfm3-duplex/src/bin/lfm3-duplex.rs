@@ -13,8 +13,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lfm3_duplex::{
     AUDIO_OUT_SAMPLE_RATE, CODEBOOKS_PER_FRAME, DEFAULT_DUPLEX_SYSTEM_PROMPT, DemoScenario,
     DemoServerConfig, DuplexContract, DuplexEngineConfig, DuplexLayout, FrontModelPolicy,
-    FrontModelSpec, Lfm3DuplexEngine, P1aDuplexEngine, load_episodes_jsonl, run_demo_scenario,
-    serve_demo, summarize_eval_predictions, summarize_p1a_outputs,
+    FrontModelSpec, Lfm3DuplexEngine, P1aDuplexEngine, P1aServerConfig, load_episodes_jsonl,
+    run_demo_scenario, serve_demo, serve_p1a, summarize_eval_predictions, summarize_p1a_outputs,
     transcribe_24k_batch_with_stock_lfm3, validate_front_model_spec_with_policy,
 };
 use omni_lfm3::Precision;
@@ -74,6 +74,8 @@ enum Command {
     EvalReal(Box<EvalRealArgs>),
     /// Run real compiled Metal/CPU `P1aContinuous` closed-loop full-duplex evaluation on frozen V14c + P1aGatesV2.
     EvalP1a(Box<EvalP1aArgs>),
+    /// Launch a local WebSocket + Browser AEC voice console running real-time `P1aContinuous` on frozen V14c.
+    ServeP1a(Box<ServeP1aArgs>),
     /// Launch a local interactive web UI for live 160 ms Chinese full-duplex voice & preset replay.
     Demo(Box<DemoArgs>),
 }
@@ -249,6 +251,46 @@ struct EvalP1aArgs {
     #[arg(long, default_value_t = 64)]
     audio_rep_window: usize,
     /// Deterministic base seed matching Python Stage-2b (`20261225`).
+    #[arg(long, default_value_t = 20_261_225)]
+    seed: u64,
+    /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
+    #[arg(long)]
+    allow_experimental_loop: bool,
+    /// Maximum allowed loop passes when `--allow-experimental-loop` is set (must be >= 2).
+    #[arg(long, default_value_t = 2)]
+    max_loop_passes: usize,
+}
+
+#[derive(clap::Args, Debug)]
+struct ServeP1aArgs {
+    /// Static-merged `V14c` LFM3-Omni-2B checkpoint directory.
+    #[arg(
+        long,
+        default_value = "artifacts/lfm3_duplex/stage3_rust_metal_v14c/v14c_merged_model"
+    )]
+    model: PathBuf,
+    /// `p1a_gates_v2_postproj.safetensors` path (containing `DuplexListenGateV2` + `BargeInGateV2`).
+    #[arg(
+        long,
+        default_value = "artifacts/lfm3_duplex/stage3_rust_metal_v14c/p1a_gates_v2_postproj.safetensors"
+    )]
+    gates: PathBuf,
+    /// Host interface to bind (defaults to localhost `127.0.0.1`).
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// TCP port to listen on.
+    #[arg(long, default_value_t = 8765)]
+    port: u16,
+    /// Compute backend (`auto`, `metal`, or `cpu`).
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
+    /// Floating-point precision (`f16` or `f32`).
+    #[arg(long, value_enum, default_value_t = PrecisionArg::F16)]
+    precision: PrecisionArg,
+    /// DepthDecoder sampling temperature (V14c recommended default: 0.4).
+    #[arg(long, default_value_t = 0.4)]
+    audio_temperature: f32,
+    /// Deterministic base seed for DepthDecoder sampling.
     #[arg(long, default_value_t = 20_261_225)]
     seed: u64,
     /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
@@ -455,6 +497,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::EvalReal(args) => run_eval_real(*args)?,
         Command::EvalP1a(args) => run_eval_p1a(*args)?,
+        Command::ServeP1a(args) => run_serve_p1a(*args)?,
         Command::Demo(args) => run_demo(*args)?,
     }
     Ok(())
@@ -889,5 +932,29 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         fs::write(summary_path, format!("{summary_json}\n"))?;
     }
     println!("{summary_json}");
+    Ok(())
+}
+
+fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let policy = resolve_front_model_policy(args.allow_experimental_loop, args.max_loop_passes)?;
+    let device = resolve_device(args.backend)?;
+    let precision = match args.precision {
+        PrecisionArg::F16 => Precision::F16,
+        PrecisionArg::F32 => Precision::F32,
+    };
+    precision.validate_device(&device)?;
+
+    serve_p1a(P1aServerConfig {
+        model_dir: args.model,
+        gates_path: args.gates,
+        host: args.host,
+        port: args.port,
+        backend_label: backend_label(args.backend).to_string(),
+        precision,
+        device,
+        policy,
+        audio_temperature: args.audio_temperature,
+        seed: args.seed,
+    })?;
     Ok(())
 }

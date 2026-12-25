@@ -10,6 +10,7 @@ pub mod engine;
 pub mod error;
 pub mod p1a_engine;
 pub mod p1a_gate;
+pub mod p1a_server;
 pub mod protocol;
 pub mod runtime;
 pub mod session;
@@ -40,13 +41,19 @@ pub use engine::{
 };
 pub use error::{DuplexError, Result};
 pub use p1a_engine::{
-    P1A_QA_SYSTEM_PROMPT, P1A_TTS_BC_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput,
-    P1aEvalSummary, P1aTemplateIds, P1aTurnTtfa, summarize_p1a_outputs,
+    LiveP1aChunkOutput, LiveP1aSession, P1A_QA_SYSTEM_PROMPT, P1A_TTS_BC_SYSTEM_PROMPT,
+    P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, P1aLiveState, P1aTemplateIds, P1aTurnTtfa,
+    summarize_p1a_outputs,
 };
 pub use p1a_gate::{
     ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, BargeInGateV2, CausalAcousticStateV2,
     DuplexListenGateV2, P1aBargeStateMachine, P1aGateConfigV2, P1aGatesV2, P1aListenAction,
     P1aListenStateMachine,
+};
+pub use p1a_server::{
+    P1aServerConfig, WsMessage, pcm_f32_to_le_i16_bytes, pcm_le_i16_bytes_to_f32, read_ws_message,
+    serve_p1a, sha1_digest, write_ws_binary, write_ws_close, write_ws_pong, write_ws_text,
+    ws_accept_key,
 };
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_IN_TOKENS_PER_CHUNK,
