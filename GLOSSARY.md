@@ -265,3 +265,85 @@ _Avoid_: build lock, git commit pin
 **Speech adapter**:
 The legacy gradient-trained adapter for on-device Chinese speech adaptation, distinct from a loop adapter and frozen against new task work.
 _Avoid_: loop adapter, voice checkpoint
+
+## 全双工实时交互
+
+**Duplex session**:
+A continuous full-duplex exchange between a user and a front model sliced into fixed-duration time intervals, where incoming speech, user text, and external results interleave with outgoing speech, synchronized text, and background work without turn locks.
+_Avoid_: live turn, half-duplex chat, transcription session
+
+**Duplex chunk**:
+One fixed-duration time slice of a duplex session consisting of an input slot (incoming user audio, optional user text, and arriving external payloads) followed by an output slot (model speech or silence, synchronized text, and control or background work).
+_Avoid_: audio turn, frame batch, packet
+
+**Front model**:
+The local single-pass language-and-speech model that conducts real-time duplex chunks directly with the user, deciding moment by moment whether to speak, backchannel, stay silent, call tools, or delegate.
+_Avoid_: loop front model, voice bot
+
+**Backend delegation**:
+Asynchronous handoff of heavy reasoning or multi-step work from the front model to a stronger backend model with shared conversation context while the front model continues real-time duplex interaction and weaves arriving results into later chunks.
+_Avoid_: blocking fallback, synchronous escalation
+
+**Progressive compaction**:
+Folding duplex chunks older than the active audio-text retention window into text-only conversation and tool summaries while preserving recent full chunks so long sessions stay within real-time latency and memory budgets.
+_Avoid_: hard window drop, raw audio pruning
+
+**Source recording**:
+An immutable imported audio asset representing one raw capture—dual-track, stereo split-channel, or mono—carrying a shared conversation cluster and speaker identity so slices taken from it never cross train, validation, and test splits.
+_Avoid_: raw episode, training WAV, project audio
+
+**Duplex clip**:
+A bounded, reviewable time range sliced from or mapped one-to-one with a source recording that carries track spans, duplex events, optional compacted history, and review status before compilation into duplex chunks.
+_Avoid_: raw recording, JSONL episode, audio turn
+
+**Track span**:
+A continuous labeled vocal interval on either the user track (directed speech or side-talk) or the assistant track (main reply or backchannel) of a duplex clip, pairing time bounds with its transcript and optional clean audio override.
+_Avoid_: chunk run, VAD block, turn segment
+
+**Duplex event**:
+A timestamped interaction or control point on a duplex clip timeline—a barge-in cut-in and yield boundary, a background action trigger, an asynchronous external payload arrival, or an injected user or context text entry.
+_Avoid_: family label, control token, timeline note
+
+**Consensus transcript**:
+由至少两个独立模型家族（或源语料人工真值与独立 ASR 家族）交叉一致确认的 **Track span** 文本；同家族输出不得互相背书，原始各家转写作为候选假设保留。
+_Avoid_: ASR 结果, 自动转写
+
+**Duplex context**:
+从不可变 **Source recording** 或待审 **Duplex clip** 提取的只读双轨信号与证据快照，供外部调用方 Agent 离线判别。
+_Avoid_: 提示词上下文, 切分输入
+
+**Annotation plan**:
+由外部调用方 Agent 基于 **Duplex context** 产出的结构化预标注提案，在通过确定性门禁与审校前不具备训练真值地位。
+_Avoid_: 自动标注结果, AI 标注
+
+**Admission overlay**:
+附着在不可变标注证据之上的可重算训练准入层，仅记录经多重门禁、多模态复检与批次抽检解锁后可进入 `train` 的 **Duplex clip**，不得替代人工终审态。
+_Avoid_: 自动已审校, 自动 reviewed
+
+**Auxiliary audio pool**:
+与真实分离双轨 **Source recording** 隔离的单声道与辅助声学素材池（按许可分档），仅用于房底噪增强、抗误触负样本或无串音程序化双轨合成。
+_Avoid_: 外部全双工语料
+
+**P1aContinuous**:
+零控制符连续倾听全双工协议：在 **Duplex session** 倾听期仅向 **Front model** 主 **KV cache** 连续追加 160 ms 因果音频流（不插入回合分隔符），仅在真实开口、收尾或打断让话边界写入回合切换标记。
+_Avoid_: 碎片交错协议, v6_onset_only, P1b
+
+**DuplexListenGate**:
+挂接在 **Front model** 倾听期隐藏态与 **CausalAcousticStateV2** 之上的轻量独立门控头，按 160 ms 切片解耦判定静听、**Side-chain backchannel** 或正式开口，不向主 **KV cache** 写入控制符。
+_Avoid_: 静音分类器, lm_head 门控, VAD 开关
+
+**BargeInGate**:
+在 **Front model** 说话期并行监测用户后投影音频特征与 **CausalAcousticStateV2** 的轻量打断门控头，用于判定继续发声或立即让话并触发环形缓冲无损回放。
+_Avoid_: 语音活动检测器, 能量打断阈值
+
+**CausalAcousticStateV2**:
+基于单块 160 ms 输入音频因果维护的 14 维声学状态向量，覆盖全频带语音活动、相对说话能量骤降与封顶轮次计数，为 **DuplexListenGate** 与 **BargeInGate** 提供与语速停顿对齐的声学信号。
+_Avoid_: 离线 VAD, 原始能量特征
+
+**Side-chain backchannel**:
+在 **P1aContinuous** 倾听期命中短附和时经旁路播放极短应和音频而不闭合用户主 **KV cache** 连续音频流的机制，确保长叙事听觉上下文零断点。
+_Avoid_: 主流插播附和, 回合内附和
+
+**Static-merged V14c checkpoint**:
+将解耦单轮中文字音适配（语言主干、音频投影与全解冻语音深度解码器）1:1 静态合并进标准原版权重、且丢弃全部训练期辅助头的单文件模型 **Checkpoint**，可在不修改底层推理核心的前提下直接加载运行。
+_Avoid_: 运行时 LoRA 权重, 含 OPF 权重, 双工重训底座
