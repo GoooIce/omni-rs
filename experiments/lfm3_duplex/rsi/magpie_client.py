@@ -243,7 +243,7 @@ class MagpieTtsClient:
         endpoint: str = f"{DEFAULT_MAGPIE_BASE}/audio/speech",
         model: str = DEFAULT_TTS_MODEL,
         readonly_cache_dirs: Sequence[Path] = READONLY_TTS_CACHE_DIRS,
-        max_workers: int = 4,
+        max_workers: int = 6,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)

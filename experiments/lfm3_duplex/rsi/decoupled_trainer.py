@@ -61,6 +61,7 @@ from prepare_stage3_rust_assets import extract_postproj_barge_seqs, train_and_ca
 from rsi_ledger import (
     MODEL_DIR,
     READONLY_STAGE3_DIR,
+    READONLY_V14C_CKPT,
     RSI_PHASE_A_POOL_WEIGHTS,
     assert_zero_leakage,
     check_disk_space,
@@ -478,8 +479,8 @@ def run_phase_a_and_b(
                 )
                 w_a2.clear()
                 history.append({"phase": "phase_b", "astep": astep, "val": vm2})
-                if aud_combo <= best_aud_combo + 0.01 or best_anneal_step == 0:
-                    best_aud_combo = min(best_aud_combo, aud_combo)
+                if aud_combo < best_aud_combo:
+                    best_aud_combo = aud_combo
                     best_anneal_step = astep
                     final_metrics = dict(vm2)
                     aud_opf = audit_v13b_opf(
@@ -714,8 +715,12 @@ def run_phase_c_gates_sync(
         with apply_v13_checkpoint(full_omni, backbone_ckpt_dir, dev, dtype):
             # 1. Extract listen_seqs on UPDATED frozen backbone (291 base + 20 val + RSI timing)
             stage2_cache_p = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage2_p1a_duplex_v14c" / "gate_feature_cache.pt"
-            if (not backbone_changed) and stage2_cache_p.is_file():
-                print(f"[Phase C] Backbone unchanged -> reusing read-only Stage-2 base listen cache", flush=True)
+            if (
+                (not backbone_changed)
+                and backbone_ckpt_dir.resolve() == READONLY_V14C_CKPT.resolve()
+                and stage2_cache_p.is_file()
+            ):
+                print(f"[Phase C] Backbone unchanged (V14c anchor) -> reusing read-only Stage-2 base listen cache", flush=True)
                 sc = torch.load(stage2_cache_p, map_location="cpu", weights_only=False)
                 base_tr_listen = _attach_v2_acoustic_to_listen_seqs(sc["train"]["listen_seqs"], base_train_eps, V10_TIMING_DATASET_DIR)
                 base_va_listen = _attach_v2_acoustic_to_listen_seqs(sc["val"]["listen_seqs"], base_val_eps, V10_TIMING_DATASET_DIR)
@@ -750,18 +755,18 @@ def run_phase_c_gates_sync(
         if dev == "mps" and hasattr(torch, "mps"):
             torch.mps.empty_cache()
 
-    # Mix ~30-35% RSI adversarial timing episodes into training pool (by gentle oversampling)
+    # Mix ~25-30% RSI adversarial timing episodes into training pool (by gentle oversampling)
     # while keeping val.jsonl 100% untouched for model selection & threshold calibration!
     mixed_tr_listen = list(base_tr_listen)
     if rsi_tr_listen:
-        target_rsi = int(round(len(base_tr_listen) * 0.45))  # ~31% of total (0.45 / 1.45)
-        reps = max(1, min(5, int(math.ceil(target_rsi / float(max(1, len(rsi_tr_listen)))))))
+        target_rsi = int(round(len(base_tr_listen) * 0.35))  # ~26% of total (0.35 / 1.35)
+        reps = max(1, min(4, int(math.ceil(target_rsi / float(max(1, len(rsi_tr_listen)))))))
         mixed_tr_listen.extend((rsi_tr_listen * reps)[:target_rsi])
 
     mixed_tr_barge = list(base_tr_barge)
     if rsi_tr_barge:
-        target_rsi_b = int(round(len(base_tr_barge) * 0.42))
-        reps_b = max(1, min(5, int(math.ceil(target_rsi_b / float(max(1, len(rsi_tr_barge)))))))
+        target_rsi_b = int(round(len(base_tr_barge) * 0.35))
+        reps_b = max(1, min(4, int(math.ceil(target_rsi_b / float(max(1, len(rsi_tr_barge)))))))
         mixed_tr_barge.extend((rsi_tr_barge * reps_b)[:target_rsi_b])
 
     cfg = P1aGateConfigV2()

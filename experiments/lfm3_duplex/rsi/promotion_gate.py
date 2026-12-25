@@ -52,7 +52,13 @@ for _p in (
         sys.path.insert(0, _p)
 
 from magpie_client import MagpieChatClient
-from multi_axis_judge import detect_early_truncation, detect_gibberish_or_drift, detect_repetition_loop, judge_semantic_axis2
+from multi_axis_judge import (
+    detect_early_truncation,
+    detect_gibberish_or_drift,
+    detect_repetition_loop,
+    judge_semantic_axis2,
+    transcribe_wavs_with_stock_asr,
+)
 from rsi_ledger import MODEL_DIR, RELEASE_BINARY
 
 
@@ -101,10 +107,36 @@ def run_rust_eval_p1a(
     t0 = time.perf_counter()
     print(f"[Gate] Running native Rust/Metal eval-p1a on {test_jsonl.name}...", flush=True)
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    used_py_asr_fallback = False
+    if proc.returncode != 0 and run_asr and "Too much shared memory requested" in (proc.stderr or ""):
+        print(
+            "[Gate] Native Rust --asr-model hit Apple Metal 32KB shared-mem limit on long WAV; "
+            "re-running native Rust/Metal eval-p1a without --asr-model and scoring spoken WAVs with Frozen-Stock LFM3 ASR...",
+            flush=True,
+        )
+        cmd_no_asr = [c for i, c in enumerate(cmd) if c != "--asr-model" and (i == 0 or cmd[i - 1] != "--asr-model")]
+        proc = subprocess.run(cmd_no_asr, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        used_py_asr_fallback = True
     elapsed = round(time.perf_counter() - t0, 2)
     if proc.returncode != 0:
         raise RuntimeError(
             f"lfm3-duplex eval-p1a failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout[-2000:]}\nSTDERR:\n{proc.stderr[-2000:]}"
+        )
+    if used_py_asr_fallback and preds_jsonl.is_file():
+        rows = [json.loads(l) for l in preds_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        wav_items: List[Tuple[str, Path]] = []
+        for r in rows:
+            has_spoken = any(not c.get("is_silent", True) for c in r.get("chunks", []))
+            dw = r.get("decoded_audio_wav")
+            if has_spoken and dw and Path(dw).is_file():
+                wav_items.append((r["episode_id"], Path(dw)))
+        asr_map = transcribe_wavs_with_stock_asr(wav_items, device="mps", model_dir=MODEL_DIR)
+        for r in rows:
+            if r["episode_id"] in asr_map:
+                r["asr_transcript"] = asr_map[r["episode_id"]]
+        preds_jsonl.write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding="utf-8",
         )
     return {
         "preds_jsonl": str(preds_jsonl),
@@ -112,6 +144,7 @@ def run_rust_eval_p1a(
         "events_json": str(events_json),
         "samples_dir": str(samples_dir),
         "elapsed_seconds": elapsed,
+        "py_asr_fallback": used_py_asr_fallback,
     }
 
 

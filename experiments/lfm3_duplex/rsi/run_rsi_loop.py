@@ -120,8 +120,10 @@ def render_before_after_previews(
     canary_meta: Dict[str, Any],
     r0_canary_rep: Dict[str, Any],
     r1_canary_rep: Dict[str, Any],
+    *,
+    cand_tag: str = "r1_cand",
 ) -> List[Dict[str, Any]]:
-    """Render 8 mobile-playable 48 kHz stereo 128 kbps AAC `+faststart` `.m4a` clips comparing R0 vs R1."""
+    """Render 8 mobile-playable 48 kHz stereo 128 kbps AAC `+faststart` `.m4a` clips comparing R0 vs Candidate."""
     import eval_zh_duplex as EZ
     import run_eval_e01_e10 as OOD_RUNNER
 
@@ -133,7 +135,7 @@ def render_before_after_previews(
     r0_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r0_e01_samples_dir.parent / "preds.jsonl")}
     r1_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r1_e01_samples_dir.parent / "preds.jsonl")}
 
-    # 1. Locked blind E01 (barge_in multi-constraint), E05 (side_talk), E09 (open_qa): R0 vs R1 (6 clips -> pick 2 pairs + 2 canary pairs = 8 clips)
+    # 1. Locked blind E01 (barge_in multi-constraint), E05 (side_talk), E09 (open_qa): R0 vs Cand
     e01_targets = [
         ("test_E01_barge_in", "E01_barge_in"),
         ("test_E05_side_talk", "E05_side_talk"),
@@ -141,7 +143,7 @@ def render_before_after_previews(
     ]
     for eid, stem in e01_targets:
         u_wav = OOD_EVAL_DIR / ood_eps[eid]["audio_in_wav"]
-        for tag, preds_map in (("r0_champ", r0_e01_preds), ("r1_cand", r1_e01_preds)):
+        for tag, preds_map in (("r0_champ", r0_e01_preds), (cand_tag, r1_e01_preds)):
             asst_wav = Path(preds_map[eid]["decoded_audio_wav"])
             out_m4a = preview_dir / f"{stem}_{tag}.m4a"
             meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
@@ -154,7 +156,7 @@ def render_before_after_previews(
             })
             rendered.append(meta)
 
-    # 2. Rotating Unseen Canary hardest multi_constraint_qa (or first voiced canary ep): R0 vs R1 (2 clips -> total 8 clips!)
+    # 2. Rotating Unseen Canary hardest multi_constraint_qa (or first voiced canary ep): R0 vs Cand
     can_eps = {e["episode_id"]: e for e in EZ.load_jsonl(Path(canary_meta["test_jsonl"]))}
     can_dir = Path(canary_meta["dataset_dir"])
     r0_can_by_id = {r["episode_id"]: r for r in r0_canary_rep.get("per_episode", [])}
@@ -172,7 +174,7 @@ def render_before_after_previews(
 
     if pick_cid and pick_cid in can_eps:
         u_wav = can_dir / can_eps[pick_cid]["audio_in_wav"]
-        for tag, cmap in (("r0_champ", r0_can_by_id), ("r1_cand", r1_can_by_id)):
+        for tag, cmap in (("r0_champ", r0_can_by_id), (cand_tag, r1_can_by_id)):
             asst_wav = Path(cmap[pick_cid]["decoded_audio_wav"])
             out_m4a = preview_dir / f"canary_{can_eps[pick_cid].get('rsi_family', 'qa')}_{tag}.m4a"
             meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
@@ -374,16 +376,22 @@ def run_single_round(
     cand_gates_path = champ_gates_path
     phase_c_rep: Optional[Dict[str, Any]] = None
     if phases["phase_c"]:
-        phase_c_rep = run_phase_c_gates_sync(
-            cand_ckpt_dir,
-            timing_meta,
-            train_dir / "gates_v2_postproj",
-            backbone_changed=backbone_changed,
-            listen_epochs=phase_c_epochs,
-            barge_epochs=phase_c_epochs + 2,
-            seed=seed + round_id * 809,
-            device=device,
-        )
+        pc_summary_p = train_dir / "gates_v2_postproj" / "phase_c_summary.json"
+        pc_gates_p = train_dir / "gates_v2_postproj" / "candidate_p1a_gates_v2_postproj.safetensors"
+        if pc_summary_p.is_file() and pc_gates_p.is_file():
+            print(f"[Round {round_id}] Reusing completed Phase C gates from {pc_gates_p}", flush=True)
+            phase_c_rep = json.loads(pc_summary_p.read_text(encoding="utf-8"))
+        else:
+            phase_c_rep = run_phase_c_gates_sync(
+                cand_ckpt_dir,
+                timing_meta,
+                train_dir / "gates_v2_postproj",
+                backbone_changed=backbone_changed,
+                listen_epochs=phase_c_epochs,
+                barge_epochs=phase_c_epochs + 2,
+                seed=seed + round_id * 809,
+                device=device,
+            )
         cand_gates_path = Path(phase_c_rep["gates_path"])
 
     # 6. Native Rust/Metal Blind Promotion Gate (Locked E01-E10 + Locked Aux + Rotating Unseen Canary)
@@ -440,7 +448,8 @@ def run_single_round(
         r1_samples = round_dir / "eval_e01_e10_candidate" / "pred_wavs"
         if r0_samples.is_dir() and r1_samples.is_dir():
             rendered_previews = render_before_after_previews(
-                preview_dir, r0_samples, r1_samples, canary_meta, champ_canary_rep, cand_canary_rep
+                preview_dir, r0_samples, r1_samples, canary_meta, champ_canary_rep, cand_canary_rep,
+                cand_tag=f"r{round_id}_cand",
             )
 
     # 8. Atomic Champion Promotion OR Rollback + Disk Cleanup
@@ -518,6 +527,7 @@ def main() -> int:
     parser.add_argument("--phase-c-epochs", type=int, default=22)
     parser.add_argument("--rsi-root", type=Path, default=DEFAULT_RSI_ROOT)
     parser.add_argument("--preview-dir", type=Path, default=DEFAULT_PREVIEW_DIR)
+    parser.add_argument("--no-preview", action="store_true", help="Skip rendering before/after preview .m4a clips")
     parser.add_argument("--device", type=str, default="mps")
     parser.add_argument("--precision", choices=["f16", "f32"], default="f16")
     parser.add_argument("--audio-temperature", type=float, default=0.4)
@@ -595,7 +605,7 @@ def main() -> int:
             precision=args.precision,
             audio_temperature=args.audio_temperature,
             seed=args.seed,
-            preview_dir=args.preview_dir if offset == args.rounds - 1 else None,
+            preview_dir=(None if args.no_preview else (args.preview_dir if offset == args.rounds - 1 else None)),
         )
 
     return 0

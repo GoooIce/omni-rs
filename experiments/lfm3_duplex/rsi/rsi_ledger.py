@@ -496,6 +496,7 @@ def summarize_past_pitfalls(rsi_root: Path = DEFAULT_RSI_ROOT) -> Dict[str, Any]
     """Read ledger history so subsequent rounds adapt hyperparameters after rollbacks."""
     rows = read_ledger(rsi_root)
     rollbacks = [r for r in rows if r.get("decision") == "ROLLED_BACK"]
+    backbone_rollbacks = [r for r in rollbacks if r.get("mode", "full") != "gates-only"]
     promotions = [r for r in rows if r.get("decision") == "PROMOTED"]
     recent_reasons: List[str] = []
     for rb in rollbacks[-3:]:
@@ -504,8 +505,9 @@ def summarize_past_pitfalls(rsi_root: Path = DEFAULT_RSI_ROOT) -> Dict[str, Any]
         "total_rounds_recorded": len(rows),
         "promotions": len(promotions),
         "rollbacks": len(rollbacks),
+        "backbone_rollbacks": len(backbone_rollbacks),
         "recent_rollback_reasons": recent_reasons,
-        "recommended_lr_scale": 0.7 ** min(3, len(rollbacks)) if rollbacks else 1.0,
+        "recommended_lr_scale": 0.7 ** min(3, len(backbone_rollbacks)) if backbone_rollbacks else 1.0,
     }
 
 

@@ -176,15 +176,19 @@ def _generate_teacher_qa_pairs(
 
     if chat_client.available:
         batch_size = 12
-        n_batches = max(1, int(math.ceil((target_count + 8) / float(batch_size))))
+        n_batches = max(2, int(math.ceil((target_count * 1.45 + 8) / float(batch_size))))
         domains = [
-            "居家生活与家电选购", "健康作息与家常饮食", "短途出行与交通通勤",
-            "数码办公与设备故障", "亲子教育与日常学习", "户外运动与衣物护理",
+            "居家生活与小家电选购", "健康作息与家常饮食", "短途出行与城市通勤",
+            "数码办公与设备故障", "亲子陪伴与日常学习", "户外运动与鞋服护理",
+            "厨房收纳与食材保鲜", "租房布置与水电维修", "宠物日常与居家清洁",
+            "节假日安排与待客做菜", "老人照护与季节养生", "园艺绿植与阳台打理",
+            "自驾用车与雨雪保养", "效率工具与时间规划", "理财省钱与理性消费",
+            "社交礼仪与职场沟通",
         ]
         for b_idx in range(n_batches):
             if len(pairs) >= target_count:
                 break
-            dom = domains[(round_id + b_idx) % len(domains)]
+            dom = domains[(round_id * 3 + b_idx) % len(domains)]
             sys_p = (
                 "你是中文语音助手高质量训练数据专家。请严格围绕指定短板生成真实口语问答对。\n"
                 "硬性规范：\n"
@@ -194,8 +198,8 @@ def _generate_teacher_qa_pairs(
                 '只输出合法JSON数组：[{"user_text": "...", "assistant_text": "..."}]'
             )
             user_p = (
-                f"第 {round_id} 轮定向补强，重点修复以下短板：\n{hint_block}\n"
-                f"本批主题域：{dom}。请生成 {batch_size} 条话题互不重复的全新口语问答对。"
+                f"第 {round_id} 轮定向补强（第 {b_idx + 1} 批），重点修复以下短板：\n{hint_block}\n"
+                f"本批主题域：{dom}。请生成 {batch_size} 条话题互不重复、切入角度新颖的全新口语问答对。"
             )
             parsed = chat_client.chat_json(sys_p, user_p, max_tokens=2200, temperature=0.75)
             if not isinstance(parsed, list):
