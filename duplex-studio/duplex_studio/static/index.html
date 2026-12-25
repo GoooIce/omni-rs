@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Duplex Studio · lfm3-duplex 语音标注工作台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Application Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M2 10h2.5l2-5.5 3 11 2.5-7 1.8 3.5H18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="brand-title">Duplex Studio</span>
+        </div>
+        <div class="seg-group" role="tablist" aria-label="工作模式切换">
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-app-mode="dashboard">总览与盲区</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-app-mode="review">极速审校流</button>
+          <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-app-mode="studio">精细波形台</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-app-mode="stream">NAS 流式库</button>
+        </div>
+        <div class="caps-row" id="caps-row" aria-label="本机可用能力"></div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-sm" id="btn-open-jobs" title="查看后台任务与预标 Agent 进度">
+          <span class="cap-dot" id="jobs-status-dot"></span>
+          <span id="jobs-pill-text">任务 0</span>
+        </button>
+        <button type="button" class="btn btn-primary" id="btn-open-import">
+          <svg class="ic" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5v8m0-8L5 5.5m3-3 3 3M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          导入音频
+        </button>
+        <button type="button" class="btn" id="btn-open-slice">
+          <svg class="ic" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 3.5h10M3 12.5h10M5.5 6v4m5-4v4M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          长录音切段
+        </button>
+        <button type="button" class="btn" id="btn-open-export">
+          <svg class="ic" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 10.5v-8m0 8L5 7.5m3 3 3-3M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          切分与导出
+        </button>
+        <button type="button" class="btn btn-sm btn-ghost mono" id="btn-copy-cli" title="复制当前视图等价 CLI 命令">
+          CLI
+        </button>
+        <button type="button" class="btn btn-ghost" id="btn-open-shortcuts" aria-label="快捷键说明" title="快捷键 (?)">
+          <svg class="ic" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.8" y="3.5" width="12.4" height="9" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 6.5h1m2 0h1m2 0h1M4.5 9.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Mode 1: Corpus Dashboard & Blind-Spot Telemetry -->
+    <section id="view-dashboard" class="mode-scroll-view" hidden></section>
+
+    <!-- Mode 2: Prodigy/Ellf Focus Review Queue -->
+    <section id="view-review" class="mode-scroll-view" hidden></section>
+
+    <!-- Mode 4: LAN NAS Zero-Copy Streaming Catalog -->
+    <section id="view-stream" class="mode-scroll-view" hidden></section>
+
+    <!-- Mode 3: Main 3-Pane Studio Workspace -->
+    <div class="workspace" id="view-studio">
+      <!-- Left Sidebar: Clips & Source Recordings -->
+      <aside class="sidebar" id="studio-sidebar" aria-label="语料列表">
+        <button type="button" class="btn btn-xs narrow-drawer-toggle" id="btn-toggle-sidebar-drawer" aria-expanded="true">
+          片段与录音列表 ▾
+        </button>
+        <div class="sidebar-tabs" role="tablist">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-sidebar-tab="clips">
+            片段 <span class="tab-count" id="count-clips">0</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-sidebar-tab="recordings">
+            录音 <span class="tab-count" id="count-recordings">0</span>
+          </button>
+        </div>
+
+        <div id="sidebar-clips-pane" class="sidebar-pane">
+          <div class="filter-bar">
+            <label for="filter-status" class="visually-hidden">按审校状态筛选</label>
+            <select id="filter-status" class="select-sm">
+              <option value="all">全部状态</option>
+              <option value="draft">草稿 draft</option>
+              <option value="reviewed">已审校 reviewed</option>
+              <option value="rejected">已驳回 rejected</option>
+              <option value="ignored">已忽略 ignored</option>
+              <option value="blocked">仅看有阻断</option>
+              <option value="d1_low">d1 低分预警</option>
+              <option value="d1_mismatch">d1 家族分歧</option>
+            </select>
+            <label for="filter-family" class="visually-hidden">按家族筛选</label>
+            <select id="filter-family" class="select-sm">
+              <option value="all">全部 7 类</option>
+              <option value="open_qa">日常问答 open_qa</option>
+              <option value="barge_in">打断让话 barge_in</option>
+              <option value="backchannel">短附和 backchannel</option>
+              <option value="side_talk">旁白拒答 side_talk</option>
+              <option value="idle_wait">静默等麦 idle_wait</option>
+              <option value="async_delegation">异步工具 async_delegation</option>
+              <option value="compaction_resume">折叠记忆 compaction_resume</option>
+            </select>
+          </div>
+          <div class="item-list" id="clip-list"></div>
+        </div>
+
+        <div id="sidebar-recordings-pane" class="sidebar-pane" hidden>
+          <div class="item-list" id="recording-list"></div>
+        </div>
+      </aside>
+
+      <!-- Center Main Stage -->
+      <main class="stage" id="main-stage">
+        <!-- Empty state when no clip is selected -->
+        <section class="empty-stage" id="empty-stage">
+          <div class="empty-box">
+            <h1>开始标注全双工中文语料</h1>
+            <p>导入双声道/分轨 WAV（或单声道非重叠音频），在双轨波形上标出发声区间、打断、附和、异步工具与折叠记忆，通过声学门控后一键导出为可直接训练的 <code>lfm3-duplex-v1</code> 数据集。</p>
+            <div class="empty-actions">
+              <button type="button" class="btn btn-primary" id="btn-empty-import">导入首条录音</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Active Clip Editor -->
+        <div class="editor-layout" id="editor-layout" hidden>
+          <!-- Clip Header Metadata Strip -->
+          <section class="clip-header">
+            <div class="clip-header-row">
+              <div class="clip-title-group">
+                <label for="clip-title-input" class="visually-hidden">片段标题</label>
+                <input id="clip-title-input" class="title-input" type="text" placeholder="片段标题 / 主题…" />
+                <span class="meta-chip mono" id="clip-source-badge"></span>
+                <span class="meta-chip" id="clip-family-badge"></span>
+                <button type="button" class="meta-chip meta-chip-btn mono" id="clip-d1-badge" hidden title="查看 d1-Omni-2B 自动打分详情"></button>
+              </div>
+              <div class="clip-header-controls">
+                <div class="seg-group" role="group" aria-label="审校状态">
+                  <button type="button" class="seg-btn" data-review="draft">草稿</button>
+                  <button type="button" class="seg-btn" data-review="reviewed">已审校</button>
+                  <button type="button" class="seg-btn" data-review="rejected">已驳回</button>
+                </div>
+                <button type="button" class="btn btn-sm" id="btn-toggle-ignore" aria-pressed="false" title="暂从训练集排除，不抹除当前审校结论 (I)">忽略</button>
+                <button type="button" class="btn btn-sm" id="btn-undo" disabled title="撤销 (⌘Z)">撤销</button>
+                <button type="button" class="btn btn-sm" id="btn-redo" disabled title="重做 (⌘⇧Z)">重做</button>
+                <button type="button" class="btn btn-sm" id="btn-preannotate" title="在后台运行本机 VAD + r2t2 预标（已有区间时仅补全空文本，不阻塞操作）">
+                  后台 AI 预标
+                </button>
+                <button type="button" class="btn btn-sm" id="btn-preannotate-vad" title="秒级仅跑双轨能量 VAD 切粗段（不跑 ASR）">
+                  仅 VAD
+                </button>
+                <button type="button" class="btn btn-sm" id="btn-d1-score-clip" title="运行本机 LiquidAI/d1-Omni-2B 零生成多模态自动打分（仅作分诊参考）">
+                  d1 打分
+                </button>
+                <span class="save-indicator" id="save-indicator" title="550ms 自动落盘草稿；按 ⌘S / 切段 / 改状态铸造修订版本">已保存</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Transport & Audition Controls -->
+          <section class="transport-bar">
+            <div class="transport-group">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-play" title="播放 / 暂停 (Space)">
+                播放
+              </button>
+              <button type="button" class="btn btn-sm" id="btn-step-back" title="后退 160 ms (←)">-160ms</button>
+              <button type="button" class="btn btn-sm" id="btn-step-fwd" title="前进 160 ms (→)">+160ms</button>
+              <button type="button" class="btn btn-sm" id="btn-loop-sel" aria-pressed="false" title="循环播放当前选中区间 (L)">循环选区</button>
+              <span class="timecode mono" id="playhead-readout">00.000 s · #0</span>
+            </div>
+
+            <div class="transport-group">
+              <div class="seg-group" role="group" aria-label="试听轨道">
+                <button type="button" class="seg-btn active" data-audition="mix">双工合轨</button>
+                <button type="button" class="seg-btn" data-audition="user">仅用户</button>
+                <button type="button" class="seg-btn" data-audition="assistant">仅助手</button>
+              </div>
+              <button type="button" class="btn btn-sm" id="btn-swap-channels" title="互换原始录音的左右声道 / 用户助手角色">
+                互换左右声道
+              </button>
+              <label class="inline-check" for="chk-mute-outside">
+                <input type="checkbox" id="chk-mute-outside" checked />
+                <span>静默区间外助手轨</span>
+              </label>
+            </div>
+
+            <div class="transport-group">
+              <label for="playback-rate" class="field-inline">倍速</label>
+              <select id="playback-rate" class="select-sm">
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1.0×</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+              </select>
+              <button type="button" class="btn btn-sm" id="btn-zoom-out" title="缩小时间轴 (-)">-</button>
+              <button type="button" class="btn btn-sm" id="btn-zoom-fit" title="适配全长 (0)">适配</button>
+              <button type="button" class="btn btn-sm" id="btn-zoom-in" title="放大时间轴 (+)">+</button>
+            </div>
+          </section>
+
+          <!-- Interactive Dual-Track Canvas Waveform -->
+          <section class="waveform-section">
+            <div class="waveform-toolbar">
+              <div class="tool-group">
+                <span class="toolbar-label">建段：</span>
+                <button type="button" class="btn btn-xs tag-user" data-add-span="user:user_speech">+ 用户</button>
+                <button type="button" class="btn btn-xs tag-side" data-add-span="user:side_talk">+ 旁白</button>
+                <button type="button" class="btn btn-xs tag-user" data-add-span="user:backchannel" title="用户短附和（嗯嗯/对）：助手不应被打断停话">+ 用户附和</button>
+                <button type="button" class="btn btn-xs tag-asst" data-add-span="assistant:speech">+ 助手</button>
+                <button type="button" class="btn btn-xs tag-bc" data-add-span="assistant:backchannel">+ 助手附和</button>
+                <button type="button" class="btn btn-xs tag-asst" data-add-span="assistant:proactive" title="助手主动开口 / 旁白结束后汇报">+ 主动开口</button>
+              </div>
+              <div class="tool-group">
+                <button type="button" class="btn btn-xs tag-barge" data-add-event="barge_in">+ 打断</button>
+                <button type="button" class="btn btn-xs tag-action" data-add-event="background_action">+ 工具/委托</button>
+                <button type="button" class="btn btn-xs tag-payload" id="btn-add-mind-span" title="在播放头新建跨块思考/重规划/异步工具思考区间">+ 思考轨</button>
+                <label for="sel-more-event" class="visually-hidden">插入更多事件</label>
+                <select id="sel-more-event" class="select-sm" style="height:24px;font-size:11.5px;">
+                  <option value="">+ 更多事件 ▾</option>
+                  <option value="external_payload">+ 异步回注 (partial/final)</option>
+                  <option value="user_text">+ 用户键盘文本</option>
+                  <option value="context_text">+ 运行时环境提示</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="waveform-viewport" id="waveform-viewport">
+              <canvas id="waveform-canvas"></canvas>
+            </div>
+            <div class="waveform-footer">
+              <span id="canvas-hint" class="muted">拖拽空白处新建区间 · 拖动区间左右边缘调起止 · 单击选中编辑 · 双击播放头定位</span>
+              <div class="gain-controls">
+                <label for="user-gain-slider" class="field-inline">用户增益 <span class="mono" id="user-gain-val">0 dB</span></label>
+                <input id="user-gain-slider" type="range" min="-18" max="18" step="1" value="0" />
+                <label for="asst-gain-slider" class="field-inline">助手增益 <span class="mono" id="asst-gain-val">0 dB</span></label>
+                <input id="asst-gain-slider" type="range" min="-18" max="18" step="1" value="0" />
+              </div>
+            </div>
+          </section>
+
+          <!-- Read-Only 160 ms DuplexChunk Grid Preview -->
+          <section class="grid-preview-section">
+            <div class="section-head">
+              <div class="section-title-row">
+                <h2>160 ms Duplex chunk 编译预览（只读）</h2>
+                <span class="meta-chip mono" id="grid-stats-chip">0 chunks</span>
+              </div>
+              <div class="legend-inline">
+                <span class="leg"><i class="sw ph-leading_silence"></i>静默</span>
+                <span class="leg"><i class="sw ph-user_speech"></i>用户</span>
+                <span class="leg"><i class="sw ph-user_backchannel"></i>用户附和</span>
+                <span class="leg"><i class="sw ph-side_talk"></i>旁白</span>
+                <span class="leg"><i class="sw ph-asst_text"></i>词组脉冲</span>
+                <span class="leg"><i class="sw ph-asst_cont"></i>发声延续</span>
+                <span class="leg"><i class="sw ph-backchannel"></i>短附和</span>
+                <span class="leg"><i class="sw ph-proactive"></i>主动</span>
+                <span class="leg"><i class="sw ph-barge_in_overlap"></i>打断重叠</span>
+                <span class="leg"><i class="sw ph-barge_in_yield"></i>让话</span>
+                <span class="leg"><i class="sw ph-bg_action"></i>后台动作</span>
+                <span class="leg"><i class="sw ph-ext_payload"></i>异步载荷</span>
+              </div>
+            </div>
+            <div class="chunk-strip" id="chunk-strip"></div>
+            <div class="rollout-strip-wrap" id="rollout-strip-wrap" hidden>
+              <div class="rollout-strip-head">
+                <span class="mono muted" id="rollout-summary-text" style="font-size:11.5px;"></span>
+                <button type="button" class="btn btn-xs" id="btn-clear-rollout">清除 Rollout 对比</button>
+              </div>
+              <div class="chunk-strip rollout-strip" id="rollout-strip"></div>
+            </div>
+            <div class="chunk-inspector mono" id="chunk-inspector">点击任意 160 ms 块定位试听并查看编译细节</div>
+            <div class="burst-row" id="burst-row"></div>
+          </section>
+        </div>
+
+        <audio id="studio-audio" preload="auto"></audio>
+      </main>
+
+      <!-- Right Inspector Panel -->
+      <aside class="inspector-panel" id="inspector-panel" aria-label="属性与质检面板">
+        <div class="sidebar-tabs" role="tablist">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-inspector-tab="edit">
+            编辑
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-inspector-tab="compaction">
+            记忆 <span class="tab-count" id="count-compaction">0</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-inspector-tab="qc">
+            质检 <span class="tab-count" id="count-qc">0</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-inspector-tab="history">
+            版本 <span class="tab-count" id="count-history">0</span>
+          </button>
+        </div>
+
+        <div id="inspector-edit-pane" class="inspector-pane"></div>
+        <div id="inspector-compaction-pane" class="inspector-pane" hidden></div>
+        <div id="inspector-qc-pane" class="inspector-pane" hidden></div>
+        <div id="inspector-history-pane" class="inspector-pane" hidden></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Toast Status Live Region -->
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <!-- Native Modal Dialog: Import Source Recording -->
+  <dialog id="dlg-import" class="studio-dialog" closedby="any" aria-labelledby="dlg-import-title">
+    <div class="dialog-head">
+      <h1 id="dlg-import-title">导入原始录音（Source recording）</h1>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dlg-import" aria-label="关闭">关闭</button>
+    </div>
+    <div class="dialog-body">
+      <div class="seg-group full-width" role="group" aria-label="导入方式">
+        <button type="button" class="seg-btn active" data-import-mode="upload">单文件上传</button>
+        <button type="button" class="seg-btn" data-import-mode="path">单路径导入</button>
+        <button type="button" class="seg-btn" data-import-mode="dir">目录批量配对导入</button>
+      </div>
+
+      <form id="form-import" class="dialog-form">
+        <div id="import-upload-fields">
+          <div class="form-field">
+            <label for="imp-primary-file">主音频文件（双声道 L=用户/R=助手，或单声道，或双轨中的用户轨）</label>
+            <input id="imp-primary-file" name="primary_file" type="file" accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg,.webm,.mp4" />
+          </div>
+          <div class="form-field">
+            <label for="imp-assistant-file">可选：独立助手轨 WAV（仅双分轨成对导入时填写）</label>
+            <input id="imp-assistant-file" name="assistant_file" type="file" accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg" />
+          </div>
+        </div>
+
+        <div id="import-path-fields" hidden>
+          <div class="form-field">
+            <label for="imp-primary-path">主音频本机路径</label>
+            <input id="imp-primary-path" type="text" placeholder="/Users/.../call_stereo.wav" />
+          </div>
+          <div class="form-field">
+            <label for="imp-assistant-path">可选：独立助手轨本机路径</label>
+            <input id="imp-assistant-path" type="text" placeholder="留空表示立体声分轨或单声道" />
+          </div>
+        </div>
+
+        <div id="import-dir-fields" hidden>
+          <div class="form-field">
+            <label for="imp-dir-path">本地音频目录（自动配对 user_*/assistant_* 或 *_user/*_assistant，跳过重复 mix_*）</label>
+            <div style="display:flex;gap:6px;">
+              <input id="imp-dir-path" type="text" placeholder="/Users/.../my_duplex_wavs" />
+              <button type="button" class="btn btn-sm" id="btn-scan-dir">扫描预览</button>
+            </div>
+          </div>
+          <label class="inline-check" for="imp-dir-distinct-spk" style="margin-bottom:8px;">
+            <input id="imp-dir-distinct-spk" type="checkbox" checked />
+            <span>每组文件自动分配独立用户说话人 ID（支撑三路防泄漏切分）</span>
+          </label>
+          <div id="imp-dir-preview" class="export-preview-box" hidden></div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field" id="imp-name-field">
+            <label for="imp-name">录音名称（可选，默认文件名）</label>
+            <input id="imp-name" type="text" placeholder="例如：播客访谈_第3期" />
+          </div>
+          <div class="form-field">
+            <label for="imp-cluster" id="imp-cluster-label">会话分组 cluster_id（同场对话共用，防泄漏）</label>
+            <input id="imp-cluster" type="text" placeholder="留空自动生成" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="imp-user-spk" id="imp-user-spk-label">用户说话人 ID（防跨集泄漏）</label>
+            <input id="imp-user-spk" type="text" value="spk_user_01" />
+          </div>
+          <div class="form-field">
+            <label for="imp-asst-spk">助手说话人 ID</label>
+            <input id="imp-asst-spk" type="text" value="spk_asst_01" />
+          </div>
+        </div>
+
+        <div class="form-row-checks">
+          <label class="inline-check" for="imp-swap">
+            <input id="imp-swap" type="checkbox" />
+            <span>互换左右声道（右=用户 / 左=助手）</span>
+          </label>
+          <label class="inline-check" for="imp-autoclip">
+            <input id="imp-autoclip" type="checkbox" checked />
+            <span>≤90s 短音频自动创建 1:1 标注片段</span>
+          </label>
+        </div>
+
+        <div class="dialog-foot">
+          <button type="button" class="btn" data-close-dialog="dlg-import">取消</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-import">导入到工程</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Slice Clip from Long Source Recording -->
+  <dialog id="dlg-slice" class="studio-dialog studio-dialog-wide" closedby="any" aria-labelledby="dlg-slice-title">
+    <div class="dialog-head">
+      <h1 id="dlg-slice-title">从原始录音切出训练片段（Source recording → Duplex clip）</h1>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dlg-slice" aria-label="关闭">关闭</button>
+    </div>
+    <div class="dialog-body">
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label for="slice-rec-select">选择原始录音</label>
+          <select id="slice-rec-select"></select>
+        </div>
+        <div class="form-field">
+          <label for="slice-title">新片段标题 / 主题</label>
+          <input id="slice-title" type="text" placeholder="留空自动编号" />
+        </div>
+      </div>
+
+      <div class="slice-canvas-wrap">
+        <canvas id="slice-canvas"></canvas>
+      </div>
+      <audio id="slice-audio" controls preload="metadata" style="width:100%;height:34px;"></audio>
+
+      <div class="form-grid-3">
+        <div class="form-field">
+          <label for="slice-start-ms">起点（ms）</label>
+          <input id="slice-start-ms" type="number" min="0" step="160" value="0" />
+        </div>
+        <div class="form-field">
+          <label for="slice-end-ms">终点（ms）</label>
+          <input id="slice-end-ms" type="number" min="160" step="160" value="15000" />
+        </div>
+        <div class="form-field">
+          <label>选区时长</label>
+          <div class="readout-box mono" id="slice-dur-readout">15.00 s</div>
+        </div>
+      </div>
+
+      <div class="slice-existing-list" id="slice-existing-list"></div>
+
+      <div class="dialog-foot">
+        <button type="button" class="btn" data-close-dialog="dlg-slice">关闭</button>
+        <button type="button" class="btn btn-primary" id="btn-confirm-slice">创建片段并开始标注</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Disjoint Split Preview & lfm3-duplex-v1 Export -->
+  <dialog id="dlg-export" class="studio-dialog studio-dialog-wide" closedby="any" aria-labelledby="dlg-export-title">
+    <div class="dialog-head">
+      <h1 id="dlg-export-title">零泄漏切分预览与 lfm3-duplex-v1 导出</h1>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dlg-export" aria-label="关闭">关闭</button>
+    </div>
+    <div class="dialog-body">
+      <div id="export-preview-box" class="export-preview-box">正在计算零泄漏切分与 QC 状态…</div>
+
+      <form id="form-export" class="dialog-form">
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label for="exp-name">导出目录名（位于工程 exports/ 下）</label>
+            <input id="exp-name" type="text" placeholder="留空按时间戳命名" />
+          </div>
+          <div class="form-field">
+            <label for="exp-codec-mode">音频编码模式</label>
+            <select id="exp-codec-mode">
+              <option value="real">real（真实 12.5 Hz LiquidCodec，用于正式训练）</option>
+              <option value="smoke">smoke（秒级快速冒烟导出，验证协议与切分）</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="exp-seed">随机种子</label>
+            <input id="exp-seed" type="number" value="20261218" />
+          </div>
+        </div>
+
+        <label class="inline-check" for="exp-include-drafts">
+          <input id="exp-include-drafts" type="checkbox" />
+          <span>同时包含 draft 草稿片段（仅调试用，正式训练建议只导 reviewed）</span>
+        </label>
+
+        <div id="export-result-box" class="export-result-box" hidden></div>
+
+        <div class="dialog-foot">
+          <button type="button" class="btn" data-close-dialog="dlg-export">关闭</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-export">执行编译与导出</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Graded Destructive Confirmation -->
+  <dialog id="dlg-confirm" class="studio-dialog" aria-labelledby="dlg-confirm-title">
+    <div class="dialog-head">
+      <h1 id="dlg-confirm-title">确认操作</h1>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dlg-confirm" aria-label="关闭">关闭</button>
+    </div>
+    <div class="dialog-body">
+      <p id="confirm-body" style="margin:0 0 10px;line-height:1.6;"></p>
+      <div id="confirm-scope" class="qc-item" style="margin-bottom:0;"></div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" id="btn-confirm-cancel" autofocus>取消</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-ok">确认删除</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Edit Source Recording Metadata -->
+  <dialog id="dlg-rec-meta" class="studio-dialog" closedby="any" aria-labelledby="dlg-rec-meta-title">
+    <div class="dialog-head">
+      <h1 id="dlg-rec-meta-title">编辑原始录音元数据（防泄漏分组）</h1>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dlg-rec-meta" aria-label="关闭">关闭</button>
+    </div>
+    <div class="dialog-body">
+      <form id="form-rec-meta" class="dialog-form">
+        <input id="rm-id" type="hidden" />
+        <div class="form-field">
+          <label for="rm-name">录音名称</label>
+          <input id="rm-name" type="text" required />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="rm-cluster">会话聚类 cluster_id（同场对话共用）</label>
+            <input id="rm-cluster" type="text" required />
+          </div>
+          <div class="form-field">
+            <label for="rm-lock">整条录音锁定 split（可选）</label>
+            <select id="rm-lock">
+              <option value="">自动防泄漏分组</option>
+              <option value="train">锁定 train</option>
+              <option value="val">锁定 val</option>
+              <option value="test">锁定 test</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="rm-uspk">用户说话人 ID</label>
+            <input id="rm-uspk" type="text" required />
+          </div>
+          <div class="form-field">
+            <label for="rm-aspk">助手说话人 ID</label>
+            <input id="rm-aspk" type="text" required />
+          </div>
+        </div>
+        <label class="inline-check" for="rm-swap" style="margin-bottom:10px;">
+          <input id="rm-swap" type="checkbox" />
+          <span>互换左右声道（右=用户 / 左=助手）</span>
+        </label>
+        <div class="form-field">
+          <label for="rm-notes">备注</label>
+          <textarea id="rm-notes" style="min-height:54px;"></textarea>
+        </div>
+        <div class="dialog-foot">
+          <button type="button" class="btn" data-close-dialog="dlg-rec-meta">取消</button>
+          <button type="submit" class="btn btn-primary" id="btn-rm-save">保存元数据</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Background Actions & Agents Jobs -->
+  <dialog id="dlg-jobs" class="studio-dialog studio-dialog-wide" closedby="any" aria-labelledby="dlg-jobs-title">
+    <div class="dialog-head">
+      <h1 id="dlg-jobs-title">后台任务与预标注 Agent 队列</h1>
+      <div class="row-actions" style="margin:0;">
+        <button type="button" class="btn btn-sm" id="btn-refresh-jobs">刷新</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dlg-jobs" aria-label="关闭">关闭</button>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <div id="jobs-list-box"></div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Keyboard Shortcuts -->
+  <dialog id="dlg-shortcuts" class="studio-dialog" closedby="any" aria-labelledby="dlg-shortcuts-title">
+    <div class="dialog-head">
+      <h1 id="dlg-shortcuts-title">工作台快捷键</h1>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dlg-shortcuts" aria-label="关闭">关闭</button>
+    </div>
+    <div class="dialog-body">
+      <table class="shortcut-table">
+        <tbody>
+          <tr><td><kbd>Space</kbd></td><td>播放 / 暂停（输入框内不抢占）</td></tr>
+          <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>后退 / 前进 1 个 160 ms 切片（按住 Shift 步进 1 秒）</td></tr>
+          <tr><td><kbd>S</kbd></td><td>波形台：在当前播放头切分选中区间</td></tr>
+          <tr><td><kbd>L</kbd></td><td>开关循环播放当前选中区间</td></tr>
+          <tr><td><kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd></td><td>放大 / 缩小 / 适配时间轴</td></tr>
+          <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>切换试听轨道（双工合轨 / 仅用户 / 仅助手）</td></tr>
+          <tr><td><kbd>A</kbd> / <kbd>R</kbd> / <kbd>I</kbd> / <kbd>U</kbd></td><td>极速审校流：采纳 / 驳回 / 忽略 / 撤销上条</td></tr>
+          <tr><td><kbd>E</kbd> / <kbd>N</kbd></td><td>极速审校流：进精细波形台 / 暂跳过下一条</td></tr>
+          <tr><td><kbd>⌘Z</kbd> / <kbd>⌘⇧Z</kbd></td><td>波形台撤销 / 重做编辑</td></tr>
+          <tr><td><kbd>⌘S</kbd> / <kbd>Ctrl+S</kbd></td><td>立即保存当前片段（中文输入法候选态安全）</td></tr>
+          <tr><td><kbd>Delete</kbd> / <kbd>Backspace</kbd></td><td>删除当前选中的区间或事件（非输入框焦点时）</td></tr>
+          <tr><td><kbd>?</kbd></td><td>打开快捷键说明</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
