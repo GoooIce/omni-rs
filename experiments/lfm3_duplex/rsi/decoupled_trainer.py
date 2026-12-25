@@ -671,6 +671,10 @@ def _attach_v2_acoustic_to_listen_seqs(
             s["is_st_then_onset"] = bool(
                 s["family"] == "side_talk" and bool(s.get("side_talk_rel")) and s["onset_chunk"] is not None
             )
+            hp_raw = ann.get("hesitation_pause_chunks", [])
+            s["hesitation_pause_rel"] = [
+                int(c) - seg_start for c in hp_raw if seg_start <= int(c) < seg_start + L
+            ]
     return listen_seqs
 
 

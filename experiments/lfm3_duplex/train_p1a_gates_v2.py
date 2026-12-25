@@ -211,6 +211,22 @@ def _build_weighted_item(
         r1 = min(w_bc.shape[0], int(b1) - int(s["seg_start"]) + 1)
         if r1 > r0:
             w_bc[r0:r1] = w_bc[r0:r1] * 2.0
+
+        # Strong negative SPEAK_ONSET supervision across every mid-narrative breath pause
+        # (strictly before true turn-end onset - 2) so p_spk does not spike right after BC!
+        seg_start = int(s["seg_start"])
+        onset_rel = (int(s["onset_chunk"]) - seg_start) if s["onset_chunk"] is not None else w_spk.shape[0]
+        for mb0, mb1 in s["bc_spans"]:
+            mr0 = max(0, int(mb0) - seg_start - 1)
+            mr1 = min(w_spk.shape[0], int(mb1) - seg_start + 3, max(0, onset_rel - 2))
+            if mr1 > mr0:
+                w_spk[mr0:mr1] = torch.maximum(w_spk[mr0:mr1], torch.full_like(w_spk[mr0:mr1], 3.5))
+
+    if s.get("hesitation_pause_rel"):
+        h_idx = torch.tensor(s["hesitation_pause_rel"], dtype=torch.long, device=device)
+        h_idx = h_idx[(h_idx >= 0) & (h_idx < w_spk.shape[0])]
+        if h_idx.numel() > 0:
+            w_spk[h_idx] = torch.maximum(w_spk[h_idx], torch.full_like(w_spk[h_idx], 3.0))
     return h, a, y, w_spk, w_bc
 
 
@@ -240,6 +256,7 @@ def eval_listen_cached_v2(
     tau_speak_fast: float = 0.85,
     tau_speak_post_bc: float = 0.05,
     post_bc_min_silence: int = 4,
+    post_bc_hold: int = 4,
     post_bc_window: int = 8,
     tau_bc: float = 0.44,
     speak_confirm: int = 2,
@@ -293,6 +310,11 @@ def eval_listen_cached_v2(
                 if sp_run >= 2.0 or since_bc > post_bc_window + 2:
                     since_bc = None
 
+            post_bc_hold_active = (
+                since_bc is not None
+                and 1 <= since_bc <= int(post_bc_hold)
+                and sil_run < float(post_bc_min_silence)
+            )
             post_bc_upgrade = (
                 since_bc is not None
                 and 2 <= since_bc <= post_bc_window
@@ -305,11 +327,12 @@ def eval_listen_cached_v2(
             )
 
             if fired_at is None:
-                if has_sp and p_spk >= tau_speak_fast:
+                can_spk = has_sp and (not post_bc_hold_active)
+                if can_spk and p_spk >= tau_speak_fast:
                     streak = speak_confirm
-                elif has_sp and p_spk >= eff_tau:
+                elif can_spk and p_spk >= eff_tau:
                     streak += 1
-                elif has_sp and streak > 0 and p_spk >= eff_low:
+                elif can_spk and streak > 0 and p_spk >= eff_low:
                     streak += 1
                 else:
                     streak = 0
@@ -326,6 +349,7 @@ def eval_listen_cached_v2(
                     bc_fired.append(seg_start + k)
                     cd = bc_cooldown
                     since_bc = 0
+                    streak = 0
             prev_sil = sil_run
 
         if onset_rel is not None:
@@ -761,6 +785,7 @@ def calibrate_v2_strictly_on_val(
                                 tau_bc=tb,
                                 tau_speak_post_bc=tpbc,
                                 post_bc_min_silence=cfg.post_bc_min_silence_chunks,
+                                post_bc_hold=cfg.post_bc_hold_chunks,
                                 bc_cooldown=cd,
                                 bc_min_turn=mturn,
                                 bc_min_silence=cfg.bc_min_silence_chunks,

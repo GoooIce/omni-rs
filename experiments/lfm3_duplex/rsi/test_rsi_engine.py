@@ -38,12 +38,23 @@ from rsi_ledger import (
     summarize_past_pitfalls,
 )
 try:
+    import numpy as np
+    import torch
     from targeted_synthesizer import FALLBACK_MULTI_CONSTRAINT_QA_PAIRS, is_clean_teacher_spoken_reply
-    from user_simulator import FALLBACK_SCENARIO_BANK
+    from user_simulator import FALLBACK_SCENARIO_BANK, SCENARIO_FAMILIES, allocate_family_counts
+    EXP_DUPLEX_DIR = RSI_DIR.parent
+    if str(EXP_DUPLEX_DIR) not in sys.path:
+        sys.path.insert(0, str(EXP_DUPLEX_DIR))
+    from train_p1a_gates_v2 import eval_listen_cached_v2
     HAS_ML_DEPS = True
 except ImportError:
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
     FALLBACK_MULTI_CONSTRAINT_QA_PAIRS = []
     FALLBACK_SCENARIO_BANK = {}
+    SCENARIO_FAMILIES = ()
+    allocate_family_counts = None
+    eval_listen_cached_v2 = None
     is_clean_teacher_spoken_reply = None
     HAS_ML_DEPS = False
 
@@ -232,11 +243,109 @@ class TestLedgerAndWeightCleanup(unittest.TestCase):
 
             # Append rollback entry and verify pitfall summary lowers LR scale
             append_ledger_entry({"round_id": 1, "decision": "ROLLED_BACK", "decision_reasons": ["align_cer regressed"]}, root)
+            # Append a second rollback that PASSED hard guardrails & zero-regression (small-sample canary variance):
+            # must NOT further decay recommended_lr_scale below 0.70!
+            append_ledger_entry(
+                {
+                    "round_id": 2,
+                    "mode": "full",
+                    "decision": "ROLLED_BACK",
+                    "verdict_details": {
+                        "hard_guardrails_passed": True,
+                        "zero_regression_passed": True,
+                        "strict_improvement_passed": False,
+                    },
+                    "decision_reasons": ["canary variance only"],
+                },
+                root,
+            )
             rows = read_ledger(root)
-            self.assertEqual(len(rows), 2)
+            self.assertEqual(len(rows), 3)
             pit = summarize_past_pitfalls(root)
-            self.assertEqual(pit["rollbacks"], 1)
-            self.assertLess(pit["recommended_lr_scale"], 1.0)
+            self.assertEqual(pit["rollbacks"], 2)
+            self.assertEqual(pit["backbone_instability_rollbacks"], 1)
+            self.assertAlmostEqual(pit["recommended_lr_scale"], 0.7, places=4)
+
+
+class TestBalancedCanaryAndPostBcHold(unittest.TestCase):
+    @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
+    def test_30_episode_balanced_canary_allocation_and_fallback_capacity(self) -> None:
+        counts = allocate_family_counts(30, balanced=True)
+        self.assertEqual(sum(counts.values()), 30)
+        self.assertEqual(len(counts), 6)
+        for fam in SCENARIO_FAMILIES:
+            self.assertEqual(counts[fam], 5, f"Expected exact 5 canary episodes for {fam}, got {counts[fam]}")
+            self.assertGreaterEqual(
+                len(FALLBACK_SCENARIO_BANK[fam]),
+                5,
+                f"Fallback bank for {fam} must hold >= 5 zero-leakage items for 30-ep canary",
+            )
+
+    @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
+    def test_post_bc_hold_suppresses_mid_narrative_early_onset_and_keeps_turn_end_upgrade(self) -> None:
+        # Construct a synthetic 30-chunk long narrative:
+        #   - Chunks 0..9: clause 1 speech
+        #   - Chunks 10..12: 3-chunk breath pause (BC fires at 10; p_spk spikes to 0.93 at 11..12 -> MUST NOT fire!)
+        #   - Chunks 13..19: clause 2 speech (resumes -> clears since_bc)
+        #   - Chunks 20..29: sustained turn-end silence (BC at 20 or sustained silence >= 4 -> MUST fire at >= 20!)
+        L = 30
+        a2 = np.zeros((L, 14), dtype=np.float32)
+        a2[:, 10] = 1.0  # has_had_speech = True
+        # Clause 1 speech (0..9)
+        for k in range(0, 10):
+            a2[k, 8] = 0.0
+            a2[k, 9] = (k + 1) / 25.0
+        # 3-chunk mid-narrative breath pause (10..12): sil_run = 1, 2, 3
+        for idx, k in enumerate((10, 11, 12), start=1):
+            a2[k, 8] = idx / 10.0
+            a2[k, 9] = 0.0
+        # Clause 2 speech resumes (13..19)
+        for idx, k in enumerate(range(13, 20), start=1):
+            a2[k, 8] = 0.0
+            a2[k, 9] = idx / 25.0
+        # Sustained turn-end silence (20..29): sil_run = 1..10
+        for idx, k in enumerate(range(20, 30), start=1):
+            a2[k, 8] = idx / 10.0
+            a2[k, 9] = 0.0
+
+        p_bc = np.zeros(L, dtype=np.float32)
+        p_spk = np.zeros(L, dtype=np.float32)
+        # Mid-narrative pause: BC fires at chunk 10 with p_spk=0.50, then p_spk spikes to 0.93 at 11..12
+        p_bc[10] = 0.70
+        p_spk[10] = 0.50
+        p_spk[11] = 0.72
+        p_spk[12] = 0.93
+        p_spk[13] = 0.90  # pause exit while user resumes
+        # Turn end: BC fires at chunk 20 (cooldown expired? set bc_cooldown=8), sustained silence upgrades cleanly
+        p_bc[20] = 0.65
+        p_spk[20:26] = 0.15
+
+        seq = {
+            "episode_id": "unit_long_narrative_post_bc",
+            "family": "backchannel",
+            "seg_idx": 0,
+            "seg_start": 0,
+            "onset_chunk": 21,
+            "bc_spans": [[10, 11]],
+            "side_talk_rel": [],
+            "st_post_rel": [],
+            "is_st_then_onset": False,
+            "a_feat_v2": torch.from_numpy(a2),
+        }
+        m = eval_listen_cached_v2(
+            [(seq, p_bc, p_spk)],
+            tau_speak=0.44,
+            tau_speak_fast=0.85,
+            tau_speak_post_bc=0.05,
+            post_bc_min_silence=4,
+            post_bc_hold=4,
+            tau_bc=0.42,
+            bc_cooldown=8,
+            bc_min_turn=8,
+        )
+        self.assertEqual(m["onset_early_fp"], 0, f"Unexpected mid-narrative early onset: {m}")
+        self.assertEqual(m["onset_hits"], 1, f"Expected clean post-BC turn-end upgrade: {m}")
+        self.assertEqual(m["bc_span_hits"], 1, f"Expected mid-narrative BC hit: {m}")
 
 
 class TestJudgeAndReplayContract(unittest.TestCase):

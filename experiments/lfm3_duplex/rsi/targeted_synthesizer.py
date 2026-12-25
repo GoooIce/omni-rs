@@ -310,14 +310,18 @@ def synthesize_backbone_hard_cases(
     assert_zero_leakage(specs, context="synth_backbone_specs", allow_val_voices=False, extra_forbidden_norms=forbidden)
 
     print(f"[Synth-Backbone] Synthesizing {len(tts_jobs)} cached MiniMax MP3 clips...", flush=True)
-    mp3_map = tts_client.synthesize_batch_mp3(tts_jobs)
+    mp3_map = tts_client.synthesize_batch_mp3(tts_jobs, skip_errors=True)
 
     # Decode user audio (16 kHz + noise) & assistant audio (24 kHz clean) in RAM
     user_wavs: List[Tuple[str, np.ndarray]] = []
     asst_wavs_24k: List[Tuple[str, np.ndarray]] = []
     for sp in specs:
-        u_mp3 = mp3_map[(sp["user_text"], sp["user_voice"], sp["speed"], sp["pitch"])]
-        a_mp3 = mp3_map[(sp["assistant_text"], ASSISTANT_VOICE, 1.0, 0)]
+        u_key = (sp["user_text"], sp["user_voice"], sp["speed"], sp["pitch"])
+        a_key = (sp["assistant_text"], ASSISTANT_VOICE, 1.0, 0)
+        if u_key not in mp3_map or a_key not in mp3_map:
+            continue
+        u_mp3 = mp3_map[u_key]
+        a_mp3 = mp3_map[a_key]
         u16 = trim_silence_f32(decode_audio_to_f32(u_mp3, sample_rate=IN_SR))
         u16 = add_room_noise_f32(u16, sp["noise_db"], np_rng)
         a24 = trim_silence_f32(decode_audio_to_f32(a_mp3, sample_rate=24_000), sr=24_000, pad_ms=80)
@@ -428,6 +432,7 @@ def synthesize_timing_hard_cases(
         seed=seed + 777,
         extra_forbidden_norms=forbidden,
         use_val_voices=False,
+        balanced=True,
     )
 
     # Pre-synthesize all user segments in parallel
@@ -457,12 +462,33 @@ def synthesize_timing_hard_cases(
             jobs.append((sp["murmur_text"], v, spd, pit))
 
     print(f"[Synth-Timing] Synthesizing {len(jobs)} cached audio segments for {len(planned)} timing episodes...", flush=True)
-    tts_client.synthesize_batch_mp3(jobs)
+    timing_mp3_map = tts_client.synthesize_batch_mp3(jobs, skip_errors=True)
 
     episodes: List[Dict[str, Any]] = []
     for idx, sp in enumerate(planned):
-        rng = np.random.default_rng(int(sp["seed"]))
+        v = sp["user_voice"]
+        spd = float(sp.get("speed", 1.0))
+        pit = int(sp.get("pitch", 0))
         fam = sp["family"]
+        req_keys: List[Tuple[str, str, float, int]] = []
+        if fam == "multi_constraint_qa":
+            req_keys.append((sp["user_text"], v, spd, pit))
+        elif fam == "dynamic_barge_in":
+            req_keys.extend([(sp["turn1_text"], v, spd, pit), (sp["fallback_barge_in"], v, spd, pit)])
+        elif fam == "hesitation_false_pause":
+            req_keys.extend([(sp["part1"], v, spd, pit), (sp["part2"], v, spd, pit)])
+        elif fam == "side_talk_readdress":
+            req_keys.append((sp["side_talk"], v, spd, pit))
+            if sp.get("question"):
+                req_keys.append((sp["question"], v, spd, pit))
+        elif fam == "long_narrative_bc":
+            req_keys.extend((cl, v, spd, pit) for cl in sp["clauses"])
+            req_keys.append((sp["final_question"], v, spd, pit))
+        elif fam == "hard_noise_idle" and sp.get("murmur_text"):
+            req_keys.append((sp["murmur_text"], v, spd, pit))
+        if any(k not in timing_mp3_map for k in req_keys):
+            continue
+        rng = np.random.default_rng(int(sp["seed"]))
         ep_id = f"rsi_r{round_id:02d}_t{idx+1:03d}_{fam}"
         voice = sp["user_voice"]
         spd = float(sp.get("speed", 1.0))
@@ -472,6 +498,7 @@ def synthesize_timing_hard_cases(
 
         user_active: List[int] = []
         side_talk_chunks: List[int] = []
+        hesitation_pause_chunks: List[int] = []
         bc_chunks: List[int] = []
         bi_events: List[Dict[str, Any]] = []
         user_transcripts: List[Dict[str, Any]] = []
@@ -495,6 +522,7 @@ def synthesize_timing_hard_cases(
             wav = add_room_noise_f32(wav, ndb, rng)
             n_ch = wav.size // IN_CHUNK_SAMPLES
             user_active = list(range(lead, c1)) + list(range(c2_s, c2_e))
+            hesitation_pause_chunks = list(range(c1, c2_s))
             user_transcripts = [
                 {"span_id": f"{ep_id}_u1", "kind": "user_speech", "start_chunk": lead, "end_chunk": c1, "text": sp["part1"]},
                 {"span_id": f"{ep_id}_u2", "kind": "user_speech", "start_chunk": c2_s, "end_chunk": c2_e, "text": sp["part2"]},
@@ -674,6 +702,7 @@ def synthesize_timing_hard_cases(
                 "user_active_chunks": sorted(set(user_active)),
                 "user_transcripts": user_transcripts,
                 "side_talk_chunks": sorted(set(side_talk_chunks)),
+                "hesitation_pause_chunks": sorted(set(hesitation_pause_chunks)),
                 "backchannel_chunk_indices": sorted(bc_set),
                 "multi_events": {"barge_ins": bi_events, "delegations": [], "partials": [], "finals": []},
                 "barge_in_onset_chunk": bi_events[0]["onset_chunk"] if bi_events else None,

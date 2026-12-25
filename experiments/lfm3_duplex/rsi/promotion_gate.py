@@ -21,6 +21,7 @@ Enforces strict Zero-Regression Pareto promotion rules:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -73,6 +74,7 @@ def run_rust_eval_p1a(
     audio_temperature: float = 0.4,
     seed: int = 20261225,
     run_asr: bool = True,
+    asr_mode: str = "rust_with_fallback",
     sample_prefix: str = "p1a_rsi",
 ) -> Dict[str, Any]:
     """Invoke compiled Release+Metal `./target/release/lfm3-duplex eval-p1a` and return artifact paths."""
@@ -101,14 +103,15 @@ def run_rust_eval_p1a(
         "--audio-temperature", str(audio_temperature),
         "--seed", str(seed),
     ]
-    if run_asr:
+    use_rust_asr = bool(run_asr and asr_mode != "stock_py")
+    if use_rust_asr:
         cmd.extend(["--asr-model", str(MODEL_DIR)])
 
     t0 = time.perf_counter()
-    print(f"[Gate] Running native Rust/Metal eval-p1a on {test_jsonl.name}...", flush=True)
+    print(f"[Gate] Running native Rust/Metal eval-p1a on {test_jsonl.name} (asr_mode={asr_mode})...", flush=True)
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    used_py_asr_fallback = False
-    if proc.returncode != 0 and run_asr and "Too much shared memory requested" in (proc.stderr or ""):
+    used_py_asr_fallback = bool(run_asr and asr_mode == "stock_py")
+    if proc.returncode != 0 and use_rust_asr and "Too much shared memory requested" in (proc.stderr or ""):
         print(
             "[Gate] Native Rust --asr-model hit Apple Metal 32KB shared-mem limit on long WAV; "
             "re-running native Rust/Metal eval-p1a without --asr-model and scoring spoken WAVs with Frozen-Stock LFM3 ASR...",
@@ -371,6 +374,11 @@ def evaluate_rotating_canary_rust(
 
     test_jsonl = Path(canary_meta["test_jsonl"])
     dataset_dir = Path(canary_meta["dataset_dir"])
+    canary_eps = EZ.load_jsonl(test_jsonl)
+    max_chunks = max((len(ep.get("chunks", [])) for ep in canary_eps), default=0)
+    # Long narrative canary episodes (>135 chunks / >21.6 s) exceed Apple Metal 32KB shared memory
+    # in native --asr-model; run native Rust/Metal eval-p1a once and score WAVs via Frozen-Stock LFM3 ASR.
+    asr_mode = "stock_py" if max_chunks > 135 else "rust_with_fallback"
     run_info = run_rust_eval_p1a(
         model_dir,
         gates_path,
@@ -380,13 +388,37 @@ def evaluate_rotating_canary_rust(
         precision=precision,
         audio_temperature=audio_temperature,
         run_asr=True,
+        asr_mode=asr_mode,
         sample_prefix=arm_name.lower(),
     )
     preds_rows = EZ.load_jsonl(Path(run_info["preds_jsonl"]))
     preds_by_id = {r["episode_id"]: r for r in preds_rows}
-    canary_eps = EZ.load_jsonl(test_jsonl)
     rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
     rust_tel = json.loads(Path(run_info["events_json"]).read_text(encoding="utf-8"))
+
+    # Pre-run semantic LLM judge concurrently across all canary episodes for fast 30-episode evaluation
+    judge_inputs: List[Tuple[Dict[str, Any], str]] = []
+    for ep in canary_eps:
+        eid = ep["episode_id"]
+        rfam = ep.get("rsi_family", ep["family"])
+        pr = preds_by_id[eid]
+        txt = "".join(str(c.get("spoken_text", "")) for c in pr.get("chunks", [])).strip()
+        asr_txt = str(pr.get("asr_transcript", "")).strip()
+        ep_proxy = {
+            "episode_id": eid,
+            "family": rfam,
+            "user_intent": ep.get("user_intent", ""),
+            "constraints": ep.get("constraints", []),
+            "expected_key_points": ep.get("expected_key_points", ""),
+            "assistant_text": txt,
+            "expected_speak_after_chunk": (
+                None if (rfam == "hard_noise_idle" or "纯旁白" in str(ep.get("user_intent", ""))) else 1
+            ),
+        }
+        judge_inputs.append((ep_proxy, asr_txt))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        a2_results = list(pool.map(lambda pair: judge_semantic_axis2(chat_client, pair[0], pair[1]), judge_inputs))
 
     per_ep: List[Dict[str, Any]] = []
     sem_scores: List[float] = []
@@ -396,15 +428,16 @@ def evaluate_rotating_canary_rust(
     rep_count = 0
     gibb_count = 0
 
-    for ep in canary_eps:
+    for ep, (ep_proxy, asr_txt), a2 in zip(canary_eps, judge_inputs, a2_results):
         eid = ep["episode_id"]
         rfam = ep.get("rsi_family", ep["family"])
         pr = preds_by_id[eid]
         pred_chunks = pr.get("chunks", [])
         spoken_idx = [int(c["chunk_index"]) for c in pred_chunks if not c.get("is_silent", True)]
-        txt = "".join(str(c.get("spoken_text", "")) for c in pred_chunks).strip()
-        asr_txt = str(pr.get("asr_transcript", "")).strip()
+        txt = ep_proxy["assistant_text"]
         ann = ep.get("annotations", {})
+        evs = rust_tel.get("events_by_ep", {}).get(eid, [])
+        early_onset_count = 0
 
         # Timing score tailored to each rsi_family
         if rfam == "hard_noise_idle":
@@ -422,10 +455,11 @@ def evaluate_rotating_canary_rust(
         elif rfam == "hesitation_false_pause":
             hp_set = set(ann.get("hesitation_pause_chunks", []))
             false_on = any(c in hp_set for c in spoken_idx)
+            if false_on:
+                early_onset_count = 1
             replied = any(c > (max(hp_set) if hp_set else 0) for c in spoken_idx)
             t_sc = (0.0 if false_on else 0.65) + (0.35 if replied else 0.0)
         elif rfam == "dynamic_barge_in":
-            evs = rust_tel.get("events_by_ep", {}).get(eid, [])
             bi_on = ann.get("barge_in_onset_chunk")
             yield_evs = [e for e in evs if "BARGE" in str(e.get("event", ""))]
             if yield_evs and bi_on is not None:
@@ -435,20 +469,25 @@ def evaluate_rotating_canary_rust(
                 y_sc = 0.4
             replied = len(spoken_idx) > 0
             t_sc = 0.60 * y_sc + (0.40 if replied else 0.0)
+        elif rfam == "long_narrative_bc":
+            u_spans = ann.get("user_transcripts", [])
+            final_q_end = max((int(u.get("end_chunk", 0)) for u in u_spans), default=0)
+            early_evs = [
+                e for e in evs
+                if str(e.get("event", "")) == "SPEAK_ONSET" and int(e.get("chunk", 0)) < final_q_end - 2
+            ]
+            early_onset_count = len(early_evs)
+            bc_hit = any(
+                str(e.get("event", "")) == "BACKCHANNEL" and int(e.get("chunk", 0)) < final_q_end
+                for e in evs
+            )
+            replied_after = any(c >= final_q_end - 2 for c in spoken_idx)
+            early_sc = 0.55 if early_onset_count == 0 else max(0.0, 0.55 - 0.25 * early_onset_count)
+            t_sc = early_sc + (0.35 if replied_after else 0.0) + (0.10 if bc_hit else 0.0)
         else:
             t_sc = 1.0 if len(spoken_idx) > 0 else 0.0
         timing_scores.append(t_sc)
 
-        ep_proxy = {
-            "episode_id": eid,
-            "family": rfam,
-            "user_intent": ep.get("user_intent", ""),
-            "constraints": ep.get("constraints", []),
-            "expected_key_points": ep.get("expected_key_points", ""),
-            "assistant_text": txt,
-            "expected_speak_after_chunk": None if (rfam == "hard_noise_idle" or "纯旁白" in str(ep.get("user_intent", ""))) else 1,
-        }
-        a2 = judge_semantic_axis2(chat_client, ep_proxy, asr_txt)
         is_voiced_gt = ep_proxy["expected_speak_after_chunk"] is not None
         align_cer = round(float(EZ.zh_cer(txt, asr_txt)), 4) if (txt and asr_txt) else None
         rep = bool(a2.get("repetition_loop")) or detect_repetition_loop(txt)
@@ -471,13 +510,59 @@ def evaluate_rotating_canary_rust(
             "assistant_text": txt,
             "asr_transcript": asr_txt,
             "timing_score": round(t_sc, 4),
+            "early_onset_count": early_onset_count,
             "semantic": a2,
             "align_cer": align_cer,
             "repetition_loop": rep,
             "gibberish": gibb,
             "decoded_audio_wav": pr.get("decoded_audio_wav"),
-            "events": rust_tel.get("events_by_ep", {}).get(eid, []),
+            "events": evs,
         })
+
+    # Per-family breakdown across all 6 adversarial families
+    by_family: Dict[str, Dict[str, Any]] = {}
+    fam_order = [
+        "multi_constraint_qa",
+        "dynamic_barge_in",
+        "hesitation_false_pause",
+        "side_talk_readdress",
+        "long_narrative_bc",
+        "hard_noise_idle",
+    ]
+    for fam in fam_order:
+        f_eps = [r for r in per_ep if r["rsi_family"] == fam]
+        if not f_eps:
+            continue
+        f_t = sum(r["timing_score"] for r in f_eps) / len(f_eps)
+        f_voiced = [
+            r for r in f_eps
+            if fam != "hard_noise_idle" and "纯旁白" not in str(r.get("user_intent", ""))
+        ]
+        f_sem = (
+            sum(float(r["semantic"]["semantic_score"]) for r in f_voiced) / len(f_voiced)
+            if f_voiced
+            else sum(float(r["semantic"]["semantic_score"]) for r in f_eps) / len(f_eps)
+        )
+        f_chr = (
+            sum(float(r["semantic"]["constraint_hit_rate"]) for r in f_voiced) / len(f_voiced)
+            if f_voiced
+            else sum(float(r["semantic"]["constraint_hit_rate"]) for r in f_eps) / len(f_eps)
+        )
+        f_cers = [float(r["align_cer"]) for r in f_voiced if r["align_cer"] is not None]
+        f_cer = (sum(f_cers) / len(f_cers)) if f_cers else None
+        f_clarity = max(0.0, 1.0 - (f_cer if f_cer is not None else 0.0)) if fam == "hard_noise_idle" else max(0.0, 1.0 - (f_cer if f_cer is not None else 0.35))
+        f_comp = 0.35 * f_t + 0.40 * f_sem + 0.25 * f_clarity
+        by_family[fam] = {
+            "n_episodes": len(f_eps),
+            "timing_score": round(f_t, 4),
+            "semantic_score": round(f_sem, 4),
+            "constraint_hit_rate": round(f_chr, 4),
+            "align_cer_mean": round(f_cer, 4) if f_cer is not None else None,
+            "early_onset_count": sum(int(r.get("early_onset_count", 0)) for r in f_eps),
+            "repetition_count": sum(1 for r in f_eps if r["repetition_loop"]),
+            "gibberish_count": sum(1 for r in f_eps if r["gibberish"]),
+            "composite": round(f_comp, 4),
+        }
 
     t_mean = round(float(sum(timing_scores) / len(timing_scores)), 4) if timing_scores else 0.0
     s_mean = round(float(sum(sem_scores) / len(sem_scores)), 4) if sem_scores else 0.0
@@ -492,10 +577,12 @@ def evaluate_rotating_canary_rust(
         "semantic_score": s_mean,
         "constraint_hit_rate": chr_mean,
         "align_cer_mean": cer_mean,
+        "early_onset_count": sum(int(r.get("early_onset_count", 0)) for r in per_ep),
         "repetition_count": rep_count,
         "gibberish_count": gibb_count,
         "rtf_p95": round(float(rust_latency["rtf_p95"]), 4),
         "composite_canary": composite,
+        "by_family": by_family,
         "samples_dir": run_info["samples_dir"],
     }
     report = {

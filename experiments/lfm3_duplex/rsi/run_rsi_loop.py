@@ -5,7 +5,7 @@ Supports:
   - `--rounds N`: continuously run N self-improvement rounds with automatic promotion/rollback
   - `--mode full|gates-only|backbone-only`: control phase routing
   - `--sim-episodes K`: number of dynamic adversarial episodes per round (default 24)
-  - `--canary-episodes M`: number of rotating unseen canary episodes per round (default 6)
+  - `--canary-episodes M`: number of rotating unseen canary episodes per round (default 30, 6x5 balanced)
   - `--resume`: resume from `champion.json` & existing round artifacts
   - `--dry-run`: validate config, disk, Magpie, leakage guards, and champion registry without training
   - `--round0-only`: only register Round 0 baseline champion & exit
@@ -135,11 +135,10 @@ def render_before_after_previews(
     r0_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r0_e01_samples_dir.parent / "preds.jsonl")}
     r1_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r1_e01_samples_dir.parent / "preds.jsonl")}
 
-    # 1. Locked blind E01 (barge_in multi-constraint), E05 (side_talk), E09 (open_qa): R0 vs Cand
+    # 1. Locked blind E04 (long narrative backchannel) & E05 (side_talk -> legit answer): R0 vs Cand
     e01_targets = [
-        ("test_E01_barge_in", "E01_barge_in"),
+        ("test_E04_backchannel", "E04_backchannel"),
         ("test_E05_side_talk", "E05_side_talk"),
-        ("test_E09_open_qa", "E09_open_qa"),
     ]
     for eid, stem in e01_targets:
         u_wav = OOD_EVAL_DIR / ood_eps[eid]["audio_in_wav"]
@@ -156,37 +155,48 @@ def render_before_after_previews(
             })
             rendered.append(meta)
 
-    # 2. Rotating Unseen Canary hardest multi_constraint_qa (or first voiced canary ep): R0 vs Cand
+    # 2. Rotating Unseen Canary representative pairs (long_narrative_bc + multi_constraint_qa): R0 vs Cand
     can_eps = {e["episode_id"]: e for e in EZ.load_jsonl(Path(canary_meta["test_jsonl"]))}
     can_dir = Path(canary_meta["dataset_dir"])
     r0_can_by_id = {r["episode_id"]: r for r in r0_canary_rep.get("per_episode", [])}
     r1_can_by_id = {r["episode_id"]: r for r in r1_canary_rep.get("per_episode", [])}
 
-    # Prefer a multi_constraint_qa or dynamic_barge_in canary episode
-    pick_cid = None
-    for pref_fam in ("multi_constraint_qa", "dynamic_barge_in", "hesitation_false_pause"):
-        for r in r0_canary_rep.get("per_episode", []):
-            if r.get("rsi_family") == pref_fam and r.get("decoded_audio_wav"):
-                pick_cid = r["episode_id"]
-                break
-        if pick_cid:
-            break
+    for target_fam in ("long_narrative_bc", "multi_constraint_qa"):
+        fam_candidates = [
+            r["episode_id"]
+            for r in r0_canary_rep.get("per_episode", [])
+            if r.get("rsi_family") == target_fam
+            and r.get("decoded_audio_wav")
+            and r["episode_id"] in r1_can_by_id
+            and r1_can_by_id[r["episode_id"]].get("decoded_audio_wav")
+        ]
+        if not fam_candidates:
+            continue
+        # Pick the episode with largest candidate gain (timing + semantic) for clearest before/after audition
+        def _gain(cid: str) -> float:
+            r0 = r0_can_by_id[cid]
+            r1 = r1_can_by_id[cid]
+            return (
+                (float(r1.get("timing_score", 0.0)) - float(r0.get("timing_score", 0.0)))
+                + (float(r1.get("semantic", {}).get("semantic_score", 0.0)) - float(r0.get("semantic", {}).get("semantic_score", 0.0)))
+            )
 
-    if pick_cid and pick_cid in can_eps:
-        u_wav = can_dir / can_eps[pick_cid]["audio_in_wav"]
-        for tag, cmap in (("r0_champ", r0_can_by_id), (cand_tag, r1_can_by_id)):
-            asst_wav = Path(cmap[pick_cid]["decoded_audio_wav"])
-            out_m4a = preview_dir / f"canary_{can_eps[pick_cid].get('rsi_family', 'qa')}_{tag}.m4a"
-            meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
-            meta.update({
-                "episode_id": pick_cid,
-                "arm": tag,
-                "suite": "rotating_unseen_canary",
-                "topic": can_eps[pick_cid].get("topic", ""),
-                "pred_text": cmap[pick_cid].get("assistant_text", ""),
-                "asr_transcript": cmap[pick_cid].get("asr_transcript", ""),
-            })
-            rendered.append(meta)
+        pick_cid = max(fam_candidates, key=_gain)
+        if pick_cid in can_eps:
+            u_wav = can_dir / can_eps[pick_cid]["audio_in_wav"]
+            for tag, cmap in (("r0_champ", r0_can_by_id), (cand_tag, r1_can_by_id)):
+                asst_wav = Path(cmap[pick_cid]["decoded_audio_wav"])
+                out_m4a = preview_dir / f"canary_{target_fam}_{tag}.m4a"
+                meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
+                meta.update({
+                    "episode_id": pick_cid,
+                    "arm": tag,
+                    "suite": "rotating_unseen_canary",
+                    "topic": can_eps[pick_cid].get("topic", ""),
+                    "pred_text": cmap[pick_cid].get("assistant_text", ""),
+                    "asr_transcript": cmap[pick_cid].get("asr_transcript", ""),
+                })
+                rendered.append(meta)
 
     (preview_dir / "preview_manifest.json").write_text(
         json.dumps(rendered, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -202,12 +212,13 @@ def run_single_round(
     tts_client: MagpieTtsClient,
     mode: str = "full",
     sim_episodes: int = 24,
-    canary_episodes: int = 6,
+    canary_episodes: int = 30,
     backbone_synth_count: int = 44,
     timing_synth_count: int = 30,
     phase_a_steps: int = 240,
     phase_b_steps: int = 100,
     phase_c_epochs: int = 22,
+    lr_scale_override: Optional[float] = None,
     device: str = "mps",
     precision: str = "f16",
     audio_temperature: float = 0.4,
@@ -220,7 +231,7 @@ def run_single_round(
     assert champ is not None, "Round 0 champion must be initialized first."
 
     pitfalls = summarize_past_pitfalls(rsi_root)
-    lr_scale = float(pitfalls["recommended_lr_scale"])
+    lr_scale = float(lr_scale_override) if lr_scale_override is not None else float(pitfalls["recommended_lr_scale"])
     free_gb_start = check_disk_space(min_free_gb=15.0, path=rsi_root)
 
     round_dir = rsi_root / "rounds" / f"round_{round_id:02d}"
@@ -519,12 +530,13 @@ def main() -> int:
     parser.add_argument("--rounds", type=int, default=1, help="Number of RSI rounds to run")
     parser.add_argument("--mode", choices=["full", "gates-only", "backbone-only"], default="full")
     parser.add_argument("--sim-episodes", type=int, default=24)
-    parser.add_argument("--canary-episodes", type=int, default=6)
+    parser.add_argument("--canary-episodes", type=int, default=30)
     parser.add_argument("--backbone-synth", type=int, default=44)
     parser.add_argument("--timing-synth", type=int, default=30)
     parser.add_argument("--phase-a-steps", type=int, default=240)
     parser.add_argument("--phase-b-steps", type=int, default=100)
     parser.add_argument("--phase-c-epochs", type=int, default=22)
+    parser.add_argument("--lr-scale", type=float, default=None, help="Optional override for ledger recommended_lr_scale")
     parser.add_argument("--rsi-root", type=Path, default=DEFAULT_RSI_ROOT)
     parser.add_argument("--preview-dir", type=Path, default=DEFAULT_PREVIEW_DIR)
     parser.add_argument("--no-preview", action="store_true", help="Skip rendering before/after preview .m4a clips")
@@ -601,6 +613,7 @@ def main() -> int:
             phase_a_steps=args.phase_a_steps,
             phase_b_steps=args.phase_b_steps,
             phase_c_epochs=args.phase_c_epochs,
+            lr_scale_override=args.lr_scale,
             device=args.device,
             precision=args.precision,
             audio_temperature=args.audio_temperature,

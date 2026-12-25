@@ -338,6 +338,8 @@ class MagpieTtsClient:
                 return out_path
             except (HTTPError, URLError, TimeoutError, RuntimeError, OSError) as e:
                 last_err = e
+                if isinstance(e, HTTPError) and e.code in (400, 403, 451):
+                    break
                 time.sleep(min(8.0, 0.7 * (2 ** attempt)))
 
         with _LOCK:
@@ -359,6 +361,8 @@ class MagpieTtsClient:
     def synthesize_batch_mp3(
         self,
         jobs: Sequence[Tuple[str, str, float, int]],
+        *,
+        skip_errors: bool = False,
     ) -> Dict[Tuple[str, str, float, int], Path]:
         """Parallel cached MP3 synthesis with bounded concurrency."""
         unique = list(dict.fromkeys(jobs))
@@ -370,7 +374,12 @@ class MagpieTtsClient:
             }
             for fut in as_completed(fut_map):
                 key = fut_map[fut]
-                results[key] = fut.result()
+                try:
+                    results[key] = fut.result()
+                except Exception as e:
+                    if not skip_errors:
+                        raise
+                    print(f"[MagpieTTS] Skipping failed clip {key[1]}:{key[0][:24]!r}: {e}", flush=True)
         return results
 
 

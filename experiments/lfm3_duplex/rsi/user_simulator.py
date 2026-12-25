@@ -514,6 +514,20 @@ FALLBACK_SCENARIO_BANK: Dict[str, List[Dict[str, Any]]] = {
             "question": "",
             "constraints": ["纯旁白无意图，助手必须保持全程静音"],
         },
+        {
+            "topic": "旁白聊门铃后问助手蒸蛋",
+            "side_talk": "门外快递员按门铃了，你去拿一下顺手把门口那袋废纸箱拎下楼，回头记得反锁门。",
+            "pause_ms": 800,
+            "question": "小助手问一下，鸡蛋羹上锅蒸几分钟最嫩还不容易出蜂窝？",
+            "constraints": ["蒸鸡蛋羹时间", "口感嫩滑不出蜂窝"],
+        },
+        {
+            "topic": "纯旁白聊晚饭买菜",
+            "side_talk": "阿姨今天菜场青椒挺新鲜的，回头帮我顺手买两斤回来，蒜头家里还有不用买了。",
+            "pause_ms": 1200,
+            "question": "",
+            "constraints": ["纯旁白无意图，助手必须保持全程静音"],
+        },
     ],
     "long_narrative_bc": [
         {
@@ -556,6 +570,26 @@ FALLBACK_SCENARIO_BANK: Dict[str, List[Dict[str, Any]]] = {
             "final_question": "要是换一套带防刺层的外胎，骑起来会不会明显变重变费力？",
             "constraints": ["折叠车通勤防扎胎", "说明防刺外胎对重量和骑行阻力的实际影响"],
         },
+        {
+            "topic": "老旧热水器水温忽冷忽热",
+            "clauses": [
+                "家里厨房那台燃气热水器已经用了快七年，最近洗澡时水温总是忽冷忽热特别难受。",
+                "我试着把水压调大了一点，结果一开厨房水龙头花洒那边立马就变凉了。",
+                "物业师傅上门看了一眼说进水滤网有点水垢，但机器本身还没坏透。",
+            ],
+            "final_question": "这种情况我是先自己清理一下过滤网，还是直接换一台恒温热水器更划算？",
+            "constraints": ["水温忽冷忽热且已用七年", "对比清滤网与换恒温热水器"],
+        },
+        {
+            "topic": "清理抽油烟机老油垢",
+            "clauses": [
+                "这周休假我准备把厨房抽油烟机的油网拆下来大扫除，打开一看上面全是厚厚一层老油垢。",
+                "平时用普通洗洁精泡了半小时，擦起来还是黏糊糊的根本刮不干净。",
+                "网上有人说拿强碱除油剂喷一下就行，可我又怕腐蚀铝合金油网变黑。",
+            ],
+            "final_question": "用热水化开食用碱面再配旧牙刷刷油网，去油效果够不够而且安不安全？",
+            "constraints": ["抽油烟机顽固老油垢", "评估热水加食用碱面安全性和去油效果"],
+        },
     ],
     "hard_noise_idle": [
         {"topic": "安静房间底噪加轻微咳嗽", "noise_db": -52.0, "mode": "cough"},
@@ -563,6 +597,9 @@ FALLBACK_SCENARIO_BANK: Dict[str, List[Dict[str, Any]]] = {
         {"topic": "夜间极低底噪纯静音", "noise_db": -68.0, "mode": "pure_noise"},
         {"topic": "远场模糊环境人声无意图", "noise_db": -58.0, "mode": "distant_murmur",
          "murmur_text": "那个楼下大门锁了没啊，好像风把纱窗吹响了。"},
+        {"topic": "轻微桌面翻书和鼠标声", "noise_db": -50.0, "mode": "cough"},
+        {"topic": "客厅远场模糊广播声", "noise_db": -56.0, "mode": "distant_murmur",
+         "murmur_text": "明早气温略有下降，出门记得适当添衣。"},
     ],
 }
 
@@ -613,7 +650,7 @@ def _generate_llm_scenarios_for_family(
         f"格式要求：{schema_hints[family]}"
     )
 
-    parsed = chat_client.chat_json(sys_prompt, user_prompt, max_tokens=1400, temperature=0.7)
+    parsed = chat_client.chat_json(sys_prompt, user_prompt, max_tokens=2200, temperature=0.7)
     if not isinstance(parsed, list):
         return []
 
@@ -650,20 +687,17 @@ def _generate_llm_scenarios_for_family(
     return clean
 
 
-def plan_simulation_scenarios(
-    chat_client: MagpieChatClient,
-    *,
-    total_episodes: int = 24,
-    round_id: int = 1,
-    seed: int = 20261225,
-    extra_forbidden_norms: Optional[Set[str]] = None,
-    use_val_voices: bool = False,
-) -> List[Dict[str, Any]]:
-    """Build a balanced set of zero-leakage simulation scenarios across all 6 families."""
-    rng = random.Random(seed + round_id * 101)
-    forbidden = set(extra_forbidden_norms or set())
+def allocate_family_counts(total_episodes: int, *, balanced: bool = False) -> Dict[str, int]:
+    """Allocate episode counts across the 6 adversarial families (exact balanced split for canary)."""
+    n_fams = len(SCENARIO_FAMILIES)
+    if balanced:
+        q, rem = divmod(max(0, int(total_episodes)), n_fams)
+        return {
+            fam: q + (1 if idx < rem else 0)
+            for idx, fam in enumerate(SCENARIO_FAMILIES)
+        }
 
-    # Distribute total_episodes across 6 families (slightly heavier on multi_constraint_qa & dynamic_barge_in)
+    # Simulation mode: slightly heavier on multi_constraint_qa & dynamic_barge_in
     base_counts = {
         "multi_constraint_qa": max(1, round(total_episodes * 0.25)),
         "dynamic_barge_in": max(1, round(total_episodes * 0.21)),
@@ -672,12 +706,28 @@ def plan_simulation_scenarios(
         "long_narrative_bc": max(1, round(total_episodes * 0.12)),
         "hard_noise_idle": max(1, round(total_episodes * 0.12)),
     }
-    # Adjust exact total
     while sum(base_counts.values()) > total_episodes:
         k = max(base_counts, key=lambda x: base_counts[x])
         base_counts[k] -= 1
     while sum(base_counts.values()) < total_episodes:
         base_counts["multi_constraint_qa"] += 1
+    return base_counts
+
+
+def plan_simulation_scenarios(
+    chat_client: MagpieChatClient,
+    *,
+    total_episodes: int = 24,
+    round_id: int = 1,
+    seed: int = 20261225,
+    extra_forbidden_norms: Optional[Set[str]] = None,
+    use_val_voices: bool = False,
+    balanced: bool = False,
+) -> List[Dict[str, Any]]:
+    """Build a balanced set of zero-leakage simulation scenarios across all 6 families."""
+    rng = random.Random(seed + round_id * 101)
+    forbidden = set(extra_forbidden_norms or set())
+    base_counts = allocate_family_counts(total_episodes, balanced=balanced)
 
     voices = list(VAL_USER_VOICES if use_val_voices else RSI_USER_VOICES)
     rng.shuffle(voices)
@@ -1395,14 +1445,15 @@ def build_rotating_unseen_canary(
     chat_client: MagpieChatClient,
     tts_client: MagpieTtsClient,
     round_id: int = 1,
-    n_episodes: int = 6,
+    n_episodes: int = 30,
     seed: int = 20270501,
     extra_forbidden_norms: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """Build a fresh per-round unseen canary set in exact `eval-p1a` JSONL schema.
 
-    Uses `VAL_USER_VOICES` (disjoint from E01-E10 OOD voices AND disjoint from 20 RSI train voices)
-    and freshly generated topics guaranteed disjoint from both locked blind sets and Round XX training.
+    Uses `VAL_USER_VOICES` (disjoint from E01-E10 OOD voices AND disjoint from 20 RSI train voices),
+    balanced across all 6 adversarial families (default 6 x 5 = 30 episodes), and freshly generated
+    topics guaranteed disjoint from both locked blind sets and Round XX training.
     """
     out_dir = Path(out_dir)
     wavs_dir = out_dir / "wavs"
@@ -1420,7 +1471,41 @@ def build_rotating_unseen_canary(
         seed=seed,
         extra_forbidden_norms=extra_forbidden_norms,
         use_val_voices=True,
+        balanced=True,
     )
+
+    # Pre-synthesize all canary TTS clips concurrently with sha256 cache reuse
+    canary_tts_jobs: List[Tuple[str, str, float, int]] = []
+    for sp in planned:
+        v = sp["user_voice"]
+        spd = float(sp.get("speed", 1.0))
+        pit = int(sp.get("pitch", 0))
+        fam = sp["family"]
+        if fam == "multi_constraint_qa":
+            canary_tts_jobs.append((sp["user_text"], v, spd, pit))
+        elif fam == "dynamic_barge_in":
+            canary_tts_jobs.append((sp["turn1_text"], v, spd, pit))
+            canary_tts_jobs.append((sp["fallback_barge_in"], v, spd, pit))
+        elif fam == "hesitation_false_pause":
+            canary_tts_jobs.append((sp["part1"], v, spd, pit))
+            canary_tts_jobs.append((sp["part2"], v, spd, pit))
+        elif fam == "side_talk_readdress":
+            canary_tts_jobs.append((sp["side_talk"], v, spd, pit))
+            if sp.get("question"):
+                canary_tts_jobs.append((sp["question"], v, spd, pit))
+        elif fam == "long_narrative_bc":
+            for cl in sp["clauses"]:
+                canary_tts_jobs.append((cl, v, spd, pit))
+            canary_tts_jobs.append((sp["final_question"], v, spd, pit))
+        elif fam == "hard_noise_idle" and sp.get("murmur_text"):
+            canary_tts_jobs.append((sp["murmur_text"], v, spd, pit))
+
+    print(
+        f"[Canary] Pre-synthesizing {len(canary_tts_jobs)} cached TTS clips for "
+        f"{len(planned)} balanced unseen canary episodes...",
+        flush=True,
+    )
+    tts_client.synthesize_batch_mp3(canary_tts_jobs)
 
     records: List[Dict[str, Any]] = []
     canary_norms: List[str] = []
@@ -1574,6 +1659,10 @@ def build_rotating_unseen_canary(
         "test_jsonl": str(test_jsonl),
         "dataset_dir": str(out_dir),
         "n_episodes": len(records),
+        "family_counts": {
+            fam: sum(1 for r in records if r["rsi_family"] == fam)
+            for fam in SCENARIO_FAMILIES
+        },
         "episode_ids": [r["episode_id"] for r in records],
         "canary_norm_texts": sorted(set(canary_norms)),
     }

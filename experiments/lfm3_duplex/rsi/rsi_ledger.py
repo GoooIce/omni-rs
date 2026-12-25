@@ -497,6 +497,17 @@ def summarize_past_pitfalls(rsi_root: Path = DEFAULT_RSI_ROOT) -> Dict[str, Any]
     rows = read_ledger(rsi_root)
     rollbacks = [r for r in rows if r.get("decision") == "ROLLED_BACK"]
     backbone_rollbacks = [r for r in rollbacks if r.get("mode", "full") != "gates-only"]
+    # Only decay LR further when a backbone rollback actually violated hard guardrails or zero-regression
+    # (not when a candidate passed all locked blind checks and only rolled back on small-sample canary variance).
+    instability_rollbacks = [
+        r
+        for r in backbone_rollbacks
+        if (
+            not isinstance(r.get("verdict_details"), dict)
+            or not r["verdict_details"].get("hard_guardrails_passed", True)
+            or not r["verdict_details"].get("zero_regression_passed", True)
+        )
+    ]
     promotions = [r for r in rows if r.get("decision") == "PROMOTED"]
     recent_reasons: List[str] = []
     for rb in rollbacks[-3:]:
@@ -506,8 +517,9 @@ def summarize_past_pitfalls(rsi_root: Path = DEFAULT_RSI_ROOT) -> Dict[str, Any]
         "promotions": len(promotions),
         "rollbacks": len(rollbacks),
         "backbone_rollbacks": len(backbone_rollbacks),
+        "backbone_instability_rollbacks": len(instability_rollbacks),
         "recent_rollback_reasons": recent_reasons,
-        "recommended_lr_scale": 0.7 ** min(3, len(backbone_rollbacks)) if backbone_rollbacks else 1.0,
+        "recommended_lr_scale": round(0.7 ** min(3, len(instability_rollbacks)), 4) if instability_rollbacks else 1.0,
     }
 
 

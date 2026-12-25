@@ -93,6 +93,7 @@ class P1aGateConfigV2:
     tau_speak_fast: float = 0.85
     tau_speak_post_bc: float = 0.05
     post_bc_min_silence_chunks: int = 4
+    post_bc_hold_chunks: int = 4
     post_bc_window_chunks: int = 8
     speak_confirm_chunks: int = 2
     speak_min_speech_chunks: int = 2
@@ -550,6 +551,15 @@ class P1aDuplexEngineV2(P1aDuplexEngine):
                     if ac_state.speech_run >= 2 or since_bc > int(self.cfg_v2.post_bc_window_chunks) + 2:
                         since_bc = None
 
+                # Post-BC grace hold: prevent premature mid-narrative SPEAK_ONSET during short
+                # 1-3 chunk breath pauses immediately after BACKCHANNEL, while still allowing
+                # sustained-silence (>= post_bc_min_silence_chunks) turn-end upgrade!
+                post_bc_hold = (
+                    since_bc is not None
+                    and 1 <= since_bc <= int(self.cfg_v2.post_bc_hold_chunks)
+                    and ac_state.silence_run < int(self.cfg_v2.post_bc_min_silence_chunks)
+                )
+
                 # Clean post-BC sustained-silence turn-end upgrade (no post-BC lock on SPEAK_ONSET!)
                 post_bc_upgrade = (
                     since_bc is not None
@@ -567,8 +577,10 @@ class P1aDuplexEngineV2(P1aDuplexEngine):
                     else float(self.cfg_v2.tau_speak_low)
                 )
 
-                can_speak = ac_state.has_had_speech and (
-                    ac_state.total_speech_chunks_in_turn >= int(self.cfg_v2.speak_min_speech_chunks)
+                can_speak = (
+                    (not post_bc_hold)
+                    and ac_state.has_had_speech
+                    and (ac_state.total_speech_chunks_in_turn >= int(self.cfg_v2.speak_min_speech_chunks))
                 )
                 if can_speak and p_spk >= float(self.cfg_v2.tau_speak_fast):
                     speak_streak = int(self.cfg_v2.speak_confirm_chunks)
@@ -683,6 +695,7 @@ class P1aDuplexEngineV2(P1aDuplexEngine):
                     bc_clip_cursor += 1
                     bc_cooldown = int(self.cfg_v2.bc_cooldown_chunks)
                     since_bc = 0
+                    speak_streak = 0
                     is_silent = False
                     decision_kind = "backchannel"
                     pred_text = bc_text

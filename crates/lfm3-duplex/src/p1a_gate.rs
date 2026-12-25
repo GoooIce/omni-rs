@@ -53,6 +53,8 @@ pub struct P1aGateConfigV2 {
     pub tau_speak_post_bc: f32,
     #[serde(default = "default_post_bc_min_silence")]
     pub post_bc_min_silence_chunks: usize,
+    #[serde(default = "default_post_bc_hold")]
+    pub post_bc_hold_chunks: usize,
     #[serde(default = "default_post_bc_window")]
     pub post_bc_window_chunks: usize,
     #[serde(default = "default_speak_confirm")]
@@ -142,6 +144,9 @@ fn default_tau_speak_post_bc() -> f32 {
 fn default_post_bc_min_silence() -> usize {
     4
 }
+fn default_post_bc_hold() -> usize {
+    4
+}
 fn default_post_bc_window() -> usize {
     8
 }
@@ -223,6 +228,7 @@ impl Default for P1aGateConfigV2 {
             tau_speak_fast: default_tau_speak_fast(),
             tau_speak_post_bc: default_tau_speak_post_bc(),
             post_bc_min_silence_chunks: default_post_bc_min_silence(),
+            post_bc_hold_chunks: default_post_bc_hold(),
             post_bc_window_chunks: default_post_bc_window(),
             speak_confirm_chunks: default_speak_confirm(),
             speak_min_speech_chunks: default_speak_min_speech(),
@@ -1159,6 +1165,13 @@ impl P1aListenStateMachine {
             }
         }
 
+        let post_bc_hold = matches!(
+            self.since_bc,
+            Some(sb) if sb >= 1
+                && sb <= cfg.post_bc_hold_chunks
+                && ac.silence_run < cfg.post_bc_min_silence_chunks
+        );
+
         let post_bc_upgrade = matches!(
             self.since_bc,
             Some(sb) if (2..=cfg.post_bc_window_chunks).contains(&sb)
@@ -1176,8 +1189,9 @@ impl P1aListenStateMachine {
             cfg.tau_speak_low
         };
 
-        let can_speak =
-            ac.has_had_speech && ac.total_speech_chunks_in_turn >= cfg.speak_min_speech_chunks;
+        let can_speak = !post_bc_hold
+            && ac.has_had_speech
+            && ac.total_speech_chunks_in_turn >= cfg.speak_min_speech_chunks;
         if can_speak && p_spk >= cfg.tau_speak_fast {
             self.speak_streak = cfg.speak_confirm_chunks;
         } else if can_speak && (p_spk >= eff_tau || (self.speak_streak > 0 && p_spk >= eff_low)) {
@@ -1206,6 +1220,7 @@ impl P1aListenStateMachine {
         {
             self.bc_cooldown = cfg.bc_cooldown_chunks;
             self.since_bc = Some(0);
+            self.speak_streak = 0;
             P1aListenAction::Backchannel
         } else {
             P1aListenAction::Silent
@@ -1315,6 +1330,64 @@ mod tests {
         ac.silence_run = 5;
         assert_eq!(
             sm.step(&cfg, &ac, 0.02, 0.06, 0),
+            P1aListenAction::SpeakOnset {
+                post_bc_upgrade: true
+            }
+        );
+    }
+
+    #[test]
+    fn post_bc_hold_prevents_mid_narrative_early_onset() {
+        let cfg = P1aGateConfigV2::default();
+        let mut sm = P1aListenStateMachine::default();
+        let mut ac = CausalAcousticStateV2 {
+            has_had_speech: true,
+            total_speech_chunks_in_turn: 18,
+            turn_chunks: 45,
+            silence_run: 1,
+            speech_run: 0,
+            ..Default::default()
+        };
+
+        // Chunk 45: BC fires even when p_spk >= tau_speak (must clear speak_streak)
+        assert_eq!(
+            sm.step(&cfg, &ac, 0.69, 0.50, 0),
+            P1aListenAction::Backchannel
+        );
+        assert_eq!(sm.speak_streak, 0);
+
+        // Chunks 46..47: 2-3 chunk mid-narrative breath pause with high p_spk (even >= tau_speak_fast!)
+        // Must stay Silent during post-BC hold while silence_run < post_bc_min_silence_chunks (4).
+        ac.silence_run = 2;
+        assert_eq!(sm.step(&cfg, &ac, 0.40, 0.72, 0), P1aListenAction::Silent);
+        ac.silence_run = 3;
+        assert_eq!(sm.step(&cfg, &ac, 0.38, 0.93, 0), P1aListenAction::Silent);
+
+        // Chunks 48..49: user resumes next narrative clause -> silence_run resets to 0, speech_run >= 2 clears since_bc
+        ac.silence_run = 0;
+        ac.speech_run = 1;
+        assert_eq!(sm.step(&cfg, &ac, 0.10, 0.90, 0), P1aListenAction::Silent);
+        ac.speech_run = 2;
+        assert_eq!(sm.step(&cfg, &ac, 0.05, 0.10, 0), P1aListenAction::Silent);
+        assert_eq!(sm.since_bc, None);
+
+        // End of narrative: sustained silence >= 4 after a fresh BC still upgrades cleanly to SpeakOnset
+        sm.bc_cooldown = 0;
+        ac.silence_run = 1;
+        ac.speech_run = 0;
+        assert_eq!(
+            sm.step(&cfg, &ac, 0.62, 0.12, 0),
+            P1aListenAction::Backchannel
+        );
+        ac.silence_run = 2;
+        assert_eq!(sm.step(&cfg, &ac, 0.10, 0.75, 0), P1aListenAction::Silent);
+        ac.silence_run = 3;
+        assert_eq!(sm.step(&cfg, &ac, 0.08, 0.80, 0), P1aListenAction::Silent);
+        ac.silence_run = 4;
+        assert_eq!(sm.step(&cfg, &ac, 0.05, 0.60, 0), P1aListenAction::Silent);
+        ac.silence_run = 5;
+        assert_eq!(
+            sm.step(&cfg, &ac, 0.05, 0.60, 0),
             P1aListenAction::SpeakOnset {
                 post_bc_upgrade: true
             }
