@@ -20,6 +20,13 @@
       "metal": true
     },
     {
+      "path": "crates/lfm3-duplex/Cargo.toml",
+      "cpu_features": "native,cpu",
+      "target": "target",
+      "strict_clippy": true,
+      "metal": true
+    },
+    {
       "path": "crates/lfm3-omni/Cargo.toml",
       "cpu_features": "native,cpu",
       "target": "target",
@@ -119,6 +126,10 @@
         "wgpu": ["wgpu"]
       },
       "crates/hy-mt/Cargo.toml": {
+        "cpu": ["native", "cpu"],
+        "wgpu": ["native", "wgpu"]
+      },
+      "crates/lfm3-duplex/Cargo.toml": {
         "cpu": ["native", "cpu"],
         "wgpu": ["native", "wgpu"]
       },

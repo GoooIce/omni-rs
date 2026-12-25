@@ -4,6 +4,7 @@ members = [
     ".",
     "crates/breeze-tts",
     "crates/hy-mt",
+    "crates/lfm3-duplex",
     "crates/lfm3-omni",
     "crates/omni-api",
     "crates/omni-hub",

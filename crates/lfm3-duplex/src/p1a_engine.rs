@@ -1,0 +1,1497 @@
+//! Stage-3 Native Rust/Metal `P1aContinuous` Full-Duplex Closed-Loop Engine on Frozen `V14c`.
+//!
+//! Implements the exact `P1a` v2 protocol from `experiments/lfm3_duplex/p1a_duplex_gates_v2.py`
+//! with strictly 0 lines modified in `crates/lfm3-omni`:
+//!   - `LISTENING`: continuous 160 ms `<|audio|>` embeddings (`[1, 2, 2048]`) via `AudioEncoder::encode_stream`,
+//!     ZERO control tokens in main KV-cache, `DuplexListenGateV2` + `P1aListenStateMachine`.
+//!   - `BACKCHANNEL`: zero-KV-pollution side-chain short acknowledgement synthesized ONCE at startup
+//!     by frozen `V14c` itself (`"嗯"` / `"对"`).
+//!   - `SPEAKING`: native `V14c` interleaved generation (`6 text / 12 audio`, `audio_temperature=0.4`,
+//!     `audio_repetition_penalty=1.2`, `text_repetition_penalty=1.1`), paced at 2 frames/160 ms chunk,
+//!     with 3-chunk `pending_user_audio` ring buffer and parallel `BargeInGateV2` (post-projector 2048-dim).
+//!   - `YIELD_BARGE_IN`: instant stop (6 ms fade-out), clean assistant turn close, and lossless replay
+//!     of the last `barge_replay_chunks` (2 chunks = 320 ms) of user audio into the next listening turn.
+
+use std::{
+    collections::{HashSet, VecDeque},
+    path::Path,
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+
+use burn::tensor::{Device, Tensor, TensorData};
+use omni_lfm3::{
+    Precision, audio::AudioFeatureStream, chat::Tokenizer, media_io::decode_wav, model::OmniModel,
+    sampling::AudioSampling, text::TextCache,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    engine::{
+        ChunkDecisionKind, ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats,
+        percentile, write_wav_ieee_f32,
+    },
+    error::{DuplexError, Result},
+    p1a_gate::{
+        ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, CausalAcousticStateV2, P1aBargeStateMachine,
+        P1aGateConfigV2, P1aGatesV2, P1aListenAction, P1aListenStateMachine,
+    },
+    protocol::{
+        AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
+        AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS,
+    },
+    runtime::{FrontModelGuard, FrontModelPolicy, validate_front_model_with_policy},
+};
+
+/// System prompt for V14c No-Think Chinese conversational QA.
+pub const P1A_QA_SYSTEM_PROMPT: &str =
+    "你是一个乐于助人的中文语音助手，请用简洁自然的口语化中文直接回答用户的问题。";
+/// System prompt for startup side-chain backchannel synthesis on frozen V14c.
+pub const P1A_TTS_BC_SYSTEM_PROMPT: &str = "请用自然清晰的中文逐字朗读以下内容。";
+
+/// Deterministic SplitMix64 PRNG for MaskGIT codebook reveal ordering & sampling draws.
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+    fn shuffle(&mut self, slice: &mut [usize]) {
+        for i in (1..slice.len()).rev() {
+            let j = (self.next_u64() as usize) % (i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+/// Resolved native LFM3-Omni No-Think template and special token IDs for `P1aContinuous`.
+#[derive(Clone, Debug)]
+pub struct P1aTemplateIds {
+    pub prefill_ids: Vec<u32>,
+    pub speak_open_ids: Vec<u32>,
+    pub reopen_after_im_end_ids: Vec<u32>,
+    pub close_and_reopen_user_ids: Vec<u32>,
+    pub mixed_start_id: u32,
+    pub audio_start_id: u32,
+    pub text_end_id: u32,
+    pub im_end_id: u32,
+    pub eos_token_ids: HashSet<u32>,
+    pub placeholder_ids: HashSet<u32>,
+    pub audio_eos_code: u32,
+    pub num_codebooks: usize,
+    pub maskgit_schedule: Vec<usize>,
+    pub interleaved_n_text: usize,
+    pub interleaved_n_audio: usize,
+}
+
+fn single_tok(tokenizer: &Tokenizer, s: &str) -> Result<u32> {
+    let ids = tokenizer.encode(s)?;
+    if ids.len() != 1 {
+        return Err(DuplexError::Protocol(format!(
+            "token {s:?} encoded to {} ids ({ids:?}), expected 1",
+            ids.len()
+        )));
+    }
+    Ok(ids[0])
+}
+
+fn req_u32(cfg: &Value, key: &str) -> Result<u32> {
+    cfg.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| DuplexError::Protocol(format!("config.json missing integer '{key}'")))
+}
+
+impl P1aTemplateIds {
+    pub fn resolve(tokenizer: &Tokenizer, config_json: &Value, sys_prompt: &str) -> Result<Self> {
+        let bos_id = single_tok(tokenizer, "<|startoftext|>")?;
+        let im_start_id = single_tok(tokenizer, "<|im_start|>")?;
+        let im_end_id = single_tok(tokenizer, "<|im_end|>")?;
+        let vision_start_id = single_tok(tokenizer, "<|vision_start|>")?;
+        let vision_end_id = single_tok(tokenizer, "<|vision_end|>")?;
+        let think_start_id = single_tok(tokenizer, "<think>")?;
+        let think_end_id = single_tok(tokenizer, "</think>")?;
+        let nl_ids = tokenizer.encode("\n")?;
+
+        let mut prefill_ids = vec![bos_id, im_start_id];
+        prefill_ids.extend(tokenizer.encode(&format!("system\n{sys_prompt}"))?);
+        prefill_ids.push(im_end_id);
+        prefill_ids.extend(&nl_ids);
+        prefill_ids.push(im_start_id);
+        prefill_ids.extend(tokenizer.encode("user\n")?);
+        prefill_ids.push(vision_start_id);
+
+        let mut speak_open_ids = vec![vision_end_id, im_end_id];
+        speak_open_ids.extend(&nl_ids);
+        speak_open_ids.push(im_start_id);
+        speak_open_ids.extend(tokenizer.encode("assistant\n")?);
+        speak_open_ids.push(think_start_id);
+        speak_open_ids.push(think_end_id);
+
+        let mut reopen_after_im_end_ids = Vec::new();
+        reopen_after_im_end_ids.extend(&nl_ids);
+        reopen_after_im_end_ids.push(im_start_id);
+        reopen_after_im_end_ids.extend(tokenizer.encode("user\n")?);
+        reopen_after_im_end_ids.push(vision_start_id);
+
+        let mut close_and_reopen_user_ids = vec![im_end_id];
+        close_and_reopen_user_ids.extend(&reopen_after_im_end_ids);
+
+        let mixed_start_id = req_u32(config_json, "mixed_start_token_id")?;
+        let audio_start_id = req_u32(config_json, "audio_start_token_id")?;
+        let text_end_id = req_u32(config_json, "text_end_token_id")?;
+        let audio_eos_code = req_u32(config_json, "audio_eos_code")?;
+        let num_codebooks = req_u32(config_json, "num_codebooks")? as usize;
+        let interleaved_n_text = config_json
+            .get("interleaved_n_text")
+            .and_then(Value::as_u64)
+            .unwrap_or(6) as usize;
+        let interleaved_n_audio = config_json
+            .get("interleaved_n_audio")
+            .and_then(Value::as_u64)
+            .unwrap_or(12) as usize;
+
+        let maskgit_schedule: Vec<usize> = config_json
+            .get("maskgit_schedule")
+            .and_then(Value::as_array)
+            .ok_or_else(|| DuplexError::Protocol("config.json missing maskgit_schedule".into()))?
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .map(|n| n as usize)
+                    .ok_or_else(|| DuplexError::Protocol("invalid maskgit_schedule entry".into()))
+            })
+            .collect::<Result<_>>()?;
+
+        let mut eos_token_ids = HashSet::new();
+        eos_token_ids.insert(im_end_id);
+        if let Some(eos_v) = config_json
+            .get("text_config")
+            .and_then(|t| t.get("eos_token_id"))
+        {
+            if let Some(id) = eos_v.as_u64() {
+                eos_token_ids.insert(id as u32);
+            } else if let Some(arr) = eos_v.as_array() {
+                for item in arr {
+                    if let Some(id) = item.as_u64() {
+                        eos_token_ids.insert(id as u32);
+                    }
+                }
+            }
+        }
+
+        let mut placeholder_ids = HashSet::new();
+        for key in [
+            "audio_token_id",
+            "audio_out_token_id",
+            "image_token_id",
+            "video_token_id",
+        ] {
+            if let Some(id) = config_json.get(key).and_then(Value::as_u64) {
+                placeholder_ids.insert(id as u32);
+            }
+        }
+
+        Ok(Self {
+            prefill_ids,
+            speak_open_ids,
+            reopen_after_im_end_ids,
+            close_and_reopen_user_ids,
+            mixed_start_id,
+            audio_start_id,
+            text_end_id,
+            im_end_id,
+            eos_token_ids,
+            placeholder_ids,
+            audio_eos_code,
+            num_codebooks,
+            maskgit_schedule,
+            interleaved_n_text,
+            interleaved_n_audio,
+        })
+    }
+
+    pub fn build_tts_prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
+        let bos_id = single_tok(tokenizer, "<|startoftext|>")?;
+        let im_start_id = single_tok(tokenizer, "<|im_start|>")?;
+        let im_end_id = single_tok(tokenizer, "<|im_end|>")?;
+        let think_start_id = single_tok(tokenizer, "<think>")?;
+        let think_end_id = single_tok(tokenizer, "</think>")?;
+        let nl_ids = tokenizer.encode("\n")?;
+
+        let mut ids = vec![bos_id, im_start_id];
+        ids.extend(tokenizer.encode(&format!("system\n{P1A_TTS_BC_SYSTEM_PROMPT}"))?);
+        ids.push(im_end_id);
+        ids.extend(&nl_ids);
+        ids.push(im_start_id);
+        ids.extend(tokenizer.encode(&format!("user\n{text}"))?);
+        ids.push(im_end_id);
+        ids.extend(&nl_ids);
+        ids.push(im_start_id);
+        ids.extend(tokenizer.encode("assistant\n")?);
+        ids.push(think_start_id);
+        ids.push(think_end_id);
+        Ok(ids)
+    }
+}
+
+/// Per-turn TTFA telemetry recorded on each `SPEAK_ONSET`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct P1aTurnTtfa {
+    pub chunk: u64,
+    pub auto_mixed_start: bool,
+    pub ttfa_mixed_start_ms: Option<f64>,
+    pub ttfa_first_audio_ms: Option<f64>,
+}
+
+/// Complete per-episode telemetry emitted alongside `EpisodePrediction`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct P1aEpisodeOutput {
+    pub prediction: EpisodePrediction,
+    pub events: Vec<Value>,
+    pub turn_ttfas: Vec<P1aTurnTtfa>,
+    pub gate_latencies_ms: Vec<f64>,
+    pub listen_latencies_ms: Vec<f64>,
+    pub speak_latencies_ms: Vec<f64>,
+}
+
+/// Aggregated latency & TTFA summary across a P1a evaluation split.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct P1aEvalSummary {
+    pub precision: String,
+    pub episodes_evaluated: usize,
+    pub total_chunks: usize,
+    pub overall: LatencyStats,
+    pub listen: LatencyStats,
+    pub speak: LatencyStats,
+    pub gate_step: LatencyStats,
+    pub ttfa_mixed_start_ms_mean: Option<f64>,
+    pub ttfa_first_audio_ms_mean: Option<f64>,
+    pub ttfa_first_audio_ms_p95: Option<f64>,
+    pub auto_mixed_start_hits: usize,
+    pub auto_mixed_start_total: usize,
+    pub meets_realtime_budget: bool,
+    pub rtf_overall_mean: f64,
+    pub rtf_p95: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DuplexMode {
+    Listening,
+    Speaking,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterleavedMode {
+    Text,
+    Interleaved,
+    Audio,
+}
+
+struct SpeakingDecodeState {
+    il_mode: InterleavedMode,
+    il_speaking: bool,
+    il_text_done: bool,
+    il_slots_left: usize,
+    il_turn_frames: usize,
+    text_history: VecDeque<u32>,
+    audio_history: VecDeque<Vec<u32>>,
+}
+
+/// Native Rust/Metal `P1aContinuous` v2 full-duplex engine on frozen `V14c`.
+pub struct P1aDuplexEngine {
+    model: OmniModel,
+    guard: FrontModelGuard,
+    gates: P1aGatesV2,
+    tids: P1aTemplateIds,
+    device: Device,
+    precision: Precision,
+    prefill_emb: Tensor<3>,
+    speak_open_emb: Tensor<3>,
+    reopen_after_im_end_emb: Tensor<3>,
+    close_and_reopen_user_emb: Tensor<3>,
+    text_end_emb: Tensor<3>,
+    mixed_start_emb: Tensor<3>,
+    bc_clips: Vec<(String, Vec<Vec<u32>>)>,
+}
+
+impl P1aDuplexEngine {
+    /// Loads static-merged `V14c` `OmniModel` + `p1a_gates_v2_postproj.safetensors` and prepares
+    /// startup side-chain backchannel frames using frozen `V14c` itself.
+    pub fn load(
+        model_dir: &Path,
+        gates_path: &Path,
+        precision: Precision,
+        device: &Device,
+        policy: FrontModelPolicy,
+    ) -> Result<Self> {
+        let config_bytes = std::fs::read(model_dir.join("config.json"))
+            .map_err(|e| DuplexError::Protocol(format!("read config.json: {e}")))?;
+        let config_json: Value = serde_json::from_slice(&config_bytes)?;
+
+        let model = OmniModel::load(model_dir, precision, device)?;
+        let guard = validate_front_model_with_policy(&model, policy)?;
+        let gates = P1aGatesV2::load(gates_path)?;
+        if gates.config.enc_hidden_dim != model.text.hidden_size() {
+            return Err(DuplexError::Protocol(format!(
+                "P1aDuplexEngine expects post-projector BargeInGate enc_hidden_dim={} matching AudioEncoder::encode_stream width {}, got {}",
+                model.text.hidden_size(),
+                model.text.hidden_size(),
+                gates.config.enc_hidden_dim
+            )));
+        }
+        let tids = P1aTemplateIds::resolve(&model.tokenizer, &config_json, P1A_QA_SYSTEM_PROMPT)?;
+
+        let prefill_emb = model.text.embed_tokens(&tids.prefill_ids)?;
+        let speak_open_emb = model.text.embed_tokens(&tids.speak_open_ids)?;
+        let reopen_after_im_end_emb = model.text.embed_tokens(&tids.reopen_after_im_end_ids)?;
+        let close_and_reopen_user_emb = model.text.embed_tokens(&tids.close_and_reopen_user_ids)?;
+        let text_end_emb = model.text.embed_tokens(&[tids.text_end_id])?;
+        let mixed_start_emb = model.text.embed_tokens(&[tids.mixed_start_id])?;
+
+        let mut engine = Self {
+            model,
+            guard,
+            gates,
+            tids,
+            device: device.clone(),
+            precision,
+            prefill_emb,
+            speak_open_emb,
+            reopen_after_im_end_emb,
+            close_and_reopen_user_emb,
+            text_end_emb,
+            mixed_start_emb,
+            bc_clips: Vec::new(),
+        };
+        engine.bc_clips = engine.prepare_sidechain_backchannels()?;
+        engine.sync_device()?;
+        Ok(engine)
+    }
+
+    pub fn guard(&self) -> &FrontModelGuard {
+        &self.guard
+    }
+
+    pub fn gates(&self) -> &P1aGatesV2 {
+        &self.gates
+    }
+
+    pub fn gate_config(&self) -> &P1aGateConfigV2 {
+        &self.gates.config
+    }
+
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+
+    fn sync_device(&self) -> Result<()> {
+        self.device
+            .sync()
+            .map_err(|e| DuplexError::Audio(format!("device sync failed: {e:?}")))
+    }
+
+    fn step_lm_last(&self, embeds: Tensor<3>, cache: &mut TextCache) -> Result<Tensor<3>> {
+        let hidden = self.model.text.forward_embeddings(embeds, cache)?;
+        let [_, n, width] = hidden.dims();
+        if n == 1 {
+            Ok(hidden)
+        } else {
+            Ok(hidden.slice([0..1, n - 1..n, 0..width]))
+        }
+    }
+
+    fn tensor_to_f32_vec(t: Tensor<3>) -> Result<Vec<f32>> {
+        t.into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| DuplexError::Audio(format!("read f32 tensor: {e}")))
+    }
+
+    /// Exact greedy text token selection with repetition penalty and placeholder suppression.
+    /// Uses 4-byte GPU argmax fast path whenever unpenalized top-1 is neither suppressed nor in history.
+    fn sample_text_token_greedy_rep(
+        &self,
+        h_last: &Tensor<3>,
+        suppress: &HashSet<u32>,
+        rep_penalty: f32,
+        history: &VecDeque<u32>,
+    ) -> Result<u32> {
+        let logits_2d = self
+            .model
+            .text
+            .logits(h_last.clone())
+            .reshape([1, self.model.text.vocab_size()]);
+        let top_id = logits_2d
+            .clone()
+            .argmax(1)
+            .into_data()
+            .convert::<i32>()
+            .try_to_vec::<i32>()
+            .map_err(|e| DuplexError::Audio(format!("read argmax token: {e}")))?[0]
+            as u32;
+
+        let in_hist = rep_penalty > 1.0 && history.contains(&top_id);
+        if !suppress.contains(&top_id) && !in_hist {
+            return Ok(top_id);
+        }
+
+        let mut logits = logits_2d
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| DuplexError::Audio(format!("read fallback text logits: {e}")))?;
+        if rep_penalty != 1.0 && !history.is_empty() {
+            let uniq: HashSet<u32> = history.iter().copied().collect();
+            for tid in uniq {
+                let idx = tid as usize;
+                if idx < logits.len() {
+                    let v = logits[idx];
+                    logits[idx] = if v < 0.0 {
+                        v * rep_penalty
+                    } else {
+                        v / rep_penalty
+                    };
+                }
+            }
+        }
+        for &sid in suppress {
+            let idx = sid as usize;
+            if idx < logits.len() {
+                logits[idx] = f32::NEG_INFINITY;
+            }
+        }
+        let (best_idx, _) = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .ok_or_else(|| DuplexError::Audio("no finite unsuppressed text logits".into()))?;
+        Ok(best_idx as u32)
+    }
+
+    /// Synthesizes crisp 160 ms side-chain backchannel frames ONCE at startup via frozen `V14c`.
+    fn prepare_sidechain_backchannels(&self) -> Result<Vec<(String, Vec<Vec<u32>>)>> {
+        let n_frames = (self.gates.config.bc_emit_chunks * AUDIO_OUT_FRAMES_PER_CHUNK).max(2);
+        let hidden_size = self.model.text.hidden_size();
+        let audio_sampling = AudioSampling {
+            temperature: Some(self.gates.config.audio_temperature),
+            top_k: None,
+            repetition_penalty: self.gates.config.audio_repetition_penalty,
+        };
+        let mut clips = Vec::new();
+        for text in ["嗯", "对"] {
+            let prompt_ids = P1aTemplateIds::build_tts_prompt_ids(&self.model.tokenizer, text)?;
+            let mut cache = self.model.new_text_cache();
+            let mut h_last =
+                self.step_lm_last(self.model.text.embed_tokens(&prompt_ids)?, &mut cache)?;
+            let mut rng = SplitMix64::new(20_261_225);
+            let mut il_mode = InterleavedMode::Text;
+            let mut il_speaking = false;
+            let mut il_text_done = false;
+            let mut il_slots_left = self.tids.interleaved_n_text;
+            let mut valid: Vec<Vec<u32>> = Vec::new();
+            let empty_hist = VecDeque::new();
+            let mut audio_hist: Vec<Vec<u32>> = Vec::new();
+
+            for _ in 0..48 {
+                let in_audio = il_mode == InterleavedMode::Audio
+                    || (il_mode == InterleavedMode::Interleaved && il_speaking);
+                if in_audio {
+                    let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
+                    rng.shuffle(&mut order);
+                    let codes = self.model.depth.sample_frame_with_history(
+                        h_last.clone().reshape([1, hidden_size]),
+                        &order,
+                        &self.tids.maskgit_schedule,
+                        &audio_hist,
+                        audio_sampling,
+                        || rng.next_f64(),
+                    )?;
+                    if codes.contains(&self.tids.audio_eos_code) {
+                        break;
+                    }
+                    let clamped: Vec<u32> = codes
+                        .iter()
+                        .map(|&c| c.min(self.tids.audio_eos_code - 1))
+                        .collect();
+                    valid.push(clamped.clone());
+                    audio_hist.push(clamped.clone());
+                    h_last = self
+                        .step_lm_last(self.model.speech_frame_embedding(&clamped)?, &mut cache)?;
+                    if valid.len() >= n_frames + 3 {
+                        break;
+                    }
+                    if il_mode == InterleavedMode::Interleaved && !il_text_done {
+                        il_slots_left -= 1;
+                        if il_slots_left == 0 {
+                            il_speaking = false;
+                            il_slots_left = self.tids.interleaved_n_text;
+                        }
+                    }
+                } else {
+                    let tid = self.sample_text_token_greedy_rep(
+                        &h_last,
+                        &self.tids.placeholder_ids,
+                        1.0,
+                        &empty_hist,
+                    )?;
+                    h_last =
+                        self.step_lm_last(self.model.text.embed_tokens(&[tid])?, &mut cache)?;
+                    if tid == self.tids.text_end_id {
+                        if il_mode == InterleavedMode::Interleaved {
+                            il_text_done = true;
+                            il_speaking = true;
+                        } else {
+                            break;
+                        }
+                    } else if self.tids.eos_token_ids.contains(&tid) {
+                        break;
+                    } else if il_mode == InterleavedMode::Interleaved {
+                        if !il_text_done {
+                            il_slots_left -= 1;
+                            if il_slots_left == 0 {
+                                il_speaking = true;
+                                il_slots_left = self.tids.interleaved_n_audio;
+                            }
+                        }
+                    } else if tid == self.tids.mixed_start_id {
+                        il_mode = InterleavedMode::Interleaved;
+                        il_speaking = false;
+                        il_text_done = false;
+                        il_slots_left = self.tids.interleaved_n_text;
+                    } else if tid == self.tids.audio_start_id {
+                        il_mode = InterleavedMode::Audio;
+                        il_speaking = true;
+                    }
+                }
+            }
+
+            let frames = if valid.len() >= n_frames {
+                let start = if valid.len() >= n_frames + 2 { 1 } else { 0 };
+                valid[start..start + n_frames].to_vec()
+            } else if let Some(last) = valid.last().cloned() {
+                let mut f = valid;
+                while f.len() < n_frames {
+                    f.push(last.clone());
+                }
+                f
+            } else {
+                vec![vec![0u32; self.tids.num_codebooks]; n_frames]
+            };
+            clips.push((text.to_string(), frames));
+        }
+        Ok(clips)
+    }
+
+    /// Warms up Metal shaders across AudioEncoder, TextModel, DepthDecoder, and LiquidCodec.
+    pub fn warmup(&self) -> Result<()> {
+        let mut feat_stream = AudioFeatureStream::new();
+        let mut enc_stream = self.model.audio.new_stream();
+        let prime = feat_stream.push(&vec![0.0_f32; 1280], AUDIO_IN_SAMPLE_RATE, false)?;
+        if prime.frames > 0 {
+            let t = Tensor::from_data(
+                TensorData::new(prime.values, [1, 128, prime.frames]),
+                &self.device,
+            );
+            let _ = self
+                .model
+                .audio
+                .encode_stream(Some(t), &mut enc_stream, false)?;
+        }
+        let mut proj_opt = None;
+        for _ in 0..2 {
+            let ch = feat_stream.push(
+                &vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK],
+                AUDIO_IN_SAMPLE_RATE,
+                false,
+            )?;
+            if ch.frames > 0 {
+                let t = Tensor::from_data(
+                    TensorData::new(ch.values, [1, 128, ch.frames]),
+                    &self.device,
+                );
+                proj_opt = self
+                    .model
+                    .audio
+                    .encode_stream(Some(t), &mut enc_stream, false)?;
+            }
+        }
+        let hidden_size = self.model.text.hidden_size();
+        let cur_proj = proj_opt
+            .map(|t| {
+                t.cast(self.precision.dtype())
+                    .slice([0..1, 0..2, 0..hidden_size])
+            })
+            .unwrap_or_else(|| {
+                Tensor::<3>::zeros([1, 2, hidden_size], &self.device).cast(self.precision.dtype())
+            });
+
+        let mut cache = self.model.new_text_cache();
+        let _ = self
+            .model
+            .text
+            .forward_embeddings(self.prefill_emb.clone(), &mut cache)?;
+        let _ = self.step_lm_last(cur_proj, &mut cache)?;
+        let mut h = self.step_lm_last(self.speak_open_emb.clone(), &mut cache)?;
+        let _ = self.sample_text_token_greedy_rep(
+            &h,
+            &self.tids.placeholder_ids,
+            1.1,
+            &VecDeque::new(),
+        )?;
+
+        let order: Vec<usize> = (0..self.tids.num_codebooks).collect();
+        let sampling = AudioSampling {
+            temperature: Some(self.gates.config.audio_temperature),
+            top_k: None,
+            repetition_penalty: self.gates.config.audio_repetition_penalty,
+        };
+        let mut rng = SplitMix64::new(20_261_225);
+        let mut frames = Vec::new();
+        for _ in 0..AUDIO_OUT_FRAMES_PER_CHUNK {
+            let mut codes = self.model.depth.sample_frame_with_history(
+                h.clone().reshape([1, hidden_size]),
+                &order,
+                &self.tids.maskgit_schedule,
+                &frames,
+                sampling,
+                || rng.next_f64(),
+            )?;
+            for c in &mut codes {
+                *c = (*c).min(self.tids.audio_eos_code - 1);
+            }
+            frames.push(codes.clone());
+            h = self.step_lm_last(self.model.speech_frame_embedding(&codes)?, &mut cache)?;
+        }
+        let mut cs = self.model.codec.new_stream();
+        let _ = self.model.codec.decode_stream(&frames, &mut cs, false)?;
+        let _ = self.model.codec.decode_stream(&[], &mut cs, true)?;
+        self.sync_device()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn advance_speaking_chunk(
+        &self,
+        cache: &mut TextCache,
+        h_last: &mut Tensor<3>,
+        st: &mut SpeakingDecodeState,
+        rng: &mut SplitMix64,
+        max_frames_left: usize,
+        measure_ttfa_t0: Option<Instant>,
+    ) -> Result<(String, Vec<Vec<u32>>, bool, Option<P1aTurnTtfa>)> {
+        let hidden_size = self.model.text.hidden_size();
+        let audio_sampling = AudioSampling {
+            temperature: Some(self.gates.config.audio_temperature),
+            top_k: None,
+            repetition_penalty: self.gates.config.audio_repetition_penalty,
+        };
+        let text_rep_win = self.gates.config.text_repetition_window.max(1);
+        let audio_rep_win = self.gates.config.audio_repetition_window.max(1);
+
+        let mut gen_text_ids: Vec<u32> = Vec::new();
+        let mut chunk_frames: Vec<Vec<u32>> = Vec::new();
+        let mut turn_done = false;
+        let mut ttfa_mixed_ms: Option<f64> = None;
+        let mut ttfa_first_audio_ms: Option<f64> = None;
+        let mut auto_mixed = false;
+
+        let mut steps = 0usize;
+        while chunk_frames.len() < AUDIO_OUT_FRAMES_PER_CHUNK
+            && chunk_frames.len() < max_frames_left
+            && steps < 32
+        {
+            steps += 1;
+            let in_audio_slot = st.il_mode == InterleavedMode::Audio
+                || (st.il_mode == InterleavedMode::Interleaved && st.il_speaking);
+            if in_audio_slot {
+                let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
+                rng.shuffle(&mut order);
+                let hist_vec: Vec<Vec<u32>> = st.audio_history.iter().cloned().collect();
+                let codes = self.model.depth.sample_frame_with_history(
+                    h_last.clone().reshape([1, hidden_size]),
+                    &order,
+                    &self.tids.maskgit_schedule,
+                    &hist_vec,
+                    audio_sampling,
+                    || rng.next_f64(),
+                )?;
+                let is_eos = codes.contains(&self.tids.audio_eos_code);
+                if is_eos {
+                    let eos_frame = vec![self.tids.audio_eos_code; self.tids.num_codebooks];
+                    *h_last =
+                        self.step_lm_last(self.model.speech_frame_embedding(&eos_frame)?, cache)?;
+                    st.il_mode = InterleavedMode::Text;
+                    st.il_speaking = false;
+                    let empty_hist = VecDeque::new();
+                    let tid = self.sample_text_token_greedy_rep(
+                        h_last,
+                        &self.tids.placeholder_ids,
+                        1.0,
+                        &empty_hist,
+                    )?;
+                    let close_id = if self.tids.eos_token_ids.contains(&tid) {
+                        tid
+                    } else {
+                        self.tids.im_end_id
+                    };
+                    *h_last =
+                        self.step_lm_last(self.model.text.embed_tokens(&[close_id])?, cache)?;
+                    turn_done = true;
+                    break;
+                } else {
+                    if let Some(t0) = measure_ttfa_t0
+                        && ttfa_first_audio_ms.is_none()
+                    {
+                        self.sync_device()?;
+                        ttfa_first_audio_ms =
+                            Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+                    }
+                    let clamped: Vec<u32> = codes
+                        .iter()
+                        .map(|&c| c.min(self.tids.audio_eos_code - 1))
+                        .collect();
+                    st.audio_history.push_back(clamped.clone());
+                    while st.audio_history.len() > audio_rep_win {
+                        st.audio_history.pop_front();
+                    }
+                    chunk_frames.push(clamped.clone());
+                    *h_last =
+                        self.step_lm_last(self.model.speech_frame_embedding(&clamped)?, cache)?;
+                    if st.il_mode == InterleavedMode::Interleaved && !st.il_text_done {
+                        st.il_slots_left -= 1;
+                        if st.il_slots_left == 0 {
+                            st.il_speaking = false;
+                            st.il_slots_left = self.tids.interleaved_n_text;
+                        }
+                    }
+                }
+            } else {
+                let tid = self.sample_text_token_greedy_rep(
+                    h_last,
+                    &self.tids.placeholder_ids,
+                    self.gates.config.text_repetition_penalty,
+                    &st.text_history,
+                )?;
+                st.text_history.push_back(tid);
+                while st.text_history.len() > text_rep_win {
+                    st.text_history.pop_front();
+                }
+                *h_last = self.step_lm_last(self.model.text.embed_tokens(&[tid])?, cache)?;
+
+                if tid == self.tids.text_end_id {
+                    if st.il_mode == InterleavedMode::Interleaved {
+                        st.il_text_done = true;
+                        st.il_speaking = true;
+                    } else {
+                        *h_last = self.step_lm_last(
+                            self.model.text.embed_tokens(&[self.tids.im_end_id])?,
+                            cache,
+                        )?;
+                        turn_done = true;
+                        break;
+                    }
+                } else if self.tids.eos_token_ids.contains(&tid) {
+                    turn_done = true;
+                    break;
+                } else if st.il_mode == InterleavedMode::Interleaved {
+                    gen_text_ids.push(tid);
+                    if !st.il_text_done {
+                        st.il_slots_left -= 1;
+                        if st.il_slots_left == 0 {
+                            st.il_speaking = true;
+                            st.il_slots_left = self.tids.interleaved_n_audio;
+                        }
+                    }
+                } else if tid == self.tids.mixed_start_id {
+                    auto_mixed = true;
+                    if let Some(t0) = measure_ttfa_t0
+                        && ttfa_mixed_ms.is_none()
+                    {
+                        self.sync_device()?;
+                        ttfa_mixed_ms =
+                            Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+                    }
+                    st.il_mode = InterleavedMode::Interleaved;
+                    st.il_speaking = false;
+                    st.il_text_done = false;
+                    st.il_slots_left = self.tids.interleaved_n_text;
+                } else if tid == self.tids.audio_start_id {
+                    st.il_mode = InterleavedMode::Audio;
+                    st.il_speaking = true;
+                } else {
+                    gen_text_ids.push(tid);
+                    if steps >= 2 && st.il_mode == InterleavedMode::Text {
+                        *h_last = self.step_lm_last(self.mixed_start_emb.clone(), cache)?;
+                        st.il_mode = InterleavedMode::Interleaved;
+                        st.il_speaking = false;
+                        st.il_text_done = false;
+                        st.il_slots_left = self.tids.interleaved_n_text;
+                    }
+                }
+            }
+        }
+
+        let pred_text = if gen_text_ids.is_empty() {
+            String::new()
+        } else {
+            self.model
+                .tokenizer
+                .decode(&gen_text_ids, true)?
+                .replace("<think>", "")
+                .replace("</think>", "")
+        };
+        let ttfa = measure_ttfa_t0.map(|_| P1aTurnTtfa {
+            chunk: 0,
+            auto_mixed_start: auto_mixed,
+            ttfa_mixed_start_ms: ttfa_mixed_ms,
+            ttfa_first_audio_ms,
+        });
+        Ok((pred_text, chunk_frames, turn_done, ttfa))
+    }
+
+    /// Runs true 160 ms step-by-step `P1aContinuous` closed-loop inference on one episode.
+    /// Returns `(P1aEpisodeOutput, optional_active_asr_24k_pcm)`.
+    pub fn run_episode(
+        &self,
+        ep: &EpisodeRecord,
+        dataset_dir: &Path,
+        wav_out_path: Option<&Path>,
+        seed: u64,
+        max_chunks: Option<usize>,
+    ) -> Result<(P1aEpisodeOutput, Option<Vec<f32>>)> {
+        let wav_rel = ep.audio_in_wav.as_deref().ok_or_else(|| {
+            DuplexError::Audio(format!("episode {} missing audio_in_wav", ep.episode_id))
+        })?;
+        let wav_bytes = std::fs::read(dataset_dir.join(wav_rel))
+            .map_err(|e| DuplexError::Audio(format!("read {wav_rel}: {e}")))?;
+        let cancelled = AtomicBool::new(false);
+        let full_pcm = decode_wav(&wav_bytes, &cancelled)?;
+
+        let mut rng = SplitMix64::new(seed);
+        let n_chunks = max_chunks
+            .map(|limit| limit.min(ep.chunks.len()))
+            .unwrap_or(ep.chunks.len());
+        let hidden_size = self.model.text.hidden_size();
+
+        let mut cache = self.model.new_text_cache();
+        let _ = self
+            .model
+            .text
+            .forward_embeddings(self.prefill_emb.clone(), &mut cache)?;
+
+        // Prime AudioEncoder with 80 ms silence -> exact 2 causal tokens per 160 ms chunk.
+        let mut feat_stream = AudioFeatureStream::new();
+        let mut enc_stream = self.model.audio.new_stream();
+        let prime_feats = feat_stream.push(&vec![0.0_f32; 1280], AUDIO_IN_SAMPLE_RATE, false)?;
+        if prime_feats.frames > 0 {
+            let t = Tensor::from_data(
+                TensorData::new(prime_feats.values, [1, 128, prime_feats.frames]),
+                &self.device,
+            );
+            let _ = self
+                .model
+                .audio
+                .encode_stream(Some(t), &mut enc_stream, false)?;
+        }
+
+        let mut last_proj =
+            Tensor::<3>::zeros([1, 2, hidden_size], &self.device).cast(self.precision.dtype());
+        let mut ac_state = CausalAcousticStateV2::new(AUDIO_IN_SAMPLE_RATE);
+        let mut listen_state = self.gates.listen.new_state();
+        let mut barge_state = self.gates.barge.new_state();
+        let mut listen_sm = P1aListenStateMachine::default();
+        let mut barge_sm = P1aBargeStateMachine::default();
+
+        let mut mode = DuplexMode::Listening;
+        let mut pending_user_audio: VecDeque<Tensor<3>> = VecDeque::with_capacity(4);
+        let mut pending_user_ac: VecDeque<[f32; ACOUSTIC_FEAT_DIM_V2]> = VecDeque::with_capacity(4);
+
+        let mut bc_pending_chunks_left = 0usize;
+        let mut bc_pending_frames: Vec<Vec<u32>> = Vec::new();
+        let mut bc_clip_cursor = 0usize;
+        let mut pure_silent_listen_chunks = 0usize;
+
+        let mut speaking_elapsed_chunks = 0usize;
+        let mut h_asst_last: Option<Tensor<3>> = None;
+        let mut dec_state = SpeakingDecodeState {
+            il_mode: InterleavedMode::Text,
+            il_speaking: false,
+            il_text_done: false,
+            il_slots_left: self.tids.interleaved_n_text,
+            il_turn_frames: 0,
+            text_history: VecDeque::new(),
+            audio_history: VecDeque::new(),
+        };
+
+        let mut pred_chunks: Vec<ChunkPrediction> = Vec::with_capacity(n_chunks);
+        let mut spoken_spans: Vec<Vec<Vec<u32>>> = Vec::new();
+        let mut in_spoken_span = false;
+        let mut events: Vec<Value> = Vec::new();
+        let mut turn_ttfas: Vec<P1aTurnTtfa> = Vec::new();
+        let mut gate_latencies_ms: Vec<f64> = Vec::new();
+        let mut listen_latencies_ms: Vec<f64> = Vec::new();
+        let mut speak_latencies_ms: Vec<f64> = Vec::new();
+        let mut total_audio_frames = 0usize;
+
+        let cfg = &self.gates.config;
+
+        for (c_pos, ch) in ep.chunks.iter().enumerate() {
+            let c_idx = ch.chunk_index;
+            let s0 = c_pos * AUDIO_IN_SAMPLES_PER_CHUNK;
+            let s1 = s0 + AUDIO_IN_SAMPLES_PER_CHUNK;
+            let mut pcm_slice = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+            if s0 < full_pcm.len() {
+                let copy_end = s1.min(full_pcm.len());
+                pcm_slice[..(copy_end - s0)].copy_from_slice(&full_pcm[s0..copy_end]);
+            }
+
+            self.sync_device()?;
+            let t_chunk0 = Instant::now();
+
+            // 1. Always advance causal 160 ms user AudioEncoderStream + 14-dim acoustic state.
+            let is_last = c_pos + 1 == n_chunks;
+            let feats = feat_stream.push(&pcm_slice, AUDIO_IN_SAMPLE_RATE, is_last)?;
+            let enc_in = if feats.frames > 0 {
+                Some(Tensor::from_data(
+                    TensorData::new(feats.values, [1, 128, feats.frames]),
+                    &self.device,
+                ))
+            } else {
+                None
+            };
+            let proj_opt = self
+                .model
+                .audio
+                .encode_stream(enc_in, &mut enc_stream, is_last)?;
+            let cur_proj = match proj_opt {
+                Some(t) => {
+                    let t = t.cast(self.precision.dtype());
+                    let n_tok = t.dims()[1];
+                    if n_tok >= 2 {
+                        t.slice([0..1, 0..2, 0..hidden_size])
+                    } else if n_tok == 1 {
+                        Tensor::cat(
+                            vec![last_proj.clone().slice([0..1, 1..2, 0..hidden_size]), t],
+                            1,
+                        )
+                    } else {
+                        last_proj.clone()
+                    }
+                }
+                None => last_proj.clone(),
+            };
+            last_proj = cur_proj.clone();
+
+            let a_feat = ac_state.step(&pcm_slice);
+
+            let mut is_silent = true;
+            let mut decision_kind = ChunkDecisionKind::Silent;
+            let mut pred_text = String::new();
+            let mut chunk_frames: Vec<Vec<u32>> = Vec::new();
+            let was_listening = mode == DuplexMode::Listening;
+
+            if mode == DuplexMode::Listening {
+                let h_last_t = self.step_lm_last(cur_proj, &mut cache)?;
+
+                if !ac_state.has_had_speech && ac_state.last_snr_db < 6.0 {
+                    pure_silent_listen_chunks += 1;
+                } else {
+                    pure_silent_listen_chunks = 0;
+                }
+
+                if pure_silent_listen_chunks >= cfg.idle_compact_silent_chunks
+                    && bc_pending_chunks_left == 0
+                {
+                    cache = self.model.new_text_cache();
+                    let _ = self
+                        .model
+                        .text
+                        .forward_embeddings(self.prefill_emb.clone(), &mut cache)?;
+                    pure_silent_listen_chunks = 0;
+                    listen_state.fill(0.0);
+                    listen_sm.reset_turn();
+                    events.push(json!({"chunk": c_idx, "ms": c_idx * u64::from(CHUNK_MS), "event": "IDLE_COMPACT_RESET"}));
+                }
+
+                let h_vec = Self::tensor_to_f32_vec(h_last_t)?;
+                let t_g0 = Instant::now();
+                let (_l_logits, [p_bc, p_spk]) =
+                    self.gates.listen.step(&h_vec, &a_feat, &mut listen_state)?;
+                gate_latencies_ms.push(t_g0.elapsed().as_secs_f64() * 1000.0);
+
+                let action = listen_sm.step(cfg, &ac_state, p_bc, p_spk, bc_pending_chunks_left);
+
+                match action {
+                    P1aListenAction::SpeakOnset { post_bc_upgrade } => {
+                        bc_pending_chunks_left = 0;
+                        bc_pending_frames.clear();
+                        mode = DuplexMode::Speaking;
+                        speaking_elapsed_chunks = 0;
+                        barge_sm.reset();
+                        barge_state.fill(0.0);
+                        pending_user_audio.clear();
+                        pending_user_ac.clear();
+                        dec_state = SpeakingDecodeState {
+                            il_mode: InterleavedMode::Text,
+                            il_speaking: false,
+                            il_text_done: false,
+                            il_slots_left: self.tids.interleaved_n_text,
+                            il_turn_frames: 0,
+                            text_history: VecDeque::new(),
+                            audio_history: VecDeque::new(),
+                        };
+
+                        let t_onset0 = Instant::now();
+                        let mut h_open =
+                            self.step_lm_last(self.speak_open_emb.clone(), &mut cache)?;
+                        events.push(json!({
+                            "chunk": c_idx,
+                            "ms": c_idx * u64::from(CHUNK_MS),
+                            "event": "SPEAK_ONSET",
+                            "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
+                            "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
+                            "post_bc_upgrade": post_bc_upgrade,
+                        }));
+
+                        let max_frames_left = cfg
+                            .max_asst_audio_frames_per_turn
+                            .saturating_sub(dec_state.il_turn_frames);
+                        let (txt, frames, turn_done, ttfa_opt) = self.advance_speaking_chunk(
+                            &mut cache,
+                            &mut h_open,
+                            &mut dec_state,
+                            &mut rng,
+                            max_frames_left,
+                            Some(t_onset0),
+                        )?;
+                        h_asst_last = Some(h_open);
+                        dec_state.il_turn_frames += frames.len();
+                        if let Some(mut ttfa) = ttfa_opt {
+                            ttfa.chunk = c_idx;
+                            turn_ttfas.push(ttfa);
+                        }
+                        if !frames.is_empty() || !txt.is_empty() {
+                            is_silent = false;
+                            decision_kind = if txt.is_empty() {
+                                ChunkDecisionKind::SpeechCont
+                            } else {
+                                ChunkDecisionKind::SpeechText
+                            };
+                        }
+                        pred_text = txt;
+                        chunk_frames = frames;
+                        speaking_elapsed_chunks += 1;
+
+                        if turn_done
+                            || dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn
+                        {
+                            let reopen = if turn_done {
+                                self.reopen_after_im_end_emb.clone()
+                            } else {
+                                self.close_and_reopen_user_emb.clone()
+                            };
+                            let _ = self.model.text.forward_embeddings(reopen, &mut cache)?;
+                            mode = DuplexMode::Listening;
+                            listen_state.fill(0.0);
+                            listen_sm.reset_turn();
+                            ac_state.reset_turn(false);
+                            events.push(json!({"chunk": c_idx, "ms": c_idx * u64::from(CHUNK_MS), "event": "UTTERANCE_EOS"}));
+                        }
+                    }
+                    P1aListenAction::Backchannel => {
+                        let (bc_text, bc_frames_all) =
+                            &self.bc_clips[bc_clip_cursor % self.bc_clips.len()];
+                        bc_clip_cursor += 1;
+                        is_silent = false;
+                        decision_kind = ChunkDecisionKind::SpeechText;
+                        pred_text = bc_text.clone();
+                        let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(bc_frames_all.len());
+                        chunk_frames = bc_frames_all[..take].to_vec();
+                        bc_pending_frames = bc_frames_all[take..].to_vec();
+                        bc_pending_chunks_left =
+                            bc_pending_frames.len().div_ceil(AUDIO_OUT_FRAMES_PER_CHUNK);
+                        events.push(json!({
+                            "chunk": c_idx,
+                            "ms": c_idx * u64::from(CHUNK_MS),
+                            "event": "BACKCHANNEL",
+                            "text": bc_text,
+                            "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
+                            "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
+                            "kv_polluted": false,
+                        }));
+                    }
+                    P1aListenAction::Silent => {
+                        if bc_pending_chunks_left > 0 {
+                            is_silent = false;
+                            decision_kind = ChunkDecisionKind::SpeechCont;
+                            let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(bc_pending_frames.len());
+                            chunk_frames = bc_pending_frames.drain(..take).collect();
+                            bc_pending_chunks_left -= 1;
+                        } else {
+                            is_silent = true;
+                            decision_kind = ChunkDecisionKind::Silent;
+                        }
+                    }
+                }
+            } else {
+                // SPEAKING: push into 3-chunk ring buffer & monitor post-projector BargeInGateV2.
+                if pending_user_audio.len() == 3 {
+                    pending_user_audio.pop_front();
+                    pending_user_ac.pop_front();
+                }
+                pending_user_audio.push_back(cur_proj.clone());
+                pending_user_ac.push_back(a_feat);
+
+                let e_mean_t = cur_proj.mean_dim(1);
+                let e_vec = Self::tensor_to_f32_vec(e_mean_t)?;
+                let extra: [f32; BARGE_EXTRA_DIM] = [
+                    ((speaking_elapsed_chunks as f32) / 40.0).min(3.0),
+                    if speaking_elapsed_chunks >= cfg.barge_min_speaking_chunks {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ];
+
+                let t_g0 = Instant::now();
+                let (_b_logits, [_p_cont, p_barge]) =
+                    self.gates
+                        .barge
+                        .step(&e_vec, &a_feat, &extra, &mut barge_state)?;
+                gate_latencies_ms.push(t_g0.elapsed().as_secs_f64() * 1000.0);
+
+                if barge_sm.should_yield(
+                    cfg,
+                    speaking_elapsed_chunks,
+                    ac_state.last_snr_db,
+                    p_barge,
+                ) {
+                    is_silent = true;
+                    decision_kind = ChunkDecisionKind::Silent;
+                    if !dec_state.il_text_done {
+                        let _ = self
+                            .model
+                            .text
+                            .forward_embeddings(self.text_end_emb.clone(), &mut cache)?;
+                    }
+                    let _ = self
+                        .model
+                        .text
+                        .forward_embeddings(self.close_and_reopen_user_emb.clone(), &mut cache)?;
+
+                    // Losslessly replay last `barge_replay_chunks` user chunks into KV-cache + ListenGate.
+                    let replay_n = pending_user_audio.len().min(cfg.barge_replay_chunks);
+                    let skip = pending_user_audio.len() - replay_n;
+                    listen_state.fill(0.0);
+                    listen_sm.reset_turn();
+                    ac_state.reset_turn(true);
+                    for (r_emb, r_ac) in pending_user_audio
+                        .iter()
+                        .skip(skip)
+                        .zip(pending_user_ac.iter().skip(skip))
+                    {
+                        let h_r = self.step_lm_last(r_emb.clone(), &mut cache)?;
+                        let h_r_vec = Self::tensor_to_f32_vec(h_r)?;
+                        let _ = self.gates.listen.step(&h_r_vec, r_ac, &mut listen_state)?;
+                    }
+
+                    mode = DuplexMode::Listening;
+                    speaking_elapsed_chunks = 0;
+                    barge_sm.reset();
+                    barge_state.fill(0.0);
+                    pending_user_audio.clear();
+                    pending_user_ac.clear();
+                    events.push(json!({
+                        "chunk": c_idx,
+                        "ms": c_idx * u64::from(CHUNK_MS),
+                        "event": "YIELD_BARGE_IN",
+                        "p_barge": (f64::from(p_barge) * 10000.0).round() / 10000.0,
+                        "replayed_chunks": replay_n,
+                    }));
+                } else {
+                    let h_ref = h_asst_last.as_mut().ok_or_else(|| {
+                        DuplexError::Protocol("missing h_asst_last in Speaking mode".into())
+                    })?;
+                    let max_frames_left = cfg
+                        .max_asst_audio_frames_per_turn
+                        .saturating_sub(dec_state.il_turn_frames);
+                    let (txt, frames, turn_done, _) = self.advance_speaking_chunk(
+                        &mut cache,
+                        h_ref,
+                        &mut dec_state,
+                        &mut rng,
+                        max_frames_left,
+                        None,
+                    )?;
+                    dec_state.il_turn_frames += frames.len();
+                    if !frames.is_empty() || !txt.is_empty() {
+                        is_silent = false;
+                        decision_kind = if txt.is_empty() {
+                            ChunkDecisionKind::SpeechCont
+                        } else {
+                            ChunkDecisionKind::SpeechText
+                        };
+                    }
+                    pred_text = txt;
+                    chunk_frames = frames;
+                    speaking_elapsed_chunks += 1;
+
+                    if turn_done || dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn {
+                        let reopen = if turn_done {
+                            self.reopen_after_im_end_emb.clone()
+                        } else {
+                            self.close_and_reopen_user_emb.clone()
+                        };
+                        let _ = self.model.text.forward_embeddings(reopen, &mut cache)?;
+                        mode = DuplexMode::Listening;
+                        speaking_elapsed_chunks = 0;
+                        barge_sm.reset();
+                        barge_state.fill(0.0);
+                        listen_state.fill(0.0);
+                        listen_sm.reset_turn();
+                        pending_user_audio.clear();
+                        pending_user_ac.clear();
+                        ac_state.reset_turn(false);
+                        events.push(json!({
+                            "chunk": c_idx,
+                            "ms": c_idx * u64::from(CHUNK_MS),
+                            "event": if turn_done { "UTTERANCE_EOS" } else { "UTTERANCE_MAXLEN_STOP" },
+                            "turn_frames": dec_state.il_turn_frames,
+                        }));
+                    }
+                }
+            }
+
+            if !is_silent && !chunk_frames.is_empty() {
+                if !in_spoken_span {
+                    spoken_spans.push(Vec::new());
+                    in_spoken_span = true;
+                }
+                if let Some(span) = spoken_spans.last_mut() {
+                    total_audio_frames += chunk_frames.len();
+                    span.extend(chunk_frames);
+                }
+            } else {
+                in_spoken_span = false;
+            }
+
+            self.sync_device()?;
+            let chunk_ms = (t_chunk0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+            if is_silent && was_listening {
+                listen_latencies_ms.push(chunk_ms);
+            } else if !is_silent {
+                speak_latencies_ms.push(chunk_ms);
+            }
+
+            pred_chunks.push(ChunkPrediction {
+                chunk_index: c_idx,
+                is_silent,
+                decision_kind,
+                spoken_text: pred_text,
+                background_actions: Vec::new(),
+                latency_ms: chunk_ms,
+                decision_logits: None,
+                text_token_ids: None,
+                text_top1_logits: None,
+                post_bg_ce_logits: None,
+            });
+        }
+
+        // Decode spoken spans via LiquidCodec placed at exact 160 ms timeline offsets (+ 6 ms barge fade-out).
+        let barge_chunks: HashSet<u64> = events
+            .iter()
+            .filter(|e| e.get("event").and_then(Value::as_str) == Some("YIELD_BARGE_IN"))
+            .filter_map(|e| e.get("chunk").and_then(Value::as_u64))
+            .collect();
+
+        let mut chunk_runs: Vec<(usize, usize)> = Vec::new();
+        let mut cur_run: Option<usize> = None;
+        for (i, ch) in pred_chunks.iter().enumerate() {
+            if !ch.is_silent && cur_run.is_none() {
+                cur_run = Some(i);
+            } else if ch.is_silent
+                && let Some(r0) = cur_run.take()
+            {
+                chunk_runs.push((r0, i - 1));
+            }
+        }
+        if let Some(r0) = cur_run {
+            chunk_runs.push((r0, n_chunks - 1));
+        }
+
+        let total_samples = n_chunks * AUDIO_OUT_SAMPLES_PER_CHUNK;
+        let mut full_asst_24k = vec![0.0_f32; total_samples];
+        let mut asr_pcm_24k = Vec::new();
+
+        for (run_i, &(c_start, c_end)) in chunk_runs.iter().enumerate() {
+            let Some(frames) = spoken_spans.get(run_i) else {
+                break;
+            };
+            if frames.is_empty() {
+                continue;
+            }
+            let mut cs = self.model.codec.new_stream();
+            let mut span_pcm = self.model.codec.decode_stream(frames, &mut cs, false)?;
+            span_pcm.extend(self.model.codec.decode_stream(&[], &mut cs, true)?);
+
+            let end_idx = pred_chunks[c_end].chunk_index;
+            if barge_chunks.contains(&(end_idx + 1)) && span_pcm.len() >= 144 {
+                let n = span_pcm.len();
+                for k in 0..144 {
+                    let gain = 1.0 - (k as f32) / 143.0;
+                    span_pcm[n - 144 + k] *= gain;
+                }
+            }
+
+            let run_max_samples = (c_end - c_start + 1) * AUDIO_OUT_SAMPLES_PER_CHUNK;
+            if span_pcm.len() > run_max_samples {
+                span_pcm.truncate(run_max_samples);
+            }
+            let s0 = c_start * AUDIO_OUT_SAMPLES_PER_CHUNK;
+            let s1 = total_samples.min(s0 + span_pcm.len());
+            if s1 > s0 {
+                full_asst_24k[s0..s1].copy_from_slice(&span_pcm[..(s1 - s0)]);
+            }
+
+            asr_pcm_24k.extend_from_slice(&span_pcm);
+            asr_pcm_24k.resize(asr_pcm_24k.len() + AUDIO_OUT_SAMPLES_PER_CHUNK, 0.0);
+        }
+
+        let saved_wav = if let Some(out_wav) = wav_out_path {
+            write_wav_ieee_f32(out_wav, &full_asst_24k, AUDIO_OUT_SAMPLE_RATE)?;
+            Some(out_wav.display().to_string())
+        } else {
+            None
+        };
+
+        let pred = EpisodePrediction {
+            episode_id: ep.episode_id.clone(),
+            chunks: pred_chunks,
+            num_decoded_audio_frames: total_audio_frames,
+            num_spoken_spans: spoken_spans.len(),
+            decoded_audio_wav: saved_wav,
+            asr_transcript: None,
+        };
+        let asr_opt = if asr_pcm_24k.is_empty() {
+            None
+        } else {
+            Some(asr_pcm_24k)
+        };
+
+        Ok((
+            P1aEpisodeOutput {
+                prediction: pred,
+                events,
+                turn_ttfas,
+                gate_latencies_ms,
+                listen_latencies_ms,
+                speak_latencies_ms,
+            },
+            asr_opt,
+        ))
+    }
+}
+
+fn stats_of(values: &[f64]) -> LatencyStats {
+    if values.is_empty() {
+        return LatencyStats {
+            count: 0,
+            mean_ms: 0.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+        };
+    }
+    let sum: f64 = values.iter().sum();
+    let max_ms = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    LatencyStats {
+        count: values.len(),
+        mean_ms: r3(sum / values.len() as f64),
+        p50_ms: r3(percentile(values, 50.0)),
+        p95_ms: r3(percentile(values, 95.0)),
+        max_ms: r3(max_ms),
+    }
+}
+
+/// Aggregates overall/listen/speak/gate latencies and TTFA across P1a episode outputs.
+pub fn summarize_p1a_outputs(outputs: &[P1aEpisodeOutput], precision: Precision) -> P1aEvalSummary {
+    let mut all_lat = Vec::new();
+    let mut listen_lat = Vec::new();
+    let mut speak_lat = Vec::new();
+    let mut gate_lat = Vec::new();
+    let mut ttfa_mix = Vec::new();
+    let mut ttfa_aud = Vec::new();
+    let mut auto_mix_hits = 0usize;
+    let mut auto_mix_tot = 0usize;
+
+    for out in outputs {
+        for ch in &out.prediction.chunks {
+            all_lat.push(ch.latency_ms);
+        }
+        listen_lat.extend_from_slice(&out.listen_latencies_ms);
+        speak_lat.extend_from_slice(&out.speak_latencies_ms);
+        gate_lat.extend_from_slice(&out.gate_latencies_ms);
+        for t in &out.turn_ttfas {
+            auto_mix_tot += 1;
+            if t.auto_mixed_start {
+                auto_mix_hits += 1;
+            }
+            if let Some(m) = t.ttfa_mixed_start_ms {
+                ttfa_mix.push(m);
+            }
+            if let Some(a) = t.ttfa_first_audio_ms {
+                ttfa_aud.push(a);
+            }
+        }
+    }
+
+    let overall = stats_of(&all_lat);
+    let listen = stats_of(&listen_lat);
+    let speak = stats_of(&speak_lat);
+    let gate_step = stats_of(&gate_lat);
+    let mean_opt = |v: &[f64]| {
+        if v.is_empty() {
+            None
+        } else {
+            Some(((v.iter().sum::<f64>() / v.len() as f64) * 100.0).round() / 100.0)
+        }
+    };
+    let ttfa_p95 = if ttfa_aud.is_empty() {
+        None
+    } else {
+        Some((percentile(&ttfa_aud, 95.0) * 100.0).round() / 100.0)
+    };
+
+    P1aEvalSummary {
+        precision: format!("{precision:?}").to_lowercase(),
+        episodes_evaluated: outputs.len(),
+        total_chunks: all_lat.len(),
+        meets_realtime_budget: overall.p95_ms <= CHUNK_MS as f64,
+        rtf_overall_mean: ((overall.mean_ms / CHUNK_MS as f64) * 10000.0).round() / 10000.0,
+        rtf_p95: ((overall.p95_ms / CHUNK_MS as f64) * 10000.0).round() / 10000.0,
+        overall,
+        listen,
+        speak,
+        gate_step,
+        ttfa_mixed_start_ms_mean: mean_opt(&ttfa_mix),
+        ttfa_first_audio_ms_mean: mean_opt(&ttfa_aud),
+        ttfa_first_audio_ms_p95: ttfa_p95,
+        auto_mixed_start_hits: auto_mix_hits,
+        auto_mixed_start_total: auto_mix_tot,
+    }
+}

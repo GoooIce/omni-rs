@@ -1,0 +1,31 @@
+[package]
+name = "lfm3-duplex"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Time-sliced 160 ms full-duplex Chinese interaction protocol, scheduler, and LFM3 front-model runtime boundary"
+
+[features]
+default = ["native", "metal"]
+native = ["dep:clap"]
+wgpu = ["omni-lfm3/wgpu", "omni-r2t2/wgpu", "burn/wgpu", "burn/fusion", "burn/autotune", "burn/persistence"]
+metal = ["wgpu", "omni-lfm3/metal", "omni-r2t2/metal", "burn/metal"]
+cpu = ["omni-lfm3/cpu", "omni-r2t2/cpu", "burn/flex"]
+
+[dependencies]
+omni-lfm3 = { path = "../lfm3-omni", default-features = false }
+omni-r2t2 = { path = "../..", default-features = false }
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4.5", features = ["derive"], optional = true }
+
+[dev-dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
+
+[[bin]]
+name = "lfm3-duplex"
+path = "src/bin/lfm3-duplex.rs"
+required-features = ["native"]

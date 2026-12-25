@@ -1,0 +1,70 @@
+//! `lfm3-duplex`: Time-sliced 160 ms full-duplex Chinese interaction protocol,
+//! progressive compaction, async delegation, and `omni-lfm3` front-model boundary.
+//!
+//! Implements Phase 0 of `docs/adr/0017-lfm3-duplex-time-sliced-architecture.md`.
+
+pub mod compaction;
+pub mod delegation;
+pub mod demo;
+pub mod engine;
+pub mod error;
+pub mod p1a_engine;
+pub mod p1a_gate;
+pub mod protocol;
+pub mod runtime;
+pub mod session;
+
+pub use compaction::{
+    CompactedSegment, CompactionConfig, CompactionPlan, CompactionTriggerReason,
+    ProgressiveCompaction,
+};
+pub use delegation::{
+    DelegationHub, DelegationProvider, DelegationRequest, OpenAiChatChoice, OpenAiChatMessage,
+    OpenAiChatRequest, OpenAiChatResponse, OpenAiChatRole, OpenAiStreamChoice, OpenAiStreamChunk,
+    OpenAiStreamDelta, ScheduledDelivery, ScriptedChunkReply, StubDelegationProvider,
+    StubToolExecutor, ToolExecutionRequest, ToolExecutor,
+};
+pub use demo::{
+    ChunkRequest, ChunkResponse, DemoExternalPayloadInput, DemoPreset, DemoPresetSummary,
+    DemoServerConfig, HttpRequest, PresetScheduledEvent, ResetRequest, base64_decode,
+    base64_encode, load_demo_presets, pcm_f32_to_i16_b64, pcm_i16_b64_to_f32, read_http_request,
+    serve_demo,
+};
+pub use engine::{
+    ChunkDecisionKind, ChunkPrediction, DEFAULT_DUPLEX_SYSTEM_PROMPT, DecisionBreakdown,
+    DuplexEngineConfig, DuplexLayout, DuplexTokenIds, EpisodeCompactedSegment, EpisodePrediction,
+    EpisodeRecord, EvalLatencySummary, LatencyStats, Lfm3DuplexEngine, LiveChunkOutput,
+    LiveDuplexSession, LiveSessionStats, REALTIME_BUDGET_MS, load_episodes_jsonl,
+    parse_background_actions, percentile, summarize_eval_predictions,
+    transcribe_24k_batch_with_stock_lfm3, write_wav_ieee_f32,
+};
+pub use error::{DuplexError, Result};
+pub use p1a_engine::{
+    P1A_QA_SYSTEM_PROMPT, P1A_TTS_BC_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput,
+    P1aEvalSummary, P1aTemplateIds, P1aTurnTtfa, summarize_p1a_outputs,
+};
+pub use p1a_gate::{
+    ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, BargeInGateV2, CausalAcousticStateV2,
+    DuplexListenGateV2, P1aBargeStateMachine, P1aGateConfigV2, P1aGatesV2, P1aListenAction,
+    P1aListenStateMachine,
+};
+pub use protocol::{
+    AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_IN_TOKENS_PER_CHUNK,
+    AUDIO_OUT_FRAMES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, AudioOutput,
+    BackgroundAction, CHUNK_MS, CODEBOOKS_PER_FRAME, DEFAULT_CODEBOOK_SIZE,
+    DEFAULT_RETENTION_WINDOW_CHUNKS, DuplexChunk, DuplexContract, DuplexControlTokens,
+    ExternalPayload, FORMAT_NAME, FORMAT_VERSION, FRONT_MODEL_LOOP_DEPTH, InputSlot, OutputSlot,
+    PayloadSource, PayloadStatus, SpeechFrame, validate_audio_in_pcm, validate_audio_out_pcm,
+};
+pub use runtime::{
+    AudioChunkFeatures, CodecAudioSynthesizer, DuplexAudioFrontend, FrontModelGuard,
+    FrontModelPolicy, FrontModelSpec, synthesize_audio_output, synthesize_silence_pcm,
+    validate_front_model, validate_front_model_spec, validate_front_model_spec_with_policy,
+    validate_front_model_with_policy, validate_front_text_model,
+    validate_front_text_model_with_policy,
+};
+pub use session::{
+    ChunkReport, ChunkTraceEntry, DemoScenario, DuplexSession, FrontModelStepInput,
+    FrontModelStepper, IncomingChunkInput, MockSpeechSynthesizer, ScenarioSummary,
+    SessionTelemetry, SpeechSynthesizer, run_demo_scenario,
+};

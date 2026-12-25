@@ -19,7 +19,7 @@ from target_layout import cargo_target, integration_tests
 from cargo_commands import plan_failures
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP = {".git", ".cache", "target", "artifacts", "models", "pkg", "dist", "node_modules", "__pycache__"}
+SKIP = {".git", ".cache", "target", "artifacts", "models", "duplex-corpus", "pkg", "dist", "node_modules", "__pycache__"}
 
 
 def fingerprint(root):
@@ -90,6 +90,8 @@ def plan(root, profile, output):
         exp_tests = experiment_tests(root)
         if exp_tests:
             add("experiments-python-tests", [python, "-m", "unittest", *exp_tests], 120)
+        if (root / "duplex-studio" / "tests").is_dir():
+            add("duplex-studio-tests", [python, "-m", "unittest", "discover", "-s", "duplex-studio/tests", "-p", "test_*.py"], 120)
         add("portable-dependency-graphs", [python, "scripts/check_dependency_graphs.py", "--portable",
                                            "--report", str(output / "portable-dependency-graphs.json")], 180)
         add("build-oracle-tests", ["rustc", "--edition", "2024", "--test",
@@ -124,6 +126,11 @@ def plan(root, profile, output):
                 "cargo", "test", "--offline", "--locked", "--manifest-path",
                 "crates/lfm3-omni/Cargo.toml", "--no-default-features", "--features", "native,cpu",
                 "--target-dir", output_dir("crates/lfm3-omni/Cargo.toml"), "--test", "suite",
+            ], 600)
+            add("portable-lfm3-duplex-cpu", [
+                "cargo", "test", "--offline", "--locked", "--manifest-path",
+                "crates/lfm3-duplex/Cargo.toml", "--no-default-features", "--features", "native,cpu",
+                "--target-dir", output_dir("crates/lfm3-duplex/Cargo.toml"), "--lib", "--tests",
             ], 600)
             failures = plan_failures(root, steps)
             if failures:

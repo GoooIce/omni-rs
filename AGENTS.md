@@ -1,11 +1,12 @@
 # Working in omni-rs
 
 - Start with [README.md](README.md) for entry points and [CODING_STANDARDS.md](CODING_STANDARDS.md) for design decisions.
-- Use [docs/agent-workflow.md](docs/agent-workflow.md) for checks, compilation directories, temporary worktrees, bounded searches, one-off Python 3.12 scripts, and interruption recovery. All 11 manifests in [scripts/checks.json](scripts/checks.json) belong to the root Cargo workspace (`resolver = "3"`) and share root `target/` and root `Cargo.lock` (see [ADR-0006](docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)).
+- Use [docs/agent-workflow.md](docs/agent-workflow.md) for checks, compilation directories, temporary worktrees, bounded searches, one-off Python 3.12 scripts, and interruption recovery. All 12 manifests in [scripts/checks.json](scripts/checks.json) belong to the root Cargo workspace (`resolver = "3"`) and share root `target/` and root `Cargo.lock` (see [ADR-0006](docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)).
 - Native app behavior, desktop binary `./target/release/r2t2-makepad`, and regression commands: [prototypes/makepad/README.md](prototypes/makepad/README.md). Numerical and hardware evidence lives in [VALIDATION.md](VALIDATION.md) and the relevant module document under `docs/`.
 - ConvRot int8 matmul and Apple10 precompiled MSL seam: [crates/omni-kernel/src/int8_matmul.rs](crates/omni-kernel/src/int8_matmul.rs), [crates/omni-kernel/src/int8_tile64.metal](crates/omni-kernel/src/int8_tile64.metal), and [crates/omni-kernel/src/apple.rs](crates/omni-kernel/src/apple.rs).
 - Before writing or debugging a `#[cube]` kernel, read [docs/cube-dsl-pitfalls.md](docs/cube-dsl-pitfalls.md) (macro breaks, dtype defaults, weight layouts, GPU readback landmines). Performance A/B protocol and per-kernel profiling knobs: [docs/agent-workflow.md](docs/agent-workflow.md).
 - LoopLFM3 recurrent adapter (`loop-lfm3-v1` contract, LFM3-Omni non-reasoning/WAV/fixture caveats): [docs/adr/0008-looplfm3-recurrent-adapter.md](docs/adr/0008-looplfm3-recurrent-adapter.md), Rust runtime in [crates/lfm3-omni](crates/lfm3-omni), offline PyTorch/JEPA-OPF training in [experiments/looplfm3/README.md](experiments/looplfm3/README.md).
+- Full-duplex Chinese corpus annotation workbench & `lfm3-duplex-annotation-v1` compiler: [docs/adr/0018-lfm3-duplex-annotation-ir-and-studio.md](docs/adr/0018-lfm3-duplex-annotation-ir-and-studio.md), root project in [duplex-studio/README.md](duplex-studio/README.md) (default gitignored corpus dir `duplex-corpus/`).
 - Continue within the user's approved scope. Preserve accepted recommendations and completed checks across turns; ask only when an unresolved choice changes that scope or observable behavior.
 
 ## Agent skills
