@@ -26,6 +26,7 @@ from promotion_gate import evaluate_pareto_promotion
 from rsi_ledger import (
     DEFAULT_BACKBONE_LR_SCALE,
     DEFAULT_BACKBONE_PHASE_B_STEPS,
+    DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     DEFAULT_BACKBONE_RSI_KL_ALPHA,
     DEFAULT_BACKBONE_SQA_KL_ALPHA,
     READONLY_V14C_MERGED,
@@ -33,6 +34,7 @@ from rsi_ledger import (
     LeakageError,
     append_ledger_entry,
     assert_zero_leakage,
+    build_phase_b_pool_weights,
     cleanup_merged_model_weights,
     enforce_weight_budget,
     init_round0_champion,
@@ -262,7 +264,9 @@ class TestAlternatingDecoupledPromotion(unittest.TestCase):
         self.assertTrue(0.70 <= hp["sqa_kl_alpha"] <= 0.75)
         self.assertAlmostEqual(hp["rsi_sqa_kl_alpha"], DEFAULT_BACKBONE_RSI_KL_ALPHA, places=4)
         self.assertEqual(hp["phase_b_steps"], DEFAULT_BACKBONE_PHASE_B_STEPS)
-        self.assertEqual(hp["phase_b_steps"], 260)
+        self.assertEqual(hp["phase_b_steps"], 300)
+        self.assertAlmostEqual(hp["phase_b_tts_ratio"], DEFAULT_BACKBONE_PHASE_B_TTS_RATIO, places=4)
+        self.assertAlmostEqual(hp["phase_b_tts_ratio"], 0.35, places=4)
 
         # Explicit overrides are respected
         hp_ovr = resolve_backbone_hparams(
@@ -270,11 +274,43 @@ class TestAlternatingDecoupledPromotion(unittest.TestCase):
             pitfall_lr_scale=0.70,
             lr_scale_override=0.50,
             phase_b_steps_arg=280,
+            phase_b_tts_ratio_override=0.40,
             sqa_kl_alpha_override=0.75,
         )
         self.assertAlmostEqual(hp_ovr["lr_scale"], 0.50, places=4)
         self.assertEqual(hp_ovr["phase_b_steps"], 280)
+        self.assertAlmostEqual(hp_ovr["phase_b_tts_ratio"], 0.40, places=4)
         self.assertAlmostEqual(hp_ovr["sqa_kl_alpha"], 0.75, places=4)
+
+    def test_phase_b_tts_ratio_pool_weights_and_bounds(self) -> None:
+        # Default 0.35 boosts anchor TTS (v14_open_tts + base_tts) to 0.35 while normalizing cleanly
+        w35 = build_phase_b_pool_weights()
+        self.assertAlmostEqual(sum(w35.values()), 1.0, places=5)
+        self.assertAlmostEqual(w35["v14_open_tts"] + w35["base_tts"], 0.35, places=5)
+        self.assertGreater(w35["v14_open_tts"], w35["base_tts"])
+        self.assertAlmostEqual(w35["rsi_sqa"] + w35["v14_open_sqa"] + w35["base_sqa"] + w35["rsi_tts"], 0.65, places=5)
+
+        # Legacy 0.25 reproduces exact Round 4b proportions
+        w25 = build_phase_b_pool_weights(0.25)
+        self.assertAlmostEqual(w25["rsi_sqa"], 0.25, places=5)
+        self.assertAlmostEqual(w25["rsi_tts"], 0.10, places=5)
+        self.assertAlmostEqual(w25["v14_open_sqa"], 0.25, places=5)
+        self.assertAlmostEqual(w25["base_sqa"], 0.15, places=5)
+        self.assertAlmostEqual(w25["v14_open_tts"], 0.13, places=5)
+        self.assertAlmostEqual(w25["base_tts"], 0.12, places=5)
+
+        # Partial pool subset renormalizes to 1.0
+        w_sub = build_phase_b_pool_weights(0.35, available_pools=("v14_open_sqa", "v14_open_tts", "base_tts"))
+        self.assertEqual(set(w_sub.keys()), {"v14_open_sqa", "v14_open_tts", "base_tts"})
+        self.assertAlmostEqual(sum(w_sub.values()), 1.0, places=5)
+
+        # Out-of-bounds ratios rejected
+        with self.assertRaises(ValueError):
+            build_phase_b_pool_weights(-0.05)
+        with self.assertRaises(ValueError):
+            build_phase_b_pool_weights(0.90)
+        with self.assertRaises(ValueError):
+            resolve_backbone_hparams("backbone-only", pitfall_lr_scale=0.70, phase_b_tts_ratio_override=0.95)
 
     @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
     def test_multi_span_bc_supervision_boost_and_negative_speak_guard(self) -> None:

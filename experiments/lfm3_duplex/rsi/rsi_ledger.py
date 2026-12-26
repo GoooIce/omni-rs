@@ -495,8 +495,42 @@ def read_ledger(rsi_root: Path = DEFAULT_RSI_ROOT) -> List[Dict[str, Any]]:
 DEFAULT_BACKBONE_SQA_KL_ALPHA = 0.72
 DEFAULT_BACKBONE_RSI_KL_ALPHA = 0.55
 DEFAULT_BACKBONE_LR_SCALE = 0.52
-DEFAULT_BACKBONE_PHASE_B_STEPS = 260
+DEFAULT_BACKBONE_PHASE_B_STEPS = 300
+DEFAULT_BACKBONE_PHASE_B_TTS_RATIO = 0.35
 LOCKED_BLIND_EVAL_SEED = 20261225
+
+
+def build_phase_b_pool_weights(
+    phase_b_tts_ratio: float = DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
+    *,
+    available_pools: Optional[Sequence[str]] = None,
+) -> Dict[str, float]:
+    """Compute normalized Phase B Frozen-LM DepthDecoder annealing pool weights.
+
+    Allocates `phase_b_tts_ratio` (default 0.35, raised from 0.25) to anchor TTS pools
+    (`v14_open_tts` 13/25 + `base_tts` 12/25) and distributes `1 - phase_b_tts_ratio`
+    proportionally across `rsi_sqa`, `rsi_tts`, `v14_open_sqa`, and `base_sqa`
+    (preserving the exact Round 4b proportions when `phase_b_tts_ratio == 0.25`).
+    """
+    ratio = float(phase_b_tts_ratio)
+    if not (0.0 <= ratio <= 0.85):
+        raise ValueError(f"phase_b_tts_ratio must be within [0.0, 0.85], got {ratio}")
+
+    rem = 1.0 - ratio
+    raw_weights: Dict[str, float] = {
+        "rsi_sqa": rem * (25.0 / 75.0),
+        "rsi_tts": rem * (10.0 / 75.0),
+        "v14_open_sqa": rem * (25.0 / 75.0),
+        "base_sqa": rem * (15.0 / 75.0),
+        "v14_open_tts": ratio * (13.0 / 25.0),
+        "base_tts": ratio * (12.0 / 25.0),
+    }
+    if available_pools is not None:
+        raw_weights = {k: v for k, v in raw_weights.items() if k in available_pools}
+        if not raw_weights:
+            raise ValueError("No valid Phase B pools available.")
+    total = sum(raw_weights.values())
+    return {k: round(v / total, 6) for k, v in raw_weights.items()}
 
 
 def resolve_round_mode(
@@ -525,6 +559,7 @@ def resolve_backbone_hparams(
     pitfall_lr_scale: float,
     lr_scale_override: Optional[float] = None,
     phase_b_steps_arg: Optional[int] = None,
+    phase_b_tts_ratio_override: Optional[float] = None,
     sqa_kl_alpha_override: Optional[float] = None,
     rsi_sqa_kl_alpha_override: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -542,6 +577,14 @@ def resolve_backbone_hparams(
     else:
         phase_b_steps = DEFAULT_BACKBONE_PHASE_B_STEPS if is_decoupled_backbone else 220
 
+    phase_b_tts_ratio = (
+        float(phase_b_tts_ratio_override)
+        if phase_b_tts_ratio_override is not None
+        else DEFAULT_BACKBONE_PHASE_B_TTS_RATIO
+    )
+    if not (0.0 <= phase_b_tts_ratio <= 0.85):
+        raise ValueError(f"phase_b_tts_ratio must be within [0.0, 0.85], got {phase_b_tts_ratio}")
+
     sqa_kl_alpha = (
         float(sqa_kl_alpha_override)
         if sqa_kl_alpha_override is not None
@@ -555,6 +598,7 @@ def resolve_backbone_hparams(
     return {
         "lr_scale": round(lr_scale, 4),
         "phase_b_steps": int(phase_b_steps),
+        "phase_b_tts_ratio": round(phase_b_tts_ratio, 4),
         "sqa_kl_alpha": round(sqa_kl_alpha, 4),
         "rsi_sqa_kl_alpha": round(rsi_sqa_kl_alpha, 4),
     }

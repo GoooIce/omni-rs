@@ -60,11 +60,14 @@ from p1a_duplex_gates_v2 import (
 )
 from prepare_stage3_rust_assets import extract_postproj_barge_seqs, train_and_calibrate_postproj_barge
 from rsi_ledger import (
+    DEFAULT_BACKBONE_PHASE_B_STEPS,
+    DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     MODEL_DIR,
     READONLY_STAGE3_DIR,
     READONLY_V14C_CKPT,
     RSI_PHASE_A_POOL_WEIGHTS,
     assert_zero_leakage,
+    build_phase_b_pool_weights,
     check_disk_space,
 )
 from train_p1a_gates import extract_split_features, load_jsonl
@@ -105,7 +108,8 @@ def run_phase_a_and_b(
     run_phase_a: bool = True,
     run_phase_b: bool = True,
     phase_a_steps: int = 240,
-    phase_b_steps: int = 260,
+    phase_b_steps: int = DEFAULT_BACKBONE_PHASE_B_STEPS,
+    phase_b_tts_ratio: float = DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     grad_accum: int = 4,
     lm_lr: float = 2.2e-5,
     depth_lr: float = 2.8e-5,
@@ -429,10 +433,17 @@ def run_phase_a_and_b(
     # ---------------- PHASE B: Frozen-LM DepthDecoder Re-alignment ----------------
     final_metrics = dict(best_metrics)
     best_anneal_step = 0
+    pb_weight_map: Dict[str, float] = {}
     if run_phase_b and phase_b_steps > 0:
+        avail_pb_pools = [
+            k for k in ("rsi_sqa", "rsi_tts", "v14_open_sqa", "base_sqa", "v14_open_tts", "base_tts") if pools.get(k)
+        ]
+        pb_weight_map = build_phase_b_pool_weights(phase_b_tts_ratio, available_pools=avail_pb_pools)
+        pb_pools = list(pb_weight_map.keys())
+        pb_weights = [pb_weight_map[k] for k in pb_pools]
         print(
             f"\n[Phase B] Starting {phase_b_steps}-step FROZEN-LM DepthDecoder re-alignment "
-            f"(0 LM drift, lr={anneal_depth_lr})...",
+            f"(0 LM drift, lr={anneal_depth_lr}, tts_ratio={phase_b_tts_ratio:.2f}, weights={pb_weight_map})...",
             flush=True,
         )
         for p in lora_wrapper.parameters():
@@ -440,14 +451,15 @@ def run_phase_a_and_b(
         lora_wrapper.eval()
         dd_opt = torch.optim.AdamW(dd_params, lr=anneal_depth_lr, weight_decay=0.01)
 
-        pb_pools = [k for k in ("rsi_sqa", "rsi_tts", "v14_open_sqa", "base_sqa", "v14_open_tts", "base_tts") if pools.get(k)]
-        pb_raw_w = {"rsi_sqa": 0.25, "rsi_tts": 0.10, "v14_open_sqa": 0.25, "base_sqa": 0.15, "v14_open_tts": 0.13, "base_tts": 0.12}
-        pb_weights = [pb_raw_w[k] for k in pb_pools]
+        w_tts_val = min(0.50, max(0.30, float(phase_b_tts_ratio)))
+        w_sqa_rem = 1.0 - w_tts_val
+        w_open_val = w_sqa_rem * (0.45 / 0.70)
+        w_base_val = w_sqa_rem * (0.25 / 0.70)
 
         best_aud_combo = (
-            0.45 * best_metrics["val_open_sqa_audio_loss"]
-            + 0.25 * best_metrics["val_base_sqa_audio_loss"]
-            + 0.30 * best_metrics["val_base_tts_audio_loss"]
+            w_open_val * best_metrics["val_open_sqa_audio_loss"]
+            + w_base_val * best_metrics["val_base_sqa_audio_loss"]
+            + w_tts_val * best_metrics["val_base_tts_audio_loss"]
         )
         anneal_eval_every = max(1, min(50, phase_b_steps))
         w_a2: List[float] = []
@@ -480,13 +492,14 @@ def run_phase_a_and_b(
                     lam_listener_opf=0.30, lam_speaker_opf=0.10, tap_layer_idx=tap_layer_idx,
                 )
                 aud_combo = (
-                    0.45 * vm2["val_open_sqa_audio_loss"]
-                    + 0.25 * vm2["val_base_sqa_audio_loss"]
-                    + 0.30 * vm2["val_base_tts_audio_loss"]
+                    w_open_val * vm2["val_open_sqa_audio_loss"]
+                    + w_base_val * vm2["val_base_sqa_audio_loss"]
+                    + w_tts_val * vm2["val_base_tts_audio_loss"]
                 )
                 print(
                     f"  [Phase B astep {astep:3d}/{phase_b_steps}] train_aud={sum(w_a2)/max(1,len(w_a2)):.4f} "
-                    f"aud_combo={aud_combo:.4f} (best={best_aud_combo:.4f}) ({time.perf_counter()-t_pb:.1f}s)",
+                    f"aud_combo={aud_combo:.4f} (best={best_aud_combo:.4f}) "
+                    f"val_tts={vm2['val_base_tts_audio_loss']:.4f} ({time.perf_counter()-t_pb:.1f}s)",
                     flush=True,
                 )
                 w_a2.clear()
@@ -506,7 +519,11 @@ def run_phase_a_and_b(
                         v13a_ckpt=warm_start_ckpt, dd_init_ckpt=warm_start_ckpt,
                         step=best_step, anneal_steps=astep, metrics=vm2, ap_schema=ap_schema, dd_schema=dd_schema,
                         lm_param_cnt=lm_param_cnt, opf_audit=aud_opf,
-                        args_dict={"phase": "phase_b", "anneal_depth_lr": anneal_depth_lr},
+                        args_dict={
+                            "phase": "phase_b",
+                            "anneal_depth_lr": anneal_depth_lr,
+                            "phase_b_tts_ratio": round(float(phase_b_tts_ratio), 4),
+                        },
                     )
 
     # Ensure `best_dir` exists even if Phase B was skipped
@@ -539,6 +556,8 @@ def run_phase_a_and_b(
         "run_phase_b": run_phase_b,
         "phase_a_steps": phase_a_steps,
         "phase_b_steps": phase_b_steps,
+        "phase_b_tts_ratio": round(float(phase_b_tts_ratio), 4),
+        "phase_b_pool_weights": pb_weight_map,
         "lm_lr": lm_lr,
         "depth_lr": depth_lr,
         "anneal_depth_lr": anneal_depth_lr,

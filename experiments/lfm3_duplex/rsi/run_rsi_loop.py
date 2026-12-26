@@ -46,6 +46,7 @@ from promotion_gate import (
 from rsi_ledger import (
     DEFAULT_BACKBONE_LR_SCALE,
     DEFAULT_BACKBONE_PHASE_B_STEPS,
+    DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     DEFAULT_BACKBONE_RSI_KL_ALPHA,
     DEFAULT_BACKBONE_SQA_KL_ALPHA,
     DEFAULT_RSI_ROOT,
@@ -229,6 +230,7 @@ def run_single_round(
     timing_synth_count: int = 30,
     phase_a_steps: int = 240,
     phase_b_steps: Optional[int] = None,
+    phase_b_tts_ratio_override: Optional[float] = None,
     phase_c_epochs: int = 22,
     lr_scale_override: Optional[float] = None,
     sqa_kl_alpha_override: Optional[float] = None,
@@ -250,11 +252,13 @@ def run_single_round(
         pitfall_lr_scale=float(pitfalls["recommended_lr_scale"]),
         lr_scale_override=lr_scale_override,
         phase_b_steps_arg=phase_b_steps,
+        phase_b_tts_ratio_override=phase_b_tts_ratio_override,
         sqa_kl_alpha_override=sqa_kl_alpha_override,
         rsi_sqa_kl_alpha_override=rsi_sqa_kl_alpha_override,
     )
     lr_scale = float(hp["lr_scale"])
     eff_phase_b_steps = int(hp["phase_b_steps"])
+    eff_phase_b_tts_ratio = float(hp["phase_b_tts_ratio"])
     sqa_kl_alpha = float(hp["sqa_kl_alpha"])
     rsi_sqa_kl_alpha = float(hp["rsi_sqa_kl_alpha"])
     free_gb_start = check_disk_space(min_free_gb=15.0, path=rsi_root)
@@ -264,7 +268,7 @@ def run_single_round(
     print(
         f"\n==================== RSI ROUND {round_id} START (mode={mode}, champ={champ['label']}, "
         f"free={free_gb_start:.1f} GiB, lr_scale={lr_scale:.2f}, kl={sqa_kl_alpha:.2f}/{rsi_sqa_kl_alpha:.2f}, "
-        f"pb_steps={eff_phase_b_steps}) ====================",
+        f"pb_steps={eff_phase_b_steps}, pb_tts={eff_phase_b_tts_ratio:.2f}) ====================",
         flush=True,
     )
 
@@ -408,6 +412,7 @@ def run_single_round(
                 run_phase_b=bool(phases["phase_b"]),
                 phase_a_steps=phase_a_steps,
                 phase_b_steps=eff_phase_b_steps,
+                phase_b_tts_ratio=eff_phase_b_tts_ratio,
                 lm_lr=2.2e-5 * lr_scale,
                 depth_lr=2.8e-5 * lr_scale,
                 anneal_depth_lr=2.5e-5 * lr_scale,
@@ -638,7 +643,13 @@ def main() -> int:
         "--phase-b-steps",
         type=int,
         default=None,
-        help="Optional override for Phase B frozen-LM DepthDecoder anneal steps (default: 260 in backbone-only, 220 in full)",
+        help=f"Optional override for Phase B frozen-LM DepthDecoder anneal steps (default: {DEFAULT_BACKBONE_PHASE_B_STEPS} in backbone-only, 220 in full)",
+    )
+    parser.add_argument(
+        "--phase-b-tts-ratio",
+        type=float,
+        default=None,
+        help=f"Optional override for Phase B anchor TTS ratio (v14_open_tts + base_tts, default: {DEFAULT_BACKBONE_PHASE_B_TTS_RATIO:.2f})",
     )
     parser.add_argument("--phase-c-epochs", type=int, default=22)
     parser.add_argument("--lr-scale", type=float, default=None, help="Optional override for backbone lr_scale")
@@ -721,6 +732,7 @@ def main() -> int:
             timing_synth_count=args.timing_synth,
             phase_a_steps=args.phase_a_steps,
             phase_b_steps=args.phase_b_steps,
+            phase_b_tts_ratio_override=args.phase_b_tts_ratio,
             phase_c_epochs=args.phase_c_epochs,
             lr_scale_override=args.lr_scale,
             sqa_kl_alpha_override=args.sqa_kl_alpha,
