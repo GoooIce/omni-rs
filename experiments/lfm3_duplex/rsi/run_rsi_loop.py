@@ -107,6 +107,7 @@ def ensure_round0_baseline(
         r0_dir / "eval_aux",
         audio_temperature=audio_temperature,
         seed=LOCKED_BLIND_EVAL_SEED,
+        eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
         device=device,
     )
     blind_metrics = {
@@ -488,6 +489,33 @@ def run_single_round(
             champ_blind_for_gate["e01_e10"], champ_blind_for_gate["aux"]
         )
 
+    # Pair Champion locked aux on the exact same 3-seed per-item median protocol if champion.json lacks it
+    champ_aux_existing = champ["locked_blind_metrics"]["aux"]
+    if (
+        list(champ_aux_existing.get("eval_seeds") or []) != list(PAIRED_LOCKED_EVAL_SEEDS)
+        or champ_aux_existing.get("agg_mode") != "per_item_median"
+    ):
+        champ_aux_rep_p = round_dir / "eval_aux_champion" / "aux_blind_report.json"
+        if champ_aux_rep_p.is_file():
+            champ_aux_rep = json.loads(champ_aux_rep_p.read_text(encoding="utf-8"))
+        else:
+            print(
+                f"[Round {round_id}] Scoring current Champion ({champ['label']}) on paired 3-seed Locked Aux...",
+                flush=True,
+            )
+            champ_aux_rep = evaluate_locked_aux_blind_suite(
+                champ_ckpt_dir,
+                round_dir / "eval_aux_champion",
+                audio_temperature=audio_temperature,
+                seed=locked_eval_seed,
+                eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
+                device=device,
+            )
+        champ_blind_for_gate["aux"] = champ_aux_rep["metrics"]
+        champ_blind_for_gate["blind_composite"] = compute_blind_composite(
+            champ_blind_for_gate["e01_e10"], champ_blind_for_gate["aux"]
+        )
+
     cand_e01_rep = evaluate_locked_e01_e10_rust(
         cand_merged_dir,
         cand_gates_path,
@@ -504,11 +532,12 @@ def run_single_round(
             round_dir / "eval_aux_candidate",
             audio_temperature=audio_temperature,
             seed=locked_eval_seed,
+            eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
             device=device,
         )
     else:
-        # Backbone weights untouched -> aux metrics identical to champion
-        cand_aux_rep = {"metrics": dict(champ["locked_blind_metrics"]["aux"]), "reused_from_champion": True}
+        # Backbone weights untouched -> aux metrics identical to paired champion
+        cand_aux_rep = {"metrics": dict(champ_blind_for_gate["aux"]), "reused_from_champion": True}
 
     cand_canary_rep = evaluate_rotating_canary_rust(
         cand_merged_dir,

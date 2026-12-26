@@ -22,7 +22,13 @@ if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
 
 from multi_axis_judge import build_failure_clusters, detect_repetition_loop, score_axis1_episode
-from promotion_gate import evaluate_pareto_promotion
+from promotion_gate import (
+    PAIRED_LOCKED_EVAL_SEEDS,
+    aggregate_paired_aux_seed_runs,
+    derive_item_eval_seed,
+    evaluate_pareto_promotion,
+    seed_eval_rng,
+)
 from rsi_ledger import (
     DEFAULT_BACKBONE_LR_SCALE,
     DEFAULT_BACKBONE_PHASE_B_STEPS,
@@ -246,6 +252,119 @@ class TestParetoPromotionGate(unittest.TestCase):
         v_reg = evaluate_pareto_promotion(ch_b, ca_b_reg, ch_c, ca_c, mode="gates-only")
         self.assertEqual(v_reg["decision"], "ROLLED_BACK")
         self.assertFalse(v_reg["zero_regression_passed"])
+
+    def test_paired_aux_3seed_median_and_deterministic_rng_seeding(self) -> None:
+        # 1. Per-(item_id, seed) derivation is deterministic, order-independent, and distinct across items & seeds
+        s_a1 = derive_item_eval_seed("tts_guided:TTS01", PAIRED_LOCKED_EVAL_SEEDS[0])
+        s_a1_rep = derive_item_eval_seed("tts_guided:TTS01", PAIRED_LOCKED_EVAL_SEEDS[0])
+        s_a2 = derive_item_eval_seed("tts_guided:TTS01", PAIRED_LOCKED_EVAL_SEEDS[1])
+        s_b1 = derive_item_eval_seed("tts_guided:TTS02", PAIRED_LOCKED_EVAL_SEEDS[0])
+        self.assertEqual(s_a1, s_a1_rep)
+        self.assertNotEqual(s_a1, s_a2)
+        self.assertNotEqual(s_a1, s_b1)
+        self.assertGreaterEqual(s_a1, 0)
+        self.assertLessEqual(s_a1, 0x7FFFFFFF)
+
+        # Deterministic RNG reset reproduces identical draws regardless of intermediate draws
+        import random as _py_random
+
+        seed_eval_rng(s_a1, "cpu")
+        draw1 = [_py_random.random() for _ in range(5)]
+        _ = [_py_random.random() for _ in range(17)]  # simulate variable-length earlier item
+        seed_eval_rng(s_a1, "cpu")
+        draw2 = [_py_random.random() for _ in range(5)]
+        self.assertEqual(draw1, draw2)
+        if HAS_ML_DEPS:
+            seed_eval_rng(s_a1, "cpu")
+            t1 = torch.rand(4).tolist()
+            _ = torch.rand(99)
+            seed_eval_rng(s_a1, "cpu")
+            t2 = torch.rand(4).tolist()
+            self.assertEqual(t1, t2)
+
+        # 2. Per-item 3-seed median filters single-seed T=0.4 CER outlier while preserving strict guardrails
+        ood_ids = ["test_E01", "test_E09_open_qa"]
+        human_ids = ["H01"]
+        tts_ids = ["TTS01", "TTS02"]
+
+        def _vqa(cer: float, on_topic: bool = True, empty_or_eng: bool = False) -> dict:
+            return {
+                "tag": "X",
+                "visible_text": "回复",
+                "decoded_audio_stock_asr": "回复",
+                "speech_vs_text_align_cer": cer,
+                "auto_mixed_start": True,
+                "on_topic_direct_zh": on_topic,
+                "is_empty_or_english": empty_or_eng,
+                "is_english_or_gibberish": empty_or_eng or (cer >= 0.70),
+            }
+
+        def _tts(cer: float, empty_or_eng: bool = False) -> dict:
+            return {
+                "target_text": "示例句子",
+                "decoded_audio_stock_asr": "示例句子",
+                "speech_vs_text_align_cer": cer,
+                "is_empty_or_english": empty_or_eng,
+                "is_english_or_gibberish": empty_or_eng or (cer >= 0.70),
+            }
+
+        seed_runs = [
+            {
+                "seed": PAIRED_LOCKED_EVAL_SEEDS[0],
+                "voice_qa": {"test_E01": _vqa(0.10), "test_E09_open_qa": _vqa(0.20), "H01": _vqa(0.05)},
+                "tts_guided": {"TTS01": _tts(0.12), "TTS02": _tts(0.75)},  # single-seed outlier on TTS02
+            },
+            {
+                "seed": PAIRED_LOCKED_EVAL_SEEDS[1],
+                "voice_qa": {"test_E01": _vqa(0.30), "test_E09_open_qa": _vqa(0.22), "H01": _vqa(0.08)},
+                "tts_guided": {"TTS01": _tts(0.16), "TTS02": _tts(0.18)},
+            },
+            {
+                "seed": PAIRED_LOCKED_EVAL_SEEDS[2],
+                "voice_qa": {"test_E01": _vqa(0.20), "test_E09_open_qa": _vqa(0.24), "H01": _vqa(0.11)},
+                "tts_guided": {"TTS01": _tts(0.14), "TTS02": _tts(0.22)},
+            },
+        ]
+        text_qa = {f"q{i}": {"on_topic_direct_zh": True} for i in range(7)}
+        asr = {"test_E09_open_qa": {"stream_asr_cer": 0.1875}, "H01": {"stream_asr_cer": 0.30}}
+
+        agg = aggregate_paired_aux_seed_runs(
+            seed_runs, ood_ids, human_ids, tts_ids, text_qa=text_qa, asr=asr, eval_seeds=PAIRED_LOCKED_EVAL_SEEDS
+        )
+        m = agg["metrics"]
+        # Per-item medians: E01=0.20, E09=0.22, H01=0.08 -> all=(0.20+0.22+0.08)/3=0.1667, ood=0.21, h3=0.08
+        # TTS medians: TTS01=0.14, TTS02=0.22 (outlier 0.75 filtered!) -> tts5=(0.14+0.22)/2=0.18
+        self.assertAlmostEqual(m["all10_align_cer"], 0.1667, places=4)
+        self.assertAlmostEqual(m["ood7_align_cer"], 0.21, places=4)
+        self.assertAlmostEqual(m["human3_align_cer"], 0.08, places=4)
+        self.assertAlmostEqual(m["tts5_align_cer"], 0.18, places=4)
+        self.assertEqual(m["gibberish_count"], 0)
+        self.assertEqual(m["eval_seeds"], list(PAIRED_LOCKED_EVAL_SEEDS))
+        self.assertEqual(m["agg_mode"], "per_item_median")
+
+        # 3. Strict 3/3 guardrail: even a single-seed empty/English failure MUST trigger gibberish_count >= 1
+        seed_runs_eng = json.loads(json.dumps(seed_runs))
+        seed_runs_eng[0]["tts_guided"]["TTS01"] = _tts(0.95, empty_or_eng=True)
+        agg_eng = aggregate_paired_aux_seed_runs(
+            seed_runs_eng, ood_ids, human_ids, tts_ids, text_qa=text_qa, asr=asr, eval_seeds=PAIRED_LOCKED_EVAL_SEEDS
+        )
+        self.assertEqual(agg_eng["metrics"]["gibberish_count"], 1)
+
+        # 4. Persistent high CER (>= 2/3 seeds >= 0.70 -> median >= 0.70) MUST trigger gibberish_count >= 1
+        seed_runs_bad = json.loads(json.dumps(seed_runs))
+        seed_runs_bad[1]["tts_guided"]["TTS02"] = _tts(0.72, empty_or_eng=False)
+        agg_bad = aggregate_paired_aux_seed_runs(
+            seed_runs_bad, ood_ids, human_ids, tts_ids, text_qa=text_qa, asr=asr, eval_seeds=PAIRED_LOCKED_EVAL_SEEDS
+        )
+        self.assertEqual(agg_bad["metrics"]["gibberish_count"], 1)
+
+        # 5. evaluate_pareto_promotion enforces matching eval_seeds on paired aux metrics
+        ch_b = self._base_blind()
+        ca_b = json.loads(json.dumps(ch_b))
+        ch_b["aux"]["eval_seeds"] = list(PAIRED_LOCKED_EVAL_SEEDS)
+        ca_b["aux"]["eval_seeds"] = [20261225, 20271232, 99999999]
+        with self.assertRaises(ValueError):
+            evaluate_pareto_promotion(ch_b, ca_b, self._base_canary(), self._base_canary())
 
 
 class TestAlternatingDecoupledPromotion(unittest.TestCase):

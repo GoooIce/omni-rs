@@ -22,12 +22,15 @@ Enforces strict Zero-Regression Pareto promotion rules:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
+import random
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import wave
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
@@ -63,6 +66,208 @@ from multi_axis_judge import (
 from rsi_ledger import MODEL_DIR, RELEASE_BINARY
 
 PAIRED_LOCKED_EVAL_SEEDS: Tuple[int, ...] = (20261225, 20271232, 20281239)
+
+
+def derive_item_eval_seed(item_id: str, base_seed: int) -> int:
+    """Derive a cross-process deterministic 31-bit RNG seed for a specific `(item_id, base_seed)` pair."""
+    digest = hashlib.sha256(f"{int(base_seed)}::{item_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
+
+
+def seed_eval_rng(seed: int, device: str = "cpu") -> int:
+    """Deterministically reset Python, NumPy, PyTorch CPU, and MPS RNGs for paired per-item evaluation."""
+    s = int(seed) & 0x7FFFFFFF
+    random.seed(s)
+    try:
+        import numpy as np
+        np.random.seed(s)
+    except ImportError:
+        pass
+    try:
+        import torch
+        torch.manual_seed(s)
+        if device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "manual_seed"):
+            torch.mps.manual_seed(s)
+    except ImportError:
+        pass
+    return s
+
+
+def _median_float(values: Sequence[float]) -> float:
+    vals = sorted(float(v) for v in values)
+    if not vals:
+        return 0.0
+    mid = len(vals) // 2
+    return vals[mid] if (len(vals) % 2 == 1) else 0.5 * (vals[mid - 1] + vals[mid])
+
+
+def _write_pcm24k_wav(pcm_24k: Sequence[float], out_path: Path) -> None:
+    import numpy as np
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.clip(np.asarray(pcm_24k, dtype=np.float32), -1.0, 1.0)
+    pcm16 = (arr * 32767.0).astype("<i2")
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm16.tobytes())
+
+
+def aggregate_paired_aux_seed_runs(
+    seed_runs: Sequence[Dict[str, Any]],
+    ood_ids: Sequence[str],
+    human_ids: Sequence[str],
+    tts_ids: Sequence[str],
+    *,
+    text_qa: Dict[str, Any],
+    asr: Dict[str, Any],
+    eval_seeds: Sequence[int],
+) -> Dict[str, Any]:
+    """Aggregate paired multi-seed locked aux runs using per-item 3-seed median CER.
+
+    Hard guardrails stay strict:
+      - `text_qa_passed` is checked identically (`7/7`).
+      - Any empty-audio or English-drift failure on ANY seed counts as gibberish (`3/3` strict).
+      - Persistent unintelligibility (`per-item median CER >= 0.70`) counts as gibberish.
+      - Single-seed `T=0.4` CER outliers are denoised via per-item 3-seed median before group averaging.
+    """
+    if not seed_runs:
+        raise ValueError("seed_runs must be non-empty")
+
+    all_ids = list(ood_ids) + list(human_ids)
+    n_seeds = len(seed_runs)
+
+    def _mean(xs: Sequence[float]) -> float:
+        return round(sum(float(x) for x in xs) / float(len(xs)), 4) if xs else 0.0
+
+    def _is_empty_or_english(rec: Dict[str, Any]) -> bool:
+        if "is_empty_or_english" in rec:
+            return bool(rec["is_empty_or_english"])
+        return bool(rec.get("is_english_or_gibberish", False)) and float(rec.get("speech_vs_text_align_cer", 1.0)) < 0.70
+
+    def _median_run_index(recs: Sequence[Dict[str, Any]]) -> int:
+        order = sorted(range(len(recs)), key=lambda idx: (float(recs[idx]["speech_vs_text_align_cer"]), idx))
+        return order[len(order) // 2]
+
+    per_item_voice_qa: Dict[str, Dict[str, Any]] = {}
+    voice_qa_gibberish = 0
+    ood_rule_on_topic = 0
+    human_rule_on_topic = 0
+    for sid in all_ids:
+        recs = [run["voice_qa"][sid] for run in seed_runs]
+        cers = [float(r["speech_vs_text_align_cer"]) for r in recs]
+        med_cer = round(_median_float(cers), 4)
+        med_idx = _median_run_index(recs)
+        med_rec = recs[med_idx]
+        item_gib = any(_is_empty_or_english(r) for r in recs) or (med_cer >= 0.70)
+        if item_gib:
+            voice_qa_gibberish += 1
+        on_topic_votes = sum(1 for r in recs if bool(r.get("on_topic_direct_zh", False)))
+        item_on_topic = (on_topic_votes * 2) >= n_seeds
+        if sid in ood_ids and item_on_topic:
+            ood_rule_on_topic += 1
+        if sid in human_ids and item_on_topic:
+            human_rule_on_topic += 1
+        per_item_voice_qa[sid] = {
+            "tag": med_rec.get("tag", sid),
+            "kind": med_rec.get("kind", "ood" if sid in ood_ids else "human"),
+            "visible_text": med_rec.get("visible_text", ""),
+            "asr": med_rec.get("decoded_audio_stock_asr", med_rec.get("stock_asr_hyp", "")),
+            "align_cer": med_cer,
+            "align_cer_per_seed": [round(c, 4) for c in cers],
+            "median_seed": int(eval_seeds[med_idx]),
+            "on_topic_direct_zh": item_on_topic,
+            "is_english_or_gibberish": item_gib,
+        }
+
+    per_item_tts: Dict[str, Dict[str, Any]] = {}
+    tts_gibberish = 0
+    for tid in tts_ids:
+        recs = [run["tts_guided"][tid] for run in seed_runs]
+        cers = [float(r["speech_vs_text_align_cer"]) for r in recs]
+        med_cer = round(_median_float(cers), 4)
+        med_idx = _median_run_index(recs)
+        med_rec = recs[med_idx]
+        item_gib = any(_is_empty_or_english(r) for r in recs) or (med_cer >= 0.70)
+        if item_gib:
+            tts_gibberish += 1
+        per_item_tts[tid] = {
+            "target_text": med_rec.get("target_text", ""),
+            "asr": med_rec.get("decoded_audio_stock_asr", ""),
+            "align_cer": med_cer,
+            "align_cer_per_seed": [round(c, 4) for c in cers],
+            "median_seed": int(eval_seeds[med_idx]),
+            "median_seed_index": med_idx,
+            "is_english_or_gibberish": item_gib,
+        }
+
+    all10_cer = _mean([per_item_voice_qa[sid]["align_cer"] for sid in all_ids])
+    ood7_cer = _mean([per_item_voice_qa[sid]["align_cer"] for sid in ood_ids])
+    human3_cer = _mean([per_item_voice_qa[sid]["align_cer"] for sid in human_ids])
+    tts5_cer = _mean([per_item_tts[tid]["align_cer"] for tid in tts_ids])
+
+    per_seed_summaries: List[Dict[str, Any]] = []
+    for s_idx, run in enumerate(seed_runs):
+        s_all10 = _mean([run["voice_qa"][sid]["speech_vs_text_align_cer"] for sid in all_ids])
+        s_ood7 = _mean([run["voice_qa"][sid]["speech_vs_text_align_cer"] for sid in ood_ids])
+        s_h3 = _mean([run["voice_qa"][sid]["speech_vs_text_align_cer"] for sid in human_ids])
+        s_tts5 = _mean([run["tts_guided"][tid]["speech_vs_text_align_cer"] for tid in tts_ids])
+        s_vqa_gib = sum(1 for sid in all_ids if bool(run["voice_qa"][sid].get("is_english_or_gibberish", False)))
+        s_tts_gib = sum(1 for tid in tts_ids if bool(run["tts_guided"][tid].get("is_english_or_gibberish", False)))
+        s_auto_mix = sum(1 for sid in all_ids if bool(run["voice_qa"][sid].get("auto_mixed_start", False)))
+        per_seed_summaries.append({
+            "seed": int(eval_seeds[s_idx]),
+            "all10_align_cer": s_all10,
+            "ood7_align_cer": s_ood7,
+            "human3_align_cer": s_h3,
+            "tts5_align_cer": s_tts5,
+            "gibberish_count": int(s_vqa_gib + s_tts_gib),
+            "auto_mixed_start_hits": int(s_auto_mix),
+        })
+
+    e09_asr_cer: Optional[float] = None
+    if "test_E09_open_qa" in asr:
+        e09_asr_cer = float(asr["test_E09_open_qa"]["stream_asr_cer"])
+    else:
+        for sid, ar in asr.items():
+            if "E09" in str(ar.get("tag", "")) or "E09" in sid:
+                e09_asr_cer = float(ar["stream_asr_cer"])
+                break
+
+    human_asr_cer = _mean([float(asr[sid]["stream_asr_cer"]) for sid in human_ids if sid in asr])
+    text_qa_passed = sum(1 for v in text_qa.values() if bool(v.get("on_topic_direct_zh", False)))
+    text_qa_total = len(text_qa)
+    auto_mixed_min = min(r["auto_mixed_start_hits"] for r in per_seed_summaries)
+    gibberish_total = int(voice_qa_gibberish + tts_gibberish)
+
+    metrics = {
+        "text_qa_passed": text_qa_passed,
+        "text_qa_total": text_qa_total,
+        "e09_asr_cer": round(float(e09_asr_cer), 4) if e09_asr_cer is not None else 1.0,
+        "human3_asr_cer_mean": human_asr_cer,
+        "all10_align_cer": all10_cer,
+        "ood7_align_cer": ood7_cer,
+        "human3_align_cer": human3_cer,
+        "tts5_align_cer": tts5_cer,
+        "all10_align_cer_per_seed": [r["all10_align_cer"] for r in per_seed_summaries],
+        "human3_align_cer_per_seed": [r["human3_align_cer"] for r in per_seed_summaries],
+        "tts5_align_cer_per_seed": [r["tts5_align_cer"] for r in per_seed_summaries],
+        "gibberish_count": gibberish_total,
+        "gibberish_per_seed": [r["gibberish_count"] for r in per_seed_summaries],
+        "auto_mixed_start_hits": auto_mixed_min,
+        "ood7_rule_on_topic": ood_rule_on_topic,
+        "human3_rule_on_topic": human_rule_on_topic,
+        "eval_seed": int(eval_seeds[0]),
+        "eval_seeds": [int(s) for s in eval_seeds],
+        "agg_mode": "per_item_median",
+    }
+    return {
+        "metrics": metrics,
+        "per_seed": per_seed_summaries,
+        "voice_qa_texts": per_item_voice_qa,
+        "tts_guided_texts": per_item_tts,
+    }
 
 
 def run_rust_eval_p1a(
@@ -314,114 +519,349 @@ def evaluate_locked_e01_e10_rust(
     return report
 
 
+def _run_seeded_voice_qa_nothink(
+    full_omni: Any,
+    processor: Any,
+    wav_16k: Any,
+    f_proj: Any,
+    sys_prompt: str,
+    device: str,
+    *,
+    item_seed: int,
+    audio_temperature: float = 0.4,
+    audio_repetition_penalty: float = 1.2,
+    max_new_tokens: int = 640,
+) -> Dict[str, Any]:
+    """Run single No-Think voice QA item with deterministic per-(item_id, seed) RNG reset."""
+    import numpy as np
+    import torch
+    from eval_stage1b_interleaved import _extract_valid_frames
+
+    conv = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": [{"type": "audio", "audio": np.asarray(wav_16k, dtype=np.float32)}]},
+    ]
+    batch = processor.apply_chat_template(
+        conv,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+    )
+    audio_tok_id = int(full_omni.config.audio_token_id)
+    mixed_start_id = int(full_omni.config.mixed_start_token_id)
+    audio_out_id = int(full_omni.config.audio_out_token_id)
+    eos_code = int(full_omni.config.audio_eos_code)
+
+    ids_1d = batch["input_ids"][0].tolist()
+    pos = [i for i, t in enumerate(ids_1d) if t == audio_tok_id]
+    n_tok = int(f_proj.shape[0])
+    new_ids = ids_1d[: pos[0]] + [audio_tok_id] * n_tok + ids_1d[pos[-1] + 1 :]
+    batch["input_ids"] = torch.tensor([new_ids], dtype=torch.long)
+    batch["attention_mask"] = torch.ones_like(batch["input_ids"])
+    batch = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
+    plen = int(batch["input_ids"].shape[1])
+
+    orig_fn = full_omni.model.get_audio_features
+    full_omni.model.get_audio_features = lambda input_features, feature_attention_mask: f_proj
+    try:
+        seed_eval_rng(item_seed, device)
+        with torch.no_grad():
+            out = full_omni.generate(
+                **batch,
+                max_new_tokens=max_new_tokens,
+                generation_mode=None,
+                do_sample=False,
+                audio_temperature=float(audio_temperature),
+                audio_repetition_penalty=float(audio_repetition_penalty),
+                return_audio_eos=True,
+            )
+        if device == "mps" and hasattr(torch, "mps"):
+            torch.mps.synchronize()
+    finally:
+        full_omni.model.get_audio_features = orig_fn
+
+    gen_ids = out.sequences[0, plen : int(out.sequence_lengths[0])].tolist()
+    auto_mixed = mixed_start_id in gen_ids
+    pre_mixed_tokens = gen_ids.index(mixed_start_id) if auto_mixed else len(gen_ids)
+    tokens_before_first_audio = gen_ids.index(audio_out_id) if audio_out_id in gen_ids else len(gen_ids)
+    raw_text = processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+    vis_txt = raw_text.replace("<think>", "").replace("</think>", "").strip()
+    frames, hit_eos = _extract_valid_frames(out, eos_code)
+    return {
+        "visible_text": vis_txt,
+        "auto_mixed_start": auto_mixed,
+        "pre_mixed_tokens": int(pre_mixed_tokens),
+        "tokens_before_first_audio": int(tokens_before_first_audio),
+        "num_valid_frames": len(frames),
+        "hit_audio_eos": hit_eos,
+        "frames": frames,
+    }
+
+
+def _run_seeded_fixed_tts_guided(
+    full_omni: Any,
+    processor: Any,
+    target_text: str,
+    device: str,
+    *,
+    item_seed: int,
+    audio_temperature: float = 0.4,
+    audio_repetition_penalty: float = 1.2,
+) -> Dict[str, Any]:
+    """Run single fixed OOD TTS item with deterministic per-(item_id, seed) RNG reset."""
+    import torch
+    from eval_stage1b_interleaved import TTS_INTERLEAVED_ZH_SYS, _extract_valid_frames
+
+    conv = [
+        {"role": "system", "content": TTS_INTERLEAVED_ZH_SYS},
+        {"role": "user", "content": target_text},
+    ]
+    batch = processor.apply_chat_template(
+        conv,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+    )
+    batch = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
+    eos_code = int(full_omni.config.audio_eos_code)
+    seed_eval_rng(item_seed, device)
+    with torch.no_grad():
+        out = full_omni.generate(
+            **batch,
+            max_new_tokens=512,
+            generation_mode="interleaved",
+            do_sample=False,
+            audio_temperature=float(audio_temperature),
+            audio_repetition_penalty=float(audio_repetition_penalty),
+            return_audio_eos=True,
+        )
+    if device == "mps" and hasattr(torch, "mps"):
+        torch.mps.synchronize()
+    frames, hit_eos = _extract_valid_frames(out, eos_code)
+    return {"num_valid_frames": len(frames), "hit_audio_eos": hit_eos, "frames": frames}
+
+
 def evaluate_locked_aux_blind_suite(
     ckpt_dir: Path,
     out_dir: Path,
     *,
     audio_temperature: float = 0.4,
     seed: int = 20261225,
+    eval_seeds: Optional[Tuple[int, ...]] = PAIRED_LOCKED_EVAL_SEEDS,
     device: str = "mps",
 ) -> Dict[str, Any]:
-    """Evaluate locked H01-H03 + TTS01-05 + Pure-Text 7/7 + E09 ASR + 0/15 gibberish (exact V14c protocol)."""
+    """Evaluate locked H01-H03 + TTS01-05 + Pure-Text 7/7 + E09 ASR + 0/15 gibberish with paired per-item 3-seed median."""
+    import numpy as np
     import torch
+    import local_hooks as LH
     import run_diag as RD
-    from eval_v13a_midpoint import apply_v13_checkpoint, extract_pre_projector_stream_768
-    from eval_v14c import collect_nothink_at_temp
-    from eval_v15 import score_v15_temp_stock_asr
+    from eval_stage1_zh_qa import (
+        ASR_SYSTEM_PROMPT,
+        QA_SYSTEM_PROMPT,
+        _ascii_alpha_ratio,
+        _cjk_ratio,
+        classify_qa_response,
+    )
+    from eval_stage1b_interleaved import FIXED_TTS_OOD_SENTENCES, analyze_pcm_health
+    from eval_v13a_midpoint import (
+        apply_v13_checkpoint,
+        extract_pre_projector_stream_768,
+        run_nothink_audio_text_gen,
+        run_nothink_text_qa,
+    )
+    from eval_zh_duplex import zh_cer
     from train_zh_duplex import _import_loop_lfm3, _resolve_device, _resolve_dtype
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = _resolve_device(device)
     dtype = _resolve_dtype("bf16", dev)
-    torch.manual_seed(int(seed))
-    if dev == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "manual_seed"):
-        torch.mps.manual_seed(int(seed))
+    seeds_tuple = tuple(int(s) for s in (eval_seeds if eval_seeds else (seed,)))
 
     ood_samples, human_samples, _ = RD.build_samples()
     all_samples = ood_samples + human_samples
     ood_ids = [s["sample_id"] for s in ood_samples]
     human_ids = [s["sample_id"] for s in human_samples]
+    tts_ids = [tid for tid, _ in FIXED_TTS_OOD_SENTENCES]
 
     loop_mod = _import_loop_lfm3()
     full_omni, processor = loop_mod.load_lfm3_omni_full(str(MODEL_DIR), device=dev, dtype=dtype)
     full_omni.eval()
+
+    text_qa_res: Dict[str, Any] = {}
+    asr_res: Dict[str, Any] = {}
+    seed_runs: List[Dict[str, Any]] = []
+    tts_pcms_by_seed: List[Dict[str, List[float]]] = []
     try:
         enc768_map = {
             s["sample_id"]: extract_pre_projector_stream_768(full_omni, processor, s["wav_16k"], dev, dtype)
             for s in all_samples
         }
         with apply_v13_checkpoint(full_omni, ckpt_dir, dev, dtype):
-            res = collect_nothink_at_temp(
-                f"RSI_Aux({ckpt_dir.parent.name})",
-                full_omni,
-                processor,
-                ood_samples,
-                human_samples,
-                enc768_map,
-                dev,
-                dtype,
-                audio_temperature=audio_temperature,
-                include_text_asr=True,
+            proj_feats = {
+                sid: full_omni.model.audio_projector(enc.to(device=dev, dtype=dtype)).detach()
+                for sid, enc in enc768_map.items()
+            }
+            # 1. Greedy deterministic text QA (7/7) + 160 ms streaming ASR (evaluated once)
+            for s in ood_samples:
+                sid = s["sample_id"]
+                seed_eval_rng(derive_item_eval_seed(f"text_qa:{sid}", seeds_tuple[0]), dev)
+                txt = run_nothink_text_qa(full_omni, processor, s["user_text"], dev)
+                ev = classify_qa_response(sid, s["user_text"], txt, s["gt_assistant_text"])
+                text_qa_res[sid] = {"tag": s["tag"], "user_text": s["user_text"], "response": txt, **ev}
+            for s in all_samples:
+                sid = s["sample_id"]
+                seed_eval_rng(derive_item_eval_seed(f"stream_asr:{sid}", seeds_tuple[0]), dev)
+                hyp = run_nothink_audio_text_gen(
+                    full_omni, processor, s["wav_16k"], enc768_map[sid], ASR_SYSTEM_PROMPT, dev, dtype
+                )["text"]
+                asr_res[sid] = {
+                    "tag": s["tag"],
+                    "kind": s["kind"],
+                    "user_text": s["user_text"],
+                    "stream_asr_hyp": hyp,
+                    "stream_asr_cer": round(zh_cer(s["user_text"], hyp), 4),
+                }
+
+            # 2. Paired per-item multi-seed evaluation for sampled voice QA (All-10 / Human-3) & TTS01-05
+            for cur_seed in seeds_tuple:
+                print(
+                    f"[AuxGate] Collecting RSI_Aux({ckpt_dir.parent.name}) paired seed={cur_seed} "
+                    f"(T={audio_temperature})...",
+                    flush=True,
+                )
+                run_vqa: Dict[str, Any] = {}
+                run_tts: Dict[str, Any] = {}
+                for s in all_samples:
+                    sid = s["sample_id"]
+                    item_seed = derive_item_eval_seed(f"voice_qa:{sid}", cur_seed)
+                    gen = _run_seeded_voice_qa_nothink(
+                        full_omni,
+                        processor,
+                        s["wav_16k"],
+                        proj_feats[sid],
+                        QA_SYSTEM_PROMPT,
+                        dev,
+                        item_seed=item_seed,
+                        audio_temperature=audio_temperature,
+                    )
+                    pcm: List[float] = []
+                    if gen["frames"]:
+                        pcm, _ = LH.decode_liquid_codec_to_wav(gen["frames"], model_dir=str(MODEL_DIR), device=dev)
+                    health = analyze_pcm_health(pcm)
+                    qa_ev = classify_qa_response(sid, s["user_text"], gen["visible_text"], s["gt_assistant_text"])
+                    run_vqa[sid] = {
+                        "tag": s["tag"],
+                        "kind": s["kind"],
+                        "user_text": s["user_text"],
+                        "visible_text": gen["visible_text"],
+                        "auto_mixed_start": gen["auto_mixed_start"],
+                        "num_valid_frames": gen["num_valid_frames"],
+                        "hit_audio_eos": gen["hit_audio_eos"],
+                        "audio_health": health,
+                        "item_seed": item_seed,
+                        **qa_ev,
+                        "_pcm_24k": pcm,
+                    }
+
+                for tid, sent in FIXED_TTS_OOD_SENTENCES:
+                    item_seed = derive_item_eval_seed(f"tts_guided:{tid}", cur_seed)
+                    gg = _run_seeded_fixed_tts_guided(
+                        full_omni,
+                        processor,
+                        sent,
+                        dev,
+                        item_seed=item_seed,
+                        audio_temperature=audio_temperature,
+                    )
+                    pg = LH.decode_liquid_codec_to_wav(gg["frames"], model_dir=str(MODEL_DIR), device=dev)[0] if gg["frames"] else []
+                    run_tts[tid] = {
+                        "target_text": sent,
+                        "num_valid_frames": gg["num_valid_frames"],
+                        "hit_audio_eos": gg["hit_audio_eos"],
+                        "audio_health": analyze_pcm_health(pg),
+                        "item_seed": item_seed,
+                        "_pcm_24k": pg,
+                    }
+                seed_runs.append({"seed": cur_seed, "voice_qa": run_vqa, "tts_guided": run_tts})
+
+        # 3. Frozen-Stock LFM3 ASR scoring (after exiting checkpoint context -> unmodified stock model!)
+        def _audit_pcm(pcm: List[float], ref: str) -> Dict[str, Any]:
+            if not pcm or len(pcm) < 1200:
+                return {
+                    "decoded_audio_stock_asr": "",
+                    "speech_vs_text_align_cer": 1.0,
+                    "is_empty_or_english": True,
+                    "is_english_or_gibberish": True,
+                }
+            hyp = RD.run_audio_text_gen(
+                full_omni, processor, np.asarray(LH.resample_24k_to_16k(pcm), dtype=np.float32), ASR_SYSTEM_PROMPT, dev
             )
-        # Stock ASR scoring (after exiting checkpoint context -> unmodified stock model!)
-        score_v15_temp_stock_asr(
-            f"RSI_Aux({ckpt_dir.parent.name})",
-            res,
-            full_omni,
-            processor,
-            ood_ids,
-            human_ids,
-            dev,
-            shared_text_qa=res["text_qa"],
-            shared_asr=res["asr"],
-        )
+            cer = round(zh_cer(ref, hyp), 4) if ref else 1.0
+            empty_or_eng = (len(hyp.strip()) < 3) or (_ascii_alpha_ratio(hyp) > 0.35 and _cjk_ratio(hyp) < 0.40)
+            gib = empty_or_eng or (cer >= 0.70)
+            return {
+                "decoded_audio_stock_asr": hyp,
+                "speech_vs_text_align_cer": cer,
+                "is_empty_or_english": bool(empty_or_eng),
+                "is_english_or_gibberish": bool(gib),
+            }
+
+        for run in seed_runs:
+            for sid, rec in run["voice_qa"].items():
+                pcm = rec.pop("_pcm_24k")
+                rec.update(_audit_pcm(pcm, rec["visible_text"]))
+            seed_tts_pcms: Dict[str, List[float]] = {}
+            for tid, rec in run["tts_guided"].items():
+                pcm = rec.pop("_pcm_24k")
+                seed_tts_pcms[tid] = pcm
+                rec.update(_audit_pcm(pcm, rec["target_text"]))
+            tts_pcms_by_seed.append(seed_tts_pcms)
     finally:
         del full_omni, processor
         if dev == "mps" and hasattr(torch, "mps"):
             torch.mps.empty_cache()
 
-    s = res["summary"]
-    e09_asr_cer = s.get("e09_stream_asr_cer")
-    if e09_asr_cer is None:
-        for sid, ar in res["asr"].items():
-            if "E09" in str(ar.get("tag", "")) or "E09" in sid:
-                e09_asr_cer = float(ar["stream_asr_cer"])
-                break
+    agg = aggregate_paired_aux_seed_runs(
+        seed_runs,
+        ood_ids,
+        human_ids,
+        tts_ids,
+        text_qa=text_qa_res,
+        asr=asr_res,
+        eval_seeds=seeds_tuple,
+    )
 
-    text_qa_passed = int(s.get("text_qa_gatekeeper_direct_zh", sum(1 for v in res["text_qa"].values() if v.get("on_topic_direct_zh"))))
-    text_qa_total = len(res["text_qa"])
-    gibb_total = int(s["all10_voice_qa_gibberish_count"]) + int(s["tts_gibberish_count"])
+    # Persist median-seed TTS WAVs for exact before/after audition previews
+    tts_wavs_dir = out_dir / "tts_wavs"
+    tts_wav_paths: Dict[str, str] = {}
+    for tid in tts_ids:
+        med_idx = int(agg["tts_guided_texts"][tid]["median_seed_index"])
+        pcm = tts_pcms_by_seed[med_idx].get(tid, [])
+        if pcm:
+            wav_p = tts_wavs_dir / f"{tid}_median.wav"
+            _write_pcm24k_wav(pcm, wav_p)
+            tts_wav_paths[tid] = str(wav_p)
+            agg["tts_guided_texts"][tid]["median_wav"] = str(wav_p)
 
-    aux_metrics = {
-        "text_qa_passed": text_qa_passed,
-        "text_qa_total": text_qa_total,
-        "e09_asr_cer": round(float(e09_asr_cer), 4) if e09_asr_cer is not None else 1.0,
-        "human3_asr_cer_mean": round(float(s.get("human_stream_asr_cer_mean", 0.0)), 4),
-        "all10_align_cer": round(float(s["all10_voice_qa_align_cer_mean"]), 4),
-        "ood7_align_cer": round(float(s["ood_voice_qa_align_cer_mean"]), 4),
-        "human3_align_cer": round(float(s["human_voice_qa_align_cer_mean"]), 4),
-        "tts5_align_cer": round(float(s["tts_guided_align_cer_mean"]), 4),
-        "gibberish_count": gibb_total,
-        "auto_mixed_start_hits": int(s.get("all10_auto_mixed_start_count", 0)),
-        "ood7_rule_on_topic": int(s.get("ood_rule_direct_zh", 0)),
-        "human3_rule_on_topic": int(s.get("human_rule_direct_zh", 0)),
-        "eval_seed": int(seed),
-    }
+    aux_metrics = agg["metrics"]
+    print(f"  [SUMMARY PAIRED AUX {ckpt_dir.parent.name}] {json.dumps(aux_metrics, ensure_ascii=False)}", flush=True)
     report = {
         "ckpt_dir": str(ckpt_dir),
-        "eval_seed": int(seed),
+        "eval_seed": int(seeds_tuple[0]),
+        "eval_seeds": list(seeds_tuple),
+        "agg_mode": "per_item_median",
         "metrics": aux_metrics,
-        "summary_raw": s,
-        "voice_qa_texts": {
-            sid: {
-                "tag": v["tag"],
-                "visible_text": v["visible_text"],
-                "asr": v.get("stock_asr_hyp", ""),
-                "align_cer": v.get("speech_vs_text_align_cer"),
-            }
-            for sid, v in res["voice_qa"].items()
-        },
+        "per_seed": agg["per_seed"],
+        "voice_qa_texts": agg["voice_qa_texts"],
+        "tts_guided_texts": agg["tts_guided_texts"],
+        "tts_wavs": tts_wav_paths,
+        "text_qa": text_qa_res,
+        "asr": asr_res,
     }
     (out_dir / "aux_blind_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -708,12 +1148,18 @@ def evaluate_pareto_promotion(
     n_e01 = cand_blind["e01_e10"]
     n_aux = cand_blind["aux"]
 
-    # Enforce paired deterministic evaluation seed consistency on the rotating canary!
+    # Enforce paired deterministic evaluation seed consistency on the rotating canary & paired locked aux!
     ch_can_seed = champ_canary.get("eval_seed")
     ca_can_seed = cand_canary.get("eval_seed")
     if ch_can_seed is not None and ca_can_seed is not None and int(ch_can_seed) != int(ca_can_seed):
         raise ValueError(
             f"Paired canary eval seed mismatch: champion eval_seed={ch_can_seed} != candidate eval_seed={ca_can_seed}"
+        )
+    ch_aux_seeds = c_aux.get("eval_seeds")
+    ca_aux_seeds = n_aux.get("eval_seeds")
+    if ch_aux_seeds is not None and ca_aux_seeds is not None and [int(x) for x in ch_aux_seeds] != [int(x) for x in ca_aux_seeds]:
+        raise ValueError(
+            f"Paired locked aux eval_seeds mismatch: champion={ch_aux_seeds} != candidate={ca_aux_seeds}"
         )
 
     hard_failures: List[str] = []
@@ -826,6 +1272,8 @@ def evaluate_pareto_promotion(
             "cand_canary": ca_can_seed,
             "champ_e01": c_e01.get("eval_seed"),
             "cand_e01": n_e01.get("eval_seed"),
+            "champ_aux_seeds": ch_aux_seeds,
+            "cand_aux_seeds": ca_aux_seeds,
         },
         "scores": {
             "champ_blind_composite": champ_blind_comp,
