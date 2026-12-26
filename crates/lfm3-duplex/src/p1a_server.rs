@@ -61,6 +61,7 @@ pub struct P1aServerConfig {
     pub device: Device,
     pub policy: FrontModelPolicy,
     pub audio_temperature: f32,
+    pub text_repetition_penalty: f32,
     pub seed: u64,
 }
 
@@ -925,6 +926,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let worker_device = config.device.clone();
     let worker_policy = config.policy;
     let worker_temp = config.audio_temperature;
+    let worker_text_rep_penalty = config.text_repetition_penalty;
     let worker_seed = config.seed;
 
     thread::Builder::new()
@@ -936,7 +938,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 worker_model_dir.display(),
                 worker_gates_path.display(),
             );
-            let engine = match P1aDuplexEngine::load(
+            let mut engine = match P1aDuplexEngine::load(
                 &worker_model_dir,
                 &worker_gates_path,
                 worker_precision,
@@ -949,13 +951,15 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                     return;
                 }
             };
+            engine.set_text_repetition_penalty(worker_text_rep_penalty);
             eprintln!(
-                "[lfm3-duplex serve-p1a] Loaded in {:.2}s (barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2})",
+                "[lfm3-duplex serve-p1a] Loaded in {:.2}s (barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, text_rep={:.2})",
                 load_t0.elapsed().as_secs_f64(),
                 engine.gate_config().enc_hidden_dim,
                 engine.gate_config().tau_speak,
                 engine.gate_config().tau_bc,
                 engine.gate_config().tau_barge,
+                engine.gate_config().text_repetition_penalty,
             );
 
             let warm_t0 = Instant::now();

@@ -25,16 +25,20 @@ from multi_axis_judge import build_failure_clusters, detect_repetition_loop, sco
 from promotion_gate import (
     PAIRED_LOCKED_EVAL_SEEDS,
     aggregate_paired_aux_seed_runs,
+    aggregate_paired_canary_seed_runs,
+    derive_canary_eval_seeds,
     derive_item_eval_seed,
     evaluate_pareto_promotion,
     seed_eval_rng,
 )
 from rsi_ledger import (
     DEFAULT_BACKBONE_LR_SCALE,
+    DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT,
     DEFAULT_BACKBONE_PHASE_B_STEPS,
     DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     DEFAULT_BACKBONE_RSI_KL_ALPHA,
     DEFAULT_BACKBONE_SQA_KL_ALPHA,
+    DEFAULT_TEXT_REPETITION_PENALTY,
     READONLY_V14C_MERGED,
     RSI_PHASE_A_POOL_WEIGHTS,
     LeakageError,
@@ -366,6 +370,107 @@ class TestParetoPromotionGate(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate_pareto_promotion(ch_b, ca_b, self._base_canary(), self._base_canary())
 
+    def test_paired_canary_3seed_median_and_text_rep_penalty_defaults(self) -> None:
+        self.assertAlmostEqual(DEFAULT_TEXT_REPETITION_PENALTY, 1.1, places=4)
+        seeds = derive_canary_eval_seeds(20277369, 3)
+        self.assertEqual(seeds, (20277369, 20287376, 20297383))
+        with self.assertRaises(ValueError):
+            derive_canary_eval_seeds(20277369, 0)
+
+        def _ep(
+            eid: str,
+            fam: str,
+            t_sc: float,
+            sem_sc: float,
+            chr_sc: float,
+            cer: float | None,
+            *,
+            early: int = 0,
+            rep: bool = False,
+            gibb: bool = False,
+            txt: str = "回答",
+        ) -> dict:
+            return {
+                "episode_id": eid,
+                "rsi_family": fam,
+                "topic": "t",
+                "user_intent": "q",
+                "assistant_text": txt,
+                "asr_transcript": txt,
+                "timing_score": t_sc,
+                "early_onset_count": early,
+                "semantic": {"semantic_score": sem_sc, "constraint_hit_rate": chr_sc, "repetition_loop": rep},
+                "align_cer": cer,
+                "repetition_loop": rep,
+                "gibberish": gibb,
+                "decoded_audio_wav": f"/tmp/{eid}.wav",
+                "events": [],
+            }
+
+        # Seed 0 has a single-seed T=0.4 CER + gibberish outlier on multi_constraint_qa and a timing dip on long_narrative_bc;
+        # per-episode 3-seed median denoises both while preserving persistent multi-seed failures!
+        seed_runs = [
+            {
+                "seed": seeds[0],
+                "rust_latency": {"rtf_p95": 0.24},
+                "samples_dir": "/tmp/s0",
+                "per_episode": [
+                    _ep("c1", "multi_constraint_qa", 1.0, 0.20, 0.0, 0.82, rep=True, gibb=True, txt="outlier"),
+                    _ep("c2", "long_narrative_bc", 0.40, 0.40, 0.50, 0.30, early=2, txt="early"),
+                    _ep("c3", "hard_noise_idle", 1.0, 1.0, 1.0, None, txt=""),
+                ],
+            },
+            {
+                "seed": seeds[1],
+                "rust_latency": {"rtf_p95": 0.29},
+                "samples_dir": "/tmp/s1",
+                "per_episode": [
+                    _ep("c1", "multi_constraint_qa", 1.0, 0.60, 0.50, 0.28, rep=False, gibb=False, txt="mid"),
+                    _ep("c2", "long_narrative_bc", 0.90, 0.50, 0.50, 0.32, early=0, txt="ok1"),
+                    _ep("c3", "hard_noise_idle", 1.0, 1.0, 1.0, None, txt=""),
+                ],
+            },
+            {
+                "seed": seeds[2],
+                "rust_latency": {"rtf_p95": 0.26},
+                "samples_dir": "/tmp/s2",
+                "per_episode": [
+                    _ep("c1", "multi_constraint_qa", 1.0, 0.70, 1.0, 0.24, rep=False, gibb=False, txt="good"),
+                    _ep("c2", "long_narrative_bc", 0.90, 0.60, 1.0, 0.36, early=0, txt="ok2"),
+                    _ep("c3", "hard_noise_idle", 1.0, 1.0, 1.0, None, txt=""),
+                ],
+            },
+        ]
+
+        agg = aggregate_paired_canary_seed_runs(seed_runs, seeds, text_repetition_penalty=1.1)
+        m = agg["metrics"]
+        self.assertEqual(m["eval_seeds"], list(seeds))
+        self.assertEqual(m["agg_mode"], "per_item_median")
+        self.assertAlmostEqual(m["text_repetition_penalty"], 1.1, places=4)
+        self.assertAlmostEqual(m["rtf_p95"], 0.29, places=4)
+        # Per-ep medians:
+        #   c1: timing=1.0, sem=0.60, chr=0.50, cer=0.28, rep=False, gibb=False
+        #   c2: timing=0.90, sem=0.50, chr=0.50, cer=0.32, early=0
+        #   c3: timing=1.0, cer=None (silent)
+        # Overall: timing=(1+0.9+1)/3=0.9667, sem=(0.6+0.5)/2=0.55, chr=(0.5+0.5)/2=0.5, cer=(0.28+0.32)/2=0.30
+        self.assertAlmostEqual(m["timing_score"], 0.9667, places=4)
+        self.assertAlmostEqual(m["semantic_score"], 0.55, places=4)
+        self.assertAlmostEqual(m["constraint_hit_rate"], 0.50, places=4)
+        self.assertAlmostEqual(m["align_cer_mean"], 0.30, places=4)
+        self.assertEqual(m["early_onset_count"], 0)
+        self.assertEqual(m["repetition_count"], 0)
+        self.assertEqual(m["gibberish_count"], 0)
+        expected_comp = round(0.35 * 0.9667 + 0.40 * 0.55 + 0.25 * (1.0 - 0.30), 4)
+        self.assertAlmostEqual(m["composite_canary"], expected_comp, places=4)
+
+        # evaluate_pareto_promotion enforces matching canary eval_seeds
+        ch_b = self._base_blind()
+        ca_b = json.loads(json.dumps(ch_b))
+        ch_c = dict(self._base_canary(), eval_seed=seeds[0], eval_seeds=list(seeds))
+        ca_c_bad = dict(self._base_canary(), composite_canary=0.80, eval_seed=seeds[0], eval_seeds=[seeds[0], seeds[1], 999])
+        with self.assertRaises(ValueError):
+            evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c_bad)
+
 
 class TestAlternatingDecoupledPromotion(unittest.TestCase):
     def test_alternating_mode_schedule_and_tightened_backbone_hparams(self) -> None:
@@ -386,6 +491,8 @@ class TestAlternatingDecoupledPromotion(unittest.TestCase):
         self.assertEqual(hp["phase_b_steps"], 300)
         self.assertAlmostEqual(hp["phase_b_tts_ratio"], DEFAULT_BACKBONE_PHASE_B_TTS_RATIO, places=4)
         self.assertAlmostEqual(hp["phase_b_tts_ratio"], 0.35, places=4)
+        self.assertAlmostEqual(hp["phase_b_eos_weight"], DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT, places=4)
+        self.assertAlmostEqual(hp["phase_b_eos_weight"], 0.65, places=4)
 
         # Explicit overrides are respected
         hp_ovr = resolve_backbone_hparams(
@@ -394,12 +501,19 @@ class TestAlternatingDecoupledPromotion(unittest.TestCase):
             lr_scale_override=0.50,
             phase_b_steps_arg=280,
             phase_b_tts_ratio_override=0.40,
+            phase_b_eos_weight_override=0.70,
             sqa_kl_alpha_override=0.75,
         )
         self.assertAlmostEqual(hp_ovr["lr_scale"], 0.50, places=4)
         self.assertEqual(hp_ovr["phase_b_steps"], 280)
         self.assertAlmostEqual(hp_ovr["phase_b_tts_ratio"], 0.40, places=4)
+        self.assertAlmostEqual(hp_ovr["phase_b_eos_weight"], 0.70, places=4)
         self.assertAlmostEqual(hp_ovr["sqa_kl_alpha"], 0.75, places=4)
+
+        with self.assertRaises(ValueError):
+            resolve_backbone_hparams("backbone-only", pitfall_lr_scale=0.70, phase_b_eos_weight_override=0.05)
+        with self.assertRaises(ValueError):
+            resolve_backbone_hparams("backbone-only", pitfall_lr_scale=0.70, phase_b_eos_weight_override=2.5)
 
     def test_phase_b_tts_ratio_pool_weights_and_bounds(self) -> None:
         # Default 0.35 boosts anchor TTS (v14_open_tts + base_tts) to 0.35 while normalizing cleanly

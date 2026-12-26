@@ -250,6 +250,9 @@ struct EvalP1aArgs {
     /// DepthDecoder repetition window in frames (official LFM3-Omni default: 64).
     #[arg(long, default_value_t = 64)]
     audio_rep_window: usize,
+    /// Text decoding repetition penalty applied over the recent text window (default: 1.1).
+    #[arg(long, default_value_t = 1.1)]
+    text_rep_penalty: f32,
     /// Deterministic base seed matching Python Stage-2b (`20261225`).
     #[arg(long, default_value_t = 20_261_225)]
     seed: u64,
@@ -290,6 +293,9 @@ struct ServeP1aArgs {
     /// DepthDecoder sampling temperature (V14c recommended default: 0.4).
     #[arg(long, default_value_t = 0.4)]
     audio_temperature: f32,
+    /// Text decoding repetition penalty applied over the recent text window (default: 1.1).
+    #[arg(long, default_value_t = 1.1)]
+    text_rep_penalty: f32,
     /// Deterministic base seed for DepthDecoder sampling.
     #[arg(long, default_value_t = 20_261_225)]
     seed: u64,
@@ -762,15 +768,19 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.model.display(),
         args.gates.display(),
     );
-    let engine = P1aDuplexEngine::load(&args.model, &args.gates, precision, &device, policy)?;
+    let mut engine = P1aDuplexEngine::load(&args.model, &args.gates, precision, &device, policy)?;
+    engine.set_audio_temperature(args.audio_temperature);
+    engine.set_audio_repetition_penalty(args.audio_rep_penalty);
+    engine.set_text_repetition_penalty(args.text_rep_penalty);
     eprintln!(
-        "[lfm3-duplex/p1a] Loaded in {:.2}s (guard: loop_depth={}, barge_enc_dim={}, tau_speak={:.3}, tau_bc={:.3}, tau_barge={:.3})",
+        "[lfm3-duplex/p1a] Loaded in {:.2}s (guard: loop_depth={}, barge_enc_dim={}, tau_speak={:.3}, tau_bc={:.3}, tau_barge={:.3}, text_rep={:.2})",
         load_t0.elapsed().as_secs_f64(),
         engine.guard().loop_depth,
         engine.gates().config.enc_hidden_dim,
         engine.gates().config.tau_speak,
         engine.gates().config.tau_bc,
         engine.gates().config.tau_barge,
+        engine.gates().config.text_repetition_penalty,
     );
 
     let warm_t0 = Instant::now();
@@ -954,6 +964,7 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         device,
         policy,
         audio_temperature: args.audio_temperature,
+        text_repetition_penalty: args.text_rep_penalty,
         seed: args.seed,
     })?;
     Ok(())

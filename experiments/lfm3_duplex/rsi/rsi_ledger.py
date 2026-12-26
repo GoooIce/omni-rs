@@ -497,6 +497,8 @@ DEFAULT_BACKBONE_RSI_KL_ALPHA = 0.55
 DEFAULT_BACKBONE_LR_SCALE = 0.52
 DEFAULT_BACKBONE_PHASE_B_STEPS = 300
 DEFAULT_BACKBONE_PHASE_B_TTS_RATIO = 0.35
+DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT = 0.65
+DEFAULT_TEXT_REPETITION_PENALTY = 1.1
 LOCKED_BLIND_EVAL_SEED = 20261225
 
 
@@ -560,6 +562,7 @@ def resolve_backbone_hparams(
     lr_scale_override: Optional[float] = None,
     phase_b_steps_arg: Optional[int] = None,
     phase_b_tts_ratio_override: Optional[float] = None,
+    phase_b_eos_weight_override: Optional[float] = None,
     sqa_kl_alpha_override: Optional[float] = None,
     rsi_sqa_kl_alpha_override: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -585,6 +588,14 @@ def resolve_backbone_hparams(
     if not (0.0 <= phase_b_tts_ratio <= 0.85):
         raise ValueError(f"phase_b_tts_ratio must be within [0.0, 0.85], got {phase_b_tts_ratio}")
 
+    phase_b_eos_weight = (
+        float(phase_b_eos_weight_override)
+        if phase_b_eos_weight_override is not None
+        else DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT
+    )
+    if not (0.10 <= phase_b_eos_weight <= 2.0):
+        raise ValueError(f"phase_b_eos_weight must be within [0.10, 2.0], got {phase_b_eos_weight}")
+
     sqa_kl_alpha = (
         float(sqa_kl_alpha_override)
         if sqa_kl_alpha_override is not None
@@ -599,6 +610,7 @@ def resolve_backbone_hparams(
         "lr_scale": round(lr_scale, 4),
         "phase_b_steps": int(phase_b_steps),
         "phase_b_tts_ratio": round(phase_b_tts_ratio, 4),
+        "phase_b_eos_weight": round(phase_b_eos_weight, 4),
         "sqa_kl_alpha": round(sqa_kl_alpha, 4),
         "rsi_sqa_kl_alpha": round(rsi_sqa_kl_alpha, 4),
     }

@@ -421,6 +421,24 @@ impl P1aDuplexEngine {
         &self.gates.config
     }
 
+    pub fn set_audio_temperature(&mut self, temp: f32) {
+        if temp.is_finite() {
+            self.gates.config.audio_temperature = temp.clamp(0.0, 2.0);
+        }
+    }
+
+    pub fn set_audio_repetition_penalty(&mut self, penalty: f32) {
+        if penalty.is_finite() {
+            self.gates.config.audio_repetition_penalty = penalty.max(1.0);
+        }
+    }
+
+    pub fn set_text_repetition_penalty(&mut self, penalty: f32) {
+        if penalty.is_finite() {
+            self.gates.config.text_repetition_penalty = penalty.max(1.0);
+        }
+    }
+
     pub fn precision(&self) -> Precision {
         self.precision
     }

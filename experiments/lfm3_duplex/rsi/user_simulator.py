@@ -288,6 +288,7 @@ class ServeP1aServer:
         binary: Path = RELEASE_BINARY,
         precision: str = "f16",
         audio_temperature: float = 0.4,
+        text_repetition_penalty: float = 1.1,
         seed: int = 20261225,
     ) -> None:
         self.model_dir = Path(model_dir)
@@ -295,6 +296,7 @@ class ServeP1aServer:
         self.binary = Path(binary)
         self.precision = precision
         self.audio_temperature = audio_temperature
+        self.text_repetition_penalty = float(text_repetition_penalty)
         self.seed = seed
         self.port = find_free_port()
         self.proc: Optional[subprocess.Popen] = None
@@ -310,6 +312,7 @@ class ServeP1aServer:
             "--port", str(self.port),
             "--precision", self.precision,
             "--audio-temperature", str(self.audio_temperature),
+            "--text-rep-penalty", str(self.text_repetition_penalty),
             "--seed", str(self.seed),
         ]
         self.proc = subprocess.Popen(
@@ -1220,6 +1223,7 @@ def run_simulation_suite(
     extra_forbidden_norms: Optional[Set[str]] = None,
     precision: str = "f16",
     audio_temperature: float = 0.4,
+    text_repetition_penalty: float = 1.1,
 ) -> Dict[str, Any]:
     """Run all 6 adversarial families live over native Rust/Metal `serve-p1a` WebSocket."""
     out_dir = Path(out_dir)
@@ -1271,6 +1275,7 @@ def run_simulation_suite(
         gates_path,
         precision=precision,
         audio_temperature=audio_temperature,
+        text_repetition_penalty=text_repetition_penalty,
         seed=seed,
     ) as srv:
         ws, ws_ready = srv.connect_ws(timeout=90.0)

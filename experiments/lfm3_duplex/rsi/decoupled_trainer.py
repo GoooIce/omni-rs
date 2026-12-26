@@ -8,8 +8,8 @@ Executes atomic synchronized updates to prevent latent drift and catastrophic fo
       V14c anchor replay (`speech_asr >= 22%`, `text_qa >= 15%`).
   - Phase B (Frozen-LM `DepthDecoder` Re-alignment):
       Whenever Phase A runs (or Axis 3 triggers), freezes LM LoRA and anneals full 83.90M
-      DepthDecoder (`eos_frame_weight=0.50`, `cb0_weight=1.5`) so voice synthesis stays
-      100% aligned to the updated LM latent space with zero `align_cer` rebound.
+      DepthDecoder (`eos_frame_weight=0.65`, `cb0_weight=1.5`) so voice synthesis stays
+      100% aligned to the updated LM latent space with zero `align_cer` rebound and crisp EOS.
   - Static Merge & 1:1 Rust Verification:
       Merges 142 LM LoRA + 6 AudioProjector + 64 DepthDecoder into `candidate_merged_model/`
       with 665-tensor 1:1 key/shape/dtype verification and disk-space guardrail.
@@ -60,6 +60,7 @@ from p1a_duplex_gates_v2 import (
 )
 from prepare_stage3_rust_assets import extract_postproj_barge_seqs, train_and_calibrate_postproj_barge
 from rsi_ledger import (
+    DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT,
     DEFAULT_BACKBONE_PHASE_B_STEPS,
     DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     MODEL_DIR,
@@ -110,6 +111,7 @@ def run_phase_a_and_b(
     phase_a_steps: int = 240,
     phase_b_steps: int = DEFAULT_BACKBONE_PHASE_B_STEPS,
     phase_b_tts_ratio: float = DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
+    phase_b_eos_weight: float = DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT,
     grad_accum: int = 4,
     lm_lr: float = 2.2e-5,
     depth_lr: float = 2.8e-5,
@@ -122,6 +124,8 @@ def run_phase_a_and_b(
 ) -> Dict[str, Any]:
     """Run Phase A (LM LoRA + OPF + Frozen-Stock KL, frozen AP) and Phase B (Frozen-LM DepthDecoder anneal)."""
     t0 = time.perf_counter()
+    if not (0.10 <= float(phase_b_eos_weight) <= 2.0):
+        raise ValueError(f"phase_b_eos_weight must be within [0.10, 2.0], got {phase_b_eos_weight}")
     out_ckpt_dir = Path(out_ckpt_dir)
     out_ckpt_dir.mkdir(parents=True, exist_ok=True)
     best_dir = out_ckpt_dir / "best"
@@ -443,7 +447,8 @@ def run_phase_a_and_b(
         pb_weights = [pb_weight_map[k] for k in pb_pools]
         print(
             f"\n[Phase B] Starting {phase_b_steps}-step FROZEN-LM DepthDecoder re-alignment "
-            f"(0 LM drift, lr={anneal_depth_lr}, tts_ratio={phase_b_tts_ratio:.2f}, weights={pb_weight_map})...",
+            f"(0 LM drift, lr={anneal_depth_lr}, tts_ratio={phase_b_tts_ratio:.2f}, "
+            f"eos_w={phase_b_eos_weight:.2f}, weights={pb_weight_map})...",
             flush=True,
         )
         for p in lora_wrapper.parameters():
@@ -456,10 +461,25 @@ def run_phase_a_and_b(
         w_open_val = w_sqa_rem * (0.45 / 0.70)
         w_base_val = w_sqa_rem * (0.25 / 0.70)
 
+        # Match baseline aud_combo scale to `phase_b_eos_weight` so checkpoint selection is apples-to-apples
+        pb_ref_metrics = best_metrics
+        if abs(float(phase_b_eos_weight) - 0.50) > 1e-6:
+            pb_ref_metrics = evaluate_v14b_val(
+                full_omni, lora_wrapper, builder, val_eval_rows, enc_cache, codec_cache, dev, dtype,
+                audio_loss_weight=0.80, eos_frame_weight=float(phase_b_eos_weight), cb0_weight=1.5,
+                kl_temp=1.5, sqa_kl_alpha=sqa_kl_alpha,
+                listener_opf=listener_opf, speaker_opf=speaker_opf, text_tgt_cache=text_tgt_cache,
+                lam_listener_opf=0.30, lam_speaker_opf=0.10, tap_layer_idx=tap_layer_idx,
+            )
+            print(
+                f"  [Phase B val @ 0 (eos_w={phase_b_eos_weight:.2f})] {json.dumps(pb_ref_metrics, ensure_ascii=False)}",
+                flush=True,
+            )
+
         best_aud_combo = (
-            w_open_val * best_metrics["val_open_sqa_audio_loss"]
-            + w_base_val * best_metrics["val_base_sqa_audio_loss"]
-            + w_tts_val * best_metrics["val_base_tts_audio_loss"]
+            w_open_val * pb_ref_metrics["val_open_sqa_audio_loss"]
+            + w_base_val * pb_ref_metrics["val_base_sqa_audio_loss"]
+            + w_tts_val * pb_ref_metrics["val_base_tts_audio_loss"]
         )
         anneal_eval_every = max(1, min(50, phase_b_steps))
         w_a2: List[float] = []
@@ -475,7 +495,7 @@ def run_phase_a_and_b(
                 _, row = _next_row(pb_pools, pb_weights)
                 out = compute_v14b_loss(
                     full_omni, lora_wrapper, builder, row, enc_cache, codec_cache, dev, dtype,
-                    audio_loss_weight=1.0, eos_frame_weight=0.50, cb0_weight=1.5,
+                    audio_loss_weight=1.0, eos_frame_weight=float(phase_b_eos_weight), cb0_weight=1.5,
                     update_opf_bank=False, depth_only=True,
                 )
                 (out["loss"] / float(grad_accum)).backward()
@@ -486,7 +506,7 @@ def run_phase_a_and_b(
             if astep % anneal_eval_every == 0 or astep == phase_b_steps:
                 vm2 = evaluate_v14b_val(
                     full_omni, lora_wrapper, builder, val_eval_rows, enc_cache, codec_cache, dev, dtype,
-                    audio_loss_weight=0.80, eos_frame_weight=0.50, cb0_weight=1.5,
+                    audio_loss_weight=0.80, eos_frame_weight=float(phase_b_eos_weight), cb0_weight=1.5,
                     kl_temp=1.5, sqa_kl_alpha=sqa_kl_alpha,
                     listener_opf=listener_opf, speaker_opf=speaker_opf, text_tgt_cache=text_tgt_cache,
                     lam_listener_opf=0.30, lam_speaker_opf=0.10, tap_layer_idx=tap_layer_idx,
@@ -523,6 +543,7 @@ def run_phase_a_and_b(
                             "phase": "phase_b",
                             "anneal_depth_lr": anneal_depth_lr,
                             "phase_b_tts_ratio": round(float(phase_b_tts_ratio), 4),
+                            "phase_b_eos_weight": round(float(phase_b_eos_weight), 4),
                         },
                     )
 
@@ -557,6 +578,7 @@ def run_phase_a_and_b(
         "phase_a_steps": phase_a_steps,
         "phase_b_steps": phase_b_steps,
         "phase_b_tts_ratio": round(float(phase_b_tts_ratio), 4),
+        "phase_b_eos_weight": round(float(phase_b_eos_weight), 4),
         "phase_b_pool_weights": pb_weight_map,
         "lm_lr": lm_lr,
         "depth_lr": depth_lr,
