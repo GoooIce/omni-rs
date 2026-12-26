@@ -498,7 +498,10 @@ DEFAULT_BACKBONE_LR_SCALE = 0.52
 DEFAULT_BACKBONE_PHASE_B_STEPS = 300
 DEFAULT_BACKBONE_PHASE_B_TTS_RATIO = 0.35
 DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT = 0.65
+DEFAULT_BACKBONE_LONG_CONTEXT_RATIO = 0.40
+DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD = 0.25
 DEFAULT_TEXT_REPETITION_PENALTY = 1.1
+BARGE_IN_SCORER_VERSION = "v2_early_eos_fair"
 LOCKED_BLIND_EVAL_SEED = 20261225
 
 
@@ -563,6 +566,7 @@ def resolve_backbone_hparams(
     phase_b_steps_arg: Optional[int] = None,
     phase_b_tts_ratio_override: Optional[float] = None,
     phase_b_eos_weight_override: Optional[float] = None,
+    long_context_ratio_override: Optional[float] = None,
     sqa_kl_alpha_override: Optional[float] = None,
     rsi_sqa_kl_alpha_override: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -596,6 +600,14 @@ def resolve_backbone_hparams(
     if not (0.10 <= phase_b_eos_weight <= 2.0):
         raise ValueError(f"phase_b_eos_weight must be within [0.10, 2.0], got {phase_b_eos_weight}")
 
+    long_context_ratio = (
+        float(long_context_ratio_override)
+        if long_context_ratio_override is not None
+        else DEFAULT_BACKBONE_LONG_CONTEXT_RATIO
+    )
+    if not (0.0 <= long_context_ratio <= 0.85):
+        raise ValueError(f"long_context_ratio must be within [0.0, 0.85], got {long_context_ratio}")
+
     sqa_kl_alpha = (
         float(sqa_kl_alpha_override)
         if sqa_kl_alpha_override is not None
@@ -611,8 +623,58 @@ def resolve_backbone_hparams(
         "phase_b_steps": int(phase_b_steps),
         "phase_b_tts_ratio": round(phase_b_tts_ratio, 4),
         "phase_b_eos_weight": round(phase_b_eos_weight, 4),
+        "long_context_ratio": round(long_context_ratio, 4),
         "sqa_kl_alpha": round(sqa_kl_alpha, 4),
         "rsi_sqa_kl_alpha": round(rsi_sqa_kl_alpha, 4),
+    }
+
+
+def resolve_phase_c_policy(
+    *,
+    backbone_changed: bool,
+    has_warm_start_gates: bool,
+    freeze_barge_gate_override: Optional[bool] = None,
+    listen_anchor_kd_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Determine Phase C gate sync policy.
+
+    In `backbone-only` (`backbone_changed=True`), `AudioEncoder` and `AudioProjector` stay
+    100% frozen so post-projector `[L, 2048]` barge-in features are mathematically identical
+    to the champion. Freezing and reusing the champion `BargeInGateV2` weights + thresholds
+    eliminates retrain drift (`1.00 ch / 160 ms`), while `DuplexListenGateV2` warm-starts
+    from the champion with `anchor_kd = 0.25` (including gentle backchannel anchoring) to
+    adapt cleanly to updated LM `h_t` without losing Round 4a's low `early_onset` margin.
+    """
+    if has_warm_start_gates:
+        if freeze_barge_gate_override is not None:
+            freeze_barge = bool(freeze_barge_gate_override)
+        else:
+            freeze_barge = bool(backbone_changed)
+
+        if listen_anchor_kd_override is not None:
+            anchor_kd = float(listen_anchor_kd_override)
+        else:
+            anchor_kd = DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD if backbone_changed else 0.35
+
+        if anchor_kd < 0.0:
+            raise ValueError(f"listen_anchor_kd must be >= 0.0, got {anchor_kd}")
+
+        return {
+            "freeze_barge_gate": freeze_barge,
+            "listen_anchor_kd": round(anchor_kd, 4),
+            "listen_anchor_kd_include_bc": bool(backbone_changed and anchor_kd > 0.0),
+            "listen_lr": 6.0e-4 if backbone_changed else 2.5e-4,
+            "listen_max_epochs": 20 if backbone_changed else 14,
+            "rsi_ratio": 0.30 if backbone_changed else 0.22,
+        }
+
+    return {
+        "freeze_barge_gate": False,
+        "listen_anchor_kd": 0.0,
+        "listen_anchor_kd_include_bc": False,
+        "listen_lr": 1.0e-3,
+        "listen_max_epochs": 24,
+        "rsi_ratio": 0.30,
     }
 
 

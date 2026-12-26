@@ -45,12 +45,15 @@ from promotion_gate import (
     evaluate_rotating_canary_rust,
 )
 from rsi_ledger import (
+    BARGE_IN_SCORER_VERSION,
+    DEFAULT_BACKBONE_LONG_CONTEXT_RATIO,
     DEFAULT_BACKBONE_LR_SCALE,
     DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT,
     DEFAULT_BACKBONE_PHASE_B_STEPS,
     DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     DEFAULT_BACKBONE_RSI_KL_ALPHA,
     DEFAULT_BACKBONE_SQA_KL_ALPHA,
+    DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD,
     DEFAULT_RSI_ROOT,
     DEFAULT_TEXT_REPETITION_PENALTY,
     LOCKED_BLIND_EVAL_SEED,
@@ -239,7 +242,10 @@ def run_single_round(
     phase_b_steps: Optional[int] = None,
     phase_b_tts_ratio_override: Optional[float] = None,
     phase_b_eos_weight_override: Optional[float] = None,
+    backbone_long_context_ratio_override: Optional[float] = None,
     phase_c_epochs: int = 22,
+    phase_c_anchor_kd_override: Optional[float] = None,
+    freeze_barge_gate_override: Optional[bool] = None,
     lr_scale_override: Optional[float] = None,
     sqa_kl_alpha_override: Optional[float] = None,
     rsi_sqa_kl_alpha_override: Optional[float] = None,
@@ -263,6 +269,7 @@ def run_single_round(
         phase_b_steps_arg=phase_b_steps,
         phase_b_tts_ratio_override=phase_b_tts_ratio_override,
         phase_b_eos_weight_override=phase_b_eos_weight_override,
+        long_context_ratio_override=backbone_long_context_ratio_override,
         sqa_kl_alpha_override=sqa_kl_alpha_override,
         rsi_sqa_kl_alpha_override=rsi_sqa_kl_alpha_override,
     )
@@ -270,6 +277,7 @@ def run_single_round(
     eff_phase_b_steps = int(hp["phase_b_steps"])
     eff_phase_b_tts_ratio = float(hp["phase_b_tts_ratio"])
     eff_phase_b_eos_weight = float(hp["phase_b_eos_weight"])
+    eff_long_context_ratio = float(hp["long_context_ratio"])
     sqa_kl_alpha = float(hp["sqa_kl_alpha"])
     rsi_sqa_kl_alpha = float(hp["rsi_sqa_kl_alpha"])
     free_gb_start = check_disk_space(min_free_gb=15.0, path=rsi_root)
@@ -280,7 +288,7 @@ def run_single_round(
         f"\n==================== RSI ROUND {round_id} START (mode={mode}, champ={champ['label']}, "
         f"free={free_gb_start:.1f} GiB, lr_scale={lr_scale:.2f}, kl={sqa_kl_alpha:.2f}/{rsi_sqa_kl_alpha:.2f}, "
         f"pb_steps={eff_phase_b_steps}, pb_tts={eff_phase_b_tts_ratio:.2f}, pb_eos={eff_phase_b_eos_weight:.2f}, "
-        f"text_rep={text_repetition_penalty:.2f}) ====================",
+        f"long_ctx={eff_long_context_ratio:.2f}, text_rep={text_repetition_penalty:.2f}) ====================",
         flush=True,
     )
 
@@ -314,6 +322,7 @@ def run_single_round(
         if (
             list(cached_m.get("eval_seeds") or []) == list(canary_eval_seeds)
             and cached_m.get("agg_mode") == "per_item_median"
+            and cached_m.get("barge_in_scorer_version") == BARGE_IN_SCORER_VERSION
             and abs(float(cached_m.get("text_repetition_penalty", 1.0)) - float(text_repetition_penalty)) < 1e-4
         ):
             print(f"[Round {round_id}] Reusing existing paired 3-seed Champion canary eval {champ_can_rep_path}", flush=True)
@@ -393,6 +402,7 @@ def run_single_round(
             tts_client=tts_client,
             failure_clusters=clusters,
             target_count=backbone_synth_count,
+            long_context_ratio=eff_long_context_ratio,
             round_id=round_id,
             seed=seed + round_id * 521,
             extra_forbidden_norms=canary_forbidden_norms,
@@ -466,6 +476,8 @@ def run_single_round(
                 train_dir / "gates_v2_postproj",
                 backbone_changed=backbone_changed,
                 warm_start_gates_path=champ_gates_path,
+                freeze_barge_gate=freeze_barge_gate_override,
+                listen_anchor_kd=phase_c_anchor_kd_override,
                 listen_epochs=phase_c_epochs,
                 barge_epochs=phase_c_epochs + 2,
                 seed=seed + round_id * 809,
@@ -662,7 +674,14 @@ def run_single_round(
         ],
         "synthesis_counts": {
             "backbone_hard": backbone_meta["count"] if backbone_meta else 0,
+            "backbone_long_context": backbone_meta.get("long_context_count", 0) if backbone_meta else 0,
+            "backbone_long_context_share": backbone_meta.get("long_context_share", 0.0) if backbone_meta else 0.0,
             "timing_hard": timing_meta["count"] if timing_meta else 0,
+        },
+        "phase_c_policy": {
+            "barge_gate_frozen_from_champion": phase_c_rep.get("barge_gate_frozen_from_champion") if phase_c_rep else None,
+            "listen_anchor_kd_weight": phase_c_rep.get("listen_anchor_kd_weight") if phase_c_rep else None,
+            "listen_anchor_kd_include_bc": phase_c_rep.get("listen_anchor_kd_include_bc") if phase_c_rep else None,
         },
         "champion_before": champ["label"],
         "locked_blind_metrics_champion": champ_blind_for_gate,
@@ -719,7 +738,24 @@ def main() -> int:
         default=None,
         help=f"Optional override for Phase B DepthDecoder eos_frame_weight (default: {DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT:.2f})",
     )
+    parser.add_argument(
+        "--backbone-long-context-ratio",
+        type=float,
+        default=None,
+        help=f"Optional override for long-context multi-clause QA share in backbone hard cases (default: {DEFAULT_BACKBONE_LONG_CONTEXT_RATIO:.2f}, >= 0.35)",
+    )
     parser.add_argument("--phase-c-epochs", type=int, default=22)
+    parser.add_argument(
+        "--phase-c-anchor-kd",
+        type=float,
+        default=None,
+        help=f"Optional override for Phase C ListenGateV2 Champion-Anchor KD weight (default: {DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD:.2f} in backbone-only, 0.35 in gates-only)",
+    )
+    parser.add_argument(
+        "--no-freeze-barge-gate",
+        action="store_true",
+        help="Retrain BargeInGateV2 from scratch even in backbone-only mode (default freezes & reuses Champion BargeInGateV2)",
+    )
     parser.add_argument("--lr-scale", type=float, default=None, help="Optional override for backbone lr_scale")
     parser.add_argument("--sqa-kl-alpha", type=float, default=None, help="Optional override for replay Frozen-Stock KL alpha")
     parser.add_argument("--rsi-sqa-kl-alpha", type=float, default=None, help="Optional override for RSI hard-case KL alpha")
@@ -809,7 +845,10 @@ def main() -> int:
             phase_b_steps=args.phase_b_steps,
             phase_b_tts_ratio_override=args.phase_b_tts_ratio,
             phase_b_eos_weight_override=args.phase_b_eos_weight,
+            backbone_long_context_ratio_override=args.backbone_long_context_ratio,
             phase_c_epochs=args.phase_c_epochs,
+            phase_c_anchor_kd_override=args.phase_c_anchor_kd,
+            freeze_barge_gate_override=(False if args.no_freeze_barge_gate else None),
             lr_scale_override=args.lr_scale,
             sqa_kl_alpha_override=args.sqa_kl_alpha,
             rsi_sqa_kl_alpha_override=args.rsi_sqa_kl_alpha,

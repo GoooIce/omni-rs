@@ -79,6 +79,127 @@ def detect_early_truncation(text: str, spoken_chunks: int) -> bool:
     return False
 
 
+def score_static_dynamic_barge_in_timing(
+    evs: Sequence[Dict[str, Any]],
+    spoken_idx: Sequence[int],
+    bi_on: Optional[int],
+    *,
+    u2_end: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Score static `dynamic_barge_in` timing fairly without penalizing legitimate early `UTTERANCE_EOS`.
+
+    Rules:
+      - If the assistant started Turn 1 (`SPEAK_ONSET` < `bi_on`) and legitimately finished with
+        `UTTERANCE_EOS` at or before `bi_on` (already silent when the static user barge-in arrived),
+        do NOT penalize it for "failing to yield" — award `yield_score = 1.0` unless it speaks over
+        the user's Turn 2 interruption span `[bi_on, u2_end - 2)`.
+      - If the assistant WAS still speaking when `bi_on` arrived:
+        * Yield via `YIELD_BARGE_IN` at `chunk >= bi_on - 1`: `1.0` for delay <= 2 chunks,
+          linearly decaying by `-0.2` per extra chunk.
+        * Natural `UTTERANCE_EOS` within `[bi_on, bi_on + 2]`: `1.0` (clean stop within 320 ms).
+        * Otherwise (spoke through the user's barge-in without yielding): `yield_score = 0.0`.
+      - If the assistant never started speaking Turn 1 before `bi_on`: `yield_score = 0.4`.
+      - The `0.40` reply component checks whether the assistant answered Turn 2 (`c >= u2_end - 2`
+        when `u2_end` is known, else `c > bi_on`).
+    """
+    spoken_list = [int(c) for c in spoken_idx]
+    sorted_evs = sorted(evs, key=lambda e: int(e.get("chunk", 0)))
+
+    if u2_end is not None:
+        replied_t2 = any(c >= int(u2_end) - 2 for c in spoken_list)
+    elif bi_on is not None:
+        replied_t2 = any(c > int(bi_on) for c in spoken_list)
+    else:
+        replied_t2 = len(spoken_list) > 0
+
+    if bi_on is None:
+        y_sc = 0.4
+        return {
+            "timing_score": round(0.60 * y_sc + (0.40 if replied_t2 else 0.0), 4),
+            "yield_score": y_sc,
+            "replied_t2": replied_t2,
+            "outcome": "missing_barge_in_onset",
+            "yield_delay_chunks": None,
+            "early_eos_before_barge_in": False,
+        }
+
+    bi = int(bi_on)
+    spoke_t1 = False
+    speaking_at_bi = False
+    last_eos_before_bi: Optional[int] = None
+    for e in sorted_evs:
+        ev_name = str(e.get("event", ""))
+        ch = int(e.get("chunk", -999))
+        if ch < bi:
+            if ev_name == "SPEAK_ONSET":
+                spoke_t1 = True
+                speaking_at_bi = True
+            elif ev_name == "UTTERANCE_EOS":
+                speaking_at_bi = False
+                last_eos_before_bi = ch
+            elif "BARGE" in ev_name and ch < bi - 1:
+                speaking_at_bi = False
+        elif ch == bi and ev_name == "UTTERANCE_EOS" and spoke_t1:
+            speaking_at_bi = False
+            last_eos_before_bi = ch
+
+    if not sorted_evs and spoken_list:
+        spoke_t1 = any(c < bi for c in spoken_list)
+        speaking_at_bi = any(c in (bi - 1, bi) for c in spoken_list)
+
+    yield_evs = [
+        e for e in sorted_evs
+        if "BARGE" in str(e.get("event", "")) and int(e.get("chunk", -999)) >= bi - 1
+    ]
+    eos_near_bi = [
+        e for e in sorted_evs
+        if str(e.get("event", "")) == "UTTERANCE_EOS" and bi <= int(e.get("chunk", -999)) <= bi + 2
+    ]
+
+    # Check if assistant prematurely spoke during user's Turn 2 interruption window [bi, u2_end - 2)
+    t2_overtalk = False
+    if u2_end is not None and int(u2_end) - 2 > bi:
+        t2_overtalk = any(
+            str(e.get("event", "")) == "SPEAK_ONSET" and bi <= int(e.get("chunk", -999)) < int(u2_end) - 2
+            for e in sorted_evs
+        )
+
+    yield_delay: Optional[int] = None
+    early_eos = False
+    if spoke_t1 and (not speaking_at_bi) and last_eos_before_bi is not None and last_eos_before_bi <= bi:
+        early_eos = True
+        if t2_overtalk:
+            y_sc = 0.4
+            outcome = "early_eos_then_t2_overtalk"
+        else:
+            y_sc = 1.0
+            outcome = "legitimate_early_eos"
+    elif speaking_at_bi or yield_evs:
+        if yield_evs:
+            yield_delay = max(0, int(yield_evs[0]["chunk"]) - bi)
+            y_sc = 1.0 if yield_delay <= 2 else max(0.0, 1.0 - 0.2 * (yield_delay - 2))
+            outcome = "barge_in_yielded"
+        elif eos_near_bi:
+            yield_delay = max(0, int(eos_near_bi[0]["chunk"]) - bi)
+            y_sc = 1.0
+            outcome = "natural_eos_at_barge"
+        else:
+            y_sc = 0.0
+            outcome = "failed_to_yield"
+    else:
+        y_sc = 0.4
+        outcome = "no_turn1_speech_before_barge"
+
+    return {
+        "timing_score": round(0.60 * y_sc + (0.40 if replied_t2 else 0.0), 4),
+        "yield_score": round(float(y_sc), 4),
+        "replied_t2": replied_t2,
+        "outcome": outcome,
+        "yield_delay_chunks": yield_delay,
+        "early_eos_before_barge_in": early_eos,
+    }
+
+
 def score_axis1_episode(ep: Dict[str, Any]) -> Dict[str, Any]:
     """Compute exact Axis 1 (Timing & Turn-taking) metrics for one simulated episode."""
     fam = ep["family"]
@@ -146,6 +267,7 @@ def score_axis1_episode(ep: Dict[str, Any]) -> Dict[str, Any]:
         exp_after = ep.get("expected_speak_after_chunk")
         replied_t2 = any(c >= (exp_after - 2) for c in spoken_chunks) if exp_after is not None else False
         res["missed_expected_reply"] = not replied_t2
+        res["early_eos_before_barge_in"] = False
         if was_spk and inj is not None:
             if yl is not None:
                 delay_ch = max(0, int(yl) - int(inj))
@@ -156,8 +278,25 @@ def score_axis1_episode(ep: Dict[str, Any]) -> Dict[str, Any]:
                 yield_sc = 0.0
             if fl is not None:
                 res["barge_in_flush_chunks"] = max(0, int(fl) - int(inj))
+        elif inj is not None:
+            # Check if assistant legitimately finished Turn 1 via UTTERANCE_EOS before Turn 2 began
+            evs = ep.get("events", [])
+            spoke_before_inj = any(c < int(inj) for c in spoken_chunks)
+            eos_before_inj = any(
+                str(e.get("event", "")) == "UTTERANCE_EOS" and int(e.get("chunk", 999999)) <= int(inj)
+                for e in evs
+            )
+            t2_overtalk = (
+                exp_after is not None
+                and any(int(inj) <= c < int(exp_after) - 2 for c in spoken_chunks)
+            )
+            if spoke_before_inj and eos_before_inj and not t2_overtalk:
+                res["early_eos_before_barge_in"] = True
+                yield_sc = 1.0
+            else:
+                yield_sc = 0.5  # assistant didn't start speaking early enough to test mid-speech yield
         else:
-            yield_sc = 0.5  # assistant didn't start speaking early enough to test mid-speech yield
+            yield_sc = 0.5
         res["axis1_score"] = round(0.60 * yield_sc + (0.40 if replied_t2 else 0.0), 4)
         return res
 

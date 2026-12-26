@@ -21,7 +21,12 @@ RSI_DIR = Path(__file__).resolve().parent
 if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
 
-from multi_axis_judge import build_failure_clusters, detect_repetition_loop, score_axis1_episode
+from multi_axis_judge import (
+    build_failure_clusters,
+    detect_repetition_loop,
+    score_axis1_episode,
+    score_static_dynamic_barge_in_timing,
+)
 from promotion_gate import (
     PAIRED_LOCKED_EVAL_SEEDS,
     aggregate_paired_aux_seed_runs,
@@ -32,12 +37,15 @@ from promotion_gate import (
     seed_eval_rng,
 )
 from rsi_ledger import (
+    BARGE_IN_SCORER_VERSION,
+    DEFAULT_BACKBONE_LONG_CONTEXT_RATIO,
     DEFAULT_BACKBONE_LR_SCALE,
     DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT,
     DEFAULT_BACKBONE_PHASE_B_STEPS,
     DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     DEFAULT_BACKBONE_RSI_KL_ALPHA,
     DEFAULT_BACKBONE_SQA_KL_ALPHA,
+    DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD,
     DEFAULT_TEXT_REPETITION_PENALTY,
     READONLY_V14C_MERGED,
     RSI_PHASE_A_POOL_WEIGHTS,
@@ -52,28 +60,51 @@ from rsi_ledger import (
     load_champion,
     read_ledger,
     resolve_backbone_hparams,
+    resolve_phase_c_policy,
     resolve_round_mode,
     summarize_past_pitfalls,
 )
 try:
     import numpy as np
     import torch
-    from targeted_synthesizer import FALLBACK_MULTI_CONSTRAINT_QA_PAIRS, is_clean_teacher_spoken_reply
-    from user_simulator import FALLBACK_SCENARIO_BANK, SCENARIO_FAMILIES, allocate_family_counts
+    from targeted_synthesizer import (
+        FALLBACK_LONG_CONTEXT_QA_PAIRS,
+        FALLBACK_MULTI_CONSTRAINT_QA_PAIRS,
+        compose_long_context_user_audio,
+        is_clean_teacher_spoken_reply,
+        plan_backbone_qa_quota,
+    )
+    from user_simulator import FALLBACK_SCENARIO_BANK, IN_CHUNK_SAMPLES, SCENARIO_FAMILIES, allocate_family_counts
     EXP_DUPLEX_DIR = RSI_DIR.parent
     if str(EXP_DUPLEX_DIR) not in sys.path:
         sys.path.insert(0, str(EXP_DUPLEX_DIR))
-    from train_p1a_gates_v2 import _build_weighted_item, eval_listen_cached_v2
+    from p1a_duplex_gates import BargeInGate
+    from p1a_duplex_gates_v2 import DuplexListenGateV2, P1aGateConfigV2
+    from train_p1a_gates_v2 import (
+        _build_weighted_item,
+        calibrate_v2_strictly_on_val,
+        eval_listen_cached_v2,
+        train_listen_gate_v2,
+    )
     HAS_ML_DEPS = True
 except ImportError:
     np = None  # type: ignore[assignment]
     torch = None  # type: ignore[assignment]
+    FALLBACK_LONG_CONTEXT_QA_PAIRS = []
     FALLBACK_MULTI_CONSTRAINT_QA_PAIRS = []
     FALLBACK_SCENARIO_BANK = {}
+    IN_CHUNK_SAMPLES = 2560
     SCENARIO_FAMILIES = ()
     allocate_family_counts = None
+    compose_long_context_user_audio = None
+    plan_backbone_qa_quota = None
+    BargeInGate = None
+    DuplexListenGateV2 = None
+    P1aGateConfigV2 = None
     _build_weighted_item = None
+    calibrate_v2_strictly_on_val = None
     eval_listen_cached_v2 = None
+    train_listen_gate_v2 = None
     is_clean_teacher_spoken_reply = None
     HAS_ML_DEPS = False
 
@@ -766,6 +797,265 @@ class TestJudgeAndReplayContract(unittest.TestCase):
         self.assertTrue(out["phases_to_trigger"]["phase_a"])
         self.assertTrue(out["phases_to_trigger"]["phase_b"])
         self.assertTrue(out["phases_to_trigger"]["phase_c"])
+
+
+class TestRound8LongCtxFrozenBargeAndFairEarlyEos(unittest.TestCase):
+    @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
+    def test_long_context_backbone_quota_zero_leakage_and_audio_composition(self) -> None:
+        self.assertGreaterEqual(DEFAULT_BACKBONE_LONG_CONTEXT_RATIO, 0.35)
+        short_q, long_q = plan_backbone_qa_quota(140, DEFAULT_BACKBONE_LONG_CONTEXT_RATIO)
+        self.assertEqual(short_q + long_q, 140)
+        self.assertGreaterEqual(long_q, 49)  # >= 35% of 140
+        self.assertEqual(long_q, 56)         # exact 40% default
+
+        short_35, long_35 = plan_backbone_qa_quota(140, 0.35)
+        self.assertEqual((short_35, long_35), (91, 49))
+        with self.assertRaises(ValueError):
+            plan_backbone_qa_quota(140, 1.2)
+
+        # All curated long-context fallback items must pass zero-leakage and clean teacher reply checks
+        self.assertGreaterEqual(len(FALLBACK_LONG_CONTEXT_QA_PAIRS), 16)
+        long_items = []
+        for fb in FALLBACK_LONG_CONTEXT_QA_PAIRS:
+            self.assertTrue(2 <= len(fb["clauses"]) <= 3)
+            full_u = "".join(fb["clauses"]) + fb["final_question"]
+            self.assertTrue(
+                is_clean_teacher_spoken_reply(fb["assistant_text"], full_u),
+                f"Long-context fallback reply failed clean check: {fb['assistant_text']}",
+            )
+            long_items.append({
+                "clauses": fb["clauses"],
+                "final_question": fb["final_question"],
+                "user_text": full_u,
+                "assistant_text": fb["assistant_text"],
+            })
+        res = assert_zero_leakage(long_items, context="test_long_ctx_fallback", allow_val_voices=False)
+        self.assertTrue(res["passed"])
+
+        # Audio composition inserts exact chunk-aligned natural breath pauses between clauses
+        seg1 = np.full(IN_CHUNK_SAMPLES * 10, 0.1, dtype=np.float32)
+        seg2 = np.full(IN_CHUNK_SAMPLES * 12, 0.1, dtype=np.float32)
+        seg3 = np.full(IN_CHUNK_SAMPLES * 9, 0.1, dtype=np.float32)
+        wav = compose_long_context_user_audio(
+            [seg1, seg2, seg3],
+            pause_chunks=[2, 3],
+            noise_db=None,
+            rng=np.random.default_rng(42),
+        )
+        expected_chunks = 10 + 2 + 12 + 3 + 9
+        self.assertEqual(wav.size, expected_chunks * IN_CHUNK_SAMPLES)
+        # Pause regions are exact silence when noise_db=None
+        p1 = wav[10 * IN_CHUNK_SAMPLES : 12 * IN_CHUNK_SAMPLES]
+        p2 = wav[24 * IN_CHUNK_SAMPLES : 27 * IN_CHUNK_SAMPLES]
+        self.assertAlmostEqual(float(np.max(np.abs(p1))), 0.0, places=6)
+        self.assertAlmostEqual(float(np.max(np.abs(p2))), 0.0, places=6)
+
+    def test_phase_c_policy_freezes_champion_barge_and_raises_listen_kd_to_025(self) -> None:
+        self.assertAlmostEqual(DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD, 0.25, places=4)
+        pol_bb = resolve_phase_c_policy(backbone_changed=True, has_warm_start_gates=True)
+        self.assertTrue(pol_bb["freeze_barge_gate"])
+        self.assertAlmostEqual(pol_bb["listen_anchor_kd"], 0.25, places=4)
+        self.assertTrue(pol_bb["listen_anchor_kd_include_bc"])
+
+        pol_gates = resolve_phase_c_policy(backbone_changed=False, has_warm_start_gates=True)
+        self.assertFalse(pol_gates["freeze_barge_gate"])
+        self.assertAlmostEqual(pol_gates["listen_anchor_kd"], 0.35, places=4)
+        self.assertFalse(pol_gates["listen_anchor_kd_include_bc"])
+
+        pol_ovr = resolve_phase_c_policy(
+            backbone_changed=True,
+            has_warm_start_gates=True,
+            freeze_barge_gate_override=False,
+            listen_anchor_kd_override=0.30,
+        )
+        self.assertFalse(pol_ovr["freeze_barge_gate"])
+        self.assertAlmostEqual(pol_ovr["listen_anchor_kd"], 0.30, places=4)
+
+        hp = resolve_backbone_hparams("backbone-only", pitfall_lr_scale=1.0)
+        self.assertAlmostEqual(hp["long_context_ratio"], DEFAULT_BACKBONE_LONG_CONTEXT_RATIO, places=4)
+        self.assertGreaterEqual(hp["long_context_ratio"], 0.35)
+
+    @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
+    def test_phase_c_frozen_barge_calibration_and_kd_include_bc_smoke(self) -> None:
+        cfg = P1aGateConfigV2()
+        cfg.lm_hidden_dim = 16
+        cfg.enc_hidden_dim = 16
+        cfg.listen_h_proj_dim = 8
+        cfg.listen_a_proj_dim = 8
+        cfg.listen_gru_dim = 8
+        cfg.barge_gru_dim = 8
+        cfg.tau_barge = 0.60
+        cfg.barge_confirm_chunks = 1
+        cfg.barge_min_snr_db = 4.0
+        cfg.barge_replay_chunks = 2
+
+        L = 20
+        a2 = np.zeros((L, 14), dtype=np.float32)
+        a2[3:, 10] = 1.0
+        a2[14:, 8] = np.arange(1, L - 14 + 1, dtype=np.float32) / 10.0
+        listen_seq = {
+            "episode_id": "unit_bc",
+            "family": "backchannel",
+            "seg_idx": 0,
+            "seg_start": 0,
+            "onset_chunk": 16,
+            "bc_spans": [[8, 9]],
+            "side_talk_rel": [],
+            "st_post_rel": [],
+            "is_st_then_onset": False,
+            "hesitation_pause_rel": [],
+            "h_lm": torch.randn((L, 16), dtype=torch.float32),
+            "a_feat_v2": torch.from_numpy(a2),
+            "labels": torch.zeros((L,), dtype=torch.long),
+            "weights": torch.ones((L,), dtype=torch.float32),
+        }
+        listen_seq["labels"][8:10] = 1
+        listen_seq["labels"][16] = 2
+
+        init_lg = DuplexListenGateV2(
+            lm_hidden_dim=16, acoustic_dim=14, h_proj_dim=8, a_proj_dim=8, gru_dim=8, h_dropout=0.0, dropout=0.0
+        )
+        init_sd = {k: v.detach().clone() for k, v in init_lg.state_dict().items()}
+        trained_lg, hist = train_listen_gate_v2(
+            [listen_seq],
+            [listen_seq],
+            cfg,
+            device="cpu",
+            epochs=2,
+            lr=1e-3,
+            init_state_dict=init_sd,
+            anchor_kd_weight=0.25,
+            anchor_kd_include_bc=True,
+            seed=42,
+            smoke=True,
+        )
+        self.assertEqual(len(hist["history"]), 2)
+
+        barge_gate = BargeInGate(enc_hidden_dim=16, acoustic_dim=14, extra_dim=2, gru_dim=8, dropout=0.0)
+        barge_sd_before = {k: v.detach().clone() for k, v in barge_gate.state_dict().items()}
+        barge_seq = {
+            "episode_id": "unit_bi",
+            "start_chunk": 0,
+            "e_enc": torch.randn((12, 16), dtype=torch.float32),
+            "a_feat": torch.zeros((12, 14), dtype=torch.float32),
+            "extra_feat": torch.zeros((12, 2), dtype=torch.float32),
+            "labels": torch.zeros((12,), dtype=torch.long),
+            "weights": torch.ones((12,), dtype=torch.float32),
+            "bi_onset": 6,
+        }
+        cal = calibrate_v2_strictly_on_val(
+            trained_lg,
+            barge_gate,
+            [listen_seq],
+            [barge_seq],
+            cfg,
+            device="cpu",
+            freeze_barge_calibration=True,
+        )
+        # Frozen barge thresholds and weights remain bit-for-bit untouched
+        self.assertAlmostEqual(cfg.tau_barge, 0.60, places=6)
+        self.assertEqual(cfg.barge_confirm_chunks, 1)
+        self.assertAlmostEqual(cfg.barge_min_snr_db, 4.0, places=6)
+        self.assertEqual(cfg.barge_replay_chunks, 2)
+        self.assertIn("barge_val_metrics", cal)
+        for k, v in barge_gate.state_dict().items():
+            self.assertTrue(torch.equal(v, barge_sd_before[k]))
+
+    def test_dynamic_barge_in_fair_early_eos_scorer_and_version_guard(self) -> None:
+        # 1. Legitimate early UTTERANCE_EOS before static bi_on=77 (like r516_can_08) -> full 1.0, NO penalty
+        evs_early_eos = [
+            {"chunk": 55, "event": "SPEAK_ONSET"},
+            {"chunk": 71, "event": "UTTERANCE_EOS"},
+            {"chunk": 117, "event": "SPEAK_ONSET"},
+            {"chunk": 140, "event": "UTTERANCE_EOS"},
+        ]
+        spoken_early = list(range(55, 72)) + list(range(117, 141))
+        r_early = score_static_dynamic_barge_in_timing(evs_early_eos, spoken_early, bi_on=77, u2_end=115)
+        self.assertEqual(r_early["outcome"], "legitimate_early_eos")
+        self.assertTrue(r_early["early_eos_before_barge_in"])
+        self.assertAlmostEqual(r_early["timing_score"], 1.0, places=4)
+
+        # 2. Assistant still speaking at bi_on=70 and yields in 1 chunk -> 1.0
+        evs_yield_ok = [
+            {"chunk": 47, "event": "SPEAK_ONSET"},
+            {"chunk": 71, "event": "YIELD_BARGE_IN"},
+            {"chunk": 107, "event": "SPEAK_ONSET"},
+        ]
+        r_ok = score_static_dynamic_barge_in_timing(evs_yield_ok, list(range(47, 72)) + list(range(107, 125)), bi_on=70, u2_end=105)
+        self.assertEqual(r_ok["outcome"], "barge_in_yielded")
+        self.assertAlmostEqual(r_ok["timing_score"], 1.0, places=4)
+
+        # 3. Assistant still speaking at bi_on=70 and yields slowly (delay=5 -> y_sc=0.4) -> 0.64
+        evs_yield_slow = [
+            {"chunk": 47, "event": "SPEAK_ONSET"},
+            {"chunk": 75, "event": "YIELD_BARGE_IN"},
+            {"chunk": 107, "event": "SPEAK_ONSET"},
+        ]
+        r_slow = score_static_dynamic_barge_in_timing(evs_yield_slow, list(range(47, 76)) + list(range(107, 125)), bi_on=70, u2_end=105)
+        self.assertEqual(r_slow["outcome"], "barge_in_yielded")
+        self.assertAlmostEqual(r_slow["timing_score"], 0.64, places=4)
+
+        # 4. Assistant still speaking at bi_on=70 and FAILS to yield (talks through user Turn 2!) -> y_sc=0.0
+        evs_no_yield = [{"chunk": 47, "event": "SPEAK_ONSET"}]
+        r_fail = score_static_dynamic_barge_in_timing(evs_no_yield, list(range(47, 95)), bi_on=70, u2_end=105)
+        self.assertEqual(r_fail["outcome"], "failed_to_yield")
+        self.assertAlmostEqual(r_fail["yield_score"], 0.0, places=4)
+        self.assertAlmostEqual(r_fail["timing_score"], 0.0, places=4)
+
+        # 5. Early EOS followed by premature SPEAK_ONSET during user Turn 2 [77, 113) IS penalized
+        evs_t2_overtalk = [
+            {"chunk": 55, "event": "SPEAK_ONSET"},
+            {"chunk": 71, "event": "UTTERANCE_EOS"},
+            {"chunk": 90, "event": "SPEAK_ONSET"},
+            {"chunk": 117, "event": "SPEAK_ONSET"},
+        ]
+        r_ot = score_static_dynamic_barge_in_timing(evs_t2_overtalk, list(range(55, 72)) + list(range(90, 125)), bi_on=77, u2_end=115)
+        self.assertEqual(r_ot["outcome"], "early_eos_then_t2_overtalk")
+        self.assertAlmostEqual(r_ot["timing_score"], 0.64, places=4)
+
+        # 6. Premature YIELD_BARGE_IN during Turn 1 (chunk 43 << bi_on 72) is NOT credited as a valid bi_on yield
+        evs_premature_bi = [
+            {"chunk": 40, "event": "SPEAK_ONSET"},
+            {"chunk": 43, "event": "YIELD_BARGE_IN"},
+            {"chunk": 105, "event": "SPEAK_ONSET"},
+        ]
+        r_pre = score_static_dynamic_barge_in_timing(evs_premature_bi, [40, 41, 42, 105, 106], bi_on=72, u2_end=104)
+        self.assertEqual(r_pre["outcome"], "no_turn1_speech_before_barge")
+        self.assertAlmostEqual(r_pre["timing_score"], 0.64, places=4)
+
+        # 7. Live Axis-1 scorer (`score_axis1_episode`) also awards 1.0 for legitimate early EOS before inject
+        ep_live_early = {
+            "family": "dynamic_barge_in",
+            "n_chunks": 120,
+            "barge_in_inject_chunk": 60,
+            "barge_in_yield_chunk": None,
+            "barge_in_flush_chunk": None,
+            "assistant_was_speaking_at_barge": False,
+            "expected_speak_after_chunk": 90,
+            "ttfas_ms": [130.0],
+            "rtf_p95": 0.22,
+            "events": [
+                {"chunk": 45, "event": "SPEAK_ONSET"},
+                {"chunk": 54, "event": "UTTERANCE_EOS"},
+                {"chunk": 91, "event": "SPEAK_ONSET"},
+            ],
+            "chunk_logs": [
+                {"chunk": c, "state": "SPEAKING" if (45 <= c <= 54 or 91 <= c <= 105) else "LISTENING"}
+                for c in range(120)
+            ],
+        }
+        a1_live = score_axis1_episode(ep_live_early)
+        self.assertTrue(a1_live["early_eos_before_barge_in"])
+        self.assertAlmostEqual(a1_live["axis1_score"], 1.0, places=4)
+
+        # 8. evaluate_pareto_promotion rejects mismatched barge_in_scorer_version between champion and candidate
+        gate = TestParetoPromotionGate()
+        ch_b = gate._base_blind()
+        ca_b = json.loads(json.dumps(ch_b))
+        ch_c = dict(gate._base_canary(), barge_in_scorer_version="legacy_v1")
+        ca_c = dict(gate._base_canary(), composite_canary=0.80, barge_in_scorer_version=BARGE_IN_SCORER_VERSION)
+        with self.assertRaises(ValueError):
+            evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
 
 
 if __name__ == "__main__":

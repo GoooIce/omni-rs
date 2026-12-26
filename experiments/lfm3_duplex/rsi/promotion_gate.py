@@ -61,9 +61,10 @@ from multi_axis_judge import (
     detect_gibberish_or_drift,
     detect_repetition_loop,
     judge_semantic_axis2,
+    score_static_dynamic_barge_in_timing,
     transcribe_wavs_with_stock_asr,
 )
-from rsi_ledger import DEFAULT_TEXT_REPETITION_PENALTY, MODEL_DIR, RELEASE_BINARY
+from rsi_ledger import BARGE_IN_SCORER_VERSION, DEFAULT_TEXT_REPETITION_PENALTY, MODEL_DIR, RELEASE_BINARY
 
 PAIRED_LOCKED_EVAL_SEEDS: Tuple[int, ...] = (20261225, 20271232, 20281239)
 PAIRED_EVAL_SEED_STRIDE: int = 10007
@@ -1118,6 +1119,7 @@ def aggregate_paired_canary_seed_runs(
         "eval_seeds": [int(s) for s in eval_seeds],
         "agg_mode": "per_item_median",
         "text_repetition_penalty": round(float(text_repetition_penalty), 4),
+        "barge_in_scorer_version": BARGE_IN_SCORER_VERSION,
         "composite_canary_per_seed": [r["composite_canary"] for r in per_seed_summaries],
         "align_cer_per_seed": [r["align_cer_mean"] for r in per_seed_summaries],
         "timing_score_per_seed": [r["timing_score"] for r in per_seed_summaries],
@@ -1261,14 +1263,22 @@ def evaluate_rotating_canary_rust(
                 t_sc = (0.0 if false_on else 0.65) + (0.35 if replied else 0.0)
             elif rfam == "dynamic_barge_in":
                 bi_on = ann.get("barge_in_onset_chunk")
-                yield_evs = [e for e in evs if "BARGE" in str(e.get("event", ""))]
-                if yield_evs and bi_on is not None:
-                    delay = max(0, int(yield_evs[0]["chunk"]) - int(bi_on))
-                    y_sc = 1.0 if delay <= 2 else max(0.0, 1.0 - 0.2 * (delay - 2))
-                else:
-                    y_sc = 0.4
-                replied = len(spoken_idx) > 0
-                t_sc = 0.60 * y_sc + (0.40 if replied else 0.0)
+                u_spans = ann.get("user_transcripts", [])
+                u2_end: Optional[int] = None
+                if bi_on is not None and u_spans:
+                    t2_ends = [
+                        int(u.get("end_chunk", 0))
+                        for u in u_spans
+                        if int(u.get("start_chunk", 0)) >= int(bi_on) - 1
+                    ]
+                    if t2_ends:
+                        u2_end = max(t2_ends)
+                    else:
+                        u2_end = max(int(u.get("end_chunk", 0)) for u in u_spans)
+                bi_res = score_static_dynamic_barge_in_timing(
+                    evs, spoken_idx, bi_on, u2_end=u2_end
+                )
+                t_sc = float(bi_res["timing_score"])
             elif rfam == "long_narrative_bc":
                 u_spans = ann.get("user_transcripts", [])
                 final_q_end = max((int(u.get("end_chunk", 0)) for u in u_spans), default=0)
@@ -1326,6 +1336,7 @@ def evaluate_rotating_canary_rust(
         "eval_seeds": list(seeds_tuple),
         "agg_mode": "per_item_median",
         "text_repetition_penalty": round(float(text_repetition_penalty), 4),
+        "barge_in_scorer_version": BARGE_IN_SCORER_VERSION,
         "metrics": agg["metrics"],
         "per_seed": agg["per_seed"],
         "per_episode": agg["per_episode"],
@@ -1391,6 +1402,12 @@ def evaluate_pareto_promotion(
     if ch_aux_seeds is not None and ca_aux_seeds is not None and [int(x) for x in ch_aux_seeds] != [int(x) for x in ca_aux_seeds]:
         raise ValueError(
             f"Paired locked aux eval_seeds mismatch: champion={ch_aux_seeds} != candidate={ca_aux_seeds}"
+        )
+    ch_bi_ver = champ_canary.get("barge_in_scorer_version")
+    ca_bi_ver = cand_canary.get("barge_in_scorer_version")
+    if ch_bi_ver is not None and ca_bi_ver is not None and str(ch_bi_ver) != str(ca_bi_ver):
+        raise ValueError(
+            f"Canary barge_in_scorer_version mismatch: champion={ch_bi_ver!r} != candidate={ca_bi_ver!r}"
         )
 
     hard_failures: List[str] = []

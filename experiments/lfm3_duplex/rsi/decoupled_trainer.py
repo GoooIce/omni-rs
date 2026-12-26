@@ -70,6 +70,7 @@ from rsi_ledger import (
     assert_zero_leakage,
     build_phase_b_pool_weights,
     check_disk_space,
+    resolve_phase_c_policy,
 )
 from train_p1a_gates import extract_split_features, load_jsonl
 from train_p1a_gates_v2 import (
@@ -191,8 +192,11 @@ def run_phase_a_and_b(
     active_weights = {k: w for k, w in RSI_PHASE_A_POOL_WEIGHTS.items() if pools.get(k)}
     w_sum = sum(active_weights.values())
     active_weights = {k: w / w_sum for k, w in active_weights.items()}
+    rsi_long_ctx_count = sum(1 for r in rsi_rows_raw if r.get("context_style") == "long_context_narrative")
+    rsi_long_ctx_share = round(rsi_long_ctx_count / float(max(1, len(rsi_rows_raw))), 4)
     print(
-        f"[Phase A/B] Loaded anchor + {len(rsi_rows_raw)} RSI hard cases | "
+        f"[Phase A/B] Loaded anchor + {len(rsi_rows_raw)} RSI hard cases "
+        f"(long_context={rsi_long_ctx_count}/{len(rsi_rows_raw)} [{rsi_long_ctx_share:.1%}]) | "
         f"rsi_share={sum(v for k, v in active_weights.items() if k.startswith('rsi_')):.2f} | "
         f"asr_share={sum(v for k, v in active_weights.items() if 'asr' in k):.2f} | "
         f"text_qa_share={sum(v for k, v in active_weights.items() if 'text_qa' in k):.2f}",
@@ -590,6 +594,8 @@ def run_phase_a_and_b(
         "val_step0": val0,
         "final_best_val": final_metrics,
         "rsi_hard_count": len(rsi_rows_raw),
+        "rsi_long_context_count": rsi_long_ctx_count,
+        "rsi_long_context_share": rsi_long_ctx_share,
         "pool_weights": active_weights,
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
         "history": history,
@@ -745,17 +751,45 @@ def run_phase_c_gates_sync(
     *,
     backbone_changed: bool = True,
     warm_start_gates_path: Optional[Path] = None,
+    freeze_barge_gate: Optional[bool] = None,
+    listen_anchor_kd: Optional[float] = None,
     listen_epochs: int = 24,
     barge_epochs: int = 26,
     seed: int = 20261225,
     device: str = "mps",
 ) -> Dict[str, Any]:
-    """Phase C: Re-extract features on frozen candidate backbone, retrain ListenV2 + BargeV2(2048), val-calibrate."""
+    """Phase C: Re-extract features on frozen candidate backbone, retrain ListenV2 (+ optional frozen Champion BargeV2), val-calibrate."""
     t0 = time.perf_counter()
     out_gates_dir = Path(out_gates_dir)
     out_gates_dir.mkdir(parents=True, exist_ok=True)
     dev = _resolve_device(device)
     dtype = _resolve_dtype("bf16", dev)
+
+    # Load Champion gates upfront so we know whether BargeInGateV2 can be frozen & reused directly
+    ws_listen_sd: Optional[Dict[str, torch.Tensor]] = None
+    ws_barge_gate = None
+    ws_cfg: Optional[P1aGateConfigV2] = None
+    if warm_start_gates_path is not None and Path(warm_start_gates_path).is_file():
+        ws_lg, ws_bg, ws_loaded_cfg = load_p1a_gates_v2_safetensors(
+            Path(warm_start_gates_path), device="cpu", dtype=torch.float32
+        )
+        ws_listen_sd = {k: v.detach().cpu().clone() for k, v in ws_lg.state_dict().items()}
+        ws_barge_gate = ws_bg
+        ws_cfg = ws_loaded_cfg
+        print(f"[Phase C] Loaded Champion warm-start gates: {warm_start_gates_path}", flush=True)
+
+    policy = resolve_phase_c_policy(
+        backbone_changed=backbone_changed,
+        has_warm_start_gates=(ws_listen_sd is not None),
+        freeze_barge_gate_override=freeze_barge_gate,
+        listen_anchor_kd_override=listen_anchor_kd,
+    )
+    eff_freeze_barge = bool(policy["freeze_barge_gate"] and ws_barge_gate is not None and ws_cfg is not None)
+    eff_anchor_kd = float(policy["listen_anchor_kd"])
+    eff_anchor_kd_include_bc = bool(policy["listen_anchor_kd_include_bc"])
+    eff_listen_lr = float(policy["listen_lr"])
+    eff_listen_epochs = min(listen_epochs, int(policy["listen_max_epochs"]))
+    rsi_ratio = float(policy["rsi_ratio"])
 
     base_train_eps = load_jsonl(V10_TIMING_DATASET_DIR / "train.jsonl")
     base_val_eps = load_jsonl(V10_TIMING_DATASET_DIR / "val.jsonl")
@@ -800,10 +834,16 @@ def run_phase_c_gates_sync(
             rsi_tr_listen: List[Dict[str, Any]] = []
             rsi_tr_barge: List[Dict[str, Any]] = []
             if rsi_timing_eps and rsi_timing_dir is not None:
-                print(f"[Phase C] Extracting h_lm & post-proj barge on {len(rsi_timing_eps)} RSI adversarial timing eps...", flush=True)
+                print(
+                    f"[Phase C] Extracting h_lm"
+                    f"{'' if eff_freeze_barge else ' & post-proj barge'} "
+                    f"on {len(rsi_timing_eps)} RSI adversarial timing eps...",
+                    flush=True,
+                )
                 rsi_feat = extract_split_features(rsi_timing_eps, rsi_timing_dir, full_omni, processor, device=dev, dtype=dtype, split_name="rsi_timing")
                 rsi_tr_listen = _attach_v2_acoustic_to_listen_seqs(rsi_feat["listen_seqs"], rsi_timing_eps, rsi_timing_dir)
-                rsi_tr_barge = extract_postproj_barge_seqs(rsi_timing_eps, rsi_timing_dir, full_omni, processor, device=dev, dtype=dtype, split_name="rsi_timing")
+                if not eff_freeze_barge:
+                    rsi_tr_barge = extract_postproj_barge_seqs(rsi_timing_eps, rsi_timing_dir, full_omni, processor, device=dev, dtype=dtype, split_name="rsi_timing")
 
             # 2. Post-projector [L, 2048] barge_seqs (AudioProjector is frozen -> reuse read-only Stage-3 cache if available)
             stage3_barge_p = READONLY_STAGE3_DIR / "barge_postproj_cache.pt"
@@ -820,17 +860,6 @@ def run_phase_c_gates_sync(
         if dev == "mps" and hasattr(torch, "mps"):
             torch.mps.empty_cache()
 
-    # Mix RSI adversarial timing episodes gently (~20% when warm-starting gates-only, ~26% when backbone changed)
-    # while keeping val.jsonl 100% untouched for model selection & threshold calibration!
-    ws_listen_sd: Optional[Dict[str, torch.Tensor]] = None
-    if warm_start_gates_path is not None and Path(warm_start_gates_path).is_file():
-        ws_lg, _ws_bg, _ws_cfg = load_p1a_gates_v2_safetensors(
-            Path(warm_start_gates_path), device="cpu", dtype=torch.float32
-        )
-        ws_listen_sd = {k: v.detach().cpu().clone() for k, v in ws_lg.state_dict().items()}
-        print(f"[Phase C] Warm-starting DuplexListenGateV2 from Champion gates: {warm_start_gates_path}", flush=True)
-
-    rsi_ratio = 0.22 if (not backbone_changed and ws_listen_sd is not None) else 0.30
     mixed_tr_listen = list(base_tr_listen)
     if rsi_tr_listen:
         target_rsi = int(round(len(base_tr_listen) * rsi_ratio))
@@ -838,7 +867,7 @@ def run_phase_c_gates_sync(
         mixed_tr_listen.extend((rsi_tr_listen * reps)[:target_rsi])
 
     mixed_tr_barge = list(base_tr_barge)
-    if rsi_tr_barge:
+    if (not eff_freeze_barge) and rsi_tr_barge:
         target_rsi_b = int(round(len(base_tr_barge) * rsi_ratio))
         reps_b = max(1, min(4, int(math.ceil(target_rsi_b / float(max(1, len(rsi_tr_barge)))))))
         mixed_tr_barge.extend((rsi_tr_barge * reps_b)[:target_rsi_b])
@@ -846,13 +875,10 @@ def run_phase_c_gates_sync(
     cfg = P1aGateConfigV2()
     cfg.enc_hidden_dim = 2048  # Rust Option B post-projector [L, 2048]
 
-    eff_listen_lr = (2.5e-4 if not backbone_changed else 6.0e-4) if ws_listen_sd is not None else 1.0e-3
-    eff_listen_epochs = (min(listen_epochs, 14) if not backbone_changed else min(listen_epochs, 20)) if ws_listen_sd is not None else listen_epochs
-    eff_anchor_kd = (0.35 if not backbone_changed else 0.10) if ws_listen_sd is not None else 0.0
-
     print(
         f"\n[Phase C] Training DuplexListenGateV2 (warm_start={ws_listen_sd is not None}, lr={eff_listen_lr:.1e}, "
-        f"ep={eff_listen_epochs}, anchor_kd={eff_anchor_kd:.2f}, 2-seed val-only selection, {len(mixed_tr_listen)} train "
+        f"ep={eff_listen_epochs}, anchor_kd={eff_anchor_kd:.2f}, kd_bc={eff_anchor_kd_include_bc}, "
+        f"freeze_barge={eff_freeze_barge}, 2-seed val-only selection, {len(mixed_tr_listen)} train "
         f"[{len(base_tr_listen)} base + {len(mixed_tr_listen)-len(base_tr_listen)} RSI] / {len(base_va_listen)} val)...",
         flush=True,
     )
@@ -871,6 +897,7 @@ def run_phase_c_gates_sync(
             bc_pos_weight=23.0,
             init_state_dict=ws_listen_sd,
             anchor_kd_weight=eff_anchor_kd,
+            anchor_kd_include_bc=eff_anchor_kd_include_bc,
             seed=seed + seed_off,
             smoke=False,
         )
@@ -883,18 +910,35 @@ def run_phase_c_gates_sync(
     assert best_listen_gate is not None
     listen_gate, listen_hist = best_listen_gate, best_listen_hist
 
-    print(
-        f"\n[Phase C] Training Post-Projector BargeInGateV2(2048) ({len(mixed_tr_barge)} train / {len(base_va_barge)} val)...",
-        flush=True,
-    )
-    barge_gate, barge_hist = train_and_calibrate_postproj_barge(
-        mixed_tr_barge,
-        base_va_barge,
-        cfg,
-        device=dev,
-        epochs=barge_epochs,
-        seed=seed,
-    )
+    if eff_freeze_barge:
+        assert ws_barge_gate is not None and ws_cfg is not None
+        barge_gate = ws_barge_gate.to(device=dev, dtype=torch.float32)
+        barge_gate.eval()
+        for p in barge_gate.parameters():
+            p.requires_grad_(False)
+        cfg.tau_barge = float(ws_cfg.tau_barge)
+        cfg.barge_confirm_chunks = int(ws_cfg.barge_confirm_chunks)
+        cfg.barge_min_speaking_chunks = int(ws_cfg.barge_min_speaking_chunks)
+        cfg.barge_min_snr_db = float(ws_cfg.barge_min_snr_db)
+        cfg.barge_replay_chunks = int(ws_cfg.barge_replay_chunks)
+        print(
+            f"\n[Phase C] Reusing FROZEN Champion BargeInGateV2(2048) (zero retrain drift: "
+            f"tau_barge={cfg.tau_barge}, confirm={cfg.barge_confirm_chunks}, snr>={cfg.barge_min_snr_db} dB).",
+            flush=True,
+        )
+    else:
+        print(
+            f"\n[Phase C] Training Post-Projector BargeInGateV2(2048) ({len(mixed_tr_barge)} train / {len(base_va_barge)} val)...",
+            flush=True,
+        )
+        barge_gate, _barge_hist = train_and_calibrate_postproj_barge(
+            mixed_tr_barge,
+            base_va_barge,
+            cfg,
+            device=dev,
+            epochs=barge_epochs,
+            seed=seed,
+        )
 
     print("\n[Phase C] Calibrating thresholds strictly on val.jsonl (zero OOD contact)...", flush=True)
     cal = calibrate_v2_strictly_on_val(
@@ -904,6 +948,7 @@ def run_phase_c_gates_sync(
         base_va_barge,
         cfg,
         device=dev,
+        freeze_barge_calibration=eff_freeze_barge,
     )
 
     out_gates_path = out_gates_dir / "candidate_p1a_gates_v2_postproj.safetensors"
@@ -913,10 +958,14 @@ def run_phase_c_gates_sync(
         "gates_path": str(out_gates_path),
         "backbone_ckpt_dir": str(backbone_ckpt_dir),
         "backbone_changed": backbone_changed,
+        "warm_start_gates_path": str(warm_start_gates_path) if warm_start_gates_path else None,
+        "barge_gate_frozen_from_champion": eff_freeze_barge,
+        "listen_anchor_kd_weight": eff_anchor_kd,
+        "listen_anchor_kd_include_bc": eff_anchor_kd_include_bc,
         "train_listen_total": len(mixed_tr_listen),
         "train_listen_base": len(base_tr_listen),
         "train_listen_rsi_eff": len(mixed_tr_listen) - len(base_tr_listen),
-        "train_barge_total": len(mixed_tr_barge),
+        "train_barge_total": 0 if eff_freeze_barge else len(mixed_tr_barge),
         "val_listen_count": len(base_va_listen),
         "val_barge_count": len(base_va_barge),
         "export": export_info,

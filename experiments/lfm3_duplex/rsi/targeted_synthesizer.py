@@ -49,6 +49,7 @@ import local_hooks as LH
 from magpie_client import MagpieChatClient, MagpieTtsClient, decode_audio_to_f32, trim_silence_f32
 from rsi_ledger import (
     ASSISTANT_VOICE,
+    DEFAULT_BACKBONE_LONG_CONTEXT_RATIO,
     MODEL_DIR,
     RSI_USER_VOICES,
     assert_zero_leakage,
@@ -157,6 +158,321 @@ FALLBACK_MULTI_CONSTRAINT_QA_PAIRS: List[Tuple[str, str]] = [
 ]
 
 
+# Curated zero-leakage long-context multi-clause narrative QA pairs (target ~6-15 s with natural breath pauses)
+FALLBACK_LONG_CONTEXT_QA_PAIRS: List[Dict[str, Any]] = [
+    {
+        "clauses": [
+            "前几天我在阳台移栽了两盆薄荷，换了新买的营养土后浇了一次透水。",
+            "这几天太阳特别晒，我发现顶上嫩叶边缘开始发蔫发卷，土表也有点发白。",
+        ],
+        "final_question": "现在应该赶紧挪到散光通风处，还是先剪掉蔫掉的枝条再补水？",
+        "assistant_text": "刚移栽服盆期别暴晒，先搬到阴凉散光通风处缓苗，等盆土表面干透再少量补水，不用急着大剪枝。",
+    },
+    {
+        "clauses": [
+            "我家客厅朝北平时采光偏暗，回南天的时候瓷砖地面老是返潮滑溜溜的。",
+            "之前买过那种盒装除湿剂放角落，两天就装满水根本不管用。",
+        ],
+        "final_question": "预算一千左右买台家用除湿机，选日除湿量多少升的才够四十平米客厅？",
+        "assistant_text": "四十平米客厅建议选日除湿量二十升以上的压缩机除湿机，带干衣和定时功能，预算一千元左右刚好够用。",
+    },
+    {
+        "clauses": [
+            "上周我把家里用了三年的机械键盘拆开清理灰尘，把键帽全都泡温水洗干净了。",
+            "装回去之后空格键按下去回弹有点发涩，敲字的时候还带着弹簧杂音。",
+        ],
+        "final_question": "这种情况是不是卫星轴里的润滑脂被擦掉了，自己抹点硅脂就能修好？",
+        "assistant_text": "大概率是卫星轴钢丝缺润滑或者卡扣没按平，拆下空格键检查卡位，在钢丝拐角涂少许键盘润滑脂就能顺滑。",
+    },
+    {
+        "clauses": [
+            "我最近晚上坚持慢跑五公里，每次跑完前二十分钟状态还挺轻松。",
+            "但只要一停下来拉伸，左右膝盖外侧就会隐隐发酸，下楼梯时尤其明显。",
+        ],
+        "final_question": "这是跑鞋缓震衰减了还是步频太慢，接下来应该怎么调整训练？",
+        "assistant_text": "膝盖外侧发酸多和髂胫束紧张或步幅过大有关，建议先减量休跑几天，之后提高步频并加强臀中肌力量训练。",
+    },
+    {
+        "clauses": [
+            "前天家里炖了一大锅萝卜牛骨汤，喝完剩下的我就连砂锅一起放凉进了冰箱。",
+            "今天拿出来加热想接着喝，发现表面凝了一层厚厚的白油，汤也变得有点浑浊。",
+        ],
+        "final_question": "把浮油撇掉以后彻底煮沸再喝安全吗，还是放超过两天就该倒掉？",
+        "assistant_text": "冷藏保存两天内如果闻着没酸味没发黏，撇掉浮油大火煮沸五分钟还能喝，但别再反复二次加热存放。",
+    },
+    {
+        "clauses": [
+            "我平时在家办公需要同时开视频会议和查表格，笔记本自带屏幕看着实在太挤。",
+            "书桌进深只有五十五厘米，放太大的显示器怕离眼睛太近看着头晕。",
+        ],
+        "final_question": "这种浅书桌选二十四寸还是二十七寸显示器，分辨率怎么搭最舒服？",
+        "assistant_text": "五十五厘米进深选二十四寸配二千分辨率或二十七寸挂支架后移最舒服，字体清晰不累眼也不占桌面空间。",
+    },
+    {
+        "clauses": [
+            "今年秋天我买了一双翻毛皮短靴，上周出门不小心踩进积水坑溅了好多泥点。",
+            "干了以后我拿湿纸巾使劲擦，结果泥没擦干净反倒把那一块皮面擦发白了。",
+        ],
+        "final_question": "翻毛皮沾泥又擦发白了，用生胶刷配合专门清洗剂还能恢复原样吗？",
+        "assistant_text": "别再用湿纸巾揉搓了，等鞋面彻底干透后用生胶刷顺着同一方向轻刷去泥，再喷点翻毛皮补色护理剂即可。",
+    },
+    {
+        "clauses": [
+            "爸妈住的老小区没有电梯，他们平时买菜提重物上下五楼越来越吃力。",
+            "我想给他们买辆能爬楼梯的便携买菜车，既要稳当又得方便在门厅折叠收纳。",
+        ],
+        "final_question": "那种三轮三角爬楼轮实用吗，选购时重点看轮子材质还是车架承重？",
+        "assistant_text": "三角爬楼轮拉重物确实省力不少，重点选静音实心橡胶轴承轮和加厚铝合金车架，转弯顺手老人拎着也轻便。",
+    },
+    {
+        "clauses": [
+            "我在厨房灶台旁边摆了一排玻璃调料瓶，用了半年瓶身摸上去全是一层黏腻油膜。",
+            "光用冷水配洗洁精冲半天还是滑手，又担心用钢丝球会把瓶身标签刮花。",
+        ],
+        "final_question": "拿热水化开食用碱还是白醋来泡玻璃瓶，去油膜最省力还不伤盖子？",
+        "assistant_text": "温热水加两勺食用小苏打浸泡十五分钟最省力，油膜软化后用海绵轻轻一擦就亮，塑料盖子也不会变形受损。",
+    },
+    {
+        "clauses": [
+            "最近准备考驾照科目三路考，白天教练带着练直线行驶和靠边停车还算稳。",
+            "但每次一到路口模拟灯光语音播报，我一紧张就容易把远近光交替拨错档位。",
+        ],
+        "final_question": "考前这两天怎么记灯光操作口诀最不容易忘，上车前要先检查什么？",
+        "assistant_text": "记住超车通过路口和拱桥全用远近交替，会车跟车照明好一律近光，上车前先确认拨杆归零再放稳心态。",
+    },
+    {
+        "clauses": [
+            "我养了两只虎皮鹦鹉放在客厅靠窗边，平时喂谷子和小米它们精神都挺好。",
+            "这几天早晚温差特别大，早上起来看到其中一只老是蓬着羽毛缩在站杆角落。",
+        ],
+        "final_question": "这种情况是不是受凉感冒了，我该赶紧加保温灯还是先移离风口观察？",
+        "assistant_text": "炸毛嗜睡很可能是着凉了，立刻把鸟笼挪到避风温暖处并用布遮住三面保温，若排便发稀要尽快找异宠医生。",
+    },
+    {
+        "clauses": [
+            "我们部门下周要办一场二十人的户外团建野餐，预算有限大家都想吃得丰富点。",
+            "场地规定严禁使用明火和炭火烧烤，而且周围一公里内没有便利店可以临时补货。",
+        ],
+        "final_question": "在不能用明火的前提下，提前准备哪些耐放又好吃的野餐主食和小吃最稳妥？",
+        "assistant_text": "建议提前备好三明治饭团卤味拼盘和切盒水果，配保温箱装冰镇饮品和折叠垃圾袋，不用生火也吃得丰盛。",
+    },
+    {
+        "clauses": [
+            "家里衣柜用了五年多，最近推拉门滑动时轨道里总发出刺耳的咯吱摩擦声。",
+            "我拿手电筒照了一下底轨，里面卡了不少头发丝和积灰，滑轮好像有点歪了。",
+        ],
+        "final_question": "清完轨道灰尘后能不能喷点食用油润滑，还是必须买专门的干性润滑喷雾？",
+        "assistant_text": "千万别喷食用油，容易沾灰结垢越滑越涩，先用吸尘器清干净底轨，再喷少许硅基干性润滑剂并调正滑轮。",
+    },
+    {
+        "clauses": [
+            "我平时喜欢在家烤戚风蛋糕，严格照着方子称了面粉鸡蛋和细砂糖的重量。",
+            "每次进烤箱前二十分钟发得特别高，可一拿出来倒扣放凉中间就会塌出一个大坑。",
+        ],
+        "final_question": "戚风出炉塌陷主要是蛋白霜打发不到位，还是烤温偏高里面根本没烤熟？",
+        "assistant_text": "多半是底火偏高导致外熟内湿，或者蛋白打发偏软，建议调低十度延长十分钟烘烤，出炉轻震一下立刻倒扣。",
+    },
+    {
+        "clauses": [
+            "这个月准备自驾去川西高原玩四天，同行有两位平时很少运动的普通上班族朋友。",
+            "大家最担心的就是第一天上到海拔三千五百米左右晚上头疼睡不着觉。",
+        ],
+        "final_question": "出发前需要提前吃抗高反药物吗，还是第一晚选低海拔镇子住宿更管用？",
+        "assistant_text": "梯度适应最管用，第一晚尽量住在海拔三千米以下休整，白天放慢动作别剧烈奔跑，车上备好便携氧气和止痛药。",
+    },
+    {
+        "clauses": [
+            "我新买了一口无涂层铸铁炒锅，按照说明抹油小火开锅后前两次炒青菜挺顺滑。",
+            "昨晚炒了一道番茄炒蛋忘记立刻刷锅，今早起来发现锅底边缘居然泛起一层红锈。",
+        ],
+        "final_question": "铸铁锅刚起一点浮锈怎么处理最彻底，以后炒完酸性菜要怎么养护防锈？",
+        "assistant_text": "用百洁布蘸小苏打把浮锈刷净，小火烘干后薄薄抹一层食用油就行，以后炒完番茄及时清洗擦干再涂油防锈。",
+    },
+    {
+        "clauses": [
+            "孩子今年上小学三年级，最近写作业特别磨蹭，半小时的数学题能拖到快两小时。",
+            "我们在旁边一催他他就闹脾气擦本子，不看着他又忍不住摆弄铅笔橡皮走神。",
+        ],
+        "final_question": "想帮他养成专注写作业的习惯，用番茄钟分段计时配桌面清空管用吗？",
+        "assistant_text": "把桌面多余文具收干净，用二十分钟番茄钟分段计时并约定完成就自由休息，比全程盯着催促更容易建立专注感。",
+    },
+    {
+        "clauses": [
+            "我家卫生间是暗卫没有窗户，洗完澡水汽排不出去，镜子和吊顶老是挂满水珠。",
+            "原装排气扇开了半小时声音特别响，可屋里的潮味还是散得很慢。",
+        ],
+        "final_question": "这种情况换一台大风量静音浴霸兼排风管用吗，还要检查止逆阀有没有卡死？",
+        "assistant_text": "先拆开检查烟道止逆阀是不是卡死漏风，再换一台风量够大的双电机静音换气浴霸，排湿速度能快一大截。",
+    },
+]
+
+
+def plan_backbone_qa_quota(
+    target_count: int,
+    long_context_ratio: float = DEFAULT_BACKBONE_LONG_CONTEXT_RATIO,
+) -> Tuple[int, int]:
+    """Split `target_count` backbone hard cases into `(short_count, long_context_count)`.
+
+    Guarantees `long_context_count >= ceil(target_count * long_context_ratio)` so `>= 35%`
+    long-context multi-clause narrative QA is enforced deterministically.
+    """
+    n = max(0, int(target_count))
+    ratio = float(long_context_ratio)
+    if not (0.0 <= ratio <= 1.0):
+        raise ValueError(f"long_context_ratio must be within [0.0, 1.0], got {ratio}")
+    long_count = min(n, int(math.ceil(n * ratio)))
+    short_count = max(0, n - long_count)
+    return short_count, long_count
+
+
+def compose_long_context_user_audio(
+    segment_pcms: Sequence[np.ndarray],
+    *,
+    pause_chunks: Sequence[int],
+    noise_db: Optional[float],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Compose multi-clause long-context user audio with natural 320-480 ms mid-narrative breath pauses."""
+    if not segment_pcms:
+        return np.zeros(IN_CHUNK_SAMPLES, dtype=np.float32)
+    pieces: List[np.ndarray] = []
+    for idx, seg in enumerate(segment_pcms):
+        pieces.append(_pad_to_chunk_multiple(np.asarray(seg, dtype=np.float32)))
+        if idx < len(segment_pcms) - 1:
+            p_ch = max(1, int(pause_chunks[idx])) if idx < len(pause_chunks) else 2
+            pieces.append(np.zeros(p_ch * IN_CHUNK_SAMPLES, dtype=np.float32))
+    wav = np.concatenate(pieces).astype(np.float32, copy=False)
+    return add_room_noise_f32(wav, noise_db, rng)
+
+
+def _generate_long_context_teacher_qa_pairs(
+    chat_client: MagpieChatClient,
+    clusters: Sequence[Dict[str, Any]],
+    target_count: int,
+    round_id: int,
+    extra_forbidden_norms: Set[str],
+) -> List[Dict[str, Any]]:
+    """Generate zero-leakage multi-clause narrative QA pairs (~6-15 s spoken with natural pauses)."""
+    if target_count <= 0:
+        return []
+    cluster_hints = [f"- {c['cluster_id']}: {c['description']}" for c in clusters[:4]]
+    hint_block = "\n".join(cluster_hints) if cluster_hints else "- 长上下文多子句流式语音理解与紧扣前文细节直答"
+
+    pairs: List[Dict[str, Any]] = []
+    seen_norms: Set[str] = set(extra_forbidden_norms)
+
+    if chat_client.available:
+        batch_size = 8
+        n_batches = max(2, int(math.ceil((target_count * 1.65 + 8) / float(batch_size))))
+        domains = [
+            "阳台绿植与家庭园艺", "家电选购与返潮除湿", "数码外设与电脑故障",
+            "慢跑健身与运动护具", "家常烹饪与食材保存", "居家办公与桌面布置",
+            "鞋服护理与换季收纳", "老人照护与无障碍好物", "厨房去油与清洁保养",
+            "驾考出行与自驾攻略", "家庭宠物与日常照护", "户外野餐与团建筹备",
+            "家具五金与小修小补", "烘焙手作与厨具养护", "亲子习惯与家庭学习",
+            "卫生间防潮与老房改善",
+        ]
+        for b_idx in range(n_batches):
+            if len(pairs) >= target_count:
+                break
+            dom = domains[(round_id * 5 + b_idx) % len(domains)]
+            sys_p = (
+                "你是中文全双工语音助手长上下文训练数据专家。请生成真实自然的多子句长叙事口语问答对，"
+                "专门训练模型在听完6-15秒连续多段背景叙述（带自然气口停顿）后精准结合前文条件直答。\n"
+                "硬性规范：\n"
+                "1. clauses：2-3句自然中文口语背景叙事，每句14-26字，总字数控制在34-58字，包含具体限制或痛点细节。\n"
+                "2. final_question：14-28字结尾向助手提问，必须依赖前文clauses里的具体细节才能答准。\n"
+                "3. assistant_text：22-62字自然简洁口语中文直答，紧扣前文所有细节，无Markdown/序号/列表/英文/复读，以句号/问号/感叹号结尾。\n"
+                "4. 绝对禁止涉及：成都飞深圳/双流/天府/早班机/拍夜景/橘猫/猫粮/手冲咖啡/耶加雪菲/牙医/冲锋衣/出国转机/联程票/结婚观念/火锅料/小明小红/会议室/牛肉面/图书馆/鞋柜。\n"
+                '只输出合法JSON数组：[{"clauses": ["子句1", "子句2"], "final_question": "...", "assistant_text": "..."}]'
+            )
+            user_p = (
+                f"第 {round_id} 轮长上下文主干补强（第 {b_idx + 1} 批），重点修复：\n{hint_block}\n"
+                f"本批主题域：{dom}。请生成 {batch_size} 条话题互不重复、口语自然的长叙事问答对。"
+            )
+            parsed = chat_client.chat_json(sys_p, user_p, max_tokens=2600, temperature=0.75)
+            if not isinstance(parsed, list):
+                continue
+            for row in parsed:
+                if not isinstance(row, dict):
+                    continue
+                raw_clauses = row.get("clauses")
+                fq = str(row.get("final_question", "")).strip()
+                a = str(row.get("assistant_text", "")).strip()
+                if not isinstance(raw_clauses, list) or not (2 <= len(raw_clauses) <= 3):
+                    continue
+                clauses = [str(c).strip() for c in raw_clauses if str(c).strip()]
+                if len(clauses) != len(raw_clauses):
+                    continue
+                if any(len(c) < 10 or len(c) > 36 or cjk_ratio(c) < 0.70 for c in clauses):
+                    continue
+                if len(fq) < 10 or len(fq) > 38 or cjk_ratio(fq) < 0.70:
+                    continue
+                full_u = "".join(clauses) + fq
+                if len(full_u) < 38 or len(full_u) > 105:
+                    continue
+                if not is_clean_teacher_spoken_reply(a, full_u):
+                    continue
+                item_obj = {
+                    "clauses": clauses,
+                    "final_question": fq,
+                    "user_text": full_u,
+                    "assistant_text": a,
+                }
+                try:
+                    assert_zero_leakage(
+                        [item_obj],
+                        context="synth_backbone_long_context_qa",
+                        allow_val_voices=False,
+                        extra_forbidden_norms=seen_norms,
+                    )
+                except Exception:
+                    continue
+                pairs.append({
+                    **item_obj,
+                    "context_style": "long_context_narrative",
+                    "source": f"rsi_r{round_id}_teacher_long_ctx",
+                })
+                seen_norms.add(normalize_text(full_u))
+                seen_norms.add(normalize_text(fq))
+                seen_norms.add(normalize_text(a))
+                if len(pairs) >= target_count:
+                    break
+
+    for fb in FALLBACK_LONG_CONTEXT_QA_PAIRS:
+        if len(pairs) >= target_count:
+            break
+        clauses = list(fb["clauses"])
+        fq = str(fb["final_question"]).strip()
+        a = str(fb["assistant_text"]).strip()
+        full_u = "".join(clauses) + fq
+        item_obj = {
+            "clauses": clauses,
+            "final_question": fq,
+            "user_text": full_u,
+            "assistant_text": a,
+        }
+        try:
+            assert_zero_leakage(
+                [item_obj],
+                context="synth_backbone_long_context_fallback",
+                allow_val_voices=False,
+                extra_forbidden_norms=seen_norms,
+            )
+        except Exception:
+            continue
+        pairs.append({
+            **item_obj,
+            "context_style": "long_context_narrative",
+            "source": f"rsi_r{round_id}_fallback_long_ctx",
+        })
+        seen_norms.add(normalize_text(full_u))
+        seen_norms.add(normalize_text(fq))
+        seen_norms.add(normalize_text(a))
+
+    return pairs[:target_count]
+
+
 def _generate_teacher_qa_pairs(
     chat_client: MagpieChatClient,
     clusters: Sequence[Dict[str, Any]],
@@ -255,12 +571,13 @@ def synthesize_backbone_hard_cases(
     tts_client: MagpieTtsClient,
     failure_clusters: Sequence[Dict[str, Any]],
     target_count: int = 44,
+    long_context_ratio: float = DEFAULT_BACKBONE_LONG_CONTEXT_RATIO,
     round_id: int = 1,
     seed: int = 20261225,
     extra_forbidden_norms: Optional[Set[str]] = None,
     device: str = "mps",
 ) -> Dict[str, Any]:
-    """Synthesize multi-constraint/clarity backbone hard cases with 160 ms enc + 12-codebook codec."""
+    """Synthesize mixed short + long-context (>=35%) backbone hard cases with 160 ms enc + 12-codebook codec."""
     t0 = time.perf_counter()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -276,10 +593,28 @@ def synthesize_backbone_hard_cases(
     np_rng = np.random.default_rng(seed + round_id * 313)
     forbidden = set(extra_forbidden_norms or set())
 
-    qa_pairs = _generate_teacher_qa_pairs(
-        chat_client, failure_clusters, target_count, round_id, forbidden
+    short_quota, long_quota = plan_backbone_qa_quota(target_count, long_context_ratio=long_context_ratio)
+    long_pairs = _generate_long_context_teacher_qa_pairs(
+        chat_client, failure_clusters, long_quota, round_id, forbidden
     )
-    print(f"[Synth-Backbone] Generated {len(qa_pairs)} teacher-verified zero-leakage QA pairs.", flush=True)
+    for lp in long_pairs:
+        forbidden.add(normalize_text(lp["user_text"]))
+        forbidden.add(normalize_text(lp["final_question"]))
+        forbidden.add(normalize_text(lp["assistant_text"]))
+
+    short_pairs = _generate_teacher_qa_pairs(
+        chat_client, failure_clusters, short_quota, round_id, forbidden
+    )
+    for sp_row in short_pairs:
+        sp_row["context_style"] = "short_multi_constraint"
+
+    qa_pairs: List[Dict[str, Any]] = list(short_pairs) + list(long_pairs)
+    rng.shuffle(qa_pairs)
+    print(
+        f"[Synth-Backbone] Generated {len(qa_pairs)} teacher-verified zero-leakage QA pairs "
+        f"(short={len(short_pairs)}, long_context={len(long_pairs)} [{len(long_pairs)/max(1,len(qa_pairs)):.1%}]).",
+        flush=True,
+    )
 
     # Assign 20 disjoint RSI user voices + speed/pitch/noise; assistant is always clean Calm_Woman
     voices = list(RSI_USER_VOICES)
@@ -292,9 +627,14 @@ def synthesize_backbone_hard_cases(
         pit = rng.choice(PITCH_POOL)
         ndb = rng.choice(NOISE_FLOOR_LEVELS_DB)
         cid = f"rsi_r{round_id:02d}_bb_{i+1:03d}"
-        specs.append({
+        is_long = qa.get("context_style") == "long_context_narrative"
+        clauses = list(qa.get("clauses", []))
+        fq = str(qa.get("final_question", "")).strip()
+        pause_chunks = [rng.choice((2, 3)) for _ in range(len(clauses))] if is_long else []
+        spec = {
             "clip_id": cid,
             "asst_codec_id": f"{cid}_asst",
+            "context_style": "long_context_narrative" if is_long else "short_multi_constraint",
             "user_text": qa["user_text"],
             "assistant_text": qa["assistant_text"],
             "user_voice": v,
@@ -303,30 +643,54 @@ def synthesize_backbone_hard_cases(
             "pitch": pit,
             "noise_db": ndb,
             "source": qa["source"],
-        })
-        tts_jobs.append((qa["user_text"], v, spd, pit))
+        }
+        if is_long:
+            spec["clauses"] = clauses
+            spec["final_question"] = fq
+            spec["pause_chunks"] = pause_chunks
+            for cl in clauses:
+                tts_jobs.append((cl, v, spd, pit))
+            tts_jobs.append((fq, v, spd, pit))
+        else:
+            tts_jobs.append((qa["user_text"], v, spd, pit))
         tts_jobs.append((qa["assistant_text"], ASSISTANT_VOICE, 1.0, 0))
+        specs.append(spec)
 
-    assert_zero_leakage(specs, context="synth_backbone_specs", allow_val_voices=False, extra_forbidden_norms=forbidden)
+    assert_zero_leakage(specs, context="synth_backbone_specs", allow_val_voices=False, extra_forbidden_norms=set(extra_forbidden_norms or set()))
 
     print(f"[Synth-Backbone] Synthesizing {len(tts_jobs)} cached MiniMax MP3 clips...", flush=True)
     mp3_map = tts_client.synthesize_batch_mp3(tts_jobs, skip_errors=True)
 
-    # Decode user audio (16 kHz + noise) & assistant audio (24 kHz clean) in RAM
+    # Decode user audio (16 kHz + natural breath pauses for long context + noise) & assistant audio (24 kHz clean) in RAM
     user_wavs: List[Tuple[str, np.ndarray]] = []
     asst_wavs_24k: List[Tuple[str, np.ndarray]] = []
+    user_durations_s: Dict[str, float] = {}
     for sp in specs:
-        u_key = (sp["user_text"], sp["user_voice"], sp["speed"], sp["pitch"])
         a_key = (sp["assistant_text"], ASSISTANT_VOICE, 1.0, 0)
-        if u_key not in mp3_map or a_key not in mp3_map:
+        if a_key not in mp3_map:
             continue
-        u_mp3 = mp3_map[u_key]
-        a_mp3 = mp3_map[a_key]
-        u16 = trim_silence_f32(decode_audio_to_f32(u_mp3, sample_rate=IN_SR))
-        u16 = add_room_noise_f32(u16, sp["noise_db"], np_rng)
-        a24 = trim_silence_f32(decode_audio_to_f32(a_mp3, sample_rate=24_000), sr=24_000, pad_ms=80)
+        if sp["context_style"] == "long_context_narrative":
+            seg_texts = list(sp["clauses"]) + [sp["final_question"]]
+            seg_keys = [(st, sp["user_voice"], sp["speed"], sp["pitch"]) for st in seg_texts]
+            if any(k not in mp3_map for k in seg_keys):
+                continue
+            seg_pcms = [trim_silence_f32(decode_audio_to_f32(mp3_map[k], sample_rate=IN_SR)) for k in seg_keys]
+            u16 = compose_long_context_user_audio(
+                seg_pcms,
+                pause_chunks=sp["pause_chunks"],
+                noise_db=sp["noise_db"],
+                rng=np_rng,
+            )
+        else:
+            u_key = (sp["user_text"], sp["user_voice"], sp["speed"], sp["pitch"])
+            if u_key not in mp3_map:
+                continue
+            u16 = trim_silence_f32(decode_audio_to_f32(mp3_map[u_key], sample_rate=IN_SR))
+            u16 = add_room_noise_f32(u16, sp["noise_db"], np_rng)
+        a24 = trim_silence_f32(decode_audio_to_f32(mp3_map[a_key], sample_rate=24_000), sr=24_000, pad_ms=80)
         user_wavs.append((sp["clip_id"], u16))
         asst_wavs_24k.append((sp["asst_codec_id"], a24))
+        user_durations_s[sp["clip_id"]] = round(float(u16.size) / float(IN_SR), 2)
 
     # Extract exact 160 ms [T, 768] pre-projector features + 12-codebook LiquidCodec frames
     dev = _resolve_device(device)
@@ -361,18 +725,43 @@ def synthesize_backbone_hard_cases(
     valid_rows: List[Dict[str, Any]] = []
     for sp in specs:
         if sp["clip_id"] in enc_cache and sp["asst_codec_id"] in codec_cache:
-            valid_rows.append({
+            row_out: Dict[str, Any] = {
                 "id": sp["clip_id"],
                 "clip_id": sp["clip_id"],
                 "asst_codec_id": sp["asst_codec_id"],
                 "task": "speech_qa_nothink",
+                "context_style": sp["context_style"],
+                "user_duration_s": user_durations_s.get(sp["clip_id"]),
                 "user_text": sp["user_text"],
                 "assistant_text": sp["assistant_text"],
                 "user_voice": sp["user_voice"],
                 "assistant_voice": sp["assistant_voice"],
                 "system_prompt": QA_SYSTEM_PROMPT,
                 "source": sp["source"],
-            })
+            }
+            if sp["context_style"] == "long_context_narrative":
+                row_out["clauses"] = sp["clauses"]
+                row_out["final_question"] = sp["final_question"]
+                row_out["pause_chunks"] = sp["pause_chunks"]
+            valid_rows.append(row_out)
+
+    long_rows = [r for r in valid_rows if r.get("context_style") == "long_context_narrative"]
+    short_rows = [r for r in valid_rows if r.get("context_style") != "long_context_narrative"]
+    long_share = round(len(long_rows) / float(max(1, len(valid_rows))), 4)
+    if long_context_ratio >= 0.35 and valid_rows and long_share < 0.35:
+        raise RuntimeError(
+            f"Long-context backbone share fell below 0.35 floor: {len(long_rows)}/{len(valid_rows)} ({long_share:.4f})"
+        )
+    long_durs = [float(r["user_duration_s"]) for r in long_rows if r.get("user_duration_s") is not None]
+    long_dur_stats = (
+        {
+            "min_s": round(min(long_durs), 2),
+            "mean_s": round(sum(long_durs) / float(len(long_durs)), 2),
+            "max_s": round(max(long_durs), 2),
+        }
+        if long_durs
+        else {}
+    )
 
     with jsonl_path.open("w", encoding="utf-8") as f:
         for r in valid_rows:
@@ -383,6 +772,11 @@ def synthesize_backbone_hard_cases(
     meta = {
         "round_id": round_id,
         "count": len(valid_rows),
+        "short_context_count": len(short_rows),
+        "long_context_count": len(long_rows),
+        "long_context_share": long_share,
+        "target_long_context_ratio": round(float(long_context_ratio), 4),
+        "long_context_duration_s_stats": long_dur_stats,
         "jsonl_path": str(jsonl_path),
         "enc_cache_path": str(enc_path),
         "codec_cache_path": str(codec_path),
@@ -393,6 +787,7 @@ def synthesize_backbone_hard_cases(
             "anchor_replay_share": 0.66,
             "speech_asr_min_share": 0.20,
             "text_qa_min_share": 0.15,
+            "long_context_min_share": 0.35 if long_context_ratio >= 0.35 else round(float(long_context_ratio), 4),
         },
     }
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

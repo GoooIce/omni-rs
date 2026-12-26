@@ -504,6 +504,7 @@ def train_listen_gate_v2(
     spk_pos_weight: float = 6.5,
     init_state_dict: Optional[Dict[str, torch.Tensor]] = None,
     anchor_kd_weight: float = 0.0,
+    anchor_kd_include_bc: bool = False,
     seed: int = 20261225,
     smoke: bool = False,
 ) -> Tuple[DuplexListenGateV2, Dict[str, Any]]:
@@ -630,21 +631,25 @@ def train_listen_gate_v2(
                 bc_num = bc_num + bn
                 bc_den = bc_den + bd
 
-                # Champion-Anchor KD on non-narrative segments preserves side_talk->readdress,
-                # idle_wait, and open_qa boundaries while letting mid-narrative BC & pauses adapt freely.
+                # Champion-Anchor KD preserves side_talk->readdress, idle_wait, and open_qa boundaries;
+                # when `anchor_kd_include_bc=True` (backbone-only sync), also gently anchors backchannel
+                # narratives to preserve the champion's low `early_onset` & calibrated `tau_bc` margin.
                 if (
                     teacher_model is not None
                     and anchor_kd_weight > 0.0
-                    and s.get("family") != "backchannel"
                     and not s.get("hesitation_pause_rel")
+                    and (anchor_kd_include_bc or s.get("family") != "backchannel")
                 ):
                     with torch.no_grad():
                         t_logits, _ = teacher_model(h.unsqueeze(0), a.unsqueeze(0), reset_at=reset_at)
                         t_logits = t_logits[0]
                     kd_spk = F.mse_loss(logits[:, 1], t_logits[:, 1])
                     kd_bc = F.mse_loss(logits[:, 0], t_logits[:, 0])
-                    st_mult = 2.5 if s.get("is_st_then_onset") else 1.0
-                    kd_loss_sum = kd_loss_sum + st_mult * (kd_spk + 0.30 * kd_bc)
+                    if s.get("family") == "backchannel":
+                        kd_loss_sum = kd_loss_sum + 0.50 * (kd_spk + 0.40 * kd_bc)
+                    else:
+                        st_mult = 2.5 if s.get("is_st_then_onset") else 1.0
+                        kd_loss_sum = kd_loss_sum + st_mult * (kd_spk + 0.30 * kd_bc)
                     kd_count += 1
 
             batch_loss = spk_num / spk_den.clamp_min(1e-6) + bc_num / bc_den.clamp_min(1e-6)
@@ -809,6 +814,7 @@ def calibrate_v2_strictly_on_val(
     cfg: P1aGateConfigV2,
     *,
     device: str,
+    freeze_barge_calibration: bool = False,
 ) -> Dict[str, Any]:
     """Grid-search thresholds/hysteresis/cooldown STRICTLY on `val.jsonl` (zero E01-E10 contact!)."""
     cached_l = predict_listen_probs_v2(listen_gate, val_listen, device=device)
@@ -852,34 +858,52 @@ def calibrate_v2_strictly_on_val(
     cfg.bc_cooldown_chunks = int(bc_cd)
     cfg.bc_min_turn_chunks = int(mturn)
 
-    best_b: Tuple[float, Any, Any] = (-1e9, None, None)
-    for tau_b in (0.45, 0.55, 0.60, 0.65, 0.75, 0.85):
-        for b_conf in (1, 2):
-            for snr in (4.0, 6.0, 8.0):
-                m = eval_barge_gate_offline(
-                    barge_gate,
-                    val_barge,
-                    device=device,
-                    tau_barge=tau_b,
-                    confirm_chunks=b_conf,
-                    min_speaking_chunks=3,
-                    min_snr_db=snr,
-                )
-                # Break ties toward the safe mid-high operating margin (0.60) instead of hair-trigger 0.35.
-                sc = (
-                    0.48 * m["barge_recall"]
-                    + 0.40 * (1.0 - m["false_yield_span_rate"])
-                    + 0.12 * max(0.0, 1.0 - max(0.0, m["yield_delay_mean"] - 1.0) / 3.0)
-                    - 0.008 * abs(float(tau_b) - 0.60)
-                )
-                if sc > best_b[0]:
-                    best_b = (sc, (tau_b, b_conf, snr), m)
+    if freeze_barge_calibration:
+        m_b = eval_barge_gate_offline(
+            barge_gate,
+            val_barge,
+            device=device,
+            tau_barge=float(cfg.tau_barge),
+            confirm_chunks=int(cfg.barge_confirm_chunks),
+            min_speaking_chunks=int(cfg.barge_min_speaking_chunks),
+            min_snr_db=float(cfg.barge_min_snr_db),
+        )
+        sc_b = (
+            0.48 * m_b["barge_recall"]
+            + 0.40 * (1.0 - m_b["false_yield_span_rate"])
+            + 0.12 * max(0.0, 1.0 - max(0.0, m_b["yield_delay_mean"] - 1.0) / 3.0)
+            - 0.008 * abs(float(cfg.tau_barge) - 0.60)
+        )
+        best_b = (sc_b, (float(cfg.tau_barge), int(cfg.barge_confirm_chunks), float(cfg.barge_min_snr_db)), m_b)
+    else:
+        best_b = (-1e9, None, None)
+        for tau_b in (0.45, 0.55, 0.60, 0.65, 0.75, 0.85):
+            for b_conf in (1, 2):
+                for snr in (4.0, 6.0, 8.0):
+                    m = eval_barge_gate_offline(
+                        barge_gate,
+                        val_barge,
+                        device=device,
+                        tau_barge=tau_b,
+                        confirm_chunks=b_conf,
+                        min_speaking_chunks=3,
+                        min_snr_db=snr,
+                    )
+                    # Break ties toward the safe mid-high operating margin (0.60) instead of hair-trigger 0.35.
+                    sc = (
+                        0.48 * m["barge_recall"]
+                        + 0.40 * (1.0 - m["false_yield_span_rate"])
+                        + 0.12 * max(0.0, 1.0 - max(0.0, m["yield_delay_mean"] - 1.0) / 3.0)
+                        - 0.008 * abs(float(tau_b) - 0.60)
+                    )
+                    if sc > best_b[0]:
+                        best_b = (sc, (tau_b, b_conf, snr), m)
 
-    tau_b, b_conf, b_snr = best_b[1]
-    cfg.tau_barge = float(tau_b)
-    cfg.barge_confirm_chunks = int(b_conf)
-    cfg.barge_min_snr_db = float(b_snr)
-    cfg.barge_replay_chunks = max(2, int(b_conf))
+        tau_b, b_conf, b_snr = best_b[1]
+        cfg.tau_barge = float(tau_b)
+        cfg.barge_confirm_chunks = int(b_conf)
+        cfg.barge_min_snr_db = float(b_snr)
+        cfg.barge_replay_chunks = max(2, int(b_conf))
 
     return {
         "listen_val_score": round(best_l[0], 4),
