@@ -498,7 +498,11 @@ DEFAULT_BACKBONE_LR_SCALE = 0.52
 DEFAULT_BACKBONE_PHASE_B_STEPS = 300
 DEFAULT_BACKBONE_PHASE_B_TTS_RATIO = 0.35
 DEFAULT_BACKBONE_PHASE_B_EOS_WEIGHT = 0.65
-DEFAULT_BACKBONE_LONG_CONTEXT_RATIO = 0.40
+DEFAULT_BACKBONE_LONG_CONTEXT_RATIO = 0.35
+DEFAULT_LONG_CONTEXT_MIN_DURATION_S = 6.0
+DEFAULT_LONG_CONTEXT_MAX_DURATION_S = 13.0
+DEFAULT_PHASE_B_SHORT_SQA_ANCHOR_MIN = 0.40
+DEFAULT_PHASE_B_NEW_HARD_MAX = 0.25
 DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD = 0.25
 DEFAULT_TEXT_REPETITION_PENALTY = 1.1
 BARGE_IN_SCORER_VERSION = "v2_early_eos_fair"
@@ -512,21 +516,25 @@ def build_phase_b_pool_weights(
 ) -> Dict[str, float]:
     """Compute normalized Phase B Frozen-LM DepthDecoder annealing pool weights.
 
-    Allocates `phase_b_tts_ratio` (default 0.35, raised from 0.25) to anchor TTS pools
-    (`v14_open_tts` 13/25 + `base_tts` 12/25) and distributes `1 - phase_b_tts_ratio`
-    proportionally across `rsi_sqa`, `rsi_tts`, `v14_open_sqa`, and `base_sqa`
-    (preserving the exact Round 4b proportions when `phase_b_tts_ratio == 0.25`).
+    At default `phase_b_tts_ratio = 0.35`:
+      - Anchor TTS (`v14_open_tts` + `base_tts`): `0.350` (`0.182 + 0.168`)
+      - Short single-turn SQA anchor (`v14_open_sqa` + `base_sqa`): `0.420` (`0.270 + 0.150`, >= 0.40 floor)
+      - New RSI hard cases (`rsi_sqa` + `rsi_tts`): `0.230` (`0.170 + 0.060`, <= 0.25 cap)
+    This protects short single-turn open-domain speech clarity (`all10_align_cer`) from
+    long-context length-distribution drift while keeping `tts5_align_cer` low.
     """
     ratio = float(phase_b_tts_ratio)
     if not (0.0 <= ratio <= 0.85):
         raise ValueError(f"phase_b_tts_ratio must be within [0.0, 0.85], got {ratio}")
 
     rem = 1.0 - ratio
+    new_hard_budget = min(DEFAULT_PHASE_B_NEW_HARD_MAX, rem * (23.0 / 65.0))
+    short_sqa_budget = max(0.0, rem - new_hard_budget)
     raw_weights: Dict[str, float] = {
-        "rsi_sqa": rem * (25.0 / 75.0),
-        "rsi_tts": rem * (10.0 / 75.0),
-        "v14_open_sqa": rem * (25.0 / 75.0),
-        "base_sqa": rem * (15.0 / 75.0),
+        "rsi_sqa": new_hard_budget * (17.0 / 23.0),
+        "rsi_tts": new_hard_budget * (6.0 / 23.0),
+        "v14_open_sqa": short_sqa_budget * (27.0 / 42.0),
+        "base_sqa": short_sqa_budget * (15.0 / 42.0),
         "v14_open_tts": ratio * (13.0 / 25.0),
         "base_tts": ratio * (12.0 / 25.0),
     }

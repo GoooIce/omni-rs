@@ -53,6 +53,8 @@ from rsi_ledger import (
     DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     DEFAULT_BACKBONE_RSI_KL_ALPHA,
     DEFAULT_BACKBONE_SQA_KL_ALPHA,
+    DEFAULT_LONG_CONTEXT_MAX_DURATION_S,
+    DEFAULT_LONG_CONTEXT_MIN_DURATION_S,
     DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD,
     DEFAULT_RSI_ROOT,
     DEFAULT_TEXT_REPETITION_PENALTY,
@@ -243,6 +245,8 @@ def run_single_round(
     phase_b_tts_ratio_override: Optional[float] = None,
     phase_b_eos_weight_override: Optional[float] = None,
     backbone_long_context_ratio_override: Optional[float] = None,
+    long_context_min_s: float = DEFAULT_LONG_CONTEXT_MIN_DURATION_S,
+    long_context_max_s: float = DEFAULT_LONG_CONTEXT_MAX_DURATION_S,
     phase_c_epochs: int = 22,
     phase_c_anchor_kd_override: Optional[float] = None,
     freeze_barge_gate_override: Optional[bool] = None,
@@ -403,6 +407,8 @@ def run_single_round(
             failure_clusters=clusters,
             target_count=backbone_synth_count,
             long_context_ratio=eff_long_context_ratio,
+            long_context_min_s=long_context_min_s,
+            long_context_max_s=long_context_max_s,
             round_id=round_id,
             seed=seed + round_id * 521,
             extra_forbidden_norms=canary_forbidden_norms,
@@ -676,6 +682,8 @@ def run_single_round(
             "backbone_hard": backbone_meta["count"] if backbone_meta else 0,
             "backbone_long_context": backbone_meta.get("long_context_count", 0) if backbone_meta else 0,
             "backbone_long_context_share": backbone_meta.get("long_context_share", 0.0) if backbone_meta else 0.0,
+            "backbone_long_context_duration_s_stats": backbone_meta.get("long_context_duration_s_stats", {}) if backbone_meta else {},
+            "backbone_long_context_duration_qc": backbone_meta.get("long_context_duration_qc", {}) if backbone_meta else {},
             "timing_hard": timing_meta["count"] if timing_meta else 0,
         },
         "phase_c_policy": {
@@ -743,6 +751,18 @@ def main() -> int:
         type=float,
         default=None,
         help=f"Optional override for long-context multi-clause QA share in backbone hard cases (default: {DEFAULT_BACKBONE_LONG_CONTEXT_RATIO:.2f}, >= 0.35)",
+    )
+    parser.add_argument(
+        "--long-ctx-min-s",
+        type=float,
+        default=DEFAULT_LONG_CONTEXT_MIN_DURATION_S,
+        help=f"Hard minimum synthesized duration (seconds) for long-context backbone QA (default: {DEFAULT_LONG_CONTEXT_MIN_DURATION_S:.1f})",
+    )
+    parser.add_argument(
+        "--long-ctx-max-s",
+        type=float,
+        default=DEFAULT_LONG_CONTEXT_MAX_DURATION_S,
+        help=f"Hard maximum synthesized duration (seconds) for long-context backbone QA (default: {DEFAULT_LONG_CONTEXT_MAX_DURATION_S:.1f})",
     )
     parser.add_argument("--phase-c-epochs", type=int, default=22)
     parser.add_argument(
@@ -846,6 +866,8 @@ def main() -> int:
             phase_b_tts_ratio_override=args.phase_b_tts_ratio,
             phase_b_eos_weight_override=args.phase_b_eos_weight,
             backbone_long_context_ratio_override=args.backbone_long_context_ratio,
+            long_context_min_s=args.long_ctx_min_s,
+            long_context_max_s=args.long_ctx_max_s,
             phase_c_epochs=args.phase_c_epochs,
             phase_c_anchor_kd_override=args.phase_c_anchor_kd,
             freeze_barge_gate_override=(False if args.no_freeze_barge_gate else None),

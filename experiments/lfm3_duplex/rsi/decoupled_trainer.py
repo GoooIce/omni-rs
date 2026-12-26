@@ -442,6 +442,9 @@ def run_phase_a_and_b(
     final_metrics = dict(best_metrics)
     best_anneal_step = 0
     pb_weight_map: Dict[str, float] = {}
+    pb_short_sqa_anchor_share = 0.0
+    pb_new_hard_share = 0.0
+    pb_anchor_tts_share = 0.0
     if run_phase_b and phase_b_steps > 0:
         avail_pb_pools = [
             k for k in ("rsi_sqa", "rsi_tts", "v14_open_sqa", "base_sqa", "v14_open_tts", "base_tts") if pools.get(k)
@@ -449,9 +452,19 @@ def run_phase_a_and_b(
         pb_weight_map = build_phase_b_pool_weights(phase_b_tts_ratio, available_pools=avail_pb_pools)
         pb_pools = list(pb_weight_map.keys())
         pb_weights = [pb_weight_map[k] for k in pb_pools]
+        pb_short_sqa_anchor_share = round(
+            pb_weight_map.get("v14_open_sqa", 0.0) + pb_weight_map.get("base_sqa", 0.0), 4
+        )
+        pb_new_hard_share = round(
+            pb_weight_map.get("rsi_sqa", 0.0) + pb_weight_map.get("rsi_tts", 0.0), 4
+        )
+        pb_anchor_tts_share = round(
+            pb_weight_map.get("v14_open_tts", 0.0) + pb_weight_map.get("base_tts", 0.0), 4
+        )
         print(
             f"\n[Phase B] Starting {phase_b_steps}-step FROZEN-LM DepthDecoder re-alignment "
             f"(0 LM drift, lr={anneal_depth_lr}, tts_ratio={phase_b_tts_ratio:.2f}, "
+            f"short_sqa_anchor={pb_short_sqa_anchor_share:.2f}, new_hard={pb_new_hard_share:.2f}, "
             f"eos_w={phase_b_eos_weight:.2f}, weights={pb_weight_map})...",
             flush=True,
         )
@@ -584,6 +597,9 @@ def run_phase_a_and_b(
         "phase_b_tts_ratio": round(float(phase_b_tts_ratio), 4),
         "phase_b_eos_weight": round(float(phase_b_eos_weight), 4),
         "phase_b_pool_weights": pb_weight_map,
+        "phase_b_short_sqa_anchor_share": pb_short_sqa_anchor_share,
+        "phase_b_new_hard_share": pb_new_hard_share,
+        "phase_b_anchor_tts_share": pb_anchor_tts_share,
         "lm_lr": lm_lr,
         "depth_lr": depth_lr,
         "anneal_depth_lr": anneal_depth_lr,

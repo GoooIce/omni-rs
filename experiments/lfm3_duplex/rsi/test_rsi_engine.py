@@ -45,6 +45,10 @@ from rsi_ledger import (
     DEFAULT_BACKBONE_PHASE_B_TTS_RATIO,
     DEFAULT_BACKBONE_RSI_KL_ALPHA,
     DEFAULT_BACKBONE_SQA_KL_ALPHA,
+    DEFAULT_LONG_CONTEXT_MAX_DURATION_S,
+    DEFAULT_LONG_CONTEXT_MIN_DURATION_S,
+    DEFAULT_PHASE_B_NEW_HARD_MAX,
+    DEFAULT_PHASE_B_SHORT_SQA_ANCHOR_MIN,
     DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD,
     DEFAULT_TEXT_REPETITION_PENALTY,
     READONLY_V14C_MERGED,
@@ -70,9 +74,13 @@ try:
     from targeted_synthesizer import (
         FALLBACK_LONG_CONTEXT_QA_PAIRS,
         FALLBACK_MULTI_CONSTRAINT_QA_PAIRS,
+        adjust_long_context_pauses_for_duration,
         compose_long_context_user_audio,
+        compute_duration_distribution_stats,
         is_clean_teacher_spoken_reply,
         plan_backbone_qa_quota,
+        select_clamped_long_context_items,
+        validate_long_context_duration_bounds,
     )
     from user_simulator import FALLBACK_SCENARIO_BANK, IN_CHUNK_SAMPLES, SCENARIO_FAMILIES, allocate_family_counts
     EXP_DUPLEX_DIR = RSI_DIR.parent
@@ -96,8 +104,12 @@ except ImportError:
     IN_CHUNK_SAMPLES = 2560
     SCENARIO_FAMILIES = ()
     allocate_family_counts = None
+    adjust_long_context_pauses_for_duration = None
     compose_long_context_user_audio = None
+    compute_duration_distribution_stats = None
     plan_backbone_qa_quota = None
+    select_clamped_long_context_items = None
+    validate_long_context_duration_bounds = None
     BargeInGate = None
     DuplexListenGateV2 = None
     P1aGateConfigV2 = None
@@ -547,21 +559,22 @@ class TestAlternatingDecoupledPromotion(unittest.TestCase):
             resolve_backbone_hparams("backbone-only", pitfall_lr_scale=0.70, phase_b_eos_weight_override=2.5)
 
     def test_phase_b_tts_ratio_pool_weights_and_bounds(self) -> None:
-        # Default 0.35 boosts anchor TTS (v14_open_tts + base_tts) to 0.35 while normalizing cleanly
+        # Default 0.35 preserves anchor TTS=0.35, short single-turn SQA anchor >= 0.40, and new hard <= 0.25
         w35 = build_phase_b_pool_weights()
         self.assertAlmostEqual(sum(w35.values()), 1.0, places=5)
         self.assertAlmostEqual(w35["v14_open_tts"] + w35["base_tts"], 0.35, places=5)
         self.assertGreater(w35["v14_open_tts"], w35["base_tts"])
-        self.assertAlmostEqual(w35["rsi_sqa"] + w35["v14_open_sqa"] + w35["base_sqa"] + w35["rsi_tts"], 0.65, places=5)
+        self.assertGreaterEqual(w35["v14_open_sqa"] + w35["base_sqa"], DEFAULT_PHASE_B_SHORT_SQA_ANCHOR_MIN)
+        self.assertAlmostEqual(w35["v14_open_sqa"] + w35["base_sqa"], 0.42, places=5)
+        self.assertLessEqual(w35["rsi_sqa"] + w35["rsi_tts"], DEFAULT_PHASE_B_NEW_HARD_MAX)
+        self.assertAlmostEqual(w35["rsi_sqa"] + w35["rsi_tts"], 0.23, places=5)
 
-        # Legacy 0.25 reproduces exact Round 4b proportions
+        # Lower TTS ratio (0.25) keeps new hard capped <= 0.25 and routes extra share to short SQA anchor
         w25 = build_phase_b_pool_weights(0.25)
-        self.assertAlmostEqual(w25["rsi_sqa"], 0.25, places=5)
-        self.assertAlmostEqual(w25["rsi_tts"], 0.10, places=5)
-        self.assertAlmostEqual(w25["v14_open_sqa"], 0.25, places=5)
-        self.assertAlmostEqual(w25["base_sqa"], 0.15, places=5)
-        self.assertAlmostEqual(w25["v14_open_tts"], 0.13, places=5)
-        self.assertAlmostEqual(w25["base_tts"], 0.12, places=5)
+        self.assertAlmostEqual(sum(w25.values()), 1.0, places=5)
+        self.assertAlmostEqual(w25["v14_open_tts"] + w25["base_tts"], 0.25, places=5)
+        self.assertLessEqual(w25["rsi_sqa"] + w25["rsi_tts"], DEFAULT_PHASE_B_NEW_HARD_MAX + 1e-6)
+        self.assertGreaterEqual(w25["v14_open_sqa"] + w25["base_sqa"], 0.50 - 1e-6)
 
         # Partial pool subset renormalizes to 1.0
         w_sub = build_phase_b_pool_weights(0.35, available_pools=("v14_open_sqa", "v14_open_tts", "base_tts"))
@@ -802,23 +815,26 @@ class TestJudgeAndReplayContract(unittest.TestCase):
 class TestRound8LongCtxFrozenBargeAndFairEarlyEos(unittest.TestCase):
     @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
     def test_long_context_backbone_quota_zero_leakage_and_audio_composition(self) -> None:
-        self.assertGreaterEqual(DEFAULT_BACKBONE_LONG_CONTEXT_RATIO, 0.35)
+        self.assertAlmostEqual(DEFAULT_BACKBONE_LONG_CONTEXT_RATIO, 0.35, places=4)
         short_q, long_q = plan_backbone_qa_quota(140, DEFAULT_BACKBONE_LONG_CONTEXT_RATIO)
         self.assertEqual(short_q + long_q, 140)
-        self.assertGreaterEqual(long_q, 49)  # >= 35% of 140
-        self.assertEqual(long_q, 56)         # exact 40% default
+        self.assertEqual((short_q, long_q), (91, 49))  # exact 35% default (49/140)
 
-        short_35, long_35 = plan_backbone_qa_quota(140, 0.35)
-        self.assertEqual((short_35, long_35), (91, 49))
+        short_40, long_40 = plan_backbone_qa_quota(140, 0.40)
+        self.assertEqual((short_40, long_40), (84, 56))
         with self.assertRaises(ValueError):
             plan_backbone_qa_quota(140, 1.2)
 
-        # All curated long-context fallback items must pass zero-leakage and clean teacher reply checks
+        # All curated long-context fallback items must be concise (28-55 chars), zero-leakage, and clean
         self.assertGreaterEqual(len(FALLBACK_LONG_CONTEXT_QA_PAIRS), 16)
         long_items = []
         for fb in FALLBACK_LONG_CONTEXT_QA_PAIRS:
-            self.assertTrue(2 <= len(fb["clauses"]) <= 3)
+            self.assertTrue(1 <= len(fb["clauses"]) <= 2)
             full_u = "".join(fb["clauses"]) + fb["final_question"]
+            self.assertTrue(
+                28 <= len(full_u) <= 55,
+                f"Long-context fallback text outside [28, 55] chars ({len(full_u)}): {full_u}",
+            )
             self.assertTrue(
                 is_clean_teacher_spoken_reply(fb["assistant_text"], full_u),
                 f"Long-context fallback reply failed clean check: {fb['assistant_text']}",
@@ -849,6 +865,63 @@ class TestRound8LongCtxFrozenBargeAndFairEarlyEos(unittest.TestCase):
         p2 = wav[24 * IN_CHUNK_SAMPLES : 27 * IN_CHUNK_SAMPLES]
         self.assertAlmostEqual(float(np.max(np.abs(p1))), 0.0, places=6)
         self.assertAlmostEqual(float(np.max(np.abs(p2))), 0.0, places=6)
+
+    @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
+    def test_round9_hard_duration_clamp_6_to_13s_and_selection(self) -> None:
+        self.assertAlmostEqual(DEFAULT_LONG_CONTEXT_MIN_DURATION_S, 6.0, places=4)
+        self.assertAlmostEqual(DEFAULT_LONG_CONTEXT_MAX_DURATION_S, 13.0, places=4)
+
+        # 1. Borderline over-length clip (13.12 s with [3, 3] pauses) is repaired to 12.80 s via [2, 2] pauses
+        s1 = np.full(IN_CHUNK_SAMPLES * 26, 0.1, dtype=np.float32)
+        s2 = np.full(IN_CHUNK_SAMPLES * 26, 0.1, dtype=np.float32)
+        s3 = np.full(IN_CHUNK_SAMPLES * 24, 0.1, dtype=np.float32)
+        # 76 + 6 = 82 chunks = 13.12 s -> tightened to 76 + 4 = 80 chunks = 12.80 s (in [6.0, 13.0])
+        adj_p, dur_s, ok = adjust_long_context_pauses_for_duration([s1, s2, s3], [3, 3])
+        self.assertTrue(ok)
+        self.assertEqual(adj_p, [2, 2])
+        self.assertAlmostEqual(dur_s, 12.80, places=2)
+
+        # 2. Borderline under-length clip (5.76 s with [2, 2] pauses) is repaired to 6.08 s via [3, 3] pauses
+        u1 = np.full(IN_CHUNK_SAMPLES * 11, 0.1, dtype=np.float32)
+        u2 = np.full(IN_CHUNK_SAMPLES * 11, 0.1, dtype=np.float32)
+        u3 = np.full(IN_CHUNK_SAMPLES * 10, 0.1, dtype=np.float32)
+        # 32 + 4 = 36 chunks = 5.76 s -> widened to 32 + 6 = 38 chunks = 6.08 s (in [6.0, 13.0])
+        adj_p2, dur_s2, ok2 = adjust_long_context_pauses_for_duration([u1, u2, u3], [2, 2])
+        self.assertTrue(ok2)
+        self.assertEqual(adj_p2, [3, 3])
+        self.assertAlmostEqual(dur_s2, 6.08, places=2)
+
+        # 3. Severely out-of-range clips (4.48 s or 16.0 s) stay rejected (`ok=False`)
+        too_long = np.full(IN_CHUNK_SAMPLES * 45, 0.1, dtype=np.float32)
+        _, dur_long, ok_long = adjust_long_context_pauses_for_duration([too_long, too_long], [3])
+        self.assertFalse(ok_long)
+        self.assertGreater(dur_long, 13.0)
+
+        # 4. Selection strictly drops <6.0s and >13.0s and keeps mean centered in [8.5, 10.5] s
+        candidates = [
+            {"id": "bad_short", "user_duration_s": 5.4},
+            {"id": "bad_long", "user_duration_s": 14.2},
+            {"id": "edge_hi1", "user_duration_s": 12.8},
+            {"id": "edge_hi2", "user_duration_s": 12.5},
+            {"id": "edge_hi3", "user_duration_s": 12.2},
+            {"id": "mid1", "user_duration_s": 9.2},
+            {"id": "mid2", "user_duration_s": 9.6},
+            {"id": "mid3", "user_duration_s": 10.1},
+            {"id": "mid4", "user_duration_s": 8.8},
+        ]
+        picked = select_clamped_long_context_items(candidates, 4)
+        self.assertEqual(len(picked), 4)
+        durs = [float(r["user_duration_s"]) for r in picked]
+        stats = validate_long_context_duration_bounds(durs)
+        self.assertGreaterEqual(stats["min_s"], 6.0)
+        self.assertLessEqual(stats["max_s"], 13.0)
+        self.assertTrue(8.5 <= stats["mean_s"] <= 10.5, f"Expected centered mean, got {stats}")
+
+        # 5. Hard validator raises on any out-of-bounds duration
+        with self.assertRaises(RuntimeError):
+            validate_long_context_duration_bounds([8.5, 13.4])
+        with self.assertRaises(RuntimeError):
+            validate_long_context_duration_bounds([5.9, 9.5])
 
     def test_phase_c_policy_freezes_champion_barge_and_raises_listen_kd_to_025(self) -> None:
         self.assertAlmostEqual(DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD, 0.25, places=4)
