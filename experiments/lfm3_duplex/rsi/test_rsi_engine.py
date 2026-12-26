@@ -24,6 +24,10 @@ if str(RSI_DIR) not in sys.path:
 from multi_axis_judge import build_failure_clusters, detect_repetition_loop, score_axis1_episode
 from promotion_gate import evaluate_pareto_promotion
 from rsi_ledger import (
+    DEFAULT_BACKBONE_LR_SCALE,
+    DEFAULT_BACKBONE_PHASE_B_STEPS,
+    DEFAULT_BACKBONE_RSI_KL_ALPHA,
+    DEFAULT_BACKBONE_SQA_KL_ALPHA,
     READONLY_V14C_MERGED,
     RSI_PHASE_A_POOL_WEIGHTS,
     LeakageError,
@@ -35,6 +39,8 @@ from rsi_ledger import (
     is_readonly_baseline_path,
     load_champion,
     read_ledger,
+    resolve_backbone_hparams,
+    resolve_round_mode,
     summarize_past_pitfalls,
 )
 try:
@@ -45,7 +51,7 @@ try:
     EXP_DUPLEX_DIR = RSI_DIR.parent
     if str(EXP_DUPLEX_DIR) not in sys.path:
         sys.path.insert(0, str(EXP_DUPLEX_DIR))
-    from train_p1a_gates_v2 import eval_listen_cached_v2
+    from train_p1a_gates_v2 import _build_weighted_item, eval_listen_cached_v2
     HAS_ML_DEPS = True
 except ImportError:
     np = None  # type: ignore[assignment]
@@ -54,6 +60,7 @@ except ImportError:
     FALLBACK_SCENARIO_BANK = {}
     SCENARIO_FAMILIES = ()
     allocate_family_counts = None
+    _build_weighted_item = None
     eval_listen_cached_v2 = None
     is_clean_teacher_spoken_reply = None
     HAS_ML_DEPS = False
@@ -201,6 +208,95 @@ class TestParetoPromotionGate(unittest.TestCase):
         v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
         self.assertEqual(v["decision"], "ROLLED_BACK")
         self.assertFalse(v["strict_improvement_passed"])
+
+    def test_paired_canary_seed_consistency_enforced(self) -> None:
+        ch_b = self._base_blind()
+        ca_b = json.loads(json.dumps(ch_b))
+        ch_c = dict(self._base_canary(), eval_seed=20266270)
+        ca_c_ok = dict(self._base_canary(), composite_canary=0.76, eval_seed=20266270)
+        v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c_ok)
+        self.assertEqual(v["decision"], "PROMOTED")
+        self.assertEqual(v["paired_eval_seeds"]["champ_canary"], 20266270)
+        self.assertEqual(v["paired_eval_seeds"]["cand_canary"], 20266270)
+
+        ca_c_bad = dict(ca_c_ok, eval_seed=20266271)
+        with self.assertRaises(ValueError):
+            evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c_bad)
+
+    def test_gates_only_decoupled_timing_promotion_and_guardrail_integrity(self) -> None:
+        ch_b = self._base_blind()
+        ca_b = json.loads(json.dumps(ch_b))
+        ch_c = dict(self._base_canary(), timing_score=0.93, early_onset_count=6, composite_canary=0.575)
+        ca_c = dict(self._base_canary(), timing_score=0.98, early_onset_count=1, composite_canary=0.565)
+
+        # Standard full mode rolls back because composite_canary dipped by -0.010
+        v_full = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c, mode="full")
+        self.assertEqual(v_full["decision"], "ROLLED_BACK")
+
+        # Decoupled gates-only promotes when all hard/zero-regression checks pass AND timing improves >= +0.015
+        v_gates = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c, mode="gates-only")
+        self.assertEqual(v_gates["decision"], "PROMOTED")
+        self.assertAlmostEqual(v_gates["scores"]["delta_canary_timing"], 0.05, places=4)
+
+        # Still strictly rolls back if any zero-regression check fails (even in gates-only!)
+        ca_b_reg = json.loads(json.dumps(ch_b))
+        ca_b_reg["e01_e10"]["silence_f1"] = 0.8800
+        v_reg = evaluate_pareto_promotion(ch_b, ca_b_reg, ch_c, ca_c, mode="gates-only")
+        self.assertEqual(v_reg["decision"], "ROLLED_BACK")
+        self.assertFalse(v_reg["zero_regression_passed"])
+
+
+class TestAlternatingDecoupledPromotion(unittest.TestCase):
+    def test_alternating_mode_schedule_and_tightened_backbone_hparams(self) -> None:
+        self.assertEqual(resolve_round_mode("alternating", 0), "gates-only")
+        self.assertEqual(resolve_round_mode("alternating", 1), "backbone-only")
+        self.assertEqual(resolve_round_mode("alternating", 2), "gates-only")
+        self.assertEqual(resolve_round_mode("alternating", 3), "backbone-only")
+        self.assertEqual(resolve_round_mode("alternating", 0, alternating_start="backbone-only"), "backbone-only")
+        self.assertEqual(resolve_round_mode("gates-only", 1), "gates-only")
+
+        hp = resolve_backbone_hparams("backbone-only", pitfall_lr_scale=0.70)
+        self.assertAlmostEqual(hp["lr_scale"], DEFAULT_BACKBONE_LR_SCALE, places=4)
+        self.assertTrue(0.50 <= hp["lr_scale"] <= 0.55)
+        self.assertAlmostEqual(hp["sqa_kl_alpha"], DEFAULT_BACKBONE_SQA_KL_ALPHA, places=4)
+        self.assertTrue(0.70 <= hp["sqa_kl_alpha"] <= 0.75)
+        self.assertAlmostEqual(hp["rsi_sqa_kl_alpha"], DEFAULT_BACKBONE_RSI_KL_ALPHA, places=4)
+        self.assertEqual(hp["phase_b_steps"], DEFAULT_BACKBONE_PHASE_B_STEPS)
+        self.assertEqual(hp["phase_b_steps"], 260)
+
+        # Explicit overrides are respected
+        hp_ovr = resolve_backbone_hparams(
+            "backbone-only",
+            pitfall_lr_scale=0.70,
+            lr_scale_override=0.50,
+            phase_b_steps_arg=280,
+            sqa_kl_alpha_override=0.75,
+        )
+        self.assertAlmostEqual(hp_ovr["lr_scale"], 0.50, places=4)
+        self.assertEqual(hp_ovr["phase_b_steps"], 280)
+        self.assertAlmostEqual(hp_ovr["sqa_kl_alpha"], 0.75, places=4)
+
+    @unittest.skipUnless(HAS_ML_DEPS, "Requires numpy/torch ML environment")
+    def test_multi_span_bc_supervision_boost_and_negative_speak_guard(self) -> None:
+        L = 40
+        seq = {
+            "h_lm": torch.zeros((L, 16), dtype=torch.float32),
+            "a_feat_v2": torch.zeros((L, 14), dtype=torch.float32),
+            "labels": torch.zeros((L,), dtype=torch.long),
+            "weights": torch.ones((L,), dtype=torch.float32),
+            "seg_start": 0,
+            "onset_chunk": 35,
+            "bc_spans": [[10, 11], [22, 23]],
+            "side_talk_rel": [],
+            "st_post_rel": [],
+            "is_st_then_onset": False,
+        }
+        _, _, _, w_spk, w_bc = _build_weighted_item(seq, "cpu")
+        self.assertAlmostEqual(float(w_bc[10]), 2.5, places=4)
+        self.assertAlmostEqual(float(w_bc[22]), 2.0, places=4)
+        self.assertGreaterEqual(float(w_spk[10]), 3.5)
+        self.assertGreaterEqual(float(w_spk[22]), 3.5)
+        self.assertLess(float(w_spk[35]), 3.5)
 
 
 class TestLedgerAndWeightCleanup(unittest.TestCase):

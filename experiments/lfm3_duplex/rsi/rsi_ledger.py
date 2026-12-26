@@ -492,6 +492,74 @@ def read_ledger(rsi_root: Path = DEFAULT_RSI_ROOT) -> List[Dict[str, Any]]:
     return rows
 
 
+DEFAULT_BACKBONE_SQA_KL_ALPHA = 0.72
+DEFAULT_BACKBONE_RSI_KL_ALPHA = 0.55
+DEFAULT_BACKBONE_LR_SCALE = 0.52
+DEFAULT_BACKBONE_PHASE_B_STEPS = 260
+LOCKED_BLIND_EVAL_SEED = 20261225
+
+
+def resolve_round_mode(
+    cli_mode: str,
+    round_offset: int,
+    *,
+    alternating_start: str = "gates-only",
+) -> str:
+    """Resolve the concrete per-round execution mode (`gates-only`, `backbone-only`, or `full`).
+
+    In `alternating` mode, odd sub-rounds (`offset % 2 == 0`) default to `gates-only` so
+    deterministic gate improvements promote independently without backbone variance, while
+    even sub-rounds (`offset % 2 == 1`) run tightened `backbone-only` (Phase A + B + synced C)
+    directly on top of the latest promoted champion.
+    """
+    if cli_mode != "alternating":
+        return cli_mode
+    first = "gates-only" if alternating_start != "backbone-only" else "backbone-only"
+    second = "backbone-only" if first == "gates-only" else "gates-only"
+    return first if (round_offset % 2 == 0) else second
+
+
+def resolve_backbone_hparams(
+    effective_mode: str,
+    *,
+    pitfall_lr_scale: float,
+    lr_scale_override: Optional[float] = None,
+    phase_b_steps_arg: Optional[int] = None,
+    sqa_kl_alpha_override: Optional[float] = None,
+    rsi_sqa_kl_alpha_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute conservative, stabilized backbone hyperparameters for `backbone-only` vs `full` rounds."""
+    is_decoupled_backbone = effective_mode == "backbone-only"
+    if lr_scale_override is not None:
+        lr_scale = float(lr_scale_override)
+    elif is_decoupled_backbone:
+        lr_scale = min(float(pitfall_lr_scale), DEFAULT_BACKBONE_LR_SCALE)
+    else:
+        lr_scale = float(pitfall_lr_scale)
+
+    if phase_b_steps_arg is not None:
+        phase_b_steps = int(phase_b_steps_arg)
+    else:
+        phase_b_steps = DEFAULT_BACKBONE_PHASE_B_STEPS if is_decoupled_backbone else 220
+
+    sqa_kl_alpha = (
+        float(sqa_kl_alpha_override)
+        if sqa_kl_alpha_override is not None
+        else (DEFAULT_BACKBONE_SQA_KL_ALPHA if is_decoupled_backbone else 0.65)
+    )
+    rsi_sqa_kl_alpha = (
+        float(rsi_sqa_kl_alpha_override)
+        if rsi_sqa_kl_alpha_override is not None
+        else (DEFAULT_BACKBONE_RSI_KL_ALPHA if is_decoupled_backbone else 0.45)
+    )
+    return {
+        "lr_scale": round(lr_scale, 4),
+        "phase_b_steps": int(phase_b_steps),
+        "sqa_kl_alpha": round(sqa_kl_alpha, 4),
+        "rsi_sqa_kl_alpha": round(rsi_sqa_kl_alpha, 4),
+    }
+
+
 def summarize_past_pitfalls(rsi_root: Path = DEFAULT_RSI_ROOT) -> Dict[str, Any]:
     """Read ledger history so subsequent rounds adapt hyperparameters after rollbacks."""
     rows = read_ledger(rsi_root)

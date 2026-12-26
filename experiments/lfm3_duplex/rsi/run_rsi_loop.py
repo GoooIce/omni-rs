@@ -3,7 +3,8 @@
 
 Supports:
   - `--rounds N`: continuously run N self-improvement rounds with automatic promotion/rollback
-  - `--mode full|gates-only|backbone-only`: control phase routing
+  - `--mode full|gates-only|backbone-only|alternating`: control phase routing (`alternating` runs
+    odd sub-rounds as `gates-only` and even sub-rounds as tightened `backbone-only` on the latest champion)
   - `--sim-episodes K`: number of dynamic adversarial episodes per round (default 24)
   - `--canary-episodes M`: number of rotating unseen canary episodes per round (default 30, 6x5 balanced)
   - `--resume`: resume from `champion.json` & existing round artifacts
@@ -35,6 +36,7 @@ from decoupled_trainer import export_static_merged_candidate, run_phase_a_and_b,
 from magpie_client import MagpieChatClient, MagpieTtsClient
 from multi_axis_judge import judge_simulation_suite
 from promotion_gate import (
+    PAIRED_LOCKED_EVAL_SEEDS,
     compute_blind_composite,
     evaluate_locked_aux_blind_suite,
     evaluate_locked_e01_e10_rust,
@@ -42,7 +44,12 @@ from promotion_gate import (
     evaluate_rotating_canary_rust,
 )
 from rsi_ledger import (
+    DEFAULT_BACKBONE_LR_SCALE,
+    DEFAULT_BACKBONE_PHASE_B_STEPS,
+    DEFAULT_BACKBONE_RSI_KL_ALPHA,
+    DEFAULT_BACKBONE_SQA_KL_ALPHA,
     DEFAULT_RSI_ROOT,
+    LOCKED_BLIND_EVAL_SEED,
     READONLY_V14C_CKPT,
     READONLY_V14C_GATES,
     READONLY_V14C_MERGED,
@@ -54,6 +61,8 @@ from rsi_ledger import (
     init_round0_champion,
     load_champion,
     now_iso,
+    resolve_backbone_hparams,
+    resolve_round_mode,
     save_champion,
     summarize_past_pitfalls,
 )
@@ -90,11 +99,13 @@ def ensure_round0_baseline(
         arm_name="Round0_V14c_P1aV2",
         precision=precision,
         audio_temperature=audio_temperature,
+        seed=LOCKED_BLIND_EVAL_SEED,
     )
     aux_rep = evaluate_locked_aux_blind_suite(
         READONLY_V14C_CKPT,
         r0_dir / "eval_aux",
         audio_temperature=audio_temperature,
+        seed=LOCKED_BLIND_EVAL_SEED,
         device=device,
     )
     blind_metrics = {
@@ -211,14 +222,17 @@ def run_single_round(
     chat_client: MagpieChatClient,
     tts_client: MagpieTtsClient,
     mode: str = "full",
+    requested_mode: Optional[str] = None,
     sim_episodes: int = 24,
     canary_episodes: int = 30,
-    backbone_synth_count: int = 44,
+    backbone_synth_count: int = 140,
     timing_synth_count: int = 30,
     phase_a_steps: int = 240,
-    phase_b_steps: int = 100,
+    phase_b_steps: Optional[int] = None,
     phase_c_epochs: int = 22,
     lr_scale_override: Optional[float] = None,
+    sqa_kl_alpha_override: Optional[float] = None,
+    rsi_sqa_kl_alpha_override: Optional[float] = None,
     device: str = "mps",
     precision: str = "f16",
     audio_temperature: float = 0.4,
@@ -231,20 +245,36 @@ def run_single_round(
     assert champ is not None, "Round 0 champion must be initialized first."
 
     pitfalls = summarize_past_pitfalls(rsi_root)
-    lr_scale = float(lr_scale_override) if lr_scale_override is not None else float(pitfalls["recommended_lr_scale"])
+    hp = resolve_backbone_hparams(
+        mode,
+        pitfall_lr_scale=float(pitfalls["recommended_lr_scale"]),
+        lr_scale_override=lr_scale_override,
+        phase_b_steps_arg=phase_b_steps,
+        sqa_kl_alpha_override=sqa_kl_alpha_override,
+        rsi_sqa_kl_alpha_override=rsi_sqa_kl_alpha_override,
+    )
+    lr_scale = float(hp["lr_scale"])
+    eff_phase_b_steps = int(hp["phase_b_steps"])
+    sqa_kl_alpha = float(hp["sqa_kl_alpha"])
+    rsi_sqa_kl_alpha = float(hp["rsi_sqa_kl_alpha"])
     free_gb_start = check_disk_space(min_free_gb=15.0, path=rsi_root)
 
     round_dir = rsi_root / "rounds" / f"round_{round_id:02d}"
     round_dir.mkdir(parents=True, exist_ok=True)
     print(
-        f"\n==================== RSI ROUND {round_id} START (champ={champ['label']}, "
-        f"free={free_gb_start:.1f} GiB, lr_scale={lr_scale:.2f}) ====================",
+        f"\n==================== RSI ROUND {round_id} START (mode={mode}, champ={champ['label']}, "
+        f"free={free_gb_start:.1f} GiB, lr_scale={lr_scale:.2f}, kl={sqa_kl_alpha:.2f}/{rsi_sqa_kl_alpha:.2f}, "
+        f"pb_steps={eff_phase_b_steps}) ====================",
         flush=True,
     )
 
     champ_model_dir = Path(champ["merged_model_dir"])
     champ_gates_path = Path(champ["gates_path"])
     champ_ckpt_dir = Path(champ["ckpt_dir"])
+
+    # Deterministic paired evaluation seeds shared identically by Champion & Candidate
+    canary_eval_seed = int(seed + round_id * 1009)
+    locked_eval_seed = int(LOCKED_BLIND_EVAL_SEED)
 
     # 1. Build Round-specific Rotating Unseen Canary FIRST (so its texts are locked out of training synthesis!)
     canary_dir = round_dir / "rotating_canary"
@@ -254,17 +284,24 @@ def run_single_round(
         tts_client=tts_client,
         round_id=round_id,
         n_episodes=canary_episodes,
-        seed=seed + round_id * 1009,
+        seed=canary_eval_seed,
     )
     canary_forbidden_norms: Set[str] = set(canary_meta.get("canary_norm_texts", []))
 
-    # Evaluate current Champion on this round's Rotating Unseen Canary
+    # Evaluate current Champion on this round's Rotating Unseen Canary (paired deterministic seed!)
     champ_can_rep_path = round_dir / "eval_canary_champion" / "canary_eval_report.json"
     if champ_can_rep_path.is_file():
         print(f"[Round {round_id}] Reusing existing Champion canary eval {champ_can_rep_path}", flush=True)
         champ_canary_rep = json.loads(champ_can_rep_path.read_text(encoding="utf-8"))
+        champ_canary_rep.setdefault("metrics", {})["eval_seed"] = int(
+            champ_canary_rep.get("metrics", {}).get("eval_seed", canary_eval_seed)
+        )
     else:
-        print(f"\n[Round {round_id}] Scoring current Champion on Rotating Unseen Canary ({canary_episodes} eps)...", flush=True)
+        print(
+            f"\n[Round {round_id}] Scoring current Champion on Rotating Unseen Canary "
+            f"({canary_episodes} eps, paired seed={canary_eval_seed})...",
+            flush=True,
+        )
         champ_canary_rep = evaluate_rotating_canary_rust(
             champ_model_dir,
             champ_gates_path,
@@ -274,6 +311,7 @@ def run_single_round(
             arm_name=f"R{round_id}_Champ_Canary",
             precision=precision,
             audio_temperature=audio_temperature,
+            seed=canary_eval_seed,
         )
 
     # 2. Run live dynamic user simulation against Champion over native Rust/Metal `serve-p1a` WebSocket!
@@ -369,10 +407,12 @@ def run_single_round(
                 run_phase_a=bool(phases["phase_a"]),
                 run_phase_b=bool(phases["phase_b"]),
                 phase_a_steps=phase_a_steps,
-                phase_b_steps=phase_b_steps,
+                phase_b_steps=eff_phase_b_steps,
                 lm_lr=2.2e-5 * lr_scale,
                 depth_lr=2.8e-5 * lr_scale,
                 anneal_depth_lr=2.5e-5 * lr_scale,
+                sqa_kl_alpha=sqa_kl_alpha,
+                rsi_sqa_kl_alpha=rsi_sqa_kl_alpha,
                 seed=seed + round_id * 701,
                 device=device,
             )
@@ -398,6 +438,7 @@ def run_single_round(
                 timing_meta,
                 train_dir / "gates_v2_postproj",
                 backbone_changed=backbone_changed,
+                warm_start_gates_path=champ_gates_path,
                 listen_epochs=phase_c_epochs,
                 barge_epochs=phase_c_epochs + 2,
                 seed=seed + round_id * 809,
@@ -405,8 +446,43 @@ def run_single_round(
             )
         cand_gates_path = Path(phase_c_rep["gates_path"])
 
-    # 6. Native Rust/Metal Blind Promotion Gate (Locked E01-E10 + Locked Aux + Rotating Unseen Canary)
-    print(f"\n[Round {round_id}] Running Native Rust/Metal Blind Promotion Gate...", flush=True)
+    # 6. Native Rust/Metal Blind Promotion Gate (Paired 3-seed Locked E01-E10 + Locked Aux + Rotating Unseen Canary)
+    print(
+        f"\n[Round {round_id}] Running Native Rust/Metal Blind Promotion Gate "
+        f"(locked_seeds={list(PAIRED_LOCKED_EVAL_SEEDS)}, paired_canary_seed={canary_eval_seed})...",
+        flush=True,
+    )
+    # Pair Champion E01-E10 on the exact same compiled binary & 3 deterministic seeds if champion.json
+    # lacks a matching paired multi-seed E01-E10 measurement (eliminates stale-binary / single-shot T=0.4 jitter!).
+    champ_e01_existing = champ["locked_blind_metrics"]["e01_e10"]
+    champ_blind_for_gate = json.loads(json.dumps(champ["locked_blind_metrics"]))
+    if (
+        list(champ_e01_existing.get("eval_seeds") or []) != list(PAIRED_LOCKED_EVAL_SEEDS)
+        or champ_e01_existing.get("asr_mode") != "stock_py"
+    ):
+        champ_e01_rep_p = round_dir / "eval_e01_e10_champion" / "e01_e10_eval_report.json"
+        if champ_e01_rep_p.is_file():
+            champ_e01_rep = json.loads(champ_e01_rep_p.read_text(encoding="utf-8"))
+        else:
+            print(
+                f"[Round {round_id}] Scoring current Champion ({champ['label']}) on paired 3-seed Locked E01-E10...",
+                flush=True,
+            )
+            champ_e01_rep = evaluate_locked_e01_e10_rust(
+                champ_model_dir,
+                champ_gates_path,
+                round_dir / "eval_e01_e10_champion",
+                arm_name=f"R{round_id}_Champ",
+                precision=precision,
+                audio_temperature=audio_temperature,
+                seed=locked_eval_seed,
+                eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
+            )
+        champ_blind_for_gate["e01_e10"] = champ_e01_rep["metrics"]
+        champ_blind_for_gate["blind_composite"] = compute_blind_composite(
+            champ_blind_for_gate["e01_e10"], champ_blind_for_gate["aux"]
+        )
+
     cand_e01_rep = evaluate_locked_e01_e10_rust(
         cand_merged_dir,
         cand_gates_path,
@@ -414,12 +490,15 @@ def run_single_round(
         arm_name=f"R{round_id}_Cand",
         precision=precision,
         audio_temperature=audio_temperature,
+        seed=locked_eval_seed,
+        eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
     )
     if backbone_changed:
         cand_aux_rep = evaluate_locked_aux_blind_suite(
             cand_ckpt_dir,
             round_dir / "eval_aux_candidate",
             audio_temperature=audio_temperature,
+            seed=locked_eval_seed,
             device=device,
         )
     else:
@@ -435,6 +514,7 @@ def run_single_round(
         arm_name=f"R{round_id}_Cand_Canary",
         precision=precision,
         audio_temperature=audio_temperature,
+        seed=canary_eval_seed,
     )
 
     cand_blind_metrics = {
@@ -444,10 +524,11 @@ def run_single_round(
     }
 
     verdict = evaluate_pareto_promotion(
-        champ["locked_blind_metrics"],
+        champ_blind_for_gate,
         cand_blind_metrics,
         champ_canary_rep["metrics"],
         cand_canary_rep["metrics"],
+        mode=mode,
     )
     decision = verdict["decision"]
     print(f"\n[Round {round_id} VERDICT] {decision}: {verdict['reasons']}", flush=True)
@@ -465,12 +546,14 @@ def run_single_round(
 
     # 8. Atomic Champion Promotion OR Rollback + Disk Cleanup
     cleanup_info: Dict[str, Any] = {}
+    mode_tag = {"gates-only": "GatesOnly", "backbone-only": "Backbone", "full": "Full"}.get(mode, mode)
     if decision == "PROMOTED":
         old_merged = Path(champ["merged_model_dir"])
         new_champ = {
             "schema_version": "lfm3-duplex-rsi-champion-v1",
             "round_id": round_id,
-            "label": f"Round{round_id}_RSI_Promoted",
+            "label": f"Round{round_id}_RSI_{mode_tag}_Promoted",
+            "mode": mode,
             "updated_utc": now_iso(),
             "merged_model_dir": str(cand_merged_dir.resolve()),
             "gates_path": str(cand_gates_path.resolve()),
@@ -492,8 +575,14 @@ def run_single_round(
 
     ledger_entry = {
         "round_id": round_id,
-        "label": f"Round{round_id}_{decision}",
+        "label": f"Round{round_id}_{mode_tag}_{decision}",
         "mode": mode,
+        "requested_mode": requested_mode or mode,
+        "training_hparams": hp,
+        "paired_eval_seeds": {
+            "locked_blind": locked_eval_seed,
+            "rotating_canary": canary_eval_seed,
+        },
         "decision": decision,
         "decision_reasons": verdict["reasons"],
         "verdict_details": verdict,
@@ -509,7 +598,7 @@ def run_single_round(
             "timing_hard": timing_meta["count"] if timing_meta else 0,
         },
         "champion_before": champ["label"],
-        "locked_blind_metrics_champion": champ["locked_blind_metrics"],
+        "locked_blind_metrics_champion": champ_blind_for_gate,
         "locked_blind_metrics_candidate": cand_blind_metrics,
         "canary_metrics_champion": champ_canary_rep["metrics"],
         "canary_metrics_candidate": cand_canary_rep["metrics"],
@@ -528,15 +617,33 @@ def run_single_round(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Continuous Multi-Round Full-Duplex RSI Orchestrator")
     parser.add_argument("--rounds", type=int, default=1, help="Number of RSI rounds to run")
-    parser.add_argument("--mode", choices=["full", "gates-only", "backbone-only"], default="full")
+    parser.add_argument(
+        "--mode",
+        choices=["full", "gates-only", "backbone-only", "alternating"],
+        default="alternating",
+        help="Phase routing mode ('alternating': odd sub-round gates-only -> even sub-round tightened backbone-only)",
+    )
+    parser.add_argument(
+        "--alternating-start",
+        choices=["gates-only", "backbone-only"],
+        default="gates-only",
+        help="First sub-round mode when --mode alternating is active",
+    )
     parser.add_argument("--sim-episodes", type=int, default=24)
     parser.add_argument("--canary-episodes", type=int, default=30)
-    parser.add_argument("--backbone-synth", type=int, default=44)
-    parser.add_argument("--timing-synth", type=int, default=30)
+    parser.add_argument("--backbone-synth", type=int, default=140)
+    parser.add_argument("--timing-synth", type=int, default=36)
     parser.add_argument("--phase-a-steps", type=int, default=240)
-    parser.add_argument("--phase-b-steps", type=int, default=100)
+    parser.add_argument(
+        "--phase-b-steps",
+        type=int,
+        default=None,
+        help="Optional override for Phase B frozen-LM DepthDecoder anneal steps (default: 260 in backbone-only, 220 in full)",
+    )
     parser.add_argument("--phase-c-epochs", type=int, default=22)
-    parser.add_argument("--lr-scale", type=float, default=None, help="Optional override for ledger recommended_lr_scale")
+    parser.add_argument("--lr-scale", type=float, default=None, help="Optional override for backbone lr_scale")
+    parser.add_argument("--sqa-kl-alpha", type=float, default=None, help="Optional override for replay Frozen-Stock KL alpha")
+    parser.add_argument("--rsi-sqa-kl-alpha", type=float, default=None, help="Optional override for RSI hard-case KL alpha")
     parser.add_argument("--rsi-root", type=Path, default=DEFAULT_RSI_ROOT)
     parser.add_argument("--preview-dir", type=Path, default=DEFAULT_PREVIEW_DIR)
     parser.add_argument("--no-preview", action="store_true", help="Skip rendering before/after preview .m4a clips")
@@ -600,12 +707,14 @@ def main() -> int:
 
     for offset in range(args.rounds):
         rid = start_round + offset
+        eff_mode = resolve_round_mode(args.mode, offset, alternating_start=args.alternating_start)
         run_single_round(
             rid,
             rsi_root=args.rsi_root,
             chat_client=chat_client,
             tts_client=tts_client,
-            mode=args.mode,
+            mode=eff_mode,
+            requested_mode=args.mode,
             sim_episodes=args.sim_episodes,
             canary_episodes=args.canary_episodes,
             backbone_synth_count=args.backbone_synth,
@@ -614,6 +723,8 @@ def main() -> int:
             phase_b_steps=args.phase_b_steps,
             phase_c_epochs=args.phase_c_epochs,
             lr_scale_override=args.lr_scale,
+            sqa_kl_alpha_override=args.sqa_kl_alpha,
+            rsi_sqa_kl_alpha_override=args.rsi_sqa_kl_alpha,
             device=args.device,
             precision=args.precision,
             audio_temperature=args.audio_temperature,

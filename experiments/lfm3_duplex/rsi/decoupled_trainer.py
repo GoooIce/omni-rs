@@ -55,6 +55,7 @@ from p1a_duplex_gates_v2 import (
     ACOUSTIC_FEAT_DIM_V2,
     CausalAcousticStateV2,
     P1aGateConfigV2,
+    load_p1a_gates_v2_safetensors,
     save_p1a_gates_v2_safetensors,
 )
 from prepare_stage3_rust_assets import extract_postproj_barge_seqs, train_and_calibrate_postproj_barge
@@ -104,12 +105,14 @@ def run_phase_a_and_b(
     run_phase_a: bool = True,
     run_phase_b: bool = True,
     phase_a_steps: int = 240,
-    phase_b_steps: int = 100,
+    phase_b_steps: int = 260,
     grad_accum: int = 4,
     lm_lr: float = 2.2e-5,
     depth_lr: float = 2.8e-5,
     anneal_depth_lr: float = 2.5e-5,
     opf_lr: float = 1.2e-4,
+    sqa_kl_alpha: float = 0.72,
+    rsi_sqa_kl_alpha: float = 0.55,
     seed: int = 20261225,
     device: str = "mps",
 ) -> Dict[str, Any]:
@@ -279,7 +282,7 @@ def run_phase_a_and_b(
     val0 = evaluate_v14b_val(
         full_omni, lora_wrapper, builder, val_eval_rows, enc_cache, codec_cache, dev, dtype,
         audio_loss_weight=0.80, eos_frame_weight=0.50, cb0_weight=1.5,
-        kl_temp=1.5, sqa_kl_alpha=0.58,
+        kl_temp=1.5, sqa_kl_alpha=sqa_kl_alpha,
         listener_opf=listener_opf, speaker_opf=speaker_opf, text_tgt_cache=text_tgt_cache,
         lam_listener_opf=0.30, lam_speaker_opf=0.10, tap_layer_idx=tap_layer_idx,
     )
@@ -314,7 +317,11 @@ def run_phase_a_and_b(
 
     # ---------------- PHASE A: Low-LR LM LoRA + OPF + Frozen-Stock KL ----------------
     if run_phase_a and phase_a_steps > 0:
-        print(f"\n[Phase A] Starting {phase_a_steps}-step RSI Backbone Update (lm_lr={lm_lr}, depth_lr={depth_lr})...", flush=True)
+        print(
+            f"\n[Phase A] Starting {phase_a_steps}-step RSI Backbone Update "
+            f"(lm_lr={lm_lr:.2e}, depth_lr={depth_lr:.2e}, sqa_kl={sqa_kl_alpha:.2f}, rsi_kl={rsi_sqa_kl_alpha:.2f})...",
+            flush=True,
+        )
         optimizer = torch.optim.AdamW([
             {"params": lm_params, "lr": lm_lr, "weight_decay": 0.01, "name": "lm_lora"},
             {"params": dd_params, "lr": depth_lr, "weight_decay": 0.01, "name": "depth_decoder"},
@@ -340,9 +347,9 @@ def run_phase_a_and_b(
 
             for _ in range(grad_accum):
                 pname, row = _next_row()
-                # Slightly lighter KL alpha (0.35) on strong-teacher RSI hard cases so new multi-constraint
-                # grounding transfers, while keeping 0.58 Frozen-Stock KL anchor on replay pools!
-                eff_kl_alpha = 0.35 if pname == "rsi_sqa" else 0.58
+                # Tightened Frozen-Stock KL anchor prevents short-answer CER outliers (e.g. E05)
+                # while still transferring multi-constraint grounding on RSI hard cases.
+                eff_kl_alpha = float(rsi_sqa_kl_alpha) if pname == "rsi_sqa" else float(sqa_kl_alpha)
                 out = compute_v14b_loss(
                     full_omni, lora_wrapper, builder, row, enc_cache, codec_cache, dev, dtype,
                     audio_loss_weight=0.80, eos_frame_weight=0.50, cb0_weight=1.5,
@@ -376,15 +383,14 @@ def run_phase_a_and_b(
                 vm = evaluate_v14b_val(
                     full_omni, lora_wrapper, builder, val_eval_rows, enc_cache, codec_cache, dev, dtype,
                     audio_loss_weight=0.80, eos_frame_weight=0.50, cb0_weight=1.5,
-                    kl_temp=1.5, sqa_kl_alpha=0.58,
+                    kl_temp=1.5, sqa_kl_alpha=sqa_kl_alpha,
                     listener_opf=listener_opf, speaker_opf=speaker_opf, text_tgt_cache=text_tgt_cache,
                     lam_listener_opf=0.30, lam_speaker_opf=0.10, tap_layer_idx=tap_layer_idx,
                 )
                 print(f"  [Phase A val @ {step}] {json.dumps(vm, ensure_ascii=False)}", flush=True)
                 history.append({"phase": "phase_a", "step": step, "val": vm})
-                # Allow slight anchor val tolerance (+0.03) when RSI hard cases are actively shifting LM,
-                # otherwise keep final step if anchor loss stayed within tight KL bound.
-                if float(vm["val_combined_loss"]) <= best_val + 0.035 or best_step == 0:
+                # Keep tight anchor val tolerance (+0.020) to prevent short-answer CER drift.
+                if float(vm["val_combined_loss"]) <= best_val + 0.020 or best_step == 0:
                     best_val = min(best_val, float(vm["val_combined_loss"]))
                     best_step = step
                     best_metrics = dict(vm)
@@ -399,7 +405,13 @@ def run_phase_a_and_b(
                         v13a_ckpt=warm_start_ckpt, dd_init_ckpt=warm_start_ckpt,
                         step=step, anneal_steps=0, metrics=vm, ap_schema=ap_schema, dd_schema=dd_schema,
                         lm_param_cnt=lm_param_cnt, opf_audit=aud_opf,
-                        args_dict={"phase": "phase_a", "lm_lr": lm_lr, "depth_lr": depth_lr},
+                        args_dict={
+                            "phase": "phase_a",
+                            "lm_lr": lm_lr,
+                            "depth_lr": depth_lr,
+                            "sqa_kl_alpha": sqa_kl_alpha,
+                            "rsi_sqa_kl_alpha": rsi_sqa_kl_alpha,
+                        },
                     )
 
         # Reload best Phase A checkpoint before Phase B
@@ -463,7 +475,7 @@ def run_phase_a_and_b(
                 vm2 = evaluate_v14b_val(
                     full_omni, lora_wrapper, builder, val_eval_rows, enc_cache, codec_cache, dev, dtype,
                     audio_loss_weight=0.80, eos_frame_weight=0.50, cb0_weight=1.5,
-                    kl_temp=1.5, sqa_kl_alpha=0.58,
+                    kl_temp=1.5, sqa_kl_alpha=sqa_kl_alpha,
                     listener_opf=listener_opf, speaker_opf=speaker_opf, text_tgt_cache=text_tgt_cache,
                     lam_listener_opf=0.30, lam_speaker_opf=0.10, tap_layer_idx=tap_layer_idx,
                 )
@@ -525,6 +537,13 @@ def run_phase_a_and_b(
         "best_ckpt_dir": str(best_dir),
         "run_phase_a": run_phase_a,
         "run_phase_b": run_phase_b,
+        "phase_a_steps": phase_a_steps,
+        "phase_b_steps": phase_b_steps,
+        "lm_lr": lm_lr,
+        "depth_lr": depth_lr,
+        "anneal_depth_lr": anneal_depth_lr,
+        "sqa_kl_alpha": sqa_kl_alpha,
+        "rsi_sqa_kl_alpha": rsi_sqa_kl_alpha,
         "best_joint_step": best_step,
         "best_anneal_step": best_anneal_step,
         "val_step0": val0,
@@ -684,6 +703,7 @@ def run_phase_c_gates_sync(
     out_gates_dir: Path,
     *,
     backbone_changed: bool = True,
+    warm_start_gates_path: Optional[Path] = None,
     listen_epochs: int = 24,
     barge_epochs: int = 26,
     seed: int = 20261225,
@@ -759,38 +779,68 @@ def run_phase_c_gates_sync(
         if dev == "mps" and hasattr(torch, "mps"):
             torch.mps.empty_cache()
 
-    # Mix ~25-30% RSI adversarial timing episodes into training pool (by gentle oversampling)
+    # Mix RSI adversarial timing episodes gently (~20% when warm-starting gates-only, ~26% when backbone changed)
     # while keeping val.jsonl 100% untouched for model selection & threshold calibration!
+    ws_listen_sd: Optional[Dict[str, torch.Tensor]] = None
+    if warm_start_gates_path is not None and Path(warm_start_gates_path).is_file():
+        ws_lg, _ws_bg, _ws_cfg = load_p1a_gates_v2_safetensors(
+            Path(warm_start_gates_path), device="cpu", dtype=torch.float32
+        )
+        ws_listen_sd = {k: v.detach().cpu().clone() for k, v in ws_lg.state_dict().items()}
+        print(f"[Phase C] Warm-starting DuplexListenGateV2 from Champion gates: {warm_start_gates_path}", flush=True)
+
+    rsi_ratio = 0.22 if (not backbone_changed and ws_listen_sd is not None) else 0.30
     mixed_tr_listen = list(base_tr_listen)
     if rsi_tr_listen:
-        target_rsi = int(round(len(base_tr_listen) * 0.35))  # ~26% of total (0.35 / 1.35)
+        target_rsi = int(round(len(base_tr_listen) * rsi_ratio))
         reps = max(1, min(4, int(math.ceil(target_rsi / float(max(1, len(rsi_tr_listen)))))))
         mixed_tr_listen.extend((rsi_tr_listen * reps)[:target_rsi])
 
     mixed_tr_barge = list(base_tr_barge)
     if rsi_tr_barge:
-        target_rsi_b = int(round(len(base_tr_barge) * 0.35))
+        target_rsi_b = int(round(len(base_tr_barge) * rsi_ratio))
         reps_b = max(1, min(4, int(math.ceil(target_rsi_b / float(max(1, len(rsi_tr_barge)))))))
         mixed_tr_barge.extend((rsi_tr_barge * reps_b)[:target_rsi_b])
 
     cfg = P1aGateConfigV2()
     cfg.enc_hidden_dim = 2048  # Rust Option B post-projector [L, 2048]
 
+    eff_listen_lr = (2.5e-4 if not backbone_changed else 6.0e-4) if ws_listen_sd is not None else 1.0e-3
+    eff_listen_epochs = (min(listen_epochs, 14) if not backbone_changed else min(listen_epochs, 20)) if ws_listen_sd is not None else listen_epochs
+    eff_anchor_kd = (0.35 if not backbone_changed else 0.10) if ws_listen_sd is not None else 0.0
+
     print(
-        f"\n[Phase C] Training DuplexListenGateV2 ({len(mixed_tr_listen)} train [{len(base_tr_listen)} base + "
-        f"{len(mixed_tr_listen)-len(base_tr_listen)} RSI] / {len(base_va_listen)} val)...",
+        f"\n[Phase C] Training DuplexListenGateV2 (warm_start={ws_listen_sd is not None}, lr={eff_listen_lr:.1e}, "
+        f"ep={eff_listen_epochs}, anchor_kd={eff_anchor_kd:.2f}, 2-seed val-only selection, {len(mixed_tr_listen)} train "
+        f"[{len(base_tr_listen)} base + {len(mixed_tr_listen)-len(base_tr_listen)} RSI] / {len(base_va_listen)} val)...",
         flush=True,
     )
-    listen_gate, listen_hist = train_listen_gate_v2(
-        mixed_tr_listen,
-        base_va_listen,
-        cfg,
-        device=dev,
-        epochs=listen_epochs,
-        lr=1.0e-3,
-        seed=seed,
-        smoke=False,
-    )
+    best_listen_gate = None
+    best_listen_hist: Dict[str, Any] = {}
+    best_listen_val_score = -1e9
+    for seed_off in (0, 101):
+        cand_lg, cand_lh = train_listen_gate_v2(
+            mixed_tr_listen,
+            base_va_listen,
+            cfg,
+            device=dev,
+            epochs=eff_listen_epochs,
+            lr=eff_listen_lr,
+            concat_prob=0.0,
+            bc_pos_weight=23.0,
+            init_state_dict=ws_listen_sd,
+            anchor_kd_weight=eff_anchor_kd,
+            seed=seed + seed_off,
+            smoke=False,
+        )
+        val_sc = float(cand_lh.get("best_val_sel_score", -1e9))
+        print(f"  [Phase C ListenV2 seed={seed + seed_off}] best_val_sel_score={val_sc:.4f}", flush=True)
+        if val_sc > best_listen_val_score:
+            best_listen_val_score = val_sc
+            best_listen_gate = cand_lg
+            best_listen_hist = cand_lh
+    assert best_listen_gate is not None
+    listen_gate, listen_hist = best_listen_gate, best_listen_hist
 
     print(
         f"\n[Phase C] Training Post-Projector BargeInGateV2(2048) ({len(mixed_tr_barge)} train / {len(base_va_barge)} val)...",

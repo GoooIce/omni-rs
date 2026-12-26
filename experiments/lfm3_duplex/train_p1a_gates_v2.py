@@ -197,26 +197,28 @@ def _build_weighted_item(
         on_mask = y == LISTEN_SPEAK_ONSET
         w_spk[on_mask] = w_spk[on_mask] * st_on_w
 
-    # Don't let open_qa/barge_in turn-end pauses crush early-narrative BC probability!
+    # Keep non-narrative (open_qa/barge_in) turn-end onsets from firing spurious BACKCHANNEL (bc_fp_other),
+    # while lightly down-weighting only narrative turn-end onset so mid-narrative BC spans aren't suppressed.
     on_mask_all = y == LISTEN_SPEAK_ONSET
-    w_bc[on_mask_all] = 0.10
+    w_bc[on_mask_all] = 0.15 if s.get("family") == "backchannel" else 0.50
     if s["onset_chunk"] is not None:
         on_rel = int(s["onset_chunk"]) - int(s["seg_start"])
         if 0 <= on_rel - 1 < w_bc.shape[0]:
-            w_bc[on_rel - 1] = 0.10
-    # Boost the first mid-narrative BC span so early pauses (ch35..65) aren't starved vs late pauses (ch85..120)
+            w_bc[on_rel - 1] = 0.15 if s.get("family") == "backchannel" else 0.40
+    # Boost ALL mid-narrative BC spans (especially the first early-clause pause) so 0-BC narratives
+    # reliably fire p_bc while strong negative w_spk prevents premature SPEAK_ONSET across pauses!
     if s["bc_spans"]:
-        b0, b1 = s["bc_spans"][0]
-        r0 = max(0, int(b0) - int(s["seg_start"]))
-        r1 = min(w_bc.shape[0], int(b1) - int(s["seg_start"]) + 1)
-        if r1 > r0:
-            w_bc[r0:r1] = w_bc[r0:r1] * 2.0
-
-        # Strong negative SPEAK_ONSET supervision across every mid-narrative breath pause
-        # (strictly before true turn-end onset - 2) so p_spk does not spike right after BC!
         seg_start = int(s["seg_start"])
         onset_rel = (int(s["onset_chunk"]) - seg_start) if s["onset_chunk"] is not None else w_spk.shape[0]
-        for mb0, mb1 in s["bc_spans"]:
+        for span_i, (mb0, mb1) in enumerate(s["bc_spans"]):
+            r0 = max(0, int(mb0) - seg_start)
+            r1 = min(w_bc.shape[0], int(mb1) - seg_start + 1)
+            if r1 > r0:
+                bc_boost = 2.5 if span_i == 0 else 2.0
+                w_bc[r0:r1] = w_bc[r0:r1] * bc_boost
+
+            # Strong negative SPEAK_ONSET supervision across every mid-narrative breath pause
+            # (strictly before true turn-end onset - 2) so p_spk does not spike right after/without BC!
             mr0 = max(0, int(mb0) - seg_start - 1)
             mr1 = min(w_spk.shape[0], int(mb1) - seg_start + 3, max(0, onset_rel - 2))
             if mr1 > mr0:
@@ -466,22 +468,24 @@ def score_listen_val_v2(
     m: Dict[str, Any],
     *,
     tau_speak: float = 0.44,
-    tau_bc: float = 0.42,
+    tau_bc: float = 0.44,
     long_st_rec: float = 1.0,
 ) -> float:
-    """Val-only objective: balances onset recall, 0% idle/side_talk FP, BC recall, and centered OOD margins."""
-    margin_reg = -0.015 * abs(float(tau_bc) - 0.42) - 0.010 * abs(float(tau_speak) - 0.44)
+    """Val-only objective: enforces ~0% idle/side_talk FP while balancing onset recall and mid-narrative BC recall."""
+    margin_reg = -0.012 * abs(float(tau_bc) - 0.44) - 0.050 * abs(float(tau_speak) - 0.44)
     return (
-        0.34 * m["onset_recall"]
+        0.42 * m["onset_recall"]
         + 0.20 * (1.0 - m["idle_fp_rate"])
         + 0.14 * (1.0 - m["side_talk_fp_rate"])
         + 0.08 * (1.0 - m["side_talk_post_fp_rate"])
-        + 0.20 * m["bc_span_recall"]
-        + 0.04 * float(long_st_rec)
-        - 0.03 * m["onset_early_fp"]
-        - 0.012 * m["bc_fp_other"]
-        - 0.002 * m["bc_fp_story"]
-        - 0.008 * max(0.0, m["onset_delay_mean"] - 1.5)
+        + 0.22 * m["bc_span_recall"]
+        + 0.08 * float(long_st_rec)
+        - 0.50 * m["idle_fp_rate"]
+        - 0.45 * m["side_talk_fp_rate"]
+        - 0.04 * m["onset_early_fp"]
+        - 0.020 * m["bc_fp_other"]
+        - 0.004 * m["bc_fp_story"]
+        - 0.010 * max(0.0, m["onset_delay_mean"] - 1.2)
         + margin_reg
     )
 
@@ -496,8 +500,10 @@ def train_listen_gate_v2(
     lr: float = 1.0e-3,
     weight_decay: float = 6e-2,
     concat_prob: float = 0.0,
-    bc_pos_weight: float = 20.0,
+    bc_pos_weight: float = 22.0,
     spk_pos_weight: float = 6.5,
+    init_state_dict: Optional[Dict[str, torch.Tensor]] = None,
+    anchor_kd_weight: float = 0.0,
     seed: int = 20261225,
     smoke: bool = False,
 ) -> Tuple[DuplexListenGateV2, Dict[str, Any]]:
@@ -514,6 +520,24 @@ def train_listen_gate_v2(
         h_dropout=cfg.h_dropout,
         dropout=cfg.dropout,
     ).to(device)
+    teacher_model: Optional[DuplexListenGateV2] = None
+    if init_state_dict is not None:
+        sd_dev = {k: v.to(device=device, dtype=torch.float32) for k, v in init_state_dict.items()}
+        model.load_state_dict(sd_dev, strict=True)
+        if anchor_kd_weight > 0.0:
+            teacher_model = DuplexListenGateV2(
+                lm_hidden_dim=cfg.lm_hidden_dim,
+                acoustic_dim=cfg.acoustic_dim,
+                h_proj_dim=cfg.listen_h_proj_dim,
+                a_proj_dim=cfg.listen_a_proj_dim,
+                gru_dim=cfg.listen_gru_dim,
+                h_dropout=0.0,
+                dropout=0.0,
+            ).to(device)
+            teacher_model.load_state_dict(sd_dev, strict=True)
+            teacher_model.eval()
+            for p in teacher_model.parameters():
+                p.requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     n_epochs = 2 if smoke else epochs
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, n_epochs), eta_min=lr * 0.05)
@@ -530,7 +554,7 @@ def train_listen_gate_v2(
             if s["is_st_then_onset"]:
                 base_indices.extend([i, i, i])  # 4x total for real-KV st_then_onset segments
             elif s["family"] == "backchannel" and s["bc_spans"]:
-                base_indices.append(i)          # 2x total for the 60 backchannel segments
+                base_indices.extend([i, i])     # 3x total for mid-narrative backchannel segments
 
     best_score = -1e9
     best_sd = None
@@ -552,6 +576,8 @@ def train_listen_gate_v2(
             spk_den = torch.zeros((), device=device)
             bc_num = torch.zeros((), device=device)
             bc_den = torch.zeros((), device=device)
+            kd_loss_sum = torch.zeros((), device=device)
+            kd_count = 0
             for idx in b_idx:
                 s = train_seqs[idx]
                 h, a, y, w_spk, w_bc = _build_weighted_item(s, device)
@@ -604,7 +630,26 @@ def train_listen_gate_v2(
                 bc_num = bc_num + bn
                 bc_den = bc_den + bd
 
+                # Champion-Anchor KD on non-narrative segments preserves side_talk->readdress,
+                # idle_wait, and open_qa boundaries while letting mid-narrative BC & pauses adapt freely.
+                if (
+                    teacher_model is not None
+                    and anchor_kd_weight > 0.0
+                    and s.get("family") != "backchannel"
+                    and not s.get("hesitation_pause_rel")
+                ):
+                    with torch.no_grad():
+                        t_logits, _ = teacher_model(h.unsqueeze(0), a.unsqueeze(0), reset_at=reset_at)
+                        t_logits = t_logits[0]
+                    kd_spk = F.mse_loss(logits[:, 1], t_logits[:, 1])
+                    kd_bc = F.mse_loss(logits[:, 0], t_logits[:, 0])
+                    st_mult = 2.5 if s.get("is_st_then_onset") else 1.0
+                    kd_loss_sum = kd_loss_sum + st_mult * (kd_spk + 0.30 * kd_bc)
+                    kd_count += 1
+
             batch_loss = spk_num / spk_den.clamp_min(1e-6) + bc_num / bc_den.clamp_min(1e-6)
+            if kd_count > 0 and anchor_kd_weight > 0.0:
+                batch_loss = batch_loss + float(anchor_kd_weight) * (kd_loss_sum / float(kd_count))
             batch_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -617,10 +662,10 @@ def train_listen_gate_v2(
         long_st_rec = eval_val_long_st_stress(model, val_seqs, device=device, tau_speak=0.45)
         ep_best_sc = -1e9
         ep_best_m: Dict[str, Any] = {}
-        for ts in (0.40, 0.44, 0.48, 0.52):
-            for tb in (0.38, 0.44, 0.48):
+        for ts in (0.40, 0.44, 0.46):
+            for tb in (0.40, 0.44, 0.48, 0.52):
                 m = eval_listen_cached_v2(cached, tau_speak=ts, tau_speak_fast=0.88, tau_bc=tb)
-                sc = score_listen_val_v2(m, tau_bc=tb, long_st_rec=long_st_rec)
+                sc = score_listen_val_v2(m, tau_speak=ts, tau_bc=tb, long_st_rec=long_st_rec)
                 if sc > ep_best_sc:
                     ep_best_sc = sc
                     ep_best_m = m
@@ -767,14 +812,15 @@ def calibrate_v2_strictly_on_val(
 ) -> Dict[str, Any]:
     """Grid-search thresholds/hysteresis/cooldown STRICTLY on `val.jsonl` (zero E01-E10 contact!)."""
     cached_l = predict_listen_probs_v2(listen_gate, val_listen, device=device)
+    ts_grid = (0.38, 0.40, 0.42, 0.44, 0.46, 0.48)
     long_st_cache: Dict[float, float] = {}
-    for ts in (0.36, 0.40, 0.44, 0.48, 0.52):
+    for ts in ts_grid:
         long_st_cache[ts] = eval_val_long_st_stress(listen_gate, val_listen, device=device, tau_speak=ts)
 
     best_l: Tuple[float, Any, Any] = (-1e9, None, None)
-    for ts in (0.36, 0.40, 0.44, 0.48, 0.52):
+    for ts in ts_grid:
         for tf in (0.85, 0.90):
-            for tb in (0.34, 0.38, 0.40, 0.42, 0.44, 0.48):
+            for tb in (0.36, 0.40, 0.44, 0.48, 0.52):
                 for tpbc in (0.05, 0.10, 0.15, 0.20):
                     for cd in (12, 14, 16):
                         for mturn in (8, 12):
@@ -807,7 +853,7 @@ def calibrate_v2_strictly_on_val(
     cfg.bc_min_turn_chunks = int(mturn)
 
     best_b: Tuple[float, Any, Any] = (-1e9, None, None)
-    for tau_b in (0.35, 0.45, 0.55, 0.65, 0.75, 0.85):
+    for tau_b in (0.45, 0.55, 0.60, 0.65, 0.75, 0.85):
         for b_conf in (1, 2):
             for snr in (4.0, 6.0, 8.0):
                 m = eval_barge_gate_offline(
@@ -819,10 +865,12 @@ def calibrate_v2_strictly_on_val(
                     min_speaking_chunks=3,
                     min_snr_db=snr,
                 )
+                # Break ties toward the safe mid-high operating margin (0.60) instead of hair-trigger 0.35.
                 sc = (
                     0.48 * m["barge_recall"]
                     + 0.40 * (1.0 - m["false_yield_span_rate"])
                     + 0.12 * max(0.0, 1.0 - max(0.0, m["yield_delay_mean"] - 1.0) / 3.0)
+                    - 0.008 * abs(float(tau_b) - 0.60)
                 )
                 if sc > best_b[0]:
                     best_b = (sc, (tau_b, b_conf, snr), m)

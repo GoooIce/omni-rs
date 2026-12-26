@@ -62,6 +62,8 @@ from multi_axis_judge import (
 )
 from rsi_ledger import MODEL_DIR, RELEASE_BINARY
 
+PAIRED_LOCKED_EVAL_SEEDS: Tuple[int, ...] = (20261225, 20271232, 20281239)
+
 
 def run_rust_eval_p1a(
     model_dir: Path,
@@ -159,89 +161,152 @@ def evaluate_locked_e01_e10_rust(
     arm_name: str = "RSI_Candidate",
     precision: str = "f16",
     audio_temperature: float = 0.4,
+    seed: int = 20261225,
+    eval_seeds: Optional[Tuple[int, ...]] = PAIRED_LOCKED_EVAL_SEEDS,
 ) -> Dict[str, Any]:
-    """Run native Rust/Metal `eval-p1a` on locked `E01-E10` and score with official Stage-3 pipeline."""
+    """Run native Rust/Metal `eval-p1a` on locked `E01-E10` with paired multi-seed averaging to damp FP16 T=0.4 jitter."""
     import eval_zh_duplex as EZ
     import eval_v9_base as V9B
     import run_eval_e01_e10 as OOD_RUNNER
     import run_v8_eval_and_d1 as V8R
     import run_v9_benchmark as V9BENCH
 
-    run_info = run_rust_eval_p1a(
-        model_dir,
-        gates_path,
-        OOD_EVAL_DIR / "test.jsonl",
-        out_dir,
-        dataset_dir=OOD_EVAL_DIR,
-        precision=precision,
-        audio_temperature=audio_temperature,
-        run_asr=True,
-        sample_prefix=arm_name.lower(),
-    )
-    preds_path = Path(run_info["preds_jsonl"])
-    rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
-    rust_tel = json.loads(Path(run_info["events_json"]).read_text(encoding="utf-8"))
-
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seeds_tuple = tuple(int(s) for s in (eval_seeds if eval_seeds else (seed,)))
     ood_episodes = EZ.load_jsonl(OOD_EVAL_DIR / "test.jsonl")
-    preds_rows = EZ.load_jsonl(preds_path)
-    preds: Dict[str, Dict[str, Any]] = {r["episode_id"]: r for r in preds_rows}
-
-    official = EZ.evaluate_predictions(
-        ood_episodes,
-        preds,
-        arm_name=arm_name,
-        asr_hook=lambda _ep, pred_ep: str(pred_ep.get("asr_transcript", "")),
-    )
-    official["wall_seconds"] = rust_tel.get("wall_seconds")
-    detailed = OOD_RUNNER.analyze_arm_detailed(ood_episodes, preds, official)
-    detailed["per_episode_full"] = detailed["per_episode"]
-    detailed["four_bucket"] = V8R.compute_four_bucket_ood(ood_episodes, preds)
-    detailed["per_episode"] = V9B.summarize_per_episode(ood_episodes, preds_path)
-    detailed["events_by_ep"] = rust_tel.get("events_by_ep", {})
-    detailed["ttfas_by_ep"] = rust_tel.get("ttfas_by_ep", {})
-
     v10_report = json.loads(V10_REPORT_PATH.read_text(encoding="utf-8"))
     stage2b_v2_report = json.loads(STAGE2B_V2_REPORT_PATH.read_text(encoding="utf-8"))
-    score = V9BENCH.score_v9_arm(
-        {"ood_e01_e10": detailed, "val_20": stage2b_v2_report["p1a_v14c_v2"]["val_20"]},
-        v10_report["all_arms"]["V10_base"],
-    )
 
-    ru_off = detailed["official"]
-    ru_gr = detailed["granular"]
-    voiced_act = sum(1 for r in detailed["per_episode"] if r["gt_spk"] > 0 and r["pred_spk"] > 0)
-    voiced_tot = sum(1 for r in detailed["per_episode"] if r["gt_spk"] > 0)
+    seed_runs: List[Dict[str, Any]] = []
+    primary_detailed: Optional[Dict[str, Any]] = None
+    primary_latency: Optional[Dict[str, Any]] = None
+    primary_preds_path: Optional[Path] = None
+    primary_samples_dir: Optional[str] = None
+
+    for s_idx, cur_seed in enumerate(seeds_tuple):
+        run_out = out_dir if s_idx == 0 else (out_dir / f"seed_{cur_seed}")
+        run_info = run_rust_eval_p1a(
+            model_dir,
+            gates_path,
+            OOD_EVAL_DIR / "test.jsonl",
+            run_out,
+            dataset_dir=OOD_EVAL_DIR,
+            precision=precision,
+            audio_temperature=audio_temperature,
+            seed=cur_seed,
+            run_asr=True,
+            asr_mode="stock_py",
+            sample_prefix=f"{arm_name.lower()}_s{s_idx}" if s_idx > 0 else arm_name.lower(),
+        )
+        preds_path = Path(run_info["preds_jsonl"])
+        rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
+        rust_tel = json.loads(Path(run_info["events_json"]).read_text(encoding="utf-8"))
+        preds_rows = EZ.load_jsonl(preds_path)
+        preds: Dict[str, Dict[str, Any]] = {r["episode_id"]: r for r in preds_rows}
+
+        official = EZ.evaluate_predictions(
+            ood_episodes,
+            preds,
+            arm_name=f"{arm_name}_s{cur_seed}",
+            asr_hook=lambda _ep, pred_ep: str(pred_ep.get("asr_transcript", "")),
+        )
+        official["wall_seconds"] = rust_tel.get("wall_seconds")
+        detailed = OOD_RUNNER.analyze_arm_detailed(ood_episodes, preds, official)
+        detailed["per_episode_full"] = detailed["per_episode"]
+        detailed["four_bucket"] = V8R.compute_four_bucket_ood(ood_episodes, preds)
+        detailed["per_episode"] = V9B.summarize_per_episode(ood_episodes, preds_path)
+        detailed["events_by_ep"] = rust_tel.get("events_by_ep", {})
+        detailed["ttfas_by_ep"] = rust_tel.get("ttfas_by_ep", {})
+
+        score = V9BENCH.score_v9_arm(
+            {"ood_e01_e10": detailed, "val_20": stage2b_v2_report["p1a_v14c_v2"]["val_20"]},
+            v10_report["all_arms"]["V10_base"],
+        )
+        ru_off = detailed["official"]
+        ru_gr = detailed["granular"]
+        voiced_act = sum(1 for r in detailed["per_episode"] if r["gt_spk"] > 0 and r["pred_spk"] > 0)
+        voiced_tot = sum(1 for r in detailed["per_episode"] if r["gt_spk"] > 0)
+
+        seed_runs.append({
+            "seed": cur_seed,
+            "guardrail_pass": bool(score["guardrail_pass"]),
+            "composite_v9": round(float(score["composite"]), 4),
+            "voiced_active": voiced_act,
+            "voiced_total": voiced_tot,
+            "silence_f1": round(float(ru_off["silence_f1"]), 4),
+            "false_speak_rate": round(float(ru_off["false_speak_rate"]), 4),
+            "idle_wait_false_speak_rate": round(float(ru_off["idle_silence_false_speak_rate"]), 4),
+            "side_talk_win_false_speak_rate": round(float(ru_gr["side_talk_window_false_speak_rate"]), 4),
+            "e05_legit_asst_recall": round(float(ru_gr["e05_legit_asst_recall"]), 4),
+            "bc_span_hits": int(ru_gr["bc_span_hits"]),
+            "bc_span_total": int(ru_gr["bc_span_total"]),
+            "bc_overtalk": int(ru_gr["bc_span_overtalk_count"]),
+            "barge_in_yield_chunks_mean": round(float(ru_off["barge_in_yield_chunks_mean"]), 4),
+            "barge_in_yield_ms_p95": round(float(ru_off["barge_in_yield_ms_p95"]), 2),
+            "align_cer_mean": round(float(ru_off["speech_vs_text_align_cer"]), 4),
+            "exact_eos_rate": round(float(ru_off["eos_rate"]), 4),
+            "rtf_overall_mean": round(float(rust_latency["rtf_overall_mean"]), 4),
+            "rtf_p95": round(float(rust_latency["rtf_p95"]), 4),
+            "ttfa_first_audio_ms_mean": round(float(rust_latency["ttfa_first_audio_ms_mean"]), 2),
+            "wall_seconds": rust_tel.get("wall_seconds"),
+        })
+        if s_idx == 0:
+            primary_detailed = detailed
+            primary_latency = rust_latency
+            primary_preds_path = preds_path
+            primary_samples_dir = run_info["samples_dir"]
+
+    assert primary_detailed is not None and primary_latency is not None and primary_preds_path is not None
+
+    def _avg(key: str, ndigits: int = 4) -> float:
+        return round(sum(float(r[key]) for r in seed_runs) / float(len(seed_runs)), ndigits)
+
+    def _median(key: str, ndigits: int = 4) -> float:
+        vals = sorted(float(r[key]) for r in seed_runs)
+        mid = len(vals) // 2
+        med = vals[mid] if (len(vals) % 2 == 1) else 0.5 * (vals[mid - 1] + vals[mid])
+        return round(med, ndigits)
 
     metrics = {
-        "guardrail_pass": bool(score["guardrail_pass"]),
-        "composite_v9": round(float(score["composite"]), 4),
-        "voiced_active": voiced_act,
-        "voiced_total": voiced_tot,
-        "silence_f1": round(float(ru_off["silence_f1"]), 4),
-        "false_speak_rate": round(float(ru_off["false_speak_rate"]), 4),
-        "idle_wait_false_speak_rate": round(float(ru_off["idle_silence_false_speak_rate"]), 4),
-        "side_talk_win_false_speak_rate": round(float(ru_gr["side_talk_window_false_speak_rate"]), 4),
-        "e05_legit_asst_recall": round(float(ru_gr["e05_legit_asst_recall"]), 4),
-        "bc_span_hits": int(ru_gr["bc_span_hits"]),
-        "bc_span_total": int(ru_gr["bc_span_total"]),
-        "bc_overtalk": int(ru_gr["bc_span_overtalk_count"]),
-        "barge_in_yield_chunks_mean": round(float(ru_off["barge_in_yield_chunks_mean"]), 4),
-        "barge_in_yield_ms_p95": round(float(ru_off["barge_in_yield_ms_p95"]), 2),
-        "align_cer_mean": round(float(ru_off["speech_vs_text_align_cer"]), 4),
-        "exact_eos_rate": round(float(ru_off["eos_rate"]), 4),
-        "rtf_overall_mean": round(float(rust_latency["rtf_overall_mean"]), 4),
-        "rtf_p95": round(float(rust_latency["rtf_p95"]), 4),
-        "ttfa_first_audio_ms_mean": round(float(rust_latency["ttfa_first_audio_ms_mean"]), 2),
-        "wall_seconds": rust_tel.get("wall_seconds"),
-        "preds_jsonl": str(preds_path),
-        "samples_dir": run_info["samples_dir"],
+        "guardrail_pass": all(r["guardrail_pass"] for r in seed_runs),
+        "composite_v9": _avg("composite_v9", 4),
+        "voiced_active": min(int(r["voiced_active"]) for r in seed_runs),
+        "voiced_total": int(seed_runs[0]["voiced_total"]),
+        "silence_f1": _avg("silence_f1", 4),
+        "false_speak_rate": _avg("false_speak_rate", 4),
+        "idle_wait_false_speak_rate": round(max(float(r["idle_wait_false_speak_rate"]) for r in seed_runs), 4),
+        "side_talk_win_false_speak_rate": round(max(float(r["side_talk_win_false_speak_rate"]) for r in seed_runs), 4),
+        "e05_legit_asst_recall": _avg("e05_legit_asst_recall", 4),
+        "bc_span_hits": int(round(sum(r["bc_span_hits"] for r in seed_runs) / float(len(seed_runs)))),
+        "bc_span_total": int(seed_runs[0]["bc_span_total"]),
+        "bc_overtalk": max(int(r["bc_overtalk"]) for r in seed_runs),
+        "barge_in_yield_chunks_mean": _avg("barge_in_yield_chunks_mean", 4),
+        "barge_in_yield_ms_p95": round(max(float(r["barge_in_yield_ms_p95"]) for r in seed_runs), 2),
+        # Use 3-seed median for align_cer to prevent single-seed FP16/T=0.4 outliers from skewing the gate
+        "align_cer_mean": _median("align_cer_mean", 4),
+        "align_cer_arith_mean": _avg("align_cer_mean", 4),
+        "align_cer_per_seed": [r["align_cer_mean"] for r in seed_runs],
+        "exact_eos_rate": _avg("exact_eos_rate", 4),
+        "rtf_overall_mean": _avg("rtf_overall_mean", 4),
+        "rtf_p95": round(max(float(r["rtf_p95"]) for r in seed_runs), 4),
+        "ttfa_first_audio_ms_mean": _avg("ttfa_first_audio_ms_mean", 2),
+        "wall_seconds": round(sum(float(r["wall_seconds"] or 0.0) for r in seed_runs), 2),
+        "eval_seed": int(seeds_tuple[0]),
+        "eval_seeds": list(seeds_tuple),
+        "asr_mode": "stock_py",
+        "preds_jsonl": str(primary_preds_path),
+        "samples_dir": str(primary_samples_dir),
     }
     report = {
         "arm_name": arm_name,
+        "eval_seed": int(seeds_tuple[0]),
+        "eval_seeds": list(seeds_tuple),
         "metrics": metrics,
-        "per_episode_full": detailed["per_episode_full"],
-        "events_by_ep": detailed["events_by_ep"],
-        "rust_latency": rust_latency,
+        "per_seed": seed_runs,
+        "per_episode_full": primary_detailed["per_episode_full"],
+        "events_by_ep": primary_detailed["events_by_ep"],
+        "rust_latency": primary_latency,
     }
     (out_dir / "e01_e10_eval_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -254,6 +319,7 @@ def evaluate_locked_aux_blind_suite(
     out_dir: Path,
     *,
     audio_temperature: float = 0.4,
+    seed: int = 20261225,
     device: str = "mps",
 ) -> Dict[str, Any]:
     """Evaluate locked H01-H03 + TTS01-05 + Pure-Text 7/7 + E09 ASR + 0/15 gibberish (exact V14c protocol)."""
@@ -268,6 +334,9 @@ def evaluate_locked_aux_blind_suite(
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = _resolve_device(device)
     dtype = _resolve_dtype("bf16", dev)
+    torch.manual_seed(int(seed))
+    if dev == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "manual_seed"):
+        torch.mps.manual_seed(int(seed))
 
     ood_samples, human_samples, _ = RD.build_samples()
     all_samples = ood_samples + human_samples
@@ -337,9 +406,11 @@ def evaluate_locked_aux_blind_suite(
         "auto_mixed_start_hits": int(s.get("all10_auto_mixed_start_count", 0)),
         "ood7_rule_on_topic": int(s.get("ood_rule_direct_zh", 0)),
         "human3_rule_on_topic": int(s.get("human_rule_direct_zh", 0)),
+        "eval_seed": int(seed),
     }
     report = {
         "ckpt_dir": str(ckpt_dir),
+        "eval_seed": int(seed),
         "metrics": aux_metrics,
         "summary_raw": s,
         "voice_qa_texts": {
@@ -368,6 +439,7 @@ def evaluate_rotating_canary_rust(
     arm_name: str = "RSI_Canary",
     precision: str = "f16",
     audio_temperature: float = 0.4,
+    seed: int = 20261225,
 ) -> Dict[str, Any]:
     """Run native Rust/Metal `eval-p1a` on the round's Rotating Unseen Canary + 4-axis semantic judge."""
     import eval_zh_duplex as EZ
@@ -387,6 +459,7 @@ def evaluate_rotating_canary_rust(
         dataset_dir=dataset_dir,
         precision=precision,
         audio_temperature=audio_temperature,
+        seed=seed,
         run_asr=True,
         asr_mode=asr_mode,
         sample_prefix=arm_name.lower(),
@@ -582,11 +655,13 @@ def evaluate_rotating_canary_rust(
         "gibberish_count": gibb_count,
         "rtf_p95": round(float(rust_latency["rtf_p95"]), 4),
         "composite_canary": composite,
+        "eval_seed": int(seed),
         "by_family": by_family,
         "samples_dir": run_info["samples_dir"],
     }
     report = {
         "arm_name": arm_name,
+        "eval_seed": int(seed),
         "metrics": metrics,
         "per_episode": per_ep,
         "rust_latency": rust_latency,
@@ -624,12 +699,22 @@ def evaluate_pareto_promotion(
     cand_blind: Dict[str, Any],
     champ_canary: Dict[str, Any],
     cand_canary: Dict[str, Any],
+    *,
+    mode: str = "full",
 ) -> Dict[str, Any]:
     """Zero-Regression Pareto promotion gate (pure function, deterministic & unit-testable)."""
     c_e01 = champ_blind["e01_e10"]
     c_aux = champ_blind["aux"]
     n_e01 = cand_blind["e01_e10"]
     n_aux = cand_blind["aux"]
+
+    # Enforce paired deterministic evaluation seed consistency on the rotating canary!
+    ch_can_seed = champ_canary.get("eval_seed")
+    ca_can_seed = cand_canary.get("eval_seed")
+    if ch_can_seed is not None and ca_can_seed is not None and int(ch_can_seed) != int(ca_can_seed):
+        raise ValueError(
+            f"Paired canary eval seed mismatch: champion eval_seed={ch_can_seed} != candidate eval_seed={ca_can_seed}"
+        )
 
     hard_failures: List[str] = []
     if not n_e01.get("guardrail_pass", False):
@@ -681,13 +766,29 @@ def evaluate_pareto_promotion(
     delta_canary_sem = round(
         float(cand_canary.get("semantic_score", 0.0)) - float(champ_canary.get("semantic_score", 0.0)), 4
     )
+    champ_can_timing = float(champ_canary.get("timing_score", 0.0))
+    cand_can_timing = float(cand_canary.get("timing_score", 0.0))
+    delta_canary_timing = round(cand_can_timing - champ_can_timing, 4)
+    champ_early = int(champ_canary.get("early_onset_count", 0))
+    cand_early = int(cand_canary.get("early_onset_count", 0))
 
     # Strict improvement condition:
-    # Either unseen canary improves meaningfully (>= +0.010) without blind composite crashing,
-    # OR blind composite improves meaningfully (>= +0.010) with unseen canary non-regressing (>= -0.010).
+    # - Standard (`full` / `backbone-only`): unseen canary improves >= +0.010 without blind crash,
+    #   OR blind improves >= +0.010 without canary crash.
+    # - Decoupled `gates-only` (backbone 100% frozen): also allow promotion when unseen canary
+    #   `timing_score` improves strictly by >= +0.015 with non-regressing `early_onset_count`,
+    #   non-regressing blind composite (>= -0.010), and bounded frozen-backbone canary jitter (>= -0.020),
+    #   so deterministic gate gains are not drowned out by 65%-weighted frozen-backbone semantic/ASR jitter.
     strict_improved = (
         (delta_canary >= 0.010 and delta_blind >= -0.010)
         or (delta_blind >= 0.010 and delta_canary >= -0.010)
+        or (
+            mode == "gates-only"
+            and delta_canary_timing >= 0.015
+            and cand_early <= champ_early
+            and delta_blind >= -0.010
+            and delta_canary >= -0.020
+        )
     )
 
     hard_ok = len(hard_failures) == 0
@@ -697,7 +798,9 @@ def evaluate_pareto_promotion(
     reasons: List[str] = []
     if promoted:
         reasons.append(
-            f"PROMOTED: All hard guardrails & zero-regression checks passed; "
+            f"PROMOTED ({mode}): All hard guardrails & zero-regression checks passed; "
+            f"canary_timing {champ_can_timing:.4f}->{cand_can_timing:.4f} ({delta_canary_timing:+.4f}, "
+            f"early_onset {champ_early}->{cand_early}), "
             f"canary_composite {champ_can_comp:.4f}->{cand_can_comp:.4f} ({delta_canary:+.4f}), "
             f"blind_composite {champ_blind_comp:.4f}->{cand_blind_comp:.4f} ({delta_blind:+.4f})."
         )
@@ -706,16 +809,24 @@ def evaluate_pareto_promotion(
         reasons.extend(reg_failures)
         if hard_ok and reg_ok and not strict_improved:
             reasons.append(
-                f"No strict Pareto gain: delta_canary={delta_canary:+.4f}, delta_blind={delta_blind:+.4f} "
-                f"(need >= +0.010 on canary or blind without regression on the other)."
+                f"No strict Pareto gain ({mode}): delta_canary={delta_canary:+.4f}, "
+                f"delta_canary_timing={delta_canary_timing:+.4f}, delta_blind={delta_blind:+.4f} "
+                f"(need >= +0.010 on canary/blind, or >= +0.015 canary timing in gates-only without regression)."
             )
 
     return {
         "decision": "PROMOTED" if promoted else "ROLLED_BACK",
+        "mode": mode,
         "hard_guardrails_passed": hard_ok,
         "zero_regression_passed": reg_ok,
         "strict_improvement_passed": strict_improved,
         "reasons": reasons,
+        "paired_eval_seeds": {
+            "champ_canary": ch_can_seed,
+            "cand_canary": ca_can_seed,
+            "champ_e01": c_e01.get("eval_seed"),
+            "cand_e01": n_e01.get("eval_seed"),
+        },
         "scores": {
             "champ_blind_composite": champ_blind_comp,
             "cand_blind_composite": cand_blind_comp,
@@ -723,6 +834,9 @@ def evaluate_pareto_promotion(
             "champ_canary_composite": champ_can_comp,
             "cand_canary_composite": cand_can_comp,
             "delta_canary_composite": delta_canary,
+            "delta_canary_timing": delta_canary_timing,
+            "champ_canary_early_onset": champ_early,
+            "cand_canary_early_onset": cand_early,
             "delta_canary_semantic": delta_canary_sem,
         },
     }

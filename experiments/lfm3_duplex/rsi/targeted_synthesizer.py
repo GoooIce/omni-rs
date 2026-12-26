@@ -615,8 +615,8 @@ def synthesize_timing_hard_cases(
                 user_transcripts.append({"span_id": f"{ep_id}_c{idx_c+1}", "kind": "user_speech", "start_chunk": cur, "end_chunk": cur + clen, "text": cl})
                 pieces.append(cp)
                 cur += clen
-                g = 3 if idx_c == 0 else 2
-                # Exact 2-chunk backchannel target at breath pause
+                g = 2 if ((idx + idx_c) % 2 == 1) else 3
+                # Exact 2-chunk backchannel target across both 2-chunk (320 ms) and 3-chunk (480 ms) mid-narrative pauses
                 bc_chunks.extend([cur, cur + 1])
                 pieces.append(np.zeros(g * IN_CHUNK_SAMPLES, dtype=np.float32))
                 cur += g
