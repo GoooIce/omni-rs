@@ -1,29 +1,20 @@
+# Working Notes
+
+Current checkpoint: `artifacts/task-checkpoint.json`.
+
+## 2026-12-27 LFM3-Duplex V19 M3 LiveMic & repo hygiene
+
+- Active full-duplex runtime lives in `crates/lfm3-duplex` (`eval-p1a` offline evaluation + `serve-p1a` live WebSocket server with `LiveP1aSession`, `clause_audio`, `live_mic`, and `p1a_ui.html`); see `docs/lfm3-duplex.md` and `docs/adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md`.
+- Promoted champion state is tracked locally in gitignored `artifacts/lfm3_duplex/rsi_engine/champion.json` (`V19_M3_ClauseAudio_LiveMic_Promoted`).
+
 ## 2026-12-09 architecture subtraction & deepening (C1–C7, ADR-0013)
 
-Executed Candidates C1–C7 on branch `refactor/arch-c1-c7` (net -171K lines across 6 commits `cd73194..3a0c3ec`, recorded in `docs/adr/0013-architecture-subtraction-and-deep-seams.md`): slimmed `crates/omni-rsi` (-42K frozen lines, removed `build.rs` SHA-256 lock and production `burn/autodiff`), retired `crates/resin-metal` + `vendor/resin-core` (retiring ADR-0004), removed stale spikes (`mtl4`, `int8-gemm`, `tts-gemv`), retired WASM/Web & legacy `coreml`, retired `crates/burn-ane` + all 5 Burn `vendor/` crates (reopening ADR-0012 §3 / ADR-0007 §1 onto stock `burn =0.22.1`), unified `omni-kernel` Metal device / `apple10` / `PrecompiledSource` MSL seam and eliminated `vendor/cubecl-cpp` (M5 `dit_1024` attention 1.26–1.49× faster, `int8_tile64` up to 23% faster with CPU f64 oracle parity), added zero-dep `omni-hub` CLI replacing 7 Python download scripts and wired `omni-api` readiness, and unified `prototypes/makepad` config/readiness onto `omni-hub` with narrowed `models_state` and Edition 2024. Workspace shrunk from 16 → 11 members and `vendor/` from 10 → 3 minimal CubeCL patches. Product design findings F1–F10 are tracked in GitHub issue #101 (`needs-triage`).
+Executed Candidates C1–C7 (`docs/adr/0013-architecture-subtraction-and-deep-seams.md`): slimmed `crates/omni-rsi`, retired `crates/resin-metal` / `crates/burn-ane` / WASM / legacy CoreML, unified Metal / `apple10` / `PrecompiledSource` MSL behind `crates/omni-kernel`, added zero-dep `omni-hub`, and unified `prototypes/makepad` config and readiness onto `omni-hub`. Workspace settled on stock `burn =0.22.1` with 3 minimal CubeCL patches under `vendor/` (currently 12 workspace members including `crates/lfm3-duplex`). Product design findings F1–F10 are tracked in GitHub issue #101.
 
-Current checkpoint: `artifacts/task-checkpoint.json`.
+## 2026-11-26 unified workspace & disk footprint (ADR-0006)
 
-# TTS long-form: segmentation, aligned limits and two-step playback
+Unified detached manifests into the root Cargo workspace (`resolver = "3"`, `docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md`), standardized `split-debuginfo = "off"` / `package."*".debug = 0` / uniform `opt-level`, added retention-guarded `--pin-baseline` and `--prune` to `scripts/storage_report.py`, and declared Python reference dependencies in root `pyproject.toml`.
 
-Scope (approved 2026-11-24, settled 2026-11-25): lift the hard caps that stop long speech text by splitting a speech script into speech texts, align the per-synthesis limits with upstream `breezeblue-ai/breeze-tts` (at most 1500 frames, prompt plus generated frames within 2048 positions), wire it into the Makepad UI, the CLI and the HTTP API, and commit everything. A validation ticket for single-generation long audio is GitHub issue #91.
+## 2026-11-25 TTS long-form & HTTP speech contract
 
-State: branch `tts-long-form` holds the work as commits on top of `main` (`1373a67`): five for the baseline that was already in the working tree; `b43ea25` splitter, script state machine, `frame_ceiling` and the CLI; `5d42cc1` the HTTP API and the Makepad engine; `c1151c1` documentation; then `b4d3cc0` refreshed RSI identity pin, `57442d9` the term Voice anchor, `6d740a6` the API clamp, `92b8cd8` two-step playback, and the evidence commit that carries this note. `main` is untouched and nothing is pushed.
-
-Behavior: a script is split at sentence punctuation into speech texts of at most 128 text tokens (24 for the first). Each speech text is one speech synthesis with the upstream ceiling. When the speaker gives no reference recording, the opening audio is recorded as the voice anchor once it reaches three seconds and every later speech text clones it. In Makepad a script of several speech texts plays in two steps: the opening as it arrives, then the rest on its own output stream once the adaptive policy has banked its lead; the ring is sized to the script's estimated duration, capped at 256 MiB. The HTTP API clamps `max_frames` into `1..=1500` as upstream does.
-
-Validation is in `VALIDATION.md`, section 2026-11-24, with raw files under `artifacts/tts-long-form/`. `./scripts/check metal` passes on `92b8cd8` (52 steps). `./scripts/check quick` passes at every commit through the hook. The native TTS harness passes all 24 TTS checks on the muted real device, including a 71.04-second script of three speech texts with no underrun on either stream. Its report stays `complete: false` because its last step wants an exact ASR transcript and the app drops the final period; the app built from `8b12275`, before this work, drops it too. Fixed on 2026-11-25: with the language on auto the decoder committed a premature `language None` prefix (see `docs/native-pipeline-optimization.md`, "自动语言下丢句号"); after rebuilding the app, `validate-tts.py --device-output-muted --playback-only` reports `complete: true` (`artifacts/asr-period/app-tts`), and `--long-stream` was not rerun. The cost is a later first word in auto mode (1.76 s to 5.92 s on the official sample).
-
-Open findings, none introduced by the seams: pauses of one to three seconds occur in about half of the sampled voices regardless of segmentation; one speech text of the 18 in the eleven-minute run drifted to a brighter voice for about six seconds and the local ASR then answered in English; the Makepad reader speaks with a fixed seed, so the voice that seed samples for the opening sets the pace of the whole script; the wait estimate shown while the rest is banked runs long. Nothing has been listened to by a person, and playback on a real device has only been exercised up to 71.04 seconds.
-
-Current checkpoint: `artifacts/task-checkpoint.json` (objective, accepted decisions, changed paths, next command). The previous summary, for the native-only task, is kept at `artifacts/native-only-20261112-notes.md`.
-
-## 2026-11-26 architecture deepening: unified workspace & disk footprint
-
-Implemented Candidates 1–5 from [architecture-review-20261126-0025.html](/var/folders/8r/723q1ddd4wg8445l7sltfj4c0000gn/T/architecture-review-20261126-0025.html) (recorded in `docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md`): unified 16 detached manifests into one root Cargo workspace (`resolver = "3"`), enforced `split-debuginfo = "off"` + `package."*".debug = 0` + uniform `opt-level`, stopped cross-worktree target symlinking, added retention-guarded `--pin-baseline` and `--prune` to `scripts/storage_report.py`, consolidated 118 integration tests into 10 harnesses, moved `web/api.html` into `crates/omni-api/assets/api.html`, retired dead Web/WASM files, and added declarative `pyproject.toml` `uv` dependency groups. Post-`./scripts/check metal` (52/52 passed) footprint dropped from 521 GiB (`target/` 414 GiB, 494,645 `.rcgu.o`) to 110 GiB (`target/` 11 GiB, 0 `.rcgu.o`).
-
-Current checkpoint: `artifacts/task-checkpoint.json`.
-
-## 2026-11-25 architecture discussion
-
-The agreed HTTP speech contract publishes every sample handed off before cancellation once at least one exists. Cancellation before the first sample returns `cancelled` with a null result. A queued speech script waits for an available synthesis slot before tokenization and reference-encoder loading. Makepad should advance the displayed speech text only when synthesis continues and check Stop after the opening stream drains before opening the rest. The current implementation still exhibits the behaviors captured by the probes. The HTML report, probe outputs and acceptance cases are linked from `artifacts/task-checkpoint.json`.
+Long-form Breeze-TTS-2 splits scripts into <=128-token speech texts with a 3-second opening Voice anchor and two-step playback in Makepad (validation in `VALIDATION.md`, GitHub issue #91). HTTP speech publishes every sample handed off before cancellation and returns `cancelled` with null result when stopped before the first sample.

@@ -4,7 +4,7 @@
   <img src="assets/readme/hero.svg" width="100%" alt="omni-rs：纯 Rust / Burn 0.22.1 实现的多模态本地推理套件，覆盖全能对话、语音转写、翻译、语音合成、文生图与音乐生成，推理全程在本机 GPU 上">
 </p>
 
-在一台 Mac 的 GPU 上跑完多模态全能对话、语音转写、翻译、语音合成、文生图/编辑和音乐生成。整个仓库是统一的根 Cargo workspace（11 个成员、Rust 1.95+ / Edition 2024，见 [ADR-0006](docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)），核心 crate 是 `omni-r2t2`，推理使用纯 Rust / [Burn 0.22.1](https://github.com/tracel-ai/burn/tree/v0.22.1)，不调用 Python、PyTorch、llama.cpp 或远程服务。
+在一台 Mac 的 GPU 上跑完多模态全能对话、语音转写、翻译、语音合成、文生图/编辑和音乐生成。整个仓库是统一的根 Cargo workspace（12 个成员、Rust 1.95+ / Edition 2024，见 [ADR-0006](docs/adr/0006-unified-cargo-workspace-and-artifact-lifecycle.md)），核心 crate 是 `omni-r2t2`，推理使用纯 Rust / [Burn 0.22.1](https://github.com/tracel-ai/burn/tree/v0.22.1)，不调用 Python、PyTorch、llama.cpp 或远程服务。
 
 架构上按 [ADR-0007](docs/adr/0007-platform-backend-and-provider-boundaries.md)、[ADR-0013](docs/adr/0013-architecture-subtraction-and-deep-seams.md) 与 [ADR-0014](docs/adr/0014-product-surface-subtraction-and-capability-boundaries.md) 分离通用计算后端（`wgpu` / `cpu`）与 Apple 加速层（`metal`，经 `crates/omni-kernel` 统一封装 Metal 设备工厂、Neural Accelerator TensorOps 与预编译 MSL）；默认运行与本机验收平台为 Apple Silicon macOS（融合 Metal FP16），实验性 ANE 与浏览器 WASM/WebGPU 已退役。
 
@@ -12,7 +12,7 @@
 
 ## 入口与分层
 
-工作区全部 11 个可执行二进制保留在位，按使用场景分为三层（见 [ADR-0014](docs/adr/0014-product-surface-subtraction-and-capability-boundaries.md) §5）：
+工作区全部 12 个可执行二进制保留在位，按使用场景分为三层（见 [ADR-0014](docs/adr/0014-product-surface-subtraction-and-capability-boundaries.md) §5）：
 
 ### 产品主入口（3 个）
 
@@ -36,7 +36,8 @@
 
 </details>
 
-**科研与评测工具（2 个，不进入桌面 GUI）**：
+**科研与评测工具（3 个，不进入桌面 GUI）**：
+- `lfm3-duplex`（`crates/lfm3-duplex`）：160 ms 全双工中文实时对话服务（`serve-p1a`）、离线闭环评测（`eval-p1a`）与双门控运行时，见 [全双工模块总览](docs/lfm3-duplex.md)、[ADR-0017](docs/adr/0017-lfm3-duplex-time-sliced-architecture.md) 与 [ADR-0020](docs/adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md)。
 - `omni-rsi`（`crates/omni-rsi`）：`LoopLFM3` 纯 Rust 双验证外循环、Agent 轨迹捕获网关与三通道无梯度闭式编译引擎（`dual-capture` / `dual-propose` / `dual-run` / `dual-export`），见 [模块主页](crates/omni-rsi/README.md)、[ADR-0011](docs/adr/0011-pure-rust-dual-loop-and-rekey-lfm3-v1.md)、[ADR-0016](docs/adr/0016-pure-rust-agentic-proposer-gateway-and-view-edit.md) 与 [数字听答实验](docs/number-audio-rsi.md)。
 - `alimeeting-screen`（`crates/omni-rsi`）：AliMeeting 训练 TextGrid 数字候选离线筛查工具，见 [筛查说明](docs/alimeeting-number-screening.md)。
 

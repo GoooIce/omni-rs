@@ -7,7 +7,8 @@
 - Before writing or debugging a `#[cube]` kernel, read [docs/cube-dsl-pitfalls.md](docs/cube-dsl-pitfalls.md) (macro breaks, dtype defaults, weight layouts, GPU readback landmines). Performance A/B protocol and per-kernel profiling knobs: [docs/agent-workflow.md](docs/agent-workflow.md).
 - LoopLFM3 recurrent adapter (`loop-lfm3-v1` contract, LFM3-Omni non-reasoning/WAV/fixture caveats): [docs/adr/0008-looplfm3-recurrent-adapter.md](docs/adr/0008-looplfm3-recurrent-adapter.md), Rust runtime in [crates/lfm3-omni](crates/lfm3-omni), offline PyTorch/JEPA-OPF training in [experiments/looplfm3/README.md](experiments/looplfm3/README.md).
 - Full-duplex Chinese corpus annotation workbench & `lfm3-duplex-annotation-v1` compiler: [docs/adr/0018-lfm3-duplex-annotation-ir-and-studio.md](docs/adr/0018-lfm3-duplex-annotation-ir-and-studio.md), root project in [duplex-studio/README.md](duplex-studio/README.md) (default gitignored corpus dir `duplex-corpus/`).
-- Continue within the user's approved scope. Preserve accepted recommendations and completed checks across turns; ask only when an unresolved choice changes that scope or observable behavior.
+- Full-duplex runtime (`crates/lfm3-duplex/`, `eval-p1a` / `serve-p1a` / `LiveP1aSession` / `p1a_ui.html`), Metal 24-token prefill cap, and `crates/lfm3-omni` zero-edit boundary: [docs/lfm3-duplex.md](docs/lfm3-duplex.md) (ADRs [0017](docs/adr/0017-lfm3-duplex-time-sliced-architecture.md), [0020](docs/adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md)).
+- Full-duplex Python gates, V19 LiveMic training, RSI outer loop (`experiments/lfm3_duplex/rsi/`), and active champion (`artifacts/lfm3_duplex/rsi_engine/champion.json`): [docs/lfm3-duplex.md](docs/lfm3-duplex.md) and [experiments/lfm3_duplex/README.md](experiments/lfm3_duplex/README.md).
 
 ## Agent skills
 
@@ -25,9 +26,7 @@ Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents
 
 ## Local validation
 
-Routine validation uses the local Apple Silicon GPU. Metal, the Makepad desktop app, and microphone capture need a logged-in Apple Silicon Mac. Model weights are not part of environment setup.
+Check profiles (`quick` / `metal` / `native` / `cpu`), Apple Silicon requirements, and commit-hook setup live in [docs/agent-workflow.md](docs/agent-workflow.md).
 
-- Install or verify the forwarding commit hook with `./scripts/install-hooks.py` or `./scripts/install-hooks.py --check`.
-- Device-free checks: `./scripts/check quick`. GPU acceptance: `./scripts/check metal`; desktop changes also need the affected native harness. Remote CI is disabled. `cpu` is an optional local diagnostic.
-- Metal smoke test without weights: `./scripts/cargo run --locked --release -- --backend metal --precision f32 doctor`. It must print `Backend OK` for an FP32 matmul. `metal` and `native` profiles refuse to run off Apple Silicon.
-- The HTTP API listens on `127.0.0.1:8848`: `./scripts/cargo run --manifest-path crates/omni-api/Cargo.toml -- --port 8848`. `/health` and `/v1/models` do not load weights; inference requests need the directories in `README.md`.
+- Weight-free Metal smoke check: `./scripts/cargo run --locked --release -- --backend metal --precision f32 doctor` (must print `Backend OK`).
+- Local HTTP API (`127.0.0.1:8848`): `./scripts/cargo run --manifest-path crates/omni-api/Cargo.toml -- --port 8848` (`/health` and `/v1/models` require no weights).

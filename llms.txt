@@ -2,16 +2,16 @@
 
 > 供 agent 与脚本调用本机推理服务及检查点工具的约定。HTTP 基址为 `http://127.0.0.1:8848`。架构与产品边界见 `docs/adr/0013-architecture-subtraction-and-deep-seams.md` 与 `docs/adr/0014-product-surface-subtraction-and-capability-boundaries.md`。
 
-## 三层二进制门面（11 个工作区可执行文件）
+## 三层二进制门面（12 个工作区可执行文件）
 
-统一根 Cargo workspace（Burn `=0.22.1`，Rust 1.95+ / Edition 2024，11 个成员共享根目录 `target/` 与 `Cargo.lock`）：
+统一根 Cargo workspace（Burn `=0.22.1`，Rust 1.95+ / Edition 2024，12 个成员共享根目录 `target/` 与 `Cargo.lock`）：
 
 1. **产品主入口（3 个）**：
    - `r2t2-makepad`（`prototypes/makepad`）：唯一本地图形桌面工作台（全能对话 / 语音 / 图像三工作区；音乐链已退回 `omni-api` + `music` CLI）。
    - `omni-api`（`crates/omni-api`）：无头本地 HTTP 推理服务（默认 `127.0.0.1:8848`）；`GET /` 为只读状态诊断与接口速查页（`crates/omni-api/assets/api.html`），不再维护平行交互表单。
    - `omni-hub`（`crates/omni-hub`）：检查点目录、就绪诊断、路由检查与断点下载 CLI。
 2. **单模型开发者 CLI（6 个）**：`r2t2`（根目录）、`breeze-tts`（`crates/breeze-tts`）、`hy-mt`（`crates/hy-mt`）、`lfm3-omni`（`crates/lfm3-omni`）、`qwen-image`（`crates/qwen-image`）、`music`（`crates/omni-music`）。
-3. **科研与评测工具（2 个，归入 `docs/`）**：`omni-rsi`（`crates/omni-rsi`，LoopLFM3 双验证外循环与无梯度 BaseRSI，不接入桌面 GUI）、`alimeeting-screen`（`crates/omni-rsi`，AliMeeting 训练 TextGrid 数字候选筛查）。
+3. **科研与评测工具（3 个，归入 `docs/`）**：`lfm3-duplex`（`crates/lfm3-duplex`，160 ms 全双工实时服务 `serve-p1a` 与离线评测 `eval-p1a`，见 `docs/lfm3-duplex.md`）、`omni-rsi`（`crates/omni-rsi`，LoopLFM3 双验证外循环与无梯度 BaseRSI，不接入桌面 GUI）、`alimeeting-screen`（`crates/omni-rsi`，AliMeeting 训练 TextGrid 数字候选筛查）。
 
 ## `omni-hub` 检查点下载与诊断 CLI
 
