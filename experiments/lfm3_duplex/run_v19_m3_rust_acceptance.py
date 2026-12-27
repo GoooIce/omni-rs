@@ -7,14 +7,10 @@ Live `serve-p1a --speak-mode clause-audio` Real Mid-Utterance Barge-In E2E Smoke
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import socket
-import struct
 import subprocess
 import sys
 import time
@@ -47,6 +43,7 @@ from duplex_studio.audio import read_wav_channels_f32
 from eval_stage1b_interleaved import MODEL_DIR, render_stereo_m4a_48k
 from eval_v16_arma import ffprobe_m4a
 from magpie_client import MagpieChatClient
+from p1a_ws_client import P1aWsClient, ServeP1aServer
 from promotion_gate import (
     PAIRED_LOCKED_EVAL_SEEDS,
     derive_canary_eval_seeds,
@@ -73,94 +70,6 @@ ENGLISH_PRESET_VOICES = (
 )
 
 
-# --- Minimal RFC 6455 WebSocket client (zero third-party deps) ---
-class SimpleWsClient:
-    def __init__(self, host: str, port: int, path: str = "/ws", timeout: float = 30.0) -> None:
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(req.encode("ascii"))
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("WS handshake closed")
-            buf += chunk
-        hdr, rest = buf.split(b"\r\n\r\n", 1)
-        if b"101 Switching Protocols" not in hdr:
-            raise RuntimeError(f"WS handshake failed: {hdr!r}")
-        self._buf = bytearray(rest)
-
-    def _read_exact(self, n: int) -> bytes:
-        while len(self._buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self._buf)))
-            if not chunk:
-                raise EOFError("WS connection closed")
-            self._buf.extend(chunk)
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
-
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
-        mask = os.urandom(4)
-        hdr = bytearray([0x80 | opcode])
-        ln = len(payload)
-        if ln < 126:
-            hdr.append(0x80 | ln)
-        elif ln < 65536:
-            hdr.append(0x80 | 126)
-            hdr.extend(struct.pack("!H", ln))
-        else:
-            hdr.append(0x80 | 127)
-            hdr.extend(struct.pack("!Q", ln))
-        hdr.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(hdr) + masked)
-
-    def send_text(self, text: str) -> None:
-        self._send_frame(0x1, text.encode("utf-8"))
-
-    def send_binary(self, data: bytes) -> None:
-        self._send_frame(0x2, data)
-
-    def recv(self) -> Tuple[int, bytes]:
-        while True:
-            b1, b2 = self._read_exact(2)
-            op = b1 & 0x0F
-            masked = (b2 & 0x80) != 0
-            ln = b2 & 0x7F
-            if ln == 126:
-                ln = struct.unpack("!H", self._read_exact(2))[0]
-            elif ln == 127:
-                ln = struct.unpack("!Q", self._read_exact(8))[0]
-            mask = self._read_exact(4) if masked else None
-            payload = self._read_exact(ln)
-            if mask:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if op == 0x9:  # ping -> pong
-                self._send_frame(0xA, payload)
-                continue
-            return op, payload
-
-    def close(self) -> None:
-        try:
-            self._send_frame(0x8, b"")
-        except Exception:
-            pass
-        try:
-            self.sock.close()
-        except Exception:
-            pass
-
-
 def run_serve_p1a_real_barge_in_smoke(
     model_dir: Path,
     gates_path: Path,
@@ -172,40 +81,24 @@ def run_serve_p1a_real_barge_in_smoke(
       (4) LIVE real mid-utterance barge-in (inject user speech AFTER >=4 SPEAKING chunks -> verify YIELD_BARGE_IN & flush_playback>=1),
       and cleanly terminate server with 0 orphan processes.
     """
-    cmd = [
-        str(RELEASE_BINARY), "serve-p1a",
-        "--model", str(model_dir),
-        "--gates", str(gates_path),
-        "--host", "127.0.0.1",
-        "--port", str(port),
-        "--backend", "metal",
-        "--precision", "f16",
-        "--audio-temperature", "0.4",
-        "--audio-rep-penalty", "1.2",
-        "--audio-rep-window", "64",
-        "--text-rep-penalty", "1.1",
-        "--speak-mode", "clause-audio",
-        "--first-clause-max-chars", "16",
-        "--clause-max-chars", "24",
-        "--seed", "20261225",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    ready_ok = False
-    boot_logs: List[str] = []
-    try:
-        t0 = time.perf_counter()
-        while time.perf_counter() - t0 < 120.0:
-            line = proc.stdout.readline() if proc.stdout else ""
-            if line:
-                boot_logs.append(line.rstrip())
-                if "READY http://" in line:
-                    ready_ok = True
-                    break
-            elif proc.poll() is not None:
-                break
-        if not ready_ok:
-            raise RuntimeError("serve-p1a failed to reach READY:\n" + "\n".join(boot_logs[-30:]))
-
+    with ServeP1aServer(
+        model_dir,
+        gates_path,
+        binary=RELEASE_BINARY,
+        host="127.0.0.1",
+        port=port,
+        backend="metal",
+        precision="f16",
+        audio_temperature=0.4,
+        audio_rep_penalty=1.2,
+        audio_rep_window=64,
+        text_repetition_penalty=1.1,
+        speak_mode="clause-audio",
+        first_clause_max_chars=16,
+        clause_max_chars=24,
+        seed=20261225,
+        startup_timeout=120.0,
+    ) as srv:
         def _read_wav_chunks_i16(wav_path: Path) -> List[bytes]:
             chs, sr = read_wav_channels_f32(wav_path)
             assert sr == 16000
@@ -215,19 +108,11 @@ def run_serve_p1a_real_barge_in_smoke(
             i16 = (x * 32767.0).astype("<i2")
             return [i16[i * 2560 : (i + 1) * 2560].tobytes() for i in range(n_ch)]
 
-        def _send_chunk_and_recv(ws: SimpleWsClient, pcm_bytes: bytes) -> Tuple[Dict[str, Any], int]:
-            ws.send_binary(pcm_bytes)
-            op, data = ws.recv()
-            assert op == 0x1, f"expected text telemetry, got op={op}"
-            msg = json.loads(data.decode("utf-8"))
-            audio_samples = 0
-            if int(msg.get("audio_samples") or 0) > 0:
-                op2, pcm_out = ws.recv()
-                assert op2 == 0x2, f"expected binary audio, got op={op2}"
-                audio_samples = len(pcm_out) // 2
-            return msg, audio_samples
+        def _send_chunk_and_recv(ws: P1aWsClient, pcm_bytes: bytes) -> Tuple[Dict[str, Any], int]:
+            msg, pcm_out = ws.send_audio_chunk(pcm_bytes)
+            return msg, len(pcm_out) // 2
 
-        def _stream_wav(ws: SimpleWsClient, wav_path: Path, max_chunks: Optional[int] = None) -> Dict[str, Any]:
+        def _stream_wav(ws: P1aWsClient, wav_path: Path, max_chunks: Optional[int] = None) -> Dict[str, Any]:
             chunks = _read_wav_chunks_i16(wav_path)
             if max_chunks:
                 chunks = chunks[:max_chunks]
@@ -259,11 +144,8 @@ def run_serve_p1a_real_barge_in_smoke(
                 "ttfa_ms": ttfas,
             }
 
-        ws = SimpleWsClient("127.0.0.1", port, "/ws")
-        try:
-            op0, r0 = ws.recv()
-            assert op0 == 0x1
-            ready_json = json.loads(r0.decode("utf-8"))
+        ws, ready_json = srv.connect_ws(timeout=30.0)
+        with ws:
             assert ready_json.get("type") == "ready"
             assert ready_json.get("speak_mode") == "clause-audio", f"unexpected speak_mode: {ready_json}"
 
@@ -273,18 +155,14 @@ def run_serve_p1a_real_barge_in_smoke(
             res_e09 = _stream_wav(ws, OOD_EVAL_DIR / e_eps[e09_id]["audio_in_wav"])
 
             # Reset
-            ws.send_text(json.dumps({"type": "reset", "seed": 20261225}))
-            op_r, d_r = ws.recv()
-            assert op_r == 0x1 and json.loads(d_r.decode("utf-8")).get("type") == "reset_ok"
+            ws.reset(seed=20261225, audio_temperature=None)
 
             # Test 2: E03 side-chain backchannel + main reply
             e03_id = [k for k in e_eps if "E03" in k][0]
             res_e03 = _stream_wav(ws, OOD_EVAL_DIR / e_eps[e03_id]["audio_in_wav"])
 
             # Test 3: Reset multi-turn recovery
-            ws.send_text(json.dumps({"type": "reset", "seed": 20261225}))
-            op_r2, d_r2 = ws.recv()
-            assert op_r2 == 0x1 and json.loads(d_r2.decode("utf-8")).get("type") == "reset_ok"
+            ws.reset(seed=20261225, audio_temperature=None)
 
             # Test 4: REAL mid-utterance barge-in on Round-11 pure-CN `r511_can_06_dynamic_barge_in`
             # Dynamically trigger user Turn-2 speech RIGHT WHILE assistant is actively speaking (>= 4 chunks)!
@@ -306,7 +184,6 @@ def run_serve_p1a_real_barge_in_smoke(
             # Feed Turn 1 speech
             speaking_chunks_seen = 0
             injected_barge = False
-            barge_cursor = t2_start
             barge_inject_chunk = None
             barge_yield_chunk = None
 
@@ -387,15 +264,6 @@ def run_serve_p1a_real_barge_in_smoke(
                 "e03_ok": e03_ok,
                 "barge_in_flush_ok": bi_ok,
             }
-        finally:
-            ws.close()
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
 
 
 def eval_cs_duplex_6_m3(

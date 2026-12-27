@@ -13,20 +13,13 @@ for native Rust/Metal `lfm3-duplex eval-p1a`.
 
 from __future__ import annotations
 
-import atexit
-import base64
-import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import random
-import socket
-import struct
-import subprocess
 import sys
 import time
-import urllib.request
 import wave
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -40,6 +33,13 @@ for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
         sys.path.insert(0, _p)
 
 from magpie_client import MagpieChatClient, MagpieTtsClient, trim_silence_f32
+from p1a_ws_client import (
+    WS_GUID,
+    P1aWsClient,
+    ServeP1aServer,
+    StdlibWsClient,
+    find_free_port,
+)
 from rsi_ledger import (
     ASSISTANT_VOICE,
     RELEASE_BINARY,
@@ -49,7 +49,6 @@ from rsi_ledger import (
     normalize_text,
 )
 
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 IN_SR = 16_000
 OUT_SR = 24_000
 IN_CHUNK_SAMPLES = 2560  # 160 ms @ 16 kHz
@@ -67,32 +66,6 @@ SCENARIO_FAMILIES: Tuple[str, ...] = (
     "long_narrative_bc",
     "hard_noise_idle",
 )
-
-_ACTIVE_SERVER_PROCS: List[subprocess.Popen] = []
-
-
-def _cleanup_all_server_procs() -> None:
-    for proc in list(_ACTIVE_SERVER_PROCS):
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
-        except Exception:
-            pass
-    _ACTIVE_SERVER_PROCS.clear()
-
-
-atexit.register(_cleanup_all_server_procs)
-
-
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def write_pcm_f32_wav(path: Path, samples: np.ndarray, sample_rate: int) -> None:
@@ -165,230 +138,6 @@ def synth_transient_cough_or_rustle(duration_s: float, sr: int, rng: np.random.G
         amp = float(rng.uniform(0.03, 0.11))
         out[pos:end] += noise * env * amp
     return np.clip(out, -0.95, 0.95)
-
-
-class StdlibWsClient:
-    """Minimal stdlib-only RFC 6455 client for local `lfm3-duplex serve-p1a` `/ws`."""
-
-    def __init__(self, host: str, port: int, path: str = "/ws", timeout: float = 45.0) -> None:
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-        self.buf = bytearray()
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(req.encode("ascii"))
-        while b"\r\n\r\n" not in self.buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("EOF during WebSocket handshake")
-            self.buf.extend(chunk)
-        idx = self.buf.index(b"\r\n\r\n")
-        head = bytes(self.buf[:idx]).decode("utf-8", errors="replace")
-        del self.buf[: idx + 4]
-        if "101 Switching Protocols" not in head:
-            raise RuntimeError(f"WebSocket upgrade rejected:\n{head}")
-        expected = base64.b64encode(
-            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
-        ).decode("ascii")
-        if expected not in head:
-            raise RuntimeError("Sec-WebSocket-Accept mismatch")
-
-    def _read_exact(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self.buf)))
-            if not chunk:
-                raise EOFError("WebSocket closed")
-            self.buf.extend(chunk)
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
-
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
-        mask = os.urandom(4)
-        hdr = bytearray([0x80 | (opcode & 0x0F)])
-        ln = len(payload)
-        if ln <= 125:
-            hdr.append(0x80 | ln)
-        elif ln <= 65535:
-            hdr.append(0x80 | 126)
-            hdr.extend(struct.pack("!H", ln))
-        else:
-            hdr.append(0x80 | 127)
-            hdr.extend(struct.pack("!Q", ln))
-        hdr.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(hdr) + masked)
-
-    def send_text(self, text: str) -> None:
-        self._send_frame(0x1, text.encode("utf-8"))
-
-    def send_binary(self, data: bytes) -> None:
-        self._send_frame(0x2, data)
-
-    def recv(self) -> Tuple[str, Any]:
-        while True:
-            b0, b1 = self._read_exact(2)
-            opcode = b0 & 0x0F
-            masked = (b1 & 0x80) != 0
-            ln = b1 & 0x7F
-            if ln == 126:
-                ln = struct.unpack("!H", self._read_exact(2))[0]
-            elif ln == 127:
-                ln = struct.unpack("!Q", self._read_exact(8))[0]
-            mask = self._read_exact(4) if masked else None
-            payload = self._read_exact(ln) if ln > 0 else b""
-            if mask is not None:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if opcode == 0x1:
-                return ("text", payload.decode("utf-8"))
-            if opcode == 0x2:
-                return ("binary", payload)
-            if opcode == 0x9:
-                self._send_frame(0xA, payload)
-                continue
-            if opcode == 0x8:
-                return ("close", payload)
-
-    def reset(self, seed: int = 20261225, audio_temperature: float = 0.4) -> Dict[str, Any]:
-        self.send_text(json.dumps({"type": "reset", "seed": seed, "audio_temperature": audio_temperature}))
-        kind, payload = self.recv()
-        if kind != "text":
-            raise AssertionError(f"Expected reset_ok, got {kind}")
-        msg = json.loads(payload)
-        if msg.get("type") != "reset_ok":
-            raise AssertionError(f"WS reset failed: {msg}")
-        return msg
-
-    def close(self) -> None:
-        try:
-            self._send_frame(0x8, struct.pack("!H", 1000))
-        except OSError:
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-
-class ServeP1aServer:
-    """Context manager that launches `./target/release/lfm3-duplex serve-p1a` and guarantees clean teardown."""
-
-    def __init__(
-        self,
-        model_dir: Path,
-        gates_path: Path,
-        *,
-        binary: Path = RELEASE_BINARY,
-        precision: str = "f16",
-        audio_temperature: float = 0.4,
-        audio_rep_penalty: float = 1.2,
-        audio_rep_window: int = 64,
-        text_repetition_penalty: float = 1.1,
-        speak_mode: str = "interleaved",
-        first_clause_max_chars: int = 16,
-        clause_max_chars: int = 24,
-        seed: int = 20261225,
-    ) -> None:
-        self.model_dir = Path(model_dir)
-        self.gates_path = Path(gates_path)
-        self.binary = Path(binary)
-        self.precision = precision
-        self.audio_temperature = audio_temperature
-        self.audio_rep_penalty = float(audio_rep_penalty)
-        self.audio_rep_window = int(audio_rep_window)
-        self.text_repetition_penalty = float(text_repetition_penalty)
-        self.speak_mode = str(speak_mode)
-        self.first_clause_max_chars = int(first_clause_max_chars)
-        self.clause_max_chars = int(clause_max_chars)
-        self.seed = seed
-        self.port = find_free_port()
-        self.proc: Optional[subprocess.Popen] = None
-        self.ready_line: str = ""
-
-    def __enter__(self) -> "ServeP1aServer":
-        cmd = [
-            str(self.binary),
-            "serve-p1a",
-            "--model", str(self.model_dir),
-            "--gates", str(self.gates_path),
-            "--host", "127.0.0.1",
-            "--port", str(self.port),
-            "--precision", self.precision,
-            "--audio-temperature", str(self.audio_temperature),
-            "--audio-rep-penalty", str(self.audio_rep_penalty),
-            "--audio-rep-window", str(self.audio_rep_window),
-            "--text-rep-penalty", str(self.text_repetition_penalty),
-            "--speak-mode", self.speak_mode,
-            "--first-clause-max-chars", str(self.first_clause_max_chars),
-            "--clause-max-chars", str(self.clause_max_chars),
-            "--seed", str(self.seed),
-        ]
-        self.proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        _ACTIVE_SERVER_PROCS.append(self.proc)
-        deadline = time.monotonic() + 150.0
-        try:
-            while time.monotonic() < deadline:
-                if self.proc.poll() is not None:
-                    err = self.proc.stderr.read() if self.proc.stderr else ""
-                    raise RuntimeError(f"serve-p1a exited early ({self.proc.returncode}): {err}")
-                assert self.proc.stdout is not None
-                line = self.proc.stdout.readline()
-                if line.startswith("READY "):
-                    self.ready_line = line.strip()
-                    break
-            if not self.ready_line:
-                raise TimeoutError("Timed out waiting for READY from serve-p1a")
-            health = json.loads(
-                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health", timeout=10).read().decode("utf-8")
-            )
-            if not health.get("ok"):
-                raise RuntimeError(f"serve-p1a health check failed: {health}")
-            return self
-        except Exception:
-            self.stop()
-            raise
-
-    def connect_ws(self, timeout: float = 60.0) -> Tuple[StdlibWsClient, Dict[str, Any]]:
-        ws = StdlibWsClient("127.0.0.1", self.port, "/ws", timeout=timeout)
-        kind, payload = ws.recv()
-        if kind != "text":
-            ws.close()
-            raise RuntimeError(f"Expected ready message, got {kind}")
-        msg = json.loads(payload)
-        if msg.get("type") != "ready":
-            ws.close()
-            raise RuntimeError(f"Unexpected ready payload: {msg}")
-        return ws, msg
-
-    def stop(self) -> None:
-        if self.proc is not None:
-            try:
-                if self.proc.poll() is None:
-                    self.proc.terminate()
-                    try:
-                        self.proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        self.proc.kill()
-                        self.proc.wait(timeout=5)
-            finally:
-                if self.proc in _ACTIVE_SERVER_PROCS:
-                    _ACTIVE_SERVER_PROCS.remove(self.proc)
-                self.proc = None
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -1014,24 +763,13 @@ def _compose_episode_input_audio(
 
 
 def _stream_single_chunk(
-    ws: StdlibWsClient,
+    ws: P1aWsClient,
     chunk_f32: np.ndarray,
 ) -> Tuple[Dict[str, Any], np.ndarray]:
     if chunk_f32.size < IN_CHUNK_SAMPLES:
         chunk_f32 = np.pad(chunk_f32, (0, IN_CHUNK_SAMPLES - chunk_f32.size))
-    ws.send_binary(pcm_f32_to_i16_bytes(chunk_f32[:IN_CHUNK_SAMPLES]))
-    kind, payload = ws.recv()
-    if kind != "text":
-        raise AssertionError(f"Expected telemetry text frame, got {kind}")
-    telem = json.loads(payload)
-    if telem.get("type") != "telemetry":
-        raise AssertionError(f"Unexpected WS message: {telem}")
-
-    exp_samples = int(telem.get("audio_samples", 0))
-    if exp_samples > 0:
-        b_kind, b_data = ws.recv()
-        if b_kind != "binary":
-            raise AssertionError(f"Expected binary PCM frame, got {b_kind}")
+    telem, b_data = ws.send_audio_chunk(pcm_f32_to_i16_bytes(chunk_f32[:IN_CHUNK_SAMPLES]))
+    if b_data:
         asst_f32 = np.frombuffer(b_data, dtype="<i2").astype(np.float32) / 32768.0
     else:
         asst_f32 = np.zeros(OUT_CHUNK_SAMPLES, dtype=np.float32)

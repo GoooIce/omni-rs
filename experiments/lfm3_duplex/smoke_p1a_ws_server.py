@@ -11,28 +11,25 @@ always terminates the server cleanly on exit.
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
-import os
 from pathlib import Path
-import socket
 import struct
-import subprocess
 import sys
 import time
-import urllib.request
-import wave
 
+EXP_DIR = Path(__file__).resolve().parent
+if str(EXP_DIR) not in sys.path:
+    sys.path.insert(0, str(EXP_DIR))
 
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+from p1a_ws_client import (
+    WS_GUID,
+    P1aWsClient,
+    ServeP1aServer,
+    StdlibWsClient,
+    find_free_port,
+)
+
 IN_SAMPLES = 2560  # 160 ms @ 16 kHz
-
-
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def read_wav_i16_16k(path: Path) -> bytes:
@@ -74,106 +71,6 @@ def read_wav_i16_16k(path: Path) -> bytes:
     raise ValueError(f"Unsupported WAV format tag={fmt_tag}, bits={bits} at {path}")
 
 
-class StdlibWsClient:
-    """Minimal stdlib-only RFC 6455 client for testing local `/ws`."""
-
-    def __init__(self, host: str, port: int, path: str = "/ws", timeout: float = 30.0):
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-        self.buf = bytearray()
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(req.encode("ascii"))
-        while b"\r\n\r\n" not in self.buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("EOF during WebSocket handshake")
-            self.buf.extend(chunk)
-        idx = self.buf.index(b"\r\n\r\n")
-        head = bytes(self.buf[:idx]).decode("utf-8", errors="replace")
-        del self.buf[: idx + 4]
-        if "101 Switching Protocols" not in head:
-            raise RuntimeError(f"WebSocket upgrade rejected:\n{head}")
-        expected = base64.b64encode(
-            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
-        ).decode("ascii")
-        if expected not in head:
-            raise RuntimeError(f"Sec-WebSocket-Accept mismatch; expected {expected}")
-
-    def _read_exact(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self.buf)))
-            if not chunk:
-                raise EOFError("WebSocket closed")
-            self.buf.extend(chunk)
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
-
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
-        mask = os.urandom(4)
-        hdr = bytearray([0x80 | (opcode & 0x0F)])
-        ln = len(payload)
-        if ln <= 125:
-            hdr.append(0x80 | ln)
-        elif ln <= 65535:
-            hdr.append(0x80 | 126)
-            hdr.extend(struct.pack("!H", ln))
-        else:
-            hdr.append(0x80 | 127)
-            hdr.extend(struct.pack("!Q", ln))
-        hdr.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(hdr) + masked)
-
-    def send_text(self, text: str) -> None:
-        self._send_frame(0x1, text.encode("utf-8"))
-
-    def send_binary(self, data: bytes) -> None:
-        self._send_frame(0x2, data)
-
-    def recv(self) -> tuple[str, str | bytes]:
-        while True:
-            b0, b1 = self._read_exact(2)
-            opcode = b0 & 0x0F
-            masked = (b1 & 0x80) != 0
-            ln = b1 & 0x7F
-            if ln == 126:
-                ln = struct.unpack("!H", self._read_exact(2))[0]
-            elif ln == 127:
-                ln = struct.unpack("!Q", self._read_exact(8))[0]
-            mask = self._read_exact(4) if masked else None
-            payload = self._read_exact(ln) if ln > 0 else b""
-            if mask is not None:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if opcode == 0x1:
-                return ("text", payload.decode("utf-8"))
-            if opcode == 0x2:
-                return ("binary", payload)
-            if opcode == 0x9:
-                self._send_frame(0xA, payload)
-                continue
-            if opcode == 0x8:
-                return ("close", payload)
-
-    def close(self) -> None:
-        try:
-            self._send_frame(0x8, struct.pack("!H", 1000))
-        except OSError:
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-
 def load_ood_episode_wav(dataset_dir: Path, episode_tag: str) -> tuple[str, Path, int]:
     jsonl = dataset_dir / "test.jsonl"
     for line in jsonl.read_text(encoding="utf-8").splitlines():
@@ -187,7 +84,7 @@ def load_ood_episode_wav(dataset_dir: Path, episode_tag: str) -> tuple[str, Path
     raise FileNotFoundError(f"Episode matching {episode_tag!r} not found in {jsonl}")
 
 
-def stream_episode(ws: StdlibWsClient, wav_path: Path, n_chunks: int, pace_ms: float = 0.0) -> dict:
+def stream_episode(ws: P1aWsClient, wav_path: Path, n_chunks: int, pace_ms: float = 0.0) -> dict:
     raw_i16 = read_wav_i16_16k(wav_path)
     chunk_bytes = IN_SAMPLES * 2
     events: list[dict] = []
@@ -206,14 +103,7 @@ def stream_episode(ws: StdlibWsClient, wav_path: Path, n_chunks: int, pace_ms: f
         piece = raw_i16[off : off + chunk_bytes]
         if len(piece) < chunk_bytes:
             piece = piece + bytes(chunk_bytes - len(piece))
-        ws.send_binary(piece)
-
-        kind, payload = ws.recv()
-        if kind != "text":
-            raise AssertionError(f"Expected telemetry text frame, got {kind}")
-        telem = json.loads(payload)
-        if telem.get("type") != "telemetry":
-            raise AssertionError(f"Unexpected WS message: {telem}")
+        telem, b_data = ws.send_audio_chunk(piece)
 
         st = telem["state"]
         states.add(st)
@@ -230,14 +120,7 @@ def stream_episode(ws: StdlibWsClient, wav_path: Path, n_chunks: int, pace_ms: f
             else:
                 text_parts.append(telem["text_delta"])
 
-        expected_samples = int(telem.get("audio_samples", 0))
-        if expected_samples > 0:
-            b_kind, b_data = ws.recv()
-            if b_kind != "binary":
-                raise AssertionError(f"Expected binary PCM frame for {expected_samples} samples, got {b_kind}")
-            assert isinstance(b_data, bytes)
-            if len(b_data) != expected_samples * 2:
-                raise AssertionError(f"Binary PCM length mismatch: {len(b_data)} != {expected_samples * 2}")
+        if b_data:
             total_audio_bytes += len(b_data)
             if st == "BACKCHANNEL":
                 bc_audio_bytes += len(b_data)
@@ -265,15 +148,8 @@ def stream_episode(ws: StdlibWsClient, wav_path: Path, n_chunks: int, pace_ms: f
     }
 
 
-def ws_reset(ws: StdlibWsClient, seed: int = 20261225, audio_temperature: float = 0.4) -> dict:
-    ws.send_text(json.dumps({"type": "reset", "seed": seed, "audio_temperature": audio_temperature}))
-    kind, payload = ws.recv()
-    if kind != "text":
-        raise AssertionError(f"Expected reset_ok text frame, got {kind}")
-    msg = json.loads(payload)
-    if msg.get("type") != "reset_ok":
-        raise AssertionError(f"Reset failed: {msg}")
-    return msg
+def ws_reset(ws: P1aWsClient, seed: int = 20261225, audio_temperature: float = 0.4) -> dict:
+    return ws.reset(seed=seed, audio_temperature=audio_temperature)
 
 
 def main() -> int:
@@ -298,59 +174,30 @@ def main() -> int:
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
-    port = find_free_port()
-    cmd = [
-        str(args.binary),
-        "serve-p1a",
-        "--model",
-        str(args.model),
-        "--gates",
-        str(args.gates),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--precision",
-        "f16",
-        "--audio-temperature",
-        "0.4",
-    ]
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        ready_line = ""
-        deadline = time.monotonic() + 120.0
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                err_out = proc.stderr.read() if proc.stderr else ""
-                raise RuntimeError(f"Server exited early ({proc.returncode}):\n{err_out}")
-            assert proc.stdout is not None
-            line = proc.stdout.readline()
-            if line.startswith("READY "):
-                ready_line = line.strip()
-                break
-        if not ready_line:
-            raise TimeoutError("Timed out waiting for READY line from serve-p1a")
-
+    with ServeP1aServer(
+        args.model,
+        args.gates,
+        binary=args.binary,
+        precision="f16",
+        audio_temperature=0.4,
+        audio_rep_penalty=None,
+        audio_rep_window=None,
+        text_repetition_penalty=None,
+        speak_mode=None,
+        first_clause_max_chars=None,
+        clause_max_chars=None,
+        seed=None,
+        startup_timeout=120.0,
+    ) as srv:
         # 1. Verify HTTP `/` and `/api/health`
-        html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10).read().decode("utf-8")
+        html = srv.fetch_http("/", timeout=10.0)
         assert "p1a-pcm16k-collector" in html and "echoCancellation: true" in html
-        health = json.loads(
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=10).read().decode("utf-8")
-        )
+        health = srv.health
         assert health["ok"] is True and health["protocol"] == "p1a_continuous"
 
         # 2. Connect RFC 6455 WebSocket and verify `ready`
-        ws = StdlibWsClient("127.0.0.1", port, "/ws", timeout=60.0)
-        try:
-            kind, ready_raw = ws.recv()
-            assert kind == "text"
-            ws_ready = json.loads(ready_raw)
+        ws, ws_ready = srv.connect_ws(timeout=60.0)
+        with ws:
             assert ws_ready["type"] == "ready" and ws_ready["audio_out_hz"] == 24000
 
             results = {}
@@ -392,7 +239,7 @@ def main() -> int:
 
             report = {
                 "passed": True,
-                "ready_line": ready_line,
+                "ready_line": srv.ready_line,
                 "health": health,
                 "ws_ready": ws_ready,
                 "scenarios": results,
@@ -403,15 +250,6 @@ def main() -> int:
                     json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
             print(json.dumps(report, ensure_ascii=False, indent=2))
-        finally:
-            ws.close()
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
     return 0
 
 
