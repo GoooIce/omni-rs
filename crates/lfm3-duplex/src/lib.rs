@@ -9,6 +9,8 @@ pub mod delegation;
 pub mod demo;
 pub mod engine;
 pub mod error;
+pub mod eval_io;
+pub mod http_codec;
 pub mod live_mic;
 pub mod live_session;
 pub mod p1a_engine;
@@ -36,19 +38,25 @@ pub use delegation::{
 };
 pub use demo::{
     ChunkRequest, ChunkResponse, DemoExternalPayloadInput, DemoPreset, DemoPresetSummary,
-    DemoServerConfig, HttpRequest, PresetScheduledEvent, ResetRequest, base64_decode,
-    base64_encode, load_demo_presets, pcm_f32_to_i16_b64, pcm_i16_b64_to_f32, read_http_request,
-    serve_demo,
+    DemoServerConfig, PresetScheduledEvent, ResetRequest, load_demo_presets, serve_demo,
 };
 pub use engine::{
-    ChunkDecisionKind, ChunkPrediction, DEFAULT_DUPLEX_SYSTEM_PROMPT, DecisionBreakdown,
-    DuplexEngineConfig, DuplexLayout, DuplexTokenIds, EpisodeCompactedSegment, EpisodePrediction,
-    EpisodeRecord, EvalLatencySummary, LatencyStats, Lfm3DuplexEngine, LiveChunkOutput,
-    LiveDuplexSession, LiveSessionStats, REALTIME_BUDGET_MS, load_episodes_jsonl,
-    parse_background_actions, percentile, summarize_eval_predictions,
-    transcribe_24k_batch_with_stock_lfm3, write_wav_ieee_f32,
+    DEFAULT_DUPLEX_SYSTEM_PROMPT, DecisionBreakdown, DuplexEngineConfig, DuplexLayout,
+    DuplexTokenIds, EvalLatencySummary, Lfm3DuplexEngine, LiveChunkOutput, LiveDuplexSession,
+    LiveSessionStats, parse_background_actions, summarize_eval_predictions,
 };
 pub use error::{DuplexError, Result};
+pub use eval_io::{
+    ChunkDecisionKind, ChunkPrediction, EpisodeCompactedSegment, EpisodePrediction, EpisodeRecord,
+    LatencyStats, REALTIME_BUDGET_MS, load_episodes_jsonl, percentile, summarize_latencies,
+    transcribe_24k_batch_with_stock_lfm3, write_wav_ieee_f32,
+};
+pub use http_codec::{
+    HttpHead, HttpRequest, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, base64_decode,
+    base64_encode, pcm_f32_to_i16_b64, pcm_f32_to_le_i16_bytes, pcm_i16_b64_to_f32,
+    pcm_le_i16_bytes_to_f32, read_http_head, read_http_request, write_http_response,
+    write_json_response,
+};
 pub use live_mic::{
     DEFAULT_IDLE_LEAD_RESET_CHUNKS, EchoCheckResult, LiveEchoGuard, LiveEchoGuardConfig,
     LiveIdleLeadAction, LiveIdleLeadTracker, LiveMicConditioner, LiveMicConditionerConfig,
@@ -66,9 +74,8 @@ pub use p1a_gate::{
     P1aListenStateMachine,
 };
 pub use p1a_server::{
-    P1aServerConfig, WsMessage, pcm_f32_to_le_i16_bytes, pcm_le_i16_bytes_to_f32, read_ws_message,
-    serve_p1a, sha1_digest, write_ws_binary, write_ws_close, write_ws_pong, write_ws_text,
-    ws_accept_key,
+    P1aServerConfig, WsMessage, read_ws_message, serve_p1a, sha1_digest, write_ws_binary,
+    write_ws_close, write_ws_pong, write_ws_text, ws_accept_key,
 };
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_IN_TOKENS_PER_CHUNK,

@@ -33,11 +33,11 @@ use crate::{
         apply_cosine_fade_in, apply_cosine_fade_out, count_visible_chars,
         inter_clause_pause_samples, should_cut_clause, trim_leading_silence, trim_trailing_silence,
     },
-    engine::{
-        ChunkDecisionKind, ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats,
-        percentile, write_wav_ieee_f32,
-    },
     error::{DuplexError, Result},
+    eval_io::{
+        ChunkDecisionKind, ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats,
+        percentile, summarize_latencies, write_wav_ieee_f32,
+    },
     p1a_gate::{
         ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, CausalAcousticStateV2, P1aBargeStateMachine,
         P1aGateConfigV2, P1aGatesV2, P1aListenAction, P1aListenStateMachine,
@@ -2174,28 +2174,6 @@ impl P1aDuplexEngine {
     }
 }
 
-fn stats_of(values: &[f64]) -> LatencyStats {
-    if values.is_empty() {
-        return LatencyStats {
-            count: 0,
-            mean_ms: 0.0,
-            p50_ms: 0.0,
-            p95_ms: 0.0,
-            max_ms: 0.0,
-        };
-    }
-    let sum: f64 = values.iter().sum();
-    let max_ms = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
-    LatencyStats {
-        count: values.len(),
-        mean_ms: r3(sum / values.len() as f64),
-        p50_ms: r3(percentile(values, 50.0)),
-        p95_ms: r3(percentile(values, 95.0)),
-        max_ms: r3(max_ms),
-    }
-}
-
 /// Aggregates overall/listen/speak/gate latencies and TTFA across P1a episode outputs.
 pub fn summarize_p1a_outputs(outputs: &[P1aEpisodeOutput], precision: Precision) -> P1aEvalSummary {
     let mut all_lat = Vec::new();
@@ -2228,10 +2206,10 @@ pub fn summarize_p1a_outputs(outputs: &[P1aEpisodeOutput], precision: Precision)
         }
     }
 
-    let overall = stats_of(&all_lat);
-    let listen = stats_of(&listen_lat);
-    let speak = stats_of(&speak_lat);
-    let gate_step = stats_of(&gate_lat);
+    let overall = summarize_latencies(&all_lat);
+    let listen = summarize_latencies(&listen_lat);
+    let speak = summarize_latencies(&speak_lat);
+    let gate_step = summarize_latencies(&gate_lat);
     let mean_opt = |v: &[f64]| {
         if v.is_empty() {
             None

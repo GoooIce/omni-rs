@@ -14,9 +14,8 @@
 //!     mono PCM whenever assistant speech or side-chain backchannel audio was produced.
 
 use std::{
-    collections::HashMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{
@@ -33,10 +32,11 @@ use omni_lfm3::Precision;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub use crate::http_codec::{pcm_f32_to_le_i16_bytes, pcm_le_i16_bytes_to_f32};
 use crate::{
     clause_audio::{ClauseAudioConfig, SpeakMode},
-    demo::base64_encode,
     error::{DuplexError, Result},
+    http_codec::{base64_encode, read_http_head, write_http_response, write_json_response},
     live_mic::LiveMicConditionerConfig,
     live_session::{
         LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript,
@@ -234,37 +234,6 @@ pub fn ws_accept_key(client_key: &str) -> String {
     base64_encode(&digest)
 }
 
-/// Encodes `f32` PCM (`[-1.0, 1.0]`) as little-endian signed 16-bit PCM bytes.
-pub fn pcm_f32_to_le_i16_bytes(samples: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(samples.len() * 2);
-    for &s in samples {
-        let clamped = if s.is_finite() {
-            s.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        let q = (clamped * 32_767.0).round() as i16;
-        bytes.extend_from_slice(&q.to_le_bytes());
-    }
-    bytes
-}
-
-/// Decodes little-endian signed 16-bit PCM bytes into normalized `f32` samples (`[-1.0, 1.0]`).
-pub fn pcm_le_i16_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err(DuplexError::Audio(format!(
-            "binary PCM payload must have an even byte length, got {}",
-            bytes.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let (pairs, _) = bytes.as_chunks::<2>();
-    for pair in pairs {
-        out.push(f32::from(i16::from_le_bytes(*pair)) / 32_768.0);
-    }
-    Ok(out)
-}
-
 /// Decoded RFC 6455 WebSocket message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WsMessage {
@@ -442,103 +411,6 @@ pub fn write_ws_pong<W: Write>(writer: &mut W, payload: &[u8]) -> std::io::Resul
 
 pub fn write_ws_close<W: Write>(writer: &mut W) -> std::io::Result<()> {
     write_ws_frame(writer, 0x8, &1000u16.to_be_bytes())
-}
-
-struct ParsedHttpHead {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-}
-
-fn read_http_head(reader: &mut BufReader<TcpStream>) -> Result<Option<ParsedHttpHead>> {
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| DuplexError::Protocol(format!("read HTTP request line: {e}")))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    let trimmed = request_line.trim_end_matches(['\r', '\n']);
-    let mut parts = trimmed.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| DuplexError::Protocol("missing HTTP method".into()))?
-        .to_string();
-    let raw_target = parts
-        .next()
-        .ok_or_else(|| DuplexError::Protocol("missing HTTP target".into()))?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
-
-    let mut headers = HashMap::new();
-    let mut total_bytes = request_line.len();
-    loop {
-        let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
-            .map_err(|e| DuplexError::Protocol(format!("read HTTP header: {e}")))?;
-        if bytes == 0 {
-            return Err(DuplexError::Protocol(
-                "unexpected EOF while reading HTTP headers".into(),
-            ));
-        }
-        total_bytes += bytes;
-        if total_bytes > MAX_HTTP_HEADER_BYTES {
-            return Err(DuplexError::Protocol(
-                "HTTP headers exceed 32 KiB limit".into(),
-            ));
-        }
-        let t = line.trim_end_matches(['\r', '\n']);
-        if t.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = t.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    Ok(Some(ParsedHttpHead {
-        method,
-        path,
-        headers,
-    }))
-}
-
-fn write_http_response<W: Write>(
-    writer: &mut W,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    cache_control: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    write!(
-        writer,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache_control}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )?;
-    writer.write_all(body)?;
-    writer.flush()
-}
-
-fn write_json_response<W: Write>(
-    writer: &mut W,
-    status: u16,
-    reason: &str,
-    payload: &Value,
-) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    write_http_response(
-        writer,
-        status,
-        reason,
-        "application/json; charset=utf-8",
-        "no-store",
-        &bytes,
-    )
 }
 
 #[derive(Deserialize)]
@@ -1263,7 +1135,7 @@ fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
     let mut reader = BufReader::new(stream);
 
-    let req = match read_http_head(&mut reader) {
+    let req = match read_http_head(&mut reader, MAX_HTTP_HEADER_BYTES) {
         Ok(Some(req)) => req,
         Ok(None) => return,
         Err(err) => {
