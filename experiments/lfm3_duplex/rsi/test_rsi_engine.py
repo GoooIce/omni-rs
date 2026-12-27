@@ -1131,5 +1131,53 @@ class TestRound8LongCtxFrozenBargeAndFairEarlyEos(unittest.TestCase):
             evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
 
 
+class TestChampionInferenceDefaults(unittest.TestCase):
+    def test_backward_compatible_interleaved_and_m3_clause_audio_defaults(self) -> None:
+        from rsi_ledger import (
+            DEFAULT_RSI_ROOT,
+            resolve_champion_inference_defaults,
+        )
+
+        # Legacy champion without speak_mode falls back to interleaved
+        legacy = resolve_champion_inference_defaults({"label": "Round11_RSI_GatesOnly_Promoted"})
+        self.assertEqual(legacy["speak_mode"], "interleaved")
+        self.assertEqual(legacy["first_clause_max_chars"], 16)
+        self.assertEqual(legacy["clause_max_chars"], 24)
+        self.assertAlmostEqual(legacy["audio_rep_penalty"], 1.2, places=4)
+        self.assertEqual(legacy["audio_rep_window"], 64)
+
+        # M3 champion with clause-audio defaults
+        m3 = resolve_champion_inference_defaults(
+            {
+                "label": "V19_M3_ClauseAudio_ExpandedGates_Promoted",
+                "speak_mode": "clause-audio",
+                "first_clause_max_chars": 16,
+                "clause_max_chars": 24,
+                "audio_temperature": 0.4,
+                "audio_rep_penalty": 1.2,
+                "audio_rep_window": 64,
+                "text_rep_penalty": 1.1,
+            }
+        )
+        self.assertEqual(m3["speak_mode"], "clause-audio")
+        self.assertEqual(m3["first_clause_max_chars"], 16)
+        self.assertEqual(m3["clause_max_chars"], 24)
+        self.assertAlmostEqual(m3["audio_temperature"], 0.4, places=4)
+        self.assertAlmostEqual(m3["audio_rep_penalty"], 1.2, places=4)
+        self.assertEqual(m3["audio_rep_window"], 64)
+        self.assertAlmostEqual(m3["text_rep_penalty"], 1.1, places=4)
+
+        with self.assertRaises(ValueError):
+            resolve_champion_inference_defaults({"speak_mode": "invalid-mode"})
+
+        # Active champion & ledger on disk (when present) must load cleanly
+        live_champ = load_champion(DEFAULT_RSI_ROOT)
+        if live_champ is not None:
+            resolved = resolve_champion_inference_defaults(live_champ)
+            self.assertIn(resolved["speak_mode"], ("interleaved", "clause-audio"))
+            rows = read_ledger(DEFAULT_RSI_ROOT)
+            self.assertGreaterEqual(len(rows), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -289,11 +289,16 @@ def run_rust_eval_p1a(
     dataset_dir: Optional[Path] = None,
     precision: str = "f16",
     audio_temperature: float = 0.4,
+    audio_rep_penalty: float = 1.2,
+    audio_rep_window: int = 64,
     text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
     seed: int = 20261225,
     run_asr: bool = True,
     asr_mode: str = "rust_with_fallback",
     sample_prefix: str = "p1a_rsi",
+    speak_mode: str = "interleaved",
+    first_clause_max_chars: int = 16,
+    clause_max_chars: int = 24,
 ) -> Dict[str, Any]:
     """Invoke compiled Release+Metal `./target/release/lfm3-duplex eval-p1a` and return artifact paths."""
     out_dir = Path(out_dir)
@@ -319,7 +324,12 @@ def run_rust_eval_p1a(
         "--backend", "metal",
         "--precision", precision,
         "--audio-temperature", str(audio_temperature),
+        "--audio-rep-penalty", str(audio_rep_penalty),
+        "--audio-rep-window", str(audio_rep_window),
         "--text-rep-penalty", str(text_repetition_penalty),
+        "--speak-mode", str(speak_mode),
+        "--first-clause-max-chars", str(first_clause_max_chars),
+        "--clause-max-chars", str(clause_max_chars),
         "--seed", str(seed),
     ]
     use_rust_asr = bool(run_asr and asr_mode != "stock_py")
@@ -378,9 +388,14 @@ def evaluate_locked_e01_e10_rust(
     arm_name: str = "RSI_Candidate",
     precision: str = "f16",
     audio_temperature: float = 0.4,
+    audio_rep_penalty: float = 1.2,
+    audio_rep_window: int = 64,
     text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
     seed: int = 20261225,
     eval_seeds: Optional[Tuple[int, ...]] = PAIRED_LOCKED_EVAL_SEEDS,
+    speak_mode: str = "interleaved",
+    first_clause_max_chars: int = 16,
+    clause_max_chars: int = 24,
 ) -> Dict[str, Any]:
     """Run native Rust/Metal `eval-p1a` on locked `E01-E10` with paired multi-seed averaging to damp FP16 T=0.4 jitter."""
     import eval_zh_duplex as EZ
@@ -412,11 +427,16 @@ def evaluate_locked_e01_e10_rust(
             dataset_dir=OOD_EVAL_DIR,
             precision=precision,
             audio_temperature=audio_temperature,
+            audio_rep_penalty=audio_rep_penalty,
+            audio_rep_window=audio_rep_window,
             text_repetition_penalty=text_repetition_penalty,
             seed=cur_seed,
             run_asr=True,
             asr_mode="stock_py",
             sample_prefix=f"{arm_name.lower()}_s{s_idx}" if s_idx > 0 else arm_name.lower(),
+            speak_mode=speak_mode,
+            first_clause_max_chars=first_clause_max_chars,
+            clause_max_chars=clause_max_chars,
         )
         preds_path = Path(run_info["preds_jsonl"])
         rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
@@ -1144,9 +1164,14 @@ def evaluate_rotating_canary_rust(
     arm_name: str = "RSI_Canary",
     precision: str = "f16",
     audio_temperature: float = 0.4,
+    audio_rep_penalty: float = 1.2,
+    audio_rep_window: int = 64,
     text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
     seed: int = 20261225,
     eval_seeds: Optional[Sequence[int]] = None,
+    speak_mode: str = "interleaved",
+    first_clause_max_chars: int = 16,
+    clause_max_chars: int = 24,
 ) -> Dict[str, Any]:
     """Run paired multi-seed native Rust/Metal `eval-p1a` on the Rotating Unseen Canary + 4-axis semantic judge."""
     import eval_zh_duplex as EZ
@@ -1177,11 +1202,16 @@ def evaluate_rotating_canary_rust(
             dataset_dir=dataset_dir,
             precision=precision,
             audio_temperature=audio_temperature,
+            audio_rep_penalty=audio_rep_penalty,
+            audio_rep_window=audio_rep_window,
             text_repetition_penalty=text_repetition_penalty,
             seed=cur_seed,
             run_asr=True,
             asr_mode=asr_mode,
             sample_prefix=f"{arm_name.lower()}_s{s_idx}" if s_idx > 0 else arm_name.lower(),
+            speak_mode=speak_mode,
+            first_clause_max_chars=first_clause_max_chars,
+            clause_max_chars=clause_max_chars,
         )
         preds_rows = EZ.load_jsonl(Path(run_info["preds_jsonl"]))
         preds_by_id = {r["episode_id"]: r for r in preds_rows}

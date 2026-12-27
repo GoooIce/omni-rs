@@ -288,7 +288,12 @@ class ServeP1aServer:
         binary: Path = RELEASE_BINARY,
         precision: str = "f16",
         audio_temperature: float = 0.4,
+        audio_rep_penalty: float = 1.2,
+        audio_rep_window: int = 64,
         text_repetition_penalty: float = 1.1,
+        speak_mode: str = "interleaved",
+        first_clause_max_chars: int = 16,
+        clause_max_chars: int = 24,
         seed: int = 20261225,
     ) -> None:
         self.model_dir = Path(model_dir)
@@ -296,7 +301,12 @@ class ServeP1aServer:
         self.binary = Path(binary)
         self.precision = precision
         self.audio_temperature = audio_temperature
+        self.audio_rep_penalty = float(audio_rep_penalty)
+        self.audio_rep_window = int(audio_rep_window)
         self.text_repetition_penalty = float(text_repetition_penalty)
+        self.speak_mode = str(speak_mode)
+        self.first_clause_max_chars = int(first_clause_max_chars)
+        self.clause_max_chars = int(clause_max_chars)
         self.seed = seed
         self.port = find_free_port()
         self.proc: Optional[subprocess.Popen] = None
@@ -312,7 +322,12 @@ class ServeP1aServer:
             "--port", str(self.port),
             "--precision", self.precision,
             "--audio-temperature", str(self.audio_temperature),
+            "--audio-rep-penalty", str(self.audio_rep_penalty),
+            "--audio-rep-window", str(self.audio_rep_window),
             "--text-rep-penalty", str(self.text_repetition_penalty),
+            "--speak-mode", self.speak_mode,
+            "--first-clause-max-chars", str(self.first_clause_max_chars),
+            "--clause-max-chars", str(self.clause_max_chars),
             "--seed", str(self.seed),
         ]
         self.proc = subprocess.Popen(
@@ -1223,7 +1238,12 @@ def run_simulation_suite(
     extra_forbidden_norms: Optional[Set[str]] = None,
     precision: str = "f16",
     audio_temperature: float = 0.4,
+    audio_rep_penalty: float = 1.2,
+    audio_rep_window: int = 64,
     text_repetition_penalty: float = 1.1,
+    speak_mode: str = "interleaved",
+    first_clause_max_chars: int = 16,
+    clause_max_chars: int = 24,
 ) -> Dict[str, Any]:
     """Run all 6 adversarial families live over native Rust/Metal `serve-p1a` WebSocket."""
     out_dir = Path(out_dir)
@@ -1275,7 +1295,12 @@ def run_simulation_suite(
         gates_path,
         precision=precision,
         audio_temperature=audio_temperature,
+        audio_rep_penalty=audio_rep_penalty,
+        audio_rep_window=audio_rep_window,
         text_repetition_penalty=text_repetition_penalty,
+        speak_mode=speak_mode,
+        first_clause_max_chars=first_clause_max_chars,
+        clause_max_chars=clause_max_chars,
         seed=seed,
     ) as srv:
         ws, ws_ready = srv.connect_ws(timeout=90.0)

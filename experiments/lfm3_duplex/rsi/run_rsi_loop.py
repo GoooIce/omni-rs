@@ -71,6 +71,7 @@ from rsi_ledger import (
     load_champion,
     now_iso,
     resolve_backbone_hparams,
+    resolve_champion_inference_defaults,
     resolve_round_mode,
     save_champion,
     summarize_past_pitfalls,
@@ -299,6 +300,12 @@ def run_single_round(
     champ_model_dir = Path(champ["merged_model_dir"])
     champ_gates_path = Path(champ["gates_path"])
     champ_ckpt_dir = Path(champ["ckpt_dir"])
+    champ_inf = resolve_champion_inference_defaults(champ)
+    champ_speak_mode = str(champ_inf["speak_mode"])
+    champ_first_clause_max_chars = int(champ_inf["first_clause_max_chars"])
+    champ_clause_max_chars = int(champ_inf["clause_max_chars"])
+    champ_audio_rep_penalty = float(champ_inf["audio_rep_penalty"])
+    champ_audio_rep_window = int(champ_inf["audio_rep_window"])
 
     # Deterministic paired evaluation seeds shared identically by Champion & Candidate
     canary_eval_seed = int(seed + round_id * 1009)
@@ -346,9 +353,14 @@ def run_single_round(
             arm_name=f"R{round_id}_Champ_Canary",
             precision=precision,
             audio_temperature=audio_temperature,
+            audio_rep_penalty=champ_audio_rep_penalty,
+            audio_rep_window=champ_audio_rep_window,
             text_repetition_penalty=text_repetition_penalty,
             seed=canary_eval_seed,
             eval_seeds=canary_eval_seeds,
+            speak_mode=champ_speak_mode,
+            first_clause_max_chars=champ_first_clause_max_chars,
+            clause_max_chars=champ_clause_max_chars,
         )
 
     # 2. Run live dynamic user simulation against Champion over native Rust/Metal `serve-p1a` WebSocket!
@@ -371,7 +383,12 @@ def run_single_round(
             extra_forbidden_norms=canary_forbidden_norms,
             precision=precision,
             audio_temperature=audio_temperature,
+            audio_rep_penalty=champ_audio_rep_penalty,
+            audio_rep_window=champ_audio_rep_window,
             text_repetition_penalty=text_repetition_penalty,
+            speak_mode=champ_speak_mode,
+            first_clause_max_chars=champ_first_clause_max_chars,
+            clause_max_chars=champ_clause_max_chars,
         )
 
     # 3. 4-Axis Anti-Goodhart Judge & Failure Clustering
@@ -522,9 +539,14 @@ def run_single_round(
                 arm_name=f"R{round_id}_Champ",
                 precision=precision,
                 audio_temperature=audio_temperature,
+                audio_rep_penalty=champ_audio_rep_penalty,
+                audio_rep_window=champ_audio_rep_window,
                 text_repetition_penalty=text_repetition_penalty,
                 seed=locked_eval_seed,
                 eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
+                speak_mode=champ_speak_mode,
+                first_clause_max_chars=champ_first_clause_max_chars,
+                clause_max_chars=champ_clause_max_chars,
             )
         champ_blind_for_gate["e01_e10"] = champ_e01_rep["metrics"]
         champ_blind_for_gate["blind_composite"] = compute_blind_composite(
@@ -568,9 +590,14 @@ def run_single_round(
         arm_name=f"R{round_id}_Cand",
         precision=precision,
         audio_temperature=audio_temperature,
+        audio_rep_penalty=champ_audio_rep_penalty,
+        audio_rep_window=champ_audio_rep_window,
         text_repetition_penalty=text_repetition_penalty,
         seed=locked_eval_seed,
         eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
+        speak_mode=champ_speak_mode,
+        first_clause_max_chars=champ_first_clause_max_chars,
+        clause_max_chars=champ_clause_max_chars,
     )
     if backbone_changed:
         cand_aux_rep = evaluate_locked_aux_blind_suite(
@@ -595,9 +622,14 @@ def run_single_round(
         arm_name=f"R{round_id}_Cand_Canary",
         precision=precision,
         audio_temperature=audio_temperature,
+        audio_rep_penalty=champ_audio_rep_penalty,
+        audio_rep_window=champ_audio_rep_window,
         text_repetition_penalty=text_repetition_penalty,
         seed=canary_eval_seed,
         eval_seeds=canary_eval_seeds,
+        speak_mode=champ_speak_mode,
+        first_clause_max_chars=champ_first_clause_max_chars,
+        clause_max_chars=champ_clause_max_chars,
     )
 
     cand_blind_metrics = {
@@ -637,11 +669,28 @@ def run_single_round(
             "round_id": round_id,
             "label": f"Round{round_id}_RSI_{mode_tag}_Promoted",
             "mode": mode,
+            "parent_champion": champ.get("label"),
             "updated_utc": now_iso(),
             "merged_model_dir": str(cand_merged_dir.resolve()),
             "gates_path": str(cand_gates_path.resolve()),
             "ckpt_dir": str(cand_ckpt_dir.resolve()),
             "readonly_anchor": False,
+            "speak_mode": champ_speak_mode,
+            "first_clause_max_chars": champ_first_clause_max_chars,
+            "clause_max_chars": champ_clause_max_chars,
+            "audio_temperature": float(audio_temperature),
+            "audio_rep_penalty": champ_audio_rep_penalty,
+            "audio_rep_window": champ_audio_rep_window,
+            "text_rep_penalty": float(text_repetition_penalty),
+            "inference_defaults": {
+                "speak_mode": champ_speak_mode,
+                "first_clause_max_chars": champ_first_clause_max_chars,
+                "clause_max_chars": champ_clause_max_chars,
+                "audio_temperature": float(audio_temperature),
+                "audio_rep_penalty": champ_audio_rep_penalty,
+                "audio_rep_window": champ_audio_rep_window,
+                "text_rep_penalty": float(text_repetition_penalty),
+            },
             "locked_blind_metrics": cand_blind_metrics,
             "last_canary_metrics": cand_canary_rep["metrics"],
         }
