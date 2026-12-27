@@ -324,6 +324,9 @@ struct ServeP1aArgs {
     /// Disable live-mic 80 Hz HPF + conservative speech-only AGC conditioning on `serve-p1a`.
     #[arg(long)]
     no_live_mic_conditioner: bool,
+    /// Optional JSONL file path to append structured timestamped lifecycle events.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
     /// Deterministic base seed for DepthDecoder sampling.
     #[arg(long, default_value_t = 20_261_225)]
     seed: u64,
@@ -1031,6 +1034,7 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
             enabled: !args.no_live_mic_conditioner,
             ..LiveMicConditionerConfig::default()
         },
+        log_file: args.log_file,
         seed: args.seed,
     })?;
     Ok(())

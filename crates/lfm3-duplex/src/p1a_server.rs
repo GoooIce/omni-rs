@@ -15,16 +15,17 @@
 
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use burn::tensor::Device;
@@ -37,7 +38,10 @@ use crate::{
     demo::base64_encode,
     error::{DuplexError, Result},
     live_mic::LiveMicConditionerConfig,
-    p1a_engine::{LiveP1aChunkOutput, LiveP1aSession, P1aDuplexEngine},
+    live_session::{
+        LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript,
+    },
+    p1a_engine::P1aDuplexEngine,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     runtime::FrontModelPolicy,
 };
@@ -69,7 +73,93 @@ pub struct P1aServerConfig {
     pub speak_mode: SpeakMode,
     pub clause_audio_config: ClauseAudioConfig,
     pub live_mic_conditioner: LiveMicConditionerConfig,
+    pub log_file: Option<PathBuf>,
     pub seed: u64,
+}
+
+/// Formats a `SystemTime` as a UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
+/// using Howard Hinnant's civil-from-days conversion (zero external dependencies).
+pub fn format_utc_iso8601(time: SystemTime) -> String {
+    let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let rem = total_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+struct EventLogger {
+    path: Option<PathBuf>,
+    writer: Mutex<Option<BufWriter<File>>>,
+}
+
+impl EventLogger {
+    fn open(path: Option<PathBuf>) -> Result<Self> {
+        let writer = if let Some(ref p) = path {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    DuplexError::Protocol(format!(
+                        "create log-file parent dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|e| {
+                    DuplexError::Protocol(format!("open log-file {}: {e}", p.display()))
+                })?;
+            Some(BufWriter::new(file))
+        } else {
+            None
+        };
+        Ok(Self {
+            path,
+            writer: Mutex::new(writer),
+        })
+    }
+
+    fn path_string(&self) -> Option<String> {
+        self.path.as_ref().map(|p| p.display().to_string())
+    }
+
+    fn log(&self, ws_epoch: u64, event: &str, data: Value) {
+        let Ok(mut guard) = self.writer.lock() else {
+            return;
+        };
+        let Some(writer) = guard.as_mut() else {
+            return;
+        };
+        let record = json!({
+            "ts": format_utc_iso8601(SystemTime::now()),
+            "ws_epoch": ws_epoch,
+            "event": event,
+            "data": data,
+        });
+        if let Ok(line) = serde_json::to_string(&record) {
+            let _ = writeln!(writer, "{line}");
+            let _ = writer.flush();
+        }
+    }
 }
 
 /// Pure-Rust SHA-1 (RFC 3174) used exclusively for the RFC 6455 `Sec-WebSocket-Accept` handshake.
@@ -478,7 +568,7 @@ enum WorkerCmd {
         reply: mpsc::SyncSender<Result<LiveP1aChunkOutput>>,
     },
     RunPostTurnAsr {
-        reply: mpsc::SyncSender<Result<Option<crate::p1a_engine::LiveUserTranscript>>>,
+        reply: mpsc::SyncSender<Result<Option<LiveUserTranscript>>>,
     },
 }
 
@@ -489,6 +579,11 @@ struct ReadyMetadata {
     tau_bc: f32,
     tau_barge: f32,
     audio_temperature: f32,
+    audio_rep_penalty: f32,
+    audio_rep_window: usize,
+    text_rep_penalty: f32,
+    first_clause_max_chars: usize,
+    clause_max_chars: usize,
     speak_mode: SpeakMode,
 }
 
@@ -503,11 +598,54 @@ struct P1aServerState {
     tau_bc: f32,
     tau_barge: f32,
     default_audio_temperature: f32,
+    audio_rep_penalty: f32,
+    audio_rep_window: usize,
+    text_rep_penalty: f32,
+    first_clause_max_chars: usize,
+    clause_max_chars: usize,
     speak_mode: SpeakMode,
     live_mic_conditioner_enabled: bool,
     default_seed: u64,
     active_ws_epoch: AtomicU64,
+    active_connections: Arc<AtomicUsize>,
+    runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
+    event_logger: Arc<EventLogger>,
     worker_tx: mpsc::Sender<WorkerCmd>,
+}
+
+fn build_health_payload(state: &P1aServerState) -> Value {
+    let stats = state.runtime_stats.lock().map(|s| *s).unwrap_or_default();
+    json!({
+        "ok": true,
+        "protocol": "p1a_continuous",
+        "model": state.model_name,
+        "gates": state.gates_name,
+        "backend": state.backend_label,
+        "precision": state.precision_label,
+        "loop_depth": state.loop_depth,
+        "barge_enc_dim": state.barge_enc_dim,
+        "audio_in_sample_rate": AUDIO_IN_SAMPLE_RATE,
+        "audio_out_sample_rate": AUDIO_OUT_SAMPLE_RATE,
+        "chunk_ms": CHUNK_MS,
+        "audio_temperature": state.default_audio_temperature,
+        "audio_rep_penalty": state.audio_rep_penalty,
+        "audio_rep_window": state.audio_rep_window,
+        "text_rep_penalty": state.text_rep_penalty,
+        "first_clause_max_chars": state.first_clause_max_chars,
+        "clause_max_chars": state.clause_max_chars,
+        "speak_mode": state.speak_mode.as_str(),
+        "live_mic_conditioner": state.live_mic_conditioner_enabled,
+        "tau_speak": state.tau_speak,
+        "tau_bc": state.tau_bc,
+        "tau_barge": state.tau_barge,
+        "ws_path": "/ws",
+        "active_connections": state.active_connections.load(Ordering::Acquire),
+        "session_state": stats.session_state.as_str(),
+        "completed_turns": stats.completed_turns,
+        "echo_suppressed_total": stats.echo_suppressed_total,
+        "barge_in_total": stats.barge_in_total,
+        "log_file": state.event_logger.path_string(),
+    })
 }
 
 struct ActiveConnGuard {
@@ -589,7 +727,13 @@ fn handle_ws_session(
         "session_epoch": my_epoch,
     })
     .to_string();
-    if write_ws_text(reader.get_mut(), &ready_msg).is_err() {
+    if let Err(err) = write_ws_text(reader.get_mut(), &ready_msg) {
+        eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason=write_ready_error:{err}");
+        state.event_logger.log(
+            my_epoch,
+            "disconnected",
+            json!({"reason": format!("write_ready_error: {err}")}),
+        );
         return;
     }
     eprintln!(
@@ -599,7 +743,20 @@ fn handle_ws_session(
         state.tau_speak,
         state.tau_barge,
     );
+    state.event_logger.log(
+        my_epoch,
+        "connected",
+        json!({
+            "speak_mode": state.speak_mode.as_str(),
+            "live_mic_conditioner": state.live_mic_conditioner_enabled,
+            "audio_temperature": active_temp,
+            "tau_speak": state.tau_speak,
+            "tau_bc": state.tau_bc,
+            "tau_barge": state.tau_barge,
+        }),
+    );
 
+    let disconnect_reason: String;
     loop {
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
             let notice = json!({
@@ -609,12 +766,16 @@ fn handle_ws_session(
             .to_string();
             let _ = write_ws_text(reader.get_mut(), &notice);
             let _ = write_ws_close(reader.get_mut());
+            disconnect_reason = "superseded".to_string();
             break;
         }
 
         let msg = match read_ws_message(&mut reader) {
             Ok(Some(m)) => m,
-            Ok(None) => break,
+            Ok(None) => {
+                disconnect_reason = "client_eof".to_string();
+                break;
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -624,21 +785,27 @@ fn handle_ws_session(
                 // Keep idle WebSocket alive; re-check epoch and keep waiting.
                 continue;
             }
-            Err(_) => break,
+            Err(e) => {
+                disconnect_reason = format!("read_error: {e}");
+                break;
+            }
         };
 
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
             let _ = write_ws_close(reader.get_mut());
+            disconnect_reason = "superseded".to_string();
             break;
         }
 
         match msg {
             WsMessage::Close => {
                 let _ = write_ws_close(reader.get_mut());
+                disconnect_reason = "client_close".to_string();
                 break;
             }
             WsMessage::Ping(payload) => {
-                if write_ws_pong(reader.get_mut(), &payload).is_err() {
+                if let Err(e) = write_ws_pong(reader.get_mut(), &payload) {
+                    disconnect_reason = format!("write_pong_error: {e}");
                     break;
                 }
             }
@@ -652,7 +819,8 @@ fn handle_ws_session(
                             "message": format!("invalid control JSON: {e}"),
                         })
                         .to_string();
-                        if write_ws_text(reader.get_mut(), &err_msg).is_err() {
+                        if let Err(we) = write_ws_text(reader.get_mut(), &err_msg) {
+                            disconnect_reason = format!("write_error_msg: {we}");
                             break;
                         }
                         continue;
@@ -661,7 +829,8 @@ fn handle_ws_session(
                 match parsed.kind.as_str() {
                     "ping" => {
                         let pong = json!({"type": "pong", "ts": parsed.ts}).to_string();
-                        if write_ws_text(reader.get_mut(), &pong).is_err() {
+                        if let Err(e) = write_ws_text(reader.get_mut(), &pong) {
+                            disconnect_reason = format!("write_pong_json_error: {e}");
                             break;
                         }
                     }
@@ -676,6 +845,7 @@ fn handle_ws_session(
                             })
                             .is_err()
                         {
+                            disconnect_reason = "worker_channel_closed".to_string();
                             break;
                         }
                         match rx.recv() {
@@ -685,18 +855,23 @@ fn handle_ws_session(
                                     "audio_temperature": temp,
                                 })
                                 .to_string();
-                                if write_ws_text(reader.get_mut(), &ack).is_err() {
+                                if let Err(e) = write_ws_text(reader.get_mut(), &ack) {
+                                    disconnect_reason = format!("write_reset_ok_error: {e}");
                                     break;
                                 }
                             }
                             Ok(Err(err)) => {
                                 let err_msg = json!({"type": "error", "message": err.to_string()})
                                     .to_string();
-                                if write_ws_text(reader.get_mut(), &err_msg).is_err() {
+                                if let Err(e) = write_ws_text(reader.get_mut(), &err_msg) {
+                                    disconnect_reason = format!("write_reset_err_error: {e}");
                                     break;
                                 }
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                disconnect_reason = "worker_reply_closed".to_string();
+                                break;
+                            }
                         }
                     }
                     "config" => {
@@ -710,6 +885,7 @@ fn handle_ws_session(
                                 })
                                 .is_err()
                             {
+                                disconnect_reason = "worker_channel_closed".to_string();
                                 break;
                             }
                             match rx.recv() {
@@ -719,7 +895,8 @@ fn handle_ws_session(
                                         "audio_temperature": applied,
                                     })
                                     .to_string();
-                                    if write_ws_text(reader.get_mut(), &ack).is_err() {
+                                    if let Err(e) = write_ws_text(reader.get_mut(), &ack) {
+                                        disconnect_reason = format!("write_config_ok_error: {e}");
                                         break;
                                     }
                                 }
@@ -727,11 +904,15 @@ fn handle_ws_session(
                                     let err_msg =
                                         json!({"type": "error", "message": err.to_string()})
                                             .to_string();
-                                    if write_ws_text(reader.get_mut(), &err_msg).is_err() {
+                                    if let Err(e) = write_ws_text(reader.get_mut(), &err_msg) {
+                                        disconnect_reason = format!("write_config_err_error: {e}");
                                         break;
                                     }
                                 }
-                                Err(_) => break,
+                                Err(_) => {
+                                    disconnect_reason = "worker_reply_closed".to_string();
+                                    break;
+                                }
                             }
                         }
                     }
@@ -741,7 +922,8 @@ fn handle_ws_session(
                             "message": format!("unknown control message type '{other}'"),
                         })
                         .to_string();
-                        if write_ws_text(reader.get_mut(), &err_msg).is_err() {
+                        if let Err(e) = write_ws_text(reader.get_mut(), &err_msg) {
+                            disconnect_reason = format!("write_unknown_ctrl_error: {e}");
                             break;
                         }
                     }
@@ -753,7 +935,8 @@ fn handle_ws_session(
                     Err(e) => {
                         let err_msg =
                             json!({"type": "error", "message": e.to_string()}).to_string();
-                        if write_ws_text(reader.get_mut(), &err_msg).is_err() {
+                        if let Err(we) = write_ws_text(reader.get_mut(), &err_msg) {
+                            disconnect_reason = format!("write_pcm_err_error: {we}");
                             break;
                         }
                         continue;
@@ -769,7 +952,8 @@ fn handle_ws_session(
                         )
                     })
                     .to_string();
-                    if write_ws_text(reader.get_mut(), &err_msg).is_err() {
+                    if let Err(we) = write_ws_text(reader.get_mut(), &err_msg) {
+                        disconnect_reason = format!("write_frame_len_err_error: {we}");
                         break;
                     }
                     continue;
@@ -781,6 +965,7 @@ fn handle_ws_session(
                     .send(WorkerCmd::StepChunk { pcm_16k, reply: tx })
                     .is_err()
                 {
+                    disconnect_reason = "worker_channel_closed".to_string();
                     break;
                 }
                 match rx.recv() {
@@ -799,6 +984,18 @@ fn handle_ws_session(
                                         out.snr_db,
                                         out.ttfa_first_audio_ms.unwrap_or(0.0),
                                     );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "speak_onset",
+                                        json!({
+                                            "chunk_index": out.chunk_index,
+                                            "turn_id": out.turn_id,
+                                            "p_spk": out.p_spk,
+                                            "rms_db": out.rms_db,
+                                            "snr_db": out.snr_db,
+                                            "ttfa_first_audio_ms": out.ttfa_first_audio_ms,
+                                        }),
+                                    );
                                 }
                                 "YIELD_BARGE_IN" => {
                                     eprintln!(
@@ -812,6 +1009,21 @@ fn handle_ws_session(
                                         out.echo_corr,
                                         out.flush_playback,
                                     );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "barge_in",
+                                        json!({
+                                            "chunk_index": out.chunk_index,
+                                            "turn_id": out.turn_id,
+                                            "clause_index": out.clause_index,
+                                            "p_barge": out.p_barge,
+                                            "rms_db": out.rms_db,
+                                            "snr_db": out.snr_db,
+                                            "echo_resid_rms_db": out.echo_resid_rms_db,
+                                            "echo_corr": out.echo_corr,
+                                            "flush_playback": out.flush_playback,
+                                        }),
+                                    );
                                 }
                                 "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP" => {
                                     eprintln!(
@@ -821,11 +1033,31 @@ fn handle_ws_session(
                                         out.clause_index,
                                         out.turn_audio_ms,
                                     );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "speak_done",
+                                        json!({
+                                            "chunk_index": out.chunk_index,
+                                            "turn_id": out.turn_id,
+                                            "reason": ev_name,
+                                            "clauses": out.clause_index,
+                                            "total_audio_ms": out.turn_audio_ms,
+                                        }),
+                                    );
                                 }
                                 "BACKCHANNEL" => {
                                     eprintln!(
                                         "[serve-p1a ws#{my_epoch}] BACKCHANNEL ch=#{} p_bc={:.3} text={:?}",
                                         out.chunk_index, out.p_bc, out.text_delta,
+                                    );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "backchannel",
+                                        json!({
+                                            "chunk_index": out.chunk_index,
+                                            "p_bc": out.p_bc,
+                                            "text": out.text_delta,
+                                        }),
                                     );
                                 }
                                 "IDLE_LEAD_RESET" => {
@@ -833,9 +1065,32 @@ fn handle_ws_session(
                                         "[serve-p1a ws#{my_epoch}] IDLE_LEAD_RESET ch=#{} rms={:.1}dB",
                                         out.chunk_index, out.rms_db,
                                     );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "idle_lead_reset",
+                                        json!({
+                                            "chunk_index": out.chunk_index,
+                                            "rms_db": out.rms_db,
+                                        }),
+                                    );
                                 }
                                 _ => {}
                             }
+                        }
+                        if out.kv_compacted {
+                            eprintln!(
+                                "[serve-p1a ws#{my_epoch}] KV_COMPACTED ch=#{} turn=#{} event={:?}",
+                                out.chunk_index, out.turn_id, out.event,
+                            );
+                            state.event_logger.log(
+                                my_epoch,
+                                "kv_compacted",
+                                json!({
+                                    "chunk_index": out.chunk_index,
+                                    "turn_id": out.turn_id,
+                                    "trigger": out.event.as_deref().unwrap_or("step_chunk"),
+                                }),
+                            );
                         }
                         if !out.text_delta.is_empty()
                             && out.event.as_deref() != Some("BACKCHANNEL")
@@ -849,6 +1104,18 @@ fn handle_ws_session(
                                 chunk_audio_ms,
                                 out.text_delta,
                             );
+                            state.event_logger.log(
+                                my_epoch,
+                                "clause_emit",
+                                json!({
+                                    "chunk_index": out.chunk_index,
+                                    "turn_id": out.turn_id,
+                                    "clause_index": out.clause_index,
+                                    "chars": out.text_delta.chars().count(),
+                                    "audio_ms": chunk_audio_ms,
+                                    "text": out.text_delta,
+                                }),
+                            );
                         }
                         if out.echo_suppressed {
                             eprintln!(
@@ -859,6 +1126,19 @@ fn handle_ws_session(
                                 out.rms_db,
                                 out.echo_resid_rms_db,
                                 out.echo_corr,
+                            );
+                            state.event_logger.log(
+                                my_epoch,
+                                "echo_suppressed",
+                                json!({
+                                    "chunk_index": out.chunk_index,
+                                    "turn_id": out.turn_id,
+                                    "clause_index": out.clause_index,
+                                    "p_barge": out.p_barge,
+                                    "rms_db": out.rms_db,
+                                    "echo_resid_rms_db": out.echo_resid_rms_db,
+                                    "echo_corr": out.echo_corr,
+                                }),
                             );
                         }
                         let telemetry = json!({
@@ -886,14 +1166,16 @@ fn handle_ws_session(
                             "audio_temperature": out.audio_temperature,
                         })
                         .to_string();
-                        if write_ws_text(reader.get_mut(), &telemetry).is_err() {
+                        if let Err(e) = write_ws_text(reader.get_mut(), &telemetry) {
+                            disconnect_reason = format!("write_telemetry_error: {e}");
                             break;
                         }
                         if let Some(ref pcm_24k) = out.audio_pcm_24k
                             && !pcm_24k.is_empty()
                         {
                             let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-                            if write_ws_binary(reader.get_mut(), &raw).is_err() {
+                            if let Err(e) = write_ws_binary(reader.get_mut(), &raw) {
+                                disconnect_reason = format!("write_audio_error: {e}");
                                 break;
                             }
                         }
@@ -904,13 +1186,38 @@ fn handle_ws_session(
                                 .send(WorkerCmd::RunPostTurnAsr { reply: asr_tx })
                                 .is_err()
                             {
+                                disconnect_reason = "worker_channel_closed".to_string();
                                 break;
                             }
                             if let Ok(Ok(Some(tr))) = asr_rx.recv() {
                                 eprintln!(
-                                    "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} interrupted={} text={:?}",
-                                    tr.turn_id, tr.asr_ms, tr.interrupted, tr.text,
+                                    "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} interrupted={} kv_compacted={} text={:?}",
+                                    tr.turn_id, tr.asr_ms, tr.interrupted, tr.kv_compacted, tr.text,
                                 );
+                                state.event_logger.log(
+                                    my_epoch,
+                                    "user_asr",
+                                    json!({
+                                        "turn_id": tr.turn_id,
+                                        "asr_ms": tr.asr_ms,
+                                        "interrupted": tr.interrupted,
+                                        "text": tr.text,
+                                    }),
+                                );
+                                if tr.kv_compacted {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr",
+                                        tr.turn_id,
+                                    );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "kv_compacted",
+                                        json!({
+                                            "turn_id": tr.turn_id,
+                                            "trigger": "post_turn_asr",
+                                        }),
+                                    );
+                                }
                                 let tr_msg = json!({
                                     "type": "user_transcript",
                                     "turn_id": tr.turn_id,
@@ -919,7 +1226,8 @@ fn handle_ws_session(
                                     "interrupted": tr.interrupted,
                                 })
                                 .to_string();
-                                if write_ws_text(reader.get_mut(), &tr_msg).is_err() {
+                                if let Err(e) = write_ws_text(reader.get_mut(), &tr_msg) {
+                                    disconnect_reason = format!("write_user_asr_error: {e}");
                                     break;
                                 }
                             }
@@ -928,15 +1236,26 @@ fn handle_ws_session(
                     Ok(Err(err)) => {
                         let err_msg =
                             json!({"type": "error", "message": err.to_string()}).to_string();
-                        if write_ws_text(reader.get_mut(), &err_msg).is_err() {
+                        if let Err(e) = write_ws_text(reader.get_mut(), &err_msg) {
+                            disconnect_reason = format!("write_step_err_error: {e}");
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        disconnect_reason = "worker_reply_closed".to_string();
+                        break;
+                    }
                 }
             }
         }
     }
+
+    eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
+    state.event_logger.log(
+        my_epoch,
+        "disconnected",
+        json!({"reason": disconnect_reason}),
+    );
 }
 
 fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
@@ -970,31 +1289,8 @@ fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
             );
         }
         ("GET", "/api/health") => {
-            let _ = write_json_response(
-                reader.get_mut(),
-                200,
-                "OK",
-                &json!({
-                    "ok": true,
-                    "protocol": "p1a_continuous",
-                    "model": state.model_name,
-                    "gates": state.gates_name,
-                    "backend": state.backend_label,
-                    "precision": state.precision_label,
-                    "loop_depth": state.loop_depth,
-                    "barge_enc_dim": state.barge_enc_dim,
-                    "audio_in_sample_rate": AUDIO_IN_SAMPLE_RATE,
-                    "audio_out_sample_rate": AUDIO_OUT_SAMPLE_RATE,
-                    "chunk_ms": CHUNK_MS,
-                    "audio_temperature": state.default_audio_temperature,
-                    "speak_mode": state.speak_mode.as_str(),
-                    "live_mic_conditioner": state.live_mic_conditioner_enabled,
-                    "tau_speak": state.tau_speak,
-                    "tau_bc": state.tau_bc,
-                    "tau_barge": state.tau_barge,
-                    "ws_path": "/ws",
-                }),
-            );
+            let payload = build_health_payload(&state);
+            let _ = write_json_response(reader.get_mut(), 200, "OK", &payload);
         }
         ("GET", "/ws") => {
             let is_ws = req
@@ -1047,6 +1343,10 @@ fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
 /// runs Metal/Codec warmup, prints `READY http://<host>:<port>`, and serves the real-time
 /// WebSocket + Browser AEC voice console indefinitely.
 pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
+    let event_logger = Arc::new(EventLogger::open(config.log_file.clone())?);
+    let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
+    let worker_stats = Arc::clone(&runtime_stats);
+
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<ReadyMetadata>>(1);
 
@@ -1122,6 +1422,11 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 tau_bc: engine.gate_config().tau_bc,
                 tau_barge: engine.gate_config().tau_barge,
                 audio_temperature: worker_temp,
+                audio_rep_penalty: engine.gate_config().audio_repetition_penalty,
+                audio_rep_window: engine.gate_config().audio_repetition_window,
+                text_rep_penalty: engine.gate_config().text_repetition_penalty,
+                first_clause_max_chars: engine.clause_audio_config().first_clause_max_chars,
+                clause_max_chars: engine.clause_audio_config().clause_max_chars,
                 speak_mode: engine.speak_mode(),
             };
 
@@ -1150,6 +1455,9 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                         let res = session
                             .reset(seed, audio_temperature)
                             .map(|()| session.audio_temperature());
+                        if let Ok(mut guard) = worker_stats.lock() {
+                            *guard = session.runtime_stats();
+                        }
                         let _ = reply.send(res);
                     }
                     WorkerCmd::SetConfig {
@@ -1161,10 +1469,16 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                     }
                     WorkerCmd::StepChunk { pcm_16k, reply } => {
                         let res = session.step_chunk(&pcm_16k);
+                        if let Ok(mut guard) = worker_stats.lock() {
+                            *guard = session.runtime_stats();
+                        }
                         let _ = reply.send(res);
                     }
                     WorkerCmd::RunPostTurnAsr { reply } => {
                         let res = session.run_post_turn_asr();
+                        if let Ok(mut guard) = worker_stats.lock() {
+                            *guard = session.runtime_stats();
+                        }
                         let _ = reply.send(res);
                     }
                 }
@@ -1191,6 +1505,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.gates_path.display().to_string());
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let state = Arc::new(P1aServerState {
         model_name,
         gates_name,
@@ -1202,21 +1517,32 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         tau_bc: ready.tau_bc,
         tau_barge: ready.tau_barge,
         default_audio_temperature: ready.audio_temperature,
+        audio_rep_penalty: ready.audio_rep_penalty,
+        audio_rep_window: ready.audio_rep_window,
+        text_rep_penalty: ready.text_rep_penalty,
+        first_clause_max_chars: ready.first_clause_max_chars,
+        clause_max_chars: ready.clause_max_chars,
         speak_mode: ready.speak_mode,
         live_mic_conditioner_enabled: config.live_mic_conditioner.enabled,
         default_seed: config.seed,
         active_ws_epoch: AtomicU64::new(0),
+        active_connections: Arc::clone(&active_conns),
+        runtime_stats,
+        event_logger,
         worker_tx: cmd_tx,
     });
 
     eprintln!(
-        "[lfm3-duplex serve-p1a] Ready (loop_depth={}, audio_temperature={:.2}, ws=ws://{}:{}/ws)",
-        ready.loop_depth, ready.audio_temperature, config.host, config.port,
+        "[lfm3-duplex serve-p1a] Ready (loop_depth={}, audio_temperature={:.2}, log_file={:?}, ws=ws://{}:{}/ws)",
+        ready.loop_depth,
+        ready.audio_temperature,
+        state.event_logger.path_string(),
+        config.host,
+        config.port,
     );
     println!("READY http://{}:{}", config.host, config.port);
     let _ = std::io::stdout().flush();
 
-    let active_conns = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(s) => s,
@@ -1324,5 +1650,88 @@ mod tests {
             assert!((a - b).abs() < 2e-4, "mismatch: {a} vs {b}");
         }
         assert!(pcm_le_i16_bytes_to_f32(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn utc_iso8601_formats_epoch_and_known_date_accurately() {
+        assert_eq!(format_utc_iso8601(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        // 2026-12-27T15:30:45.123Z = 20814 days * 86400 + 15*3600 + 30*60 + 45 = 1_798_385_445s
+        let ts = UNIX_EPOCH + Duration::from_secs(1_798_385_445) + Duration::from_millis(123);
+        assert_eq!(format_utc_iso8601(ts), "2026-12-27T15:30:45.123Z");
+    }
+
+    #[test]
+    fn event_logger_and_health_payload_expose_observability_fields() {
+        let log_path = std::env::temp_dir().join(format!(
+            "lfm3_duplex_p1a_server_test_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let logger = Arc::new(EventLogger::open(Some(log_path.clone())).unwrap());
+        logger.log(1, "connected", json!({"speak_mode": "clause-audio"}));
+        logger.log(1, "disconnected", json!({"reason": "client_close"}));
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let first: Value = serde_json::from_str(&lines[0]).unwrap();
+        let second: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(first["event"], "connected");
+        assert!(first["ts"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(second["event"], "disconnected");
+        assert_eq!(second["data"]["reason"], "client_close");
+
+        let (tx, _rx) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(LiveSessionRuntimeStats {
+            session_state: crate::live_session::P1aLiveState::Speaking,
+            completed_turns: 3,
+            echo_suppressed_total: 4,
+            barge_in_total: 1,
+            kv_compacted_total: 2,
+        }));
+        let state = P1aServerState {
+            model_name: "v19_merged_model".into(),
+            gates_name: "gates.safetensors".into(),
+            backend_label: "metal".into(),
+            precision_label: "f16".into(),
+            loop_depth: 1,
+            barge_enc_dim: 2048,
+            tau_speak: 0.48,
+            tau_bc: 0.52,
+            tau_barge: 0.60,
+            default_audio_temperature: 0.4,
+            audio_rep_penalty: 1.2,
+            audio_rep_window: 64,
+            text_rep_penalty: 1.1,
+            first_clause_max_chars: 16,
+            clause_max_chars: 24,
+            speak_mode: SpeakMode::ClauseAudio,
+            live_mic_conditioner_enabled: true,
+            default_seed: 20_261_225,
+            active_ws_epoch: AtomicU64::new(1),
+            active_connections: Arc::new(AtomicUsize::new(2)),
+            runtime_stats: stats,
+            event_logger: logger,
+            worker_tx: tx,
+        };
+        let health = build_health_payload(&state);
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["active_connections"], 2);
+        assert_eq!(health["session_state"], "SPEAKING");
+        assert_eq!(health["completed_turns"], 3);
+        assert_eq!(health["echo_suppressed_total"], 4);
+        assert_eq!(health["barge_in_total"], 1);
+        assert_eq!(health["audio_rep_penalty"], json!(1.2f32));
+        assert_eq!(health["audio_rep_window"], 64);
+        assert_eq!(health["text_rep_penalty"], json!(1.1f32));
+        assert_eq!(health["first_clause_max_chars"], 16);
+        assert_eq!(health["clause_max_chars"], 24);
+        assert_eq!(health["log_file"], log_path.display().to_string());
+
+        let _ = std::fs::remove_file(&log_path);
     }
 }

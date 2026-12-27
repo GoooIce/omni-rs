@@ -10,6 +10,7 @@ pub mod demo;
 pub mod engine;
 pub mod error;
 pub mod live_mic;
+pub mod live_session;
 pub mod p1a_engine;
 pub mod p1a_gate;
 pub mod p1a_server;
@@ -54,9 +55,10 @@ pub use live_mic::{
     LiveTextHistory, LiveTurnAudioBuffer,
 };
 pub use p1a_engine::{
-    LiveP1aChunkOutput, LiveP1aSession, LiveUserTranscript, P1A_QA_SYSTEM_PROMPT,
-    P1A_TTS_BC_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, P1aLiveState,
-    P1aTemplateIds, P1aTurnTtfa, summarize_p1a_outputs,
+    LIVE_PURE_IDLE_MAX_RMS_DB, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
+    LiveUserTranscript, METAL_MAX_PREFILL_TOKENS, P1A_QA_SYSTEM_PROMPT, P1A_TTS_BC_SYSTEM_PROMPT,
+    P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, P1aLiveState, P1aTemplateIds, P1aTurnTtfa,
+    is_live_pure_idle, metal_prefill_chunk_ranges, should_skip_clause_tts, summarize_p1a_outputs,
 };
 pub use p1a_gate::{
     ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, BargeInGateV2, CausalAcousticStateV2,
