@@ -10,6 +10,7 @@
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -64,10 +65,7 @@ DEFAULT_V13B_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v13_devna
 DEFAULT_V14A_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14_route_a" / "ckpt_v14a" / "best"
 DEFAULT_V14B_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14_route_a" / "ckpt_v14b" / "best"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14_route_a"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v14_route_a_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v14_route_a_preview"
 
 
 @torch.no_grad()

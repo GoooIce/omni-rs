@@ -561,7 +561,7 @@ def run_codec_roundtrip_diagnostic(
     caps = local_capabilities()
     if not caps["lfm3_codec"]:
         raise RuntimeError(
-            "本机未就绪 LiquidCodec 环境（需要 /Users/goooice/models/LiquidAI/LFM3-Omni-2B 与 artifacts/looplfm3/.venv）。"
+            "本机未就绪 LiquidCodec 环境（需要 ~/models/LiquidAI/LFM3-Omni-2B 与 artifacts/looplfm3/.venv）。"
         )
     _, asst_24k = extract_clip_tracks(project, clip)
     asst_spans = [s for s in clip.track_spans if s.track == "assistant"]

@@ -17,6 +17,7 @@ Strict invariants enforced in code:
 """
 
 from __future__ import annotations
+import os
 
 from datetime import datetime, timezone
 import json
@@ -39,7 +40,7 @@ READONLY_V14C_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14c_not
 OOD_E01_E10_JSONL = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10" / "test.jsonl"
 SCALED_MANIFEST = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_scaled_v11" / "dataset" / "dataset_manifest.json"
 RELEASE_BINARY = REPO_ROOT / "target" / "release" / "lfm3-duplex"
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 
 # Locked blind-test voices (NEVER allowed in RSI training or training-side simulation)
 FORBIDDEN_OOD_VOICES: Set[str] = {

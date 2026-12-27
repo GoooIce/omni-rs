@@ -32,6 +32,24 @@ PREFERRED_CHAT_MODELS: Tuple[str, ...] = (
     "auto/kimi-k3.1-pro-highspeed",
 )
 
+LOW_TIER_CHAT_MODELS: Tuple[str, ...] = (
+    "auto/hy4-flash-free",
+)
+
+
+def classify_chat_model_tier(model_id: Optional[str]) -> str:
+    """Classify a judge/chat backend ID into `standard`, `free_low_tier`, `heuristic`, or `unavailable`."""
+    if not model_id:
+        return "unavailable"
+    mid = str(model_id).strip().lower()
+    if not mid or mid in ("none", "unavailable"):
+        return "unavailable"
+    if mid == "heuristic":
+        return "heuristic"
+    if mid in LOW_TIER_CHAT_MODELS or "free" in mid or mid.endswith("-lite") or mid.endswith("-nano"):
+        return "free_low_tier"
+    return "standard"
+
 READONLY_TTS_CACHE_DIRS: Tuple[Path, ...] = (
     REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_v10_scale" / "tts_cache",
     REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_v8_multivoice" / "tts_cache",
@@ -57,6 +75,7 @@ class MagpieChatClient:
         self.preferred_models = tuple(preferred_models)
         self.timeout_s = timeout_s
         self.model_id: Optional[str] = None
+        self.model_tier: str = "unavailable"
         self.supports_reasoning_none: bool = False
         self.available: bool = False
         self.probe_info: Dict[str, Any] = {}
@@ -69,7 +88,13 @@ class MagpieChatClient:
                 payload = json.loads(resp.read().decode("utf-8"))
         except Exception as e:
             self.available = False
-            self.probe_info = {"available": False, "error": str(e), "fallback": "frozen_stock_lfm3"}
+            self.model_tier = "unavailable"
+            self.probe_info = {
+                "available": False,
+                "model_tier": "unavailable",
+                "error": str(e),
+                "fallback": "frozen_stock_lfm3",
+            }
             return self.probe_info
 
         models_by_id: Dict[str, Dict[str, Any]] = {}
@@ -102,12 +127,23 @@ class MagpieChatClient:
                 timeout_s=15.0,
             )
             if ok and text and "ok" in text.lower():
+                tier = classify_chat_model_tier(mid)
+                tier_warning: Optional[str] = None
+                if tier == "free_low_tier":
+                    tier_warning = (
+                        f"JUDGE_DRIFT_WARNING: Magpie probe fell back to free/low-tier model "
+                        f"{mid!r} (tier={tier}); semantic scores are NOT comparable with standard-tier baselines."
+                    )
+                    print(f"[MagpieChatClient] {tier_warning}", flush=True)
                 self.model_id = mid
+                self.model_tier = tier
                 self.supports_reasoning_none = has_none
                 self.available = True
                 self.probe_info = {
                     "available": True,
                     "model_id": mid,
+                    "model_tier": tier,
+                    "tier_warning": tier_warning,
                     "supports_reasoning_none": has_none,
                     "probe_latency_s": round(time.perf_counter() - t0, 2),
                     "total_models_discovered": len(models_by_id),
@@ -115,8 +151,10 @@ class MagpieChatClient:
                 return self.probe_info
 
         self.available = False
+        self.model_tier = "unavailable"
         self.probe_info = {
             "available": False,
+            "model_tier": "unavailable",
             "error": "no_responsive_chat_model",
             "candidates_tried": candidates[:6],
             "fallback": "frozen_stock_lfm3",

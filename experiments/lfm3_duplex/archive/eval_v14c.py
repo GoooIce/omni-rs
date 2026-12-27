@@ -10,10 +10,11 @@ Compares on the locked benchmark (7 OOD E01-E10 + 3 Human H01-H03 + 5 fixed OOD 
 Verifies 1:1 Rust-compatible static merge (`142 LM + 6 AudioProjector + 64 DepthDecoder`, 0 OPF params)
 and renders 8 `ffprobe`-verified 48 kHz stereo AAC `.m4a` previews (`E01`, `E02`, `E03`, `E04`, `E05`,
 `E09`, `H01`, `H03`) at the optimal `V14c` temperature into:
-`/Users/goooice/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v14c_closeout_preview/`.
+`~/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v14c_closeout_preview/`.
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -56,10 +57,7 @@ DEFAULT_V14B_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14_route
 DEFAULT_V15_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v15_short_think" / "ckpt_v15" / "best"
 DEFAULT_V14C_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14c_nothink_closeout" / "ckpt_v14c" / "best"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14c_nothink_closeout"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v14c_closeout_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v14c_closeout_preview"
 
 
 def collect_nothink_at_temp(

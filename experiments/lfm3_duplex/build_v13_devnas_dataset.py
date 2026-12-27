@@ -335,7 +335,7 @@ sys.stdout.buffer.write(buf.getvalue())
             flush=True,
         )
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "devnas", "/home/devnas/.local/bin/uv run --no-project --with pyarrow python -"],
+            ["ssh", "-o", "BatchMode=yes", "devnas", "$HOME/.local/bin/uv run --no-project --with pyarrow python -"],
             input=remote_py.encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

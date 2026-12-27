@@ -12,6 +12,7 @@ and Stage 3 (full closed-loop `eval_zh_duplex.py` with `DepthDecoder` + `LiquidC
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 from contextlib import contextmanager
@@ -702,7 +703,7 @@ def _render_summary_md(report: Dict[str, Any]) -> str:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="BaseRSI ReKey feasibility probe for lfm3-duplex <|duplex_out|>")
     p.add_argument("--model-dir", type=Path, default=Path("artifacts/lfm3_duplex/v6_merged_model"))
-    p.add_argument("--stock-model-dir", type=Path, default=Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B"))
+    p.add_argument("--stock-model-dir", type=Path, default=Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B"))))
     p.add_argument("--dataset-dir", type=Path, default=Path("artifacts/lfm3_duplex/synth_real_v6"))
     p.add_argument("--output-dir", type=Path, default=Path("artifacts/lfm3_duplex/rekey_probe_v6"))
     p.add_argument("--device", default="mps")

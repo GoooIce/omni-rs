@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage-1 continuous Chinese speech direct-QA alignment SFT trainer (P0-1).
 
-Trains strictly from clean stock `/Users/goooice/models/LiquidAI/LFM3-Omni-2B` (zero v6 weights,
+Trains strictly from clean stock `~/models/LiquidAI/LFM3-Omni-2B` (zero v6 weights,
 zero KL lock, zero 160 ms fragmentation delimiters) over continuous 160 ms `AudioEncoderStream`
 pre-projector features (`[N_tok, 768]`).
 
@@ -16,6 +16,7 @@ and `stage1_config.json`) — NEVER copies the base `model.safetensors`.
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import hashlib
@@ -45,7 +46,7 @@ from train_zh_duplex import (
     _resolve_dtype,
 )
 
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 DEFAULT_DATASET_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11" / "dataset"
 DEFAULT_OUT_ROOT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11"
 

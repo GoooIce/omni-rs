@@ -12,10 +12,11 @@ Strictly apples-to-apples metric parity with historical `V10_D2` (`v10_combo_d2_
   - Verifies `V14c` 1:1 Rust static merge + `p1a_gates.safetensors` manifest.
   - Renders 8 `ffprobe`-verified time-aligned dual-track 48 kHz stereo AAC `.m4a` previews
     (70L/30R user + 30L/70R assistant, 128 kbps, `+faststart`) into
-    `/Users/goooice/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage2_p1a_preview/`.
+    `~/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage2_p1a_preview/`.
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -71,10 +72,7 @@ from train_zh_duplex import _import_loop_lfm3, _resolve_device, _resolve_dtype
 
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage2_p1a_duplex_v14c"
 DEFAULT_GATES_PATH = DEFAULT_OUT_DIR / "p1a_gates.safetensors"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage2_p1a_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage2_p1a_preview"
 
 PREVIEW_SPECS: List[Tuple[str, str]] = [
     ("test_E01_barge_in", "E01_barge_in_p1a.m4a"),

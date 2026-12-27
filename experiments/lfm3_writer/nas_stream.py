@@ -48,7 +48,7 @@ def build_nas_ssh_command(
 ) -> list[str]:
     """Construct a safe non-interactive SSH command to execute a stdin Python worker on NAS."""
     if needs_pyarrow:
-        remote = "/home/devnas/.local/bin/uv run --no-project --with pyarrow python -"
+        remote = "$HOME/.local/bin/uv run --no-project --with pyarrow python -"
     else:
         remote = "python3 -"
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, remote]

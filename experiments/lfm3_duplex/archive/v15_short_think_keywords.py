@@ -8,6 +8,7 @@ topic and final pivot/question stay inside the 8-token budget!).
 """
 
 from __future__ import annotations
+import os
 
 import json
 from pathlib import Path
@@ -110,7 +111,7 @@ def summarize_token_lengths(lengths: Sequence[int]) -> Dict[str, Any]:
 
 if __name__ == "__main__":
     from transformers import AutoProcessor
-    proc = AutoProcessor.from_pretrained("/Users/goooice/models/LiquidAI/LFM3-Omni-2B", trust_remote_code=True)
+    proc = AutoProcessor.from_pretrained(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")), trust_remote_code=True)
     tok = proc.tokenizer
 
     repo = Path(__file__).resolve().parents[2]

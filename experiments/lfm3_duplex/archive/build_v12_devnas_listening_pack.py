@@ -16,7 +16,7 @@ Streams two small, strictly zero-leakage subsets from `devnas` into
      - Feeds real-microphone `speech_asr`, `human_nothink_mixed_bridge`, and Cross-modal Listener OPF.
 
 Extracts continuous 160 ms `AudioEncoderStream` features (`devnas_stream_enc_cache.pt`) using clean
-stock `/Users/goooice/models/LiquidAI/LFM3-Omni-2B` and verifies strict zero-leakage before saving.
+stock `~/models/LiquidAI/LFM3-Omni-2B` and verifies strict zero-leakage before saving.
 """
 
 from __future__ import annotations
@@ -182,7 +182,7 @@ sys.stdout.buffer.write(buf.getvalue())
 """
     print(f"[devnas] Streaming up to {n_target} clean Chinese samples from minimind/omni/sft_a2a.parquet...", flush=True)
     proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "devnas", "/home/devnas/.local/bin/uv run --no-project --with pyarrow python -"],
+        ["ssh", "-o", "BatchMode=yes", "devnas", "$HOME/.local/bin/uv run --no-project --with pyarrow python -"],
         input=remote_py.encode("utf-8"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

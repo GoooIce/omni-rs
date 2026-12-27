@@ -15,6 +15,7 @@ and persistent Global KV cache tensors across prompt lengths (`256, 1024, 2048`)
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -408,7 +409,7 @@ def benchmark_latency_and_kv(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Table-6 Matched Continuation PPL & Latency Evaluator for U-MoLT")
-    ap.add_argument("--model", default="/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+    ap.add_argument("--model", default=os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
     ap.add_argument("--adapter", required=True, help="Trained unified U-MoLT adapter dir")
     ap.add_argument("--ced-adapter", default=None, help="Optional R=1 CED baseline dir (e.g. E4)")
     ap.add_argument("--v2-pools", required=True)

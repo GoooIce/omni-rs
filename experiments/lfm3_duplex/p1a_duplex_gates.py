@@ -19,6 +19,7 @@ Implements the exact `P1a` protocol from `defrag_protocol_design.md`:
 """
 
 from __future__ import annotations
+import os
 
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -37,7 +38,7 @@ import torch.nn.functional as F
 from transformers.cache_utils import DynamicCache
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 V14C_CKPT_DIR = (
     REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14c_nothink_closeout" / "ckpt_v14c" / "best"
 )

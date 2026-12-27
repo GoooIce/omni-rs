@@ -912,7 +912,7 @@ def run_native_rust_verification(
 ) -> Dict[str, Any]:
     lfm3_bin = REPO_ROOT / "target/release/lfm3-omni"
     r2t2_bin = REPO_ROOT / "target/release/r2t2"
-    r2t2_model = Path("/Users/goooice/models/Confucius4-R2T2")
+    r2t2_model = Path(os.environ.get("R2T2_MODEL_DIR", str(Path.home() / "models" / "Confucius4-R2T2")))
     if not r2t2_model.exists():
         r2t2_model = REPO_ROOT / "models/Confucius4-R2T2"
     if not lfm3_bin.is_file() or not r2t2_bin.is_file() or not r2t2_model.is_dir():
@@ -1580,7 +1580,7 @@ def run_experiment(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="BaseRSI Track 84-A Chinese tone expression internalization")
-    ap.add_argument("--model", default="/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+    ap.add_argument("--model", default=os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
     ap.add_argument("--output-dir", default="artifacts/looplfm3/basersi_tone_84a")
     ap.add_argument("--tones", default="gentle,emphatic")
     ap.add_argument("--device", default="mps")

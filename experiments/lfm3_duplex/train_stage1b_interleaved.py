@@ -2,7 +2,7 @@
 """Stage-1b minimal probe trainer: interleaved Chinese speech supervision (V11-B1 vs V11-B2).
 
 Warm-starts cleanly from Stage-1 `S1-C` (`ckpt_s1_c/best`, rank=16 -> embedded losslessly into
-rank=32/alpha=64 LM LoRA relative to clean stock `/Users/goooice/models/LiquidAI/LFM3-Omni-2B`,
+rank=32/alpha=64 LM LoRA relative to clean stock `~/models/LiquidAI/LFM3-Omni-2B`,
 ZERO `v6` weights/data, ZERO old KL lock).
 
 Two controlled ablation arms (identical data, seed, order, steps, LM LR):
@@ -16,6 +16,7 @@ statically back into stock `model.safetensors` with zero shape changes and zero 
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import hashlib
@@ -45,7 +46,7 @@ from train_zh_duplex import (
     _resolve_dtype,
 )
 
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 DEFAULT_S1C_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11" / "ckpt_s1_c" / "best"
 DEFAULT_DATASET_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_depthdecoder_probe_v11" / "dataset"
 DEFAULT_ENC_CACHE = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11" / "dataset" / "stream_enc_cache.pt"

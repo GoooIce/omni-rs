@@ -12,6 +12,7 @@ Evaluates all models on the exact locked benchmark:
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -51,10 +52,7 @@ from train_zh_duplex import _import_loop_lfm3, _resolve_device, _resolve_dtype
 DEFAULT_B2_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_depthdecoder_probe_v11" / "ckpt_v11_b2" / "best"
 DEFAULT_B3_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_scaled_v11" / "ckpt_v11_b3" / "best"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_scaled_v11"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_scaled_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_scaled_preview"
 
 
 def render_tts_stereo_m4a_48k(asst_24k: Sequence[float], out_m4a: Path) -> Dict[str, Any]:

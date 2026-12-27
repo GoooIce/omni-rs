@@ -1179,5 +1179,136 @@ class TestChampionInferenceDefaults(unittest.TestCase):
             self.assertGreaterEqual(len(rows), 1)
 
 
+class TestMagpieJudgeDriftDetection(unittest.TestCase):
+    def _make_ep(self, idx: int, backend: str, family: str = "multi_constraint_qa", score: float = 0.8) -> Dict[str, Any]:
+        return {
+            "episode_id": f"ep_{idx:02d}",
+            "rsi_family": family,
+            "user_intent": "静音测试" if family == "hard_noise_idle" else "正常多约束问答",
+            "timing_score": 1.0,
+            "align_cer": None if family == "hard_noise_idle" else 0.12,
+            "semantic": {
+                "semantic_score": score,
+                "constraint_hit_rate": score,
+                "on_topic": score >= 0.5,
+                "repetition_loop": False,
+                "judge_backend": backend,
+            },
+        }
+
+    def test_standard_judge_is_comparable_with_zero_warnings(self) -> None:
+        from multi_axis_judge import summarize_judge_health
+
+        records = [self._make_ep(i, "auto/deepseek-v4.1-flash") for i in range(10)]
+        # Silence episodes using heuristic must NOT pollute voiced fallback rate.
+        records.extend([self._make_ep(10 + i, "heuristic", family="hard_noise_idle", score=1.0) for i in range(5)])
+
+        health = summarize_judge_health(records, emit_warning=False)
+        self.assertEqual(health["dominant_judge_backend"], "auto/deepseek-v4.1-flash")
+        self.assertEqual(health["judge_backend_counts"], {"auto/deepseek-v4.1-flash": 10})
+        self.assertEqual(health["voiced_heuristic_fallback_count"], 0)
+        self.assertAlmostEqual(health["voiced_heuristic_fallback_rate"], 0.0, places=4)
+        self.assertEqual(health["judge_drift_warnings"], [])
+        self.assertTrue(health["semantic_score_comparable"])
+
+    def test_heuristic_fallback_above_10pct_marks_non_comparable_and_warns(self) -> None:
+        from multi_axis_judge import summarize_judge_health
+
+        records = [self._make_ep(i, "auto/deepseek-v4.1-flash") for i in range(8)]
+        records.extend([self._make_ep(8 + i, "heuristic", score=0.0) for i in range(2)])
+
+        health = summarize_judge_health(records, emit_warning=False)
+        self.assertEqual(health["voiced_heuristic_fallback_count"], 2)
+        self.assertAlmostEqual(health["voiced_heuristic_fallback_rate"], 0.2, places=4)
+        self.assertFalse(health["semantic_score_comparable"])
+        self.assertTrue(any("JUDGE_DRIFT_WARNING" in w for w in health["judge_drift_warnings"]))
+
+    def test_free_low_tier_model_drift_triggers_tier_warning_and_blocks_fake_semantic_promotion(self) -> None:
+        from magpie_client import MagpieChatClient, classify_chat_model_tier
+        from multi_axis_judge import summarize_judge_health
+
+        self.assertEqual(classify_chat_model_tier("auto/deepseek-v4.1-flash"), "standard")
+        self.assertEqual(classify_chat_model_tier("auto/hy4-flash-free"), "free_low_tier")
+        self.assertEqual(classify_chat_model_tier("heuristic"), "heuristic")
+
+        # Simulated probe landing on auto/hy4-flash-free records tier_warning explicitly
+        client = MagpieChatClient(preferred_models=("auto/hy4-flash-free",))
+        fake_models = {"data": [{"id": "auto/hy4-flash-free", "reasoning_levels": ["none"]}]}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps(fake_models).encode("utf-8")
+
+        import magpie_client as mc
+        orig_open = mc._NO_PROXY_OPENER.open
+        orig_raw = client._raw_chat
+        try:
+            mc._NO_PROXY_OPENER.open = lambda req, timeout=8.0: _FakeResp()  # type: ignore[assignment]
+            client._raw_chat = lambda *a, **kw: (True, '{"ok": true}')  # type: ignore[assignment]
+            info = client.probe()
+        finally:
+            mc._NO_PROXY_OPENER.open = orig_open  # type: ignore[assignment]
+            client._raw_chat = orig_raw  # type: ignore[assignment]
+
+        self.assertTrue(info["available"])
+        self.assertEqual(info["model_tier"], "free_low_tier")
+        self.assertIn("JUDGE_DRIFT_WARNING", str(info["tier_warning"]))
+
+        # Summarize health on free-tier judge records
+        drift_records = [self._make_ep(i, "auto/hy4-flash-free", score=0.15) for i in range(10)]
+        health = summarize_judge_health(drift_records, emit_warning=False)
+        self.assertEqual(health["dominant_judge_backend"], "auto/hy4-flash-free")
+        self.assertFalse(health["semantic_score_comparable"])
+        self.assertTrue(any("free/low-tier" in w for w in health["judge_drift_warnings"]))
+
+        # Promotion gate: backend mismatch must NOT allow semantic-only promotion as clean baseline
+        gate = TestParetoPromotionGate()
+        ch_b = gate._base_blind()
+        ca_b = json.loads(json.dumps(ch_b))
+        ch_c = dict(
+            gate._base_canary(),
+            dominant_judge_backend="auto/deepseek-v4.1-flash",
+            semantic_score_comparable=True,
+            composite_canary=0.70,
+            timing_score=0.95,
+            align_cer_mean=0.18,
+        )
+        ca_c = dict(
+            gate._base_canary(),
+            dominant_judge_backend="auto/hy4-flash-free",
+            semantic_score_comparable=False,
+            composite_canary=0.80,
+            timing_score=0.95,
+            align_cer_mean=0.18,
+        )
+        verdict = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c, mode="full")
+        self.assertEqual(verdict["decision"], "ROLLED_BACK")
+        self.assertFalse(verdict["semantic_score_comparable"])
+        self.assertTrue(any("JUDGE_DRIFT_WARNING" in w for w in verdict["judge_drift_warnings"]))
+
+        # Promotion gate (gates-only): strong objective timing gain (+0.03) is NOT silently killed
+        # as a fake regression when external judge drifted downward on semantic_score
+        ca_c_timing = dict(
+            gate._base_canary(),
+            dominant_judge_backend="auto/hy4-flash-free",
+            semantic_score_comparable=False,
+            composite_canary=0.61,
+            timing_score=0.99,
+            early_onset_count=0,
+            align_cer_mean=0.17,
+        )
+        ch_c_timing = dict(ch_c, timing_score=0.95, early_onset_count=1, align_cer_mean=0.18)
+        verdict_obj = evaluate_pareto_promotion(ch_b, ca_b, ch_c_timing, ca_c_timing, mode="gates-only")
+        self.assertEqual(verdict_obj["decision"], "PROMOTED")
+        self.assertFalse(verdict_obj["semantic_score_comparable"])
+        self.assertTrue(any("JUDGE_DRIFT_WARNING" in w for w in verdict_obj["judge_drift_warnings"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ Example:
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -79,10 +80,7 @@ from rsi_ledger import (
 from targeted_synthesizer import synthesize_backbone_hard_cases, synthesize_timing_hard_cases
 from user_simulator import build_rotating_unseen_canary, run_simulation_suite
 
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/rsi_round1_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/rsi_round1_preview"
 
 
 def ensure_round0_baseline(

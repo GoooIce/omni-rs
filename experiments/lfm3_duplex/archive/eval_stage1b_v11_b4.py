@@ -13,6 +13,7 @@ Supports:
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 from contextlib import contextmanager
@@ -57,10 +58,7 @@ DEFAULT_B3_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_scaled_v11"
 DEFAULT_B4A_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_decoupled_v11_b4" / "ckpt_v11_b4a" / "best"
 DEFAULT_B4B_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_decoupled_v11_b4" / "ckpt_v11_b4b" / "best"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_decoupled_v11_b4"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v11_b4_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v11_b4_preview"
 
 
 @contextmanager

@@ -9,10 +9,11 @@ lightweight `p1a_gates_v2.safetensors` (`DuplexListenGateV2` + `BargeInGateV2`) 
 Strictly apples-to-apples metric parity with historical `V10_D2` and `Stage-2 v1`
 (`stage2_p1a_duplex_v14c/stage2_p1a_report.json`), plus 8 `ffprobe`-verified dual-track `.m4a`
 mobile previews in:
-  `/Users/goooice/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage2b_p1a_v2_preview/`.
+  `~/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage2b_p1a_v2_preview/`.
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -50,10 +51,7 @@ from train_zh_duplex import _import_loop_lfm3, _resolve_device, _resolve_dtype
 
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage2b_p1a_gate_polish"
 DEFAULT_GATES_PATH = DEFAULT_OUT_DIR / "p1a_gates_v2.safetensors"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage2b_p1a_v2_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage2b_p1a_v2_preview"
 
 PREVIEW_SPECS_V2: List[Tuple[str, str]] = [
     ("test_E01_barge_in", "E01_barge_in_v2.m4a"),

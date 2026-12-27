@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage 13a (`V13a_listener`): Scaled 5.5k+ No-Think Chinese Listener + JEPA-Anything OPF.
 
-Starts from clean stock `/Users/goooice/models/LiquidAI/LFM3-Omni-2B` with:
+Starts from clean stock `~/models/LiquidAI/LFM3-Omni-2B` with:
   - Fresh `LM LoRA` (`rank=32, alpha=64`, 32.21M trainable params) — zero residual `<think>` habit
   - Optional gentle `AudioProjector` tuning (`5.77M`, 6 tensors verified 1:1 with `model.safetensors`)
     so continuous 160 ms streaming Mandarin features align directly onto the Chinese text manifold

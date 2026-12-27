@@ -58,16 +58,10 @@ from duplex_studio.schema import (  # noqa: E402
 SAMPLE_RATE = 24_000
 DEFAULT_ENDPOINT = "http://127.0.0.1:3425/v1/audio/speech"
 DEFAULT_MODEL = "minimax-design/speech-2.8-hd"
-DEFAULT_SCRIPT_MD = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/omni-rs-duplex-recording-scripts-batch1.md"
-)
+DEFAULT_SCRIPT_MD = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/omni-rs-duplex-recording-scripts-batch1.md"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_synth"
 DEFAULT_CORPUS_DIR = REPO_ROOT / "duplex-corpus"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/minimax_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/minimax_preview"
 
 TRAIN_USER_VOICES: Tuple[str, ...] = ("Casual_Guy", "Lively_Girl", "Deep_Voice_Man")
 TEST_USER_VOICES: Tuple[str, ...] = ("Wise_Woman", "Friendly_Person")

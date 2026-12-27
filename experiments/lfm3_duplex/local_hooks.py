@@ -8,7 +8,7 @@ Provides:
      (`models/Breeze-TTS-2`) with silence trimming and content-hashed caching (plus safe
      fallback for ultra-short 1-char backchannels if Breeze-TTS-2 outputs near-silence).
   3. Real `LiquidCodec` 12.5 Hz 12-codebook encoding and 24 kHz decoding loaded directly
-     from `/Users/goooice/models/LiquidAI/LFM3-Omni-2B/audio_tokenizer`.
+     from `~/models/LiquidAI/LFM3-Omni-2B/audio_tokenizer`.
   4. Real Chinese ASR verifiers:
      - `transcribe_wav_r2t2`: local `target/release/r2t2` (`models/Confucius4-R2T2`).
      - `transcribe_pcm_lfm3`: in-process frozen unmodified `LFM3-Omni-2B` ASR.
@@ -44,7 +44,7 @@ from contract import (
 )
 from synth_zh_duplex import read_wav_mono_f32, write_wav_ieee_f32
 
-DEFAULT_LFM3_MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+DEFAULT_LFM3_MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 DEFAULT_LFM3_HF_REPO = "LiquidAI/LFM3-Omni-2B"
 DEFAULT_BREEZE_BIN = REPO_ROOT / "target" / "release" / "breeze-tts"
 DEFAULT_BREEZE_MODEL_DIR = REPO_ROOT / "models" / "Breeze-TTS-2"

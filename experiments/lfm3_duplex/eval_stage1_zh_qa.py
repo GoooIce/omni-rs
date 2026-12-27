@@ -16,6 +16,7 @@ Evaluates Stock vs Arm S1-A (`lm_lora_only`) vs Arm S1-B (`lm_lora_plus_projecto
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 from contextlib import contextmanager
@@ -47,12 +48,9 @@ import local_hooks as LH
 from synth_zh_duplex import write_wav_pcm16
 from train_zh_duplex import DuplexT1LoRAModel, _import_loop_lfm3, _resolve_device, _resolve_dtype
 
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/p0_v11_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/p0_v11_preview"
 
 QA_SYSTEM_PROMPT = RD.QA_SYSTEM_PROMPT
 ASR_SYSTEM_PROMPT = RD.ASR_SYSTEM_PROMPT

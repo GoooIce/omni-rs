@@ -24,11 +24,11 @@ CUES_OUT = HERE / "narration-cues.json"
 WORK_DIR = Path(
     os.environ.get(
         "RSI_TTS_WORKDIR",
-        "/Users/goooice/.gemini/antigravity/brain/de2d03f2-c113-4758-b348-7e813457ed09/scratch/tts",
+        str(REPO_ROOT / "artifacts" / "rsi_3d_tts"),
     )
 )
 BREEZE_BIN = REPO_ROOT / "target/release/breeze-tts"
-SOUND_PRO_SCRIPT = Path("/Users/goooice/.gemini/config/skills/sound-pro/scripts/audio.py")
+SOUND_PRO_SCRIPT = Path(os.environ.get("SOUND_PRO_SCRIPT", str(Path.home() / ".gemini" / "config" / "skills" / "sound-pro" / "scripts" / "audio.py")))
 ANCHOR_WAV = WORK_DIR / "test_anchor.wav"
 ANCHOR_TEXT = "外环不让模型自己给自己打分，而是按历史错误率拉高薄弱题型的采样权重。"
 

@@ -22,6 +22,7 @@ using `P1a` continuous 160 ms `AudioEncoderStream` features:
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 from collections import deque
@@ -65,13 +66,10 @@ from eval_zh_duplex import normalize_zh_for_cer, zh_cer
 import local_hooks as LH
 from train_zh_duplex import DuplexT1LoRAModel, _import_loop_lfm3, _resolve_device, _resolve_dtype
 
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 DEFAULT_S1C_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11" / "ckpt_s1_c" / "best"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_depthdecoder_probe_v11"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_preview"
 
 TTS_INTERLEAVED_ZH_SYS = "请用自然清晰的中文逐字朗读以下内容。"
 

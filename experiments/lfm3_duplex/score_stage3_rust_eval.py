@@ -8,6 +8,7 @@ used for `V10_D2`, `Stage-2 v1`, and `Stage-2b v2 (Python MPS)`, renders all 8 `
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -38,10 +39,7 @@ import run_v8_eval_and_d1 as V8R
 import run_v9_benchmark as V9BENCH
 
 DEFAULT_STAGE3_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage3_rust_metal_v14c"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage3_rust_metal_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage3_rust_metal_preview"
 
 PREVIEW_SPECS_RUST: List[Tuple[str, str]] = [
     ("test_E01_barge_in", "E01_barge_in_rust.m4a"),

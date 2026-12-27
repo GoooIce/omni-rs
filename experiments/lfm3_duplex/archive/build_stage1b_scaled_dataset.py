@@ -23,6 +23,7 @@ Strict zero-leakage & maximal reuse:
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -77,7 +78,7 @@ from stage1b_scaled_corpus_bank import (
 )
 from synth_zh_duplex import read_wav_mono_f32, write_wav_pcm16
 
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 CORPUS_DIR = REPO_ROOT / "duplex-corpus"
 OOD_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
 S1_DATASET_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11" / "dataset"

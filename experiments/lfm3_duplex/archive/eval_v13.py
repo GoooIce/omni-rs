@@ -12,10 +12,11 @@ Evaluates all 4 checkpoints identically on:
   6. 1:1 static merge & Rust zero-change compatibility verification (`142` LM + `6` AudioProjector +
      `64` DepthDecoder, `0` OPF runtime params) against stock `model.safetensors`
   7. 8 mobile-playable 48 kHz stereo AAC `.m4a` previews (`128 kbps`, `+faststart`, `ffprobe` verified)
-     in `/Users/goooice/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v13_preview/`.
+     in `~/Library/Application Support/orca/chat-scratch/eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v13_preview/`.
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import json
@@ -69,10 +70,7 @@ DEFAULT_V12B_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_jepa_devn
 DEFAULT_V13A_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v13_devnas_scale" / "ckpt_v13a" / "best"
 DEFAULT_V13B_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v13_devnas_scale" / "ckpt_v13b" / "best"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v13_devnas_scale"
-DEFAULT_PREVIEW_DIR = Path(
-    "/Users/goooice/Library/Application Support/orca/chat-scratch/"
-    "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v13_preview"
-)
+DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/stage1b_v13_preview"
 
 
 def verify_v13_static_merge_rust_compat(full_omni: Any, ckpt_dir: Path, device: str, dtype: torch.dtype) -> Dict[str, Any]:

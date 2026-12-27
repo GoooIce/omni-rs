@@ -1590,7 +1590,7 @@ def build_human_audit_pack(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Issue #84-B: Chinese Input Tone Understanding Counterfactual Precheck & Fallbacks")
-    ap.add_argument("--model", type=Path, default=Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B"))
+    ap.add_argument("--model", type=Path, default=Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B"))))
     ap.add_argument("--output-dir", type=Path, default=REPO_ROOT / "artifacts/looplfm3/basersi_tone_84b")
     ap.add_argument("--breeze-bin", type=Path, default=REPO_ROOT / "target/release/breeze-tts")
     ap.add_argument("--breeze-model", type=Path, default=REPO_ROOT / "models/Breeze-TTS-2")

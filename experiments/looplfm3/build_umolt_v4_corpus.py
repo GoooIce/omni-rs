@@ -442,7 +442,7 @@ def gen_stepwise_code_state_item(full_omni, processor, rng: random.Random, lang:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build leakage-free v4 On-Policy + >802-tok U-MoLT corpus")
-    ap.add_argument("--model", default="/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+    ap.add_argument("--model", default=os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
     ap.add_argument("--v2-pools", default="artifacts/looplfm3/v2_cache/v2_s2_pools_bf16_f300.pt")
     ap.add_argument("--v3-pools", default="artifacts/looplfm3/v3_distill/v3_long_chain_sup_bf16.pt")
     ap.add_argument("--out-dir", default="artifacts/looplfm3/v4_corpus")

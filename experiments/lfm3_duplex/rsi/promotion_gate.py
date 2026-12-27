@@ -62,6 +62,7 @@ from multi_axis_judge import (
     detect_repetition_loop,
     judge_semantic_axis2,
     score_static_dynamic_barge_in_timing,
+    summarize_judge_health,
     transcribe_wavs_with_stock_asr,
 )
 from rsi_ledger import BARGE_IN_SCORER_VERSION, DEFAULT_TEXT_REPETITION_PENALTY, MODEL_DIR, RELEASE_BINARY
@@ -1032,6 +1033,7 @@ def _summarize_canary_episode_list(
     cer_mean = round(float(sum(cer_scores) / len(cer_scores)), 4) if cer_scores else 0.35
     clarity_sc = max(0.0, 1.0 - cer_mean)
     composite = round(0.35 * t_mean + 0.40 * s_mean + 0.25 * clarity_sc, 4)
+    judge_health = summarize_judge_health(per_ep, emit_warning=False)
     overall = {
         "n_episodes": len(per_ep),
         "timing_score": t_mean,
@@ -1042,6 +1044,7 @@ def _summarize_canary_episode_list(
         "repetition_count": sum(1 for r in per_ep if bool(r.get("repetition_loop", False))),
         "gibberish_count": sum(1 for r in per_ep if bool(r.get("gibberish", False))),
         "composite_canary": composite,
+        **judge_health,
     }
     return by_family, overall
 
@@ -1123,6 +1126,11 @@ def aggregate_paired_canary_seed_runs(
         })
 
     by_family, overall = _summarize_canary_episode_list(per_ep_merged)
+
+    # Aggregate judge backend health across ALL seed runs so single-seed drift is never hidden by median selection
+    all_seed_records = [rec for run in seed_runs for rec in run["per_episode"]]
+    agg_judge_health = summarize_judge_health(all_seed_records, emit_warning=True)
+    overall.update(agg_judge_health)
 
     per_seed_summaries: List[Dict[str, Any]] = []
     for s_idx, run in enumerate(seed_runs):
@@ -1496,30 +1504,107 @@ def evaluate_pareto_promotion(
     champ_early = int(champ_canary.get("early_onset_count", 0))
     cand_early = int(cand_canary.get("early_onset_count", 0))
 
-    # Strict improvement condition:
-    # - Standard (`full` / `backbone-only`): unseen canary improves >= +0.010 without blind crash,
-    #   OR blind improves >= +0.010 without canary crash.
-    # - Decoupled `gates-only` (backbone 100% frozen): also allow promotion when unseen canary
-    #   `timing_score` improves strictly by >= +0.015 with non-regressing `early_onset_count`,
-    #   non-regressing blind composite (>= -0.010), and bounded frozen-backbone canary jitter (>= -0.020),
-    #   so deterministic gate gains are not drowned out by 65%-weighted frozen-backbone semantic/ASR jitter.
-    strict_improved = (
-        (delta_canary >= 0.010 and delta_blind >= -0.010)
-        or (delta_blind >= 0.010 and delta_canary >= -0.010)
-        or (
-            mode == "gates-only"
-            and delta_canary_timing >= 0.015
-            and cand_early <= champ_early
-            and delta_blind >= -0.010
-            and delta_canary >= -0.020
+    # Judge comparability & drift guard: never silently treat degraded/drifted semantic scores
+    # as either a clean baseline/gain or a silent semantic regression.
+    champ_dom_judge = champ_canary.get("dominant_judge_backend")
+    cand_dom_judge = cand_canary.get("dominant_judge_backend")
+    champ_sem_comp = champ_canary.get("semantic_score_comparable", True)
+    cand_sem_comp = cand_canary.get("semantic_score_comparable", True)
+    judge_drift_warnings: List[str] = []
+    if (
+        champ_dom_judge is not None
+        and cand_dom_judge is not None
+        and str(champ_dom_judge) != str(cand_dom_judge)
+    ):
+        judge_drift_warnings.append(
+            f"JUDGE_DRIFT_WARNING: dominant_judge_backend mismatch "
+            f"(champion={champ_dom_judge!r} != candidate={cand_dom_judge!r}); "
+            "semantic_score delta is non-comparable."
+        )
+    if champ_sem_comp is False:
+        judge_drift_warnings.append(
+            "JUDGE_DRIFT_WARNING: champion canary semantic_score_comparable=False "
+            "(fallback or low-tier judge); cannot use as clean semantic baseline."
+        )
+    if cand_sem_comp is False:
+        judge_drift_warnings.append(
+            "JUDGE_DRIFT_WARNING: candidate canary semantic_score_comparable=False "
+            "(fallback or low-tier judge); cannot silently score semantic gain or regression."
+        )
+    for w in champ_canary.get("judge_drift_warnings") or []:
+        if w not in judge_drift_warnings:
+            judge_drift_warnings.append(str(w))
+    for w in cand_canary.get("judge_drift_warnings") or []:
+        if w not in judge_drift_warnings:
+            judge_drift_warnings.append(str(w))
+
+    semantic_score_comparable = (
+        (champ_sem_comp is not False)
+        and (cand_sem_comp is not False)
+        and not (
+            champ_dom_judge is not None
+            and cand_dom_judge is not None
+            and str(champ_dom_judge) != str(cand_dom_judge)
         )
     )
+    if judge_drift_warnings:
+        for w in judge_drift_warnings:
+            print(f"[PromotionGate] {w}", flush=True)
+
+    # Objective (judge-independent) canary score: timing + speech clarity (excluding drifted semantic_score).
+    champ_obj_canary = round(
+        0.58 * champ_can_timing + 0.42 * max(0.0, 1.0 - float(champ_canary.get("align_cer_mean", 0.35))),
+        4,
+    )
+    cand_obj_canary = round(
+        0.58 * cand_can_timing + 0.42 * max(0.0, 1.0 - float(cand_canary.get("align_cer_mean", 0.35))),
+        4,
+    )
+    delta_canary_objective = round(cand_obj_canary - champ_obj_canary, 4)
+
+    # Strict improvement condition:
+    # - When semantic judge is comparable:
+    #   * Standard (`full` / `backbone-only`): unseen canary improves >= +0.010 without blind crash,
+    #     OR blind improves >= +0.010 without canary crash.
+    #   * Decoupled `gates-only` (backbone 100% frozen): also allow promotion when unseen canary
+    #     `timing_score` improves strictly by >= +0.015 with non-regressing `early_onset_count`,
+    #     non-regressing blind composite (>= -0.010), and bounded frozen-backbone canary jitter (>= -0.020).
+    # - When semantic judge is NOT comparable (backend drift or heuristic fallback > 10%):
+    #   * Refuse to accept semantic_score / composite_canary alone as a clean baseline gain, AND
+    #     refuse to let a drifted semantic drop masquerade as a silent regression on objective gains:
+    #     only objective blind/timing gains (with non-regressing objective canary) are evaluated,
+    #     while `semantic_score_comparable=False` and `JUDGE_DRIFT_WARNING` are surfaced loudly.
+    if semantic_score_comparable:
+        strict_improved = (
+            (delta_canary >= 0.010 and delta_blind >= -0.010)
+            or (delta_blind >= 0.010 and delta_canary >= -0.010)
+            or (
+                mode == "gates-only"
+                and delta_canary_timing >= 0.015
+                and cand_early <= champ_early
+                and delta_blind >= -0.010
+                and delta_canary >= -0.020
+            )
+        )
+    else:
+        strict_improved = (
+            (delta_blind >= 0.010 and delta_canary_objective >= -0.010)
+            or (
+                mode == "gates-only"
+                and delta_canary_timing >= 0.015
+                and cand_early <= champ_early
+                and delta_blind >= -0.010
+                and delta_canary_objective >= -0.010
+            )
+        )
 
     hard_ok = len(hard_failures) == 0
     reg_ok = len(reg_failures) == 0
     promoted = hard_ok and reg_ok and strict_improved
 
     reasons: List[str] = []
+    if judge_drift_warnings:
+        reasons.extend(judge_drift_warnings)
     if promoted:
         reasons.append(
             f"PROMOTED ({mode}): All hard guardrails & zero-regression checks passed; "
@@ -1532,11 +1617,19 @@ def evaluate_pareto_promotion(
         reasons.extend(hard_failures)
         reasons.extend(reg_failures)
         if hard_ok and reg_ok and not strict_improved:
-            reasons.append(
-                f"No strict Pareto gain ({mode}): delta_canary={delta_canary:+.4f}, "
-                f"delta_canary_timing={delta_canary_timing:+.4f}, delta_blind={delta_blind:+.4f} "
-                f"(need >= +0.010 on canary/blind, or >= +0.015 canary timing in gates-only without regression)."
-            )
+            if not semantic_score_comparable:
+                reasons.append(
+                    f"No objective Pareto gain under non-comparable judge ({mode}): "
+                    f"delta_blind={delta_blind:+.4f}, delta_canary_timing={delta_canary_timing:+.4f}, "
+                    f"delta_canary_objective={delta_canary_objective:+.4f} "
+                    "(non-comparable semantic_score excluded from auto-promotion)."
+                )
+            else:
+                reasons.append(
+                    f"No strict Pareto gain ({mode}): delta_canary={delta_canary:+.4f}, "
+                    f"delta_canary_timing={delta_canary_timing:+.4f}, delta_blind={delta_blind:+.4f} "
+                    f"(need >= +0.010 on canary/blind, or >= +0.015 canary timing in gates-only without regression)."
+                )
 
     return {
         "decision": "PROMOTED" if promoted else "ROLLED_BACK",
@@ -1544,6 +1637,12 @@ def evaluate_pareto_promotion(
         "hard_guardrails_passed": hard_ok,
         "zero_regression_passed": reg_ok,
         "strict_improvement_passed": strict_improved,
+        "semantic_score_comparable": semantic_score_comparable,
+        "judge_drift_warnings": judge_drift_warnings,
+        "dominant_judge_backend": {
+            "champion": champ_dom_judge,
+            "candidate": cand_dom_judge,
+        },
         "reasons": reasons,
         "paired_eval_seeds": {
             "champ_canary": ch_can_seed,
@@ -1562,6 +1661,7 @@ def evaluate_pareto_promotion(
             "champ_canary_composite": champ_can_comp,
             "cand_canary_composite": cand_can_comp,
             "delta_canary_composite": delta_canary,
+            "delta_canary_objective": delta_canary_objective,
             "delta_canary_timing": delta_canary_timing,
             "champ_canary_early_onset": champ_early,
             "cand_canary_early_onset": cand_early,

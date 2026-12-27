@@ -19,6 +19,7 @@ Runs two high-power, leakage-free inner-loop gates in ~3-4 minutes on Apple Sili
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import copy
@@ -337,7 +338,7 @@ def evaluate_tier_a_greedy_probes(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Tier-A 5-Domain Continuation & >802-tok Retrieval Evaluator")
-    ap.add_argument("--model", default="/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+    ap.add_argument("--model", default=os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
     ap.add_argument("--adapter", required=True)
     ap.add_argument("--tier-a-test", default="artifacts/looplfm3/v4_corpus/v4_tier_a_test_bf16.pt")
     ap.add_argument("--gsm8k-count", type=int, default=50)

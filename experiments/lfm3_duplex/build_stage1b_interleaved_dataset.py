@@ -23,6 +23,7 @@ Multi-task anti-forgetting mix (~743 train items):
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -54,7 +55,7 @@ from build_stage1_zh_qa_dataset import (
 )
 import local_hooks as LH
 
-MODEL_DIR = Path("/Users/goooice/models/LiquidAI/LFM3-Omni-2B")
+MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models" / "LiquidAI" / "LFM3-Omni-2B")))
 V10_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_v10_scale"
 STAGE1_DATASET_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11" / "dataset"
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_depthdecoder_probe_v11" / "dataset"

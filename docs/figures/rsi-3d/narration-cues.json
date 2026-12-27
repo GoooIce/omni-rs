@@ -7,7 +7,7 @@
     "true_peak_dbtp": -3.99,
     "loudness_range_lu": 1.4,
     "target_active_rate": 4.862,
-    "report_path": "/Users/goooice/.gemini/antigravity/brain/de2d03f2-c113-4758-b348-7e813457ed09/scratch/tts/narration-balanced-v3.balance.json"
+    "report_path": "artifacts/rsi_3d_tts/narration-balanced-v3.balance.json"
   },
   "chapters": [
     {
