@@ -45,13 +45,12 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import run_diag as RD
+import duplex_eval_scoring as DES
 from eval_stage1_zh_qa import (
     ASR_SYSTEM_PROMPT,
     QA_SYSTEM_PROMPT,
@@ -651,7 +650,7 @@ def collect_arm_outputs(
         # 1. Pure-text Chinese QA gatekeeper (/7 OOD)
         for s in ood_samples:
             sid = s["sample_id"]
-            ans = RD.run_text_qa(full_omni, processor, s["user_text"], dev)
+            ans = DES.run_text_qa(full_omni, processor, s["user_text"], dev)
             ev = classify_qa_response(sid, s["user_text"], ans, s["gt_assistant_text"])
             text_qa_res[sid] = {"user_text": s["user_text"], "response": ans, **ev}
             print(f"  [TextQA {s['tag']}] hit={ev['on_topic_direct_zh']} -> {ans[:70]}", flush=True)
@@ -661,7 +660,7 @@ def collect_arm_outputs(
             sid = s["sample_id"]
             f_stream = stream_feats[sid]
 
-            asr_stream = RD.run_audio_text_gen(
+            asr_stream = DES.run_audio_text_gen(
                 full_omni, processor, s["wav_16k"], ASR_SYSTEM_PROMPT, dev, override_audio_features=f_stream
             )
             cer_s = round(zh_cer(s["user_text"], asr_stream), 4)
@@ -777,7 +776,7 @@ def score_audio_with_stock_asr(
                 "is_english_or_gibberish": True,
             }
         pcm_16k = np.asarray(LH.resample_24k_to_16k(pcm_24k), dtype=np.float32)
-        hyp = RD.run_audio_text_gen(stock_omni, processor, pcm_16k, ASR_SYSTEM_PROMPT, dev)
+        hyp = DES.run_audio_text_gen(stock_omni, processor, pcm_16k, ASR_SYSTEM_PROMPT, dev)
         cer = round(zh_cer(ref_text, hyp), 4) if ref_text else 1.0
         cjk_r = round(_cjk_ratio(hyp), 4)
         asc_r = round(_ascii_alpha_ratio(hyp), 4)
@@ -891,7 +890,7 @@ def main() -> None:
     dev = _resolve_device(args.device)
     dtype = _resolve_dtype("bf16", dev)
 
-    ood_samples, human_samples, _ = RD.build_samples()
+    ood_samples, human_samples, _ = DES.build_samples()
     all_samples = ood_samples + human_samples
     ood_ids = [s["sample_id"] for s in ood_samples]
     human_ids = [s["sample_id"] for s in human_samples]
@@ -905,7 +904,7 @@ def main() -> None:
     print("[Init] Extracting 160 ms continuous AudioEncoderStream features for 7 OOD + 3 human...", flush=True)
     stream_feats: Dict[str, torch.Tensor] = {}
     for s in all_samples:
-        fi = RD.extract_full_and_stream_features(full_omni, processor, s["wav_16k"], dev, dtype)
+        fi = DES.extract_full_and_stream_features(full_omni, processor, s["wav_16k"], dev, dtype)
         stream_feats[s["sample_id"]] = fi["f_stream_duplex"]
 
     # 1. Stock fixed-text TTS isolation baseline

@@ -31,12 +31,10 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
-for p in (str(EXP_DIR), str(DIAG_DIR)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+if str(EXP_DIR) not in sys.path:
+    sys.path.insert(0, str(EXP_DIR))
 
-import run_diag as RD
+import duplex_eval_scoring as DES
 from build_stage1_zh_qa_dataset import AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK
 from eval_stage1_zh_qa import ASR_SYSTEM_PROMPT, QA_SYSTEM_PROMPT, classify_qa_response
 from eval_stage1b_interleaved import MODEL_DIR
@@ -235,7 +233,7 @@ def main() -> None:
     dev = _resolve_device(args.device)
     dtype = _resolve_dtype("bf16", dev)
 
-    ood_samples, human_samples, _ = RD.build_samples()
+    ood_samples, human_samples, _ = DES.build_samples()
     all_samples = ood_samples + human_samples
     ood_ids = [s["sample_id"] for s in ood_samples]
     human_ids = [s["sample_id"] for s in human_samples]

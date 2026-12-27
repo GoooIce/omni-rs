@@ -4,7 +4,7 @@
 Evaluates Champion vs Candidate on TWO strictly isolated benchmarks:
   1. Immutable Locked Blind Benchmark:
      - Native Rust/Metal `./target/release/lfm3-duplex eval-p1a` on `E01-E10` (with stock ASR),
-       scored with the exact `eval_zh_duplex` / `analyze_arm_detailed` / `score_v9_arm` pipeline.
+       scored through the tracked `duplex_eval_scoring.evaluate_ood_arm` deep module.
      - Locked auxiliary suite (`H01-H03` real humans + `TTS01-05` fixed OOD TTS + Pure-Text `7/7`
        + `E09` streaming ASR CER + `0/15` gibberish).
   2. Per-Round Rotating Unseen Canary Benchmark:
@@ -36,20 +36,12 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
 OOD_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
-V8_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v8_minimax_cured_eval"
-V9_BENCH_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v9_minimax_fresh_benchmark"
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
-STAGE2B_V2_REPORT_PATH = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage2b_p1a_gate_polish" / "stage2b_report.json"
 V10_REPORT_PATH = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v10_combo_d2_d1" / "eval_report.json"
 RSI_DIR = Path(__file__).resolve().parent
 
 for _p in (
     str(EXP_DUPLEX_DIR),
     str(DUPLEX_STUDIO_DIR),
-    str(OOD_EVAL_DIR),
-    str(V8_EVAL_DIR),
-    str(V9_BENCH_DIR),
-    str(DIAG_DIR),
     str(RSI_DIR),
 ):
     if _p not in sys.path:
@@ -397,20 +389,23 @@ def evaluate_locked_e01_e10_rust(
     speak_mode: str = "interleaved",
     first_clause_max_chars: int = 16,
     clause_max_chars: int = 24,
+    ood_eval_dir: Optional[Path] = None,
+    v10_report_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run native Rust/Metal `eval-p1a` on locked `E01-E10` with paired multi-seed averaging to damp FP16 T=0.4 jitter."""
+    import duplex_eval_scoring as DES
     import eval_zh_duplex as EZ
-    import eval_v9_base as V9B
-    import run_eval_e01_e10 as OOD_RUNNER
-    import run_v8_eval_and_d1 as V8R
-    import run_v9_benchmark as V9BENCH
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_ood_dir = Path(ood_eval_dir) if ood_eval_dir is not None else OOD_EVAL_DIR
+    resolved_v10_report = Path(v10_report_path) if v10_report_path is not None else V10_REPORT_PATH
     seeds_tuple = tuple(int(s) for s in (eval_seeds if eval_seeds else (seed,)))
-    ood_episodes = EZ.load_jsonl(OOD_EVAL_DIR / "test.jsonl")
-    v10_report = json.loads(V10_REPORT_PATH.read_text(encoding="utf-8"))
-    stage2b_v2_report = json.loads(STAGE2B_V2_REPORT_PATH.read_text(encoding="utf-8"))
+    ood_episodes = EZ.load_jsonl(resolved_ood_dir / "test.jsonl")
+    v10_base_arm: Optional[Dict[str, Any]] = None
+    if resolved_v10_report.is_file():
+        v10_report = json.loads(resolved_v10_report.read_text(encoding="utf-8"))
+        v10_base_arm = v10_report.get("all_arms", {}).get("V10_base")
 
     seed_runs: List[Dict[str, Any]] = []
     primary_detailed: Optional[Dict[str, Any]] = None
@@ -423,9 +418,9 @@ def evaluate_locked_e01_e10_rust(
         run_info = run_rust_eval_p1a(
             model_dir,
             gates_path,
-            OOD_EVAL_DIR / "test.jsonl",
+            resolved_ood_dir / "test.jsonl",
             run_out,
-            dataset_dir=OOD_EVAL_DIR,
+            dataset_dir=resolved_ood_dir,
             precision=precision,
             audio_temperature=audio_temperature,
             audio_rep_penalty=audio_rep_penalty,
@@ -445,24 +440,17 @@ def evaluate_locked_e01_e10_rust(
         preds_rows = EZ.load_jsonl(preds_path)
         preds: Dict[str, Dict[str, Any]] = {r["episode_id"]: r for r in preds_rows}
 
-        official = EZ.evaluate_predictions(
+        eval_res = DES.evaluate_ood_arm(
             ood_episodes,
             preds,
             arm_name=f"{arm_name}_s{cur_seed}",
-            asr_hook=lambda _ep, pred_ep: str(pred_ep.get("asr_transcript", "")),
+            wall_seconds=rust_tel.get("wall_seconds"),
+            base_res=v10_base_arm,
         )
-        official["wall_seconds"] = rust_tel.get("wall_seconds")
-        detailed = OOD_RUNNER.analyze_arm_detailed(ood_episodes, preds, official)
-        detailed["per_episode_full"] = detailed["per_episode"]
-        detailed["four_bucket"] = V8R.compute_four_bucket_ood(ood_episodes, preds)
-        detailed["per_episode"] = V9B.summarize_per_episode(ood_episodes, preds_path)
+        detailed = eval_res["detailed"]
+        score = eval_res["score"]
         detailed["events_by_ep"] = rust_tel.get("events_by_ep", {})
         detailed["ttfas_by_ep"] = rust_tel.get("ttfas_by_ep", {})
-
-        score = V9BENCH.score_v9_arm(
-            {"ood_e01_e10": detailed, "val_20": stage2b_v2_report["p1a_v14c_v2"]["val_20"]},
-            v10_report["all_arms"]["V10_base"],
-        )
         ru_off = detailed["official"]
         ru_gr = detailed["granular"]
         voiced_act = sum(1 for r in detailed["per_episode"] if r["gt_spk"] > 0 and r["pred_spk"] > 0)
@@ -739,12 +727,14 @@ def evaluate_locked_aux_blind_suite(
     seed: int = 20261225,
     eval_seeds: Optional[Tuple[int, ...]] = PAIRED_LOCKED_EVAL_SEEDS,
     device: str = "mps",
+    ood_dir: Optional[Path] = None,
+    corpus_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Evaluate locked H01-H03 + TTS01-05 + Pure-Text 7/7 + E09 ASR + 0/15 gibberish with paired per-item 3-seed median."""
     import numpy as np
     import torch
+    import duplex_eval_scoring as DES
     import local_hooks as LH
-    import run_diag as RD
     from eval_stage1_zh_qa import (
         ASR_SYSTEM_PROMPT,
         QA_SYSTEM_PROMPT,
@@ -768,7 +758,10 @@ def evaluate_locked_aux_blind_suite(
     dtype = _resolve_dtype("bf16", dev)
     seeds_tuple = tuple(int(s) for s in (eval_seeds if eval_seeds else (seed,)))
 
-    ood_samples, human_samples, _ = RD.build_samples()
+    ood_samples, human_samples, _ = DES.build_samples(
+        ood_dir=ood_dir if ood_dir is not None else OOD_EVAL_DIR,
+        corpus_dir=corpus_dir,
+    )
     all_samples = ood_samples + human_samples
     ood_ids = [s["sample_id"] for s in ood_samples]
     human_ids = [s["sample_id"] for s in human_samples]
@@ -893,7 +886,7 @@ def evaluate_locked_aux_blind_suite(
                     "is_empty_or_english": True,
                     "is_english_or_gibberish": True,
                 }
-            hyp = RD.run_audio_text_gen(
+            hyp = DES.run_audio_text_gen(
                 full_omni, processor, np.asarray(LH.resample_24k_to_16k(pcm), dtype=np.float32), ASR_SYSTEM_PROMPT, dev
             )
             cer = round(zh_cer(ref, hyp), 4) if ref else 1.0

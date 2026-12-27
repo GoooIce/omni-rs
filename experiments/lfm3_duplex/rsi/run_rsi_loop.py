@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
 OOD_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
 RSI_DIR = Path(__file__).resolve().parent
-for _p in (str(EXP_DUPLEX_DIR), str(OOD_EVAL_DIR), str(RSI_DIR)):
+for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -145,16 +145,18 @@ def render_before_after_previews(
     r1_canary_rep: Dict[str, Any],
     *,
     cand_tag: str = "r1_cand",
+    ood_eval_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Render 8 mobile-playable 48 kHz stereo 128 kbps AAC `+faststart` `.m4a` clips comparing R0 vs Candidate."""
+    import duplex_eval_scoring as DES
     import eval_zh_duplex as EZ
-    import run_eval_e01_e10 as OOD_RUNNER
 
     preview_dir = Path(preview_dir)
     preview_dir.mkdir(parents=True, exist_ok=True)
+    resolved_ood_dir = Path(ood_eval_dir) if ood_eval_dir is not None else OOD_EVAL_DIR
     rendered: List[Dict[str, Any]] = []
 
-    ood_eps = {e["episode_id"]: e for e in EZ.load_jsonl(OOD_EVAL_DIR / "test.jsonl")}
+    ood_eps = {e["episode_id"]: e for e in EZ.load_jsonl(resolved_ood_dir / "test.jsonl")}
     r0_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r0_e01_samples_dir.parent / "preds.jsonl")}
     r1_e01_preds = {r["episode_id"]: r for r in EZ.load_jsonl(r1_e01_samples_dir.parent / "preds.jsonl")}
 
@@ -164,11 +166,11 @@ def render_before_after_previews(
         ("test_E05_side_talk", "E05_side_talk"),
     ]
     for eid, stem in e01_targets:
-        u_wav = OOD_EVAL_DIR / ood_eps[eid]["audio_in_wav"]
+        u_wav = resolved_ood_dir / ood_eps[eid]["audio_in_wav"]
         for tag, preds_map in (("r0_champ", r0_e01_preds), (cand_tag, r1_e01_preds)):
             asst_wav = Path(preds_map[eid]["decoded_audio_wav"])
             out_m4a = preview_dir / f"{stem}_{tag}.m4a"
-            meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
+            meta = DES.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
             meta.update({
                 "episode_id": eid,
                 "arm": tag,
@@ -210,7 +212,7 @@ def render_before_after_previews(
             for tag, cmap in (("r0_champ", r0_can_by_id), (cand_tag, r1_can_by_id)):
                 asst_wav = Path(cmap[pick_cid]["decoded_audio_wav"])
                 out_m4a = preview_dir / f"canary_{target_fam}_{tag}.m4a"
-                meta = OOD_RUNNER.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
+                meta = DES.render_eval_preview_m4a(u_wav, asst_wav, out_m4a)
                 meta.update({
                     "episode_id": pick_cid,
                     "arm": tag,

@@ -36,13 +36,12 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import run_diag as RD
+import duplex_eval_scoring as DES
 from eval_zh_duplex import normalize_zh_for_cer, zh_cer
 import local_hooks as LH
 from synth_zh_duplex import write_wav_pcm16
@@ -52,8 +51,8 @@ MODEL_DIR = Path(os.environ.get("LFM3_OMNI_MODEL_DIR", str(Path.home() / "models
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "p0_zh_qa_and_defrag_v11"
 DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/p0_v11_preview"
 
-QA_SYSTEM_PROMPT = RD.QA_SYSTEM_PROMPT
-ASR_SYSTEM_PROMPT = RD.ASR_SYSTEM_PROMPT
+QA_SYSTEM_PROMPT = DES.QA_SYSTEM_PROMPT
+ASR_SYSTEM_PROMPT = DES.ASR_SYSTEM_PROMPT
 OFFICIAL_TEXT_SYS = "Respond in text."
 OFFICIAL_INTERLEAVED_SYS = "Respond with interleaved text and audio."
 
@@ -102,7 +101,7 @@ def classify_qa_response(
         or (len(norm_u) >= 10 and norm_u in norm_r and len(norm_r) <= len(norm_u) + 8)
     )
 
-    kws = RD.OOD_TOPIC_KEYWORDS.get(sample_id) or HUMAN_TOPIC_KEYWORDS.get(sample_id, [])
+    kws = DES.OOD_TOPIC_KEYWORDS.get(sample_id) or HUMAN_TOPIC_KEYWORDS.get(sample_id, [])
     hits = [kw for kw in kws if kw in resp]
 
     # Direct relevant Chinese answer: not empty, not tool call, not English drift, not ASR echo,
@@ -445,7 +444,7 @@ def evaluate_one_model(
     text_qa_res: Dict[str, Any] = {}
     for s in ood_samples:
         sid = s["sample_id"]
-        ans = RD.run_text_qa(full_omni, processor, s["user_text"], dev)
+        ans = DES.run_text_qa(full_omni, processor, s["user_text"], dev)
         ev = classify_qa_response(sid, s["user_text"], ans, s["gt_assistant_text"])
         text_qa_res[sid] = {"user_text": s["user_text"], "response": ans, **ev}
         print(f"  [TextQA {s['tag']}] hit={ev['on_topic_direct_zh']} -> {ans[:75]}", flush=True)
@@ -458,7 +457,7 @@ def evaluate_one_model(
 
     for s in all_samples:
         sid = s["sample_id"]
-        feat_info = RD.extract_full_and_stream_features(full_omni, processor, s["wav_16k"], dev, dtype)
+        feat_info = DES.extract_full_and_stream_features(full_omni, processor, s["wav_16k"], dev, dtype)
         f_stream = feat_info["f_stream_duplex"]
         stream_feats[sid] = f_stream
 
@@ -478,7 +477,7 @@ def evaluate_one_model(
             think_txt, qa_resp = _split_think_answer(raw_qa)
         else:
             think_txt = ""
-            qa_resp = RD.run_audio_text_gen(
+            qa_resp = DES.run_audio_text_gen(
                 full_omni, processor, s["wav_16k"], QA_SYSTEM_PROMPT, dev, override_audio_features=f_stream
             )
         qa_ev = classify_qa_response(sid, s["user_text"], qa_resp, s.get("gt_assistant_text", ""))
@@ -509,17 +508,17 @@ def evaluate_one_model(
                 )
                 _, qa_off = _split_think_answer(raw_off)
             else:
-                qa_off = RD.run_audio_text_gen(
+                qa_off = DES.run_audio_text_gen(
                     full_omni, processor, s["wav_16k"], OFFICIAL_TEXT_SYS, dev, override_audio_features=f_stream
                 )
             qa_off_ev = classify_qa_response(sid, s["user_text"], qa_off, s.get("gt_assistant_text", ""))
             speech_qa_official_res[sid] = {"response": qa_off, **qa_off_ev}
 
         # Continuous 160 ms streaming ASR + Offline full ASR
-        asr_stream = RD.run_audio_text_gen(
+        asr_stream = DES.run_audio_text_gen(
             full_omni, processor, s["wav_16k"], ASR_SYSTEM_PROMPT, dev, override_audio_features=f_stream
         )
-        asr_full = RD.run_audio_text_gen(
+        asr_full = DES.run_audio_text_gen(
             full_omni, processor, s["wav_16k"], ASR_SYSTEM_PROMPT, dev, override_audio_features=None
         )
         cer_s = round(zh_cer(s["user_text"], asr_stream), 4)
@@ -598,7 +597,7 @@ def main() -> None:
     dev = _resolve_device(args.device)
     dtype = _resolve_dtype("bf16", dev)
 
-    ood_samples, human_samples, _ = RD.build_samples()
+    ood_samples, human_samples, _ = DES.build_samples()
     loop_mod = _import_loop_lfm3()
     full_omni, processor = loop_mod.load_lfm3_omni_full(str(MODEL_DIR), device=dev, dtype=dtype)
     full_omni.eval()
@@ -670,7 +669,7 @@ def main() -> None:
         # Extract 160 ms stream features under best checkpoint's projector
         best_feats: Dict[str, torch.Tensor] = {}
         for s in ood_samples:
-            fi = RD.extract_full_and_stream_features(full_omni, processor, s["wav_16k"], dev, dtype)
+            fi = DES.extract_full_and_stream_features(full_omni, processor, s["wav_16k"], dev, dtype)
             best_feats[s["sample_id"]] = fi["f_stream_duplex"]
 
         for pname, seps in proto_specs.items():
@@ -773,7 +772,7 @@ def main() -> None:
             align_cer = None
             if pcm_24k and len(pcm_24k) > 2400:
                 pcm_16k = np.asarray(LH.resample_24k_to_16k(pcm_24k), dtype=np.float32)
-                asr_hyp = RD.run_audio_text_gen(full_omni, processor, pcm_16k, ASR_SYSTEM_PROMPT, dev)
+                asr_hyp = DES.run_audio_text_gen(full_omni, processor, pcm_16k, ASR_SYSTEM_PROMPT, dev)
                 align_cer = round(zh_cer(info["text"], asr_hyp), 4) if info["text"] else None
             info["decoded_audio_stock_asr"] = asr_hyp
             info["audio_vs_text_cer"] = align_cer

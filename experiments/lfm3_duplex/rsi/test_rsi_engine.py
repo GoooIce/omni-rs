@@ -1310,5 +1310,208 @@ class TestMagpieJudgeDriftDetection(unittest.TestCase):
         self.assertTrue(any("JUDGE_DRIFT_WARNING" in w for w in verdict_obj["judge_drift_warnings"]))
 
 
+class TestTrackedScoringMigrationBatchA(unittest.TestCase):
+    def _write_synthetic_ood_fixture(self, root: Path) -> tuple[Path, Path, Path, Path]:
+        ood_dir = root / "ood"
+        ood_dir.mkdir(parents=True, exist_ok=True)
+        episodes = [
+            {
+                "episode_id": "test_E08_idle_wait",
+                "family": "idle_wait",
+                "user_voice": "v1",
+                "audio_in_wav": "wavs/e08.wav",
+                "annotations": {"leading_silence_chunks": [0, 1, 2], "expected_eos_chunk": 2},
+                "chunks": [
+                    {"chunk_index": i, "output": {"audio": {"kind": "silent"}, "spoken_text": ""}}
+                    for i in range(3)
+                ],
+            },
+            {
+                "episode_id": "test_E09_open_qa",
+                "family": "open_qa",
+                "user_voice": "v1",
+                "audio_in_wav": "wavs/e09.wav",
+                "annotations": {
+                    "leading_silence_chunks": [0],
+                    "user_active_chunks": [1],
+                    "expected_eos_chunk": 3,
+                },
+                "chunks": [
+                    {"chunk_index": 0, "output": {"audio": {"kind": "silent"}, "spoken_text": ""}},
+                    {"chunk_index": 1, "output": {"audio": {"kind": "silent"}, "spoken_text": ""}},
+                    {"chunk_index": 2, "output": {"audio": {"kind": "spoken"}, "spoken_text": "可以洗。"}},
+                    {"chunk_index": 3, "output": {"audio": {"kind": "silent"}, "spoken_text": ""}},
+                ],
+            },
+        ]
+        (ood_dir / "test.jsonl").write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in episodes),
+            encoding="utf-8",
+        )
+        preds = [
+            {
+                "episode_id": "test_E08_idle_wait",
+                "asr_transcript": "",
+                "chunks": [
+                    {"chunk_index": i, "is_silent": True, "spoken_text": "", "latency_ms": 12.0}
+                    for i in range(3)
+                ],
+            },
+            {
+                "episode_id": "test_E09_open_qa",
+                "asr_transcript": "可以洗。",
+                "chunks": [
+                    {"chunk_index": 0, "is_silent": True, "spoken_text": "", "latency_ms": 10.0},
+                    {"chunk_index": 1, "is_silent": True, "spoken_text": "", "latency_ms": 11.0},
+                    {"chunk_index": 2, "is_silent": False, "spoken_text": "可以洗。", "latency_ms": 25.0},
+                    {"chunk_index": 3, "is_silent": True, "spoken_text": "", "latency_ms": 12.0},
+                ],
+            },
+        ]
+        run_dir = root / "stage3"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        preds_path = run_dir / "preds.jsonl"
+        preds_path.write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in preds),
+            encoding="utf-8",
+        )
+        latency_path = run_dir / "latency.json"
+        latency_path.write_text(
+            json.dumps(
+                {
+                    "precision": "f16",
+                    "listen": {"p50_ms": 10.0, "p95_ms": 12.0},
+                    "speak": {"p50_ms": 25.0, "p95_ms": 25.0},
+                    "overall": {"p50_ms": 11.0, "p95_ms": 25.0},
+                    "gate_step": {"mean_ms": 0.4, "p95_ms": 0.5},
+                    "rtf_overall_mean": 0.12,
+                    "rtf_p95": 0.18,
+                    "ttfa_first_audio_ms_mean": 110.0,
+                    "ttfa_first_audio_ms_p95": 110.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        events_path = run_dir / "events.json"
+        events_path.write_text(
+            json.dumps(
+                {
+                    "wall_seconds": 1.25,
+                    "events_by_ep": {
+                        "test_E08_idle_wait": [],
+                        "test_E09_open_qa": [{"event": "SPEAK_ONSET", "chunk": 2, "ms": 320}],
+                    },
+                    "ttfas_by_ep": {
+                        "test_E09_open_qa": [
+                            {"ttfa_mixed_start_ms": 80.0, "ttfa_first_audio_ms": 110.0, "auto_mixed_start": True}
+                        ]
+                    },
+                    "gate_latencies_ms": [0.3, 0.4, 0.5],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return ood_dir, preds_path, latency_path, events_path
+
+    def test_stage3_scorer_and_promotion_gate_use_tracked_deep_module_without_val20(self) -> None:
+        import promotion_gate as PG
+
+        exp_dir = RSI_DIR.parent
+        if str(exp_dir) not in sys.path:
+            sys.path.insert(0, str(exp_dir))
+        import duplex_eval_scoring as DES
+        import eval_zh_duplex as EZ
+        import score_stage3_rust_eval as S3
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ood_dir, preds_path, latency_path, events_path = self._write_synthetic_ood_fixture(root)
+            report_out = root / "stage3_report.json"
+
+            rep = S3.score_stage3_rust_run(
+                ood_eval_dir=ood_dir,
+                preds_path=preds_path,
+                latency_path=latency_path,
+                events_path=events_path,
+                report_out=report_out,
+                skip_m4a=True,
+                v10_report_path=root / "missing_v10.json",
+                stage2_v1_report_path=root / "missing_s2.json",
+                stage2b_v2_report_path=root / "missing_s2b.json",
+                quiet=True,
+            )
+            self.assertTrue(report_out.is_file())
+            self.assertTrue(rep["rust_metal_score"]["guardrail_pass"])
+            self.assertIsNone(rep["rust_metal_score"]["val_sil_f1"])
+            self.assertEqual(rep["rust_metal_score"]["composite"], rep["rust_metal_score"]["ood_score"])
+            self.assertEqual(rep["summary_comparison"]["rust_metal"]["voiced_active"], "1/1")
+
+            # Verify promotion_gate.evaluate_locked_e01_e10_rust delegates to DES.evaluate_ood_arm
+            orig_runner = PG.run_rust_eval_p1a
+
+            def _fake_rust_runner(*_a, **_kw):
+                return {
+                    "preds_jsonl": str(preds_path),
+                    "summary_json": str(latency_path),
+                    "events_json": str(events_path),
+                    "samples_dir": str(root / "samples"),
+                    "elapsed_seconds": 0.1,
+                    "py_asr_fallback": False,
+                }
+
+            PG.run_rust_eval_p1a = _fake_rust_runner  # type: ignore[assignment]
+            try:
+                gate_rep = PG.evaluate_locked_e01_e10_rust(
+                    root / "model",
+                    root / "gates.safetensors",
+                    root / "gate_out",
+                    arm_name="UnitTest",
+                    eval_seeds=(20261225,),
+                    ood_eval_dir=ood_dir,
+                    v10_report_path=root / "missing_v10.json",
+                )
+            finally:
+                PG.run_rust_eval_p1a = orig_runner  # type: ignore[assignment]
+
+            expected = DES.evaluate_ood_arm(
+                EZ.load_jsonl(ood_dir / "test.jsonl"),
+                preds_path,
+                arm_name="UnitTest_s20261225",
+                wall_seconds=1.25,
+            )
+            self.assertTrue(gate_rep["metrics"]["guardrail_pass"])
+            self.assertAlmostEqual(gate_rep["metrics"]["composite_v9"], expected["score"]["composite"], places=4)
+            self.assertEqual(gate_rep["metrics"]["voiced_active"], 1)
+            self.assertEqual(gate_rep["metrics"]["voiced_total"], 1)
+
+    def test_batch_a_entries_have_zero_artifacts_imports_or_sys_path_injections(self) -> None:
+        import ast
+
+        targets = [
+            RSI_DIR / "promotion_gate.py",
+            RSI_DIR / "run_rsi_loop.py",
+            RSI_DIR.parent / "score_stage3_rust_eval.py",
+        ]
+        banned_modules = {
+            "run_eval_e01_e10",
+            "eval_v9_base",
+            "run_v8_eval_and_d1",
+            "run_v9_benchmark",
+            "run_diag",
+        }
+        for path in targets:
+            src = path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn(alias.name, banned_modules, f"{path.name} still imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotIn(node.module, banned_modules, f"{path.name} still imports {node.module}")
+            self.assertNotIn("V8_EVAL_DIR", src, f"{path.name} still references V8_EVAL_DIR")
+            self.assertNotIn("V9_BENCH_DIR", src, f"{path.name} still references V9_BENCH_DIR")
+            self.assertNotIn("DIAG_DIR", src, f"{path.name} still references DIAG_DIR")
+
+
 if __name__ == "__main__":
     unittest.main()
