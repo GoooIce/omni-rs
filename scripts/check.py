@@ -20,6 +20,28 @@ from cargo_commands import plan_failures
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP = {".git", ".cache", "target", "artifacts", "models", "duplex-corpus", "pkg", "dist", "node_modules", "__pycache__"}
+DEFAULT_KEEP_CHECK_REPORTS = 20
+
+
+def prune_check_artifacts(checks_dir: Path, keep: int = DEFAULT_KEEP_CHECK_REPORTS, protect: Path | None = None) -> int:
+    """Keep only the newest `keep` check report directories under `checks_dir`."""
+    if keep < 1 or not checks_dir.is_dir():
+        return 0
+    protected = protect.resolve() if protect is not None else None
+    dirs = [p for p in checks_dir.iterdir() if p.is_dir()]
+    dirs.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    removed = 0
+    kept = 0
+    for d in dirs:
+        if protected is not None and d.resolve() == protected:
+            kept += 1
+            continue
+        if kept < keep:
+            kept += 1
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        removed += 1
+    return removed
 
 
 def fingerprint(root):
@@ -328,9 +350,13 @@ def main():
             print(f"{step['id']}: {shlex.join(step['command'])}")
         return 0
     try:
-        return run_steps(ROOT, steps, output, args.profile, args.resume.resolve() if args.resume else None)
+        rc = run_steps(ROOT, steps, output, args.profile, args.resume.resolve() if args.resume else None)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    pruned = prune_check_artifacts(ROOT / "artifacts/checks", keep=DEFAULT_KEEP_CHECK_REPORTS, protect=output)
+    if pruned:
+        print(f"Pruned {pruned} old check report(s) under artifacts/checks (kept latest {DEFAULT_KEEP_CHECK_REPORTS}).", flush=True)
+    return rc
 
 
 if __name__ == "__main__":

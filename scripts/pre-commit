@@ -1,20 +1,41 @@
 #!/bin/sh
-# Pre-commit guardrail: affected sources must compile and the local quick
-# profile must pass. Install the forwarding hook with:
+# Pre-commit guardrail: fast staged hygiene + incremental affected checks.
+# Install the forwarding hook with:
 #   ./scripts/install-hooks.py
 #
-# The check follows path dependencies: a crates/omni-kernel edit also checks the
-# manifests that depend on it, because a staged file's own manifest is not
-# enough to catch a dependency break (omni-rs #56). Set PRECOMMIT_FAST=1 to
-# check only the manifests that own the staged files.
+# Full device-free verification remains `./scripts/check quick`.
+# Set PRECOMMIT_FAST=1 to check only the manifests that directly own staged files.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+
+# 1. Fast staged hygiene (personal paths, >5 MiB files, forbidden weight/audio binaries)
+if [ -n "$staged" ]; then
+    printf '%s\n' "$staged" | uv run --no-project --python 3.12 python - <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("scripts").resolve()))
+from check_repo import binary_and_size_failures, personal_path_failures
+
+root = Path.cwd()
+files = [line.strip() for line in sys.stdin if line.strip()]
+failures = personal_path_failures(root, files) + binary_and_size_failures(root, files)
+if failures:
+    print("pre-commit staged hygiene failed:", file=sys.stderr)
+    for item in failures:
+        print(" ", item, file=sys.stderr)
+    sys.exit(1)
+PY
+fi
+
+# 2. Always-on fast repo & target layout invariants
 uv run --no-project --python 3.12 python scripts/share-target.py --check
 uv run --no-project --python 3.12 python scripts/check_repo.py
 
-staged=$(git diff --cached --name-only)
-
+# 3. Determine affected Rust manifests + conditional scopes from staged paths
+all_staged=$(git diff --cached --name-only)
 manifests=""
 add_manifest() {
     case " $manifests " in
@@ -23,7 +44,13 @@ add_manifest() {
     esac
 }
 
-for path in $staged; do
+touch_lfm3_duplex=0
+touch_duplex_studio=0
+touch_experiments=0
+touch_scripts=0
+touch_dep_graphs=0
+
+for path in $all_staged; do
     case "$path" in
         src/*|vendor/*|Cargo.toml|Cargo.lock) add_manifest Cargo.toml ;;
         crates/*/*)
@@ -35,21 +62,108 @@ for path in $staged; do
             [ -f "prototypes/$name/Cargo.toml" ] && add_manifest "prototypes/$name/Cargo.toml"
             ;;
     esac
+    case "$path" in
+        crates/lfm3-duplex/*) touch_lfm3_duplex=1 ;;
+    esac
+    case "$path" in
+        duplex-studio/*|crates/lfm3-duplex/src/protocol.rs|experiments/lfm3_duplex/contract.py)
+            touch_duplex_studio=1
+            ;;
+    esac
+    case "$path" in
+        experiments/*) touch_experiments=1 ;;
+    esac
+    case "$path" in
+        scripts/*) touch_scripts=1 ;;
+    esac
+    case "$path" in
+        Cargo.toml|Cargo.lock|*/Cargo.toml|scripts/checks.json|scripts/dependency_policy.py|scripts/check_dependency_graphs.py)
+            touch_dep_graphs=1
+            ;;
+    esac
 done
 
-if [ "${PRECOMMIT_FAST:-0}" != 1 ]; then
-    required=$(printf '%s\n' "$staged" | uv run --no-project --python 3.12 \
+if [ -n "$all_staged" ] && [ "${PRECOMMIT_FAST:-0}" != 1 ]; then
+    required=$(printf '%s\n' "$all_staged" | uv run --no-project --python 3.12 \
         python scripts/affected_manifests.py)
     for m in $required; do
         add_manifest "$m"
     done
 fi
 
+# 4. Incremental Rust compile, formatting, and CPU unit tests for affected manifests
 for m in $manifests; do
+    echo "pre-commit: cargo fmt --check $m"
+    cargo fmt --manifest-path "$m" -- --check
     echo "pre-commit: cargo check $m"
     ./scripts/cargo check --quiet --locked --manifest-path "$m"
+    echo "pre-commit: cpu unit tests $m"
+    uv run --no-project --python 3.12 python - "$m" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+manifest = sys.argv[1]
+config = json.loads(Path("scripts/checks.json").read_text())
+row = next((r for r in config["manifests"] if r["path"] == manifest), None)
+if row is None or "cpu_features" not in row:
+    sys.exit(0)
+cmd = ["./scripts/cargo", "test", "--offline", "--locked", "--manifest-path", manifest, "--no-default-features"]
+if row["cpu_features"]:
+    cmd += ["--features", row["cpu_features"]]
+name = Path(manifest).parent.name if "/" in manifest else "root"
+if name == "makepad":
+    cmd += ["--tests"]
+elif name == "lfm3-omni":
+    cmd += ["--test", "suite"]
+elif name == "lfm3-duplex":
+    cmd += ["--lib", "--tests"]
+else:
+    cmd += ["--lib"]
+res = subprocess.run(cmd)
+sys.exit(res.returncode)
+PY
 done
 
-echo "pre-commit: ./scripts/check quick"
-./scripts/check quick
+# 5. Conditional strict clippy for lfm3-duplex
+if [ "$touch_lfm3_duplex" = 1 ]; then
+    echo "pre-commit: clippy lfm3-duplex"
+    ./scripts/cargo clippy --no-deps -p lfm3-duplex --all-targets -- -D warnings
+fi
+
+# 6. Conditional duplex-studio tests
+if [ "$touch_duplex_studio" = 1 ] && [ -d "duplex-studio/tests" ]; then
+    echo "pre-commit: duplex-studio-tests"
+    uv run --no-project --python 3.12 python -m unittest discover -s duplex-studio/tests -p 'test_*.py'
+fi
+
+# 7. Conditional scripts & experiments Python tests
+if [ "$touch_scripts" = 1 ]; then
+    echo "pre-commit: scripts python-tests"
+    uv run --no-project --python 3.12 python -m unittest discover -s scripts -p 'test_*.py'
+fi
+if [ "$touch_experiments" = 1 ] || [ "$touch_scripts" = 1 ]; then
+    echo "pre-commit: experiments-python-tests"
+    uv run --no-project --python 3.12 python - <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path("scripts").resolve()))
+from check import experiment_tests
+
+tests = experiment_tests(Path.cwd())
+if tests:
+    res = subprocess.run([sys.executable, "-m", "unittest", *tests])
+    sys.exit(res.returncode)
+PY
+fi
+
+# 8. Conditional portable dependency graph verification
+if [ "$touch_dep_graphs" = 1 ]; then
+    echo "pre-commit: portable-dependency-graphs"
+    uv run --no-project --python 3.12 python scripts/check_dependency_graphs.py --portable
+fi
+
 echo "pre-commit: ok"

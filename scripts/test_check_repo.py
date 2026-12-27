@@ -135,6 +135,81 @@ class RepositoryGateTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("directly depends on objc2-metal", res.stderr)
 
+    def test_personal_paths_binary_caps_p1a_ui_js_and_rsi_schema_are_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "crates/lfm3-duplex/src").mkdir(parents=True)
+            (root / "artifacts/lfm3_duplex/rsi_engine").mkdir(parents=True)
+            (root / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\n' + PROFILE_TEXT)
+            (root / "crates/lfm3-duplex/Cargo.toml").write_text(
+                '[package]\nname="lfm3-duplex"\nversion="0.1.0"\n'
+            )
+            (root / "crates/lfm3-duplex/src/p1a_ui.html").write_text(
+                "<html><script>const cfg = { noiseSuppression: true }; const k = 'user_transcript';</script></html>\n"
+            )
+            (root / "artifacts/lfm3_duplex/rsi_engine/champion.json").write_text(json.dumps({
+                "schema_version": "lfm3-duplex-rsi-champion-v1",
+                "round_id": 1,
+                "label": "TestChamp",
+                "model_dir": "models/test",
+                "gates_path": "gates.safetensors",
+                "speak_mode": "clause-audio",
+            }))
+            (root / "artifacts/lfm3_duplex/rsi_engine/rsi_ledger.jsonl").write_text(
+                json.dumps({"round_id": 1, "label": "TestChamp", "decision": "PROMOTED"}) + "\n"
+            )
+            (root / "scripts/checks.json").write_text(json.dumps({
+                "manifests": [
+                    {"path": "Cargo.toml", "target": "target"},
+                    {"path": "crates/lfm3-duplex/Cargo.toml", "target": "target"},
+                ],
+                "profiles": POLICIES,
+                "forbidden_runtime_packages": [],
+            }))
+
+            def run():
+                return subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("check_repo.py")), "--root", str(root)],
+                    capture_output=True, text=True,
+                )
+
+            self.assertEqual(run().returncode, 0)
+
+            # 1. Personal absolute path rejected
+            sample_py = root / "scripts/sample.py"
+            sample_py.write_text('PATH = "/Users/" + "ok"\n')
+            self.assertEqual(run().returncode, 0)
+            sample_py.write_text('PATH = "' + '/Users/' + 'alice/secret.py"\n')
+            res = run()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("hardcoded personal absolute path", res.stderr)
+            sample_py.unlink()
+
+            # 2. Forbidden binary extension rejected
+            bad_wav = root / "crates/lfm3-duplex/sample.wav"
+            bad_wav.write_bytes(b"RIFF0000WAVE")
+            res = run()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("forbidden tracked weight/audio binary extension", res.stderr)
+            bad_wav.unlink()
+
+            # 3. Broken JS syntax in p1a_ui.html rejected
+            ui_path = root / "crates/lfm3-duplex/src/p1a_ui.html"
+            good_ui = ui_path.read_text()
+            ui_path.write_text("<html><script>const noiseSuppression = { noiseSuppression: true }; 'user_transcript'; function ( {</script></html>\n")
+            res = run()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("node --check failed", res.stderr)
+            ui_path.write_text(good_ui)
+
+            # 4. Invalid champion.json schema rejected
+            champ_path = root / "artifacts/lfm3_duplex/rsi_engine/champion.json"
+            champ_path.write_text('{"round_id": 1}\n')
+            res = run()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("missing required keys", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

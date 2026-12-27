@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from check import fingerprint, plan, run_steps
+from check import fingerprint, plan, prune_check_artifacts, run_steps
 
 
 class CheckRunnerTests(unittest.TestCase):
@@ -331,6 +331,24 @@ class CheckRunnerTests(unittest.TestCase):
             "Makepad validate-*.py references widget IDs missing from prototypes/makepad/src/main.rs:\n"
             + "\n".join(missing),
         )
+
+    def test_prune_check_artifacts_keeps_latest_20_and_protected_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checks = Path(tmp) / "checks"
+            checks.mkdir()
+            dirs = []
+            for idx in range(25):
+                d = checks / f"20261227-0000{idx:02d}-quick"
+                d.mkdir()
+                (d / "report.json").write_text("{}\n")
+                os.utime(d, (1_700_000_000 + idx, 1_700_000_000 + idx))
+                dirs.append(d)
+            removed = prune_check_artifacts(checks, keep=20, protect=dirs[-1])
+            self.assertEqual(removed, 5)
+            remaining = sorted(p.name for p in checks.iterdir() if p.is_dir())
+            self.assertEqual(len(remaining), 20)
+            self.assertEqual(remaining[0], "20261227-000005-quick")
+            self.assertEqual(remaining[-1], "20261227-000024-quick")
 
 
 if __name__ == "__main__":
