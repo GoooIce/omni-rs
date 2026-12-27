@@ -29,6 +29,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    clause_audio::{
+        ClauseAudioConfig, ClausePlaybackQueue, P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode,
+        apply_cosine_fade_in, apply_cosine_fade_out, inter_clause_pause_samples, should_cut_clause,
+        trim_leading_silence, trim_trailing_silence,
+    },
     engine::{
         ChunkDecisionKind, ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats,
         percentile, write_wav_ieee_f32,
@@ -91,6 +96,7 @@ pub struct P1aTemplateIds {
     pub im_end_id: u32,
     pub eos_token_ids: HashSet<u32>,
     pub placeholder_ids: HashSet<u32>,
+    pub text_only_suppress_ids: HashSet<u32>,
     pub audio_eos_code: u32,
     pub num_codebooks: usize,
     pub maskgit_schedule: Vec<usize>,
@@ -206,6 +212,20 @@ impl P1aTemplateIds {
             }
         }
 
+        let mut text_only_suppress_ids = placeholder_ids.clone();
+        text_only_suppress_ids.insert(mixed_start_id);
+        text_only_suppress_ids.insert(audio_start_id);
+        text_only_suppress_ids.insert(text_end_id);
+        text_only_suppress_ids.insert(think_start_id);
+        text_only_suppress_ids.insert(think_end_id);
+        for extra_tok in ["<tool_call>", "</tool_call>"] {
+            if let Ok(ids) = tokenizer.encode(extra_tok)
+                && ids.len() == 1
+            {
+                text_only_suppress_ids.insert(ids[0]);
+            }
+        }
+
         Ok(Self {
             prefill_ids,
             speak_open_ids,
@@ -217,6 +237,7 @@ impl P1aTemplateIds {
             im_end_id,
             eos_token_ids,
             placeholder_ids,
+            text_only_suppress_ids,
             audio_eos_code,
             num_codebooks,
             maskgit_schedule,
@@ -245,6 +266,35 @@ impl P1aTemplateIds {
         ids.extend(tokenizer.encode("assistant\n")?);
         ids.push(think_start_id);
         ids.push(think_end_id);
+        Ok(ids)
+    }
+
+    /// Builds exact official `audio` mode TTS prompt ending with `<|audio_start|>` for side-chain `M3` clause synthesis.
+    pub fn build_audio_tts_prompt_ids(
+        tokenizer: &Tokenizer,
+        audio_start_id: u32,
+        text: &str,
+    ) -> Result<Vec<u32>> {
+        let bos_id = single_tok(tokenizer, "<|startoftext|>")?;
+        let im_start_id = single_tok(tokenizer, "<|im_start|>")?;
+        let im_end_id = single_tok(tokenizer, "<|im_end|>")?;
+        let think_start_id = single_tok(tokenizer, "<think>")?;
+        let think_end_id = single_tok(tokenizer, "</think>")?;
+        let nl_ids = tokenizer.encode("\n")?;
+
+        let mut ids = vec![bos_id, im_start_id];
+        ids.extend(tokenizer.encode(&format!("system\n{P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT}"))?);
+        ids.push(im_end_id);
+        ids.extend(&nl_ids);
+        ids.push(im_start_id);
+        ids.extend(tokenizer.encode(&format!("user\n{text}"))?);
+        ids.push(im_end_id);
+        ids.extend(&nl_ids);
+        ids.push(im_start_id);
+        ids.extend(tokenizer.encode("assistant\n")?);
+        ids.push(think_start_id);
+        ids.push(think_end_id);
+        ids.push(audio_start_id);
         Ok(ids)
     }
 }
@@ -312,7 +362,47 @@ struct SpeakingDecodeState {
     audio_history: VecDeque<Vec<u32>>,
 }
 
-/// Native Rust/Metal `P1aContinuous` v2 full-duplex engine on frozen `V14c`.
+struct ActiveClauseTts {
+    cache: TextCache,
+    h_last: Tensor<3>,
+    codec_stream: CodecStream,
+    audio_history: VecDeque<Vec<u32>>,
+    frames_emitted: usize,
+    clause_text: String,
+    started_pcm: bool,
+}
+
+#[derive(Default)]
+struct ClauseSpeakState {
+    queue: ClausePlaybackQueue,
+    active_tts: Option<ActiveClauseTts>,
+    text_history: VecDeque<u32>,
+    turn_text_tokens: usize,
+    turn_audio_frames: usize,
+    clauses_started: usize,
+    hit_im_end: bool,
+}
+
+type ClauseStepOutput = (String, Vec<f32>, usize, bool, Option<P1aTurnTtfa>);
+
+impl ClauseSpeakState {
+    fn reset(&mut self) {
+        self.queue = ClausePlaybackQueue::new();
+        self.active_tts = None;
+        self.text_history.clear();
+        self.turn_text_tokens = 0;
+        self.turn_audio_frames = 0;
+        self.clauses_started = 0;
+        self.hit_im_end = false;
+    }
+
+    fn flush_barge_in(&mut self) -> usize {
+        self.active_tts = None;
+        self.queue.clear_on_barge_in()
+    }
+}
+
+/// Native Rust/Metal `P1aContinuous` v2 full-duplex engine on frozen `V14c`/`V19`.
 pub struct P1aDuplexEngine {
     model: OmniModel,
     guard: FrontModelGuard,
@@ -320,6 +410,8 @@ pub struct P1aDuplexEngine {
     tids: P1aTemplateIds,
     device: Device,
     precision: Precision,
+    speak_mode: SpeakMode,
+    clause_audio_cfg: ClauseAudioConfig,
     prefill_emb: Tensor<3>,
     speak_open_emb: Tensor<3>,
     reopen_after_im_end_emb: Tensor<3>,
@@ -371,6 +463,8 @@ impl P1aDuplexEngine {
             tids,
             device: device.clone(),
             precision,
+            speak_mode: SpeakMode::Interleaved,
+            clause_audio_cfg: ClauseAudioConfig::default(),
             prefill_emb,
             speak_open_emb,
             reopen_after_im_end_emb,
@@ -433,10 +527,30 @@ impl P1aDuplexEngine {
         }
     }
 
+    pub fn set_audio_repetition_window(&mut self, window: usize) {
+        self.gates.config.audio_repetition_window = window;
+    }
+
     pub fn set_text_repetition_penalty(&mut self, penalty: f32) {
         if penalty.is_finite() {
             self.gates.config.text_repetition_penalty = penalty.max(1.0);
         }
+    }
+
+    pub fn speak_mode(&self) -> SpeakMode {
+        self.speak_mode
+    }
+
+    pub fn set_speak_mode(&mut self, mode: SpeakMode) {
+        self.speak_mode = mode;
+    }
+
+    pub fn clause_audio_config(&self) -> ClauseAudioConfig {
+        self.clause_audio_cfg
+    }
+
+    pub fn set_clause_audio_config(&mut self, cfg: ClauseAudioConfig) {
+        self.clause_audio_cfg = cfg;
     }
 
     pub fn precision(&self) -> Precision {
@@ -912,6 +1026,278 @@ impl P1aDuplexEngine {
             .replace("</think>", ""))
     }
 
+    /// Generates the next bilingual-safe short text clause directly on the main conversation KV-cache
+    /// WITHOUT injecting `<|mixed_start|>` (pure text mode, zero audio pollution in main KV-cache).
+    fn generate_next_clause_text(
+        &self,
+        cache: &mut TextCache,
+        h_last: &mut Tensor<3>,
+        cst: &mut ClauseSpeakState,
+    ) -> Result<String> {
+        let text_rep_win = self.gates.config.text_repetition_window;
+        let max_turn_toks = self.clause_audio_cfg.max_turn_text_tokens;
+        let is_first = cst.clauses_started == 0;
+        let mut clause_ids: Vec<u32> = Vec::new();
+
+        while cst.turn_text_tokens < max_turn_toks {
+            let tid = self.sample_text_token_greedy_rep(
+                h_last,
+                &self.tids.text_only_suppress_ids,
+                self.gates.config.text_repetition_penalty,
+                &cst.text_history,
+            )?;
+            *h_last = self.step_lm_last(self.model.text.embed_tokens(&[tid])?, cache)?;
+            cst.turn_text_tokens += 1;
+
+            if self.tids.eos_token_ids.contains(&tid) {
+                cst.hit_im_end = true;
+                cst.queue.text_turn_done = true;
+                break;
+            }
+
+            cst.text_history.push_back(tid);
+            while cst.text_history.len() > text_rep_win {
+                cst.text_history.pop_front();
+            }
+            clause_ids.push(tid);
+
+            let decoded = self.decode_text_ids(&clause_ids)?;
+            if should_cut_clause(&decoded, is_first, self.clause_audio_cfg) {
+                return Ok(decoded.trim().to_string());
+            }
+        }
+
+        if cst.turn_text_tokens >= max_turn_toks {
+            cst.queue.text_turn_done = true;
+        }
+        Ok(self.decode_text_ids(&clause_ids)?.trim().to_string())
+    }
+
+    /// Opens an isolated side-chain `audio` mode synthesis stream for one short clause
+    /// using the SAME loaded `OmniModel` weights on a temporary `TextCache` (zero main KV pollution).
+    fn open_clause_tts(&self, clause_text: &str) -> Result<ActiveClauseTts> {
+        let prompt_ids = P1aTemplateIds::build_audio_tts_prompt_ids(
+            &self.model.tokenizer,
+            self.tids.audio_start_id,
+            clause_text,
+        )?;
+        let mut tts_cache = self.model.new_text_cache();
+        let h_last =
+            self.step_lm_last(self.model.text.embed_tokens(&prompt_ids)?, &mut tts_cache)?;
+        Ok(ActiveClauseTts {
+            cache: tts_cache,
+            h_last,
+            codec_stream: self.model.codec.new_stream(),
+            audio_history: VecDeque::new(),
+            frames_emitted: 0,
+            clause_text: clause_text.to_string(),
+            started_pcm: false,
+        })
+    }
+
+    /// Advances `SpeakMode::ClauseAudio` (`M3`) by one 160 ms real-time output chunk (3,840 samples @ 24 kHz).
+    /// Lazily generates short text clauses on `main_cache` and streams isolated side-chain `audio` frames
+    /// with gentle `-42 dBFS` edge-silence trimming, 15 ms cosine fades, and punctuation pauses.
+    #[allow(clippy::too_many_arguments)]
+    fn advance_clause_audio_chunk(
+        &self,
+        main_cache: &mut TextCache,
+        h_asst_last: &mut Tensor<3>,
+        cst: &mut ClauseSpeakState,
+        rng: &mut SplitMix64,
+        max_frames_left: usize,
+        audio_temperature: f32,
+        measure_ttfa_t0: Option<Instant>,
+    ) -> Result<ClauseStepOutput> {
+        let hidden_size = self.model.text.hidden_size();
+        let audio_rep_win = self.gates.config.audio_repetition_window;
+        let audio_sampling = AudioSampling {
+            temperature: Some(audio_temperature),
+            top_k: None,
+            repetition_penalty: self.gates.config.audio_repetition_penalty,
+        };
+
+        let mut emitted_texts: Vec<String> = Vec::new();
+        let mut frames_this_chunk = 0usize;
+        let mut ttfa_clause0_text_ms: Option<f64> = None;
+        let mut ttfa_first_audio_ms: Option<f64> = None;
+
+        while cst.queue.queued_samples() < AUDIO_OUT_SAMPLES_PER_CHUNK
+            && !cst.queue.is_turn_drained()
+        {
+            if cst.active_tts.is_none() {
+                if cst.queue.text_turn_done || frames_this_chunk >= max_frames_left {
+                    cst.queue.text_turn_done = true;
+                    break;
+                }
+                let clause = self.generate_next_clause_text(main_cache, h_asst_last, cst)?;
+                if clause.is_empty() {
+                    if cst.queue.text_turn_done {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(t0) = measure_ttfa_t0
+                    && ttfa_clause0_text_ms.is_none()
+                {
+                    self.sync_device()?;
+                    ttfa_clause0_text_ms =
+                        Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+                }
+                cst.clauses_started += 1;
+                emitted_texts.push(clause.clone());
+                let tts = self.open_clause_tts(&clause)?;
+                cst.active_tts = Some(tts);
+                cst.queue.active_clause_open = true;
+            }
+
+            if let Some(tts) = cst.active_tts.as_mut() {
+                let mut step_frames: Vec<Vec<u32>> = Vec::with_capacity(AUDIO_OUT_FRAMES_PER_CHUNK);
+                let mut clause_finished = false;
+                let mut turn_cap_hit = false;
+
+                for _ in 0..AUDIO_OUT_FRAMES_PER_CHUNK {
+                    if frames_this_chunk >= max_frames_left {
+                        turn_cap_hit = true;
+                        clause_finished = true;
+                        break;
+                    }
+                    if tts.frames_emitted >= self.clause_audio_cfg.max_frames_per_clause {
+                        clause_finished = true;
+                        break;
+                    }
+                    let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
+                    rng.shuffle(&mut order);
+                    let hist_slice: Vec<Vec<u32>> = tts.audio_history.iter().cloned().collect();
+                    let codes = self.model.depth.sample_frame_with_history(
+                        tts.h_last.clone().reshape([1, hidden_size]),
+                        &order,
+                        &self.tids.maskgit_schedule,
+                        &hist_slice,
+                        audio_sampling,
+                        || rng.next_f64(),
+                    )?;
+                    if codes.contains(&self.tids.audio_eos_code) {
+                        clause_finished = true;
+                        break;
+                    }
+                    if let Some(t0) = measure_ttfa_t0
+                        && ttfa_first_audio_ms.is_none()
+                    {
+                        self.sync_device()?;
+                        ttfa_first_audio_ms =
+                            Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+                    }
+                    let clamped: Vec<u32> = codes
+                        .iter()
+                        .map(|&c| c.min(self.tids.audio_eos_code - 1))
+                        .collect();
+                    tts.audio_history.push_back(clamped.clone());
+                    while tts.audio_history.len() > audio_rep_win {
+                        tts.audio_history.pop_front();
+                    }
+                    tts.h_last = self.step_lm_last(
+                        self.model.speech_frame_embedding(&clamped)?,
+                        &mut tts.cache,
+                    )?;
+                    step_frames.push(clamped);
+                    tts.frames_emitted += 1;
+                    frames_this_chunk += 1;
+                    cst.turn_audio_frames += 1;
+                }
+
+                let mut pcm_piece = if !step_frames.is_empty() {
+                    self.model
+                        .codec
+                        .decode_stream(&step_frames, &mut tts.codec_stream, false)?
+                } else {
+                    Vec::new()
+                };
+
+                if clause_finished {
+                    pcm_piece.extend(self.model.codec.decode_stream(
+                        &[],
+                        &mut tts.codec_stream,
+                        true,
+                    )?);
+                    if !pcm_piece.is_empty() {
+                        if !tts.started_pcm {
+                            pcm_piece = trim_leading_silence(
+                                &pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                self.clause_audio_cfg.silence_thresh_db,
+                                self.clause_audio_cfg.edge_pad_ms,
+                            );
+                            apply_cosine_fade_in(
+                                &mut pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                self.clause_audio_cfg.fade_ms,
+                            );
+                            tts.started_pcm = true;
+                        }
+                        pcm_piece = trim_trailing_silence(
+                            &pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            self.clause_audio_cfg.silence_thresh_db,
+                            self.clause_audio_cfg.edge_pad_ms,
+                        );
+                        apply_cosine_fade_out(
+                            &mut pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            self.clause_audio_cfg.fade_ms,
+                        );
+                        cst.queue.push_pcm(&pcm_piece);
+                    }
+                    let finished_text = tts.clause_text.clone();
+                    cst.active_tts = None;
+                    cst.queue.active_clause_open = false;
+                    if turn_cap_hit {
+                        cst.queue.text_turn_done = true;
+                    } else if !cst.queue.text_turn_done {
+                        let pause = inter_clause_pause_samples(
+                            &finished_text,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            self.clause_audio_cfg,
+                        );
+                        cst.queue.push_silence(pause);
+                    }
+                } else if !pcm_piece.is_empty() {
+                    if !tts.started_pcm {
+                        pcm_piece = trim_leading_silence(
+                            &pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            self.clause_audio_cfg.silence_thresh_db,
+                            self.clause_audio_cfg.edge_pad_ms,
+                        );
+                        apply_cosine_fade_in(
+                            &mut pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            self.clause_audio_cfg.fade_ms,
+                        );
+                        tts.started_pcm = true;
+                    }
+                    cst.queue.push_pcm(&pcm_piece);
+                }
+            }
+        }
+
+        let pcm_out = cst.queue.pop_chunk(AUDIO_OUT_SAMPLES_PER_CHUNK);
+        let turn_done = cst.queue.is_turn_drained();
+        let ttfa = measure_ttfa_t0.map(|_| P1aTurnTtfa {
+            chunk: 0,
+            auto_mixed_start: true,
+            ttfa_mixed_start_ms: ttfa_clause0_text_ms,
+            ttfa_first_audio_ms,
+        });
+        Ok((
+            emitted_texts.join(""),
+            pcm_out,
+            frames_this_chunk,
+            turn_done,
+            ttfa,
+        ))
+    }
+
     /// Runs true 160 ms step-by-step `P1aContinuous` closed-loop inference on one episode.
     /// Returns `(P1aEpisodeOutput, optional_active_asr_24k_pcm)`.
     pub fn run_episode(
@@ -971,6 +1357,7 @@ impl P1aDuplexEngine {
 
         let mut bc_pending_chunks_left = 0usize;
         let mut bc_pending_frames: Vec<Vec<u32>> = Vec::new();
+        let mut bc_pending_pcm: VecDeque<Vec<f32>> = VecDeque::new();
         let mut bc_clip_cursor = 0usize;
         let mut pure_silent_listen_chunks = 0usize;
 
@@ -985,9 +1372,11 @@ impl P1aDuplexEngine {
             text_history: VecDeque::new(),
             audio_history: VecDeque::new(),
         };
+        let mut clause_state = ClauseSpeakState::default();
 
         let mut pred_chunks: Vec<ChunkPrediction> = Vec::with_capacity(n_chunks);
         let mut spoken_spans: Vec<Vec<Vec<u32>>> = Vec::new();
+        let mut clause_pcm_by_chunk: Vec<Option<Vec<f32>>> = vec![None; n_chunks];
         let mut in_spoken_span = false;
         let mut events: Vec<Value> = Vec::new();
         let mut turn_ttfas: Vec<P1aTurnTtfa> = Vec::new();
@@ -1051,6 +1440,7 @@ impl P1aDuplexEngine {
             let mut decision_kind = ChunkDecisionKind::Silent;
             let mut pred_text = String::new();
             let mut chunk_frames: Vec<Vec<u32>> = Vec::new();
+            let mut chunk_pcm_opt: Option<Vec<f32>> = None;
             let was_listening = mode == DuplexMode::Listening;
 
             if mode == DuplexMode::Listening {
@@ -1088,6 +1478,7 @@ impl P1aDuplexEngine {
                     P1aListenAction::SpeakOnset { post_bc_upgrade } => {
                         bc_pending_chunks_left = 0;
                         bc_pending_frames.clear();
+                        bc_pending_pcm.clear();
                         mode = DuplexMode::Speaking;
                         speaking_elapsed_chunks = 0;
                         barge_sm.reset();
@@ -1103,6 +1494,7 @@ impl P1aDuplexEngine {
                             text_history: VecDeque::new(),
                             audio_history: VecDeque::new(),
                         };
+                        clause_state.reset();
 
                         let t_onset0 = Instant::now();
                         let mut h_open =
@@ -1111,46 +1503,88 @@ impl P1aDuplexEngine {
                             "chunk": c_idx,
                             "ms": c_idx * u64::from(CHUNK_MS),
                             "event": "SPEAK_ONSET",
+                            "speak_mode": self.speak_mode.as_str(),
                             "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
                             "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
                             "post_bc_upgrade": post_bc_upgrade,
                         }));
 
-                        let max_frames_left = cfg
-                            .max_asst_audio_frames_per_turn
-                            .saturating_sub(dec_state.il_turn_frames);
-                        let (txt_ids, frames, turn_done, ttfa_opt) = self.advance_speaking_chunk(
-                            &mut cache,
-                            &mut h_open,
-                            &mut dec_state,
-                            &mut rng,
-                            max_frames_left,
-                            cfg.audio_temperature,
-                            Some(t_onset0),
-                        )?;
-                        let txt = self.decode_text_ids(&txt_ids)?;
-                        h_asst_last = Some(h_open);
-                        dec_state.il_turn_frames += frames.len();
-                        if let Some(mut ttfa) = ttfa_opt {
-                            ttfa.chunk = c_idx;
-                            turn_ttfas.push(ttfa);
-                        }
-                        if !frames.is_empty() || !txt.is_empty() {
-                            is_silent = false;
-                            decision_kind = if txt.is_empty() {
-                                ChunkDecisionKind::SpeechCont
-                            } else {
-                                ChunkDecisionKind::SpeechText
-                            };
-                        }
-                        pred_text = txt;
-                        chunk_frames = frames;
-                        speaking_elapsed_chunks += 1;
-
-                        if turn_done
-                            || dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn
+                        let (turn_done, hit_max_frames, close_with_reopen) = if self.speak_mode
+                            == SpeakMode::ClauseAudio
                         {
-                            let reopen = if turn_done {
+                            let max_frames_left = cfg
+                                .max_asst_audio_frames_per_turn
+                                .saturating_sub(clause_state.turn_audio_frames);
+                            let (txt, pcm_out, fr_cnt, td, ttfa_opt) = self
+                                .advance_clause_audio_chunk(
+                                    &mut cache,
+                                    &mut h_open,
+                                    &mut clause_state,
+                                    &mut rng,
+                                    max_frames_left,
+                                    cfg.audio_temperature,
+                                    Some(t_onset0),
+                                )?;
+                            h_asst_last = Some(h_open);
+                            total_audio_frames += fr_cnt;
+                            if let Some(mut ttfa) = ttfa_opt {
+                                ttfa.chunk = c_idx;
+                                turn_ttfas.push(ttfa);
+                            }
+                            if !pcm_out.is_empty() || !txt.is_empty() {
+                                is_silent = false;
+                                decision_kind = if txt.is_empty() {
+                                    ChunkDecisionKind::SpeechCont
+                                } else {
+                                    ChunkDecisionKind::SpeechText
+                                };
+                            }
+                            pred_text = txt;
+                            if !pcm_out.is_empty() {
+                                chunk_pcm_opt = Some(pcm_out);
+                            }
+                            speaking_elapsed_chunks += 1;
+                            let hm = clause_state.turn_audio_frames
+                                >= cfg.max_asst_audio_frames_per_turn
+                                && clause_state.queue.queued_samples() == 0;
+                            (td, hm, clause_state.hit_im_end)
+                        } else {
+                            let max_frames_left = cfg
+                                .max_asst_audio_frames_per_turn
+                                .saturating_sub(dec_state.il_turn_frames);
+                            let (txt_ids, frames, td, ttfa_opt) = self.advance_speaking_chunk(
+                                &mut cache,
+                                &mut h_open,
+                                &mut dec_state,
+                                &mut rng,
+                                max_frames_left,
+                                cfg.audio_temperature,
+                                Some(t_onset0),
+                            )?;
+                            let txt = self.decode_text_ids(&txt_ids)?;
+                            h_asst_last = Some(h_open);
+                            dec_state.il_turn_frames += frames.len();
+                            if let Some(mut ttfa) = ttfa_opt {
+                                ttfa.chunk = c_idx;
+                                turn_ttfas.push(ttfa);
+                            }
+                            if !frames.is_empty() || !txt.is_empty() {
+                                is_silent = false;
+                                decision_kind = if txt.is_empty() {
+                                    ChunkDecisionKind::SpeechCont
+                                } else {
+                                    ChunkDecisionKind::SpeechText
+                                };
+                            }
+                            pred_text = txt;
+                            chunk_frames = frames;
+                            speaking_elapsed_chunks += 1;
+                            let hm = dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn;
+                            (td, hm, td)
+                        };
+
+                        if turn_done || hit_max_frames {
+                            let reopen = if close_with_reopen {
                                 self.reopen_after_im_end_emb.clone()
                             } else {
                                 self.close_and_reopen_user_emb.clone()
@@ -1164,17 +1598,30 @@ impl P1aDuplexEngine {
                         }
                     }
                     P1aListenAction::Backchannel => {
-                        let (bc_text, bc_frames_all) =
-                            &self.bc_clips[bc_clip_cursor % self.bc_clips.len()];
+                        let idx = bc_clip_cursor % self.bc_clips.len();
                         bc_clip_cursor += 1;
+                        let (bc_text, bc_frames_all) = &self.bc_clips[idx];
                         is_silent = false;
                         decision_kind = ChunkDecisionKind::SpeechText;
                         pred_text = bc_text.clone();
-                        let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(bc_frames_all.len());
-                        chunk_frames = bc_frames_all[..take].to_vec();
-                        bc_pending_frames = bc_frames_all[take..].to_vec();
-                        bc_pending_chunks_left =
-                            bc_pending_frames.len().div_ceil(AUDIO_OUT_FRAMES_PER_CHUNK);
+                        if self.speak_mode == SpeakMode::ClauseAudio {
+                            if let Some((_, bc_chunks)) = self.bc_clips_pcm.get(idx)
+                                && let Some((first, rest)) = bc_chunks.split_first()
+                            {
+                                chunk_pcm_opt = Some(first.clone());
+                                bc_pending_pcm.clear();
+                                for c in rest {
+                                    bc_pending_pcm.push_back(c.clone());
+                                }
+                                bc_pending_chunks_left = bc_pending_pcm.len();
+                            }
+                        } else {
+                            let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(bc_frames_all.len());
+                            chunk_frames = bc_frames_all[..take].to_vec();
+                            bc_pending_frames = bc_frames_all[take..].to_vec();
+                            bc_pending_chunks_left =
+                                bc_pending_frames.len().div_ceil(AUDIO_OUT_FRAMES_PER_CHUNK);
+                        }
                         events.push(json!({
                             "chunk": c_idx,
                             "ms": c_idx * u64::from(CHUNK_MS),
@@ -1186,7 +1633,17 @@ impl P1aDuplexEngine {
                         }));
                     }
                     P1aListenAction::Silent => {
-                        if bc_pending_chunks_left > 0 {
+                        if self.speak_mode == SpeakMode::ClauseAudio {
+                            if let Some(next_bc) = bc_pending_pcm.pop_front() {
+                                is_silent = false;
+                                decision_kind = ChunkDecisionKind::SpeechCont;
+                                chunk_pcm_opt = Some(next_bc);
+                                bc_pending_chunks_left = bc_pending_pcm.len();
+                            } else {
+                                is_silent = true;
+                                decision_kind = ChunkDecisionKind::Silent;
+                            }
+                        } else if bc_pending_chunks_left > 0 {
                             is_silent = false;
                             decision_kind = ChunkDecisionKind::SpeechCont;
                             let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(bc_pending_frames.len());
@@ -1233,16 +1690,28 @@ impl P1aDuplexEngine {
                 ) {
                     is_silent = true;
                     decision_kind = ChunkDecisionKind::Silent;
-                    if !dec_state.il_text_done {
-                        let _ = self
-                            .model
-                            .text
-                            .forward_embeddings(self.text_end_emb.clone(), &mut cache)?;
-                    }
-                    let _ = self
-                        .model
-                        .text
-                        .forward_embeddings(self.close_and_reopen_user_emb.clone(), &mut cache)?;
+                    let flushed_samples = if self.speak_mode == SpeakMode::ClauseAudio {
+                        let dropped = clause_state.flush_barge_in();
+                        let close_emb = if clause_state.hit_im_end {
+                            self.reopen_after_im_end_emb.clone()
+                        } else {
+                            self.close_and_reopen_user_emb.clone()
+                        };
+                        let _ = self.model.text.forward_embeddings(close_emb, &mut cache)?;
+                        dropped
+                    } else {
+                        if !dec_state.il_text_done {
+                            let _ = self
+                                .model
+                                .text
+                                .forward_embeddings(self.text_end_emb.clone(), &mut cache)?;
+                        }
+                        let _ = self.model.text.forward_embeddings(
+                            self.close_and_reopen_user_emb.clone(),
+                            &mut cache,
+                        )?;
+                        0
+                    };
 
                     // Losslessly replay last `barge_replay_chunks` user chunks into KV-cache + ListenGate.
                     let replay_n = pending_user_audio.len().min(cfg.barge_replay_chunks);
@@ -1272,39 +1741,81 @@ impl P1aDuplexEngine {
                         "event": "YIELD_BARGE_IN",
                         "p_barge": (f64::from(p_barge) * 10000.0).round() / 10000.0,
                         "replayed_chunks": replay_n,
+                        "flushed_samples": flushed_samples,
                     }));
                 } else {
                     let h_ref = h_asst_last.as_mut().ok_or_else(|| {
                         DuplexError::Protocol("missing h_asst_last in Speaking mode".into())
                     })?;
-                    let max_frames_left = cfg
-                        .max_asst_audio_frames_per_turn
-                        .saturating_sub(dec_state.il_turn_frames);
-                    let (txt_ids, frames, turn_done, _) = self.advance_speaking_chunk(
-                        &mut cache,
-                        h_ref,
-                        &mut dec_state,
-                        &mut rng,
-                        max_frames_left,
-                        cfg.audio_temperature,
-                        None,
-                    )?;
-                    let txt = self.decode_text_ids(&txt_ids)?;
-                    dec_state.il_turn_frames += frames.len();
-                    if !frames.is_empty() || !txt.is_empty() {
-                        is_silent = false;
-                        decision_kind = if txt.is_empty() {
-                            ChunkDecisionKind::SpeechCont
+                    let (turn_done, hit_max_frames, close_with_reopen, turn_frames_out) =
+                        if self.speak_mode == SpeakMode::ClauseAudio {
+                            let max_frames_left = cfg
+                                .max_asst_audio_frames_per_turn
+                                .saturating_sub(clause_state.turn_audio_frames);
+                            let (txt, pcm_out, fr_cnt, td, _) = self.advance_clause_audio_chunk(
+                                &mut cache,
+                                h_ref,
+                                &mut clause_state,
+                                &mut rng,
+                                max_frames_left,
+                                cfg.audio_temperature,
+                                None,
+                            )?;
+                            total_audio_frames += fr_cnt;
+                            if !pcm_out.is_empty() || !txt.is_empty() {
+                                is_silent = false;
+                                decision_kind = if txt.is_empty() {
+                                    ChunkDecisionKind::SpeechCont
+                                } else {
+                                    ChunkDecisionKind::SpeechText
+                                };
+                            }
+                            pred_text = txt;
+                            if !pcm_out.is_empty() {
+                                chunk_pcm_opt = Some(pcm_out);
+                            }
+                            speaking_elapsed_chunks += 1;
+                            let hm = clause_state.turn_audio_frames
+                                >= cfg.max_asst_audio_frames_per_turn
+                                && clause_state.queue.queued_samples() == 0;
+                            (
+                                td,
+                                hm,
+                                clause_state.hit_im_end,
+                                clause_state.turn_audio_frames,
+                            )
                         } else {
-                            ChunkDecisionKind::SpeechText
+                            let max_frames_left = cfg
+                                .max_asst_audio_frames_per_turn
+                                .saturating_sub(dec_state.il_turn_frames);
+                            let (txt_ids, frames, td, _) = self.advance_speaking_chunk(
+                                &mut cache,
+                                h_ref,
+                                &mut dec_state,
+                                &mut rng,
+                                max_frames_left,
+                                cfg.audio_temperature,
+                                None,
+                            )?;
+                            let txt = self.decode_text_ids(&txt_ids)?;
+                            dec_state.il_turn_frames += frames.len();
+                            if !frames.is_empty() || !txt.is_empty() {
+                                is_silent = false;
+                                decision_kind = if txt.is_empty() {
+                                    ChunkDecisionKind::SpeechCont
+                                } else {
+                                    ChunkDecisionKind::SpeechText
+                                };
+                            }
+                            pred_text = txt;
+                            chunk_frames = frames;
+                            speaking_elapsed_chunks += 1;
+                            let hm = dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn;
+                            (td, hm, td, dec_state.il_turn_frames)
                         };
-                    }
-                    pred_text = txt;
-                    chunk_frames = frames;
-                    speaking_elapsed_chunks += 1;
 
-                    if turn_done || dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn {
-                        let reopen = if turn_done {
+                    if turn_done || hit_max_frames {
+                        let reopen = if close_with_reopen {
                             self.reopen_after_im_end_emb.clone()
                         } else {
                             self.close_and_reopen_user_emb.clone()
@@ -1323,13 +1834,17 @@ impl P1aDuplexEngine {
                             "chunk": c_idx,
                             "ms": c_idx * u64::from(CHUNK_MS),
                             "event": if turn_done { "UTTERANCE_EOS" } else { "UTTERANCE_MAXLEN_STOP" },
-                            "turn_frames": dec_state.il_turn_frames,
+                            "turn_frames": turn_frames_out,
                         }));
                     }
                 }
             }
 
-            if !is_silent && !chunk_frames.is_empty() {
+            if self.speak_mode == SpeakMode::ClauseAudio {
+                if !is_silent && chunk_pcm_opt.is_some() {
+                    clause_pcm_by_chunk[c_pos] = chunk_pcm_opt;
+                }
+            } else if !is_silent && !chunk_frames.is_empty() {
                 if !in_spoken_span {
                     spoken_spans.push(Vec::new());
                     in_spoken_span = true;
@@ -1389,39 +1904,81 @@ impl P1aDuplexEngine {
         let total_samples = n_chunks * AUDIO_OUT_SAMPLES_PER_CHUNK;
         let mut full_asst_24k = vec![0.0_f32; total_samples];
         let mut asr_pcm_24k = Vec::new();
+        let num_spoken_spans_out;
 
-        for (run_i, &(c_start, c_end)) in chunk_runs.iter().enumerate() {
-            let Some(frames) = spoken_spans.get(run_i) else {
-                break;
-            };
-            if frames.is_empty() {
-                continue;
-            }
-            let mut cs = self.model.codec.new_stream();
-            let mut span_pcm = self.model.codec.decode_stream(frames, &mut cs, false)?;
-            span_pcm.extend(self.model.codec.decode_stream(&[], &mut cs, true)?);
-
-            let end_idx = pred_chunks[c_end].chunk_index;
-            if barge_chunks.contains(&(end_idx + 1)) && span_pcm.len() >= 144 {
-                let n = span_pcm.len();
-                for k in 0..144 {
-                    let gain = 1.0 - (k as f32) / 143.0;
-                    span_pcm[n - 144 + k] *= gain;
+        if self.speak_mode == SpeakMode::ClauseAudio {
+            num_spoken_spans_out = chunk_runs.len();
+            for &(c_start, c_end) in &chunk_runs {
+                let mut span_pcm = Vec::new();
+                for (c_pos, slot) in clause_pcm_by_chunk
+                    .iter_mut()
+                    .enumerate()
+                    .take(c_end + 1)
+                    .skip(c_start)
+                {
+                    if let Some(mut pcm_c) = slot.take() {
+                        if pcm_c.len() > AUDIO_OUT_SAMPLES_PER_CHUNK {
+                            pcm_c.truncate(AUDIO_OUT_SAMPLES_PER_CHUNK);
+                        }
+                        let end_idx = pred_chunks[c_pos].chunk_index;
+                        if c_pos == c_end
+                            && barge_chunks.contains(&(end_idx + 1))
+                            && pcm_c.len() >= 144
+                        {
+                            let n = pcm_c.len();
+                            for k in 0..144 {
+                                let gain = 1.0 - (k as f32) / 143.0;
+                                pcm_c[n - 144 + k] *= gain;
+                            }
+                        }
+                        let s0 = c_pos * AUDIO_OUT_SAMPLES_PER_CHUNK;
+                        let s1 = total_samples.min(s0 + pcm_c.len());
+                        if s1 > s0 {
+                            full_asst_24k[s0..s1].copy_from_slice(&pcm_c[..(s1 - s0)]);
+                        }
+                        span_pcm.extend_from_slice(&pcm_c);
+                    }
+                }
+                if !span_pcm.is_empty() {
+                    asr_pcm_24k.extend_from_slice(&span_pcm);
+                    asr_pcm_24k.resize(asr_pcm_24k.len() + AUDIO_OUT_SAMPLES_PER_CHUNK, 0.0);
                 }
             }
+        } else {
+            num_spoken_spans_out = spoken_spans.len();
+            for (run_i, &(c_start, c_end)) in chunk_runs.iter().enumerate() {
+                let Some(frames) = spoken_spans.get(run_i) else {
+                    break;
+                };
+                if frames.is_empty() {
+                    continue;
+                }
+                let mut cs = self.model.codec.new_stream();
+                let mut span_pcm = self.model.codec.decode_stream(frames, &mut cs, false)?;
+                span_pcm.extend(self.model.codec.decode_stream(&[], &mut cs, true)?);
 
-            let run_max_samples = (c_end - c_start + 1) * AUDIO_OUT_SAMPLES_PER_CHUNK;
-            if span_pcm.len() > run_max_samples {
-                span_pcm.truncate(run_max_samples);
-            }
-            let s0 = c_start * AUDIO_OUT_SAMPLES_PER_CHUNK;
-            let s1 = total_samples.min(s0 + span_pcm.len());
-            if s1 > s0 {
-                full_asst_24k[s0..s1].copy_from_slice(&span_pcm[..(s1 - s0)]);
-            }
+                let end_idx = pred_chunks[c_end].chunk_index;
+                if barge_chunks.contains(&(end_idx + 1)) && span_pcm.len() >= 144 {
+                    let n = span_pcm.len();
+                    for k in 0..144 {
+                        let gain = 1.0 - (k as f32) / 143.0;
+                        span_pcm[n - 144 + k] *= gain;
+                    }
+                }
 
-            asr_pcm_24k.extend_from_slice(&span_pcm);
-            asr_pcm_24k.resize(asr_pcm_24k.len() + AUDIO_OUT_SAMPLES_PER_CHUNK, 0.0);
+                let run_max_samples = (c_end - c_start + 1) * AUDIO_OUT_SAMPLES_PER_CHUNK;
+                if span_pcm.len() > run_max_samples {
+                    span_pcm.truncate(run_max_samples);
+                }
+                let s0 = c_start * AUDIO_OUT_SAMPLES_PER_CHUNK;
+                let s1 = total_samples.min(s0 + span_pcm.len());
+                if s1 > s0 {
+                    full_asst_24k[s0..s1].copy_from_slice(&span_pcm[..(s1 - s0)]);
+                }
+
+                asr_pcm_24k.extend_from_slice(&span_pcm);
+                asr_pcm_24k.resize(asr_pcm_24k.len() + AUDIO_OUT_SAMPLES_PER_CHUNK, 0.0);
+            }
         }
 
         let saved_wav = if let Some(out_wav) = wav_out_path {
@@ -1435,7 +1992,7 @@ impl P1aDuplexEngine {
             episode_id: ep.episode_id.clone(),
             chunks: pred_chunks,
             num_decoded_audio_frames: total_audio_frames,
-            num_spoken_spans: spoken_spans.len(),
+            num_spoken_spans: num_spoken_spans_out,
             decoded_audio_wav: saved_wav,
             asr_transcript: None,
         };
@@ -1613,6 +2170,7 @@ pub struct LiveP1aSession {
     speaking_elapsed_chunks: usize,
     h_asst_last: Option<Tensor<3>>,
     dec_state: SpeakingDecodeState,
+    clause_state: ClauseSpeakState,
     turn_text_ids: Vec<u32>,
     turn_text_emitted_bytes: usize,
     rng: SplitMix64,
@@ -1665,6 +2223,7 @@ impl LiveP1aSession {
                 text_history: VecDeque::new(),
                 audio_history: VecDeque::new(),
             },
+            clause_state: ClauseSpeakState::default(),
             turn_text_ids: Vec::new(),
             turn_text_emitted_bytes: 0,
             rng: SplitMix64::new(seed),
@@ -1750,6 +2309,7 @@ impl LiveP1aSession {
             text_history: VecDeque::new(),
             audio_history: VecDeque::new(),
         };
+        self.clause_state.reset();
         self.turn_text_ids.clear();
         self.turn_text_emitted_bytes = 0;
         self.engine.sync_device()
@@ -1914,58 +2474,96 @@ impl LiveP1aSession {
                         text_history: VecDeque::new(),
                         audio_history: VecDeque::new(),
                     };
+                    self.clause_state.reset();
 
                     let t_onset0 = Instant::now();
                     let mut h_open = self
                         .engine
                         .step_lm_last(self.engine.speak_open_emb.clone(), &mut self.cache)?;
-                    let max_frames_left = self
-                        .engine
-                        .gates
-                        .config
-                        .max_asst_audio_frames_per_turn
-                        .saturating_sub(self.dec_state.il_turn_frames);
-                    let (txt_ids, frames, turn_done, ttfa_opt) =
-                        self.engine.advance_speaking_chunk(
-                            &mut self.cache,
-                            &mut h_open,
-                            &mut self.dec_state,
-                            &mut self.rng,
-                            max_frames_left,
-                            self.audio_temperature,
-                            Some(t_onset0),
-                        )?;
-                    self.h_asst_last = Some(h_open);
-                    self.dec_state.il_turn_frames += frames.len();
-                    self.speaking_elapsed_chunks += 1;
 
-                    if let Some(ttfa) = ttfa_opt {
-                        ttfa_mixed_ms = ttfa.ttfa_mixed_start_ms;
-                        ttfa_first_audio_ms = ttfa.ttfa_first_audio_ms;
-                    }
+                    let (reached_end, turn_done_clean, close_with_reopen, mut pcm_out) =
+                        if self.engine.speak_mode == SpeakMode::ClauseAudio {
+                            let max_frames_left = self
+                                .engine
+                                .gates
+                                .config
+                                .max_asst_audio_frames_per_turn
+                                .saturating_sub(self.clause_state.turn_audio_frames);
+                            let (txt, pcm, _fr_cnt, td, ttfa_opt) =
+                                self.engine.advance_clause_audio_chunk(
+                                    &mut self.cache,
+                                    &mut h_open,
+                                    &mut self.clause_state,
+                                    &mut self.rng,
+                                    max_frames_left,
+                                    self.audio_temperature,
+                                    Some(t_onset0),
+                                )?;
+                            self.h_asst_last = Some(h_open);
+                            self.speaking_elapsed_chunks += 1;
+                            if let Some(ttfa) = ttfa_opt {
+                                ttfa_mixed_ms = ttfa.ttfa_mixed_start_ms;
+                                ttfa_first_audio_ms = ttfa.ttfa_first_audio_ms;
+                            }
+                            text_delta = txt;
+                            let reached = td
+                                || (self.clause_state.turn_audio_frames
+                                    >= self.engine.gates.config.max_asst_audio_frames_per_turn
+                                    && self.clause_state.queue.queued_samples() == 0);
+                            (reached, td, self.clause_state.hit_im_end, pcm)
+                        } else {
+                            let max_frames_left = self
+                                .engine
+                                .gates
+                                .config
+                                .max_asst_audio_frames_per_turn
+                                .saturating_sub(self.dec_state.il_turn_frames);
+                            let (txt_ids, frames, td, ttfa_opt) =
+                                self.engine.advance_speaking_chunk(
+                                    &mut self.cache,
+                                    &mut h_open,
+                                    &mut self.dec_state,
+                                    &mut self.rng,
+                                    max_frames_left,
+                                    self.audio_temperature,
+                                    Some(t_onset0),
+                                )?;
+                            self.h_asst_last = Some(h_open);
+                            self.dec_state.il_turn_frames += frames.len();
+                            self.speaking_elapsed_chunks += 1;
 
-                    let reached_end = turn_done
-                        || self.dec_state.il_turn_frames
-                            >= self.engine.gates.config.max_asst_audio_frames_per_turn;
-                    text_delta = self.take_utf8_text_delta(&txt_ids, reached_end)?;
+                            if let Some(ttfa) = ttfa_opt {
+                                ttfa_mixed_ms = ttfa.ttfa_mixed_start_ms;
+                                ttfa_first_audio_ms = ttfa.ttfa_first_audio_ms;
+                            }
 
-                    let mut pcm_out = if !frames.is_empty() {
-                        self.engine.model.codec.decode_stream(
-                            &frames,
-                            &mut self.codec_stream,
-                            false,
-                        )?
-                    } else {
-                        Vec::new()
-                    };
+                            let reached = td
+                                || self.dec_state.il_turn_frames
+                                    >= self.engine.gates.config.max_asst_audio_frames_per_turn;
+                            text_delta = self.take_utf8_text_delta(&txt_ids, reached)?;
+
+                            let pcm = if !frames.is_empty() {
+                                self.engine.model.codec.decode_stream(
+                                    &frames,
+                                    &mut self.codec_stream,
+                                    false,
+                                )?
+                            } else {
+                                Vec::new()
+                            };
+                            (reached, td, td, pcm)
+                        };
+
                     if reached_end {
-                        pcm_out.extend(self.engine.model.codec.decode_stream(
-                            &[],
-                            &mut self.codec_stream,
-                            true,
-                        )?);
-                        self.codec_stream = self.engine.model.codec.new_stream();
-                        let reopen = if turn_done {
+                        if self.engine.speak_mode == SpeakMode::Interleaved {
+                            pcm_out.extend(self.engine.model.codec.decode_stream(
+                                &[],
+                                &mut self.codec_stream,
+                                true,
+                            )?);
+                            self.codec_stream = self.engine.model.codec.new_stream();
+                        }
+                        let reopen = if close_with_reopen {
                             self.engine.reopen_after_im_end_emb.clone()
                         } else {
                             self.engine.close_and_reopen_user_emb.clone()
@@ -1980,7 +2578,7 @@ impl LiveP1aSession {
                         self.listen_state.fill(0.0);
                         self.listen_sm.reset_turn();
                         self.ac_state.reset_turn(false);
-                        event = Some(if turn_done {
+                        event = Some(if turn_done_clean {
                             "UTTERANCE_EOS".to_string()
                         } else {
                             "UTTERANCE_MAXLEN_STOP".to_string()
@@ -2060,17 +2658,30 @@ impl LiveP1aSession {
                 self.turn_text_ids.clear();
                 self.turn_text_emitted_bytes = 0;
 
-                if !self.dec_state.il_text_done {
+                if self.engine.speak_mode == SpeakMode::ClauseAudio {
+                    let _ = self.clause_state.flush_barge_in();
+                    let close_emb = if self.clause_state.hit_im_end {
+                        self.engine.reopen_after_im_end_emb.clone()
+                    } else {
+                        self.engine.close_and_reopen_user_emb.clone()
+                    };
                     let _ = self
                         .engine
                         .model
                         .text
-                        .forward_embeddings(self.engine.text_end_emb.clone(), &mut self.cache)?;
+                        .forward_embeddings(close_emb, &mut self.cache)?;
+                } else {
+                    if !self.dec_state.il_text_done {
+                        let _ = self.engine.model.text.forward_embeddings(
+                            self.engine.text_end_emb.clone(),
+                            &mut self.cache,
+                        )?;
+                    }
+                    let _ = self.engine.model.text.forward_embeddings(
+                        self.engine.close_and_reopen_user_emb.clone(),
+                        &mut self.cache,
+                    )?;
                 }
-                let _ = self.engine.model.text.forward_embeddings(
-                    self.engine.close_and_reopen_user_emb.clone(),
-                    &mut self.cache,
-                )?;
 
                 // Losslessly replay last `barge_replay_chunks` user chunks into KV-cache + ListenGate.
                 let replay_n = self
@@ -2107,46 +2718,78 @@ impl LiveP1aSession {
                 let mut h_curr = self.h_asst_last.take().ok_or_else(|| {
                     DuplexError::Protocol("missing h_asst_last in Speaking mode".into())
                 })?;
-                let max_frames_left = self
-                    .engine
-                    .gates
-                    .config
-                    .max_asst_audio_frames_per_turn
-                    .saturating_sub(self.dec_state.il_turn_frames);
-                let (txt_ids, frames, turn_done, _) = self.engine.advance_speaking_chunk(
-                    &mut self.cache,
-                    &mut h_curr,
-                    &mut self.dec_state,
-                    &mut self.rng,
-                    max_frames_left,
-                    self.audio_temperature,
-                    None,
-                )?;
-                self.h_asst_last = Some(h_curr);
-                self.dec_state.il_turn_frames += frames.len();
-                self.speaking_elapsed_chunks += 1;
+                let (reached_end, turn_done_clean, close_with_reopen, mut pcm_out) =
+                    if self.engine.speak_mode == SpeakMode::ClauseAudio {
+                        let max_frames_left = self
+                            .engine
+                            .gates
+                            .config
+                            .max_asst_audio_frames_per_turn
+                            .saturating_sub(self.clause_state.turn_audio_frames);
+                        let (txt, pcm, _fr_cnt, td, _) = self.engine.advance_clause_audio_chunk(
+                            &mut self.cache,
+                            &mut h_curr,
+                            &mut self.clause_state,
+                            &mut self.rng,
+                            max_frames_left,
+                            self.audio_temperature,
+                            None,
+                        )?;
+                        self.h_asst_last = Some(h_curr);
+                        self.speaking_elapsed_chunks += 1;
+                        text_delta = txt;
+                        let reached = td
+                            || (self.clause_state.turn_audio_frames
+                                >= self.engine.gates.config.max_asst_audio_frames_per_turn
+                                && self.clause_state.queue.queued_samples() == 0);
+                        (reached, td, self.clause_state.hit_im_end, pcm)
+                    } else {
+                        let max_frames_left = self
+                            .engine
+                            .gates
+                            .config
+                            .max_asst_audio_frames_per_turn
+                            .saturating_sub(self.dec_state.il_turn_frames);
+                        let (txt_ids, frames, td, _) = self.engine.advance_speaking_chunk(
+                            &mut self.cache,
+                            &mut h_curr,
+                            &mut self.dec_state,
+                            &mut self.rng,
+                            max_frames_left,
+                            self.audio_temperature,
+                            None,
+                        )?;
+                        self.h_asst_last = Some(h_curr);
+                        self.dec_state.il_turn_frames += frames.len();
+                        self.speaking_elapsed_chunks += 1;
 
-                let reached_end = turn_done
-                    || self.dec_state.il_turn_frames
-                        >= self.engine.gates.config.max_asst_audio_frames_per_turn;
-                text_delta = self.take_utf8_text_delta(&txt_ids, reached_end)?;
+                        let reached = td
+                            || self.dec_state.il_turn_frames
+                                >= self.engine.gates.config.max_asst_audio_frames_per_turn;
+                        text_delta = self.take_utf8_text_delta(&txt_ids, reached)?;
 
-                let mut pcm_out = if !frames.is_empty() {
-                    self.engine
-                        .model
-                        .codec
-                        .decode_stream(&frames, &mut self.codec_stream, false)?
-                } else {
-                    Vec::new()
-                };
+                        let pcm = if !frames.is_empty() {
+                            self.engine.model.codec.decode_stream(
+                                &frames,
+                                &mut self.codec_stream,
+                                false,
+                            )?
+                        } else {
+                            Vec::new()
+                        };
+                        (reached, td, td, pcm)
+                    };
+
                 if reached_end {
-                    pcm_out.extend(self.engine.model.codec.decode_stream(
-                        &[],
-                        &mut self.codec_stream,
-                        true,
-                    )?);
-                    self.codec_stream = self.engine.model.codec.new_stream();
-                    let reopen = if turn_done {
+                    if self.engine.speak_mode == SpeakMode::Interleaved {
+                        pcm_out.extend(self.engine.model.codec.decode_stream(
+                            &[],
+                            &mut self.codec_stream,
+                            true,
+                        )?);
+                        self.codec_stream = self.engine.model.codec.new_stream();
+                    }
+                    let reopen = if close_with_reopen {
                         self.engine.reopen_after_im_end_emb.clone()
                     } else {
                         self.engine.close_and_reopen_user_emb.clone()
@@ -2165,7 +2808,7 @@ impl LiveP1aSession {
                     self.pending_user_audio.clear();
                     self.pending_user_ac.clear();
                     self.ac_state.reset_turn(false);
-                    event = Some(if turn_done {
+                    event = Some(if turn_done_clean {
                         "UTTERANCE_EOS".to_string()
                     } else {
                         "UTTERANCE_MAXLEN_STOP".to_string()

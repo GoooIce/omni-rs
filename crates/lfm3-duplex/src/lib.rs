@@ -3,6 +3,7 @@
 //!
 //! Implements Phase 0 of `docs/adr/0017-lfm3-duplex-time-sliced-architecture.md`.
 
+pub mod clause_audio;
 pub mod compaction;
 pub mod delegation;
 pub mod demo;
@@ -15,6 +16,12 @@ pub mod protocol;
 pub mod runtime;
 pub mod session;
 
+pub use clause_audio::{
+    ClauseAudioConfig, ClausePlaybackQueue, P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode,
+    apply_cosine_fade_in, apply_cosine_fade_out, count_visible_chars, inter_clause_pause_samples,
+    should_cut_clause, split_text_into_clauses, stitch_clause_pcms, trim_leading_silence,
+    trim_trailing_silence,
+};
 pub use compaction::{
     CompactedSegment, CompactionConfig, CompactionPlan, CompactionTriggerReason,
     ProgressiveCompaction,

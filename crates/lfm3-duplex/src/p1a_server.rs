@@ -33,6 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    clause_audio::{ClauseAudioConfig, SpeakMode},
     demo::base64_encode,
     error::{DuplexError, Result},
     p1a_engine::{LiveP1aChunkOutput, LiveP1aSession, P1aDuplexEngine},
@@ -61,7 +62,11 @@ pub struct P1aServerConfig {
     pub device: Device,
     pub policy: FrontModelPolicy,
     pub audio_temperature: f32,
+    pub audio_repetition_penalty: f32,
+    pub audio_repetition_window: usize,
     pub text_repetition_penalty: f32,
+    pub speak_mode: SpeakMode,
+    pub clause_audio_config: ClauseAudioConfig,
     pub seed: u64,
 }
 
@@ -479,6 +484,7 @@ struct ReadyMetadata {
     tau_bc: f32,
     tau_barge: f32,
     audio_temperature: f32,
+    speak_mode: SpeakMode,
 }
 
 struct P1aServerState {
@@ -492,6 +498,7 @@ struct P1aServerState {
     tau_bc: f32,
     tau_barge: f32,
     default_audio_temperature: f32,
+    speak_mode: SpeakMode,
     default_seed: u64,
     active_ws_epoch: AtomicU64,
     worker_tx: mpsc::Sender<WorkerCmd>,
@@ -568,6 +575,7 @@ fn handle_ws_session(
         "chunk_ms": CHUNK_MS,
         "in_samples_per_chunk": AUDIO_IN_SAMPLES_PER_CHUNK,
         "audio_temperature": active_temp,
+        "speak_mode": state.speak_mode.as_str(),
         "tau_speak": state.tau_speak,
         "tau_bc": state.tau_bc,
         "tau_barge": state.tau_barge,
@@ -859,6 +867,7 @@ fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
                     "audio_out_sample_rate": AUDIO_OUT_SAMPLE_RATE,
                     "chunk_ms": CHUNK_MS,
                     "audio_temperature": state.default_audio_temperature,
+                    "speak_mode": state.speak_mode.as_str(),
                     "tau_speak": state.tau_speak,
                     "tau_bc": state.tau_bc,
                     "tau_barge": state.tau_barge,
@@ -926,7 +935,11 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let worker_device = config.device.clone();
     let worker_policy = config.policy;
     let worker_temp = config.audio_temperature;
+    let worker_audio_rep_penalty = config.audio_repetition_penalty;
+    let worker_audio_rep_window = config.audio_repetition_window;
     let worker_text_rep_penalty = config.text_repetition_penalty;
+    let worker_speak_mode = config.speak_mode;
+    let worker_clause_cfg = config.clause_audio_config;
     let worker_seed = config.seed;
 
     thread::Builder::new()
@@ -951,14 +964,22 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                     return;
                 }
             };
+            engine.set_audio_temperature(worker_temp);
+            engine.set_audio_repetition_penalty(worker_audio_rep_penalty);
+            engine.set_audio_repetition_window(worker_audio_rep_window);
             engine.set_text_repetition_penalty(worker_text_rep_penalty);
+            engine.set_speak_mode(worker_speak_mode);
+            engine.set_clause_audio_config(worker_clause_cfg);
             eprintln!(
-                "[lfm3-duplex serve-p1a] Loaded in {:.2}s (barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, text_rep={:.2})",
+                "[lfm3-duplex serve-p1a] Loaded in {:.2}s (speak_mode={}, barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, audio_rep={:.2}/{}, text_rep={:.2})",
                 load_t0.elapsed().as_secs_f64(),
+                engine.speak_mode().as_str(),
                 engine.gate_config().enc_hidden_dim,
                 engine.gate_config().tau_speak,
                 engine.gate_config().tau_bc,
                 engine.gate_config().tau_barge,
+                engine.gate_config().audio_repetition_penalty,
+                engine.gate_config().audio_repetition_window,
                 engine.gate_config().text_repetition_penalty,
             );
 
@@ -979,6 +1000,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 tau_bc: engine.gate_config().tau_bc,
                 tau_barge: engine.gate_config().tau_barge,
                 audio_temperature: worker_temp,
+                speak_mode: engine.speak_mode(),
             };
 
             let mut session = match LiveP1aSession::new(engine, worker_seed, worker_temp) {
@@ -1051,6 +1073,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         tau_bc: ready.tau_bc,
         tau_barge: ready.tau_barge,
         default_audio_temperature: ready.audio_temperature,
+        speak_mode: ready.speak_mode,
         default_seed: config.seed,
         active_ws_epoch: AtomicU64::new(0),
         worker_tx: cmd_tx,
