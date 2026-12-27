@@ -442,6 +442,16 @@
       background: var(--surface-2);
     }
 
+    .msg.user {
+      border-left: 3px solid var(--brand);
+      background: var(--surface);
+    }
+
+    .msg.user .msg-body.pending {
+      color: var(--muted);
+      font-style: italic;
+    }
+
     .msg.assistant {
       border-left: 3px solid var(--c-speak);
     }
@@ -579,7 +589,7 @@
           <span id="audio-temp-val" style="font-family: var(--font-mono); font-weight: 700;">0.40</span>
         </div>
         <p class="hint" id="temp-hint" style="margin-top: 8px;">
-          推荐默认 0.40（V14c 实测最优甜点）。采集参数已启用浏览器 WebRTC 硬件 AEC（echoCancellation=true, autoGainControl=true, noiseSuppression=false），支持 Mac 外放直接对话与 160 ms 级瞬时打断退让。
+          推荐默认 0.40（V14c 实测最优甜点）。采集参数已启用浏览器 WebRTC 硬件 AEC/NS/AGC（echoCancellation=true, autoGainControl=true, noiseSuppression=true），支持 Mac 外放直接对话与 160 ms 级瞬时打断退让。
         </p>
       </section>
     </aside>
@@ -608,7 +618,7 @@
       </section>
 
       <section class="card transcript-card">
-        <h2>实时助手对话流</h2>
+        <h2>实时全双工对话流（听到的话 / 助手回复）</h2>
         <div id="transcript" class="transcript-list scroller" aria-label="实时对话记录"></div>
       </section>
     </main>
@@ -669,6 +679,7 @@
     let flushCount = 0;
     let lastTtfaMs = null;
     let activeAssistantMsg = null;
+    const userBubbleByTurnId = new Map();
 
     function announce(text) {
       elAnnouncer.textContent = '';
@@ -699,6 +710,40 @@
       elTranscript.appendChild(div);
       elTranscript.scrollTop = elTranscript.scrollHeight;
       return b;
+    }
+
+    function ensureUserPlaceholder(turnId, chunkIdx) {
+      if (!turnId || userBubbleByTurnId.has(turnId)) return;
+      const div = document.createElement('div');
+      div.className = 'msg user';
+      const m = document.createElement('div');
+      m.className = 'msg-meta';
+      m.textContent = `听到的话 · 第 ${turnId} 轮 (#${chunkIdx})`;
+      const b = document.createElement('div');
+      b.className = 'msg-body pending';
+      b.textContent = '识别中…';
+      div.appendChild(m);
+      div.appendChild(b);
+      elTranscript.appendChild(div);
+      elTranscript.scrollTop = elTranscript.scrollHeight;
+      userBubbleByTurnId.set(turnId, { meta: m, body: b });
+    }
+
+    function updateUserTranscript(msg) {
+      const turnId = msg.turn_id;
+      if (!turnId) return;
+      if (!userBubbleByTurnId.has(turnId)) {
+        ensureUserPlaceholder(turnId, 0);
+      }
+      const entry = userBubbleByTurnId.get(turnId);
+      if (!entry) return;
+      const tag = msg.interrupted ? ' · 已打断' : '';
+      const ms = msg.asr_ms != null ? ` · ${Number(msg.asr_ms).toFixed(0)} ms` : '';
+      entry.meta.textContent = `听到的话 · 第 ${turnId} 轮${ms}${tag}`;
+      entry.body.classList.remove('pending');
+      const txt = (msg.text || '').trim();
+      entry.body.textContent = txt || '（未识别到清晰语音）';
+      elTranscript.scrollTop = elTranscript.scrollHeight;
     }
 
     function appendAssistantDelta(chunkIdx, text) {
@@ -737,6 +782,9 @@
       }
       scheduleInt16Buffer(arrayBuffer) {
         if (!this.ctx || !this.masterGain) return;
+        if (this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
         const i16 = new Int16Array(arrayBuffer);
         if (i16.length === 0) return;
         const buf = this.ctx.createBuffer(1, i16.length, OUT_SR);
@@ -885,8 +933,20 @@
         appendMessage('backchannel', `侧链应和 · #${t.chunk_index} (0 KV 污染)`, t.text_delta || '嗯');
       } else if (t.event === 'SPEAK_ONSET') {
         closeAssistantTurn();
+        if (t.turn_id) ensureUserPlaceholder(t.turn_id, t.chunk_index);
         if (t.text_delta) appendAssistantDelta(t.chunk_index, t.text_delta);
       } else if (t.state === 'SPEAKING' && t.text_delta) {
+        if (t.turn_id && !userBubbleByTurnId.has(t.turn_id)) {
+          ensureUserPlaceholder(t.turn_id, t.chunk_index);
+        }
+        appendAssistantDelta(t.chunk_index, t.text_delta);
+      } else if (
+        (t.event === 'UTTERANCE_EOS' || t.event === 'UTTERANCE_MAXLEN_STOP')
+        && t.text_delta
+      ) {
+        if (t.turn_id && !userBubbleByTurnId.has(t.turn_id)) {
+          ensureUserPlaceholder(t.turn_id, t.chunk_index);
+        }
         appendAssistantDelta(t.chunk_index, t.text_delta);
       }
 
@@ -932,6 +992,7 @@
             let msg;
             try { msg = JSON.parse(ev.data); } catch (_) { return; }
             if (msg.type === 'ready') {
+              userBubbleByTurnId.clear();
               if (!settled) {
                 settled = true;
                 resolve(sock);
@@ -946,11 +1007,14 @@
             } else if (msg.type === 'telemetry') {
               inFlightChunks = Math.max(0, inFlightChunks - 1);
               updateTelemetry(msg);
+            } else if (msg.type === 'user_transcript') {
+              updateUserTranscript(msg);
             } else if (msg.type === 'reset_ok') {
               inFlightChunks = 0;
               chunkCount = 0;
               flushCount = 0;
               latencies = [];
+              userBubbleByTurnId.clear();
               closeAssistantTurn();
               player.flushImmediate();
               setStateVisual('LISTENING');
@@ -998,7 +1062,7 @@
         audio: {
           echoCancellation: true,
           autoGainControl: true,
-          noiseSuppression: false,
+          noiseSuppression: true,
           channelCount: 1,
         },
       });
@@ -1106,6 +1170,7 @@
         ws.send(JSON.stringify({ type: 'reset', audio_temperature: temp }));
       } else {
         elTranscript.textContent = '';
+        userBubbleByTurnId.clear();
         chunkCount = 0;
         flushCount = 0;
         latencies = [];

@@ -13,8 +13,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lfm3_duplex::{
     AUDIO_OUT_SAMPLE_RATE, CODEBOOKS_PER_FRAME, ClauseAudioConfig, DEFAULT_DUPLEX_SYSTEM_PROMPT,
     DemoScenario, DemoServerConfig, DuplexContract, DuplexEngineConfig, DuplexLayout,
-    FrontModelPolicy, FrontModelSpec, Lfm3DuplexEngine, P1aDuplexEngine, P1aServerConfig,
-    SpeakMode, load_episodes_jsonl, run_demo_scenario, serve_demo, serve_p1a,
+    FrontModelPolicy, FrontModelSpec, Lfm3DuplexEngine, LiveMicConditionerConfig, P1aDuplexEngine,
+    P1aServerConfig, SpeakMode, load_episodes_jsonl, run_demo_scenario, serve_demo, serve_p1a,
     summarize_eval_predictions, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
     validate_front_model_spec_with_policy,
 };
@@ -321,6 +321,9 @@ struct ServeP1aArgs {
     /// Soft max visible chars for subsequent clauses in `clause-audio` mode (default: 24).
     #[arg(long, default_value_t = 24)]
     clause_max_chars: usize,
+    /// Disable live-mic 80 Hz HPF + conservative speech-only AGC conditioning on `serve-p1a`.
+    #[arg(long)]
+    no_live_mic_conditioner: bool,
     /// Deterministic base seed for DepthDecoder sampling.
     #[arg(long, default_value_t = 20_261_225)]
     seed: u64,
@@ -1023,6 +1026,10 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
             first_clause_max_chars: args.first_clause_max_chars.max(6),
             clause_max_chars: args.clause_max_chars.max(8),
             ..ClauseAudioConfig::default()
+        },
+        live_mic_conditioner: LiveMicConditionerConfig {
+            enabled: !args.no_live_mic_conditioner,
+            ..LiveMicConditionerConfig::default()
         },
         seed: args.seed,
     })?;

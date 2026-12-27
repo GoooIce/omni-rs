@@ -36,6 +36,7 @@ use crate::{
     clause_audio::{ClauseAudioConfig, SpeakMode},
     demo::base64_encode,
     error::{DuplexError, Result},
+    live_mic::LiveMicConditionerConfig,
     p1a_engine::{LiveP1aChunkOutput, LiveP1aSession, P1aDuplexEngine},
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     runtime::FrontModelPolicy,
@@ -67,6 +68,7 @@ pub struct P1aServerConfig {
     pub text_repetition_penalty: f32,
     pub speak_mode: SpeakMode,
     pub clause_audio_config: ClauseAudioConfig,
+    pub live_mic_conditioner: LiveMicConditionerConfig,
     pub seed: u64,
 }
 
@@ -475,6 +477,9 @@ enum WorkerCmd {
         pcm_16k: Vec<f32>,
         reply: mpsc::SyncSender<Result<LiveP1aChunkOutput>>,
     },
+    RunPostTurnAsr {
+        reply: mpsc::SyncSender<Result<Option<crate::p1a_engine::LiveUserTranscript>>>,
+    },
 }
 
 struct ReadyMetadata {
@@ -499,6 +504,7 @@ struct P1aServerState {
     tau_barge: f32,
     default_audio_temperature: f32,
     speak_mode: SpeakMode,
+    live_mic_conditioner_enabled: bool,
     default_seed: u64,
     active_ws_epoch: AtomicU64,
     worker_tx: mpsc::Sender<WorkerCmd>,
@@ -576,6 +582,7 @@ fn handle_ws_session(
         "in_samples_per_chunk": AUDIO_IN_SAMPLES_PER_CHUNK,
         "audio_temperature": active_temp,
         "speak_mode": state.speak_mode.as_str(),
+        "live_mic_conditioner": state.live_mic_conditioner_enabled,
         "tau_speak": state.tau_speak,
         "tau_bc": state.tau_bc,
         "tau_barge": state.tau_barge,
@@ -585,6 +592,13 @@ fn handle_ws_session(
     if write_ws_text(reader.get_mut(), &ready_msg).is_err() {
         return;
     }
+    eprintln!(
+        "[serve-p1a ws#{my_epoch}] CONNECTED speak_mode={} live_mic_conditioner={} tau_speak={:.2} tau_barge={:.2}",
+        state.speak_mode.as_str(),
+        state.live_mic_conditioner_enabled,
+        state.tau_speak,
+        state.tau_barge,
+    );
 
     loop {
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
@@ -772,17 +786,96 @@ fn handle_ws_session(
                 match rx.recv() {
                     Ok(Ok(out)) => {
                         let audio_samples = out.audio_pcm_24k.as_ref().map_or(0, Vec::len);
+                        let chunk_audio_ms =
+                            ((audio_samples as u64) * 1000) / u64::from(AUDIO_OUT_SAMPLE_RATE);
+                        if let Some(ref ev_name) = out.event {
+                            match ev_name.as_str() {
+                                "SPEAK_ONSET" => {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] SPEAK_ONSET ch=#{} p_spk={:.3} rms={:.1}dB snr={:+.1}dB ttfa={:.1}ms",
+                                        out.chunk_index,
+                                        out.p_spk,
+                                        out.rms_db,
+                                        out.snr_db,
+                                        out.ttfa_first_audio_ms.unwrap_or(0.0),
+                                    );
+                                }
+                                "YIELD_BARGE_IN" => {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] BARGE_IN ch=#{} clause=#{} p_barge={:.3} rms={:.1}dB snr={:+.1}dB resid={:.1}dB corr={:.2} flush={}",
+                                        out.chunk_index,
+                                        out.clause_index,
+                                        out.p_barge,
+                                        out.rms_db,
+                                        out.snr_db,
+                                        out.echo_resid_rms_db,
+                                        out.echo_corr,
+                                        out.flush_playback,
+                                    );
+                                }
+                                "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP" => {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] SPEAK_DONE ch=#{} event={} clauses={} total_audio_ms={}",
+                                        out.chunk_index,
+                                        ev_name,
+                                        out.clause_index,
+                                        out.turn_audio_ms,
+                                    );
+                                }
+                                "BACKCHANNEL" => {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] BACKCHANNEL ch=#{} p_bc={:.3} text={:?}",
+                                        out.chunk_index, out.p_bc, out.text_delta,
+                                    );
+                                }
+                                "IDLE_LEAD_RESET" => {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] IDLE_LEAD_RESET ch=#{} rms={:.1}dB",
+                                        out.chunk_index, out.rms_db,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !out.text_delta.is_empty()
+                            && out.event.as_deref() != Some("BACKCHANNEL")
+                            && crate::clause_audio::count_visible_chars(&out.text_delta) > 0
+                        {
+                            eprintln!(
+                                "[serve-p1a ws#{my_epoch}] CLAUSE_EMIT ch=#{} clause=#{} chars={} audio_ms={} text={:?}",
+                                out.chunk_index,
+                                out.clause_index,
+                                out.text_delta.chars().count(),
+                                chunk_audio_ms,
+                                out.text_delta,
+                            );
+                        }
+                        if out.echo_suppressed {
+                            eprintln!(
+                                "[serve-p1a ws#{my_epoch}] ECHO_SUPPRESSED ch=#{} clause=#{} p_barge={:.3} rms={:.1}dB resid={:.1}dB corr={:.2}",
+                                out.chunk_index,
+                                out.clause_index,
+                                out.p_barge,
+                                out.rms_db,
+                                out.echo_resid_rms_db,
+                                out.echo_corr,
+                            );
+                        }
                         let telemetry = json!({
                             "type": "telemetry",
                             "chunk_index": out.chunk_index,
+                            "turn_id": out.turn_id,
                             "state": out.state.as_str(),
                             "event": out.event,
                             "flush_playback": out.flush_playback,
                             "text_delta": out.text_delta,
                             "audio_samples": audio_samples,
+                            "clause_index": out.clause_index,
                             "p_spk": (f64::from(out.p_spk) * 10000.0).round() / 10000.0,
                             "p_bc": (f64::from(out.p_bc) * 10000.0).round() / 10000.0,
                             "p_barge": (f64::from(out.p_barge) * 10000.0).round() / 10000.0,
+                            "echo_corr": (f64::from(out.echo_corr) * 1000.0).round() / 1000.0,
+                            "echo_suppressed": out.echo_suppressed,
                             "rms_db": (f64::from(out.rms_db) * 10.0).round() / 10.0,
                             "snr_db": (f64::from(out.snr_db) * 10.0).round() / 10.0,
                             "is_speech": out.is_speech,
@@ -802,6 +895,33 @@ fn handle_ws_session(
                             let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
                             if write_ws_binary(reader.get_mut(), &raw).is_err() {
                                 break;
+                            }
+                        }
+                        if out.needs_post_turn_asr {
+                            let (asr_tx, asr_rx) = mpsc::sync_channel(1);
+                            if state
+                                .worker_tx
+                                .send(WorkerCmd::RunPostTurnAsr { reply: asr_tx })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if let Ok(Ok(Some(tr))) = asr_rx.recv() {
+                                eprintln!(
+                                    "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} interrupted={} text={:?}",
+                                    tr.turn_id, tr.asr_ms, tr.interrupted, tr.text,
+                                );
+                                let tr_msg = json!({
+                                    "type": "user_transcript",
+                                    "turn_id": tr.turn_id,
+                                    "text": tr.text,
+                                    "asr_ms": tr.asr_ms,
+                                    "interrupted": tr.interrupted,
+                                })
+                                .to_string();
+                                if write_ws_text(reader.get_mut(), &tr_msg).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -868,6 +988,7 @@ fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
                     "chunk_ms": CHUNK_MS,
                     "audio_temperature": state.default_audio_temperature,
                     "speak_mode": state.speak_mode.as_str(),
+                    "live_mic_conditioner": state.live_mic_conditioner_enabled,
                     "tau_speak": state.tau_speak,
                     "tau_bc": state.tau_bc,
                     "tau_barge": state.tau_barge,
@@ -940,6 +1061,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let worker_text_rep_penalty = config.text_repetition_penalty;
     let worker_speak_mode = config.speak_mode;
     let worker_clause_cfg = config.clause_audio_config;
+    let worker_mic_cfg = config.live_mic_conditioner;
     let worker_seed = config.seed;
 
     thread::Builder::new()
@@ -1004,7 +1126,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             };
 
             let mut session = match LiveP1aSession::new(engine, worker_seed, worker_temp) {
-                Ok(s) => s,
+                Ok(mut s) => {
+                    s.set_live_mic_conditioner_config(worker_mic_cfg);
+                    s
+                }
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
                     return;
@@ -1036,6 +1161,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                     }
                     WorkerCmd::StepChunk { pcm_16k, reply } => {
                         let res = session.step_chunk(&pcm_16k);
+                        let _ = reply.send(res);
+                    }
+                    WorkerCmd::RunPostTurnAsr { reply } => {
+                        let res = session.run_post_turn_asr();
                         let _ = reply.send(res);
                     }
                 }
@@ -1074,6 +1203,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         tau_barge: ready.tau_barge,
         default_audio_temperature: ready.audio_temperature,
         speak_mode: ready.speak_mode,
+        live_mic_conditioner_enabled: config.live_mic_conditioner.enabled,
         default_seed: config.seed,
         active_ws_epoch: AtomicU64::new(0),
         worker_tx: cmd_tx,

@@ -9,6 +9,7 @@ pub mod delegation;
 pub mod demo;
 pub mod engine;
 pub mod error;
+pub mod live_mic;
 pub mod p1a_engine;
 pub mod p1a_gate;
 pub mod p1a_server;
@@ -47,10 +48,15 @@ pub use engine::{
     transcribe_24k_batch_with_stock_lfm3, write_wav_ieee_f32,
 };
 pub use error::{DuplexError, Result};
+pub use live_mic::{
+    DEFAULT_IDLE_LEAD_RESET_CHUNKS, EchoCheckResult, LiveEchoGuard, LiveEchoGuardConfig,
+    LiveIdleLeadAction, LiveIdleLeadTracker, LiveMicConditioner, LiveMicConditionerConfig,
+    LiveTextHistory, LiveTurnAudioBuffer,
+};
 pub use p1a_engine::{
-    LiveP1aChunkOutput, LiveP1aSession, P1A_QA_SYSTEM_PROMPT, P1A_TTS_BC_SYSTEM_PROMPT,
-    P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, P1aLiveState, P1aTemplateIds, P1aTurnTtfa,
-    summarize_p1a_outputs,
+    LiveP1aChunkOutput, LiveP1aSession, LiveUserTranscript, P1A_QA_SYSTEM_PROMPT,
+    P1A_TTS_BC_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, P1aLiveState,
+    P1aTemplateIds, P1aTurnTtfa, summarize_p1a_outputs,
 };
 pub use p1a_gate::{
     ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, BargeInGateV2, CausalAcousticStateV2,

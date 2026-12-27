@@ -1,0 +1,1247 @@
+//! Real-time microphone conditioning and pre-speech idle KV compaction for `serve-p1a`.
+//!
+//! Strictly scoped to `LiveP1aSession` (`serve-p1a` WebSocket mic stream) so offline
+//! `eval-p1a` (`P1aDuplexEngine::run_episode`) remains bit-for-bit unaffected.
+
+use std::collections::VecDeque;
+use std::f32::consts::PI;
+
+use crate::protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE};
+
+/// Default number of consecutive pure-idle listening chunks before rolling lead reset (~2.88 s).
+pub const DEFAULT_IDLE_LEAD_RESET_CHUNKS: usize = 18;
+
+/// Configuration for conservative real-time microphone conditioning (`serve-p1a`).
+#[derive(Clone, Copy, Debug)]
+pub struct LiveMicConditionerConfig {
+    /// Master switch for live-mic conditioning (HPF + speech-only AGC).
+    pub enabled: bool,
+    /// First-order high-pass filter cutoff frequency in Hz (removes DC & subsonic rumble
+    /// without altering speech or room-noise spectral tilt above 80 Hz).
+    pub hpf_cutoff_hz: f32,
+    /// Target RMS level (dBFS) for detected low-volume speech segments.
+    pub target_speech_rms_db: f32,
+    /// Hard upper bound on positive AGC gain in dB (`<= 14.0 dB`).
+    pub max_gain_db: f32,
+    /// Minimum chunk RMS (dBFS) required to consider a chunk speech for AGC adaptation.
+    pub min_speech_rms_db: f32,
+    /// Minimum SNR above causal noise floor (dB) required to engage speech-only AGC.
+    pub min_speech_snr_db: f32,
+    /// Safety ceiling on estimated post-gain noise floor (dBFS) so ambient noise is never over-boosted.
+    pub max_post_noise_floor_db: f32,
+    /// Optional downward-expander attenuation (dB, `<= 0.0`). Defaults to `0.0` (disabled)
+    /// because the live-mic gate is trained directly on realistic `-55..-32 dBFS` room noise;
+    /// keeping stationary room floor untouched avoids pushing noise into an out-of-distribution
+    /// `-62 dBFS` gap or introducing onset/offset pumping artifacts.
+    pub noise_expander_atten_db: f32,
+}
+
+impl Default for LiveMicConditionerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hpf_cutoff_hz: 30.0,
+            target_speech_rms_db: -20.0,
+            max_gain_db: 14.0,
+            min_speech_rms_db: -44.0,
+            min_speech_snr_db: 8.0,
+            max_post_noise_floor_db: -34.0,
+            noise_expander_atten_db: 0.0,
+        }
+    }
+}
+
+/// Strictly causal 16 kHz live-mic conditioner: 80 Hz HPF + conservative speech-only AGC.
+///
+/// Guarantees:
+/// - Pure ambient noise (any level, before speech) receives strictly `0.0 dB` gain (never amplified).
+/// - Already-loud speech (`>= target_speech_rms_db`) receives strictly `0.0 dB` gain.
+/// - Low-volume speech (`-36` to `-22 dBFS`) is smoothly lifted toward `-20 dBFS` (capped at `<= +14 dB`
+///   and capped by noise-floor headroom) with soft peak limiting to prevent clipping.
+#[derive(Clone, Debug)]
+pub struct LiveMicConditioner {
+    cfg: LiveMicConditionerConfig,
+    hpf_alpha: f32,
+    hpf_prev_x: f32,
+    hpf_prev_y: f32,
+    noise_floor_db: Option<f32>,
+    speech_rms_ema: f32,
+    applied_gain_db: f32,
+    speech_streak: usize,
+    has_seen_speech: bool,
+}
+
+impl LiveMicConditioner {
+    pub fn new(sample_rate: u32, cfg: LiveMicConditionerConfig) -> Self {
+        let rc = 1.0_f32 / (2.0 * PI * cfg.hpf_cutoff_hz.max(1.0));
+        let dt = 1.0_f32 / (sample_rate.max(1) as f32);
+        let hpf_alpha = rc / (rc + dt);
+        Self {
+            cfg,
+            hpf_alpha,
+            hpf_prev_x: 0.0,
+            hpf_prev_y: 0.0,
+            noise_floor_db: None,
+            speech_rms_ema: cfg.target_speech_rms_db,
+            applied_gain_db: 0.0,
+            speech_streak: 0,
+            has_seen_speech: false,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    pub fn applied_gain_db(&self) -> f32 {
+        self.applied_gain_db
+    }
+
+    pub fn noise_floor_db(&self) -> Option<f32> {
+        self.noise_floor_db
+    }
+
+    /// Resets all filter and AGC state for a brand-new session.
+    pub fn reset(&mut self) {
+        self.hpf_prev_x = 0.0;
+        self.hpf_prev_y = 0.0;
+        self.noise_floor_db = None;
+        self.speech_rms_ema = self.cfg.target_speech_rms_db;
+        self.applied_gain_db = 0.0;
+        self.speech_streak = 0;
+        self.has_seen_speech = false;
+    }
+
+    /// Resets per-turn AGC speech tracking while preserving HPF continuity and learned room floor.
+    pub fn reset_turn_keep_noise_floor(&mut self) {
+        self.speech_rms_ema = self.cfg.target_speech_rms_db;
+        self.applied_gain_db = 0.0;
+        self.speech_streak = 0;
+        self.has_seen_speech = false;
+    }
+
+    /// Processes one 160 ms 16 kHz mono PCM chunk in strictly causal order (positive AGC enabled).
+    pub fn process_chunk(&mut self, pcm_16k: &[f32]) -> Vec<f32> {
+        self.process_chunk_with_mode(pcm_16k, true)
+    }
+
+    /// Processes one 160 ms 16 kHz mono PCM chunk in strictly causal order.
+    ///
+    /// When `allow_positive_agc` is `false` (e.g. during `DuplexMode::Speaking`), the 30 Hz
+    /// DC/rumble high-pass filter still runs continuously, while positive AGC and noise-floor
+    /// tracking are frozen at `0.0 dB` gain so speaker acoustic echo is never amplified into a
+    /// false self-barge-in trigger.
+    pub fn process_chunk_with_mode(
+        &mut self,
+        pcm_16k: &[f32],
+        allow_positive_agc: bool,
+    ) -> Vec<f32> {
+        if !self.cfg.enabled || pcm_16k.is_empty() {
+            return pcm_16k.to_vec();
+        }
+
+        // 1. Continuous 1st-order high-pass filter removing DC offset & subsonic rumble.
+        let mut hpf = Vec::with_capacity(pcm_16k.len());
+        let a = self.hpf_alpha;
+        let mut px = self.hpf_prev_x;
+        let mut py = self.hpf_prev_y;
+        let mut sum_sq = 0.0_f64;
+        for &raw in pcm_16k {
+            let x = if raw.is_finite() { raw } else { 0.0 };
+            let y = a * (py + x - px);
+            px = x;
+            py = y;
+            hpf.push(y);
+            let yf = f64::from(y);
+            sum_sq += yf * yf;
+        }
+        self.hpf_prev_x = px;
+        self.hpf_prev_y = py;
+
+        if !allow_positive_agc {
+            // Never amplify speaker residual echo during assistant speech; smoothly release gain to 0 dB.
+            self.speech_streak = 0;
+            self.applied_gain_db = 0.0;
+            return hpf;
+        }
+
+        // 2. Causal RMS & noise floor estimation.
+        let rms = ((sum_sq / (hpf.len() as f64)) + 1e-12_f64).sqrt();
+        let rms_db = (20.0 * rms.log10()).clamp(-85.0, 0.0) as f32;
+        let nf = match self.noise_floor_db {
+            None => rms_db.min(-38.0),
+            Some(prev_nf) => {
+                let next_nf = if rms_db < prev_nf {
+                    0.65 * prev_nf + 0.35 * rms_db
+                } else if rms_db < prev_nf + 6.0 {
+                    0.96 * prev_nf + 0.04 * rms_db
+                } else {
+                    prev_nf
+                };
+                next_nf.clamp(-85.0, -34.0)
+            }
+        };
+        self.noise_floor_db = Some(nf);
+        let snr_db = rms_db - nf;
+
+        // 3. Conservative speech-only AGC + gentle non-speech ambient floor expander.
+        let is_speech_chunk =
+            rms_db > self.cfg.min_speech_rms_db && snr_db > self.cfg.min_speech_snr_db;
+        let is_pure_ambient_floor = !is_speech_chunk && snr_db < 4.5 && rms_db < -30.0;
+
+        if is_speech_chunk {
+            if self.speech_streak == 0 {
+                self.speech_rms_ema = rms_db;
+            } else {
+                self.speech_rms_ema = 0.70 * self.speech_rms_ema + 0.30 * rms_db;
+            }
+            self.speech_streak += 1;
+            self.has_seen_speech = true;
+
+            let raw_desired = (self.cfg.target_speech_rms_db - self.speech_rms_ema)
+                .clamp(0.0, self.cfg.max_gain_db);
+            let noise_headroom = (self.cfg.max_post_noise_floor_db - nf).max(0.0);
+            let desired_gain_db = raw_desired.min(noise_headroom);
+            // Fast release out of any negative expander attenuation back into positive speech gain.
+            let prev_pos = self.applied_gain_db.max(0.0);
+            self.applied_gain_db = 0.40 * prev_pos + 0.60 * desired_gain_db;
+        } else {
+            self.speech_streak = 0;
+            if is_pure_ambient_floor && self.cfg.noise_expander_atten_db < -0.5 {
+                let target_atten = self.cfg.noise_expander_atten_db.clamp(-24.0, 0.0);
+                // Smoothly step down into gentle attenuation on stationary room floor.
+                let base = self.applied_gain_db.min(0.0);
+                self.applied_gain_db = 0.35 * base + 0.65 * target_atten;
+            } else if !self.has_seen_speech {
+                self.applied_gain_db = 0.0;
+            } else {
+                // Fast release back to 0 dB on ambiguous/transitional non-speech chunks.
+                self.applied_gain_db *= 0.25;
+                if self.applied_gain_db.abs() < 0.25 {
+                    self.applied_gain_db = 0.0;
+                }
+            }
+        }
+
+        if self.applied_gain_db.abs() <= 1e-3 {
+            return hpf;
+        }
+
+        let gain = 10.0_f32.powf(self.applied_gain_db / 20.0);
+        for sample in &mut hpf {
+            let scaled = *sample * gain;
+            // Linear below 0.90, smooth soft-knee limiting above 0.90 to prevent harsh clipping.
+            *sample = if scaled.abs() <= 0.90 {
+                scaled
+            } else {
+                let sign = scaled.signum();
+                let excess = scaled.abs() - 0.90;
+                sign * (0.90 + 0.08 * (excess / 0.08).tanh())
+            };
+        }
+        hpf
+    }
+}
+
+impl Default for LiveMicConditioner {
+    fn default() -> Self {
+        Self::new(AUDIO_IN_SAMPLE_RATE, LiveMicConditionerConfig::default())
+    }
+}
+
+/// Decision returned by `LiveIdleLeadTracker::step` on each listening chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveIdleLeadAction {
+    /// Normal continuous listening (feed `cur_proj` into KV-cache and run `ListenGate`).
+    Normal,
+    /// Turn 0 only (zero prior multi-turn history): rebuild `TextCache` from `prefill_emb`,
+    /// preserving learned acoustic noise floor, so pre-speech leading silence never dilutes KV.
+    ResetPrefillCache,
+    /// Multi-turn (`completed_turns > 0`): preserve `TextCache` verbatim and pause appending
+    /// redundant pure-silence audio tokens until user speech activity resumes.
+    PauseKvWrites,
+    /// Multi-turn (`completed_turns > 0`): user activity resumed after `PauseKvWrites`;
+    /// replay buffered pre-roll chunks into preserved `TextCache` before stepping current chunk.
+    ResumeWithPreRoll,
+}
+
+/// Pure, unit-testable pre-speech idle rolling tracker for `LiveP1aSession`.
+#[derive(Clone, Debug)]
+pub struct LiveIdleLeadTracker {
+    threshold_chunks: usize,
+    pure_silent_chunks: usize,
+    kv_paused: bool,
+}
+
+impl LiveIdleLeadTracker {
+    pub fn new(threshold_chunks: usize) -> Self {
+        Self {
+            threshold_chunks: threshold_chunks.max(4),
+            pure_silent_chunks: 0,
+            kv_paused: false,
+        }
+    }
+
+    pub fn threshold_chunks(&self) -> usize {
+        self.threshold_chunks
+    }
+
+    pub fn is_kv_paused(&self) -> bool {
+        self.kv_paused
+    }
+
+    pub fn pure_silent_chunks(&self) -> usize {
+        self.pure_silent_chunks
+    }
+
+    pub fn reset_session(&mut self) {
+        self.pure_silent_chunks = 0;
+        self.kv_paused = false;
+    }
+
+    pub fn reset_turn(&mut self) {
+        self.pure_silent_chunks = 0;
+        self.kv_paused = false;
+    }
+
+    /// Evaluates one listening chunk given whether it is pure pre-speech idle and how many
+    /// assistant turns have already completed in the current session.
+    pub fn step(&mut self, is_pure_idle: bool, completed_turns: usize) -> LiveIdleLeadAction {
+        if !is_pure_idle {
+            self.pure_silent_chunks = 0;
+            if self.kv_paused {
+                self.kv_paused = false;
+                return LiveIdleLeadAction::ResumeWithPreRoll;
+            }
+            return LiveIdleLeadAction::Normal;
+        }
+
+        if self.kv_paused {
+            return LiveIdleLeadAction::PauseKvWrites;
+        }
+
+        self.pure_silent_chunks += 1;
+        if self.pure_silent_chunks >= self.threshold_chunks {
+            self.pure_silent_chunks = 0;
+            if completed_turns == 0 {
+                return LiveIdleLeadAction::ResetPrefillCache;
+            }
+            self.kv_paused = true;
+            return LiveIdleLeadAction::PauseKvWrites;
+        }
+        LiveIdleLeadAction::Normal
+    }
+}
+
+impl Default for LiveIdleLeadTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_IDLE_LEAD_RESET_CHUNKS)
+    }
+}
+
+/// Configuration for the live `serve-p1a` acoustic echo self-barge-in guard.
+///
+/// Strictly scoped to `LiveP1aSession` (`serve-p1a`), never used in offline `eval-p1a`.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveEchoGuardConfig {
+    /// Master switch for acoustic echo protection during `SPEAKING`.
+    pub enabled: bool,
+    /// Maximum acoustic round-trip delay searched in milliseconds (`560 ms` covers WebAudio
+    /// jitter buffer + OS audio output + room propagation + mic ADC + WS loopback).
+    pub max_delay_ms: usize,
+    /// Minimum far-end speaker RMS (dBFS) over the recent window to treat playback as active.
+    pub active_far_end_rms_db: f32,
+    /// Waveform normalized cross-correlation threshold flagging linear speaker echo.
+    pub waveform_corr_thresh: f32,
+    /// Envelope normalized cross-correlation threshold flagging filtered/reverberant echo.
+    pub envelope_corr_thresh: f32,
+    /// Minimum near-end echo-subtracted residual RMS (dBFS) required to allow live barge-in
+    /// while far-end speaker audio is active (blocks `-48..-36 dBFS` WebRTC-AEC residual bursts
+    /// against `-70 dBFS` NS floors while allowing real user barge-in).
+    pub min_live_barge_resid_rms_db: f32,
+    /// Fast 1-chunk barge-in threshold when near-end residual voice is strong and uncorrelated.
+    pub fast_barge_resid_rms_db: f32,
+    /// Minimum `p_barge` for 1-chunk fast-path barge-in while speaker is active.
+    pub fast_barge_prob: f32,
+    /// Maximum waveform correlation allowed for 1-chunk fast-path barge-in.
+    pub fast_barge_max_corr: f32,
+    /// Consecutive chunks required for borderline (`tau_barge <= p_barge < fast_barge_prob`)
+    /// live barge-in while speaker is active (`2` chunks = `320 ms`).
+    pub borderline_confirm_chunks: usize,
+}
+
+impl Default for LiveEchoGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_delay_ms: 560,
+            active_far_end_rms_db: -45.0,
+            waveform_corr_thresh: 0.35,
+            envelope_corr_thresh: 0.85,
+            min_live_barge_resid_rms_db: -34.0,
+            fast_barge_resid_rms_db: -26.0,
+            fast_barge_prob: 0.75,
+            fast_barge_max_corr: 0.25,
+            borderline_confirm_chunks: 2,
+        }
+    }
+}
+
+/// Per-chunk acoustic echo diagnostic returned by `LiveEchoGuard::analyze_near_end_16k`.
+#[derive(Clone, Copy, Debug)]
+pub struct EchoCheckResult {
+    pub far_end_active: bool,
+    pub far_end_rms_db: f32,
+    pub near_rms_db: f32,
+    pub resid_rms_db: f32,
+    pub waveform_corr: f32,
+    pub envelope_corr: f32,
+    pub is_likely_echo: bool,
+}
+
+/// Causal reference-playback acoustic echo guard for `serve-p1a` (`LiveP1aSession`).
+///
+/// Tracks the assistant's own recently emitted 24 kHz PCM (downsampled to 16 kHz / 4 kHz)
+/// and compares incoming `SPEAKING`-mode mic chunks against `0..560 ms` causal lags using:
+/// 1. 4 kHz band-limited waveform normalized cross-correlation + 1-tap linear projection residual;
+/// 2. 10 ms RMS envelope cross-correlation (invariant to speaker EQ, phase, and room reverb);
+/// 3. Minimum residual energy floor (`-34 dBFS`) to block faint non-linear WebRTC-AEC leakage
+///    when browser `noiseSuppression: true` pulls the silence floor down to `-70 dBFS`.
+#[derive(Clone, Debug)]
+pub struct LiveEchoGuard {
+    cfg: LiveEchoGuardConfig,
+    /// Rolling 16 kHz mono reference playback buffer (~800 ms = 5 chunks).
+    far_16k: VecDeque<f32>,
+    max_far_samples: usize,
+    barge_streak: usize,
+}
+
+impl LiveEchoGuard {
+    pub fn new(cfg: LiveEchoGuardConfig) -> Self {
+        let max_delay_samples = (AUDIO_IN_SAMPLE_RATE as usize * cfg.max_delay_ms) / 1000;
+        let max_far_samples = max_delay_samples + AUDIO_IN_SAMPLES_PER_CHUNK * 2;
+        let mut far_16k = VecDeque::with_capacity(max_far_samples);
+        far_16k.resize(max_far_samples, 0.0);
+        Self {
+            cfg,
+            far_16k,
+            max_far_samples,
+            barge_streak: 0,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    pub fn reset(&mut self) {
+        self.far_16k.clear();
+        self.far_16k.resize(self.max_far_samples, 0.0);
+        self.barge_streak = 0;
+    }
+
+    pub fn reset_barge_streak(&mut self) {
+        self.barge_streak = 0;
+    }
+
+    /// Appends one chunk of assistant 24 kHz playback PCM into the 16 kHz reference ring buffer.
+    pub fn push_far_end_24k(&mut self, pcm_24k: &[f32]) {
+        if pcm_24k.is_empty() {
+            self.push_far_end_silence(AUDIO_IN_SAMPLES_PER_CHUNK);
+            return;
+        }
+        // Exact 3:2 linear downsample (24 kHz -> 16 kHz)
+        let out_len = (pcm_24k.len() * AUDIO_IN_SAMPLE_RATE as usize)
+            / (AUDIO_OUT_SAMPLE_RATE as usize).max(1);
+        let n = pcm_24k.len();
+        for i in 0..out_len {
+            let pos = (i as f32) * 1.5;
+            let i0 = (pos as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = pos - (i0 as f32);
+            let s = pcm_24k[i0] * (1.0 - frac) + pcm_24k[i1] * frac;
+            self.far_16k.push_back(if s.is_finite() { s } else { 0.0 });
+        }
+        while self.far_16k.len() > self.max_far_samples {
+            self.far_16k.pop_front();
+        }
+    }
+
+    /// Advances the reference ring buffer with silence (when no playback PCM was emitted).
+    pub fn push_far_end_silence(&mut self, n_samples_16k: usize) {
+        for _ in 0..n_samples_16k {
+            self.far_16k.push_back(0.0);
+        }
+        while self.far_16k.len() > self.max_far_samples {
+            self.far_16k.pop_front();
+        }
+    }
+
+    fn rms_db_slice(xs: &[f32]) -> f32 {
+        if xs.is_empty() {
+            return -85.0;
+        }
+        let s2: f64 = xs.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        let rms = ((s2 / (xs.len() as f64)) + 1e-12_f64).sqrt();
+        (20.0 * rms.log10()).clamp(-85.0, 0.0) as f32
+    }
+
+    fn downsample_4x(xs: &[f32]) -> Vec<f32> {
+        let n = xs.len() / 4;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * 4;
+            out.push(0.25 * (xs[base] + xs[base + 1] + xs[base + 2] + xs[base + 3]));
+        }
+        out
+    }
+
+    fn rms_envelope_10ms(xs: &[f32]) -> Vec<f32> {
+        const WIN: usize = 160; // 10 ms @ 16 kHz
+        let n = xs.len() / WIN;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * WIN;
+            let mut s2 = 0.0_f64;
+            for &v in &xs[base..base + WIN] {
+                s2 += f64::from(v) * f64::from(v);
+            }
+            out.push(((s2 / (WIN as f64)) + 1e-12_f64).sqrt() as f32);
+        }
+        out
+    }
+
+    /// Compares one incoming 160 ms 16 kHz mic chunk against recent far-end playback audio.
+    pub fn analyze_near_end_16k(&self, near_16k: &[f32]) -> EchoCheckResult {
+        let near_rms_db = Self::rms_db_slice(near_16k);
+        if !self.cfg.enabled || near_16k.len() < 320 || self.far_16k.len() < near_16k.len() {
+            return EchoCheckResult {
+                far_end_active: false,
+                far_end_rms_db: -85.0,
+                near_rms_db,
+                resid_rms_db: near_rms_db,
+                waveform_corr: 0.0,
+                envelope_corr: 0.0,
+                is_likely_echo: false,
+            };
+        }
+
+        let far_vec: Vec<f32> = self.far_16k.iter().copied().collect();
+        let far_end_rms_db = Self::rms_db_slice(&far_vec);
+        let far_end_active = far_end_rms_db > self.cfg.active_far_end_rms_db;
+        if !far_end_active {
+            return EchoCheckResult {
+                far_end_active: false,
+                far_end_rms_db,
+                near_rms_db,
+                resid_rms_db: near_rms_db,
+                waveform_corr: 0.0,
+                envelope_corr: 0.0,
+                is_likely_echo: false,
+            };
+        }
+
+        // 1. Fast coarse-to-fine 4 kHz waveform NCC + 1-tap echo projection residual.
+        let near_4k = Self::downsample_4x(near_16k);
+        let far_4k = Self::downsample_4x(&far_vec);
+        let m = near_4k.len();
+        let max_lag_4k = far_4k.len().saturating_sub(m);
+        let near_e: f64 = near_4k.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+
+        let mut best_corr = 0.0_f64;
+        let mut best_lag = 0usize;
+        let mut best_dot = 0.0_f64;
+        let mut best_ref_e = 1.0_f64;
+
+        if near_e > 1e-10 && max_lag_4k > 0 {
+            let eval_lag = |lag: usize| -> (f64, f64, f64) {
+                let start = far_4k.len() - m - lag;
+                let r = &far_4k[start..start + m];
+                let mut dot = 0.0_f64;
+                let mut re = 0.0_f64;
+                for i in 0..m {
+                    let rv = f64::from(r[i]);
+                    dot += f64::from(near_4k[i]) * rv;
+                    re += rv * rv;
+                }
+                let corr = if re > 1e-10 {
+                    dot.abs() / (near_e * re + 1e-12_f64).sqrt()
+                } else {
+                    0.0
+                };
+                (corr, dot, re)
+            };
+
+            let mut lag = 0usize;
+            while lag <= max_lag_4k {
+                let (c, dot, re) = eval_lag(lag);
+                if c > best_corr {
+                    best_corr = c;
+                    best_lag = lag;
+                    best_dot = dot;
+                    best_ref_e = re;
+                }
+                lag += 4;
+            }
+            let fine_lo = best_lag.saturating_sub(4);
+            let fine_hi = (best_lag + 4).min(max_lag_4k);
+            for fl in fine_lo..=fine_hi {
+                let (c, dot, re) = eval_lag(fl);
+                if c > best_corr {
+                    best_corr = c;
+                    best_lag = fl;
+                    best_dot = dot;
+                    best_ref_e = re;
+                }
+            }
+        }
+
+        // Compute echo-subtracted residual RMS at best lag (using 1-tap optimal projection alpha).
+        let resid_rms_db = if best_corr >= 0.20 && best_ref_e > 1e-10 {
+            let alpha = best_dot / (best_ref_e + 1e-12_f64);
+            let start = far_4k.len() - m - best_lag;
+            let r = &far_4k[start..start + m];
+            let mut res_e = 0.0_f64;
+            for i in 0..m {
+                let diff = f64::from(near_4k[i]) - alpha * f64::from(r[i]);
+                res_e += diff * diff;
+            }
+            let rms = ((res_e / (m as f64)) + 1e-12_f64).sqrt();
+            (20.0 * rms.log10()).clamp(-85.0, 0.0) as f32
+        } else {
+            near_rms_db
+        };
+
+        // 2. 10 ms RMS envelope NCC (immune to MacBook speaker EQ, phase shifts, and room reverb).
+        let near_env = Self::rms_envelope_10ms(near_16k);
+        let far_env = Self::rms_envelope_10ms(&far_vec);
+        let em = near_env.len();
+        let mut best_env_corr = 0.0_f64;
+        let mut matched_far_rms_db = far_end_rms_db;
+        if em >= 4 && far_env.len() >= em {
+            let n_mean = near_env.iter().copied().sum::<f32>() / (em as f32);
+            let n_var: f64 = near_env
+                .iter()
+                .map(|&v| {
+                    let d = f64::from(v - n_mean);
+                    d * d
+                })
+                .sum();
+            if n_var > 1e-12 {
+                let max_elag = far_env.len() - em;
+                for elag in 0..=max_elag {
+                    let start = far_env.len() - em - elag;
+                    let fslice = &far_env[start..start + em];
+                    let f_mean = fslice.iter().copied().sum::<f32>() / (em as f32);
+                    let mut cov = 0.0_f64;
+                    let mut f_var = 0.0_f64;
+                    let mut f_e = 0.0_f64;
+                    for i in 0..em {
+                        let nd = f64::from(near_env[i] - n_mean);
+                        let fd = f64::from(fslice[i] - f_mean);
+                        cov += nd * fd;
+                        f_var += fd * fd;
+                        f_e += f64::from(fslice[i]) * f64::from(fslice[i]);
+                    }
+                    if f_var > 1e-12 && cov > 0.0 {
+                        let ec = cov / (n_var * f_var + 1e-12_f64).sqrt();
+                        if ec > best_env_corr {
+                            best_env_corr = ec;
+                            matched_far_rms_db =
+                                (20.0 * ((f_e / (em as f64)) + 1e-12_f64).sqrt().log10())
+                                    .clamp(-85.0, 0.0) as f32;
+                        }
+                    }
+                }
+            }
+        }
+
+        let waveform_corr = best_corr as f32;
+        let envelope_corr = best_env_corr as f32;
+
+        // Classify echo across all 3 real-world speakerphone modes:
+        // (a) Linear delayed speaker echo (high waveform corr, low echo-subtracted residual);
+        // (b) Speaker-EQ / reverberant echo (very high envelope corr AND attenuated >= 12 dB below speaker);
+        // (c) Faint non-linear WebRTC-AEC residual burst below `-34 dBFS` while speaker is active.
+        let linear_echo = waveform_corr >= self.cfg.waveform_corr_thresh
+            && resid_rms_db < self.cfg.min_live_barge_resid_rms_db;
+        let filtered_reverb_echo = envelope_corr >= self.cfg.envelope_corr_thresh
+            && near_rms_db <= matched_far_rms_db - 12.0;
+        let faint_aec_residual = resid_rms_db < self.cfg.min_live_barge_resid_rms_db;
+        let is_likely_echo = linear_echo || filtered_reverb_echo || faint_aec_residual;
+
+        EchoCheckResult {
+            far_end_active,
+            far_end_rms_db,
+            near_rms_db,
+            resid_rms_db,
+            waveform_corr,
+            envelope_corr,
+            is_likely_echo,
+        }
+    }
+
+    /// Live `serve-p1a` barge-in decision wrapper around `BargeInGateV2`.
+    ///
+    /// Returns `(should_yield, suppressed_as_echo)`:
+    /// - When `far_end_active` and `echo.is_likely_echo`, suppresses self-barge-in (`(false, true)`
+    ///   when raw gate would have fired).
+    /// - When near-end voice is clearly independent and loud (`resid >= -26 dBFS`, `p_barge >= 0.85`,
+    ///   `waveform_corr < 0.25`), yields immediately in 1 chunk (`0..160 ms`).
+    /// - For quieter/borderline near-end interruptions (`-34..-26 dBFS` or `p_barge` in `tau..0.85`),
+    ///   requires `borderline_confirm_chunks` (`2` chunks = `320 ms`) to avoid single-chunk residual
+    ///   spikes cutting off mid-sentence at commas.
+    pub fn evaluate_live_barge_in(
+        &mut self,
+        raw_gate_hit: bool,
+        p_barge: f32,
+        echo: EchoCheckResult,
+    ) -> (bool, bool) {
+        if !self.cfg.enabled || !echo.far_end_active {
+            self.barge_streak = 0;
+            return (raw_gate_hit, false);
+        }
+
+        if echo.is_likely_echo {
+            self.barge_streak = 0;
+            return (false, raw_gate_hit);
+        }
+
+        if !raw_gate_hit {
+            self.barge_streak = 0;
+            return (false, false);
+        }
+
+        // Strong, clearly independent near-end voice -> immediate 1-chunk yield (<= 160 ms).
+        if echo.resid_rms_db >= self.cfg.fast_barge_resid_rms_db
+            && p_barge >= self.cfg.fast_barge_prob
+            && echo.waveform_corr < self.cfg.fast_barge_max_corr
+        {
+            self.barge_streak = 0;
+            return (true, false);
+        }
+
+        // Borderline / quieter near-end barge-in -> confirm over 2 chunks (<= 320 ms).
+        self.barge_streak += 1;
+        if self.barge_streak >= self.cfg.borderline_confirm_chunks.max(1) {
+            self.barge_streak = 0;
+            (true, false)
+        } else {
+            (false, true)
+        }
+    }
+}
+
+impl Default for LiveEchoGuard {
+    fn default() -> Self {
+        Self::new(LiveEchoGuardConfig::default())
+    }
+}
+
+/// Bounded user-turn 16 kHz PCM capture buffer for zero-TTFA post-turn ASR (`serve-p1a`).
+///
+/// Captures a 3-chunk (`480 ms`) pre-roll before voice activity begins, retains all speech and
+/// mid-turn pauses (including across `BACKCHANNEL` acknowledgements) up to `max_seconds` (`18 s`),
+/// and can be seeded with `BARGE_IN` replay chunks so interrupting utterances are captured whole.
+#[derive(Clone, Debug)]
+pub struct LiveTurnAudioBuffer {
+    pre_roll: VecDeque<Vec<f32>>,
+    pre_roll_chunks: usize,
+    captured: Vec<f32>,
+    max_samples: usize,
+    recording: bool,
+}
+
+impl LiveTurnAudioBuffer {
+    pub fn new(pre_roll_chunks: usize, max_seconds: usize) -> Self {
+        let pr = pre_roll_chunks.max(1);
+        Self {
+            pre_roll: VecDeque::with_capacity(pr + 1),
+            pre_roll_chunks: pr,
+            captured: Vec::new(),
+            max_samples: (AUDIO_IN_SAMPLE_RATE as usize) * max_seconds.max(4),
+            recording: false,
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.pre_roll.clear();
+        self.captured.clear();
+        self.recording = false;
+    }
+
+    pub fn clear_turn_keep_pre_roll(&mut self) {
+        self.captured.clear();
+        self.recording = false;
+    }
+
+    pub fn seed_from_chunks<'a>(&mut self, chunks: impl IntoIterator<Item = &'a [f32]>) {
+        self.pre_roll.clear();
+        self.captured.clear();
+        for ch in chunks {
+            self.captured.extend_from_slice(ch);
+        }
+        self.enforce_cap();
+        self.recording = !self.captured.is_empty();
+    }
+
+    pub fn push_listening_chunk(&mut self, pcm_16k: &[f32], voice_active: bool) {
+        if !self.recording {
+            if voice_active {
+                while let Some(pre) = self.pre_roll.pop_front() {
+                    self.captured.extend_from_slice(&pre);
+                }
+                self.captured.extend_from_slice(pcm_16k);
+                self.recording = true;
+                self.enforce_cap();
+            } else {
+                if self.pre_roll.len() == self.pre_roll_chunks {
+                    self.pre_roll.pop_front();
+                }
+                self.pre_roll.push_back(pcm_16k.to_vec());
+            }
+        } else {
+            self.captured.extend_from_slice(pcm_16k);
+            self.enforce_cap();
+        }
+    }
+
+    pub fn take_turn_pcm(&mut self) -> Vec<f32> {
+        self.recording = false;
+        if self.captured.is_empty() {
+            let mut fallback = Vec::new();
+            while let Some(pre) = self.pre_roll.pop_front() {
+                fallback.extend_from_slice(&pre);
+            }
+            return fallback;
+        }
+        self.pre_roll.clear();
+        std::mem::take(&mut self.captured)
+    }
+
+    pub fn len_samples(&self) -> usize {
+        self.captured.len()
+    }
+
+    fn enforce_cap(&mut self) {
+        if self.captured.len() > self.max_samples {
+            let drop_n = self.captured.len() - self.max_samples;
+            self.captured.drain(0..drop_n);
+        }
+    }
+}
+
+impl Default for LiveTurnAudioBuffer {
+    fn default() -> Self {
+        Self::new(3, 18)
+    }
+}
+
+/// Bounded multi-turn compacted text history for `LiveP1aSession` (`serve-p1a`).
+///
+/// Stores completed `(user_asr, assistant_reply)` turns as compact text so rebuilding `TextCache`
+/// between turns eliminates raw `<|audio|>` KV bloat while preventing identical-reply attractors.
+#[derive(Clone, Debug)]
+pub struct LiveTextHistory {
+    turns: VecDeque<(String, String)>,
+    max_turns: usize,
+}
+
+impl LiveTextHistory {
+    pub fn new(max_turns: usize) -> Self {
+        Self {
+            turns: VecDeque::with_capacity(max_turns.max(1) + 1),
+            max_turns: max_turns.max(1),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.turns.clear();
+    }
+
+    pub fn turns(&self) -> &VecDeque<(String, String)> {
+        &self.turns
+    }
+
+    pub fn len(&self) -> usize {
+        self.turns.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.turns.is_empty()
+    }
+
+    /// Appends a completed turn, skipping empty assistant replies and deduplicating consecutive
+    /// identical assistant texts so an accidental fallback can never become a multi-copy attractor.
+    pub fn push_turn(&mut self, user_text: &str, assistant_text: &str) -> bool {
+        let a = assistant_text.trim();
+        if a.is_empty() {
+            return false;
+        }
+        if self.turns.back().is_some_and(|(_, prev_a)| prev_a == a) {
+            return false;
+        }
+        let u = user_text.trim();
+        let u_clean = if u.is_empty() {
+            "（语音提问）".to_string()
+        } else {
+            u.to_string()
+        };
+        if self.turns.len() == self.max_turns {
+            self.turns.pop_front();
+        }
+        self.turns.push_back((u_clean, a.to_string()));
+        true
+    }
+}
+
+impl Default for LiveTextHistory {
+    fn default() -> Self {
+        Self::new(5)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::AUDIO_IN_SAMPLES_PER_CHUNK;
+
+    fn rms_db(samples: &[f32]) -> f32 {
+        let s2: f64 = samples
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>();
+        let rms = ((s2 / (samples.len().max(1) as f64)) + 1e-12).sqrt();
+        (20.0 * rms.log10()) as f32
+    }
+
+    fn make_sine_chunk(freq_hz: f32, target_db: f32, chunk_idx: usize) -> Vec<f32> {
+        let amp = 10.0_f32.powf(target_db / 20.0) * std::f32::consts::SQRT_2;
+        (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = ((chunk_idx * AUDIO_IN_SAMPLES_PER_CHUNK + i) as f32)
+                    / (AUDIO_IN_SAMPLE_RATE as f32);
+                amp * (2.0 * PI * freq_hz * t).sin()
+            })
+            .collect()
+    }
+
+    fn make_pseudo_noise_chunk(target_db: f32, seed: u64) -> Vec<f32> {
+        let mut st = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut raw = Vec::with_capacity(AUDIO_IN_SAMPLES_PER_CHUNK);
+        let mut acc = 0.0_f32;
+        for _ in 0..AUDIO_IN_SAMPLES_PER_CHUNK {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = (((st >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+            acc = 0.85 * acc + 0.15 * u;
+            raw.push(acc);
+        }
+        let cur = rms_db(&raw);
+        let gain = 10.0_f32.powf((target_db - cur) / 20.0);
+        raw.into_iter().map(|x| x * gain).collect()
+    }
+
+    #[test]
+    fn conditioner_boosts_quiet_speech_without_clipping() {
+        let mut cond = LiveMicConditioner::default();
+        // 5 chunks of -52 dBFS ambient room floor
+        for i in 0..5 {
+            let n = make_pseudo_noise_chunk(-52.0, 100 + i as u64);
+            let _ = cond.process_chunk(&n);
+            assert!(
+                cond.applied_gain_db() <= 0.0,
+                "noise before speech must never receive positive gain, got {}",
+                cond.applied_gain_db()
+            );
+        }
+        // 6 chunks of quiet -32 dBFS voice (400 Hz) + -52 dBFS floor
+        let mut last_out_db = -85.0_f32;
+        let mut peak = 0.0_f32;
+        for i in 0..6 {
+            let s = make_sine_chunk(400.0, -32.0, i);
+            let n = make_pseudo_noise_chunk(-52.0, 200 + i as u64);
+            let mixed: Vec<f32> = s.iter().zip(n.iter()).map(|(a, b)| a + b).collect();
+            let out = cond.process_chunk(&mixed);
+            last_out_db = rms_db(&out);
+            peak = out.iter().fold(peak, |m, &x| m.max(x.abs()));
+        }
+        assert!(
+            (8.0..=14.0).contains(&cond.applied_gain_db()),
+            "expected +8..+14 dB smooth gain on -32 dB speech, got {}",
+            cond.applied_gain_db()
+        );
+        assert!(
+            (-24.0..=-18.5).contains(&last_out_db),
+            "expected lifted speech near -20 dB, got {last_out_db:.1} dB"
+        );
+        assert!(
+            peak < 0.98,
+            "soft limiter must prevent clipping, peak={peak}"
+        );
+    }
+
+    #[test]
+    fn conditioner_never_amplifies_pure_room_noise_for_15_seconds() {
+        for &noise_db in &[-45.0_f32, -35.0_f32] {
+            let mut cond = LiveMicConditioner::default();
+            for i in 0..95 {
+                let n = make_pseudo_noise_chunk(noise_db, 1000 + i as u64);
+                let out = cond.process_chunk(&n);
+                assert!(
+                    cond.applied_gain_db() <= 0.0,
+                    "pure {noise_db} dB noise at chunk {i} must never receive positive gain, got {}",
+                    cond.applied_gain_db()
+                );
+                assert!(
+                    rms_db(&out) <= noise_db + 0.5,
+                    "conditioned room noise must stay at or below input level: in={noise_db}, out={:.1}",
+                    rms_db(&out)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conditioner_is_transparent_on_loud_speech_and_strips_dc_rumble() {
+        let mut cond = LiveMicConditioner::default();
+        // Loud -18 dBFS 500 Hz speech + large 0.25 DC offset
+        let mut out_last = Vec::new();
+        for i in 0..5 {
+            let s: Vec<f32> = make_sine_chunk(500.0, -18.0, i)
+                .into_iter()
+                .map(|x| x + 0.25)
+                .collect();
+            out_last = cond.process_chunk(&s);
+        }
+        assert_eq!(
+            cond.applied_gain_db(),
+            0.0,
+            "speech already at -18 dBFS must not be boosted"
+        );
+        let dc_mean = out_last.iter().sum::<f32>() / (out_last.len() as f32);
+        assert!(
+            dc_mean.abs() < 1e-3,
+            "80 Hz HPF must eliminate DC offset, residual={dc_mean}"
+        );
+    }
+
+    #[test]
+    fn idle_lead_tracker_resets_turn0_and_preserves_multiturn_context() {
+        let mut tr = LiveIdleLeadTracker::new(18);
+
+        // Turn 0: 17 pure idle chunks -> Normal; 18th chunk -> ResetPrefillCache
+        for _ in 0..17 {
+            assert_eq!(tr.step(true, 0), LiveIdleLeadAction::Normal);
+        }
+        assert_eq!(tr.step(true, 0), LiveIdleLeadAction::ResetPrefillCache);
+        assert!(!tr.is_kv_paused());
+
+        // Turn 0 speech interrupts idle counter cleanly
+        for _ in 0..10 {
+            assert_eq!(tr.step(true, 0), LiveIdleLeadAction::Normal);
+        }
+        assert_eq!(tr.step(false, 0), LiveIdleLeadAction::Normal);
+        assert_eq!(tr.pure_silent_chunks(), 0);
+
+        // Turn 1 (multi-turn history exists!): NEVER resets prefill cache; pauses KV writes at chunk 18
+        tr.reset_turn();
+        for _ in 0..17 {
+            assert_eq!(tr.step(true, 1), LiveIdleLeadAction::Normal);
+        }
+        assert_eq!(tr.step(true, 1), LiveIdleLeadAction::PauseKvWrites);
+        assert!(tr.is_kv_paused());
+        // Additional idle chunks stay paused without resetting history
+        for _ in 0..40 {
+            assert_eq!(tr.step(true, 1), LiveIdleLeadAction::PauseKvWrites);
+        }
+        // User resumes speaking -> ResumeWithPreRoll once, then Normal
+        assert_eq!(tr.step(false, 1), LiveIdleLeadAction::ResumeWithPreRoll);
+        assert!(!tr.is_kv_paused());
+        assert_eq!(tr.step(false, 1), LiveIdleLeadAction::Normal);
+    }
+
+    #[test]
+    fn conditioner_disables_positive_agc_during_speaking() {
+        let mut cond = LiveMicConditioner::default();
+        // Establish quiet -68 dBFS NS silence floor
+        for i in 0..5 {
+            let n = make_pseudo_noise_chunk(-68.0, 500 + i as u64);
+            let _ = cond.process_chunk_with_mode(&n, true);
+        }
+        // Feed -32 dBFS residual speaker echo while SPEAKING (`allow_positive_agc = false`)
+        for i in 0..5 {
+            let echo = make_sine_chunk(520.0, -32.0, i);
+            let out = cond.process_chunk_with_mode(&echo, false);
+            assert_eq!(
+                cond.applied_gain_db(),
+                0.0,
+                "SPEAKING mode must never apply positive AGC to echo"
+            );
+            assert!(
+                rms_db(&out) <= -31.5,
+                "SPEAKING echo must not be boosted, got {:.1} dB",
+                rms_db(&out)
+            );
+        }
+    }
+
+    fn make_speech_like_24k(chunk_idx: usize, target_db: f32) -> Vec<f32> {
+        let n = 3840usize; // 160 ms @ 24 kHz
+        let mut raw = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = ((chunk_idx * n + i) as f32) / 24000.0;
+            // Amplitude-modulated multi-harmonic speech-like waveform
+            let env = 0.55 + 0.45 * (2.0 * PI * 4.2 * t).sin();
+            let sig = env
+                * (0.55 * (2.0 * PI * 210.0 * t).sin()
+                    + 0.30 * (2.0 * PI * 485.0 * t).sin()
+                    + 0.15 * (2.0 * PI * 1120.0 * t).sin());
+            raw.push(sig);
+        }
+        let cur = rms_db(&raw);
+        let gain = 10.0_f32.powf((target_db - cur) / 20.0);
+        raw.into_iter().map(|x| x * gain).collect()
+    }
+
+    #[test]
+    fn echo_guard_suppresses_delayed_filtered_and_faint_speaker_echo() {
+        let mut guard = LiveEchoGuard::default();
+        // Push 4 chunks of -18 dBFS assistant speech into far-end playback buffer
+        let mut far_chunks_16k = Vec::new();
+        for c in 0..4 {
+            let p24 = make_speech_like_24k(c, -18.0);
+            guard.push_far_end_24k(&p24);
+            // Matching 16 kHz version for constructing delayed echo
+            let mut p16 = Vec::with_capacity(AUDIO_IN_SAMPLES_PER_CHUNK);
+            for i in 0..AUDIO_IN_SAMPLES_PER_CHUNK {
+                let pos = (i as f32) * 1.5;
+                let i0 = (pos as usize).min(p24.len() - 1);
+                let i1 = (i0 + 1).min(p24.len() - 1);
+                let frac = pos - (i0 as f32);
+                p16.push(p24[i0] * (1.0 - frac) + p24[i1] * frac);
+            }
+            far_chunks_16k.push(p16);
+        }
+
+        // Case 1: Linear delayed echo at -12 / -18 / -24 / -30 dB (160 ms delay) + -68 dB NS floor
+        for &atten_db in &[-12.0_f32, -18.0, -24.0, -30.0] {
+            let g = 10.0_f32.powf(atten_db / 20.0);
+            let noise = make_pseudo_noise_chunk(-68.0, 900 + atten_db.abs() as u64);
+            let mic: Vec<f32> = far_chunks_16k[2]
+                .iter()
+                .zip(noise.iter())
+                .map(|(&s, &n)| s * g + n)
+                .collect();
+            let chk = guard.analyze_near_end_16k(&mic);
+            assert!(chk.far_end_active);
+            assert!(
+                chk.is_likely_echo,
+                "delayed echo {atten_db} dB must be flagged as echo: {chk:?}"
+            );
+            let (yield_now, suppressed) = guard.evaluate_live_barge_in(true, 0.75, chk);
+            assert!(!yield_now, "echo {atten_db} dB must NEVER trigger barge-in");
+            assert!(suppressed);
+        }
+
+        // Case 2: Faint non-linear WebRTC-AEC residual (-38 dBFS unrelated wave) on -70 dB floor
+        let faint_residual = make_sine_chunk(730.0, -38.0, 9);
+        let chk_faint = guard.analyze_near_end_16k(&faint_residual);
+        assert!(
+            chk_faint.is_likely_echo,
+            "faint -38 dBFS residual while speaking must be suppressed: {chk_faint:?}"
+        );
+        let (yield_faint, _) = guard.evaluate_live_barge_in(true, 0.72, chk_faint);
+        assert!(!yield_faint);
+    }
+
+    #[test]
+    fn echo_guard_passes_true_user_barge_in_even_with_concurrent_echo() {
+        let mut guard = LiveEchoGuard::default();
+        let mut last_far_16k = Vec::new();
+        for c in 0..4 {
+            let p24 = make_speech_like_24k(c, -18.0);
+            guard.push_far_end_24k(&p24);
+            if c == 2 {
+                for i in 0..AUDIO_IN_SAMPLES_PER_CHUNK {
+                    let pos = (i as f32) * 1.5;
+                    let i0 = (pos as usize).min(p24.len() - 1);
+                    let i1 = (i0 + 1).min(p24.len() - 1);
+                    let frac = pos - (i0 as f32);
+                    last_far_16k.push(p24[i0] * (1.0 - frac) + p24[i1] * frac);
+                }
+            }
+        }
+
+        // True user barge-in (-21 dBFS unrelated speech) mixed with -18 dB speaker echo
+        let echo_g = 10.0_f32.powf(-18.0 / 20.0);
+        let user_voice: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / 16000.0;
+                let s = 0.6 * (2.0 * PI * 337.0 * t).sin() + 0.4 * (2.0 * PI * 811.0 * t).sin();
+                s * 0.16
+            })
+            .collect();
+        let double_talk: Vec<f32> = user_voice
+            .iter()
+            .zip(last_far_16k.iter())
+            .map(|(&u, &e)| u + e * echo_g)
+            .collect();
+
+        let chk = guard.analyze_near_end_16k(&double_talk);
+        assert!(chk.far_end_active);
+        assert!(
+            !chk.is_likely_echo,
+            "true -21 dBFS double-talk must NOT be flagged as echo: {chk:?}"
+        );
+        let (yield_fast, suppressed) = guard.evaluate_live_barge_in(true, 0.92, chk);
+        assert!(
+            yield_fast && !suppressed,
+            "strong true user barge-in must yield immediately in 1 chunk: {chk:?}"
+        );
+    }
+
+    #[test]
+    fn turn_audio_buffer_captures_preroll_across_pauses_and_enforces_cap() {
+        let mut buf = LiveTurnAudioBuffer::new(2, 4);
+        let sil = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+        let speech = vec![0.1_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+        // 3 silent chunks -> retains only last 2 pre-roll chunks
+        for _ in 0..3 {
+            buf.push_listening_chunk(&sil, false);
+        }
+        assert_eq!(buf.len_samples(), 0);
+        // Speech starts -> flushes 2 pre-roll chunks + 1 speech chunk = 3 chunks
+        buf.push_listening_chunk(&speech, true);
+        assert_eq!(buf.len_samples(), 3 * AUDIO_IN_SAMPLES_PER_CHUNK);
+        // Mid-turn pause (e.g., around backchannel) is preserved once recording started
+        buf.push_listening_chunk(&sil, false);
+        buf.push_listening_chunk(&speech, true);
+        assert_eq!(buf.len_samples(), 5 * AUDIO_IN_SAMPLES_PER_CHUNK);
+        // Pushing 30 more chunks respects 4s cap (64,000 samples)
+        for _ in 0..30 {
+            buf.push_listening_chunk(&speech, true);
+        }
+        assert_eq!(buf.len_samples(), 4 * (AUDIO_IN_SAMPLE_RATE as usize));
+        let taken = buf.take_turn_pcm();
+        assert_eq!(taken.len(), 4 * (AUDIO_IN_SAMPLE_RATE as usize));
+        assert_eq!(buf.len_samples(), 0);
+    }
+
+    #[test]
+    fn live_text_history_bounds_turns_and_blocks_repetition_attractor() {
+        let mut hist = LiveTextHistory::new(3);
+        assert!(hist.push_turn("你是谁？", "我是LFM，由Liquid AI构建。"));
+        // Consecutive identical reply must NOT stack a 2nd copy into history
+        assert!(!hist.push_turn("今天天气怎么样？", "我是LFM，由Liquid AI构建。"));
+        assert_eq!(hist.len(), 1);
+        assert!(hist.push_turn("讲个笑话", "好的，给你讲个笑话。"));
+        assert!(hist.push_turn("杭州景点", "推荐西湖和灵隐寺。"));
+        assert!(hist.push_turn("推荐书籍", "推荐三本科普书。"));
+        // Max 3 turns retained (oldest evicted)
+        assert_eq!(hist.len(), 3);
+        assert_eq!(hist.turns()[0].0, "讲个笑话");
+        assert_eq!(hist.turns()[2].0, "推荐书籍");
+    }
+}
