@@ -21,8 +21,9 @@ use std::{
 
 use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{
-    Precision, audio::AudioFeatureStream, chat::Tokenizer, codec::CodecStream,
-    media_io::decode_wav, model::OmniModel, sampling::AudioSampling, text::TextCache,
+    Precision, audio::AudioFeatureStream, audio_encoder::AudioEncoderStream, chat::Tokenizer,
+    codec::CodecStream, media_io::decode_wav, model::OmniModel, sampling::AudioSampling,
+    text::TextCache,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,13 +36,11 @@ use crate::{
     },
     error::{DuplexError, Result},
     eval_io::{
-        ChunkDecisionKind, ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats,
-        percentile, summarize_latencies, write_wav_ieee_f32,
+        ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats, percentile,
+        summarize_latencies, write_wav_ieee_f32,
     },
-    p1a_gate::{
-        ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, CausalAcousticStateV2, P1aBargeStateMachine,
-        P1aGateConfigV2, P1aGatesV2, P1aListenAction, P1aListenStateMachine,
-    },
+    p1a_gate::{P1aGateConfigV2, P1aGatesV2},
+    p1a_stepper::{BackchannelClipRef, P1aCoreStepper, P1aFrontModel, SpeakStepResult},
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
         AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS,
@@ -62,6 +61,7 @@ pub use crate::live_session::{
     LIVE_PURE_IDLE_MAX_RMS_DB, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
     LiveUserTranscript, P1aLiveState, is_live_pure_idle,
 };
+pub use crate::p1a_stepper::P1aTurnTtfa;
 
 /// Splits `0..total_tokens` into contiguous slices each bounded by `METAL_MAX_PREFILL_TOKENS`.
 pub fn metal_prefill_chunk_ranges(total_tokens: usize) -> Vec<std::ops::Range<usize>> {
@@ -330,15 +330,6 @@ impl P1aTemplateIds {
         ids.push(audio_start_id);
         Ok(ids)
     }
-}
-
-/// Per-turn TTFA telemetry recorded on each `SPEAK_ONSET`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct P1aTurnTtfa {
-    pub chunk: u64,
-    pub auto_mixed_start: bool,
-    pub ttfa_mixed_start_ms: Option<f64>,
-    pub ttfa_first_audio_ms: Option<f64>,
 }
 
 /// Complete per-episode telemetry emitted alongside `EpisodePrediction`.
@@ -1456,7 +1447,9 @@ impl P1aDuplexEngine {
         ))
     }
 
-    /// Runs true 160 ms step-by-step `P1aContinuous` closed-loop inference on one episode.
+    /// Runs true 160 ms step-by-step `P1aContinuous` closed-loop inference on one episode
+    /// through the unified `P1aCoreStepper` + `OmniP1aFrontModel` seam (`OfflineP1aHooks`
+    /// default — all live-mic hooks disabled).
     /// Returns `(P1aEpisodeOutput, optional_active_asr_24k_pcm)`.
     pub fn run_episode(
         &self,
@@ -1474,63 +1467,19 @@ impl P1aDuplexEngine {
         let cancelled = AtomicBool::new(false);
         let full_pcm = decode_wav(&wav_bytes, &cancelled)?;
 
-        let mut rng = SplitMix64::new(seed);
         let n_chunks = max_chunks
             .map(|limit| limit.min(ep.chunks.len()))
             .unwrap_or(ep.chunks.len());
-        let hidden_size = self.model.text.hidden_size();
 
-        let mut cache = self.model.new_text_cache();
-        let _ = self
-            .model
-            .text
-            .forward_embeddings(self.prefill_emb.clone(), &mut cache)?;
-
-        // Prime AudioEncoder with 80 ms silence -> exact 2 causal tokens per 160 ms chunk.
-        let mut feat_stream = AudioFeatureStream::new();
-        let mut enc_stream = self.model.audio.new_stream();
-        let prime_feats = feat_stream.push(&vec![0.0_f32; 1280], AUDIO_IN_SAMPLE_RATE, false)?;
-        if prime_feats.frames > 0 {
-            let t = Tensor::from_data(
-                TensorData::new(prime_feats.values, [1, 128, prime_feats.frames]),
-                &self.device,
-            );
-            let _ = self
-                .model
-                .audio
-                .encode_stream(Some(t), &mut enc_stream, false)?;
-        }
-
-        let mut last_proj =
-            Tensor::<3>::zeros([1, 2, hidden_size], &self.device).cast(self.precision.dtype());
-        let mut ac_state = CausalAcousticStateV2::new(AUDIO_IN_SAMPLE_RATE);
-        let mut listen_state = self.gates.listen.new_state();
-        let mut barge_state = self.gates.barge.new_state();
-        let mut listen_sm = P1aListenStateMachine::default();
-        let mut barge_sm = P1aBargeStateMachine::default();
-
-        let mut mode = DuplexMode::Listening;
-        let mut pending_user_audio: VecDeque<Tensor<3>> = VecDeque::with_capacity(4);
-        let mut pending_user_ac: VecDeque<[f32; ACOUSTIC_FEAT_DIM_V2]> = VecDeque::with_capacity(4);
-
-        let mut bc_pending_chunks_left = 0usize;
-        let mut bc_pending_frames: Vec<Vec<u32>> = Vec::new();
-        let mut bc_pending_pcm: VecDeque<Vec<f32>> = VecDeque::new();
-        let mut bc_clip_cursor = 0usize;
-        let mut pure_silent_listen_chunks = 0usize;
-
-        let mut speaking_elapsed_chunks = 0usize;
-        let mut h_asst_last: Option<Tensor<3>> = None;
-        let mut dec_state = SpeakingDecodeState {
-            il_mode: InterleavedMode::Text,
-            il_speaking: false,
-            il_text_done: false,
-            il_slots_left: self.tids.interleaved_n_text,
-            il_turn_frames: 0,
-            text_history: VecDeque::new(),
-            audio_history: VecDeque::new(),
-        };
-        let mut clause_state = ClauseSpeakState::default();
+        let front = OmniP1aFrontModel::new(self, seed);
+        let mut stepper = P1aCoreStepper::new(
+            front,
+            &self.gates,
+            self.speak_mode,
+            self.clause_audio_cfg,
+            seed,
+            self.gates.config.audio_temperature,
+        )?;
 
         let mut pred_chunks: Vec<ChunkPrediction> = Vec::with_capacity(n_chunks);
         let mut spoken_spans: Vec<Vec<Vec<u32>>> = Vec::new();
@@ -1543,493 +1492,58 @@ impl P1aDuplexEngine {
         let mut speak_latencies_ms: Vec<f64> = Vec::new();
         let mut total_audio_frames = 0usize;
 
-        let cfg = &self.gates.config;
-
-        for (c_pos, ch) in ep.chunks.iter().enumerate() {
+        for (c_pos, ch) in ep.chunks.iter().take(n_chunks).enumerate() {
             let c_idx = ch.chunk_index;
             let s0 = c_pos * AUDIO_IN_SAMPLES_PER_CHUNK;
             let s1 = s0 + AUDIO_IN_SAMPLES_PER_CHUNK;
-            let mut pcm_slice = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+            let mut pcm_slice = [0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
             if s0 < full_pcm.len() {
                 let copy_end = s1.min(full_pcm.len());
                 pcm_slice[..(copy_end - s0)].copy_from_slice(&full_pcm[s0..copy_end]);
             }
 
-            self.sync_device()?;
-            let t_chunk0 = Instant::now();
-
-            // 1. Always advance causal 160 ms user AudioEncoderStream + 14-dim acoustic state.
             let is_last = c_pos + 1 == n_chunks;
-            let feats = feat_stream.push(&pcm_slice, AUDIO_IN_SAMPLE_RATE, is_last)?;
-            let enc_in = if feats.frames > 0 {
-                Some(Tensor::from_data(
-                    TensorData::new(feats.values, [1, 128, feats.frames]),
-                    &self.device,
-                ))
-            } else {
-                None
-            };
-            let proj_opt = self
-                .model
-                .audio
-                .encode_stream(enc_in, &mut enc_stream, is_last)?;
-            let cur_proj = match proj_opt {
-                Some(t) => {
-                    let t = t.cast(self.precision.dtype());
-                    let n_tok = t.dims()[1];
-                    if n_tok >= 2 {
-                        t.slice([0..1, 0..2, 0..hidden_size])
-                    } else if n_tok == 1 {
-                        Tensor::cat(
-                            vec![last_proj.clone().slice([0..1, 1..2, 0..hidden_size]), t],
-                            1,
-                        )
-                    } else {
-                        last_proj.clone()
-                    }
-                }
-                None => last_proj.clone(),
-            };
-            last_proj = cur_proj.clone();
+            let step = stepper.step_chunk(c_idx, &pcm_slice, is_last)?;
 
-            let a_feat = ac_state.step(&pcm_slice);
-
-            let mut is_silent = true;
-            let mut decision_kind = ChunkDecisionKind::Silent;
-            let mut pred_text = String::new();
-            let mut chunk_frames: Vec<Vec<u32>> = Vec::new();
-            let mut chunk_pcm_opt: Option<Vec<f32>> = None;
-            let was_listening = mode == DuplexMode::Listening;
-
-            if mode == DuplexMode::Listening {
-                let h_last_t = self.step_lm_last(cur_proj, &mut cache)?;
-
-                if !ac_state.has_had_speech && ac_state.last_snr_db < 6.0 {
-                    pure_silent_listen_chunks += 1;
-                } else {
-                    pure_silent_listen_chunks = 0;
-                }
-
-                if pure_silent_listen_chunks >= cfg.idle_compact_silent_chunks
-                    && bc_pending_chunks_left == 0
-                {
-                    cache = self.model.new_text_cache();
-                    let _ = self
-                        .model
-                        .text
-                        .forward_embeddings(self.prefill_emb.clone(), &mut cache)?;
-                    pure_silent_listen_chunks = 0;
-                    listen_state.fill(0.0);
-                    listen_sm.reset_turn();
-                    events.push(json!({"chunk": c_idx, "ms": c_idx * u64::from(CHUNK_MS), "event": "IDLE_COMPACT_RESET"}));
-                }
-
-                let h_vec = Self::tensor_to_f32_vec(h_last_t)?;
-                let t_g0 = Instant::now();
-                let (_l_logits, [p_bc, p_spk]) =
-                    self.gates.listen.step(&h_vec, &a_feat, &mut listen_state)?;
-                gate_latencies_ms.push(t_g0.elapsed().as_secs_f64() * 1000.0);
-
-                let action = listen_sm.step(cfg, &ac_state, p_bc, p_spk, bc_pending_chunks_left);
-
-                match action {
-                    P1aListenAction::SpeakOnset { post_bc_upgrade } => {
-                        bc_pending_chunks_left = 0;
-                        bc_pending_frames.clear();
-                        bc_pending_pcm.clear();
-                        mode = DuplexMode::Speaking;
-                        speaking_elapsed_chunks = 0;
-                        barge_sm.reset();
-                        barge_state.fill(0.0);
-                        pending_user_audio.clear();
-                        pending_user_ac.clear();
-                        dec_state = SpeakingDecodeState {
-                            il_mode: InterleavedMode::Text,
-                            il_speaking: false,
-                            il_text_done: false,
-                            il_slots_left: self.tids.interleaved_n_text,
-                            il_turn_frames: 0,
-                            text_history: VecDeque::new(),
-                            audio_history: VecDeque::new(),
-                        };
-                        clause_state.reset();
-
-                        let t_onset0 = Instant::now();
-                        let mut h_open =
-                            self.step_lm_last(self.speak_open_emb.clone(), &mut cache)?;
-                        events.push(json!({
-                            "chunk": c_idx,
-                            "ms": c_idx * u64::from(CHUNK_MS),
-                            "event": "SPEAK_ONSET",
-                            "speak_mode": self.speak_mode.as_str(),
-                            "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
-                            "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
-                            "post_bc_upgrade": post_bc_upgrade,
-                        }));
-
-                        let (turn_done, hit_max_frames, close_with_reopen) = if self.speak_mode
-                            == SpeakMode::ClauseAudio
-                        {
-                            let max_frames_left = cfg
-                                .max_asst_audio_frames_per_turn
-                                .saturating_sub(clause_state.turn_audio_frames);
-                            let (txt, pcm_out, fr_cnt, td, ttfa_opt) = self
-                                .advance_clause_audio_chunk(
-                                    &mut cache,
-                                    &mut h_open,
-                                    &mut clause_state,
-                                    &mut rng,
-                                    max_frames_left,
-                                    cfg.audio_temperature,
-                                    Some(t_onset0),
-                                )?;
-                            h_asst_last = Some(h_open);
-                            total_audio_frames += fr_cnt;
-                            if let Some(mut ttfa) = ttfa_opt {
-                                ttfa.chunk = c_idx;
-                                turn_ttfas.push(ttfa);
-                            }
-                            if !pcm_out.is_empty() || !txt.is_empty() {
-                                is_silent = false;
-                                decision_kind = if txt.is_empty() {
-                                    ChunkDecisionKind::SpeechCont
-                                } else {
-                                    ChunkDecisionKind::SpeechText
-                                };
-                            }
-                            pred_text = txt;
-                            if !pcm_out.is_empty() {
-                                chunk_pcm_opt = Some(pcm_out);
-                            }
-                            speaking_elapsed_chunks += 1;
-                            let hm = clause_state.turn_audio_frames
-                                >= cfg.max_asst_audio_frames_per_turn
-                                && clause_state.queue.queued_samples() == 0;
-                            (td, hm, clause_state.hit_im_end)
-                        } else {
-                            let max_frames_left = cfg
-                                .max_asst_audio_frames_per_turn
-                                .saturating_sub(dec_state.il_turn_frames);
-                            let (txt_ids, frames, td, ttfa_opt) = self.advance_speaking_chunk(
-                                &mut cache,
-                                &mut h_open,
-                                &mut dec_state,
-                                &mut rng,
-                                max_frames_left,
-                                cfg.audio_temperature,
-                                Some(t_onset0),
-                            )?;
-                            let txt = self.decode_text_ids(&txt_ids)?;
-                            h_asst_last = Some(h_open);
-                            dec_state.il_turn_frames += frames.len();
-                            if let Some(mut ttfa) = ttfa_opt {
-                                ttfa.chunk = c_idx;
-                                turn_ttfas.push(ttfa);
-                            }
-                            if !frames.is_empty() || !txt.is_empty() {
-                                is_silent = false;
-                                decision_kind = if txt.is_empty() {
-                                    ChunkDecisionKind::SpeechCont
-                                } else {
-                                    ChunkDecisionKind::SpeechText
-                                };
-                            }
-                            pred_text = txt;
-                            chunk_frames = frames;
-                            speaking_elapsed_chunks += 1;
-                            let hm = dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn;
-                            (td, hm, td)
-                        };
-
-                        if turn_done || hit_max_frames {
-                            let reopen = if close_with_reopen {
-                                self.reopen_after_im_end_emb.clone()
-                            } else {
-                                self.close_and_reopen_user_emb.clone()
-                            };
-                            let _ = self.model.text.forward_embeddings(reopen, &mut cache)?;
-                            mode = DuplexMode::Listening;
-                            listen_state.fill(0.0);
-                            listen_sm.reset_turn();
-                            ac_state.reset_turn(false);
-                            events.push(json!({"chunk": c_idx, "ms": c_idx * u64::from(CHUNK_MS), "event": "UTTERANCE_EOS"}));
-                        }
-                    }
-                    P1aListenAction::Backchannel => {
-                        let idx = bc_clip_cursor % self.bc_clips.len();
-                        bc_clip_cursor += 1;
-                        let (bc_text, bc_frames_all) = &self.bc_clips[idx];
-                        is_silent = false;
-                        decision_kind = ChunkDecisionKind::SpeechText;
-                        pred_text = bc_text.clone();
-                        if self.speak_mode == SpeakMode::ClauseAudio {
-                            if let Some((_, bc_chunks)) = self.bc_clips_pcm.get(idx)
-                                && let Some((first, rest)) = bc_chunks.split_first()
-                            {
-                                chunk_pcm_opt = Some(first.clone());
-                                bc_pending_pcm.clear();
-                                for c in rest {
-                                    bc_pending_pcm.push_back(c.clone());
-                                }
-                                bc_pending_chunks_left = bc_pending_pcm.len();
-                            }
-                        } else {
-                            let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(bc_frames_all.len());
-                            chunk_frames = bc_frames_all[..take].to_vec();
-                            bc_pending_frames = bc_frames_all[take..].to_vec();
-                            bc_pending_chunks_left =
-                                bc_pending_frames.len().div_ceil(AUDIO_OUT_FRAMES_PER_CHUNK);
-                        }
-                        events.push(json!({
-                            "chunk": c_idx,
-                            "ms": c_idx * u64::from(CHUNK_MS),
-                            "event": "BACKCHANNEL",
-                            "text": bc_text,
-                            "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
-                            "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
-                            "kv_polluted": false,
-                        }));
-                    }
-                    P1aListenAction::Silent => {
-                        if self.speak_mode == SpeakMode::ClauseAudio {
-                            if let Some(next_bc) = bc_pending_pcm.pop_front() {
-                                is_silent = false;
-                                decision_kind = ChunkDecisionKind::SpeechCont;
-                                chunk_pcm_opt = Some(next_bc);
-                                bc_pending_chunks_left = bc_pending_pcm.len();
-                            } else {
-                                is_silent = true;
-                                decision_kind = ChunkDecisionKind::Silent;
-                            }
-                        } else if bc_pending_chunks_left > 0 {
-                            is_silent = false;
-                            decision_kind = ChunkDecisionKind::SpeechCont;
-                            let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(bc_pending_frames.len());
-                            chunk_frames = bc_pending_frames.drain(..take).collect();
-                            bc_pending_chunks_left -= 1;
-                        } else {
-                            is_silent = true;
-                            decision_kind = ChunkDecisionKind::Silent;
-                        }
-                    }
-                }
-            } else {
-                // SPEAKING: push into 3-chunk ring buffer & monitor post-projector BargeInGateV2.
-                if pending_user_audio.len() == 3 {
-                    pending_user_audio.pop_front();
-                    pending_user_ac.pop_front();
-                }
-                pending_user_audio.push_back(cur_proj.clone());
-                pending_user_ac.push_back(a_feat);
-
-                let e_mean_t = cur_proj.mean_dim(1);
-                let e_vec = Self::tensor_to_f32_vec(e_mean_t)?;
-                let extra: [f32; BARGE_EXTRA_DIM] = [
-                    ((speaking_elapsed_chunks as f32) / 40.0).min(3.0),
-                    if speaking_elapsed_chunks >= cfg.barge_min_speaking_chunks {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                ];
-
-                let t_g0 = Instant::now();
-                let (_b_logits, [_p_cont, p_barge]) =
-                    self.gates
-                        .barge
-                        .step(&e_vec, &a_feat, &extra, &mut barge_state)?;
-                gate_latencies_ms.push(t_g0.elapsed().as_secs_f64() * 1000.0);
-
-                if barge_sm.should_yield(
-                    cfg,
-                    speaking_elapsed_chunks,
-                    ac_state.last_snr_db,
-                    p_barge,
-                ) {
-                    is_silent = true;
-                    decision_kind = ChunkDecisionKind::Silent;
-                    let flushed_samples = if self.speak_mode == SpeakMode::ClauseAudio {
-                        let dropped = clause_state.flush_barge_in();
-                        let close_emb = if clause_state.hit_im_end {
-                            self.reopen_after_im_end_emb.clone()
-                        } else {
-                            self.close_and_reopen_user_emb.clone()
-                        };
-                        let _ = self.model.text.forward_embeddings(close_emb, &mut cache)?;
-                        dropped
-                    } else {
-                        if !dec_state.il_text_done {
-                            let _ = self
-                                .model
-                                .text
-                                .forward_embeddings(self.text_end_emb.clone(), &mut cache)?;
-                        }
-                        let _ = self.model.text.forward_embeddings(
-                            self.close_and_reopen_user_emb.clone(),
-                            &mut cache,
-                        )?;
-                        0
-                    };
-
-                    // Losslessly replay last `barge_replay_chunks` user chunks into KV-cache + ListenGate.
-                    let replay_n = pending_user_audio.len().min(cfg.barge_replay_chunks);
-                    let skip = pending_user_audio.len() - replay_n;
-                    listen_state.fill(0.0);
-                    listen_sm.reset_turn();
-                    ac_state.reset_turn(true);
-                    for (r_emb, r_ac) in pending_user_audio
-                        .iter()
-                        .skip(skip)
-                        .zip(pending_user_ac.iter().skip(skip))
-                    {
-                        let h_r = self.step_lm_last(r_emb.clone(), &mut cache)?;
-                        let h_r_vec = Self::tensor_to_f32_vec(h_r)?;
-                        let _ = self.gates.listen.step(&h_r_vec, r_ac, &mut listen_state)?;
-                    }
-
-                    mode = DuplexMode::Listening;
-                    speaking_elapsed_chunks = 0;
-                    barge_sm.reset();
-                    barge_state.fill(0.0);
-                    pending_user_audio.clear();
-                    pending_user_ac.clear();
-                    events.push(json!({
-                        "chunk": c_idx,
-                        "ms": c_idx * u64::from(CHUNK_MS),
-                        "event": "YIELD_BARGE_IN",
-                        "p_barge": (f64::from(p_barge) * 10000.0).round() / 10000.0,
-                        "replayed_chunks": replay_n,
-                        "flushed_samples": flushed_samples,
-                    }));
-                } else {
-                    let h_ref = h_asst_last.as_mut().ok_or_else(|| {
-                        DuplexError::Protocol("missing h_asst_last in Speaking mode".into())
-                    })?;
-                    let (turn_done, hit_max_frames, close_with_reopen, turn_frames_out) =
-                        if self.speak_mode == SpeakMode::ClauseAudio {
-                            let max_frames_left = cfg
-                                .max_asst_audio_frames_per_turn
-                                .saturating_sub(clause_state.turn_audio_frames);
-                            let (txt, pcm_out, fr_cnt, td, _) = self.advance_clause_audio_chunk(
-                                &mut cache,
-                                h_ref,
-                                &mut clause_state,
-                                &mut rng,
-                                max_frames_left,
-                                cfg.audio_temperature,
-                                None,
-                            )?;
-                            total_audio_frames += fr_cnt;
-                            if !pcm_out.is_empty() || !txt.is_empty() {
-                                is_silent = false;
-                                decision_kind = if txt.is_empty() {
-                                    ChunkDecisionKind::SpeechCont
-                                } else {
-                                    ChunkDecisionKind::SpeechText
-                                };
-                            }
-                            pred_text = txt;
-                            if !pcm_out.is_empty() {
-                                chunk_pcm_opt = Some(pcm_out);
-                            }
-                            speaking_elapsed_chunks += 1;
-                            let hm = clause_state.turn_audio_frames
-                                >= cfg.max_asst_audio_frames_per_turn
-                                && clause_state.queue.queued_samples() == 0;
-                            (
-                                td,
-                                hm,
-                                clause_state.hit_im_end,
-                                clause_state.turn_audio_frames,
-                            )
-                        } else {
-                            let max_frames_left = cfg
-                                .max_asst_audio_frames_per_turn
-                                .saturating_sub(dec_state.il_turn_frames);
-                            let (txt_ids, frames, td, _) = self.advance_speaking_chunk(
-                                &mut cache,
-                                h_ref,
-                                &mut dec_state,
-                                &mut rng,
-                                max_frames_left,
-                                cfg.audio_temperature,
-                                None,
-                            )?;
-                            let txt = self.decode_text_ids(&txt_ids)?;
-                            dec_state.il_turn_frames += frames.len();
-                            if !frames.is_empty() || !txt.is_empty() {
-                                is_silent = false;
-                                decision_kind = if txt.is_empty() {
-                                    ChunkDecisionKind::SpeechCont
-                                } else {
-                                    ChunkDecisionKind::SpeechText
-                                };
-                            }
-                            pred_text = txt;
-                            chunk_frames = frames;
-                            speaking_elapsed_chunks += 1;
-                            let hm = dec_state.il_turn_frames >= cfg.max_asst_audio_frames_per_turn;
-                            (td, hm, td, dec_state.il_turn_frames)
-                        };
-
-                    if turn_done || hit_max_frames {
-                        let reopen = if close_with_reopen {
-                            self.reopen_after_im_end_emb.clone()
-                        } else {
-                            self.close_and_reopen_user_emb.clone()
-                        };
-                        let _ = self.model.text.forward_embeddings(reopen, &mut cache)?;
-                        mode = DuplexMode::Listening;
-                        speaking_elapsed_chunks = 0;
-                        barge_sm.reset();
-                        barge_state.fill(0.0);
-                        listen_state.fill(0.0);
-                        listen_sm.reset_turn();
-                        pending_user_audio.clear();
-                        pending_user_ac.clear();
-                        ac_state.reset_turn(false);
-                        events.push(json!({
-                            "chunk": c_idx,
-                            "ms": c_idx * u64::from(CHUNK_MS),
-                            "event": if turn_done { "UTTERANCE_EOS" } else { "UTTERANCE_MAXLEN_STOP" },
-                            "turn_frames": turn_frames_out,
-                        }));
-                    }
-                }
+            if let Some(g_ms) = step.gate_latency_ms {
+                gate_latencies_ms.push(g_ms);
             }
+            if let Some(ttfa) = step.ttfa {
+                turn_ttfas.push(ttfa);
+            }
+            events.extend(step.events);
 
             if self.speak_mode == SpeakMode::ClauseAudio {
-                if !is_silent && chunk_pcm_opt.is_some() {
-                    clause_pcm_by_chunk[c_pos] = chunk_pcm_opt;
+                total_audio_frames += step.audio_frame_count;
+                if !step.is_silent && step.audio_pcm_24k.is_some() {
+                    clause_pcm_by_chunk[c_pos] = step.audio_pcm_24k;
                 }
-            } else if !is_silent && !chunk_frames.is_empty() {
+            } else if !step.is_silent && !step.audio_frames.is_empty() {
                 if !in_spoken_span {
                     spoken_spans.push(Vec::new());
                     in_spoken_span = true;
                 }
                 if let Some(span) = spoken_spans.last_mut() {
-                    total_audio_frames += chunk_frames.len();
-                    span.extend(chunk_frames);
+                    total_audio_frames += step.audio_frames.len();
+                    span.extend(step.audio_frames);
                 }
             } else {
                 in_spoken_span = false;
             }
 
-            self.sync_device()?;
-            let chunk_ms = (t_chunk0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-            if is_silent && was_listening {
-                listen_latencies_ms.push(chunk_ms);
-            } else if !is_silent {
-                speak_latencies_ms.push(chunk_ms);
+            if step.is_silent && step.was_listening {
+                listen_latencies_ms.push(step.latency_ms);
+            } else if !step.is_silent {
+                speak_latencies_ms.push(step.latency_ms);
             }
 
             pred_chunks.push(ChunkPrediction {
                 chunk_index: c_idx,
-                is_silent,
-                decision_kind,
-                spoken_text: pred_text,
+                is_silent: step.is_silent,
+                decision_kind: step.decision_kind,
+                spoken_text: step.spoken_text,
                 background_actions: Vec::new(),
-                latency_ms: chunk_ms,
+                latency_ms: step.latency_ms,
                 decision_logits: None,
                 text_token_ids: None,
                 text_top1_logits: None,
@@ -2171,6 +1685,310 @@ impl P1aDuplexEngine {
             },
             asr_opt,
         ))
+    }
+}
+
+/// Production Metal/CPU `OmniModel` adapter implementing the narrow `P1aFrontModel` seam.
+///
+/// Preserves the exact `METAL_MAX_PREFILL_TOKENS = 24` chunked prefill cap, 80 ms streaming
+/// audio encoder priming, zero-control-token continuous listening stream, and unified
+/// `ClauseAudio` / `Interleaved` speaking generation without touching `crates/lfm3-omni`.
+pub struct OmniP1aFrontModel<'a> {
+    engine: &'a P1aDuplexEngine,
+    cache: TextCache,
+    feat_stream: AudioFeatureStream,
+    enc_stream: AudioEncoderStream,
+    last_proj: Tensor<3>,
+    h_asst_last: Option<Tensor<3>>,
+    dec_state: SpeakingDecodeState,
+    clause_state: ClauseSpeakState,
+    rng: SplitMix64,
+}
+
+impl<'a> OmniP1aFrontModel<'a> {
+    pub fn new(engine: &'a P1aDuplexEngine, seed: u64) -> Self {
+        let hidden_size = engine.model.text.hidden_size();
+        Self {
+            engine,
+            cache: engine.model.new_text_cache(),
+            feat_stream: AudioFeatureStream::new(),
+            enc_stream: engine.model.audio.new_stream(),
+            last_proj: Tensor::<3>::zeros([1, 2, hidden_size], &engine.device)
+                .cast(engine.precision.dtype()),
+            h_asst_last: None,
+            dec_state: SpeakingDecodeState {
+                il_mode: InterleavedMode::Text,
+                il_speaking: false,
+                il_text_done: false,
+                il_slots_left: engine.tids.interleaved_n_text,
+                il_turn_frames: 0,
+                text_history: VecDeque::new(),
+                audio_history: VecDeque::new(),
+            },
+            clause_state: ClauseSpeakState::default(),
+            rng: SplitMix64::new(seed),
+        }
+    }
+}
+
+impl P1aFrontModel for OmniP1aFrontModel<'_> {
+    type AudioEmbed = Tensor<3>;
+
+    fn reset_session(&mut self, seed: u64, _audio_temperature: f32) -> Result<()> {
+        let hidden_size = self.engine.model.text.hidden_size();
+        self.rng = SplitMix64::new(seed);
+        self.cache = self.engine.model.new_text_cache();
+        let _ = self
+            .engine
+            .prefill_embeddings_chunked(&self.engine.prefill_emb, &mut self.cache)?;
+
+        // Prime AudioEncoder with 80 ms silence -> exact 2 causal tokens per 160 ms chunk.
+        self.feat_stream = AudioFeatureStream::new();
+        self.enc_stream = self.engine.model.audio.new_stream();
+        let prime_feats =
+            self.feat_stream
+                .push(&vec![0.0_f32; 1280], AUDIO_IN_SAMPLE_RATE, false)?;
+        if prime_feats.frames > 0 {
+            let t = Tensor::from_data(
+                TensorData::new(prime_feats.values, [1, 128, prime_feats.frames]),
+                &self.engine.device,
+            );
+            let _ = self
+                .engine
+                .model
+                .audio
+                .encode_stream(Some(t), &mut self.enc_stream, false)?;
+        }
+
+        self.last_proj = Tensor::<3>::zeros([1, 2, hidden_size], &self.engine.device)
+            .cast(self.engine.precision.dtype());
+        self.h_asst_last = None;
+        self.dec_state = SpeakingDecodeState {
+            il_mode: InterleavedMode::Text,
+            il_speaking: false,
+            il_text_done: false,
+            il_slots_left: self.engine.tids.interleaved_n_text,
+            il_turn_frames: 0,
+            text_history: VecDeque::new(),
+            audio_history: VecDeque::new(),
+        };
+        self.clause_state.reset();
+        Ok(())
+    }
+
+    fn reset_prefill_cache(&mut self) -> Result<()> {
+        self.cache = self.engine.model.new_text_cache();
+        let _ = self
+            .engine
+            .prefill_embeddings_chunked(&self.engine.prefill_emb, &mut self.cache)?;
+        Ok(())
+    }
+
+    fn sync_device(&self) -> Result<()> {
+        self.engine.sync_device()
+    }
+
+    fn encode_user_audio_chunk(&mut self, pcm_16k: &[f32], is_last: bool) -> Result<Tensor<3>> {
+        let hidden_size = self.engine.model.text.hidden_size();
+        let feats = self
+            .feat_stream
+            .push(pcm_16k, AUDIO_IN_SAMPLE_RATE, is_last)?;
+        let enc_in = if feats.frames > 0 {
+            Some(Tensor::from_data(
+                TensorData::new(feats.values, [1, 128, feats.frames]),
+                &self.engine.device,
+            ))
+        } else {
+            None
+        };
+        let proj_opt =
+            self.engine
+                .model
+                .audio
+                .encode_stream(enc_in, &mut self.enc_stream, is_last)?;
+        let cur_proj = match proj_opt {
+            Some(t) => {
+                let t = t.cast(self.engine.precision.dtype());
+                let n_tok = t.dims()[1];
+                if n_tok >= 2 {
+                    t.slice([0..1, 0..2, 0..hidden_size])
+                } else if n_tok == 1 {
+                    Tensor::cat(
+                        vec![
+                            self.last_proj.clone().slice([0..1, 1..2, 0..hidden_size]),
+                            t,
+                        ],
+                        1,
+                    )
+                } else {
+                    self.last_proj.clone()
+                }
+            }
+            None => self.last_proj.clone(),
+        };
+        self.last_proj = cur_proj.clone();
+        Ok(cur_proj)
+    }
+
+    fn audio_embed_mean_f32(&self, embed: &Tensor<3>) -> Result<Vec<f32>> {
+        P1aDuplexEngine::tensor_to_f32_vec(embed.clone().mean_dim(1))
+    }
+
+    fn step_listening_audio(&mut self, embed: &Tensor<3>) -> Result<Vec<f32>> {
+        let h_last_t = self.engine.step_lm_last(embed.clone(), &mut self.cache)?;
+        P1aDuplexEngine::tensor_to_f32_vec(h_last_t)
+    }
+
+    fn open_speaking_turn(
+        &mut self,
+        _speak_mode: SpeakMode,
+        _clause_cfg: ClauseAudioConfig,
+    ) -> Result<()> {
+        self.dec_state = SpeakingDecodeState {
+            il_mode: InterleavedMode::Text,
+            il_speaking: false,
+            il_text_done: false,
+            il_slots_left: self.engine.tids.interleaved_n_text,
+            il_turn_frames: 0,
+            text_history: VecDeque::new(),
+            audio_history: VecDeque::new(),
+        };
+        self.clause_state.reset();
+        let h_open = self
+            .engine
+            .step_lm_last(self.engine.speak_open_emb.clone(), &mut self.cache)?;
+        self.h_asst_last = Some(h_open);
+        Ok(())
+    }
+
+    fn step_speaking_chunk(
+        &mut self,
+        speak_mode: SpeakMode,
+        _clause_cfg: ClauseAudioConfig,
+        max_asst_audio_frames_per_turn: usize,
+        audio_temperature: f32,
+        measure_ttfa_t0: Option<Instant>,
+    ) -> Result<SpeakStepResult> {
+        let h_ref = self.h_asst_last.as_mut().ok_or_else(|| {
+            DuplexError::Protocol("missing h_asst_last in OmniP1aFrontModel Speaking mode".into())
+        })?;
+        match speak_mode {
+            SpeakMode::ClauseAudio => {
+                let max_frames_left = max_asst_audio_frames_per_turn
+                    .saturating_sub(self.clause_state.turn_audio_frames);
+                let (txt, pcm_out, fr_cnt, td, ttfa_opt) = self.engine.advance_clause_audio_chunk(
+                    &mut self.cache,
+                    h_ref,
+                    &mut self.clause_state,
+                    &mut self.rng,
+                    max_frames_left,
+                    audio_temperature,
+                    measure_ttfa_t0,
+                )?;
+                let hit_max_frames = self.clause_state.turn_audio_frames
+                    >= max_asst_audio_frames_per_turn
+                    && self.clause_state.queue.queued_samples() == 0;
+                Ok(SpeakStepResult {
+                    text: txt,
+                    pcm_24k: (!pcm_out.is_empty()).then_some(pcm_out),
+                    audio_frames: Vec::new(),
+                    audio_frame_count: fr_cnt,
+                    turn_audio_frames: self.clause_state.turn_audio_frames,
+                    turn_done: td,
+                    hit_max_frames,
+                    close_with_reopen: self.clause_state.hit_im_end,
+                    ttfa: ttfa_opt,
+                })
+            }
+            SpeakMode::Interleaved => {
+                let max_frames_left =
+                    max_asst_audio_frames_per_turn.saturating_sub(self.dec_state.il_turn_frames);
+                let (txt_ids, frames, td, ttfa_opt) = self.engine.advance_speaking_chunk(
+                    &mut self.cache,
+                    h_ref,
+                    &mut self.dec_state,
+                    &mut self.rng,
+                    max_frames_left,
+                    audio_temperature,
+                    measure_ttfa_t0,
+                )?;
+                let txt = self.engine.decode_text_ids(&txt_ids)?;
+                let fr_cnt = frames.len();
+                self.dec_state.il_turn_frames += fr_cnt;
+                let hit_max_frames =
+                    self.dec_state.il_turn_frames >= max_asst_audio_frames_per_turn;
+                Ok(SpeakStepResult {
+                    text: txt,
+                    pcm_24k: None,
+                    audio_frames: frames,
+                    audio_frame_count: fr_cnt,
+                    turn_audio_frames: self.dec_state.il_turn_frames,
+                    turn_done: td,
+                    hit_max_frames,
+                    close_with_reopen: td,
+                    ttfa: ttfa_opt,
+                })
+            }
+        }
+    }
+
+    fn close_speaking_turn(&mut self, close_with_reopen: bool) -> Result<()> {
+        let reopen = if close_with_reopen {
+            &self.engine.reopen_after_im_end_emb
+        } else {
+            &self.engine.close_and_reopen_user_emb
+        };
+        let _ = self
+            .engine
+            .prefill_embeddings_chunked(reopen, &mut self.cache)?;
+        self.h_asst_last = None;
+        Ok(())
+    }
+
+    fn abort_speaking_turn_for_barge_in(&mut self, speak_mode: SpeakMode) -> Result<usize> {
+        self.h_asst_last = None;
+        if speak_mode == SpeakMode::ClauseAudio {
+            let dropped = self.clause_state.flush_barge_in();
+            let close_emb = if self.clause_state.hit_im_end {
+                &self.engine.reopen_after_im_end_emb
+            } else {
+                &self.engine.close_and_reopen_user_emb
+            };
+            let _ = self
+                .engine
+                .prefill_embeddings_chunked(close_emb, &mut self.cache)?;
+            Ok(dropped)
+        } else {
+            if !self.dec_state.il_text_done {
+                let _ = self
+                    .engine
+                    .prefill_embeddings_chunked(&self.engine.text_end_emb, &mut self.cache)?;
+            }
+            let _ = self.engine.prefill_embeddings_chunked(
+                &self.engine.close_and_reopen_user_emb,
+                &mut self.cache,
+            )?;
+            Ok(0)
+        }
+    }
+
+    fn backchannel_clip_count(&self) -> usize {
+        self.engine.bc_clips.len()
+    }
+
+    fn backchannel_clip(&self, idx: usize, _speak_mode: SpeakMode) -> BackchannelClipRef<'_> {
+        let (text, frames) = &self.engine.bc_clips[idx];
+        let pcm_chunks = self
+            .engine
+            .bc_clips_pcm
+            .get(idx)
+            .map(|(_, chunks)| chunks.as_slice())
+            .unwrap_or(&[]);
+        BackchannelClipRef {
+            text,
+            pcm_chunks,
+            frames,
+        }
     }
 }
 

@@ -2,15 +2,18 @@ use std::path::PathBuf;
 
 use burn::tensor::Device;
 use lfm3_duplex::{
-    AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_IN_TOKENS_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
-    AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, AudioOutput, BackgroundAction, CHUNK_MS,
-    CODEBOOKS_PER_FRAME, ChunkDecisionKind, ChunkPrediction, ChunkRequest, CompactionConfig,
-    CompactionTriggerReason, DEFAULT_CODEBOOK_SIZE, DelegationHub, DelegationRequest, DemoScenario,
+    AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_IN_TOKENS_PER_CHUNK,
+    AUDIO_OUT_FRAMES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, AudioOutput,
+    BackgroundAction, CHUNK_MS, CODEBOOKS_PER_FRAME, ChunkDecisionKind, ChunkPrediction,
+    ChunkRequest, ClauseAudioConfig, CompactionConfig, CompactionTriggerReason,
+    DEFAULT_CODEBOOK_SIZE, DelegationHub, DelegationRequest, DemoScenario, DirectProbGateScorer,
     DuplexAudioFrontend, DuplexChunk, DuplexContract, DuplexLayout, DuplexSession, DuplexTokenIds,
     EpisodePrediction, ExternalPayload, FORMAT_NAME, FORMAT_VERSION, FrontModelPolicy,
-    FrontModelSpec, FrontModelStepInput, FrontModelStepper, IncomingChunkInput, InputSlot,
-    MockSpeechSynthesizer, OpenAiChatRequest, OpenAiChatResponse, OpenAiStreamChunk, OutputSlot,
-    PayloadSource, PayloadStatus, ProgressiveCompaction, ResetRequest, Result, SpeechFrame,
+    FrontModelSpec, FrontModelStepInput, FrontModelStepper, InMemoryBackchannelClip,
+    InMemoryP1aFrontModel, IncomingChunkInput, InputSlot, MockSpeechSynthesizer, OpenAiChatRequest,
+    OpenAiChatResponse, OpenAiStreamChunk, OutputSlot, P1aCoreMode, P1aCoreStepper,
+    P1aGateConfigV2, PayloadSource, PayloadStatus, ProgressiveCompaction, ResetRequest, Result,
+    ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance, SpeakMode, SpeechFrame,
     SpeechSynthesizer, base64_decode, base64_encode, parse_background_actions, pcm_f32_to_i16_b64,
     pcm_i16_b64_to_f32, percentile, read_http_request, run_demo_scenario,
     summarize_eval_predictions, validate_audio_in_pcm, validate_audio_out_pcm,
@@ -1049,4 +1052,139 @@ fn demo_http_request_parser_and_json_dtos() {
     let raw_huge = b"POST /api/chunk HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n";
     let mut huge_reader = std::io::Cursor::new(&raw_huge[..]);
     assert!(read_http_request(&mut huge_reader).is_err());
+}
+
+#[test]
+fn p1a_stepper_public_seam_drives_multichunk_bc_and_ring_wraparound_barge_replay() {
+    let sil = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+    let voiced: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+        .map(|i| {
+            let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+            0.22 * (0.65 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
+                + 0.35 * (2.0 * std::f32::consts::PI * 520.0 * t).sin())
+        })
+        .collect();
+
+    // Configure 2-chunk backchannel clip + 4 speaking chunks before barge-in so the 3-chunk
+    // ring buffer wraps around and replays the exact last 2 chunks (`barge_replay_chunks = 2`).
+    let cfg = P1aGateConfigV2 {
+        bc_min_turn_chunks: 4,
+        bc_cooldown_chunks: 2,
+        post_bc_hold_chunks: 1,
+        post_bc_min_silence_chunks: 4,
+        speak_confirm_chunks: 1,
+        speak_min_speech_chunks: 2,
+        barge_min_speaking_chunks: 3,
+        barge_confirm_chunks: 1,
+        barge_min_snr_db: 4.0,
+        tau_barge: 0.65,
+        barge_replay_chunks: 2,
+        ..P1aGateConfigV2::default()
+    };
+
+    let signals = vec![
+        ScriptedChunkSignal::default(), // 0: sil
+        ScriptedChunkSignal::default(), // 1: sil
+        ScriptedChunkSignal::default(), // 2: speech
+        ScriptedChunkSignal::default(), // 3: speech
+        ScriptedChunkSignal::default(), // 4: speech
+        ScriptedChunkSignal {
+            p_bc: 0.85,
+            p_spk: 0.0,
+            p_barge: 0.0,
+        }, // 5: 2-chunk BC ("对") chunk 0
+        ScriptedChunkSignal::default(), // 6: 2-chunk BC continuation chunk 1 (SpeechCont)
+        ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.90,
+            p_barge: 0.0,
+        }, // 7: SPEAK_ONSET (speaking_elapsed -> 1)
+        ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.1,
+        }, // 8: ring=[8]
+        ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.1,
+        }, // 9: ring=[8, 9]
+        ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.1,
+        }, // 10: ring=[8, 9, 10]
+        ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.95,
+        }, // 11: ring wraps to [9, 10, 11], replays last 2 = [10, 11]!
+    ];
+
+    let utt = ScriptedUtterance::from_steps([
+        ScriptedSpeakStep::chunk("第一句", 2, false),
+        ScriptedSpeakStep::chunk("第二句", 2, false),
+        ScriptedSpeakStep::chunk("第三句", 2, false),
+        ScriptedSpeakStep::chunk("第四句", 2, false),
+        ScriptedSpeakStep::chunk("第五句", 2, true),
+    ]);
+
+    let mut front = InMemoryP1aFrontModel::new(signals, [utt]);
+    front.set_backchannel_clips(vec![InMemoryBackchannelClip {
+        text: "对".to_string(),
+        pcm_chunks: vec![
+            vec![0.15_f32; AUDIO_OUT_SAMPLES_PER_CHUNK],
+            vec![0.10_f32; AUDIO_OUT_SAMPLES_PER_CHUNK],
+        ],
+        frames: vec![vec![22u32; CODEBOOKS_PER_FRAME]; AUDIO_OUT_FRAMES_PER_CHUNK * 2],
+    }]);
+
+    let mut stepper = P1aCoreStepper::new(
+        front,
+        DirectProbGateScorer::new(cfg),
+        SpeakMode::Interleaved,
+        ClauseAudioConfig::default(),
+        20_261_225,
+        0.4,
+    )
+    .expect("create stepper");
+
+    for c in 0..5u64 {
+        stepper
+            .step_chunk(c, if c < 2 { &sil } else { &voiced }, false)
+            .unwrap();
+    }
+
+    // Chunk 5: triggers 2-chunk backchannel; chunk 6 drains remaining backchannel frames.
+    let bc0 = stepper.step_chunk(5, &sil, false).unwrap();
+    assert_eq!(bc0.decision_kind, ChunkDecisionKind::SpeechText);
+    assert_eq!(bc0.spoken_text, "对");
+    assert_eq!(bc0.audio_frames.len(), 2);
+
+    let bc1 = stepper.step_chunk(6, &sil, false).unwrap();
+    assert_eq!(bc1.decision_kind, ChunkDecisionKind::SpeechCont);
+    assert_eq!(bc1.audio_frames.len(), 2);
+    assert_eq!(bc1.mode_after, P1aCoreMode::Listening);
+
+    // Chunk 7: SPEAK_ONSET after BC finishes draining.
+    let onset = stepper.step_chunk(7, &sil, false).unwrap();
+    assert_eq!(onset.mode_after, P1aCoreMode::Speaking);
+
+    // Chunks 8..10: ring buffer fills to cap 3.
+    for c in 8..11u64 {
+        let out = stepper.step_chunk(c, &voiced, false).unwrap();
+        assert_eq!(out.mode_after, P1aCoreMode::Speaking);
+    }
+    assert_eq!(stepper.pending_barge_ring_len(), 3);
+
+    // Chunk 11: ring buffer wraps ([9, 10, 11]) and barge-in replays exact last 2 chunks [10, 11].
+    let barge = stepper.step_chunk(11, &voiced, true).unwrap();
+    assert!(barge.flush_playback);
+    assert_eq!(barge.mode_after, P1aCoreMode::Listening);
+    assert_eq!(barge.events[0]["event"], "YIELD_BARGE_IN");
+    assert_eq!(barge.events[0]["replayed_chunks"], 2);
+    assert_eq!(
+        stepper.front().listening_seqs_fed,
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 10, 11]
+    );
 }

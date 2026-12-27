@@ -16,6 +16,7 @@ pub mod live_session;
 pub mod p1a_engine;
 pub mod p1a_gate;
 pub mod p1a_server;
+pub mod p1a_stepper;
 pub mod protocol;
 pub mod runtime;
 pub mod session;
@@ -64,9 +65,10 @@ pub use live_mic::{
 };
 pub use p1a_engine::{
     LIVE_PURE_IDLE_MAX_RMS_DB, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
-    LiveUserTranscript, METAL_MAX_PREFILL_TOKENS, P1A_QA_SYSTEM_PROMPT, P1A_TTS_BC_SYSTEM_PROMPT,
-    P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, P1aLiveState, P1aTemplateIds, P1aTurnTtfa,
-    is_live_pure_idle, metal_prefill_chunk_ranges, should_skip_clause_tts, summarize_p1a_outputs,
+    LiveUserTranscript, METAL_MAX_PREFILL_TOKENS, OmniP1aFrontModel, P1A_QA_SYSTEM_PROMPT,
+    P1A_TTS_BC_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, P1aLiveState,
+    P1aTemplateIds, P1aTurnTtfa, is_live_pure_idle, metal_prefill_chunk_ranges,
+    should_skip_clause_tts, summarize_p1a_outputs,
 };
 pub use p1a_gate::{
     ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, BargeInGateV2, CausalAcousticStateV2,
@@ -76,6 +78,12 @@ pub use p1a_gate::{
 pub use p1a_server::{
     P1aServerConfig, WsMessage, read_ws_message, serve_p1a, sha1_digest, write_ws_binary,
     write_ws_close, write_ws_pong, write_ws_text, ws_accept_key,
+};
+pub use p1a_stepper::{
+    BARGE_RING_CAPACITY, BackchannelClipRef, BargeInFilterDecision, DirectProbGateScorer,
+    InMemoryAudioEmbed, InMemoryBackchannelClip, InMemoryP1aFrontModel, ListeningPreAction,
+    OfflineP1aHooks, P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer, P1aStepHooks,
+    P1aStepOutput, ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance, SpeakStepResult,
 };
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_IN_TOKENS_PER_CHUNK,
