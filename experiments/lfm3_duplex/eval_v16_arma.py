@@ -37,9 +37,8 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -62,7 +61,7 @@ from eval_v13a_midpoint import (
 )
 from eval_zh_duplex import zh_cer
 import local_hooks as LH
-import run_diag as RD
+import duplex_eval_scoring as DES
 from train_zh_duplex import DuplexT1LoRAModel, _import_loop_lfm3, _resolve_device, _resolve_dtype
 
 DEFAULT_V14C_CKPT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14c_nothink_closeout" / "ckpt_v14c" / "best"
@@ -731,7 +730,7 @@ def main() -> None:
     dev = _resolve_device(args.device)
     dtype = _resolve_dtype("bf16", dev)
 
-    ood_samples, human_samples, _ = RD.build_samples()
+    ood_samples, human_samples, _ = DES.build_samples()
     all_samples = ood_samples + human_samples
     ood_ids = [s["sample_id"] for s in ood_samples]
     human_ids = [s["sample_id"] for s in human_samples]

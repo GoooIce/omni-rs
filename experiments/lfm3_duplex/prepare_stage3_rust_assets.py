@@ -36,10 +36,7 @@ import torch.nn.functional as F
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-OOD_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
-V8_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v8_minimax_cured_eval"
-V9_BENCH_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "v9_minimax_fresh_benchmark"
-for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR), str(OOD_EVAL_DIR), str(V8_EVAL_DIR), str(V9_BENCH_DIR)):
+for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 

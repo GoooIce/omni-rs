@@ -36,8 +36,7 @@ EXP_DIR = Path(__file__).resolve().parent
 RSI_DIR = EXP_DIR / "rsi"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
 OOD_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
-for p in (str(EXP_DIR), str(RSI_DIR), str(DUPLEX_STUDIO_DIR), str(OOD_EVAL_DIR), str(DIAG_DIR)):
+for p in (str(EXP_DIR), str(RSI_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -71,8 +70,7 @@ from promotion_gate import (
     evaluate_pareto_promotion,
     evaluate_rotating_canary_rust,
 )
-import run_diag as RD
-import run_eval_e01_e10 as OOD_RUNNER
+import duplex_eval_scoring as DES
 from rsi_ledger import READONLY_STAGE3_DIR, RELEASE_BINARY, assert_zero_leakage as rsi_assert_zero_leakage
 from train_p1a_gates import eval_barge_gate_offline, extract_split_features, load_jsonl
 from train_p1a_gates_v2 import (
@@ -1211,7 +1209,7 @@ def main() -> None:
         u_wav = ds_base / ep["audio_in_wav"]
         a_wav = Path(pred_map[eid]["decoded_audio_wav"])
         out_m = args.preview_dir / fn
-        OOD_RUNNER.render_eval_preview_m4a(u_wav, a_wav, out_m)
+        DES.render_eval_preview_m4a(u_wav, a_wav, out_m)
         pr = ffprobe_m4a(out_m)
         assert pr["ok"], f"ffprobe failed on {fn}"
         pr.update({"file": fn, "source": f"{label} ({eid})", "episode_id": eid, "user_voice": uv})
@@ -1226,7 +1224,7 @@ def main() -> None:
     _render_pair("07_cs_terminal_qa_python_uv_v19_duplex.m4a", cs6_ds_dir, cs6_eps, cs6_preds, "v19_cs_03_multi_constraint_python_uv", "V19-Chengshu Python+uv 终端多约束问答")
 
     pcm_pack = torch.load(root / "v19_preview_pcms.pt", map_location="cpu", weights_only=True)
-    _, human_samples, _ = RD.build_samples()
+    _, human_samples, _ = DES.build_samples()
     h01_wav = next(s["wav_16k"] for s in human_samples if s["sample_id"] == "H01_MH_marriage")
     m8 = args.preview_dir / "08_h01_real_human_qa_v19.m4a"
     render_stereo_m4a_48k(h01_wav, pcm_pack["voice_qa_H01_MH_marriage"].tolist(), m8)

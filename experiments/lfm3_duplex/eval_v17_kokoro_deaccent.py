@@ -46,9 +46,8 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -59,7 +58,7 @@ from eval_stage1b_interleaved import FIXED_TTS_OOD_SENTENCES, MODEL_DIR, _extrac
 from eval_v13a_midpoint import run_nothink_text_qa
 from eval_zh_duplex import normalize_zh_for_cer, zh_cer
 import local_hooks as LH
-import run_diag as RD
+import duplex_eval_scoring as DES
 from train_zh_duplex import DuplexT1LoRAModel, _import_loop_lfm3, _resolve_device, _resolve_dtype
 
 DEFAULT_OUT_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v17_kokoro_deaccent"
@@ -405,7 +404,7 @@ def main() -> None:
     )
 
     # 3. Collect generated audio for Stock, Arm K1, Arm K2 (15 sentences x 3 seeds = 45 clips/arm) + 7/7 Text QA
-    ood_samples, _, _ = RD.build_samples()
+    ood_samples, _, _ = DES.build_samples()
     raw_clips: Dict[str, List[Dict[str, Any]]] = {"K0": [], "Stock": [], "Arm_K1": [], "Arm_K2": []}
     text_qa_results: Dict[str, Any] = {}
 

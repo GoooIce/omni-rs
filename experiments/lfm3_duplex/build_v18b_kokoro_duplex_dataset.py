@@ -916,9 +916,8 @@ def stage_select_and_synth(args: argparse.Namespace) -> None:
 
 
 def stage_asr_and_encode(args: argparse.Namespace) -> None:
-    DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
     DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-    for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+    for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
         if p not in sys.path:
             sys.path.insert(0, p)
 
@@ -1431,9 +1430,8 @@ def stage_topup_synth(args: argparse.Namespace) -> None:
 
 def stage_topup_encode(args: argparse.Namespace) -> None:
     """Screen top-up WAVs with frozen Stock ASR <= 0.06, encode via frozen LiquidCodec, and merge into V18b dataset."""
-    DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
     DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-    for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+    for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
         if p not in sys.path:
             sys.path.insert(0, p)
 

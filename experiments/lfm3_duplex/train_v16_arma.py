@@ -35,9 +35,8 @@ import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -60,7 +59,7 @@ from eval_stage1b_interleaved import FIXED_TTS_OOD_SENTENCES, MODEL_DIR, _extrac
 from eval_v13a_midpoint import extract_pre_projector_stream_768, run_nothink_audio_text_gen
 from eval_zh_duplex import zh_cer
 import local_hooks as LH
-import run_diag as RD
+import duplex_eval_scoring as DES
 from train_stage1b_interleaved import _sha256_file
 from train_stage1b_v12_jepa import NoThinkPromptBuilder
 from train_v13a_listener import verify_audio_projector_stock_schema
@@ -905,7 +904,7 @@ def main() -> None:
         full_omni, processor, lora_wrapper, stock_ap_ref, v13_ap_ref, codec, dev, dtype, seed=42
     )
     # E09 streaming ASR check
-    ood_samples, _, _ = RD.build_samples()
+    ood_samples, _, _ = DES.build_samples()
     e09_s = next(s for s in ood_samples if s["sample_id"] == "test_E09_open_qa")
     e09_enc768 = extract_pre_projector_stream_768(full_omni, processor, e09_s["wav_16k"], dev, dtype)
     e09_asr_0 = run_nothink_audio_text_gen(

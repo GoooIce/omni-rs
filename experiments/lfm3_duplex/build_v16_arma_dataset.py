@@ -33,9 +33,8 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -45,7 +44,7 @@ from build_v13_devnas_dataset import BANNED_SUBSTRINGS, load_ood_exact_norm_text
 from eval_stage1b_interleaved import FIXED_TTS_OOD_SENTENCES, MODEL_DIR
 from eval_zh_duplex import normalize_zh_for_cer, zh_cer
 import local_hooks as LH
-import run_diag as RD
+import duplex_eval_scoring as DES
 from train_zh_duplex import _import_loop_lfm3, _resolve_device, _resolve_dtype
 
 DEFAULT_V14_DATASET = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage1b_v14_route_a" / "dataset"
@@ -95,7 +94,7 @@ def build_leakage_guard() -> Tuple[Set[str], List[str], List[str]]:
         bench_texts.append(sent)
         exact_norms.add(_normalize_text(sent))
 
-    for spec in RD.HUMAN_SLICE_SPECS:
+    for spec in DES.HUMAN_SLICE_SPECS:
         t = str(spec["ref_text"])
         bench_texts.append(t)
         exact_norms.add(_normalize_text(t))

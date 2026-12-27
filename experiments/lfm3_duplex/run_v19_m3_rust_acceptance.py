@@ -27,8 +27,7 @@ EXP_DIR = Path(__file__).resolve().parent
 RSI_DIR = EXP_DIR / "rsi"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
 OOD_EVAL_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
-for p in (str(EXP_DIR), str(RSI_DIR), str(DUPLEX_STUDIO_DIR), str(OOD_EVAL_DIR), str(DIAG_DIR)):
+for p in (str(EXP_DIR), str(RSI_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -51,7 +50,7 @@ from promotion_gate import (
     evaluate_pareto_promotion,
     evaluate_rotating_canary_rust,
 )
-import run_diag as RD
+import duplex_eval_scoring as DES
 from rsi_ledger import RELEASE_BINARY
 from train_zh_duplex import _import_loop_lfm3, _resolve_dtype
 
@@ -415,7 +414,7 @@ def render_time_aligned_duplex_m4a_48k(user_16k: np.ndarray, asst_24k: np.ndarra
 
 def render_h01_m3_m4a(model_dir: Path, gates_path: Path, out_m4a: Path) -> Dict[str, Any]:
     """Run real human H01 recording through native Rust/Metal M3 `eval-p1a` and render time-aligned stereo 48 kHz .m4a."""
-    _, human_samples, _ = RD.build_samples()
+    _, human_samples, _ = DES.build_samples()
     h01 = human_samples[0]
     tmp_dir = V19_ROOT / "rust_eval_h01_m3"
     tmp_dir.mkdir(parents=True, exist_ok=True)

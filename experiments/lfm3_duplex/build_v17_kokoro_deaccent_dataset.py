@@ -166,12 +166,15 @@ def build_standalone_guard() -> Tuple[Set[str], List[str]]:
         for ct in cm.get("canary_norm_texts", []):
             bench_texts.append(str(ct))
 
-    # Load run_diag HUMAN_SLICE_SPECS & 7/7 text QA prompts by scanning run_diag.py literals
-    diag_py = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag" / "run_diag.py"
-    if diag_py.is_file():
-        txt_src = diag_py.read_text(encoding="utf-8")
-        for m in re.findall(r'"([\u4e00-\u9fff][^"\n]{5,120})"', txt_src):
-            bench_texts.append(m)
+    # Load tracked HUMAN_SLICE_SPECS from duplex_eval_scoring (no gitignored artifacts/*.py scanning)
+    if str(EXP_DIR) not in sys.path:
+        sys.path.insert(0, str(EXP_DIR))
+    from duplex_eval_scoring import HUMAN_SLICE_SPECS
+
+    for spec in HUMAN_SLICE_SPECS:
+        ref_txt = str(spec.get("ref_text", "")).strip()
+        if ref_txt:
+            bench_texts.append(ref_txt)
 
     exact_norms: Set[str] = set()
     bench_norms: List[str] = []
@@ -450,9 +453,8 @@ def _batch_transcribe_16k(
 def stage_asr_and_encode(args: argparse.Namespace) -> None:
     import torch
 
-    DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
     DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-    for p in (str(EXP_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+    for p in (str(EXP_DIR), str(DUPLEX_STUDIO_DIR)):
         if p not in sys.path:
             sys.path.insert(0, p)
 

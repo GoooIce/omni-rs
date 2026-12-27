@@ -210,6 +210,128 @@ class RepositoryGateTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("missing required keys", res.stderr)
 
+    def test_artifacts_import_gate_allows_pure_data_and_archive_while_blocking_code_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "experiments/lfm3_duplex/archive").mkdir(parents=True)
+            (root / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\n' + PROFILE_TEXT)
+            (root / "scripts/checks.json").write_text(json.dumps({
+                "manifests": [{"path": "Cargo.toml", "target": "target"}],
+                "profiles": POLICIES,
+                "forbidden_runtime_packages": [],
+            }))
+
+            def run():
+                return subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("check_repo.py")), "--root", str(root)],
+                    capture_output=True, text=True,
+                )
+
+            # Positive 1: Pure data paths under artifacts/ + tracked sys.path injection pass cleanly
+            ok_py = root / "experiments/lfm3_duplex/clean_eval.py"
+            ok_py.write_text(
+                "from pathlib import Path\n"
+                "import sys\n"
+                "REPO_ROOT = Path(__file__).resolve().parents[2]\n"
+                "EXP_DIR = Path(__file__).resolve().parent\n"
+                'OOD_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_batch1_eval_e01_e10"\n'
+                'CHAMP = REPO_ROOT / "artifacts" / "lfm3_duplex" / "rsi_engine" / "champion.json"\n'
+                "for p in (str(EXP_DIR),):\n"
+                "    if p not in sys.path:\n"
+                "        sys.path.insert(0, p)\n"
+                "for p in (OOD_DIR / 'test.jsonl', CHAMP):\n"
+                "    _ = str(p)\n"
+            )
+            # Positive 2: Archived scripts under experiments/lfm3_duplex/archive/ are excluded
+            arch_py = root / "experiments/lfm3_duplex/archive/legacy_archived.py"
+            arch_py.write_text(
+                "import sys\n"
+                'sys.path.insert(0, "artifacts/lfm3_duplex/zh_qa_attribution_diag")\n'
+            )
+            # Positive 3: Docstring mentioning artifacts venv + script path is allowed
+            doc_py = root / "experiments/lfm3_duplex/doc_example.py"
+            doc_py.write_text(
+                '"""Example: artifacts/looplfm3/.venv/bin/python experiments/lfm3_duplex/clean_eval.py"""\n'
+                'NOTE = "Noisy audio with distracting artifacts or crosstalk"\n'
+            )
+            res_ok = run()
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+
+            # Negative cases: every pattern MUST fail with exact file and line number
+            bad_py = root / "experiments/lfm3_duplex/bad_loader.py"
+            negative_cases = [
+                (
+                    "direct_sys_path_insert",
+                    "import sys\n"
+                    'sys.path.insert(0, "artifacts/lfm3_duplex/zh_qa_attribution_diag")\n',
+                    2,
+                    "sys.path.insert()",
+                ),
+                (
+                    "loop_var_sys_path_insert",
+                    "from pathlib import Path\n"
+                    "import sys\n"
+                    "ROOT = Path('.')\n"
+                    'DIAG_DIR = ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"\n'
+                    "for p in (str(ROOT), str(DIAG_DIR)):\n"
+                    "    sys.path.insert(0, p)\n",
+                    6,
+                    "sys.path.insert()",
+                ),
+                (
+                    "sys_path_append_and_augassign",
+                    "import sys\n"
+                    'sys.path += ["artifacts/legacy"]\n',
+                    2,
+                    "sys.path augmentation",
+                ),
+                (
+                    "direct_import_artifacts",
+                    "import artifacts.lfm3_duplex.run_diag as RD\n",
+                    1,
+                    "direct import from gitignored artifacts/",
+                ),
+                (
+                    "from_import_artifacts",
+                    "from artifacts.lfm3_duplex import run_diag\n",
+                    1,
+                    "direct from-import from gitignored artifacts/",
+                ),
+                (
+                    "importlib_spec_from_file_location",
+                    "import importlib.util\n"
+                    "from pathlib import Path\n"
+                    'P = Path("artifacts/lfm3_duplex/zh_qa_attribution_diag/run_diag.py")\n'
+                    'spec = importlib.util.spec_from_file_location("run_diag", P)\n',
+                    4,
+                    "spec_from_file_location()",
+                ),
+                (
+                    "exec_code_from_artifacts_py",
+                    "from pathlib import Path\n"
+                    'src = (Path("artifacts") / "lfm3_duplex" / "run_diag.py").read_text()\n'
+                    "exec(src)\n",
+                    3,
+                    "exec() executing code from gitignored artifacts/",
+                ),
+                (
+                    "importlib_import_module_artifacts",
+                    "import importlib\n"
+                    'importlib.import_module("artifacts.lfm3_duplex.run_diag")\n',
+                    2,
+                    "import_module() targeting gitignored artifacts/",
+                ),
+            ]
+            for name, code, expected_line, expected_msg in negative_cases:
+                with self.subTest(case=name):
+                    bad_py.write_text(code, encoding="utf-8")
+                    res = run()
+                    self.assertNotEqual(res.returncode, 0, msg=f"{name} unexpectedly passed")
+                    self.assertIn(f"experiments/lfm3_duplex/bad_loader.py:{expected_line}:", res.stderr)
+                    self.assertIn(expected_msg, res.stderr)
+            bad_py.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

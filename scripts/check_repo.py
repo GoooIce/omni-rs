@@ -72,6 +72,41 @@ ALLOWED_BINARY_FIXTURES = {
     "docs/showcases/audio/abc_hold_05.m4a",
     "docs/showcases/audio/abc_hold_06.m4a",
 }
+ALLOWED_UPSTREAM_ORACLE_ARTIFACTS_IMPORTS = {
+    "scripts/generate_postprocess_reference.py",
+    "scripts/reference_breeze.py",
+    "scripts/validate_music_reference.py",
+}
+ARTIFACTS_PATH_RE = re.compile(r"(?:^|[/\\])artifacts(?:[/\\]|$)")
+ARTIFACTS_PY_PATH_RE = re.compile(r"(?:^|[/\\])artifacts[/\\][^\s'\"]*\.py$")
+_PATH_OR_SOURCE_CALL_NAMES = {
+    "str",
+    "Path",
+    "PurePath",
+    "PosixPath",
+    "WindowsPath",
+    "fspath",
+    "join",
+    "abspath",
+    "realpath",
+    "normpath",
+    "expanduser",
+    "resolve",
+    "joinpath",
+    "with_name",
+    "with_suffix",
+    "read_text",
+    "read_bytes",
+    "open",
+    "compile",
+    "parse",
+}
+_DYNAMIC_LOADER_CALL_NAMES = {
+    "spec_from_file_location",
+    "SourceFileLoader",
+    "load_source",
+    "run_path",
+}
 SKIP_WALK_DIRS = {
     ".git",
     ".cache",
@@ -281,6 +316,273 @@ def single_metal_device_seam_failures(root):
     return failures
 
 
+def _call_leaf_name(func):
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _is_sys_path_expr(node):
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "path"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+    )
+
+
+def _expr_refs_artifacts(node, tainted):
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return bool(ARTIFACTS_PATH_RE.search(node.value))
+    if isinstance(node, ast.Name):
+        return node.id in tainted
+    if isinstance(node, ast.BinOp):
+        return _expr_refs_artifacts(node.left, tainted) or _expr_refs_artifacts(node.right, tainted)
+    if isinstance(node, ast.JoinedStr):
+        joined = "".join(
+            v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+        )
+        if ARTIFACTS_PATH_RE.search(joined):
+            return True
+        return any(
+            isinstance(v, ast.FormattedValue) and _expr_refs_artifacts(v.value, tainted)
+            for v in node.values
+        )
+    if isinstance(node, ast.Attribute):
+        return _expr_refs_artifacts(node.value, tainted)
+    if isinstance(node, ast.Subscript):
+        return _expr_refs_artifacts(node.value, tainted)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return any(_expr_refs_artifacts(elt, tainted) for elt in node.elts)
+    if isinstance(node, ast.Call):
+        leaf = _call_leaf_name(node.func)
+        if leaf in _PATH_OR_SOURCE_CALL_NAMES:
+            if isinstance(node.func, ast.Attribute) and _expr_refs_artifacts(node.func.value, tainted):
+                return True
+            if any(_expr_refs_artifacts(arg, tainted) for arg in node.args):
+                return True
+            if any(_expr_refs_artifacts(kw.value, tainted) for kw in node.keywords):
+                return True
+    return False
+
+
+def _expr_is_artifacts_py_path(node, tainted):
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return bool(ARTIFACTS_PY_PATH_RE.search(node.value))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        if _expr_refs_artifacts(node.left, tainted):
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
+                if node.right.value.endswith(".py"):
+                    return True
+            if isinstance(node.right, ast.JoinedStr):
+                tail = "".join(
+                    v.value for v in node.right.values
+                    if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                )
+                if tail.endswith(".py"):
+                    return True
+    if isinstance(node, ast.Call):
+        leaf = _call_leaf_name(node.func)
+        if leaf in {"Path", "PurePath", "PosixPath", "WindowsPath", "join", "joinpath"}:
+            refs_art = (
+                (isinstance(node.func, ast.Attribute) and _expr_refs_artifacts(node.func.value, tainted))
+                or any(_expr_refs_artifacts(arg, tainted) for arg in node.args)
+            )
+            if refs_art and node.args:
+                last = node.args[-1]
+                if isinstance(last, ast.Constant) and isinstance(last.value, str) and last.value.endswith(".py"):
+                    return True
+    return False
+
+
+def _target_names(target):
+    names = []
+    if isinstance(target, ast.Name):
+        names.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.extend(_target_names(elt))
+    return names
+
+
+def artifacts_import_failures(root, files=None):
+    """Reject sys.path injection or Python script loading from gitignored `artifacts/` (ADR-0006)."""
+    failures = []
+    for rel in files if files is not None else tracked_files(root):
+        path = root / rel
+        if path.suffix.lower() != ".py" or not path.is_file():
+            continue
+        rel_parts = Path(rel).parts
+        if "archive" in rel_parts or rel in ALLOWED_UPSTREAM_ORACLE_ARTIFACTS_IMPORTS:
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"), filename=rel)
+        except SyntaxError:
+            continue
+
+        seen_lines = set()
+
+        def record(lineno, reason):
+            key = (lineno, reason)
+            if key not in seen_lines:
+                seen_lines.add(key)
+                failures.append(
+                    f"{rel}:{lineno}: {reason}; move shared Python code into a tracked module "
+                    "and pass artifacts/ paths strictly as read-only data (ADR-0006)"
+                )
+
+        def visit_stmts(stmts, inherited_tainted):
+            tainted = set(inherited_tainted)
+            for stmt in stmts:
+                # 1. Direct `import artifacts...` / `from artifacts... import ...`
+                if isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        if alias.name == "artifacts" or alias.name.startswith("artifacts."):
+                            record(stmt.lineno, f"direct import from gitignored artifacts/ ({alias.name!r})")
+                elif isinstance(stmt, ast.ImportFrom):
+                    mod = stmt.module or ""
+                    if mod == "artifacts" or mod.startswith("artifacts."):
+                        record(stmt.lineno, f"direct from-import from gitignored artifacts/ ({mod!r})")
+
+                # 2. Check all expressions inside this statement (excluding nested bodies handled below)
+                check_nodes = []
+                if isinstance(stmt, ast.Assign):
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Subscript) and _is_sys_path_expr(tgt.value):
+                            if _expr_refs_artifacts(stmt.value, tainted):
+                                record(stmt.lineno, "sys.path assignment referencing gitignored artifacts/")
+                    check_nodes.append(stmt.value)
+                    if _expr_refs_artifacts(stmt.value, tainted):
+                        for tgt in stmt.targets:
+                            tainted.update(_target_names(tgt))
+                    else:
+                        for tgt in stmt.targets:
+                            for name in _target_names(tgt):
+                                tainted.discard(name)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if stmt.value is not None:
+                        check_nodes.append(stmt.value)
+                        if _expr_refs_artifacts(stmt.value, tainted):
+                            tainted.update(_target_names(stmt.target))
+                        else:
+                            for name in _target_names(stmt.target):
+                                tainted.discard(name)
+                elif isinstance(stmt, ast.AugAssign):
+                    if _is_sys_path_expr(stmt.target) and _expr_refs_artifacts(stmt.value, tainted):
+                        record(stmt.lineno, "sys.path augmentation referencing gitignored artifacts/")
+                    check_nodes.append(stmt.value)
+                    if _expr_refs_artifacts(stmt.value, tainted):
+                        tainted.update(_target_names(stmt.target))
+                elif isinstance(stmt, ast.Expr):
+                    # Skip module/class/function docstrings (bare string literal expression)
+                    if not (isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
+                        check_nodes.append(stmt.value)
+                elif isinstance(stmt, ast.Return) and stmt.value is not None:
+                    check_nodes.append(stmt.value)
+                elif isinstance(stmt, ast.If):
+                    check_nodes.append(stmt.test)
+                elif isinstance(stmt, ast.While):
+                    check_nodes.append(stmt.test)
+                elif isinstance(stmt, ast.For):
+                    check_nodes.append(stmt.iter)
+                elif isinstance(stmt, ast.With):
+                    for item in stmt.items:
+                        check_nodes.append(item.context_expr)
+
+                for root_expr in check_nodes:
+                    for node in ast.walk(root_expr):
+                        if isinstance(node, ast.Call):
+                            leaf = _call_leaf_name(node.func)
+                            # sys.path.insert / append / extend
+                            if isinstance(node.func, ast.Attribute) and _is_sys_path_expr(node.func.value):
+                                if leaf in {"insert", "append", "extend"} and any(
+                                    _expr_refs_artifacts(arg, tainted) for arg in node.args
+                                ):
+                                    record(
+                                        node.lineno,
+                                        f"sys.path.{leaf}() injection referencing gitignored artifacts/",
+                                    )
+                            # site.addsitedir(...)
+                            elif leaf == "addsitedir" and any(
+                                _expr_refs_artifacts(arg, tainted) for arg in node.args
+                            ):
+                                record(node.lineno, "site.addsitedir() referencing gitignored artifacts/")
+                            # importlib.import_module(...)
+                            elif leaf == "import_module" and node.args:
+                                arg0 = node.args[0]
+                                is_art_mod = (
+                                    isinstance(arg0, ast.Constant)
+                                    and isinstance(arg0.value, str)
+                                    and (arg0.value == "artifacts" or arg0.value.startswith("artifacts."))
+                                )
+                                if is_art_mod or _expr_refs_artifacts(arg0, tainted):
+                                    record(node.lineno, "import_module() targeting gitignored artifacts/")
+                            # spec_from_file_location / SourceFileLoader / load_source / run_path
+                            elif leaf in _DYNAMIC_LOADER_CALL_NAMES and (
+                                any(_expr_refs_artifacts(arg, tainted) for arg in node.args)
+                                or any(_expr_refs_artifacts(kw.value, tainted) for kw in node.keywords)
+                            ):
+                                record(
+                                    node.lineno,
+                                    f"dynamic script loader {leaf}() targeting gitignored artifacts/",
+                                )
+                            # exec(...) / compile(...) referencing artifacts
+                            elif leaf in {"exec", "compile"} and (
+                                any(_expr_refs_artifacts(arg, tainted) for arg in node.args)
+                                or any(_expr_refs_artifacts(kw.value, tainted) for kw in node.keywords)
+                            ):
+                                record(
+                                    node.lineno,
+                                    f"{leaf}() executing code from gitignored artifacts/",
+                                )
+                        if _expr_is_artifacts_py_path(node, tainted):
+                            record(
+                                getattr(node, "lineno", stmt.lineno),
+                                "references a .py script inside gitignored artifacts/",
+                            )
+
+                # 3. Recurse into nested compound blocks with proper loop/scope isolation
+                if isinstance(stmt, ast.For):
+                    loop_tainted = set(tainted)
+                    if _expr_refs_artifacts(stmt.iter, tainted):
+                        loop_tainted.update(_target_names(stmt.target))
+                    else:
+                        for name in _target_names(stmt.target):
+                            loop_tainted.discard(name)
+                    visit_stmts(stmt.body, loop_tainted)
+                    visit_stmts(stmt.orelse, tainted)
+                elif isinstance(stmt, (ast.If, ast.While)):
+                    visit_stmts(stmt.body, tainted)
+                    visit_stmts(stmt.orelse, tainted)
+                elif isinstance(stmt, ast.With):
+                    with_tainted = set(tainted)
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            if _expr_refs_artifacts(item.context_expr, tainted):
+                                with_tainted.update(_target_names(item.optional_vars))
+                            else:
+                                for name in _target_names(item.optional_vars):
+                                    with_tainted.discard(name)
+                    visit_stmts(stmt.body, with_tainted)
+                elif isinstance(stmt, ast.Try):
+                    visit_stmts(stmt.body, tainted)
+                    for handler in stmt.handlers:
+                        visit_stmts(handler.body, tainted)
+                    visit_stmts(stmt.orelse, tainted)
+                    visit_stmts(stmt.finalbody, tainted)
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    visit_stmts(stmt.body, tainted)
+
+        visit_stmts(tree.body, set())
+    return failures
+
+
 def python_helper_failures(path, tree):
     relative = path.as_posix()
     if path.name.startswith("test_") or relative in {
@@ -309,6 +611,7 @@ def check(root):
                 + steering_doc_link_failures(root)
                 + single_metal_device_seam_failures(root)
                 + personal_path_failures(root, files)
+                + artifacts_import_failures(root, files)
                 + binary_and_size_failures(root, files)
                 + p1a_ui_js_failures(root)
                 + rsi_artifact_schema_failures(root))

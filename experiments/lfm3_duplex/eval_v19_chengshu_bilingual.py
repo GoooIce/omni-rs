@@ -36,9 +36,8 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
 RSI_DIR = EXP_DIR / "rsi"
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(RSI_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(RSI_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -69,7 +68,7 @@ from eval_v18_kokoro_duplex import apply_v18_checkpoint
 from eval_zh_duplex import zh_cer
 import local_hooks as LH
 from magpie_client import MagpieTtsClient
-import run_diag as RD
+import duplex_eval_scoring as DES
 from train_v19_chengshu_bilingual import evaluate_bilingual_input_stream_asr
 from train_zh_duplex import DuplexT1LoRAModel, _import_loop_lfm3, _resolve_dtype
 
@@ -180,7 +179,7 @@ def main() -> None:
     t0_paths = ensure_t0_chengshu_reference_wavs(s42_dir, all_tts_specs)
     t0_profiles = {iid: extract_acoustic_profile(read_wav_24k_f32(t0_paths[iid]), txt) for iid, txt, _ in all_tts_specs}
 
-    ood_samples, human_samples, _ = RD.build_samples()
+    ood_samples, human_samples, _ = DES.build_samples()
     all_samples = ood_samples + human_samples
     ood_ids = [s["sample_id"] for s in ood_samples]
     human_ids = [s["sample_id"] for s in human_samples]

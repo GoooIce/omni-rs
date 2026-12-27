@@ -52,9 +52,8 @@ import torch.nn.functional as F
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXP_DIR = Path(__file__).resolve().parent
 RSI_DIR = EXP_DIR / "rsi"
-DIAG_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "zh_qa_attribution_diag"
 DUPLEX_STUDIO_DIR = REPO_ROOT / "duplex-studio"
-for p in (str(EXP_DIR), str(RSI_DIR), str(DIAG_DIR), str(DUPLEX_STUDIO_DIR)):
+for p in (str(EXP_DIR), str(RSI_DIR), str(DUPLEX_STUDIO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -88,7 +87,7 @@ from eval_v17_kokoro_deaccent import cosine_sim, extract_acoustic_profile, read_
 from eval_zh_duplex import zh_cer
 import local_hooks as LH
 from magpie_client import MagpieTtsClient
-import run_diag as RD
+import duplex_eval_scoring as DES
 from train_stage1b_interleaved import _sha256_file
 from train_v13a_listener import verify_audio_projector_stock_schema
 from train_v13a_v2_distill import kl_distill_logits
@@ -1573,7 +1572,7 @@ def main() -> None:
             lw_chk.merge_into_base()
             lw_chk.eval()
 
-            ood_samples, _, _ = RD.build_samples()
+            ood_samples, _, _ = DES.build_samples()
             tqa_pass = 0
             tqa_details = {}
             for s in ood_samples:
