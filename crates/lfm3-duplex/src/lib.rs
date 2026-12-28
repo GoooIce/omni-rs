@@ -62,7 +62,10 @@ pub use p1a_server::{
     P1aSessionPort, P1aToolRuntimeHandle, WorkerP1aSessionPort, serve_p1a, serve_p1a_async,
     serve_p1a_async_with_tools, serve_p1a_listener,
 };
-pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
+pub use p1a_stepper::{
+    CompactedHistoryPayload, KvCompactionStats, KvRebuildMode, P1aCoreMode, P1aCoreStepper,
+    P1aFrontModel, P1aGateScorer,
+};
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
     AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,

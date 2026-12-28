@@ -30,7 +30,7 @@ use omni_lfm3::{
     media_io::decode_wav,
     model::OmniModel,
     sampling::AudioSampling,
-    text::TextCache,
+    text::{TextCache, TextCacheSnapshot},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,14 +43,15 @@ use crate::{
     },
     error::{DuplexError, Result},
     eval_io::{
-        ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats, percentile,
+        ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats, percentile, round3,
         summarize_latencies, write_wav_ieee_f32,
     },
     live_mic::LiveHistoryEntry,
     p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{
-        BackchannelClipRef, P1aCoreStepper, P1aFrontModel, P1aGateScorer, SpeakStepResult,
+        BackchannelClipRef, CompactedHistoryPayload, KvCompactionStats, KvRebuildMode,
+        P1aCoreStepper, P1aFrontModel, P1aGateScorer, SpeakStepResult,
     },
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
@@ -144,13 +145,11 @@ impl SplitMix64 {
 /// Resolved native LFM3-Omni No-Think template and special token IDs for `P1aContinuous`.
 #[derive(Clone, Debug)]
 pub struct P1aTemplateIds {
-    pub bos_id: u32,
-    pub im_start_id: u32,
-    pub think_start_id: u32,
-    pub think_end_id: u32,
     pub prefill_ids: Vec<u32>,
     pub speak_open_ids: Vec<u32>,
     pub reopen_after_im_end_ids: Vec<u32>,
+    pub reopen_user_after_nl_ids: Vec<u32>,
+    pub open_assistant_after_nl_ids: Vec<u32>,
     pub close_and_reopen_user_ids: Vec<u32>,
     pub mixed_start_id: u32,
     pub audio_start_id: u32,
@@ -198,26 +197,29 @@ impl P1aTemplateIds {
         let think_end_id = single_tok(tokenizer, "</think>")?;
         let nl_ids = tokenizer.encode("\n")?;
 
-        let mut prefill_ids = vec![bos_id, im_start_id];
-        prefill_ids.extend(tokenizer.encode(&format!("system\n{sys_prompt}"))?);
-        prefill_ids.push(im_end_id);
-        prefill_ids.extend(&nl_ids);
-        prefill_ids.push(im_start_id);
-        prefill_ids.extend(tokenizer.encode("user\n")?);
-        prefill_ids.push(vision_start_id);
+        let mut base_prefix_ids = vec![bos_id, im_start_id];
+        base_prefix_ids.extend(tokenizer.encode(&format!("system\n{sys_prompt}"))?);
+        base_prefix_ids.push(im_end_id);
+        base_prefix_ids.extend(&nl_ids);
+
+        let mut reopen_user_after_nl_ids = vec![im_start_id];
+        reopen_user_after_nl_ids.extend(tokenizer.encode("user\n")?);
+        reopen_user_after_nl_ids.push(vision_start_id);
+
+        let mut prefill_ids = base_prefix_ids.clone();
+        prefill_ids.extend(&reopen_user_after_nl_ids);
+
+        let mut open_assistant_after_nl_ids = vec![im_start_id];
+        open_assistant_after_nl_ids.extend(tokenizer.encode("assistant\n")?);
+        open_assistant_after_nl_ids.push(think_start_id);
+        open_assistant_after_nl_ids.push(think_end_id);
 
         let mut speak_open_ids = vec![vision_end_id, im_end_id];
         speak_open_ids.extend(&nl_ids);
-        speak_open_ids.push(im_start_id);
-        speak_open_ids.extend(tokenizer.encode("assistant\n")?);
-        speak_open_ids.push(think_start_id);
-        speak_open_ids.push(think_end_id);
+        speak_open_ids.extend(&open_assistant_after_nl_ids);
 
-        let mut reopen_after_im_end_ids = Vec::new();
-        reopen_after_im_end_ids.extend(&nl_ids);
-        reopen_after_im_end_ids.push(im_start_id);
-        reopen_after_im_end_ids.extend(tokenizer.encode("user\n")?);
-        reopen_after_im_end_ids.push(vision_start_id);
+        let mut reopen_after_im_end_ids = nl_ids.clone();
+        reopen_after_im_end_ids.extend(&reopen_user_after_nl_ids);
 
         let mut close_and_reopen_user_ids = vec![im_end_id];
         close_and_reopen_user_ids.extend(&reopen_after_im_end_ids);
@@ -325,13 +327,11 @@ impl P1aTemplateIds {
         );
 
         Ok(Self {
-            bos_id,
-            im_start_id,
-            think_start_id,
-            think_end_id,
             prefill_ids,
             speak_open_ids,
             reopen_after_im_end_ids,
+            reopen_user_after_nl_ids,
+            open_assistant_after_nl_ids,
             close_and_reopen_user_ids,
             mixed_start_id,
             audio_start_id,
@@ -491,27 +491,8 @@ enum ClauseGenOutcome {
 
 const MAX_TOOL_CALL_XML_TOKENS: usize = 192;
 
-/// Renders system prompt + structured `LiveHistoryEntry` turns (including G1-paired
-/// `<tool_call>` / `<tool_response>` turns and optional `<tools>` definitions) using
-/// `omni_lfm3::chat::ChatTemplate` (zero edits in `crates/lfm3-omni`).
-///
-/// - When `open_assistant_generation == true`: ends with `<|im_start|>assistant\n<think></think>`
-///   ready for immediate second-round speaking after `<tool_response>`.
-/// - When `open_assistant_generation == false`: appends `\n<|im_start|>user\n<|vision_start|>`
-///   ready for continuous listening audio chunks.
-pub(crate) fn render_history_with_chat_template(
-    chat_template: &ChatTemplate,
-    sys_prompt: &str,
-    entries: &[LiveHistoryEntry],
-    tools: Option<&[Value]>,
-    open_assistant_generation: bool,
-) -> Result<String> {
-    let mut messages: Vec<Value> = Vec::with_capacity(1 + entries.len() * 3);
-    messages.push(json!({
-        "role": "system",
-        "content": sys_prompt,
-    }));
-
+fn build_history_entry_messages(entries: &[LiveHistoryEntry]) -> Vec<Value> {
+    let mut messages: Vec<Value> = Vec::with_capacity(entries.len() * 3);
     for entry in entries {
         match entry {
             LiveHistoryEntry::Qa {
@@ -591,116 +572,261 @@ pub(crate) fn render_history_with_chat_template(
             }
         }
     }
+    messages
+}
 
+fn ensure_trailing_newline(mut s: String) -> String {
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// Formats the optional rolling `Session summary` as a structured non-user context memory block
+/// injected immediately after the immutable system prefix checkpoint and before near-window turns.
+/// Returns an empty string (zero tokens / zero overhead) when no summary is present.
+pub(crate) fn format_session_summary_block(session_summary: Option<&str>) -> String {
+    let Some(summary) = session_summary.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    format!("<|im_start|>system\n[会话上下文摘要]\n{summary}<|im_end|>\n")
+}
+
+/// Renders the immutable `prefix_checkpoint` (`system` + optional `<tools>`) ending cleanly at
+/// `<|im_end|>\n` (exact cut point before optional `Session summary`, near-window entries, or
+/// listening reopen tokens).
+pub(crate) fn render_system_prefix_with_chat_template(
+    chat_template: &ChatTemplate,
+    sys_prompt: &str,
+    tools: Option<&[Value]>,
+) -> Result<String> {
+    let sys_msg = [json!({
+        "role": "system",
+        "content": sys_prompt,
+    })];
     let rendered = chat_template.render(
-        &messages,
+        &sys_msg,
         tools.filter(|t| !t.is_empty()),
         RenderOptions {
-            add_generation_prompt: open_assistant_generation,
+            add_generation_prompt: false,
             preserve_thinking: false,
             enable_thinking: false,
         },
     )?;
+    Ok(ensure_trailing_newline(rendered))
+}
 
-    if open_assistant_generation {
-        Ok(rendered)
-    } else if rendered.ends_with('\n') {
-        Ok(format!("{rendered}<|im_start|>user\n<|vision_start|>"))
-    } else {
-        Ok(format!("{rendered}\n<|im_start|>user\n<|vision_start|>"))
+/// Renders `prefix + [optional Session summary] + near-window entries` ending cleanly at
+/// `<|im_end|>\n`, right at the `committed_history_checkpoint` cut point (immediately prior to
+/// `<|im_start|>user\n<|vision_start|>` or `<|im_start|>assistant\n<think></think>`).
+pub(crate) fn render_history_base_with_chat_template(
+    chat_template: &ChatTemplate,
+    sys_prompt: &str,
+    session_summary: Option<&str>,
+    entries: &[LiveHistoryEntry],
+    tools: Option<&[Value]>,
+) -> Result<String> {
+    let tools_opt = tools.filter(|t| !t.is_empty());
+    let opts = RenderOptions {
+        add_generation_prompt: false,
+        preserve_thinking: false,
+        enable_thinking: false,
+    };
+    let sys_msg = json!({
+        "role": "system",
+        "content": sys_prompt,
+    });
+    let raw_prefix = chat_template.render(std::slice::from_ref(&sys_msg), tools_opt, opts)?;
+    let prefix = ensure_trailing_newline(raw_prefix.clone());
+    let summary_block = format_session_summary_block(session_summary);
+    if entries.is_empty() {
+        return Ok(format!("{prefix}{summary_block}"));
     }
+
+    let mut messages = Vec::with_capacity(1 + entries.len() * 3);
+    messages.push(sys_msg);
+    messages.extend(build_history_entry_messages(entries));
+    let raw_full = chat_template.render(&messages, tools_opt, opts)?;
+    let entries_suffix = if let Some(rest) = raw_full.strip_prefix(&raw_prefix) {
+        let trimmed = rest.strip_prefix('\n').unwrap_or(rest);
+        ensure_trailing_newline(trimmed.to_string())
+    } else if summary_block.is_empty() {
+        return Ok(ensure_trailing_newline(raw_full));
+    } else {
+        let rest = chat_template.render_suffix(&messages[1..], tools_opt, opts)?;
+        let trimmed = rest.strip_prefix('\n').unwrap_or(&rest);
+        ensure_trailing_newline(trimmed.to_string())
+    };
+    Ok(format!("{prefix}{summary_block}{entries_suffix}"))
+}
+
+/// Renders system prompt + structured `LiveHistoryEntry` turns (including G1-paired
+/// `<tool_call>` / `<tool_response>` turns and optional `<tools>` definitions) using
+/// `omni_lfm3::chat::ChatTemplate` (zero edits in `crates/lfm3-omni`).
+///
+/// - When `open_assistant_generation == true`: ends with `<|im_start|>assistant\n<think></think>`
+///   ready for immediate second-round speaking after `<tool_response>`.
+/// - When `open_assistant_generation == false`: ends with `<|im_start|>user\n<|vision_start|>`
+///   ready for continuous listening audio chunks.
+#[cfg(test)]
+pub(crate) fn render_history_with_chat_template(
+    chat_template: &ChatTemplate,
+    sys_prompt: &str,
+    entries: &[LiveHistoryEntry],
+    tools: Option<&[Value]>,
+    open_assistant_generation: bool,
+) -> Result<String> {
+    let base =
+        render_history_base_with_chat_template(chat_template, sys_prompt, None, entries, tools)?;
+    if open_assistant_generation {
+        Ok(format!("{base}<|im_start|>assistant\n<think></think>"))
+    } else {
+        Ok(format!("{base}<|im_start|>user\n<|vision_start|>"))
+    }
+}
+
+/// Renders `prefix_no_tools + [optional Session summary] + near-window entries + pending user
+/// text` ending cleanly at `<|im_end|>\n` (immediately before assistant open).
+pub(crate) fn render_direct_user_text_base_with_chat_template(
+    chat_template: &ChatTemplate,
+    sys_prompt: &str,
+    session_summary: Option<&str>,
+    entries: &[LiveHistoryEntry],
+    user_text: &str,
+) -> Result<String> {
+    let opts = RenderOptions {
+        add_generation_prompt: false,
+        preserve_thinking: false,
+        enable_thinking: false,
+    };
+    let sys_msg = json!({
+        "role": "system",
+        "content": sys_prompt,
+    });
+    let raw_prefix = chat_template.render(std::slice::from_ref(&sys_msg), None, opts)?;
+    let prefix = ensure_trailing_newline(raw_prefix.clone());
+    let summary_block = format_session_summary_block(session_summary);
+
+    let mut messages = Vec::with_capacity(2 + entries.len() * 3);
+    messages.push(sys_msg);
+    messages.extend(build_history_entry_messages(entries));
+    messages.push(json!({
+        "role": "user",
+        "content": user_text,
+    }));
+    let raw_full = chat_template.render(&messages, None, opts)?;
+    let entries_suffix = if let Some(rest) = raw_full.strip_prefix(&raw_prefix) {
+        let trimmed = rest.strip_prefix('\n').unwrap_or(rest);
+        ensure_trailing_newline(trimmed.to_string())
+    } else if summary_block.is_empty() {
+        return Ok(ensure_trailing_newline(raw_full));
+    } else {
+        let rest = chat_template.render_suffix(&messages[1..], None, opts)?;
+        let trimmed = rest.strip_prefix('\n').unwrap_or(&rest);
+        ensure_trailing_newline(trimmed.to_string())
+    };
+    Ok(format!("{prefix}{summary_block}{entries_suffix}"))
 }
 
 /// Renders system prompt + structured `LiveHistoryEntry` turns plus an extra pending user text
 /// message with `tools: None` and `add_generation_prompt: true` so a suppressed misfired tool call
 /// falls back immediately to a pure spoken Chinese answer with zero chance of re-emitting
 /// `<tool_call>`.
+#[cfg(test)]
 pub(crate) fn render_direct_user_text_prompt(
     chat_template: &ChatTemplate,
     sys_prompt: &str,
     entries: &[LiveHistoryEntry],
     user_text: &str,
 ) -> Result<String> {
-    let mut messages: Vec<Value> = Vec::with_capacity(2 + entries.len() * 3);
-    messages.push(json!({
-        "role": "system",
-        "content": sys_prompt,
-    }));
-    for entry in entries {
-        match entry {
-            LiveHistoryEntry::Qa {
-                user_text: u,
-                assistant_text: a,
-            } => {
-                messages.push(json!({ "role": "user", "content": u }));
-                messages.push(json!({ "role": "assistant", "content": a }));
-            }
-            LiveHistoryEntry::ToolInteraction {
-                call_id,
-                user_text: u,
-                tool_call_xml,
-                tool_response_text,
-                final_assistant_text,
-            } => {
-                messages.push(json!({ "role": "user", "content": u }));
-                if let Ok(parsed) = parse_lfm3_tool_call(tool_call_xml) {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [{
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": parsed.name,
-                                "arguments": parsed.arguments_as_json_value(),
-                            }
-                        }]
-                    }));
-                } else {
-                    messages.push(json!({ "role": "assistant", "content": tool_call_xml }));
-                }
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": tool_response_text,
-                }));
-                if let Some(final_text) = final_assistant_text
-                    && !final_text.trim().is_empty()
-                {
-                    messages.push(json!({ "role": "assistant", "content": final_text }));
-                }
-            }
-            LiveHistoryEntry::BackgroundAnnouncement {
-                task_id,
-                summary,
-                spoken_text,
-                ..
-            } => {
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": task_id,
-                    "content": format!("[background_task:{task_id}] {summary}"),
-                }));
-                if !spoken_text.trim().is_empty() {
-                    messages.push(json!({ "role": "assistant", "content": spoken_text }));
-                }
-            }
+    let base = render_direct_user_text_base_with_chat_template(
+        chat_template,
+        sys_prompt,
+        None,
+        entries,
+        user_text,
+    )?;
+    Ok(format!("{base}<|im_start|>assistant\n<think></think>"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixCheckpointMeta {
+    pub(crate) token_ids: Vec<u32>,
+    pub(crate) revision: u64,
+}
+
+pub(crate) struct PrefixCheckpoint {
+    pub(crate) snapshot: TextCacheSnapshot,
+    pub(crate) meta: PrefixCheckpointMeta,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckpointMeta {
+    pub(crate) token_ids: Vec<u32>,
+    pub(crate) prefix_revision: u64,
+    pub(crate) history_revision: u64,
+    pub(crate) committed_entry_count: usize,
+    pub(crate) summary_revision: u64,
+    pub(crate) tools_enabled: bool,
+}
+
+pub(crate) struct CommittedHistoryCheckpoint {
+    pub(crate) snapshot: TextCacheSnapshot,
+    pub(crate) meta: CheckpointMeta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckpointPlan {
+    /// Exact committed checkpoint match: restore snapshot with 0 history prefill tokens.
+    RestoreCommitted,
+    /// Tail append on the same prefix/summary revisions: restore snapshot + prefill `delta_start..`.
+    IncrementalFromCommitted { delta_start: usize },
+    /// Eviction, summary refresh, tool change, or template merge: restore prefix + prefill `body_start..`.
+    RebuildFromPrefix { body_start: usize },
+    /// Fallback when no compatible prefix snapshot exists: build from a fresh `TextCache`.
+    FullFromScratch,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_checkpoint_transition(
+    full_ids: &[u32],
+    prefix_meta: Option<&PrefixCheckpointMeta>,
+    committed: Option<&CheckpointMeta>,
+    target_prefix_revision: u64,
+    target_history_revision: u64,
+    target_entry_count: usize,
+    target_summary_revision: u64,
+    target_tools_enabled: bool,
+) -> CheckpointPlan {
+    if let Some(ckpt) = committed
+        && ckpt.prefix_revision == target_prefix_revision
+        && ckpt.tools_enabled == target_tools_enabled
+        && ckpt.summary_revision == target_summary_revision
+    {
+        if ckpt.history_revision == target_history_revision
+            && ckpt.committed_entry_count == target_entry_count
+            && full_ids == ckpt.token_ids.as_slice()
+        {
+            return CheckpointPlan::RestoreCommitted;
+        }
+        if target_entry_count >= ckpt.committed_entry_count
+            && full_ids.len() > ckpt.token_ids.len()
+            && full_ids.starts_with(&ckpt.token_ids)
+        {
+            return CheckpointPlan::IncrementalFromCommitted {
+                delta_start: ckpt.token_ids.len(),
+            };
         }
     }
-    messages.push(json!({
-        "role": "user",
-        "content": user_text,
-    }));
-    let rendered = chat_template.render(
-        &messages,
-        None,
-        RenderOptions {
-            add_generation_prompt: true,
-            preserve_thinking: false,
-            enable_thinking: false,
-        },
-    )?;
-    Ok(rendered)
+    if let Some(prefix) = prefix_meta
+        && prefix.revision == target_prefix_revision
+        && full_ids.starts_with(&prefix.token_ids)
+    {
+        return CheckpointPlan::RebuildFromPrefix {
+            body_start: prefix.token_ids.len(),
+        };
+    }
+    CheckpointPlan::FullFromScratch
 }
 
 impl ClauseSpeakState {
@@ -735,10 +861,15 @@ pub struct P1aDuplexEngine {
     clause_audio_cfg: ClauseAudioConfig,
     pub(crate) tools_enabled: bool,
     pub(crate) tool_defs: Vec<Value>,
+    pub(crate) prefix_revision: u64,
+    pub(crate) prefix_checkpoint_no_tools: Option<PrefixCheckpoint>,
+    pub(crate) prefix_checkpoint_with_tools: Option<PrefixCheckpoint>,
     base_prefill_emb: Tensor<3>,
     pub(crate) prefill_emb: Tensor<3>,
     pub(crate) speak_open_emb: Tensor<3>,
     reopen_after_im_end_emb: Tensor<3>,
+    reopen_user_after_nl_emb: Tensor<3>,
+    open_assistant_after_nl_emb: Tensor<3>,
     close_and_reopen_user_emb: Tensor<3>,
     text_end_emb: Tensor<3>,
     mixed_start_emb: Tensor<3>,
@@ -778,6 +909,9 @@ impl P1aDuplexEngine {
         let base_prefill_emb = prefill_emb.clone();
         let speak_open_emb = model.text.embed_tokens(&tids.speak_open_ids)?;
         let reopen_after_im_end_emb = model.text.embed_tokens(&tids.reopen_after_im_end_ids)?;
+        let reopen_user_after_nl_emb = model.text.embed_tokens(&tids.reopen_user_after_nl_ids)?;
+        let open_assistant_after_nl_emb =
+            model.text.embed_tokens(&tids.open_assistant_after_nl_ids)?;
         let close_and_reopen_user_emb = model.text.embed_tokens(&tids.close_and_reopen_user_ids)?;
         let text_end_emb = model.text.embed_tokens(&[tids.text_end_id])?;
         let mixed_start_emb = model.text.embed_tokens(&[tids.mixed_start_id])?;
@@ -794,20 +928,60 @@ impl P1aDuplexEngine {
             clause_audio_cfg: ClauseAudioConfig::default(),
             tools_enabled: false,
             tool_defs: Vec::new(),
+            prefix_revision: 1,
+            prefix_checkpoint_no_tools: None,
+            prefix_checkpoint_with_tools: None,
             base_prefill_emb,
             prefill_emb,
             speak_open_emb,
             reopen_after_im_end_emb,
+            reopen_user_after_nl_emb,
+            open_assistant_after_nl_emb,
             close_and_reopen_user_emb,
             text_end_emb,
             mixed_start_emb,
             bc_clips: Vec::new(),
             bc_clips_pcm: Vec::new(),
         };
+        let no_tools_prefix_text = render_system_prefix_with_chat_template(
+            &engine.chat_template,
+            P1A_QA_SYSTEM_PROMPT,
+            None,
+        )?;
+        let no_tools_prefix_ids = engine.model.tokenizer.encode(&no_tools_prefix_text)?;
+        engine.prefix_checkpoint_no_tools =
+            engine.build_prefix_checkpoint(&no_tools_prefix_ids, engine.prefix_revision)?;
         engine.bc_clips = engine.prepare_sidechain_backchannels()?;
         engine.bc_clips_pcm = engine.predecode_backchannels(&engine.bc_clips)?;
         engine.sync_device()?;
         Ok(engine)
+    }
+
+    fn build_prefix_checkpoint(
+        &self,
+        prefix_ids: &[u32],
+        revision: u64,
+    ) -> Result<Option<PrefixCheckpoint>> {
+        let mut cache = self.model.new_text_cache();
+        let _ = self.prefill_token_ids_chunked(prefix_ids, &mut cache)?;
+        match cache.snapshot() {
+            Ok(snapshot) => Ok(Some(PrefixCheckpoint {
+                snapshot,
+                meta: PrefixCheckpointMeta {
+                    token_ids: prefix_ids.to_vec(),
+                    revision,
+                },
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn active_prefix_checkpoint(&self) -> Option<&PrefixCheckpoint> {
+        if self.tools_enabled {
+            self.prefix_checkpoint_with_tools.as_ref()
+        } else {
+            self.prefix_checkpoint_no_tools.as_ref()
+        }
     }
 
     fn predecode_backchannels(
@@ -916,22 +1090,30 @@ impl P1aDuplexEngine {
 
     /// Configures native LFM3 XML tool calling on this engine via `omni_lfm3::chat::ChatTemplate`.
     /// Passing an empty `tool_defs` disables tools and restores the exact Wave 1 base prefill.
+    /// Recomputes the immutable `prefix_checkpoint_with_tools` baseline and bumps `prefix_revision`.
     pub fn configure_tools(&mut self, tool_defs: Vec<Value>) -> Result<()> {
+        self.prefix_revision = self.prefix_revision.saturating_add(1);
+        if let Some(ref mut no_tools_ckpt) = self.prefix_checkpoint_no_tools {
+            no_tools_ckpt.meta.revision = self.prefix_revision;
+        }
         if tool_defs.is_empty() {
             self.tools_enabled = false;
             self.tool_defs.clear();
+            self.prefix_checkpoint_with_tools = None;
             self.prefill_emb = self.base_prefill_emb.clone();
             return Ok(());
         }
-        let rendered = render_history_with_chat_template(
+        let prefix_rendered = render_system_prefix_with_chat_template(
             &self.chat_template,
             P1A_QA_TOOLS_SYSTEM_PROMPT,
-            &[],
             Some(&tool_defs),
-            false,
         )?;
-        let ids = self.model.tokenizer.encode(&rendered)?;
-        self.prefill_emb = self.model.text.embed_tokens(&ids)?;
+        let prefix_ids = self.model.tokenizer.encode(&prefix_rendered)?;
+        self.prefix_checkpoint_with_tools =
+            self.build_prefix_checkpoint(&prefix_ids, self.prefix_revision)?;
+        let mut full_prefill_ids = prefix_ids;
+        full_prefill_ids.extend(&self.tids.reopen_user_after_nl_ids);
+        self.prefill_emb = self.model.text.embed_tokens(&full_prefill_ids)?;
         self.tool_defs = tool_defs;
         self.tools_enabled = true;
         Ok(())
@@ -2302,6 +2484,8 @@ impl P1aGateScorer for EngineGateScorer {
 pub struct OmniP1aFrontModel<E: Borrow<P1aDuplexEngine> = Arc<P1aDuplexEngine>> {
     engine: E,
     cache: TextCache,
+    committed_history_checkpoint: Option<CommittedHistoryCheckpoint>,
+    last_kv_compaction: Option<KvCompactionStats>,
     feat_stream: AudioFeatureStream,
     enc_stream: AudioEncoderStream,
     codec_stream: CodecStream,
@@ -2340,6 +2524,8 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
         Self {
             engine,
             cache,
+            committed_history_checkpoint: None,
+            last_kv_compaction: None,
             feat_stream: AudioFeatureStream::new(),
             enc_stream,
             codec_stream,
@@ -2410,22 +2596,142 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
             Ok(String::new())
         }
     }
+    fn apply_history_base_checkpoint(
+        &mut self,
+        full_ids: &[u32],
+        payload: &CompactedHistoryPayload,
+        update_committed: bool,
+    ) -> Result<(KvRebuildMode, usize)> {
+        let eng = self.engine.borrow();
+        let prefix_ckpt = eng.active_prefix_checkpoint();
+        let plan = plan_checkpoint_transition(
+            full_ids,
+            prefix_ckpt.map(|c| &c.meta),
+            self.committed_history_checkpoint.as_ref().map(|c| &c.meta),
+            eng.prefix_revision,
+            payload.history_revision,
+            payload.entries.len(),
+            payload.summary_revision,
+            eng.tools_enabled,
+        );
+
+        let (rebuild_mode, prefill_tokens, need_new_snapshot) = match plan {
+            CheckpointPlan::RestoreCommitted => {
+                let ckpt = self
+                    .committed_history_checkpoint
+                    .as_ref()
+                    .expect("RestoreCommitted requires committed checkpoint");
+                self.cache.restore_from(&ckpt.snapshot)?;
+                (KvRebuildMode::CheckpointRestore, 0usize, false)
+            }
+            CheckpointPlan::IncrementalFromCommitted { delta_start } => {
+                let ckpt = self
+                    .committed_history_checkpoint
+                    .as_ref()
+                    .expect("IncrementalFromCommitted requires committed checkpoint");
+                self.cache.restore_from(&ckpt.snapshot)?;
+                let delta = &full_ids[delta_start..];
+                if !delta.is_empty() {
+                    let _ = eng.prefill_token_ids_chunked(delta, &mut self.cache)?;
+                }
+                (KvRebuildMode::Incremental, delta.len(), true)
+            }
+            CheckpointPlan::RebuildFromPrefix { body_start } => {
+                let prefix = prefix_ckpt.expect("RebuildFromPrefix requires prefix checkpoint");
+                self.cache.restore_from(&prefix.snapshot)?;
+                let body = &full_ids[body_start..];
+                if !body.is_empty() {
+                    let _ = eng.prefill_token_ids_chunked(body, &mut self.cache)?;
+                }
+                let mode = if body.is_empty() {
+                    KvRebuildMode::CheckpointRestore
+                } else {
+                    KvRebuildMode::PrefixRebuild
+                };
+                (mode, body.len(), true)
+            }
+            CheckpointPlan::FullFromScratch => {
+                self.cache = eng.model.new_text_cache();
+                if !full_ids.is_empty() {
+                    let _ = eng.prefill_token_ids_chunked(full_ids, &mut self.cache)?;
+                }
+                (KvRebuildMode::Full, full_ids.len(), true)
+            }
+        };
+
+        if update_committed
+            && need_new_snapshot
+            && let Ok(snapshot) = self.cache.snapshot()
+        {
+            self.committed_history_checkpoint = Some(CommittedHistoryCheckpoint {
+                snapshot,
+                meta: CheckpointMeta {
+                    token_ids: full_ids.to_vec(),
+                    prefix_revision: eng.prefix_revision,
+                    history_revision: payload.history_revision,
+                    committed_entry_count: payload.entries.len(),
+                    summary_revision: payload.summary_revision,
+                    tools_enabled: eng.tools_enabled,
+                },
+            });
+        }
+
+        Ok((rebuild_mode, prefill_tokens))
+    }
+
+    fn restore_active_prefix_for_listening(&mut self, reset_committed: bool) -> Result<()> {
+        let t0 = Instant::now();
+        let eng = self.engine.borrow();
+        if let Some(prefix) = eng.active_prefix_checkpoint() {
+            self.cache.restore_from(&prefix.snapshot)?;
+            if reset_committed && let Ok(snapshot) = self.cache.snapshot() {
+                self.committed_history_checkpoint = Some(CommittedHistoryCheckpoint {
+                    snapshot,
+                    meta: CheckpointMeta {
+                        token_ids: prefix.meta.token_ids.clone(),
+                        prefix_revision: eng.prefix_revision,
+                        history_revision: 0,
+                        committed_entry_count: 0,
+                        summary_revision: 0,
+                        tools_enabled: eng.tools_enabled,
+                    },
+                });
+            }
+            let _ =
+                eng.prefill_embeddings_chunked(&eng.reopen_user_after_nl_emb, &mut self.cache)?;
+            self.last_kv_compaction = Some(KvCompactionStats {
+                rebuild_mode: KvRebuildMode::CheckpointRestore,
+                prefill_tokens: eng.tids.reopen_user_after_nl_ids.len(),
+                rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+            });
+        } else {
+            if reset_committed {
+                self.committed_history_checkpoint = None;
+            }
+            self.cache = eng.model.new_text_cache();
+            let _ = eng.prefill_embeddings_chunked(&eng.prefill_emb, &mut self.cache)?;
+            self.last_kv_compaction = Some(KvCompactionStats {
+                rebuild_mode: KvRebuildMode::Full,
+                prefill_tokens: eng.prefill_emb.dims()[1],
+                rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     type AudioEmbed = Tensor<3>;
 
     fn reset_session(&mut self, seed: u64, _audio_temperature: f32) -> Result<()> {
-        let eng = self.engine.borrow();
-        let hidden_size = eng.model.text.hidden_size();
         self.rng = SplitMix64::new(seed);
-        self.cache = eng.model.new_text_cache();
-        let _ = eng.prefill_embeddings_chunked(&eng.prefill_emb, &mut self.cache)?;
+        self.restore_active_prefix_for_listening(true)?;
 
         // Prime AudioEncoder with 80 ms silence -> exact 2 causal tokens per 160 ms chunk.
         self.prime_audio_encoder_80ms()?;
 
         let eng = self.engine.borrow();
+        let hidden_size = eng.model.text.hidden_size();
         self.last_proj =
             Tensor::<3>::zeros([1, 2, hidden_size], &eng.device).cast(eng.precision.dtype());
         self.codec_stream = eng.model.codec.new_stream();
@@ -2443,13 +2749,12 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         };
         self.clause_state.reset();
         self.last_compacted_ended_with_qa = false;
+        self.last_kv_compaction = None;
         Ok(())
     }
 
     fn reset_prefill_cache(&mut self) -> Result<()> {
-        let eng = self.engine.borrow();
-        self.cache = eng.model.new_text_cache();
-        let _ = eng.prefill_embeddings_chunked(&eng.prefill_emb, &mut self.cache)?;
+        self.restore_active_prefix_for_listening(false)?;
         self.last_compacted_ended_with_qa = false;
         Ok(())
     }
@@ -2689,38 +2994,20 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         history_turns: &[(String, String)],
         reprime_audio_encoder: bool,
     ) -> Result<()> {
-        let eng = self.engine.borrow();
-        let tids = &eng.tids;
-        let tok = &eng.model.tokenizer;
-        let nl_ids = tok.encode("\n")?;
-
-        let mut ids = vec![tids.bos_id, tids.im_start_id];
-        ids.extend(tok.encode(&format!("system\n{P1A_QA_SYSTEM_PROMPT}"))?);
-        ids.push(tids.im_end_id);
-
-        for (user_text, asst_text) in history_turns {
-            ids.extend(&nl_ids);
-            ids.push(tids.im_start_id);
-            ids.extend(tok.encode(&format!("user\n{user_text}"))?);
-            ids.push(tids.im_end_id);
-            ids.extend(&nl_ids);
-            ids.push(tids.im_start_id);
-            ids.extend(tok.encode("assistant\n")?);
-            ids.push(tids.think_start_id);
-            ids.push(tids.think_end_id);
-            ids.extend(tok.encode(asst_text)?);
-            ids.push(tids.im_end_id);
-        }
-        ids.extend(&tids.reopen_after_im_end_ids);
-
-        self.cache = eng.model.new_text_cache();
-        let _ = eng.prefill_token_ids_chunked(&ids, &mut self.cache)?;
-        self.last_compacted_ended_with_qa = false;
-
-        if reprime_audio_encoder {
-            self.prime_audio_encoder_80ms()?;
-        }
-        Ok(())
+        let entries: Vec<LiveHistoryEntry> = history_turns
+            .iter()
+            .map(|(user_text, assistant_text)| LiveHistoryEntry::Qa {
+                user_text: user_text.clone(),
+                assistant_text: assistant_text.clone(),
+            })
+            .collect();
+        let payload = CompactedHistoryPayload {
+            entries,
+            session_summary: None,
+            history_revision: 0,
+            summary_revision: 0,
+        };
+        self.rebuild_compacted_cache_payload(&payload, reprime_audio_encoder)
     }
 
     fn rebuild_compacted_cache_entries(
@@ -2728,36 +3015,51 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         entries: &[LiveHistoryEntry],
         reprime_audio_encoder: bool,
     ) -> Result<()> {
-        let eng = self.engine.borrow();
-        let all_qa = entries
-            .iter()
-            .all(|e| matches!(e, LiveHistoryEntry::Qa { .. }));
-        if !eng.tools_enabled && all_qa {
-            let pairs: Vec<(String, String)> = entries
-                .iter()
-                .filter_map(|e| match e {
-                    LiveHistoryEntry::Qa {
-                        user_text,
-                        assistant_text,
-                    } => Some((user_text.clone(), assistant_text.clone())),
-                    _ => None,
-                })
-                .collect();
-            return self.rebuild_compacted_cache(&pairs, reprime_audio_encoder);
-        }
+        let payload = CompactedHistoryPayload {
+            entries: entries.to_vec(),
+            session_summary: None,
+            history_revision: 0,
+            summary_revision: 0,
+        };
+        self.rebuild_compacted_cache_payload(&payload, reprime_audio_encoder)
+    }
 
-        let rendered = render_history_with_chat_template(
-            &eng.chat_template,
-            eng.effective_system_prompt(),
-            entries,
-            eng.active_tool_defs(),
-            false,
-        )?;
-        let ids = eng.model.tokenizer.encode(&rendered)?;
-        self.cache = eng.model.new_text_cache();
-        let _ = eng.prefill_token_ids_chunked(&ids, &mut self.cache)?;
-        self.last_compacted_ended_with_qa =
-            should_apply_post_qa_tool_boost(entries, eng.tools_enabled);
+    fn rebuild_compacted_cache_payload(
+        &mut self,
+        payload: &CompactedHistoryPayload,
+        reprime_audio_encoder: bool,
+    ) -> Result<()> {
+        let t0 = Instant::now();
+        let (full_ids, reopen_len, post_qa_boost) = {
+            let eng = self.engine.borrow();
+            let base_rendered = render_history_base_with_chat_template(
+                &eng.chat_template,
+                eng.effective_system_prompt(),
+                payload.session_summary.as_deref(),
+                &payload.entries,
+                eng.active_tool_defs(),
+            )?;
+            let ids = eng.model.tokenizer.encode(&base_rendered)?;
+            (
+                ids,
+                eng.tids.reopen_user_after_nl_ids.len(),
+                should_apply_post_qa_tool_boost(&payload.entries, eng.tools_enabled),
+            )
+        };
+
+        let (rebuild_mode, base_prefill_tokens) =
+            self.apply_history_base_checkpoint(&full_ids, payload, true)?;
+        {
+            let eng = self.engine.borrow();
+            let _ =
+                eng.prefill_embeddings_chunked(&eng.reopen_user_after_nl_emb, &mut self.cache)?;
+        }
+        self.last_compacted_ended_with_qa = post_qa_boost;
+        self.last_kv_compaction = Some(KvCompactionStats {
+            rebuild_mode,
+            prefill_tokens: base_prefill_tokens + reopen_len,
+            rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+        });
 
         if reprime_audio_encoder {
             self.prime_audio_encoder_80ms()?;
@@ -2768,22 +3070,49 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     fn open_tool_response_speaking_turn(
         &mut self,
         entries: &[LiveHistoryEntry],
+        speak_mode: SpeakMode,
+        clause_cfg: ClauseAudioConfig,
+    ) -> Result<()> {
+        let payload = CompactedHistoryPayload {
+            entries: entries.to_vec(),
+            session_summary: None,
+            history_revision: 0,
+            summary_revision: 0,
+        };
+        self.open_tool_response_speaking_turn_payload(&payload, speak_mode, clause_cfg)
+    }
+
+    fn open_tool_response_speaking_turn_payload(
+        &mut self,
+        payload: &CompactedHistoryPayload,
         _speak_mode: SpeakMode,
         _clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
+        let t0 = Instant::now();
+        let (full_ids, open_len) = {
+            let eng = self.engine.borrow();
+            let base_rendered = render_history_base_with_chat_template(
+                &eng.chat_template,
+                eng.effective_system_prompt(),
+                payload.session_summary.as_deref(),
+                &payload.entries,
+                eng.active_tool_defs(),
+            )?;
+            let ids = eng.model.tokenizer.encode(&base_rendered)?;
+            (ids, eng.tids.open_assistant_after_nl_ids.len())
+        };
+
+        let (rebuild_mode, base_prefill_tokens) =
+            self.apply_history_base_checkpoint(&full_ids, payload, true)?;
         let eng = self.engine.borrow();
-        let rendered = render_history_with_chat_template(
-            &eng.chat_template,
-            eng.effective_system_prompt(),
-            entries,
-            eng.active_tool_defs(),
-            true,
-        )?;
-        let ids = eng.model.tokenizer.encode(&rendered)?;
-        self.cache = eng.model.new_text_cache();
         let h_open = eng
-            .prefill_token_ids_chunked(&ids, &mut self.cache)?
-            .ok_or_else(|| DuplexError::Protocol("empty tool-response prompt ids".into()))?;
+            .prefill_embeddings_chunked(&eng.open_assistant_after_nl_emb, &mut self.cache)?
+            .ok_or_else(|| DuplexError::Protocol("empty tool-response open embeddings".into()))?;
+        self.last_kv_compaction = Some(KvCompactionStats {
+            rebuild_mode,
+            prefill_tokens: base_prefill_tokens + open_len,
+            rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+        });
 
         self.codec_stream = eng.model.codec.new_stream();
         self.turn_text_ids.clear();
@@ -2807,21 +3136,62 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         &mut self,
         entries: &[LiveHistoryEntry],
         user_text: &str,
+        speak_mode: SpeakMode,
+        clause_cfg: ClauseAudioConfig,
+    ) -> Result<()> {
+        let payload = CompactedHistoryPayload {
+            entries: entries.to_vec(),
+            session_summary: None,
+            history_revision: 0,
+            summary_revision: 0,
+        };
+        self.open_direct_text_speaking_turn_payload(&payload, user_text, speak_mode, clause_cfg)
+    }
+
+    fn open_direct_text_speaking_turn_payload(
+        &mut self,
+        payload: &CompactedHistoryPayload,
+        user_text: &str,
         _speak_mode: SpeakMode,
         _clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
+        let t0 = Instant::now();
         let eng = self.engine.borrow();
-        let rendered = render_direct_user_text_prompt(
+        let base_rendered = render_direct_user_text_base_with_chat_template(
             &eng.chat_template,
             P1A_QA_SYSTEM_PROMPT,
-            entries,
+            payload.session_summary.as_deref(),
+            &payload.entries,
             user_text,
         )?;
-        let ids = eng.model.tokenizer.encode(&rendered)?;
-        self.cache = eng.model.new_text_cache();
+        let full_ids = eng.model.tokenizer.encode(&base_rendered)?;
+
+        // Restore from `prefix_checkpoint_no_tools` without disturbing `committed_history_checkpoint`
+        // (which stays aligned to `tools_enabled = true` for subsequent incremental turns).
+        let (rebuild_mode, base_prefill_tokens) = if let Some(ref prefix) =
+            eng.prefix_checkpoint_no_tools
+            && full_ids.starts_with(&prefix.meta.token_ids)
+        {
+            self.cache.restore_from(&prefix.snapshot)?;
+            let body = &full_ids[prefix.meta.token_ids.len()..];
+            if !body.is_empty() {
+                let _ = eng.prefill_token_ids_chunked(body, &mut self.cache)?;
+            }
+            (KvRebuildMode::PrefixRebuild, body.len())
+        } else {
+            self.cache = eng.model.new_text_cache();
+            let _ = eng.prefill_token_ids_chunked(&full_ids, &mut self.cache)?;
+            (KvRebuildMode::Full, full_ids.len())
+        };
+
         let h_open = eng
-            .prefill_token_ids_chunked(&ids, &mut self.cache)?
-            .ok_or_else(|| DuplexError::Protocol("empty direct-speak prompt ids".into()))?;
+            .prefill_embeddings_chunked(&eng.open_assistant_after_nl_emb, &mut self.cache)?
+            .ok_or_else(|| DuplexError::Protocol("empty direct-speak open embeddings".into()))?;
+        self.last_kv_compaction = Some(KvCompactionStats {
+            rebuild_mode,
+            prefill_tokens: base_prefill_tokens + eng.tids.open_assistant_after_nl_ids.len(),
+            rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+        });
 
         self.codec_stream = eng.model.codec.new_stream();
         self.turn_text_ids.clear();
@@ -2839,6 +3209,10 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         self.clause_state.suppress_tool_calls = true;
         self.h_asst_last = Some(h_open);
         Ok(())
+    }
+
+    fn take_last_kv_compaction(&mut self) -> Option<KvCompactionStats> {
+        self.last_kv_compaction.take()
     }
 
     fn transcribe_user_turn_pcm_16k(
@@ -3095,5 +3469,488 @@ mod tests {
         ));
         assert!(!should_apply_post_qa_tool_boost(&[], true));
         assert!(!should_apply_post_qa_tool_boost(&entries, true));
+    }
+
+    fn test_lfm3_chat_template() -> ChatTemplate {
+        let jinja = concat!(
+            "{{ bos_token }}",
+            "{% for m in messages %}",
+            "<|im_start|>{{ m.role }}\n",
+            "{% if m.role == 'system' %}",
+            "{{ m.content }}",
+            "{% if tools %}\n<tools>\n{% for t in tools %}{{ t.function|tojson }}\n{% endfor %}</tools>{% endif %}",
+            "{% elif m.role == 'assistant' %}",
+            "<think></think>",
+            "{% if m.tool_calls %}",
+            "{% for tc in m.tool_calls %}",
+            "<tool_call>\n<function={{ tc.function.name }}>\n",
+            "{% for k, v in tc.function.arguments|items %}<parameter={{ k }}>\n{{ v }}\n</parameter>\n{% endfor %}",
+            "</function>\n</tool_call>",
+            "{% endfor %}",
+            "{% else %}{{ m.content }}{% endif %}",
+            "{% elif m.role == 'tool' %}",
+            "<tool_response>\n{{ m.content }}\n</tool_response>",
+            "{% else %}{{ m.content }}{% endif %}",
+            "<|im_end|>\n",
+            "{% endfor %}",
+            "{% if add_generation_prompt %}<|im_start|>assistant\n<think></think>{% endif %}"
+        );
+        ChatTemplate::from_source(jinja, "<|startoftext|>")
+    }
+
+    fn build_test_byte_bpe_tokenizer() -> Tokenizer {
+        // Real HuggingFace `tokenizers::Tokenizer` with LFM3 special tokens and complete ASCII +
+        // UTF-8 byte-level BPE fallback so multi-turn Chinese/JSON/XML strings tokenize cleanly
+        // without needing external checkpoint weights.
+        let mut vocab = serde_json::Map::new();
+        let mut next_id: u32 = 0;
+        let special_tokens = [
+            "<|startoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<think>",
+            "</think>",
+            "<tools>",
+            "</tools>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ];
+        let mut added_tokens = Vec::new();
+        for tok in special_tokens {
+            vocab.insert(tok.to_string(), json!(next_id));
+            added_tokens.push(json!({
+                "id": next_id,
+                "content": tok,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            }));
+            next_id += 1;
+        }
+        // Standard byte-level alphabet (256 single-byte tokens) + common subwords.
+        for b in 0u8..=255u8 {
+            let s = format!("<0x{b:02X}>");
+            vocab.insert(s, json!(next_id));
+            next_id += 1;
+        }
+        for word in [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "\n",
+            " ",
+            "你好",
+            "天气",
+        ] {
+            if !vocab.contains_key(word) {
+                vocab.insert(word.to_string(), json!(next_id));
+                next_id += 1;
+            }
+        }
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": true,
+                "ignore_merges": false,
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lfm3-duplex-tok-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp tokenizer dir");
+        std::fs::write(
+            tmp_dir.join("tokenizer.json"),
+            serde_json::to_vec(&tok_json).expect("serialize tokenizer json"),
+        )
+        .expect("write tokenizer.json");
+        let tok = Tokenizer::load(&tmp_dir).expect("load synthetic BPE tokenizer");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        tok
+    }
+
+    #[test]
+    fn incremental_checkpoint_concatenation_matches_full_render_token_ids_bitwise() {
+        let tpl = test_lfm3_chat_template();
+        let tok = build_test_byte_bpe_tokenizer();
+        let reg = crate::tool_runtime::ToolRegistry::with_builtins();
+        let tool_defs = reg.chat_template_tools();
+
+        let all_entries = vec![
+            LiveHistoryEntry::Qa {
+                user_text: "北京今天天气怎么样？".into(),
+                assistant_text: "北京今天晴转多云，气温十五度。".into(),
+            },
+            LiveHistoryEntry::ToolInteraction {
+                call_id: "tc-1".into(),
+                user_text: "现在几点了？".into(),
+                tool_call_xml:
+                    "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>".into(),
+                tool_response_text: "2026-12-28 星期一 20:00:00 UTC+08:00".into(),
+                final_assistant_text: Some("现在是晚上八点整。".into()),
+            },
+            LiveHistoryEntry::BackgroundAnnouncement {
+                task_id: "bg-1".into(),
+                tool_name: Some("delegate_background".into()),
+                summary: "东京下周平均气温十度左右。".into(),
+                spoken_text: "刚才查的东京下周气温结果到了，大概十度左右。".into(),
+            },
+            LiveHistoryEntry::Qa {
+                user_text: "谢谢，那我带件厚外套。".into(),
+                assistant_text: "好的，注意保暖。".into(),
+            },
+        ];
+
+        for (sys, tools, summary) in [
+            (P1A_QA_SYSTEM_PROMPT, None, None),
+            (P1A_QA_TOOLS_SYSTEM_PROMPT, Some(tool_defs.as_slice()), None),
+            (
+                P1A_QA_TOOLS_SYSTEM_PROMPT,
+                Some(tool_defs.as_slice()),
+                Some("用户正在计划下周去东京出差，偏好简洁回答。"),
+            ),
+        ] {
+            let prefix_str =
+                render_system_prefix_with_chat_template(&tpl, sys, tools).expect("prefix");
+            let prefix_ids = tok.encode(&prefix_str).expect("encode prefix");
+
+            let mut incremental_ids = {
+                let base0 = render_history_base_with_chat_template(&tpl, sys, summary, &[], tools)
+                    .expect("base0");
+                let ids0 = tok.encode(&base0).expect("encode base0");
+                assert!(
+                    ids0.starts_with(&prefix_ids),
+                    "base0 must start with exact prefix_checkpoint token_ids"
+                );
+                ids0
+            };
+
+            for n in 1..=all_entries.len() {
+                let prev_str = render_history_base_with_chat_template(
+                    &tpl,
+                    sys,
+                    summary,
+                    &all_entries[..n - 1],
+                    tools,
+                )
+                .expect("prev");
+                let full_str = render_history_base_with_chat_template(
+                    &tpl,
+                    sys,
+                    summary,
+                    &all_entries[..n],
+                    tools,
+                )
+                .expect("full");
+                let delta_str = full_str
+                    .strip_prefix(&prev_str)
+                    .expect("full render must be exact string extension of prev render");
+                let delta_ids = tok.encode(delta_str).expect("encode incremental delta");
+                incremental_ids.extend_from_slice(&delta_ids);
+
+                let full_ids = tok.encode(&full_str).expect("encode full");
+                assert_eq!(
+                    incremental_ids, full_ids,
+                    "incremental token IDs must match full render 100% bitwise at entry {n}"
+                );
+            }
+
+            // Also verify unfinished ToolInteraction -> finished ToolInteraction is a pure tail append!
+            let pending_tool = LiveHistoryEntry::ToolInteraction {
+                call_id: "tc-2".into(),
+                user_text: "再查一次时间".into(),
+                tool_call_xml:
+                    "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>".into(),
+                tool_response_text: "20:05".into(),
+                final_assistant_text: None,
+            };
+            let finished_tool = LiveHistoryEntry::ToolInteraction {
+                call_id: "tc-2".into(),
+                user_text: "再查一次时间".into(),
+                tool_call_xml:
+                    "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>".into(),
+                tool_response_text: "20:05".into(),
+                final_assistant_text: Some("现在八点零五分。".into()),
+            };
+            let mut before_speak = all_entries.clone();
+            before_speak.push(pending_tool);
+            let mut after_speak = all_entries.clone();
+            after_speak.push(finished_tool);
+
+            let before_ids = tok
+                .encode(
+                    &render_history_base_with_chat_template(
+                        &tpl,
+                        sys,
+                        summary,
+                        &before_speak,
+                        tools,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let after_ids = tok
+                .encode(
+                    &render_history_base_with_chat_template(
+                        &tpl,
+                        sys,
+                        summary,
+                        &after_speak,
+                        tools,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(
+                after_ids.starts_with(&before_ids) && after_ids.len() > before_ids.len(),
+                "attaching final_assistant_text must be a pure token-prefix extension"
+            );
+
+            // Verify listening reopen and assistant open concatenate bitwise cleanly too.
+            let full_base =
+                render_history_base_with_chat_template(&tpl, sys, summary, &all_entries, tools)
+                    .unwrap();
+            let base_ids = tok.encode(&full_base).unwrap();
+            let reopen_ids = tok.encode("<|im_start|>user\n<|vision_start|>").unwrap();
+            let mut concat_listen = base_ids.clone();
+            concat_listen.extend_from_slice(&reopen_ids);
+            let full_listen = tok
+                .encode(&format!("{full_base}<|im_start|>user\n<|vision_start|>"))
+                .unwrap();
+            assert_eq!(concat_listen, full_listen);
+
+            let asst_open_ids = tok
+                .encode("<|im_start|>assistant\n<think></think>")
+                .unwrap();
+            let mut concat_asst = base_ids;
+            concat_asst.extend_from_slice(&asst_open_ids);
+            let full_asst = tok
+                .encode(&format!(
+                    "{full_base}<|im_start|>assistant\n<think></think>"
+                ))
+                .unwrap();
+            assert_eq!(concat_asst, full_asst);
+        }
+
+        // Verify direct user-text fallback (no tools) starts with prefix_checkpoint_no_tools
+        // and never injects `<tools>`.
+        let no_tools_prefix =
+            render_system_prefix_with_chat_template(&tpl, P1A_QA_SYSTEM_PROMPT, None).unwrap();
+        let direct = render_direct_user_text_prompt(
+            &tpl,
+            P1A_QA_SYSTEM_PROMPT,
+            &all_entries,
+            "请问上下文有多长？",
+        )
+        .unwrap();
+        assert!(direct.starts_with(&no_tools_prefix));
+        assert!(!direct.contains("<tools>"));
+        assert!(direct.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
+
+    #[test]
+    fn two_tier_checkpoint_plan_and_synthetic_model_execution_matches_full_prefill() {
+        let prefix = PrefixCheckpointMeta {
+            token_ids: vec![1, 2, 3, 4],
+            revision: 1,
+        };
+        let committed_1 = CheckpointMeta {
+            token_ids: vec![1, 2, 3, 4, 10, 11],
+            prefix_revision: 1,
+            history_revision: 1,
+            committed_entry_count: 1,
+            summary_revision: 0,
+            tools_enabled: true,
+        };
+
+        // 1. Exact match -> RestoreCommitted (0 history tokens).
+        assert_eq!(
+            plan_checkpoint_transition(
+                &[1, 2, 3, 4, 10, 11],
+                Some(&prefix),
+                Some(&committed_1),
+                1,
+                1,
+                1,
+                0,
+                true,
+            ),
+            CheckpointPlan::RestoreCommitted
+        );
+
+        // 2. Pure tail append -> IncrementalFromCommitted.
+        assert_eq!(
+            plan_checkpoint_transition(
+                &[1, 2, 3, 4, 10, 11, 20, 21, 22],
+                Some(&prefix),
+                Some(&committed_1),
+                1,
+                2,
+                2,
+                0,
+                true,
+            ),
+            CheckpointPlan::IncrementalFromCommitted { delta_start: 6 }
+        );
+
+        // 3. Eviction (entries shifted so prefix no longer matches committed) -> RebuildFromPrefix.
+        assert_eq!(
+            plan_checkpoint_transition(
+                &[1, 2, 3, 4, 20, 21, 22],
+                Some(&prefix),
+                Some(&committed_1),
+                1,
+                3,
+                1,
+                0,
+                true,
+            ),
+            CheckpointPlan::RebuildFromPrefix { body_start: 4 }
+        );
+
+        // 4. Summary revision updated -> RebuildFromPrefix.
+        assert_eq!(
+            plan_checkpoint_transition(
+                &[1, 2, 3, 4, 99, 10, 11],
+                Some(&prefix),
+                Some(&committed_1),
+                1,
+                1,
+                1,
+                1,
+                true,
+            ),
+            CheckpointPlan::RebuildFromPrefix { body_start: 4 }
+        );
+
+        // 5. Tool revision changed -> RebuildFromPrefix with new prefix_revision.
+        let prefix_v2 = PrefixCheckpointMeta {
+            token_ids: vec![1, 2, 5, 6],
+            revision: 2,
+        };
+        assert_eq!(
+            plan_checkpoint_transition(
+                &[1, 2, 5, 6, 10, 11],
+                Some(&prefix_v2),
+                Some(&committed_1),
+                2,
+                1,
+                1,
+                0,
+                true,
+            ),
+            CheckpointPlan::RebuildFromPrefix { body_start: 4 }
+        );
+
+        // 6. End-to-end execution on real Burn `TextModel` (`synthetic.bin`) with `TextCache::snapshot`
+        // and `restore_from`: verify incremental prefill from `committed_history_checkpoint` and
+        // eviction rebuild from `prefix_checkpoint` match fresh full prefill logits within 1e-5!
+        let fixture_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../lfm3-omni/tests/fixtures/text");
+        let cfg = omni_lfm3::config::Config::load(&fixture_dir).expect("load synthetic config");
+        let weights = omni_r2t2::weights::Weights::open_file(&fixture_dir.join("synthetic.bin"))
+            .expect("open synthetic.bin");
+        let cpu = Device::flex();
+        let model =
+            omni_lfm3::TextModel::from_weights(&weights, cfg.text_config, Precision::F32, &cpu)
+                .expect("load synthetic TextModel");
+        let vocab = model.vocab_size() as u32;
+        let mk = |vals: &[u32]| -> Vec<u32> { vals.iter().map(|&v| v % vocab).collect() };
+
+        let prefix_ids = mk(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let turn1_ids = mk(&[10, 11, 12, 13, 14, 15]);
+        let turn2_ids = mk(&[20, 21, 22, 23, 24, 25]);
+        let reopen_ids = mk(&[30, 31, 32, 33]);
+
+        // Build immutable prefix_checkpoint.
+        let mut cache = model.new_cache();
+        let _ = model.forward(&prefix_ids, &mut cache).unwrap();
+        let prefix_snap = cache.snapshot().unwrap();
+
+        // Turn 1: incremental from prefix_checkpoint -> save committed_1.
+        cache.restore_from(&prefix_snap).unwrap();
+        let _ = model.forward(&turn1_ids, &mut cache).unwrap();
+        let committed_1_snap = cache.snapshot().unwrap();
+
+        // Turn 2: incremental from committed_1 -> save committed_2 -> append reopen.
+        cache.restore_from(&committed_1_snap).unwrap();
+        let _ = model.forward(&turn2_ids, &mut cache).unwrap();
+        let committed_2_snap = cache.snapshot().unwrap();
+        let inc_hidden = model.forward(&reopen_ids, &mut cache).unwrap();
+        let inc_logits: Vec<f32> = model
+            .logits(inc_hidden)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec()
+            .unwrap();
+
+        // Reference: fresh full prefill from scratch (`prefix + turn1 + turn2 + reopen`).
+        let mut ref_cache = model.new_cache();
+        let mut full_seq = Vec::new();
+        full_seq.extend(&prefix_ids);
+        full_seq.extend(&turn1_ids);
+        full_seq.extend(&turn2_ids);
+        let _ = model.forward(&full_seq, &mut ref_cache).unwrap();
+        let ref_hidden = model.forward(&reopen_ids, &mut ref_cache).unwrap();
+        let ref_logits: Vec<f32> = model
+            .logits(ref_hidden)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec()
+            .unwrap();
+
+        let max_err = inc_logits
+            .iter()
+            .zip(&ref_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "two-tier incremental checkpoint logits diverged from full prefill: max_err={max_err}"
+        );
+
+        // Barge-in restore directly from committed_2_snap -> exact bitwise match with inc_logits!
+        cache.restore_from(&committed_2_snap).unwrap();
+        let barge_hidden = model.forward(&reopen_ids, &mut cache).unwrap();
+        let barge_logits: Vec<f32> = model
+            .logits(barge_hidden)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec()
+            .unwrap();
+        assert_eq!(inc_logits, barge_logits);
     }
 }

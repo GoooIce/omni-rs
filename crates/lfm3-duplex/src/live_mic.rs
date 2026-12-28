@@ -892,6 +892,7 @@ impl LiveHistoryEntry {
 pub struct LiveTextHistory {
     entries: VecDeque<LiveHistoryEntry>,
     max_turns: usize,
+    history_revision: u64,
 }
 
 impl LiveTextHistory {
@@ -899,11 +900,19 @@ impl LiveTextHistory {
         Self {
             entries: VecDeque::with_capacity(max_turns.max(1) + 1),
             max_turns: max_turns.max(1),
+            history_revision: 0,
         }
     }
 
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
+    }
+
     pub fn clear(&mut self) {
-        self.entries.clear();
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.history_revision = self.history_revision.saturating_add(1);
+        }
     }
 
     /// Returns the full structured history entries in chronological order.
@@ -958,6 +967,7 @@ impl LiveTextHistory {
             self.entries.pop_front();
         }
         self.entries.push_back(entry);
+        self.history_revision = self.history_revision.saturating_add(1);
     }
 
     /// Appends a completed QA turn, skipping empty assistant replies and deduplicating consecutive
@@ -1044,6 +1054,7 @@ impl LiveTextHistory {
                 && id == call_id
             {
                 *slot = Some(trimmed.to_string());
+                self.history_revision = self.history_revision.saturating_add(1);
                 return true;
             }
         }
@@ -1065,6 +1076,7 @@ impl LiveTextHistory {
                 && id == call_id
             {
                 *slot = trimmed.to_string();
+                self.history_revision = self.history_revision.saturating_add(1);
                 return true;
             }
         }
@@ -1113,6 +1125,7 @@ impl LiveTextHistory {
                 && id == task_id
             {
                 *slot = trimmed.to_string();
+                self.history_revision = self.history_revision.saturating_add(1);
                 return true;
             }
         }

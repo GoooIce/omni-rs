@@ -401,6 +401,7 @@ mod tests {
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: false,
+            kv_compaction: None,
             tool_trigger: None,
         };
         let tr = LiveUserTranscript {
@@ -409,6 +410,7 @@ mod tests {
             asr_ms: 85.4,
             interrupted: false,
             kv_compacted: true,
+            kv_compaction: None,
         };
 
         let samples: Vec<(&str, P1aServerMessage)> = vec![

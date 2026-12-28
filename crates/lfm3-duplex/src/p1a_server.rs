@@ -1280,6 +1280,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     echo_suppressed: false,
                     needs_post_turn_asr: false,
                     kv_compacted: false,
+                    kv_compaction: None,
                     tool_trigger: None,
                 })
             };
@@ -1432,6 +1433,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 echo_suppressed: false,
                 needs_post_turn_asr: false,
                 kv_compacted: true,
+                kv_compaction: None,
                 tool_trigger: None,
             }))
         })();
@@ -1502,6 +1504,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     echo_suppressed: false,
                     needs_post_turn_asr: false,
                     kv_compacted: true,
+                    kv_compaction: None,
                     tool_trigger: None,
                 })
             };
@@ -1627,6 +1630,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     echo_suppressed: false,
                     needs_post_turn_asr: false,
                     kv_compacted: true,
+                    kv_compaction: None,
                     tool_trigger: None,
                 })
             };
@@ -2307,6 +2311,20 @@ impl ForegroundToolCoordinator {
             if self.current_turn_epoch.load(Ordering::Acquire) != turn_epoch {
                 return;
             }
+            if spoken_out.kv_compacted {
+                let mut payload = json!({
+                    "chunk_index": spoken_out.chunk_index,
+                    "turn_id": spoken_out.turn_id,
+                    "trigger": "tool_response_speak",
+                });
+                if let Some(stats) = spoken_out.kv_compaction {
+                    payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
+                    payload["prefill_tokens"] = json!(stats.prefill_tokens);
+                    payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                }
+                self.event_logger
+                    .log(self.ws_epoch, "kv_compacted", payload);
+            }
             let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::from_chunk_output(
                 &spoken_out,
             )));
@@ -2465,6 +2483,21 @@ impl ForegroundToolCoordinator {
                             "filler_sent": filler_sent,
                         }),
                     );
+                    if spoken_out.kv_compacted {
+                        let mut payload = json!({
+                            "chunk_index": spoken_out.chunk_index,
+                            "turn_id": spoken_out.turn_id,
+                            "trigger": "tool_response_speak",
+                        });
+                        if let Some(stats) = spoken_out.kv_compaction {
+                            payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
+                            payload["prefill_tokens"] = json!(stats.prefill_tokens);
+                            payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                        }
+                        coord
+                            .event_logger
+                            .log(coord.ws_epoch, "kv_compacted", payload);
+                    }
                 }
                 Ok(None) => {
                     // Session rejected stale turn_epoch silently; G1 cancelled response already recorded.
@@ -2818,6 +2851,19 @@ async fn handle_ws_session_async(
                                 "text_delta": out.text_delta,
                             }),
                         );
+                        if out.kv_compacted {
+                            let mut payload = json!({
+                                "chunk_index": out.chunk_index,
+                                "turn_id": out.turn_id,
+                                "trigger": "background_announcement_speak",
+                            });
+                            if let Some(stats) = out.kv_compaction {
+                                payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
+                                payload["prefill_tokens"] = json!(stats.prefill_tokens);
+                                payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                            }
+                            state.event_logger.log(my_epoch, "kv_compacted", payload);
+                        }
                         let telemetry = P1aServerMessage::from_chunk_output(&out);
                         if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
                             disconnect_reason = format!("write_announcement_telemetry_error: {e}");
@@ -3250,19 +3296,33 @@ async fn handle_ws_session_async(
                             }
                         }
                         if out.kv_compacted {
-                            eprintln!(
-                                "[serve-p1a ws#{my_epoch}] KV_COMPACTED ch=#{} turn=#{} event={:?}",
-                                out.chunk_index, out.turn_id, out.event,
-                            );
-                            state.event_logger.log(
-                                my_epoch,
-                                "kv_compacted",
-                                json!({
-                                    "chunk_index": out.chunk_index,
-                                    "turn_id": out.turn_id,
-                                    "trigger": out.event.as_deref().unwrap_or("step_chunk"),
-                                }),
-                            );
+                            if let Some(stats) = out.kv_compaction {
+                                eprintln!(
+                                    "[serve-p1a ws#{my_epoch}] KV_COMPACTED ch=#{} turn=#{} event={:?} mode={} prefill_tokens={} rebuild_ms={:.3}",
+                                    out.chunk_index,
+                                    out.turn_id,
+                                    out.event,
+                                    stats.rebuild_mode.as_str(),
+                                    stats.prefill_tokens,
+                                    stats.rebuild_ms,
+                                );
+                            } else {
+                                eprintln!(
+                                    "[serve-p1a ws#{my_epoch}] KV_COMPACTED ch=#{} turn=#{} event={:?}",
+                                    out.chunk_index, out.turn_id, out.event,
+                                );
+                            }
+                            let mut payload = json!({
+                                "chunk_index": out.chunk_index,
+                                "turn_id": out.turn_id,
+                                "trigger": out.event.as_deref().unwrap_or("step_chunk"),
+                            });
+                            if let Some(stats) = out.kv_compaction {
+                                payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
+                                payload["prefill_tokens"] = json!(stats.prefill_tokens);
+                                payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                            }
+                            state.event_logger.log(my_epoch, "kv_compacted", payload);
                         }
                         if !out.text_delta.is_empty()
                             && out.event.as_deref() != Some("BACKCHANNEL")
@@ -3350,18 +3410,30 @@ async fn handle_ws_session_async(
                                 }),
                             );
                             if tr.kv_compacted {
-                                eprintln!(
-                                    "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr",
-                                    tr.turn_id,
-                                );
-                                state.event_logger.log(
-                                    my_epoch,
-                                    "kv_compacted",
-                                    json!({
-                                        "turn_id": tr.turn_id,
-                                        "trigger": "post_turn_asr",
-                                    }),
-                                );
+                                if let Some(stats) = tr.kv_compaction {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr mode={} prefill_tokens={} rebuild_ms={:.3}",
+                                        tr.turn_id,
+                                        stats.rebuild_mode.as_str(),
+                                        stats.prefill_tokens,
+                                        stats.rebuild_ms,
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr",
+                                        tr.turn_id,
+                                    );
+                                }
+                                let mut payload = json!({
+                                    "turn_id": tr.turn_id,
+                                    "trigger": "post_turn_asr",
+                                });
+                                if let Some(stats) = tr.kv_compaction {
+                                    payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
+                                    payload["prefill_tokens"] = json!(stats.prefill_tokens);
+                                    payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                                }
+                                state.event_logger.log(my_epoch, "kv_compacted", payload);
                             }
                             let tr_msg = P1aServerMessage::from_user_transcript(&tr);
                             if let Err(e) = write_ws_server_msg_async(&mut writer, &tr_msg).await {
@@ -3402,6 +3474,25 @@ async fn handle_ws_session_async(
                                         )
                                         .await
                                     {
+                                        if direct_out.kv_compacted {
+                                            let mut payload = json!({
+                                                "chunk_index": direct_out.chunk_index,
+                                                "turn_id": direct_out.turn_id,
+                                                "trigger": "suppressed_tool_direct_speak",
+                                            });
+                                            if let Some(stats) = direct_out.kv_compaction {
+                                                payload["rebuild_mode"] =
+                                                    json!(stats.rebuild_mode.as_str());
+                                                payload["prefill_tokens"] =
+                                                    json!(stats.prefill_tokens);
+                                                payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                                            }
+                                            state.event_logger.log(
+                                                my_epoch,
+                                                "kv_compacted",
+                                                payload,
+                                            );
+                                        }
                                         let tel = P1aServerMessage::from_chunk_output(&direct_out);
                                         if let Err(e) =
                                             write_ws_server_msg_async(&mut writer, &tel).await
@@ -4680,6 +4771,7 @@ mod tests {
             echo_suppressed: false,
             needs_post_turn_asr: true,
             kv_compacted: false,
+            kv_compaction: None,
             tool_trigger: None,
         }));
         port.push_asr_outcome(Ok(Some(LiveUserTranscript {
@@ -4688,6 +4780,7 @@ mod tests {
             asr_ms: 62.5,
             interrupted: false,
             kv_compacted: true,
+            kv_compaction: None,
         })));
 
         let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>);
@@ -5327,6 +5420,7 @@ mod tests {
                             echo_suppressed: false,
                             needs_post_turn_asr: true,
                             kv_compacted: false,
+                            kv_compaction: None,
                             tool_trigger: None,
                         }));
                     }
@@ -5337,6 +5431,7 @@ mod tests {
                             asr_ms: 40.0,
                             interrupted: false,
                             kv_compacted: false,
+                            kv_compaction: None,
                         })));
                     }
                     WorkerCmd::InjectToolResponseAndSpeak { reply, .. } => {
@@ -5479,7 +5574,8 @@ mod tests {
             echo_resid_rms_db: -24.0,
             echo_suppressed: false,
             needs_post_turn_asr: false,
-            kv_compacted: true,
+            kv_compacted: false,
+            kv_compaction: None,
             tool_trigger: Some(ForegroundToolTrigger {
                 call_id: call_id.to_string(),
                 turn_epoch,
@@ -5751,6 +5847,7 @@ mod tests {
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: true,
+            kv_compaction: None,
             tool_trigger: None,
         }));
 
@@ -6128,6 +6225,7 @@ mod tests {
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: false,
+            kv_compaction: None,
             tool_trigger: None,
         }));
         // Chunk 2: hard barge-in bumping turn_epoch while bg-1 is STILL running (must NOT cancel bg-1!).
@@ -6157,6 +6255,7 @@ mod tests {
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: true,
+            kv_compaction: None,
             tool_trigger: None,
         }));
         // Chunk 3: user goes silent (Listening, is_speech=false), then STOPS sending PCM (mic paused!).
@@ -6186,6 +6285,7 @@ mod tests {
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: false,
+            kv_compaction: None,
             tool_trigger: None,
         }));
 
@@ -6823,6 +6923,7 @@ mod tests {
             asr_ms: 22.0,
             interrupted: false,
             kv_compacted: false,
+            kv_compaction: None,
         })));
 
         let server = AsyncLoopbackServer::start_with_tools(

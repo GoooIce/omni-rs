@@ -24,8 +24,9 @@ use crate::{
     p1a_engine::{EngineGateScorer, OmniP1aFrontModel, P1aDuplexEngine},
     p1a_gate::CausalAcousticStateV2,
     p1a_stepper::{
-        BARGE_RING_CAPACITY, BargeInFilterDecision, ListeningPreAction, P1aCoreMode,
-        P1aCoreStepper, P1aFrontModel, P1aGateScorer, P1aStepHooks, TurnEndKvAction,
+        BARGE_RING_CAPACITY, BargeInFilterDecision, CompactedHistoryPayload, KvCompactionStats,
+        ListeningPreAction, P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer,
+        P1aStepHooks, TurnEndKvAction,
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
     tool_runtime::{
@@ -134,6 +135,8 @@ pub struct LiveUserTranscript {
     pub asr_ms: f64,
     pub interrupted: bool,
     pub kv_compacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_compaction: Option<KvCompactionStats>,
 }
 
 /// Output produced by one 160 ms step of `LiveP1aSession`.
@@ -164,6 +167,7 @@ pub struct LiveP1aChunkOutput {
     pub echo_suppressed: bool,
     pub needs_post_turn_asr: bool,
     pub kv_compacted: bool,
+    pub kv_compaction: Option<KvCompactionStats>,
     pub tool_trigger: Option<ForegroundToolTrigger>,
 }
 
@@ -196,6 +200,7 @@ pub struct LiveP1aStepHooks {
     live_text_history: LiveTextHistory,
     completed_turns: usize,
     turn_audio_samples_emitted: usize,
+    kv_needs_listening_restore: bool,
 }
 
 impl Default for LiveP1aStepHooks {
@@ -223,6 +228,7 @@ impl LiveP1aStepHooks {
             live_text_history: LiveTextHistory::default(),
             completed_turns: 0,
             turn_audio_samples_emitted: 0,
+            kv_needs_listening_restore: false,
         }
     }
 
@@ -297,6 +303,7 @@ impl LiveP1aStepHooks {
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
         self.pending_user_pcm.clear();
+        self.kv_needs_listening_restore = false;
     }
 
     fn begin_direct_text_speak(&mut self, user_text: &str) {
@@ -306,6 +313,11 @@ impl LiveP1aStepHooks {
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
         self.pending_user_pcm.clear();
+        self.kv_needs_listening_restore = false;
+    }
+
+    fn mark_needs_listening_restore(&mut self) {
+        self.kv_needs_listening_restore = true;
     }
 
     fn attach_pending_tool_call_id(&mut self, call_id: &str) {
@@ -333,6 +345,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.live_text_history.clear();
         self.completed_turns = 0;
         self.turn_audio_samples_emitted = 0;
+        self.kv_needs_listening_restore = false;
     }
 
     fn condition_input_pcm<'a>(&mut self, raw_pcm: &'a [f32], mode: P1aCoreMode) -> Cow<'a, [f32]> {
@@ -371,6 +384,16 @@ impl P1aStepHooks for LiveP1aStepHooks {
         let voice_active = is_speech || (rms_db > -46.0 && snr_db > 6.0);
         self.turn_audio_buf
             .push_listening_chunk(pcm_16k, voice_active);
+
+        if self.kv_needs_listening_restore {
+            self.kv_needs_listening_restore = false;
+            self.idle_tracker.reset_turn();
+            return ListeningPreAction::RestoreCommittedCheckpoint {
+                event_name: None,
+                reset_acoustic_turn: false,
+                reset_listen_gate: false,
+            };
+        }
 
         match self.idle_tracker.step(is_pure_idle, self.completed_turns) {
             LiveIdleLeadAction::Normal => ListeningPreAction::Normal,
@@ -432,6 +455,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.idle_tracker.reset_turn();
         self.mic_conditioner.reset_turn_keep_noise_floor();
         self.pending_user_pcm.clear();
+        self.kv_needs_listening_restore = false;
 
         if let Some(call_id) = self.active_tool_speak_call_id.take() {
             let spoken = std::mem::take(&mut self.current_turn_asst_text);
@@ -490,9 +514,12 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 tool_call_id: None,
             });
         }
-        TurnEndKvAction::CompactNow {
-            reprime_audio_encoder: false,
-        }
+        // Defer KV compaction: the next step is almost always `open_tool_response_speaking_turn`
+        // or `open_direct_text_speaking_turn`, which immediately restores from checkpoint. If a
+        // listening chunk arrives before that (slow tool / confirmation / cancel / parse error),
+        // `kv_needs_listening_restore` lazily restores from `committed_history_checkpoint`.
+        self.kv_needs_listening_restore = true;
+        TurnEndKvAction::DeferCompaction
     }
 
     fn try_pop_pending_announcement(
@@ -516,12 +543,14 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
         self.pending_user_pcm.clear();
+        self.kv_needs_listening_restore = false;
     }
 
     fn on_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
         self.active_tool_speak_call_id = None;
         self.active_direct_user_text = None;
         self.active_announcement_task_id = None;
+        self.kv_needs_listening_restore = false;
         self.current_turn_asst_text.clear();
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
             self.pending_post_turn = Some(PendingPostTurnAsr {
@@ -556,6 +585,15 @@ impl P1aStepHooks for LiveP1aStepHooks {
 
     fn compacted_history_entries(&self) -> Vec<LiveHistoryEntry> {
         self.live_text_history.entries().iter().cloned().collect()
+    }
+
+    fn compacted_history_payload(&self) -> CompactedHistoryPayload {
+        CompactedHistoryPayload {
+            entries: self.live_text_history.entries().iter().cloned().collect(),
+            session_summary: None,
+            history_revision: self.live_text_history.history_revision(),
+            summary_revision: 0,
+        }
     }
 
     fn after_step_audio(&mut self, flush_playback: bool, audio_pcm_24k: Option<&[f32]>) {
@@ -763,6 +801,7 @@ where
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: step.kv_compacted,
+            kv_compaction: step.kv_compaction,
             tool_trigger: None,
         }))
     }
@@ -828,6 +867,7 @@ where
         let asr_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
         let mut kv_compacted = false;
+        let mut kv_compaction = None;
         if let Some(ref call_id) = pending.tool_call_id {
             self.stepper
                 .hooks_mut()
@@ -837,10 +877,11 @@ where
             self.stepper
                 .hooks_mut()
                 .push_completed_turn_history(&text, &pending.asst_text);
-            let entries = self.stepper.hooks().compacted_history_entries();
+            let payload = self.stepper.hooks().compacted_history_payload();
             self.stepper
                 .front_mut()
-                .rebuild_compacted_cache_entries(&entries, true)?;
+                .rebuild_compacted_cache_payload(&payload, true)?;
+            kv_compaction = self.stepper.front_mut().take_last_kv_compaction();
             self.runtime_stats.record_kv_compacted();
             kv_compacted = true;
         }
@@ -851,6 +892,7 @@ where
             asr_ms,
             interrupted: pending.interrupted,
             kv_compacted,
+            kv_compaction,
         }))
     }
 
@@ -864,10 +906,15 @@ where
         cancelled_response: &str,
     ) -> bool {
         let trimmed = trim_tool_response(cancelled_response);
-        self.stepper
+        let inserted = self
+            .stepper
             .hooks_mut()
             .live_text_history
-            .push_tool_interaction(call_id, user_text, tool_call_xml, &trimmed, None)
+            .push_tool_interaction(call_id, user_text, tool_call_xml, &trimmed, None);
+        if inserted {
+            self.stepper.hooks_mut().mark_needs_listening_restore();
+        }
+        inserted
     }
 
     /// Second-round spoken entry point after a foreground tool completes:
@@ -903,13 +950,13 @@ where
             .live_text_history
             .push_tool_interaction(call_id, user_text, tool_call_xml, &trimmed, None);
         self.stepper.hooks_mut().begin_tool_response_speak(call_id);
-        let entries = self.stepper.hooks().compacted_history_entries();
+        let payload = self.stepper.hooks().compacted_history_payload();
 
         let c_idx = self.chunk_index;
         self.chunk_index += 1;
         let step = self
             .stepper
-            .inject_tool_response_and_speak_step(c_idx, &entries)?;
+            .inject_tool_response_and_speak_step(c_idx, &payload)?;
 
         let event: Option<String> = step
             .events
@@ -969,6 +1016,7 @@ where
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: step.kv_compacted,
+            kv_compaction: step.kv_compaction,
             tool_trigger: None,
         }))
     }
@@ -985,14 +1033,14 @@ where
         if turn_epoch != self.turn_epoch {
             return Ok(None);
         }
-        let entries = self.stepper.hooks().compacted_history_entries();
+        let payload = self.stepper.hooks().compacted_history_payload();
         self.stepper.hooks_mut().begin_direct_text_speak(user_text);
 
         let c_idx = self.chunk_index;
         self.chunk_index += 1;
         let step = self
             .stepper
-            .speak_direct_user_text_step(c_idx, &entries, user_text)?;
+            .speak_direct_user_text_step(c_idx, &payload, user_text)?;
 
         let event: Option<String> = step
             .events
@@ -1052,6 +1100,7 @@ where
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: step.kv_compacted,
+            kv_compaction: step.kv_compaction,
             tool_trigger: None,
         }))
     }
@@ -1189,6 +1238,7 @@ where
             echo_suppressed: step.echo_suppressed,
             needs_post_turn_asr,
             kv_compacted: step.kv_compacted,
+            kv_compaction: step.kv_compaction,
             tool_trigger,
         })
     }
@@ -2097,5 +2147,142 @@ mod tests {
             &t2.call.name,
             &tr2.text
         ));
+    }
+
+    #[test]
+    fn tool_call_triggered_defers_redundant_rebuild_and_restores_lazily_on_listening_or_cancel() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let mut signals = vec![ScriptedChunkSignal::default(); 16];
+        signals[4] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.95,
+            p_barge: 0.0,
+        };
+        signals[9] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.95,
+            p_barge: 0.0,
+        };
+        let tool_xml = "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>";
+        let utt_tool_1 = ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(tool_xml)]);
+        let utt_spoken_1 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("现在八点。", 2, true)]);
+        let utt_tool_2 = ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(tool_xml)]);
+
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt_tool_1, utt_spoken_1, utt_tool_2]);
+        front.set_asr_transcripts(["现在几点了", "再查一下"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            17,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+
+        // Turn 1: TOOL_CALL_TRIGGERED must NOT perform a wasted KV rebuild!
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let trig1 = session.step_chunk(&sil).unwrap();
+        assert_eq!(trig1.event.as_deref(), Some("TOOL_CALL_TRIGGERED"));
+        assert!(
+            !trig1.kv_compacted,
+            "TOOL_CALL_TRIGGERED must defer KV rebuild instead of doing a wasted 1st rebuild"
+        );
+        assert_eq!(
+            session
+                .stepper()
+                .front()
+                .compacted_cache_payload_rebuilds
+                .len(),
+            0
+        );
+
+        let t1 = trig1.tool_trigger.expect("expected trigger 1");
+        let _ = session.run_post_turn_asr().unwrap();
+        let spoken1 = session
+            .inject_tool_response_and_speak(
+                &t1.call_id,
+                t1.turn_epoch,
+                "现在几点了",
+                tool_xml,
+                "20:00",
+            )
+            .unwrap()
+            .expect("tool response speak");
+        assert_eq!(spoken1.event.as_deref(), Some("UTTERANCE_EOS"));
+        assert!(spoken1.kv_compacted);
+        assert!(spoken1.kv_compaction.is_some());
+        // Only 1 post-speaking rebuild happened (the tool turn completion), never a wasted pre-tool rebuild!
+        assert_eq!(
+            session
+                .stepper()
+                .front()
+                .compacted_cache_payload_rebuilds
+                .len(),
+            1
+        );
+
+        // Turn 2: TOOL_CALL_TRIGGERED followed by a slow tool / user cancel -> next listening chunk
+        // lazily restores from committed_history_checkpoint BEFORE feeding listening audio!
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let trig2 = session.step_chunk(&sil).unwrap();
+        assert_eq!(trig2.event.as_deref(), Some("TOOL_CALL_TRIGGERED"));
+        assert!(!trig2.kv_compacted);
+        let t2 = trig2.tool_trigger.expect("expected trigger 2");
+        let _ = session.run_post_turn_asr().unwrap();
+
+        // Simulate user rejecting / cancelling the tool call while in Listening mode.
+        assert!(session.record_cancelled_tool_response(
+            &t2.call_id,
+            "再查一下",
+            tool_xml,
+            crate::tool_runtime::CANCELLED_REJECTED_TOOL_RESPONSE,
+        ));
+
+        let rebuilds_before_listen = session
+            .stepper()
+            .front()
+            .compacted_cache_payload_rebuilds
+            .len();
+        let lazy_listen = session.step_chunk(&sil).unwrap();
+        assert!(
+            lazy_listen.kv_compacted,
+            "next listening chunk after deferred tool trigger / cancel must lazily restore KV"
+        );
+        assert_eq!(
+            session
+                .stepper()
+                .front()
+                .compacted_cache_payload_rebuilds
+                .len(),
+            rebuilds_before_listen + 1
+        );
+        // Verify restore happened strictly BEFORE the listening audio seq was fed!
+        let kv_ops = &session.stepper().front().kv_ops;
+        let last_compact = kv_ops
+            .iter()
+            .rposition(|op| op.starts_with("compact("))
+            .expect("expected lazy compact op");
+        let last_listen = kv_ops
+            .iter()
+            .rposition(|op| op.starts_with("listen("))
+            .expect("expected listen op");
+        assert!(
+            last_compact < last_listen,
+            "lazy checkpoint restore must precede step_listening_audio: {kv_ops:?}"
+        );
     }
 }
