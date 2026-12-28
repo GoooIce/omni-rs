@@ -11,6 +11,7 @@ mod eval_io;
 mod http_codec;
 mod live_mic;
 mod live_session;
+pub mod mcp_client;
 mod p1a_engine;
 mod p1a_gate;
 mod p1a_protocol;
@@ -30,6 +31,12 @@ pub use eval_io::{
 pub use live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory};
 pub use live_session::{
     LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState,
+};
+pub use mcp_client::{
+    DEFAULT_MCP_RPC_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpClientManager, McpConfig,
+    McpDiscoveredTool, McpHttpClient, McpServerConfig, McpStdioClient, McpToolAnnotations,
+    McpToolExecutor, McpTransportKind, classify_mcp_side_effect, coerce_mcp_arguments,
+    extract_mcp_call_content, load_mcp_config, parse_mcp_config_str, parse_sse_jsonrpc_response,
 };
 pub use p1a_engine::{P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, summarize_p1a_outputs};
 pub use p1a_gate::{P1aGateConfigV2, P1aGatesV2};

@@ -4218,6 +4218,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "ureq 2.12.1",
 ]
 
 [[package]]
