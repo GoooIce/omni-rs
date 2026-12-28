@@ -245,6 +245,9 @@ pub struct LiveP1aChunkOutput {
     /// Populated when `YIELD_BARGE_IN` interrupts an active external streaming speak turn so
     /// the server can immediately abort the upstream SSE HTTP stream.
     pub cancelled_external_speak: Option<ExternalSpeakCancellation>,
+    /// Optional assistant reply origin label (`"front_2b"`, `"model_escalation"`, `"tool"`,
+    /// or `"background_announcement"`) for UI source badges and telemetry.
+    pub response_source: Option<String>,
 }
 
 struct PendingPostTurnAsr {
@@ -277,6 +280,7 @@ pub struct LiveP1aStepHooks {
     active_direct_user_text: Option<String>,
     active_announcement_task_id: Option<String>,
     active_external_speak: Option<(u64, String, String)>,
+    current_response_source: Option<String>,
     pending_announcements: PendingAnnouncementQueue,
     live_text_history: LiveTextHistory,
     completed_turns: usize,
@@ -310,6 +314,7 @@ impl LiveP1aStepHooks {
             active_direct_user_text: None,
             active_announcement_task_id: None,
             active_external_speak: None,
+            current_response_source: None,
             pending_announcements: PendingAnnouncementQueue::new(),
             live_text_history: LiveTextHistory::default(),
             completed_turns: 0,
@@ -454,10 +459,15 @@ impl LiveP1aStepHooks {
         idle
     }
 
+    pub fn current_response_source(&self) -> Option<&str> {
+        self.current_response_source.as_deref()
+    }
+
     fn begin_tool_response_speak(&mut self, call_id: &str) {
         self.active_tool_speak_call_id = Some(call_id.to_string());
         self.active_direct_user_text = None;
         self.active_external_speak = None;
+        self.current_response_source = Some("tool".to_string());
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
@@ -469,6 +479,7 @@ impl LiveP1aStepHooks {
         self.active_tool_speak_call_id = None;
         self.active_direct_user_text = Some(user_text.to_string());
         self.active_external_speak = None;
+        self.current_response_source = Some("front_2b".to_string());
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
@@ -506,6 +517,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.active_direct_user_text = None;
         self.active_announcement_task_id = None;
         self.active_external_speak = None;
+        self.current_response_source = None;
         self.pending_announcements.clear();
         self.live_text_history.clear();
         self.completed_turns = 0;
@@ -591,6 +603,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
     fn on_speak_onset(&mut self) {
         self.current_turn_id += 1;
         self.active_external_speak = None;
+        self.current_response_source = Some("front_2b".to_string());
         let turn_pcm = self.turn_audio_buf.take_turn_pcm();
         self.pending_asr_turn = Some((self.current_turn_id, turn_pcm));
         self.current_turn_asst_text.clear();
@@ -635,6 +648,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.active_direct_user_text = None;
         self.active_tool_speak_call_id = None;
         self.active_announcement_task_id = None;
+        self.current_response_source = None;
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
@@ -768,6 +782,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.active_announcement_task_id = Some(announcement.task_id.clone());
         self.active_tool_speak_call_id = None;
         self.active_external_speak = None;
+        self.current_response_source = Some("background_announcement".to_string());
         self.idle_tracker.reset_turn();
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
@@ -781,6 +796,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.active_direct_user_text = None;
         self.active_announcement_task_id = None;
         self.active_external_speak = Some((turn_epoch, user_text.to_string(), source.to_string()));
+        self.current_response_source = Some(source.to_string());
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
@@ -1181,6 +1197,7 @@ where
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: Some(source.to_string()),
         }))
     }
 
@@ -1374,6 +1391,7 @@ where
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: Some("background_announcement".to_string()),
         }))
     }
 
@@ -1605,6 +1623,7 @@ where
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: Some("tool".to_string()),
         }))
     }
 
@@ -1694,6 +1713,7 @@ where
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: Some("front_2b".to_string()),
         }))
     }
 
@@ -1861,6 +1881,25 @@ where
             && step.mode_after == P1aCoreMode::Listening
             && live_state == P1aLiveState::Listening;
         let skipped_user_transcripts = self.stepper.hooks_mut().take_skipped_user_transcripts();
+        let response_source = if live_state == P1aLiveState::Speaking
+            || matches!(
+                event.as_deref(),
+                Some(
+                    "SPEAK_ONSET"
+                        | "EXTERNAL_SPEAK_ONSET"
+                        | "TOOL_RESPONSE_SPEAK_ONSET"
+                        | "BACKGROUND_ANNOUNCEMENT_ONSET"
+                        | "UTTERANCE_EOS"
+                        | "UTTERANCE_MAXLEN_STOP"
+                )
+            ) {
+            self.stepper
+                .hooks()
+                .current_response_source()
+                .map(ToString::to_string)
+        } else {
+            None
+        };
 
         Ok(LiveP1aChunkOutput {
             chunk_index: step.chunk_index,
@@ -1895,6 +1934,7 @@ where
             tool_trigger,
             pre_speak_trigger,
             cancelled_external_speak: step.cancelled_external_speak,
+            response_source,
         })
     }
 }

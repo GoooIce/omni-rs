@@ -13,6 +13,7 @@ mod http_codec;
 mod live_mic;
 mod live_session;
 pub mod mcp_client;
+pub mod model_escalation;
 mod p1a_engine;
 mod p1a_gate;
 mod p1a_protocol;
@@ -57,6 +58,14 @@ pub use mcp_client::{
     McpDiscoveredTool, McpHttpClient, McpServerConfig, McpStdioClient, McpToolAnnotations,
     McpToolExecutor, McpTransportKind, classify_mcp_side_effect, coerce_mcp_arguments,
     extract_mcp_call_content, load_mcp_config, parse_mcp_config_str, parse_sse_jsonrpc_response,
+};
+pub use model_escalation::{
+    DEFAULT_ESCALATION_FILLER_GRACE_MS, DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS,
+    DEFAULT_ESCALATION_MAX_CHARS, DEFAULT_ESCALATION_MODEL, DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS,
+    EscalationRequest, EscalationStreamEvent, EscalationStreamProvider,
+    MAX_ESCALATION_HISTORY_TURNS, MODEL_ESCALATION_SYSTEM_PROMPT, MagpieSseEscalationProvider,
+    ModelEscalationConfig, SpokenClauseSplitter, SseLineAction, build_escalation_chat_messages,
+    parse_sse_data_line, sanitize_spoken_escalation_text,
 };
 pub use p1a_engine::{
     ASR_PCM_BUCKET_SECS, DEFAULT_ASR_MAX_TOKENS, INTERRUPTED_ASR_MAX_TOKENS, P1A_QA_SYSTEM_PROMPT,

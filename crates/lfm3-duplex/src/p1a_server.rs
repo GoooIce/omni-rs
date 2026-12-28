@@ -63,6 +63,10 @@ use crate::{
         LiveUserTranscript, P1aLiveState,
     },
     mcp_client::McpClientManager,
+    model_escalation::{
+        EscalationRequest, EscalationStreamEvent, EscalationStreamProvider,
+        MAX_ESCALATION_HISTORY_TURNS, MagpieSseEscalationProvider, ModelEscalationConfig,
+    },
     p1a_engine::P1aDuplexEngine,
     p1a_protocol::{
         AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
@@ -80,9 +84,9 @@ use crate::{
     },
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
-        FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ForegroundToolTrigger, GateDecision,
-        ParsedToolCall, SideEffectGate, ToolRegistry, ToolSpec, builtin_tool_matches_user_intent,
-        trim_tool_response,
+        FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, FillerKind, ForegroundToolTrigger,
+        GateDecision, ParsedToolCall, SideEffectGate, ToolRegistry, ToolSpec,
+        builtin_tool_matches_user_intent, trim_tool_response,
     },
 };
 
@@ -118,6 +122,7 @@ pub struct P1aServerConfig {
 pub struct P1aToolRuntimeHandle {
     pub registry: Arc<ToolRegistry>,
     pub tool_router: Arc<dyn ToolRouter>,
+    pub escalation_provider: Arc<dyn EscalationStreamProvider>,
     pub filler_cache: Arc<FillerAudioCache>,
     pub filler_grace_ms: u64,
     pub confirmation_timeout: Duration,
@@ -133,6 +138,9 @@ impl Default for P1aToolRuntimeHandle {
         Self {
             registry: Arc::new(ToolRegistry::with_builtins()),
             tool_router: Arc::new(SystemOneToolRouter::new(ToolRouterConfig::disabled())),
+            escalation_provider: Arc::new(MagpieSseEscalationProvider::new(
+                ModelEscalationConfig::disabled(),
+            )),
             filler_cache: Arc::new(FillerAudioCache::default()),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
@@ -533,6 +541,7 @@ async fn write_ws_server_msg_async<W: AsyncWrite + Unpin>(
 /// Asynchronous server-initiated WebSocket push event (tool status, background task updates,
 /// or proactive announcement audio) delivered via `tokio::select!` even while the client is idle.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum P1aServerPush {
     /// Structured JSON downlink message (e.g. `ToolCallEvent`, `BackgroundTaskEvent`,
     /// or proactive `Telemetry`).
@@ -1631,6 +1640,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     tool_trigger: None,
                     pre_speak_trigger: None,
                     cancelled_external_speak: None,
+                    response_source: None,
                 })
             };
             if let Ok(ref out) = outcome {
@@ -1791,6 +1801,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 tool_trigger: None,
                 pre_speak_trigger: None,
                 cancelled_external_speak: None,
+                response_source: Some("front_2b".into()),
             }))
         })();
         Box::pin(async move { res })
@@ -1867,6 +1878,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     tool_trigger: None,
                     pre_speak_trigger: None,
                     cancelled_external_speak: None,
+                    response_source: Some("tool".into()),
                 })
             };
             if let Some(ref out) = spoken
@@ -1983,6 +1995,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     s.to_string()
                 })
                 .unwrap_or_default();
+            let source_label = source.clone();
             g.active_external_speak = Some((turn_epoch, user_text, source, clauses, false));
             let chunk_index = g.next_chunk_index;
             g.next_chunk_index += 1;
@@ -2024,6 +2037,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 tool_trigger: None,
                 pre_speak_trigger: None,
                 cancelled_external_speak: None,
+                response_source: Some(source_label),
             };
             g.runtime_stats.record_chunk_outcome(
                 P1aLiveState::Speaking,
@@ -2206,6 +2220,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     tool_trigger: None,
                     pre_speak_trigger: None,
                     cancelled_external_speak: None,
+                    response_source: Some("background_announcement".into()),
                 })
             };
             if let Some(ref out) = spoken {
@@ -3150,6 +3165,393 @@ impl ForegroundToolCoordinator {
     }
 }
 
+struct ActiveForegroundEscalation {
+    turn_epoch: u64,
+    cancel_flag: Arc<AtomicBool>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+/// Per-connection asynchronous foreground `Model escalation` orchestrator implementing:
+/// - `250 ms` grace timer before playing a rotating pre-cached `FillerKind::Thinking` clip
+///   through `play_filler_clip` (`LiveEchoGuard` + barge-in controlled);
+/// - `6 s` first-clause timeout & upstream error fail-open fallback to local 2B direct speak;
+/// - `30 s` total streaming timeout & `turn_epoch`-fenced incremental `ClauseAudio` TTS pushes;
+/// - Instant cooperative upstream SSE cancellation via `Arc<AtomicBool>` on `YIELD_BARGE_IN`,
+///   `reset`, or disconnect.
+struct ForegroundEscalationCoordinator {
+    ws_epoch: u64,
+    current_turn_epoch: AtomicU64,
+    in_flight: Mutex<Option<ActiveForegroundEscalation>>,
+    session: Arc<dyn P1aSessionPort>,
+    tool_runtime: P1aToolRuntimeHandle,
+    event_logger: Arc<EventLogger>,
+}
+
+impl ForegroundEscalationCoordinator {
+    fn new(
+        ws_epoch: u64,
+        session: Arc<dyn P1aSessionPort>,
+        tool_runtime: P1aToolRuntimeHandle,
+        event_logger: Arc<EventLogger>,
+    ) -> Self {
+        Self {
+            ws_epoch,
+            current_turn_epoch: AtomicU64::new(0),
+            in_flight: Mutex::new(None),
+            session,
+            tool_runtime,
+            event_logger,
+        }
+    }
+
+    fn sync_turn_epoch(&self, turn_epoch: u64) {
+        let prev = self.current_turn_epoch.load(Ordering::Acquire);
+        if turn_epoch > prev {
+            self.current_turn_epoch.store(turn_epoch, Ordering::Release);
+        }
+    }
+
+    fn cancel_all_silent(&self, reset_epoch: bool) {
+        if let Ok(mut guard) = self.in_flight.lock()
+            && let Some(active) = guard.take()
+        {
+            active.cancel_flag.store(true, Ordering::Release);
+            active.abort_handle.abort();
+        }
+        if reset_epoch {
+            self.current_turn_epoch.store(0, Ordering::Release);
+        }
+    }
+
+    fn cancel_active_for_barge_in(&self) {
+        self.current_turn_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.in_flight.lock()
+            && let Some(active) = guard.take()
+        {
+            active.cancel_flag.store(true, Ordering::Release);
+            active.abort_handle.abort();
+        }
+    }
+
+    fn start_escalation(
+        self: &Arc<Self>,
+        turn_epoch: u64,
+        user_text: String,
+        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
+    ) {
+        self.cancel_all_silent(false);
+        self.sync_turn_epoch(turn_epoch);
+
+        let coord = Arc::clone(self);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_task = Arc::clone(&cancel_flag);
+        let started_at = Instant::now();
+
+        let handle = tokio::spawn(async move {
+            let cfg = coord.tool_runtime.escalation_provider.config().clone();
+            let ctx = coord
+                .session
+                .recent_conversation_context(MAX_ESCALATION_HISTORY_TURNS)
+                .await
+                .unwrap_or_default();
+            if cancel_task.load(Ordering::Acquire)
+                || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
+            {
+                cancel_task.store(true, Ordering::Release);
+                return;
+            }
+
+            let req = EscalationRequest {
+                turn_epoch,
+                user_text: user_text.clone(),
+                session_summary: ctx.session_summary,
+                recent_entries: ctx.recent_entries,
+                max_chars: cfg.max_chars,
+            };
+            let mut rx = coord
+                .tool_runtime
+                .escalation_provider
+                .start_stream(req, Arc::clone(&cancel_task));
+
+            let first_timeout_dur = Duration::from_millis(cfg.first_clause_timeout_ms.max(100));
+            let total_timeout_dur = Duration::from_millis(
+                cfg.total_timeout_ms
+                    .max(cfg.first_clause_timeout_ms.max(100)),
+            );
+            let filler_sleep = tokio::time::sleep(Duration::from_millis(cfg.filler_grace_ms));
+            tokio::pin!(filler_sleep);
+            let first_timeout = tokio::time::sleep(first_timeout_dur);
+            tokio::pin!(first_timeout);
+            let total_timeout = tokio::time::sleep(total_timeout_dur);
+            tokio::pin!(total_timeout);
+
+            let mut filler_sent = false;
+            let mut first_clause_opt: Option<String> = None;
+            let mut fallback_reason: Option<String> = None;
+
+            // Phase 1: wait for 1st clause with 250 ms thinking filler & 6 s first-clause timeout.
+            loop {
+                tokio::select! {
+                    biased;
+                    ev = rx.recv() => {
+                        match ev {
+                            Some(EscalationStreamEvent::Clause(clause)) => {
+                                let trimmed = clause.trim().to_string();
+                                if !trimmed.is_empty() {
+                                    first_clause_opt = Some(trimmed);
+                                    break;
+                                }
+                            }
+                            Some(EscalationStreamEvent::Done { .. }) | None => {
+                                fallback_reason = Some("empty_stream".into());
+                                break;
+                            }
+                            Some(EscalationStreamEvent::Error(err)) => {
+                                fallback_reason = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    _ = &mut filler_sleep, if cfg.filler_enabled && !filler_sent => {
+                        filler_sent = true;
+                        if !cancel_task.load(Ordering::Acquire)
+                            && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
+                        {
+                            let chunks_i16 = coord
+                                .tool_runtime
+                                .filler_cache
+                                .next_clip_i16_chunks_for(FillerKind::Thinking);
+                            if !chunks_i16.is_empty()
+                                && let Ok(Some(first_chunk_i16)) =
+                                    coord.session.play_filler_clip(turn_epoch, chunks_i16).await
+                                && !cancel_task.load(Ordering::Acquire)
+                                && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
+                            {
+                                let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
+                                coord.event_logger.log(
+                                    coord.ws_epoch,
+                                    "escalation_thinking_filler",
+                                    json!({
+                                        "turn_epoch": turn_epoch,
+                                        "elapsed_ms": started_at.elapsed().as_millis() as u64,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    _ = &mut first_timeout => {
+                        fallback_reason = Some("first_clause_timeout".into());
+                        break;
+                    }
+                }
+            }
+
+            if cancel_task.load(Ordering::Acquire)
+                || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
+            {
+                cancel_task.store(true, Ordering::Release);
+                return;
+            }
+
+            // Fail-open fallback to local 2B if no first clause arrived before error/EOF/6s timeout.
+            let Some(first_clause) = first_clause_opt else {
+                cancel_task.store(true, Ordering::Release);
+                let reason = fallback_reason.unwrap_or_else(|| "escalation_unavailable".into());
+                let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                eprintln!(
+                    "[serve-p1a ws#{}] ESCALATION_FALLBACK_LOCAL epoch={} ms={} filler={} reason={} user={:?}",
+                    coord.ws_epoch, turn_epoch, elapsed_ms, filler_sent, reason, user_text,
+                );
+                coord.event_logger.log(
+                    coord.ws_epoch,
+                    "escalation_fallback_local",
+                    json!({
+                        "turn_epoch": turn_epoch,
+                        "model": cfg.model,
+                        "reason": reason,
+                        "elapsed_ms": elapsed_ms,
+                        "filler_sent": filler_sent,
+                        "user_text": user_text,
+                    }),
+                );
+                if let Ok(Some(direct_out)) = coord
+                    .session
+                    .speak_direct_for_suppressed_tool(turn_epoch, user_text)
+                    .await
+                    && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
+                {
+                    let _ = push_tx.send(P1aServerPush::Message(
+                        P1aServerMessage::from_chunk_output(&direct_out),
+                    ));
+                    if let Some(pcm) = direct_out.audio_pcm_24k
+                        && !pcm.is_empty()
+                    {
+                        let _ = push_tx.send(P1aServerPush::AudioPcm24k(pcm));
+                    }
+                }
+                if let Ok(mut guard) = coord.in_flight.lock()
+                    && guard.as_ref().is_some_and(|a| a.turn_epoch == turn_epoch)
+                {
+                    *guard = None;
+                }
+                return;
+            };
+
+            // Phase 2: 1st clause arrived -> open external ClauseAudio TTS & stream remaining clauses.
+            let first_clause_ms = started_at.elapsed().as_millis() as u64;
+            match coord
+                .session
+                .begin_external_speak(
+                    turn_epoch,
+                    user_text.clone(),
+                    "model_escalation".into(),
+                    Some(first_clause.clone()),
+                )
+                .await
+            {
+                Ok(Some(onset_out)) => {
+                    if cancel_task.load(Ordering::Acquire)
+                        || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
+                    {
+                        cancel_task.store(true, Ordering::Release);
+                        return;
+                    }
+                    eprintln!(
+                        "[serve-p1a ws#{}] ESCALATION_ONSET epoch={} model={} first_clause_ms={} filler={} text={:?}",
+                        coord.ws_epoch,
+                        turn_epoch,
+                        cfg.model,
+                        first_clause_ms,
+                        filler_sent,
+                        first_clause,
+                    );
+                    coord.event_logger.log(
+                        coord.ws_epoch,
+                        "escalation_speak_onset",
+                        json!({
+                            "turn_epoch": turn_epoch,
+                            "model": cfg.model,
+                            "first_clause_ms": first_clause_ms,
+                            "filler_sent": filler_sent,
+                            "first_clause": first_clause,
+                            "user_text": user_text,
+                        }),
+                    );
+                    let _ = push_tx.send(P1aServerPush::Message(
+                        P1aServerMessage::from_chunk_output(&onset_out),
+                    ));
+                    if let Some(pcm) = onset_out.audio_pcm_24k
+                        && !pcm.is_empty()
+                    {
+                        let _ = push_tx.send(P1aServerPush::AudioPcm24k(pcm));
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    cancel_task.store(true, Ordering::Release);
+                    return;
+                }
+            }
+
+            let mut pushed_clauses = 1usize;
+            let mut total_chars = first_clause.chars().count();
+            let mut truncated_at_limit = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    ev = rx.recv() => {
+                        if cancel_task.load(Ordering::Acquire)
+                            || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
+                        {
+                            cancel_task.store(true, Ordering::Release);
+                            break;
+                        }
+                        match ev {
+                            Some(EscalationStreamEvent::Clause(clause)) => {
+                                total_chars += clause.chars().count();
+                                match coord.session.push_external_clause(turn_epoch, clause).await {
+                                    Ok(true) => pushed_clauses += 1,
+                                    Ok(false) | Err(_) => {
+                                        cancel_task.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(EscalationStreamEvent::Done { total_chars: tc, truncated_at_limit: trunc }) => {
+                                total_chars = total_chars.max(tc);
+                                truncated_at_limit = trunc;
+                                let _ = coord.session.finish_external_stream(turn_epoch).await;
+                                break;
+                            }
+                            None => {
+                                let _ = coord.session.finish_external_stream(turn_epoch).await;
+                                break;
+                            }
+                            Some(EscalationStreamEvent::Error(err)) => {
+                                coord.event_logger.log(
+                                    coord.ws_epoch,
+                                    "escalation_stream_error_after_onset",
+                                    json!({
+                                        "turn_epoch": turn_epoch,
+                                        "error": err,
+                                        "pushed_clauses": pushed_clauses,
+                                    }),
+                                );
+                                let _ = coord.session.finish_external_stream(turn_epoch).await;
+                                break;
+                            }
+                        }
+                    }
+                    _ = &mut total_timeout => {
+                        cancel_task.store(true, Ordering::Release);
+                        coord.event_logger.log(
+                            coord.ws_epoch,
+                            "escalation_total_timeout",
+                            json!({
+                                "turn_epoch": turn_epoch,
+                                "elapsed_ms": started_at.elapsed().as_millis() as u64,
+                                "pushed_clauses": pushed_clauses,
+                            }),
+                        );
+                        let _ = coord.session.finish_external_stream(turn_epoch).await;
+                        break;
+                    }
+                }
+            }
+
+            coord.event_logger.log(
+                coord.ws_epoch,
+                "escalation_stream_done",
+                json!({
+                    "turn_epoch": turn_epoch,
+                    "model": cfg.model,
+                    "elapsed_ms": started_at.elapsed().as_millis() as u64,
+                    "clauses": pushed_clauses,
+                    "total_chars": total_chars,
+                    "truncated_at_limit": truncated_at_limit,
+                    "cancelled": cancel_task.load(Ordering::Acquire),
+                }),
+            );
+
+            if let Ok(mut guard) = coord.in_flight.lock()
+                && guard.as_ref().is_some_and(|a| a.turn_epoch == turn_epoch)
+            {
+                *guard = None;
+            }
+        });
+
+        if let Ok(mut guard) = self.in_flight.lock()
+            && let Some(prev) = guard.replace(ActiveForegroundEscalation {
+                turn_epoch,
+                cancel_flag,
+                abort_handle: handle.abort_handle(),
+            })
+        {
+            prev.cancel_flag.store(true, Ordering::Release);
+            prev.abort_handle.abort();
+        }
+    }
+}
+
 fn build_ready_message(
     meta: &P1aServerMetadata,
     active_audio_temperature: f32,
@@ -3223,6 +3625,13 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
             .routing_mode()
             .as_str()
             .into(),
+        escalation_enabled: state.tool_runtime.escalation_provider.is_enabled(),
+        escalation_model: state
+            .tool_runtime
+            .escalation_provider
+            .config()
+            .model
+            .clone(),
     }
 }
 
@@ -3336,6 +3745,12 @@ async fn handle_ws_session_async(
         ws_epoch: my_epoch,
     };
     let tool_coordinator = Arc::new(ForegroundToolCoordinator::new(
+        my_epoch,
+        Arc::clone(&state.session),
+        state.tool_runtime.clone(),
+        Arc::clone(&state.event_logger),
+    ));
+    let escalation_coordinator = Arc::new(ForegroundEscalationCoordinator::new(
         my_epoch,
         Arc::clone(&state.session),
         state.tool_runtime.clone(),
@@ -3648,6 +4063,7 @@ async fn handle_ws_session_async(
                         audio_temperature,
                     } => {
                         tool_coordinator.cancel_all_silent(true);
+                        escalation_coordinator.cancel_all_silent(true);
                         state.tool_runtime.background_hub.cancel_all();
                         state
                             .tool_runtime
@@ -4090,6 +4506,8 @@ async fn handle_ws_session_async(
                         let tool_grace_start = out.tool_trigger.as_ref().map(|_| Instant::now());
                         if let Some(pre) = out.pre_speak_trigger {
                             pending_idle_asr_since = None;
+                            escalation_coordinator.cancel_all_silent(false);
+                            escalation_coordinator.sync_turn_epoch(pre.turn_epoch);
                             let asr_tr = state.session.run_post_turn_asr().await.ok().flatten();
                             let (user_text, asr_ms) = match asr_tr.as_ref() {
                                 Some(tr) => (tr.text.clone(), tr.asr_ms),
@@ -4186,7 +4604,10 @@ async fn handle_ws_session_async(
                                     candidate_tool: None,
                                     catalog,
                                     unified_mode: true,
-                                    allow_escalation: false,
+                                    allow_escalation: state
+                                        .tool_runtime
+                                        .escalation_provider
+                                        .is_enabled(),
                                     allow_background_delegation,
                                 };
                                 let decision = if state.tool_runtime.tool_router.is_enabled() {
@@ -4267,6 +4688,15 @@ async fn handle_ws_session_async(
                                 }));
 
                                 match target {
+                                    UnifiedRouteTarget::EscalateForeground
+                                        if state.tool_runtime.escalation_provider.is_enabled() =>
+                                    {
+                                        escalation_coordinator.start_escalation(
+                                            pre.turn_epoch,
+                                            user_text,
+                                            push_tx.clone(),
+                                        );
+                                    }
                                     UnifiedRouteTarget::Tool(selected_name)
                                         if state.meta.tools_enabled
                                             && state
@@ -4381,6 +4811,27 @@ async fn handle_ws_session_async(
                             }
                         } else {
                             pending_idle_asr_since = None;
+                        }
+                        if let Some(ref cancel) = out.cancelled_external_speak {
+                            escalation_coordinator.cancel_active_for_barge_in();
+                            state.event_logger.log(
+                                my_epoch,
+                                "external_speak_cancelled",
+                                json!({
+                                    "turn_epoch": cancel.turn_epoch,
+                                    "source": cancel.source,
+                                    "spoken_prefix": cancel.spoken_prefix,
+                                    "reason": "user_barge_in",
+                                }),
+                            );
+                        } else if out.flush_playback
+                            || out.state == P1aLiveState::BargeIn
+                            || matches!(
+                                out.event.as_deref(),
+                                Some("YIELD_BARGE_IN" | "SPEAK_ONSET")
+                            )
+                        {
+                            escalation_coordinator.cancel_active_for_barge_in();
                         }
                         if state.meta.tools_enabled {
                             if let Some(mut trigger) = out.tool_trigger {
@@ -4558,18 +5009,6 @@ async fn handle_ws_session_async(
                                     Some("YIELD_BARGE_IN" | "SPEAK_ONSET")
                                 )
                             {
-                                if let Some(ref cancel) = out.cancelled_external_speak {
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "external_speak_cancelled",
-                                        json!({
-                                            "turn_epoch": cancel.turn_epoch,
-                                            "source": cancel.source,
-                                            "spoken_prefix": cancel.spoken_prefix,
-                                            "reason": "user_barge_in",
-                                        }),
-                                    );
-                                }
                                 tool_coordinator.cancel_active_for_barge_in(&push_tx).await;
                             }
                         }
@@ -4591,6 +5030,7 @@ async fn handle_ws_session_async(
     }
 
     tool_coordinator.cancel_all_silent(false);
+    escalation_coordinator.cancel_all_silent(false);
     // Only clear shared BackgroundTaskHub when this connection is still the active owner so a
     // superseded connection exiting late cannot cancel tasks spawned by the newer ws_epoch.
     if state.active_ws_epoch.load(Ordering::Acquire) == my_epoch {
@@ -5507,9 +5947,16 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     } else {
         Arc::new(SystemOneToolRouter::new(ToolRouterConfig::disabled()))
     };
+    let escalation_cfg = config.run_spec.model_escalation_config(
+        &config.backend_delegation.base_url,
+        config.backend_delegation.api_key.clone(),
+    );
+    let escalation_provider: Arc<dyn EscalationStreamProvider> =
+        Arc::new(MagpieSseEscalationProvider::new(escalation_cfg));
     let tool_runtime = P1aToolRuntimeHandle {
         registry: tool_registry,
         tool_router,
+        escalation_provider,
         filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips(
             ready.filler_clips,
             ready.thinking_filler_clips,
@@ -5899,6 +6346,8 @@ mod tests {
             "pending_announcements",
             "tool_router_enabled",
             "tool_routing_mode",
+            "escalation_enabled",
+            "escalation_model",
         ]
         .into_iter()
         .collect();
@@ -6173,6 +6622,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
         port.push_asr_outcome(Ok(Some(LiveUserTranscript {
             turn_id: 1,
@@ -6835,6 +7285,7 @@ mod tests {
                             tool_trigger: None,
                             pre_speak_trigger: None,
                             cancelled_external_speak: None,
+                            response_source: Some("front_2b".into()),
                         }));
                     }
                     WorkerCmd::RunPostTurnAsr { reply } => {
@@ -7035,6 +7486,7 @@ mod tests {
             }),
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }
     }
 
@@ -7306,6 +7758,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
 
         let mut registry = ToolRegistry::with_builtins();
@@ -7689,6 +8142,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
         // Chunk 2: hard barge-in bumping turn_epoch while bg-1 is STILL running (must NOT cancel bg-1!).
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -7724,6 +8178,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
         // Chunk 3: user goes silent (Listening, is_speech=false), then STOPS sending PCM (mic paused!).
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -7759,6 +8214,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
 
         let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig {
@@ -8495,6 +8951,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
         // Chunk 1: Fast back-to-back Turn 2 EOS overwrites Turn 1 -> emits skipped turn 1 immediately.
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -8530,6 +8987,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
         // Chunk 2: 2nd silent listening chunk -> ready_for_idle_asr = true!
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -8565,6 +9023,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: None,
         }));
         port.push_asr_outcome(Ok(Some(LiveUserTranscript {
             turn_id: 2,
@@ -9047,6 +9506,7 @@ mod tests {
                     onset_h_t: vec![3.0, 4.0],
                 }),
                 cancelled_external_speak: None,
+                response_source: None,
             };
         let make_asr = |turn_id: u64, text: &str| LiveUserTranscript {
             turn_id,
@@ -9254,5 +9714,646 @@ mod tests {
         assert_eq!(feats[1]["resolved_route"], "tool:get_current_time");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn model_escalation_streams_with_thinking_filler_and_fails_open_on_timeout_or_error() {
+        use crate::live_session::PreSpeakRouteTrigger;
+        use crate::tool_router::{ESCALATE_FOREGROUND_CHOICE, StaticToolRouter, ToolRouteDecision};
+
+        #[derive(Clone)]
+        enum ScriptedEscBehavior {
+            SlowMultiClause { delay_ms: u64, clauses: Vec<String> },
+            TimeoutHang,
+            UpstreamError(String),
+        }
+
+        struct ScriptedEscalationProvider {
+            cfg: ModelEscalationConfig,
+            behaviors: Mutex<VecDeque<ScriptedEscBehavior>>,
+            cancel_flags: Mutex<Vec<Arc<AtomicBool>>>,
+        }
+
+        impl EscalationStreamProvider for ScriptedEscalationProvider {
+            fn config(&self) -> &ModelEscalationConfig {
+                &self.cfg
+            }
+
+            fn start_stream(
+                &self,
+                _request: EscalationRequest,
+                cancel_flag: Arc<AtomicBool>,
+            ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
+                if let Ok(mut g) = self.cancel_flags.lock() {
+                    g.push(Arc::clone(&cancel_flag));
+                }
+                let behavior = self
+                    .behaviors
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.pop_front())
+                    .unwrap_or(ScriptedEscBehavior::UpstreamError("exhausted".into()));
+                let (tx, rx) = tokio_mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    match behavior {
+                        ScriptedEscBehavior::SlowMultiClause { delay_ms, clauses } => {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            let mut total = 0usize;
+                            for c in clauses {
+                                if cancel_flag.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                total += c.chars().count();
+                                let _ = tx.send(EscalationStreamEvent::Clause(c));
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            let _ = tx.send(EscalationStreamEvent::Done {
+                                total_chars: total,
+                                truncated_at_limit: false,
+                            });
+                        }
+                        ScriptedEscBehavior::TimeoutHang => {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        ScriptedEscBehavior::UpstreamError(msg) => {
+                            let _ = tx.send(EscalationStreamEvent::Error(msg));
+                        }
+                    }
+                });
+                rx
+            }
+        }
+
+        let make_pre = |chunk_index: u64, turn_id: u64, turn_epoch: u64| LiveP1aChunkOutput {
+            chunk_index,
+            turn_id,
+            state: P1aLiveState::Listening,
+            event: Some("PRE_SPEAK_ROUTE_ONSET".into()),
+            flush_playback: false,
+            text_delta: String::new(),
+            audio_pcm_24k: None,
+            p_spk: 0.94,
+            p_bc: 0.02,
+            p_barge: 0.0,
+            rms_db: -22.0,
+            snr_db: 14.0,
+            is_speech: false,
+            latency_ms: 4.0,
+            gate_ms: 0.2,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 0,
+            turn_audio_ms: 0,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -22.0,
+            echo_suppressed: false,
+            needs_post_turn_asr: true,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
+            kv_compacted: false,
+            kv_compaction: None,
+            tool_trigger: None,
+            pre_speak_trigger: Some(PreSpeakRouteTrigger {
+                turn_epoch,
+                turn_id,
+                chunk_index,
+                p_spk: 0.94,
+                p_bc: 0.02,
+                onset_h_t: vec![1.0, 2.0],
+            }),
+            cancelled_external_speak: None,
+            response_source: None,
+        };
+        let make_asr = |turn_id: u64, text: &str| LiveUserTranscript {
+            turn_id,
+            text: text.into(),
+            asr_ms: 90.0,
+            interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 20.0,
+            decode_ms: 70.0,
+            decode_steps: text.chars().count(),
+            audio_ms: 1120,
+            kv_compacted: false,
+            kv_compaction: None,
+        };
+
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        // Turn 1: slow multi-clause (>45 ms grace -> plays thinking filler, then speaks clauses)
+        port.push_chunk_outcome(Ok(make_pre(0, 1, 1)));
+        port.push_asr_outcome(Ok(Some(make_asr(1, "解释量子纠缠"))));
+        // Turn 2: first-clause timeout -> fail-open to local 2B
+        port.push_chunk_outcome(Ok(make_pre(1, 2, 2)));
+        port.push_asr_outcome(Ok(Some(make_asr(2, "超时问题"))));
+        // Turn 3: upstream HTTP error -> immediate fail-open to local 2B
+        port.push_chunk_outcome(Ok(make_pre(2, 3, 3)));
+        port.push_asr_outcome(Ok(Some(make_asr(3, "报错问题"))));
+
+        let provider = Arc::new(ScriptedEscalationProvider {
+            cfg: ModelEscalationConfig {
+                model: "auto/deepseek-flash".into(),
+                first_clause_timeout_ms: 140,
+                total_timeout_ms: 1_000,
+                filler_enabled: true,
+                filler_grace_ms: 40,
+                ..ModelEscalationConfig::default()
+            },
+            behaviors: Mutex::new(VecDeque::from([
+                ScriptedEscBehavior::SlowMultiClause {
+                    delay_ms: 75,
+                    clauses: vec![
+                        "量子纠缠的核心是非定域关联。".into(),
+                        "测量其中一个粒子会立刻确定另一个的状态。".into(),
+                    ],
+                },
+                ScriptedEscBehavior::TimeoutHang,
+                ScriptedEscBehavior::UpstreamError("escalation_http_502".into()),
+            ])),
+            cancel_flags: Mutex::new(Vec::new()),
+        });
+
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            |req| {
+                assert!(req.allow_escalation);
+                ToolRouteDecision {
+                    selected_tool: None,
+                    escalate_foreground: true,
+                    raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
+                    confidence: 0.96,
+                    probabilities: BTreeMap::from([(ESCALATE_FOREGROUND_CHOICE.into(), 0.96)]),
+                    latency_ms: 10.0,
+                    fallback_reason: None,
+                }
+            },
+        ));
+        let runtime = P1aToolRuntimeHandle {
+            tool_router: router,
+            escalation_provider: Arc::clone(&provider) as Arc<dyn EscalationStreamProvider>,
+            filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips(
+                vec![vec![111i16; 320]],
+                vec![vec![777i16; 320]],
+            )),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            runtime,
+        )
+        .await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "EEEEEEEEEEEEEEEEEEEEEE==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+
+        // Turn 1: expect PRE_SPEAK_ROUTE_ONSET, UserTranscript, thinking filler binary audio,
+        // then EXTERNAL_SPEAK_ONSET with response_source == Some("model_escalation") + audio.
+        ws.send_binary(&pcm).await;
+        let mut saw_filler_bin = false;
+        let mut saw_ext_onset = false;
+        for _ in 0..8 {
+            match ws.recv_raw().await.expect("ws frame") {
+                WsMessage::Binary(raw) => {
+                    if !saw_ext_onset && raw.len() == 320 * 2 {
+                        saw_filler_bin = true;
+                    } else if saw_ext_onset {
+                        break;
+                    }
+                }
+                WsMessage::Text(txt) => {
+                    let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
+                    if let P1aServerMessage::Telemetry {
+                        event,
+                        text_delta,
+                        response_source,
+                        ..
+                    } = msg
+                        && event.as_deref() == Some("EXTERNAL_SPEAK_ONSET")
+                    {
+                        assert_eq!(text_delta, "量子纠缠的核心是非定域关联。");
+                        assert_eq!(response_source.as_deref(), Some("model_escalation"));
+                        saw_ext_onset = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_filler_bin,
+            "thinking filler must fire when 1st clause exceeds grace window"
+        );
+        assert!(
+            saw_ext_onset,
+            "must emit EXTERNAL_SPEAK_ONSET for escalation"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!port.played_fillers().is_empty());
+
+        // Turn 2: first-clause timeout (>140ms) -> fails open to local 2B direct speak.
+        ws.send_binary(&pcm).await;
+        let mut saw_timeout_fallback = false;
+        for _ in 0..10 {
+            match ws.recv_raw().await.expect("ws frame") {
+                WsMessage::Text(txt) => {
+                    let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
+                    if let P1aServerMessage::Telemetry {
+                        text_delta,
+                        response_source,
+                        ..
+                    } = msg
+                        && text_delta.contains("直接回答：超时问题")
+                    {
+                        assert_eq!(response_source.as_deref(), Some("front_2b"));
+                        saw_timeout_fallback = true;
+                        break;
+                    }
+                }
+                WsMessage::Binary(_) => {}
+                _ => {}
+            }
+        }
+        assert!(
+            saw_timeout_fallback,
+            "first-clause timeout must fail-open to local 2B"
+        );
+        let _ = ws.recv_raw().await; // audio frame of direct speak
+
+        // Turn 3: upstream HTTP error -> immediate fail-open to local 2B direct speak.
+        ws.send_binary(&pcm).await;
+        let mut saw_err_fallback = false;
+        for _ in 0..10 {
+            match ws.recv_raw().await.expect("ws frame") {
+                WsMessage::Text(txt) => {
+                    let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
+                    if let P1aServerMessage::Telemetry {
+                        text_delta,
+                        response_source,
+                        ..
+                    } = msg
+                        && text_delta.contains("直接回答：报错问题")
+                    {
+                        assert_eq!(response_source.as_deref(), Some("front_2b"));
+                        saw_err_fallback = true;
+                        break;
+                    }
+                }
+                WsMessage::Binary(_) => {}
+                _ => {}
+            }
+        }
+        assert!(
+            saw_err_fallback,
+            "upstream error must fail-open to local 2B"
+        );
+        let _ = ws.recv_raw().await; // audio frame of direct speak
+
+        // Turn 2's timed-out stream had its cancel_flag immediately set to true.
+        let flags = provider.cancel_flags.lock().unwrap().clone();
+        assert_eq!(flags.len(), 3);
+        assert!(
+            flags[1].load(Ordering::Acquire),
+            "timed-out escalation stream must set cancel_flag=true"
+        );
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn model_escalation_barge_in_sets_upstream_cancel_flag_and_commits_only_spoken_clause() {
+        use crate::clause_audio::{ClauseAudioConfig, SpeakMode};
+        use crate::p1a_gate::P1aGateConfigV2;
+        use crate::p1a_stepper::{
+            DirectProbGateScorer, InMemoryP1aFrontModel, ScriptedChunkSignal,
+        };
+        use crate::tool_router::{ESCALATE_FOREGROUND_CHOICE, StaticToolRouter, ToolRouteDecision};
+
+        // Wrap a real `LiveP1aSession::with_parts` in `P1aSessionPort` so the WebSocket server
+        // exercises the exact Wave 1 `P1aCoreStepper` + `LiveP1aStepHooks` barge-in & prefix commit!
+        struct LiveTestSessionPort {
+            session: Mutex<LiveP1aSession<InMemoryP1aFrontModel, DirectProbGateScorer>>,
+        }
+
+        impl P1aSessionPort for LiveTestSessionPort {
+            fn reset<'a>(
+                &'a self,
+                seed: Option<u64>,
+                audio_temperature: Option<f32>,
+            ) -> P1aSessionFuture<'a, Result<f32>> {
+                let res = (|| {
+                    let mut s = self.session.lock().unwrap();
+                    s.reset(seed, audio_temperature)?;
+                    Ok(s.audio_temperature())
+                })();
+                Box::pin(async move { res })
+            }
+
+            fn set_audio_temperature<'a>(
+                &'a self,
+                audio_temperature: f32,
+            ) -> P1aSessionFuture<'a, Result<f32>> {
+                let mut s = self.session.lock().unwrap();
+                s.set_audio_temperature(audio_temperature);
+                let t = s.audio_temperature();
+                Box::pin(async move { Ok(t) })
+            }
+
+            fn step_chunk<'a>(
+                &'a self,
+                pcm_16k: Vec<f32>,
+            ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>> {
+                let res = self.session.lock().unwrap().step_chunk(&pcm_16k);
+                Box::pin(async move { res })
+            }
+
+            fn run_post_turn_asr<'a>(
+                &'a self,
+            ) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>> {
+                let res = self.session.lock().unwrap().run_post_turn_asr();
+                Box::pin(async move { res })
+            }
+
+            fn runtime_stats(&self) -> LiveSessionRuntimeStats {
+                self.session.lock().unwrap().runtime_stats()
+            }
+
+            fn recent_conversation_context<'a>(
+                &'a self,
+                max_turns: usize,
+            ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
+                let ctx = self
+                    .session
+                    .lock()
+                    .unwrap()
+                    .recent_conversation_context(max_turns);
+                Box::pin(async move { Ok(ctx) })
+            }
+
+            fn begin_external_speak<'a>(
+                &'a self,
+                turn_epoch: u64,
+                user_text: String,
+                source: String,
+                initial_clause: Option<String>,
+            ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+                let res = self.session.lock().unwrap().begin_external_speak(
+                    turn_epoch,
+                    &user_text,
+                    &source,
+                    initial_clause.as_deref(),
+                );
+                Box::pin(async move { res })
+            }
+
+            fn push_external_clause<'a>(
+                &'a self,
+                turn_epoch: u64,
+                clause_text: String,
+            ) -> P1aSessionFuture<'a, Result<bool>> {
+                let res = self
+                    .session
+                    .lock()
+                    .unwrap()
+                    .push_external_clause(turn_epoch, &clause_text);
+                Box::pin(async move { res })
+            }
+
+            fn finish_external_stream<'a>(
+                &'a self,
+                turn_epoch: u64,
+            ) -> P1aSessionFuture<'a, Result<bool>> {
+                let res = self
+                    .session
+                    .lock()
+                    .unwrap()
+                    .finish_external_stream(turn_epoch);
+                Box::pin(async move { res })
+            }
+
+            fn cancel_external_speak<'a>(
+                &'a self,
+                turn_epoch: u64,
+            ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
+                let res = self
+                    .session
+                    .lock()
+                    .unwrap()
+                    .cancel_external_speak(turn_epoch);
+                Box::pin(async move { res })
+            }
+
+            fn bump_turn_epoch<'a>(&'a self) -> P1aSessionFuture<'a, Result<u64>> {
+                let ep = self.session.lock().unwrap().bump_turn_epoch();
+                Box::pin(async move { Ok(ep) })
+            }
+        }
+
+        struct HangingSecondClauseProvider {
+            cfg: ModelEscalationConfig,
+            captured_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        }
+
+        impl EscalationStreamProvider for HangingSecondClauseProvider {
+            fn config(&self) -> &ModelEscalationConfig {
+                &self.cfg
+            }
+
+            fn start_stream(
+                &self,
+                _request: EscalationRequest,
+                cancel_flag: Arc<AtomicBool>,
+            ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
+                *self.captured_cancel.lock().unwrap() = Some(Arc::clone(&cancel_flag));
+                let (tx, rx) = tokio_mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    // Clause 1 arrives immediately; clause 2 is queued; then stream stays open
+                    // so we can verify YIELD_BARGE_IN sets cancel_flag=true mid-clause-1!
+                    let _ = tx.send(EscalationStreamEvent::Clause("第一句先讲核心概念，".into()));
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = tx.send(EscalationStreamEvent::Clause("第二句不应写入历史。".into()));
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+                rx
+            }
+        }
+
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            barge_min_snr_db: 4.0,
+            tau_barge: 0.60,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(), // 0: sil
+            ScriptedChunkSignal::default(), // 1: sil
+            ScriptedChunkSignal::default(), // 2: speech
+            ScriptedChunkSignal::default(), // 3: speech
+            ScriptedChunkSignal {
+                p_bc: 0.05,
+                p_spk: 0.93,
+                p_barge: 0.0,
+            }, // 4: PRE_SPEAK_ROUTE_ONSET
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.96,
+            }, // 5: YIELD_BARGE_IN mid-clause-1!
+        ];
+        let mut front = InMemoryP1aFrontModel::new(signals, []);
+        front.set_external_chunks_per_clause(2);
+        front.set_asr_transcripts(["讲一下 Rust 异步原理"]);
+
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        live.set_pre_speak_intercept(true);
+
+        let port = Arc::new(LiveTestSessionPort {
+            session: Mutex::new(live),
+        });
+        let captured_cancel = Arc::new(Mutex::new(None));
+        let provider = Arc::new(HangingSecondClauseProvider {
+            cfg: ModelEscalationConfig {
+                model: "auto/deepseek-flash".into(),
+                filler_enabled: false,
+                ..ModelEscalationConfig::default()
+            },
+            captured_cancel: Arc::clone(&captured_cancel),
+        });
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            |_| ToolRouteDecision {
+                selected_tool: None,
+                escalate_foreground: true,
+                raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
+                confidence: 0.97,
+                probabilities: BTreeMap::new(),
+                latency_ms: 8.0,
+                fallback_reason: None,
+            },
+        ));
+        let runtime = P1aToolRuntimeHandle {
+            tool_router: router,
+            escalation_provider: provider,
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            runtime,
+        )
+        .await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "BBBBBBBBBBBBBBBBBBBBBB==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        let sil = pcm_f32_to_le_i16_bytes(&vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        let voiced_f32: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                0.30 * (2.0 * std::f32::consts::PI * (240.0 + 420.0 * t) * t).sin()
+            })
+            .collect();
+        let voiced = pcm_f32_to_le_i16_bytes(&voiced_f32);
+
+        // Chunks 0..=3: listening speech
+        for c in 0..4 {
+            ws.send_binary(if c < 2 { &sil } else { &voiced }).await;
+            let _ = ws.recv_server_msg().await;
+        }
+
+        // Chunk 4: triggers PRE_SPEAK_ROUTE_ONSET -> escalation opens clause 1!
+        ws.send_binary(&sil).await;
+        let mut saw_ext_onset = false;
+        for _ in 0..8 {
+            match ws.recv_raw().await.expect("ws frame") {
+                WsMessage::Text(txt) => {
+                    let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
+                    if let P1aServerMessage::Telemetry {
+                        event,
+                        text_delta,
+                        response_source,
+                        ..
+                    } = msg
+                        && event.as_deref() == Some("EXTERNAL_SPEAK_ONSET")
+                    {
+                        assert_eq!(text_delta, "第一句先讲核心概念，");
+                        assert_eq!(response_source.as_deref(), Some("model_escalation"));
+                        saw_ext_onset = true;
+                    }
+                }
+                WsMessage::Binary(_) if saw_ext_onset => break,
+                _ => {}
+            }
+        }
+        assert!(saw_ext_onset);
+
+        // Give clause 2 time to be queued in the stepper (not yet spoken!).
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let cancel_flag = captured_cancel
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("provider cancel_flag captured");
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "cancel_flag should still be false before barge-in"
+        );
+
+        // Chunk 5: user hard barges in mid-clause-1!
+        ws.send_binary(&voiced).await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry {
+                event,
+                flush_playback,
+                ..
+            } => {
+                assert_eq!(event.as_deref(), Some("YIELD_BARGE_IN"));
+                assert!(flush_playback);
+            }
+            other => panic!("expected YIELD_BARGE_IN telemetry, got {other:?}"),
+        }
+
+        // Upstream SSE cancel_flag MUST immediately flip to true!
+        assert!(
+            cancel_flag.load(Ordering::Acquire),
+            "YIELD_BARGE_IN must immediately set upstream SSE cancel_flag=true"
+        );
+
+        // LiveTextHistory MUST contain ONLY the spoken clause 1 prefix — NEVER queued clause 2!
+        let turns = port.session.lock().unwrap().text_history().turns();
+        assert_eq!(
+            turns,
+            vec![(
+                "讲一下 Rust 异步原理".to_string(),
+                "第一句先讲核心概念，".to_string()
+            )]
+        );
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
     }
 }

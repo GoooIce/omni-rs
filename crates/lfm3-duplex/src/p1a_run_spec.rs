@@ -15,6 +15,10 @@ use crate::{
         MAX_CLAUSE_MAX_CHARS, MIN_CLAUSE_MAX_CHARS, MIN_FIRST_CLAUSE_MAX_CHARS, SpeakMode,
     },
     error::{DuplexError, Result},
+    model_escalation::{
+        DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS, DEFAULT_ESCALATION_MAX_CHARS,
+        DEFAULT_ESCALATION_MODEL, DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS, ModelEscalationConfig,
+    },
     runtime::FrontModelPolicy,
     tool_router::{
         DEFAULT_DECISION_BASE_URL, DEFAULT_DECISION_MODEL, ToolRouterConfig, ToolRoutingMode,
@@ -212,6 +216,22 @@ fn default_decision_model() -> String {
     DEFAULT_DECISION_MODEL.to_string()
 }
 
+fn default_escalation_model() -> String {
+    DEFAULT_ESCALATION_MODEL.to_string()
+}
+
+fn default_escalation_first_clause_timeout_ms() -> u64 {
+    DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS
+}
+
+fn default_escalation_total_timeout_ms() -> u64 {
+    DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS
+}
+
+fn default_escalation_max_chars() -> usize {
+    DEFAULT_ESCALATION_MAX_CHARS
+}
+
 /// Unified `P1aContinuous` inference, clause segmentation, and front-model policy specification.
 ///
 /// Flattened directly into both `eval-p1a` and `serve-p1a` CLI definitions under `feature = "native"`
@@ -332,6 +352,49 @@ pub struct P1aRunSpec {
     )]
     #[serde(default)]
     pub tool_routing_mode: ToolRoutingMode,
+
+    /// Optional OpenAI-compatible SSE base URL for foreground `Model escalation`
+    /// (defaults to `--backend-base-url`, i.e. `http://127.0.0.1:3425/v1`).
+    #[cfg_attr(feature = "native", arg(long))]
+    #[serde(default)]
+    pub escalation_base_url: Option<String>,
+
+    /// Foreground `Model escalation` model ID (`off` or empty disables; default `auto/deepseek-flash`).
+    #[cfg_attr(
+        feature = "native",
+        arg(long, default_value = DEFAULT_ESCALATION_MODEL)
+    )]
+    #[serde(default = "default_escalation_model")]
+    pub escalation_model: String,
+
+    /// Maximum wait (ms) for the first spoken clause from `Model escalation` before fail-open to local 2B (default: 6000).
+    #[cfg_attr(
+        feature = "native",
+        arg(long, default_value_t = DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS)
+    )]
+    #[serde(default = "default_escalation_first_clause_timeout_ms")]
+    pub escalation_first_clause_timeout_ms: u64,
+
+    /// End-to-end streaming timeout (ms) for foreground `Model escalation` (default: 30000).
+    #[cfg_attr(
+        feature = "native",
+        arg(long, default_value_t = DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS)
+    )]
+    #[serde(default = "default_escalation_total_timeout_ms")]
+    pub escalation_total_timeout_ms: u64,
+
+    /// Hard spoken character limit for foreground `Model escalation` (default: 450).
+    #[cfg_attr(
+        feature = "native",
+        arg(long, default_value_t = DEFAULT_ESCALATION_MAX_CHARS)
+    )]
+    #[serde(default = "default_escalation_max_chars")]
+    pub escalation_max_chars: usize,
+
+    /// Disable the 250 ms pre-cached thinking filler clip during foreground `Model escalation`.
+    #[cfg_attr(feature = "native", arg(long))]
+    #[serde(default)]
+    pub no_escalation_filler: bool,
 }
 
 impl Default for P1aRunSpec {
@@ -352,6 +415,12 @@ impl Default for P1aRunSpec {
             decision_base_url: default_decision_base_url(),
             decision_model: default_decision_model(),
             tool_routing_mode: ToolRoutingMode::default(),
+            escalation_base_url: None,
+            escalation_model: default_escalation_model(),
+            escalation_first_clause_timeout_ms: DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS,
+            escalation_total_timeout_ms: DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS,
+            escalation_max_chars: DEFAULT_ESCALATION_MAX_CHARS,
+            no_escalation_filler: false,
         }
     }
 }
@@ -404,6 +473,24 @@ impl P1aRunSpec {
                 self.clause_max_chars, MIN_CLAUSE_MAX_CHARS, MAX_CLAUSE_MAX_CHARS
             )));
         }
+        if self.escalation_first_clause_timeout_ms < 100 {
+            return Err(DuplexError::Protocol(format!(
+                "invalid escalation_first_clause_timeout_ms {}: expected >= 100",
+                self.escalation_first_clause_timeout_ms
+            )));
+        }
+        if self.escalation_total_timeout_ms < self.escalation_first_clause_timeout_ms {
+            return Err(DuplexError::Protocol(format!(
+                "invalid escalation_total_timeout_ms {}: expected >= escalation_first_clause_timeout_ms ({})",
+                self.escalation_total_timeout_ms, self.escalation_first_clause_timeout_ms
+            )));
+        }
+        if self.escalation_max_chars < 32 {
+            return Err(DuplexError::Protocol(format!(
+                "invalid escalation_max_chars {}: expected >= 32",
+                self.escalation_max_chars
+            )));
+        }
         self.front_model_policy()?;
         Ok(())
     }
@@ -453,6 +540,32 @@ impl P1aRunSpec {
             decision_model: self.decision_model.clone(),
             routing_mode: self.tool_routing_mode,
             ..ToolRouterConfig::default()
+        }
+    }
+
+    /// Builds a [`ModelEscalationConfig`] resolving `--escalation-base-url` (falling back to
+    /// `fallback_base_url`, i.e. `--backend-base-url`) and all escalation timeout/cap flags.
+    pub fn model_escalation_config(
+        &self,
+        fallback_base_url: &str,
+        api_key: Option<String>,
+    ) -> ModelEscalationConfig {
+        let base_url = self
+            .escalation_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_base_url)
+            .to_string();
+        ModelEscalationConfig {
+            base_url,
+            model: self.escalation_model.clone(),
+            api_key,
+            first_clause_timeout_ms: self.escalation_first_clause_timeout_ms,
+            total_timeout_ms: self.escalation_total_timeout_ms,
+            max_chars: self.escalation_max_chars,
+            filler_enabled: !self.no_escalation_filler,
+            ..ModelEscalationConfig::default()
         }
     }
 }
@@ -700,6 +813,17 @@ mod tests {
             "devnas/spark-thx02/THX-02",
             "--tool-routing-mode",
             "two-stage",
+            "--escalation-base-url",
+            "http://127.0.0.1:5555/v1",
+            "--escalation-model",
+            "auto/deepseek-flash",
+            "--escalation-first-clause-timeout-ms",
+            "4500",
+            "--escalation-total-timeout-ms",
+            "20000",
+            "--escalation-max-chars",
+            "320",
+            "--no-escalation-filler",
         ])
         .unwrap();
 
@@ -718,10 +842,32 @@ mod tests {
         assert_eq!(parsed.spec.decision_model, "devnas/spark-thx02/THX-02");
         assert_eq!(parsed.spec.tool_routing_mode, ToolRoutingMode::TwoStage);
         assert!(parsed.spec.tool_router_config().is_enabled());
+        let esc_cfg = parsed
+            .spec
+            .model_escalation_config("http://127.0.0.1:3425/v1", None);
+        assert!(esc_cfg.is_enabled());
+        assert_eq!(esc_cfg.base_url, "http://127.0.0.1:5555/v1");
+        assert_eq!(esc_cfg.model, "auto/deepseek-flash");
+        assert_eq!(esc_cfg.first_clause_timeout_ms, 4500);
+        assert_eq!(esc_cfg.total_timeout_ms, 20000);
+        assert_eq!(esc_cfg.max_chars, 320);
+        assert!(!esc_cfg.filler_enabled);
 
-        let off = Harness::try_parse_from(["harness", "--decision-model", "off"]).unwrap();
+        let off = Harness::try_parse_from([
+            "harness",
+            "--decision-model",
+            "off",
+            "--escalation-model",
+            "off",
+        ])
+        .unwrap();
         assert!(!off.spec.tool_router_config().is_enabled());
         assert_eq!(off.spec.tool_routing_mode, ToolRoutingMode::UnifiedPreSpeak);
+        let esc_off = off
+            .spec
+            .model_escalation_config("http://127.0.0.1:9999/v1", None);
+        assert!(!esc_off.is_enabled());
+        assert_eq!(esc_off.base_url, "http://127.0.0.1:9999/v1");
         assert_eq!(parsed.spec.max_loop_passes, 3);
         parsed.spec.validate().unwrap();
         assert_eq!(

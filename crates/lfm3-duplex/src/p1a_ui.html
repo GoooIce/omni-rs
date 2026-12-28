@@ -476,6 +476,49 @@
       background: var(--surface);
     }
 
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .source-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      line-height: 1.5;
+      border: 1px solid transparent;
+    }
+
+    .source-badge.source-front_2b {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.28);
+    }
+
+    .source-badge.source-model_escalation {
+      background: rgba(168, 85, 247, 0.16);
+      color: #d8b4fe;
+      border-color: rgba(168, 85, 247, 0.34);
+    }
+
+    .source-badge.source-tool {
+      background: rgba(34, 197, 94, 0.15);
+      color: #86efac;
+      border-color: rgba(34, 197, 94, 0.30);
+    }
+
+    .source-badge.source-background_announcement {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.32);
+    }
+
     .tasks-header {
       display: flex;
       align-items: center;
@@ -1125,12 +1168,29 @@
       elError.classList.add('visible');
     }
 
-    function appendMessage(kind, meta, body) {
+    function formatResponseSourceBadge(source) {
+      if (source === 'front_2b') return { label: '本地 2B', cls: 'source-front_2b' };
+      if (source === 'model_escalation') return { label: '大模型接管', cls: 'source-model_escalation' };
+      if (source === 'tool') return { label: '工具回复', cls: 'source-tool' };
+      if (source === 'background_announcement') return { label: '后台汇报', cls: 'source-background_announcement' };
+      return null;
+    }
+
+    function appendMessage(kind, meta, body, responseSource) {
       const div = document.createElement('div');
       div.className = `msg ${kind}`;
       const m = document.createElement('div');
       m.className = 'msg-meta';
-      m.textContent = meta;
+      const metaLabel = document.createElement('span');
+      metaLabel.textContent = meta;
+      m.appendChild(metaLabel);
+      const badgeInfo = formatResponseSourceBadge(responseSource);
+      if (badgeInfo) {
+        const badge = document.createElement('span');
+        badge.className = `source-badge ${badgeInfo.cls}`;
+        badge.textContent = badgeInfo.label;
+        m.appendChild(badge);
+      }
       const b = document.createElement('div');
       b.className = 'msg-body';
       b.textContent = body;
@@ -1175,10 +1235,15 @@
       elTranscript.scrollTop = elTranscript.scrollHeight;
     }
 
-    function appendAssistantDelta(chunkIdx, text) {
+    function appendAssistantDelta(chunkIdx, text, responseSource) {
       if (!text) return;
       if (!activeAssistantMsg) {
-        activeAssistantMsg = appendMessage('assistant', `助手回复 · #${chunkIdx}`, text);
+        activeAssistantMsg = appendMessage(
+          'assistant',
+          `助手回复 · #${chunkIdx}`,
+          text,
+          responseSource || 'front_2b',
+        );
       } else {
         activeAssistantMsg.textContent += text;
         elTranscript.scrollTop = elTranscript.scrollHeight;
@@ -1363,17 +1428,31 @@
       } else if (t.event === 'BACKGROUND_ANNOUNCEMENT_ONSET') {
         closeAssistantTurn();
         if (t.text_delta) {
-          activeAssistantMsg = appendMessage('announcement', `后台任务主动播报 · #${t.chunk_index}`, t.text_delta);
+          activeAssistantMsg = appendMessage(
+            'announcement',
+            `后台任务主动播报 · #${t.chunk_index}`,
+            t.text_delta,
+            t.response_source || 'background_announcement',
+          );
         }
-      } else if (t.event === 'SPEAK_ONSET') {
+      } else if (
+        t.event === 'SPEAK_ONSET'
+        || t.event === 'EXTERNAL_SPEAK_ONSET'
+        || t.event === 'TOOL_RESPONSE_SPEAK_ONSET'
+      ) {
         closeAssistantTurn();
         if (t.turn_id) ensureUserPlaceholder(t.turn_id, t.chunk_index);
-        if (t.text_delta) appendAssistantDelta(t.chunk_index, t.text_delta);
+        const inferredSource = t.response_source || (
+          t.event === 'EXTERNAL_SPEAK_ONSET' ? 'model_escalation'
+            : t.event === 'TOOL_RESPONSE_SPEAK_ONSET' ? 'tool'
+            : 'front_2b'
+        );
+        if (t.text_delta) appendAssistantDelta(t.chunk_index, t.text_delta, inferredSource);
       } else if (t.state === 'SPEAKING' && t.text_delta) {
         if (t.turn_id && !userBubbleByTurnId.has(t.turn_id)) {
           ensureUserPlaceholder(t.turn_id, t.chunk_index);
         }
-        appendAssistantDelta(t.chunk_index, t.text_delta);
+        appendAssistantDelta(t.chunk_index, t.text_delta, t.response_source);
       } else if (
         (t.event === 'UTTERANCE_EOS' || t.event === 'UTTERANCE_MAXLEN_STOP')
         && t.text_delta
@@ -1381,7 +1460,7 @@
         if (t.turn_id && !userBubbleByTurnId.has(t.turn_id)) {
           ensureUserPlaceholder(t.turn_id, t.chunk_index);
         }
-        appendAssistantDelta(t.chunk_index, t.text_delta);
+        appendAssistantDelta(t.chunk_index, t.text_delta, t.response_source);
       }
 
       if (t.event === 'UTTERANCE_EOS' || t.event === 'UTTERANCE_MAXLEN_STOP') {

@@ -152,6 +152,8 @@ pub enum P1aServerMessage {
         ttfa_mixed_ms: Option<f64>,
         ttfa_first_audio_ms: Option<f64>,
         audio_temperature: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_source: Option<String>,
     },
     UserTranscript {
         turn_id: u64,
@@ -236,6 +238,7 @@ impl P1aServerMessage {
             ttfa_mixed_ms: out.ttfa_mixed_ms,
             ttfa_first_audio_ms: out.ttfa_first_audio_ms,
             audio_temperature: out.audio_temperature,
+            response_source: out.response_source.clone(),
         }
     }
 
@@ -322,6 +325,10 @@ pub struct P1aHealthResponse {
     pub tool_router_enabled: bool,
     #[serde(default)]
     pub tool_routing_mode: String,
+    #[serde(default)]
+    pub escalation_enabled: bool,
+    #[serde(default)]
+    pub escalation_model: String,
 }
 
 #[cfg(test)]
@@ -419,6 +426,7 @@ mod tests {
             tool_trigger: None,
             pre_speak_trigger: None,
             cancelled_external_speak: None,
+            response_source: Some("front_2b".into()),
         };
         let tr = LiveUserTranscript {
             turn_id: 2,
@@ -524,6 +532,13 @@ mod tests {
             "awaiting_confirmation",
             "queued_for_announcement",
             "BACKGROUND_ANNOUNCEMENT_ONSET",
+            "EXTERNAL_SPEAK_ONSET",
+            "TOOL_RESPONSE_SPEAK_ONSET",
+            "response_source",
+            "本地 2B",
+            "大模型接管",
+            "工具回复",
+            "后台汇报",
             "前台工具",
             "后台委派",
             "确认执行",

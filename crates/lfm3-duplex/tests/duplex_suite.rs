@@ -606,6 +606,7 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
         tool_trigger: None,
         pre_speak_trigger: None,
         cancelled_external_speak: None,
+        response_source: Some("front_2b".into()),
     }));
 
     let cfg_cmd: P1aClientControl =
