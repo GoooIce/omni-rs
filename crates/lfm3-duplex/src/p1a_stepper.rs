@@ -11,7 +11,8 @@
 //! - parallel `BargeInGateV2` monitoring + 3-chunk `pending_user_audio` ring buffer with
 //!   lossless chronological `barge_replay_chunks` replay on `YIELD_BARGE_IN`;
 //! - explicit `P1aStepHooks` extension seam (`OfflineP1aHooks` no-op default for offline
-//!   `eval-p1a`, ready for live mic/echo/idle-lead hooks in `#121`).
+//!   `eval-p1a`; `LiveP1aStepHooks` in `live_session.rs` for real-time mic conditioning,
+//!   idle-lead KV pause/reset, echo guard, multi-turn compaction, and deferred turn ASR).
 
 use std::{borrow::Cow, collections::VecDeque, time::Instant};
 
@@ -138,9 +139,42 @@ pub trait P1aFrontModel {
     /// Closes the completed assistant turn and reopens the continuous listening user prefix.
     fn close_speaking_turn(&mut self, close_with_reopen: bool) -> Result<()>;
 
+    /// Clears transient speaking decode state without writing closing tokens into KV-cache
+    /// (used when live compaction is about to replace the KV-cache wholesale).
+    fn clear_speaking_state(&mut self) {}
+
     /// Aborts an in-progress speaking turn on `YIELD_BARGE_IN`, flushes any buffered clause PCM
-    /// (returning flushed sample count), and reopens the continuous listening user prefix.
-    fn abort_speaking_turn_for_barge_in(&mut self, speak_mode: SpeakMode) -> Result<usize>;
+    /// (returning flushed sample count), and optionally reopens the continuous listening user
+    /// prefix on the existing KV-cache (`reopen_kv = false` when live compaction rebuilds KV).
+    fn abort_speaking_turn_for_barge_in(
+        &mut self,
+        speak_mode: SpeakMode,
+        reopen_kv: bool,
+    ) -> Result<usize>;
+
+    /// Rebuilds the main KV-cache from compact multi-turn `(user, assistant)` text history
+    /// (optionally re-priming the causal audio encoder with 80 ms silence).
+    fn rebuild_compacted_cache(
+        &mut self,
+        _history_turns: &[(String, String)],
+        _reprime_audio_encoder: bool,
+    ) -> Result<()> {
+        self.reset_prefill_cache()
+    }
+
+    /// Runs isolated post-turn ASR on captured 16 kHz user PCM (used by live deferred ASR).
+    fn transcribe_user_turn_pcm_16k(
+        &mut self,
+        _pcm_16k: &[f32],
+        _max_tokens: usize,
+    ) -> Result<String> {
+        Ok(String::new())
+    }
+
+    /// Number of clauses started in the active/most-recent speaking turn (`ClauseAudio` telemetry).
+    fn clause_index(&self) -> usize {
+        0
+    }
 
     /// Number of startup-cached side-chain backchannel clips available.
     fn backchannel_clip_count(&self) -> usize;
@@ -262,13 +296,29 @@ pub struct BargeInFilterDecision {
     pub echo_suppressed: bool,
 }
 
+/// KV-cache transition directive returned by `P1aStepHooks` when a speaking turn ends
+/// naturally (`UTTERANCE_EOS` / `UTTERANCE_MAXLEN_STOP`) or via `YIELD_BARGE_IN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnEndKvAction {
+    /// Default offline behavior: close/reopen the continuous user span on the existing KV-cache.
+    CloseSpeakingTurn,
+    /// Defer KV rebuild to post-turn ASR compaction (skip writing closing tokens into a KV-cache
+    /// that is about to be replaced).
+    DeferCompaction,
+    /// Immediately rebuild the main KV-cache from `P1aStepHooks::compacted_history_turns()`.
+    CompactNow { reprime_audio_encoder: bool },
+}
+
 /// Extension hook seam allowing live `serve-p1a` (`#121`) to attach real-time mic conditioning,
-/// idle-lead KV pausing, speaker echo suppression, and turn-boundary observability without
-/// duplicating the 160 ms core state machine.
+/// idle-lead KV pausing, speaker echo suppression, multi-turn text compaction, and deferred turn
+/// ASR without duplicating the 160 ms core state machine.
 ///
 /// All default implementations are pure no-ops so offline `eval-p1a` (`OfflineP1aHooks`) runs
 /// bit-for-bit untouched with zero live-mic overhead.
 pub trait P1aStepHooks {
+    /// Invoked whenever `P1aCoreStepper::reset` resets the session.
+    fn on_reset(&mut self) {}
+
     /// Optional real-time microphone conditioning applied prior to encoding & acoustic features.
     fn condition_input_pcm<'a>(
         &mut self,
@@ -283,6 +333,12 @@ pub trait P1aStepHooks {
         true
     }
 
+    /// Whether side-chain backchannels should always emit decoded 24 kHz PCM chunks (true in
+    /// live `serve-p1a` even under `SpeakMode::Interleaved`; false in offline `eval-p1a`).
+    fn emit_live_backchannel_pcm(&self) -> bool {
+        false
+    }
+
     /// Optional pre-LM listening directive (e.g. live idle-lead KV pause/reset/pre-roll).
     fn before_listening_lm(
         &mut self,
@@ -292,6 +348,17 @@ pub trait P1aStepHooks {
     ) -> ListeningPreAction {
         ListeningPreAction::Normal
     }
+
+    /// Invoked when `SPEAK_ONSET` transitions the core state machine into `Speaking`.
+    fn on_speak_onset(&mut self) {}
+
+    /// Invoked on every `Speaking` chunk with the conditioned 16 kHz user PCM matching the
+    /// core's 3-chunk `pending_user_audio` ring buffer.
+    fn on_speaking_user_pcm(&mut self, _pcm_16k: &[f32]) {}
+
+    /// Invoked on every `Speaking` step with any newly emitted assistant text delta, before
+    /// turn-completion hooks inspect the accumulated turn text.
+    fn on_speaking_text(&mut self, _text_delta: &str) {}
 
     /// Optional barge-in echo filter applied during `Speaking`.
     fn filter_barge_in(
@@ -309,8 +376,29 @@ pub trait P1aStepHooks {
         }
     }
 
-    /// Optional notification invoked when a speaking turn ends naturally or via barge-in.
+    /// Invoked when a speaking turn completes via `UTTERANCE_EOS` or `UTTERANCE_MAXLEN_STOP`.
+    fn on_turn_finished(&mut self, _turn_done: bool, _hit_max_frames: bool) -> TurnEndKvAction {
+        TurnEndKvAction::CloseSpeakingTurn
+    }
+
+    /// Invoked on `YIELD_BARGE_IN` before aborting the speaking turn and replaying the last
+    /// `replay_chunks` user audio chunks.
+    fn on_barge_in_yield(&mut self, _replay_chunks: usize) -> TurnEndKvAction {
+        TurnEndKvAction::CloseSpeakingTurn
+    }
+
+    /// Compacted `(user, assistant)` text turns supplied when `TurnEndKvAction::CompactNow` runs.
+    fn compacted_history_turns(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Optional notification invoked after a speaking turn finishes transitioning back to
+    /// `Listening` (either naturally or via barge-in).
     fn on_turn_ended(&mut self, _interrupted: bool) {}
+
+    /// Invoked at the end of every 160 ms chunk with the playback flush flag and emitted 24 kHz
+    /// assistant PCM (used by live `LiveEchoGuard` to track the far-end reference buffer).
+    fn after_step_audio(&mut self, _flush_playback: bool, _audio_pcm_24k: Option<&[f32]>) {}
 }
 
 /// Zero-cost no-op hook implementation used by offline `eval-p1a`.
@@ -343,6 +431,7 @@ pub struct P1aStepOutput {
     pub echo_corr: f32,
     pub echo_resid_rms_db: f32,
     pub echo_suppressed: bool,
+    pub kv_compacted: bool,
     pub gate_latency_ms: Option<f64>,
     pub latency_ms: f64,
 }
@@ -471,6 +560,7 @@ where
         self.bc_clip_cursor = 0;
         self.pure_silent_listen_chunks = 0;
         self.speaking_elapsed_chunks = 0;
+        self.hooks.on_reset();
         Ok(())
     }
 
@@ -480,6 +570,16 @@ where
 
     pub fn speak_mode(&self) -> SpeakMode {
         self.speak_mode
+    }
+
+    pub fn audio_temperature(&self) -> f32 {
+        self.audio_temperature
+    }
+
+    pub fn set_audio_temperature(&mut self, temp: f32) {
+        if temp.is_finite() {
+            self.audio_temperature = temp.clamp(0.0, 2.0);
+        }
     }
 
     pub fn front(&self) -> &M {
@@ -521,6 +621,7 @@ where
         audio_pcm_24k: &mut Option<Vec<f32>>,
         audio_frame_count: &mut usize,
         ttfa_out: &mut Option<P1aTurnTtfa>,
+        kv_compacted: &mut bool,
     ) -> Result<()> {
         let max_frames = self.gates.config().max_asst_audio_frames_per_turn;
         let step = self.front.step_speaking_chunk(
@@ -546,6 +647,9 @@ where
                 ChunkDecisionKind::SpeechText
             };
         }
+        if !step.text.is_empty() {
+            self.hooks.on_speaking_text(&step.text);
+        }
         *spoken_text = step.text;
         *audio_pcm_24k = step.pcm_24k.filter(|p| !p.is_empty());
         *audio_frames = step.audio_frames;
@@ -553,7 +657,26 @@ where
         self.speaking_elapsed_chunks += 1;
 
         if step.turn_done || step.hit_max_frames {
-            self.front.close_speaking_turn(step.close_with_reopen)?;
+            let kv_action = self
+                .hooks
+                .on_turn_finished(step.turn_done, step.hit_max_frames);
+            match kv_action {
+                TurnEndKvAction::CloseSpeakingTurn => {
+                    self.front.close_speaking_turn(step.close_with_reopen)?;
+                }
+                TurnEndKvAction::DeferCompaction => {
+                    self.front.clear_speaking_state();
+                }
+                TurnEndKvAction::CompactNow {
+                    reprime_audio_encoder,
+                } => {
+                    self.front.clear_speaking_state();
+                    let history = self.hooks.compacted_history_turns();
+                    self.front
+                        .rebuild_compacted_cache(&history, reprime_audio_encoder)?;
+                    *kv_compacted = true;
+                }
+            }
             self.mode = P1aCoreMode::Listening;
             self.speaking_elapsed_chunks = 0;
             self.barge_sm.reset();
@@ -562,6 +685,7 @@ where
             self.listen_sm.reset_turn();
             self.pending_user_audio.clear();
             self.pending_user_ac.clear();
+            self.idle_pre_roll.clear();
             self.ac_state.reset_turn(false);
             self.hooks.on_turn_ended(false);
             events.push(json!({
@@ -615,6 +739,7 @@ where
         let mut echo_corr = 0.0_f32;
         let mut echo_resid_rms_db = rms_db;
         let mut echo_suppressed = false;
+        let mut kv_compacted = false;
         let mut gate_latency_ms: Option<f64> = None;
 
         if self.mode == P1aCoreMode::Listening {
@@ -707,12 +832,14 @@ where
                         self.bc_pending_chunks_left = 0;
                         self.bc_pending_frames.clear();
                         self.bc_pending_pcm.clear();
+                        self.idle_pre_roll.clear();
                         self.mode = P1aCoreMode::Speaking;
                         self.speaking_elapsed_chunks = 0;
                         self.barge_sm.reset();
                         self.barge_state.fill(0.0);
                         self.pending_user_audio.clear();
                         self.pending_user_ac.clear();
+                        self.hooks.on_speak_onset();
 
                         let t_onset0 = Instant::now();
                         self.front
@@ -738,6 +865,7 @@ where
                             &mut audio_pcm_24k,
                             &mut audio_frame_count,
                             &mut ttfa_out,
+                            &mut kv_compacted,
                         )?;
                     }
                     P1aListenAction::Backchannel => {
@@ -750,7 +878,9 @@ where
                             is_silent = false;
                             decision_kind = ChunkDecisionKind::SpeechText;
                             spoken_text = bc_text.clone();
-                            if self.speak_mode == SpeakMode::ClauseAudio {
+                            let use_pcm_bc = self.speak_mode == SpeakMode::ClauseAudio
+                                || self.hooks.emit_live_backchannel_pcm();
+                            if use_pcm_bc {
                                 if let Some((first, rest)) = clip.pcm_chunks.split_first() {
                                     audio_pcm_24k = Some(first.clone());
                                     self.bc_pending_pcm.clear();
@@ -781,7 +911,9 @@ where
                         }
                     }
                     P1aListenAction::Silent => {
-                        if self.speak_mode == SpeakMode::ClauseAudio {
+                        let use_pcm_bc = self.speak_mode == SpeakMode::ClauseAudio
+                            || self.hooks.emit_live_backchannel_pcm();
+                        if use_pcm_bc {
                             if let Some(next_bc) = self.bc_pending_pcm.pop_front() {
                                 is_silent = false;
                                 decision_kind = ChunkDecisionKind::SpeechCont;
@@ -813,6 +945,7 @@ where
             }
             self.pending_user_audio.push_back(cur_proj.clone());
             self.pending_user_ac.push_back(a_feat);
+            self.hooks.on_speaking_user_pcm(&pcm_cond);
 
             let e_vec = self.front.audio_embed_mean_f32(&cur_proj)?;
             let extra: [f32; BARGE_EXTRA_DIM] = [
@@ -848,15 +981,26 @@ where
                 is_silent = true;
                 decision_kind = ChunkDecisionKind::Silent;
                 flush_playback = true;
-                let flushed_samples = self
-                    .front
-                    .abort_speaking_turn_for_barge_in(self.speak_mode)?;
-
-                // Losslessly replay last `barge_replay_chunks` user chunks into KV-cache + ListenGate.
                 let replay_n = self
                     .pending_user_audio
                     .len()
                     .min(self.gates.config().barge_replay_chunks);
+                let kv_action = self.hooks.on_barge_in_yield(replay_n);
+                let reopen_kv = matches!(kv_action, TurnEndKvAction::CloseSpeakingTurn);
+                let flushed_samples = self
+                    .front
+                    .abort_speaking_turn_for_barge_in(self.speak_mode, reopen_kv)?;
+                if let TurnEndKvAction::CompactNow {
+                    reprime_audio_encoder,
+                } = kv_action
+                {
+                    let history = self.hooks.compacted_history_turns();
+                    self.front
+                        .rebuild_compacted_cache(&history, reprime_audio_encoder)?;
+                    kv_compacted = true;
+                }
+
+                // Losslessly replay last `barge_replay_chunks` user chunks into KV-cache + ListenGate.
                 let skip = self.pending_user_audio.len() - replay_n;
                 self.listen_state.fill(0.0);
                 self.listen_sm.reset_turn();
@@ -879,6 +1023,7 @@ where
                 self.barge_state.fill(0.0);
                 self.pending_user_audio.clear();
                 self.pending_user_ac.clear();
+                self.idle_pre_roll.clear();
                 self.hooks.on_turn_ended(true);
                 events.push(json!({
                     "chunk": chunk_index,
@@ -900,9 +1045,13 @@ where
                     &mut audio_pcm_24k,
                     &mut audio_frame_count,
                     &mut ttfa_out,
+                    &mut kv_compacted,
                 )?;
             }
         }
+
+        self.hooks
+            .after_step_audio(flush_playback, audio_pcm_24k.as_deref());
 
         self.front.sync_device()?;
         let latency_ms = round3(t_chunk0.elapsed().as_secs_f64() * 1000.0);
@@ -929,6 +1078,7 @@ where
             echo_corr,
             echo_resid_rms_db,
             echo_suppressed,
+            kv_compacted,
             gate_latency_ms,
             latency_ms,
         })
@@ -953,6 +1103,7 @@ pub struct ScriptedSpeakStep {
     pub text: String,
     pub frames: usize,
     pub pcm_amplitude: f32,
+    pub custom_pcm_24k: Option<Vec<f32>>,
     pub turn_done: bool,
     pub hit_im_end: bool,
     pub extra_buffered_clause_samples: usize,
@@ -964,10 +1115,16 @@ impl ScriptedSpeakStep {
             text: text.into(),
             frames,
             pcm_amplitude: 0.2,
+            custom_pcm_24k: None,
             turn_done,
             hit_im_end: turn_done,
             extra_buffered_clause_samples: 0,
         }
+    }
+
+    pub fn with_pcm_24k(mut self, pcm_24k: Vec<f32>) -> Self {
+        self.custom_pcm_24k = Some(pcm_24k);
+        self
     }
 }
 
@@ -1075,19 +1232,25 @@ pub struct InMemoryBackchannelClip {
 pub struct InMemoryP1aFrontModel {
     signals: VecDeque<ScriptedChunkSignal>,
     utterances: VecDeque<ScriptedUtterance>,
+    asr_transcripts: VecDeque<String>,
     active_utterance: Option<ScriptedUtterance>,
     active_turn_frames: usize,
     active_hit_im_end: bool,
+    clauses_started: usize,
     clause_queue: ClausePlaybackQueue,
     bc_clips: Vec<InMemoryBackchannelClip>,
     next_seq: usize,
     pub session_reset_count: usize,
     pub primed_80ms_count: usize,
     pub prefill_reset_count: usize,
+    pub encoded_pcm_chunks: Vec<Vec<f32>>,
     pub listening_seqs_fed: Vec<usize>,
     pub speaking_turns_opened: usize,
     pub speaking_turns_closed: Vec<bool>,
     pub barge_in_aborts: Vec<SpeakMode>,
+    pub compacted_cache_rebuilds: Vec<(Vec<(String, String)>, bool)>,
+    pub asr_calls: Vec<(usize, usize)>,
+    pub kv_ops: Vec<String>,
 }
 
 impl InMemoryP1aFrontModel {
@@ -1115,24 +1278,37 @@ impl InMemoryP1aFrontModel {
         Self {
             signals: signals.into_iter().collect(),
             utterances: utterances.into_iter().collect(),
+            asr_transcripts: VecDeque::new(),
             active_utterance: None,
             active_turn_frames: 0,
             active_hit_im_end: false,
+            clauses_started: 0,
             clause_queue: ClausePlaybackQueue::new(),
             bc_clips,
             next_seq: 0,
             session_reset_count: 0,
             primed_80ms_count: 0,
             prefill_reset_count: 0,
+            encoded_pcm_chunks: Vec::new(),
             listening_seqs_fed: Vec::new(),
             speaking_turns_opened: 0,
             speaking_turns_closed: Vec::new(),
             barge_in_aborts: Vec::new(),
+            compacted_cache_rebuilds: Vec::new(),
+            asr_calls: Vec::new(),
+            kv_ops: Vec::new(),
         }
     }
 
     pub fn set_backchannel_clips(&mut self, clips: Vec<InMemoryBackchannelClip>) {
         self.bc_clips = clips;
+    }
+
+    pub fn set_asr_transcripts(
+        &mut self,
+        transcripts: impl IntoIterator<Item = impl Into<String>>,
+    ) {
+        self.asr_transcripts = transcripts.into_iter().map(Into::into).collect();
     }
 }
 
@@ -1145,6 +1321,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         self.active_utterance = None;
         self.active_turn_frames = 0;
         self.active_hit_im_end = false;
+        self.clauses_started = 0;
         self.clause_queue = ClausePlaybackQueue::new();
         self.next_seq = 0;
         Ok(())
@@ -1152,6 +1329,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
 
     fn reset_prefill_cache(&mut self) -> Result<()> {
         self.prefill_reset_count += 1;
+        self.kv_ops.push("reset_prefill".to_string());
         Ok(())
     }
 
@@ -1161,11 +1339,12 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
 
     fn encode_user_audio_chunk(
         &mut self,
-        _pcm_16k: &[f32],
+        pcm_16k: &[f32],
         _is_last: bool,
     ) -> Result<Self::AudioEmbed> {
         let seq = self.next_seq;
         self.next_seq += 1;
+        self.encoded_pcm_chunks.push(pcm_16k.to_vec());
         let signal = self.signals.pop_front().unwrap_or_default();
         Ok(InMemoryAudioEmbed { seq, signal })
     }
@@ -1176,6 +1355,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
 
     fn step_listening_audio(&mut self, embed: &Self::AudioEmbed) -> Result<Vec<f32>> {
         self.listening_seqs_fed.push(embed.seq);
+        self.kv_ops.push(format!("listen({})", embed.seq));
         Ok(vec![embed.signal.p_bc, embed.signal.p_spk])
     }
 
@@ -1188,6 +1368,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         self.active_utterance = self.utterances.pop_front();
         self.active_turn_frames = 0;
         self.active_hit_im_end = false;
+        self.clauses_started = 0;
         self.clause_queue = ClausePlaybackQueue::new();
         Ok(())
     }
@@ -1208,6 +1389,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                 text: String::new(),
                 frames: 0,
                 pcm_amplitude: 0.0,
+                custom_pcm_24k: None,
                 turn_done: true,
                 hit_im_end: true,
                 extra_buffered_clause_samples: 0,
@@ -1218,6 +1400,9 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         self.active_turn_frames += emitted_frames;
         if step.hit_im_end {
             self.active_hit_im_end = true;
+        }
+        if !step.text.is_empty() {
+            self.clauses_started += 1;
         }
 
         let ttfa = measure_ttfa_t0.map(|t0| {
@@ -1232,7 +1417,9 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
 
         match speak_mode {
             SpeakMode::ClauseAudio => {
-                if emitted_frames > 0 {
+                if let Some(custom) = step.custom_pcm_24k {
+                    self.clause_queue.push_pcm(&custom);
+                } else if emitted_frames > 0 {
                     let n_samples =
                         AUDIO_OUT_SAMPLES_PER_CHUNK + step.extra_buffered_clause_samples;
                     self.clause_queue
@@ -1267,7 +1454,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                 let hit_max_frames = self.active_turn_frames >= max_asst_audio_frames_per_turn;
                 Ok(SpeakStepResult {
                     text: step.text,
-                    pcm_24k: None,
+                    pcm_24k: step.custom_pcm_24k,
                     audio_frames: frames,
                     audio_frame_count: emitted_frames,
                     turn_audio_frames: self.active_turn_frames,
@@ -1286,7 +1473,15 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         Ok(())
     }
 
-    fn abort_speaking_turn_for_barge_in(&mut self, speak_mode: SpeakMode) -> Result<usize> {
+    fn clear_speaking_state(&mut self) {
+        self.active_utterance = None;
+    }
+
+    fn abort_speaking_turn_for_barge_in(
+        &mut self,
+        speak_mode: SpeakMode,
+        _reopen_kv: bool,
+    ) -> Result<usize> {
         self.barge_in_aborts.push(speak_mode);
         self.active_utterance = None;
         let flushed = if speak_mode == SpeakMode::ClauseAudio {
@@ -1295,6 +1490,36 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
             0
         };
         Ok(flushed)
+    }
+
+    fn rebuild_compacted_cache(
+        &mut self,
+        history_turns: &[(String, String)],
+        reprime_audio_encoder: bool,
+    ) -> Result<()> {
+        if reprime_audio_encoder {
+            self.primed_80ms_count += 1;
+        }
+        self.compacted_cache_rebuilds
+            .push((history_turns.to_vec(), reprime_audio_encoder));
+        self.kv_ops.push(format!(
+            "compact(turns={},reprime={reprime_audio_encoder})",
+            history_turns.len()
+        ));
+        Ok(())
+    }
+
+    fn transcribe_user_turn_pcm_16k(
+        &mut self,
+        pcm_16k: &[f32],
+        max_tokens: usize,
+    ) -> Result<String> {
+        self.asr_calls.push((pcm_16k.len(), max_tokens));
+        Ok(self.asr_transcripts.pop_front().unwrap_or_default())
+    }
+
+    fn clause_index(&self) -> usize {
+        self.clauses_started
     }
 
     fn backchannel_clip_count(&self) -> usize {
@@ -1756,5 +1981,58 @@ mod tests {
         assert_eq!(event_names(&s5), vec!["UTTERANCE_MAXLEN_STOP"]);
         assert_eq!(s5.events[0]["turn_frames"], 4);
         assert_eq!(stepper.front().speaking_turns_closed, vec![false]);
+    }
+
+    #[test]
+    fn weight_free_offline_hooks_preserve_raw_pcm_bit_for_bit_without_live_preprocessing() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        // Include DC-offset quiet speech and low-level noise that LiveMicConditioner would alter
+        // (DC high-pass + positive AGC) if live hooks were accidentally enabled in offline mode.
+        let dc_quiet: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                0.025 + 0.008 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
+            })
+            .collect();
+        let raw_chunks = [silence_chunk(), dc_quiet.clone(), voiced_chunk(0.18)];
+
+        let front = InMemoryP1aFrontModel::new(vec![ScriptedChunkSignal::default(); 3], []);
+        let mut stepper = P1aCoreStepper::new(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            20_261_225,
+            0.4,
+        )
+        .unwrap();
+
+        for (i, ch) in raw_chunks.iter().enumerate() {
+            let out = stepper.step_chunk(i as u64, ch, i == 2).unwrap();
+            assert!(!out.echo_suppressed);
+            assert!(!out.kv_compacted);
+        }
+
+        assert_eq!(stepper.front().encoded_pcm_chunks.len(), raw_chunks.len());
+        for (idx, (expected, actual)) in raw_chunks
+            .iter()
+            .zip(stepper.front().encoded_pcm_chunks.iter())
+            .enumerate()
+        {
+            assert_eq!(expected.len(), actual.len(), "chunk {idx} len");
+            for (s_i, (&e, &a)) in expected.iter().zip(actual.iter()).enumerate() {
+                assert_eq!(
+                    e.to_bits(),
+                    a.to_bits(),
+                    "offline hooks must pass raw PCM bit-for-bit unchanged (chunk {idx}, sample {s_i})"
+                );
+            }
+        }
+        assert!(stepper.front().compacted_cache_rebuilds.is_empty());
+        assert!(stepper.front().asr_calls.is_empty());
     }
 }

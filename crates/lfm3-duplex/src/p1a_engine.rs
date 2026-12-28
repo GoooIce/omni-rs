@@ -13,9 +13,10 @@
 //!     of the last `barge_replay_chunks` (2 chunks = 320 ms) of user audio into the next listening turn.
 
 use std::{
+    borrow::Borrow,
     collections::{HashSet, VecDeque},
     path::Path,
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -39,8 +40,10 @@ use crate::{
         ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats, percentile,
         summarize_latencies, write_wav_ieee_f32,
     },
-    p1a_gate::{P1aGateConfigV2, P1aGatesV2},
-    p1a_stepper::{BackchannelClipRef, P1aCoreStepper, P1aFrontModel, SpeakStepResult},
+    p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
+    p1a_stepper::{
+        BackchannelClipRef, P1aCoreStepper, P1aFrontModel, P1aGateScorer, SpeakStepResult,
+    },
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
         AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS,
@@ -58,8 +61,8 @@ pub const P1A_TTS_BC_SYSTEM_PROMPT: &str = "请用自然清晰的中文逐字朗
 pub const METAL_MAX_PREFILL_TOKENS: usize = 24;
 
 pub use crate::live_session::{
-    LIVE_PURE_IDLE_MAX_RMS_DB, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
-    LiveUserTranscript, P1aLiveState, is_live_pure_idle,
+    LIVE_PURE_IDLE_MAX_RMS_DB, LiveP1aChunkOutput, LiveP1aSession, LiveP1aStepHooks,
+    LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState, is_live_pure_idle,
 };
 pub use crate::p1a_stepper::P1aTurnTtfa;
 
@@ -361,12 +364,6 @@ pub struct P1aEvalSummary {
     pub meets_realtime_budget: bool,
     pub rtf_overall_mean: f64,
     pub rtf_p95: f64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DuplexMode {
-    Listening,
-    Speaking,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1688,16 +1685,58 @@ impl P1aDuplexEngine {
     }
 }
 
+/// Shared-ownership `P1aGateScorer` wrapper backed by `Arc<P1aDuplexEngine>` so live sessions
+/// can hand the same loaded `P1aDuplexEngine` to both `OmniP1aFrontModel` and `P1aCoreStepper`.
+#[derive(Clone)]
+pub struct EngineGateScorer(pub Arc<P1aDuplexEngine>);
+
+impl P1aGateScorer for EngineGateScorer {
+    fn config(&self) -> &P1aGateConfigV2 {
+        &self.0.gates.config
+    }
+
+    fn listen_state_dim(&self) -> usize {
+        self.0.gates.listen.gru_dim
+    }
+
+    fn barge_state_dim(&self) -> usize {
+        self.0.gates.barge.gru_dim
+    }
+
+    fn score_listen(
+        &self,
+        h_lm: &[f32],
+        a_feat: &[f32; ACOUSTIC_FEAT_DIM_V2],
+        state: &mut [f32],
+    ) -> Result<([f32; 2], [f32; 2])> {
+        self.0.gates.listen.step(h_lm, a_feat, state)
+    }
+
+    fn score_barge(
+        &self,
+        e_enc: &[f32],
+        a_feat: &[f32; ACOUSTIC_FEAT_DIM_V2],
+        extra: &[f32; BARGE_EXTRA_DIM],
+        state: &mut [f32],
+    ) -> Result<([f32; 2], [f32; 2])> {
+        self.0.gates.barge.step(e_enc, a_feat, extra, state)
+    }
+}
+
 /// Production Metal/CPU `OmniModel` adapter implementing the narrow `P1aFrontModel` seam.
 ///
 /// Preserves the exact `METAL_MAX_PREFILL_TOKENS = 24` chunked prefill cap, 80 ms streaming
 /// audio encoder priming, zero-control-token continuous listening stream, and unified
 /// `ClauseAudio` / `Interleaved` speaking generation without touching `crates/lfm3-omni`.
-pub struct OmniP1aFrontModel<'a> {
-    engine: &'a P1aDuplexEngine,
+pub struct OmniP1aFrontModel<E: Borrow<P1aDuplexEngine> = Arc<P1aDuplexEngine>> {
+    engine: E,
     cache: TextCache,
     feat_stream: AudioFeatureStream,
     enc_stream: AudioEncoderStream,
+    codec_stream: CodecStream,
+    streaming_interleaved_pcm: bool,
+    turn_text_ids: Vec<u32>,
+    turn_text_emitted_bytes: usize,
     last_proj: Tensor<3>,
     h_asst_last: Option<Tensor<3>>,
     dec_state: SpeakingDecodeState,
@@ -1705,22 +1744,43 @@ pub struct OmniP1aFrontModel<'a> {
     rng: SplitMix64,
 }
 
-impl<'a> OmniP1aFrontModel<'a> {
-    pub fn new(engine: &'a P1aDuplexEngine, seed: u64) -> Self {
-        let hidden_size = engine.model.text.hidden_size();
+impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
+    /// Creates an offline adapter (`eval-p1a` path: interleaved frames decoded at episode end).
+    pub fn new(engine: E, seed: u64) -> Self {
+        Self::build(engine, seed, false)
+    }
+
+    /// Creates a live adapter (`serve-p1a` path: interleaved frames streamed to 24 kHz PCM per
+    /// 160 ms chunk and UTF-8 text deltas accumulated across multi-byte token boundaries).
+    pub fn new_live(engine: E, seed: u64) -> Self {
+        Self::build(engine, seed, true)
+    }
+
+    fn build(engine: E, seed: u64, streaming_interleaved_pcm: bool) -> Self {
+        let eng = engine.borrow();
+        let hidden_size = eng.model.text.hidden_size();
+        let cache = eng.model.new_text_cache();
+        let enc_stream = eng.model.audio.new_stream();
+        let codec_stream = eng.model.codec.new_stream();
+        let last_proj =
+            Tensor::<3>::zeros([1, 2, hidden_size], &eng.device).cast(eng.precision.dtype());
+        let il_n_text = eng.tids.interleaved_n_text;
         Self {
             engine,
-            cache: engine.model.new_text_cache(),
+            cache,
             feat_stream: AudioFeatureStream::new(),
-            enc_stream: engine.model.audio.new_stream(),
-            last_proj: Tensor::<3>::zeros([1, 2, hidden_size], &engine.device)
-                .cast(engine.precision.dtype()),
+            enc_stream,
+            codec_stream,
+            streaming_interleaved_pcm,
+            turn_text_ids: Vec::new(),
+            turn_text_emitted_bytes: 0,
+            last_proj,
             h_asst_last: None,
             dec_state: SpeakingDecodeState {
                 il_mode: InterleavedMode::Text,
                 il_speaking: false,
                 il_text_done: false,
-                il_slots_left: engine.tids.interleaved_n_text,
+                il_slots_left: il_n_text,
                 il_turn_frames: 0,
                 text_history: VecDeque::new(),
                 audio_history: VecDeque::new(),
@@ -1729,45 +1789,81 @@ impl<'a> OmniP1aFrontModel<'a> {
             rng: SplitMix64::new(seed),
         }
     }
-}
 
-impl P1aFrontModel for OmniP1aFrontModel<'_> {
-    type AudioEmbed = Tensor<3>;
+    pub fn engine(&self) -> &P1aDuplexEngine {
+        self.engine.borrow()
+    }
 
-    fn reset_session(&mut self, seed: u64, _audio_temperature: f32) -> Result<()> {
-        let hidden_size = self.engine.model.text.hidden_size();
-        self.rng = SplitMix64::new(seed);
-        self.cache = self.engine.model.new_text_cache();
-        let _ = self
-            .engine
-            .prefill_embeddings_chunked(&self.engine.prefill_emb, &mut self.cache)?;
-
-        // Prime AudioEncoder with 80 ms silence -> exact 2 causal tokens per 160 ms chunk.
+    fn prime_audio_encoder_80ms(&mut self) -> Result<()> {
+        let eng = self.engine.borrow();
         self.feat_stream = AudioFeatureStream::new();
-        self.enc_stream = self.engine.model.audio.new_stream();
+        self.enc_stream = eng.model.audio.new_stream();
         let prime_feats =
             self.feat_stream
                 .push(&vec![0.0_f32; 1280], AUDIO_IN_SAMPLE_RATE, false)?;
         if prime_feats.frames > 0 {
             let t = Tensor::from_data(
                 TensorData::new(prime_feats.values, [1, 128, prime_feats.frames]),
-                &self.engine.device,
+                &eng.device,
             );
-            let _ = self
-                .engine
+            let _ = eng
                 .model
                 .audio
                 .encode_stream(Some(t), &mut self.enc_stream, false)?;
         }
+        Ok(())
+    }
 
-        self.last_proj = Tensor::<3>::zeros([1, 2, hidden_size], &self.engine.device)
-            .cast(self.engine.precision.dtype());
+    fn take_utf8_text_delta(&mut self, new_ids: &[u32], flush_final: bool) -> Result<String> {
+        if !new_ids.is_empty() {
+            self.turn_text_ids.extend_from_slice(new_ids);
+        }
+        if self.turn_text_ids.is_empty() {
+            return Ok(String::new());
+        }
+        let full = self.engine.borrow().decode_text_ids(&self.turn_text_ids)?;
+        let usable = if flush_final {
+            full.as_str()
+        } else {
+            full.trim_end_matches('\u{FFFD}')
+        };
+        if usable.len() > self.turn_text_emitted_bytes
+            && usable.is_char_boundary(self.turn_text_emitted_bytes)
+        {
+            let delta = usable[self.turn_text_emitted_bytes..].to_string();
+            self.turn_text_emitted_bytes = usable.len();
+            Ok(delta)
+        } else {
+            Ok(String::new())
+        }
+    }
+}
+
+impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
+    type AudioEmbed = Tensor<3>;
+
+    fn reset_session(&mut self, seed: u64, _audio_temperature: f32) -> Result<()> {
+        let eng = self.engine.borrow();
+        let hidden_size = eng.model.text.hidden_size();
+        self.rng = SplitMix64::new(seed);
+        self.cache = eng.model.new_text_cache();
+        let _ = eng.prefill_embeddings_chunked(&eng.prefill_emb, &mut self.cache)?;
+
+        // Prime AudioEncoder with 80 ms silence -> exact 2 causal tokens per 160 ms chunk.
+        self.prime_audio_encoder_80ms()?;
+
+        let eng = self.engine.borrow();
+        self.last_proj =
+            Tensor::<3>::zeros([1, 2, hidden_size], &eng.device).cast(eng.precision.dtype());
+        self.codec_stream = eng.model.codec.new_stream();
+        self.turn_text_ids.clear();
+        self.turn_text_emitted_bytes = 0;
         self.h_asst_last = None;
         self.dec_state = SpeakingDecodeState {
             il_mode: InterleavedMode::Text,
             il_speaking: false,
             il_text_done: false,
-            il_slots_left: self.engine.tids.interleaved_n_text,
+            il_slots_left: eng.tids.interleaved_n_text,
             il_turn_frames: 0,
             text_history: VecDeque::new(),
             audio_history: VecDeque::new(),
@@ -1777,38 +1873,37 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
     }
 
     fn reset_prefill_cache(&mut self) -> Result<()> {
-        self.cache = self.engine.model.new_text_cache();
-        let _ = self
-            .engine
-            .prefill_embeddings_chunked(&self.engine.prefill_emb, &mut self.cache)?;
+        let eng = self.engine.borrow();
+        self.cache = eng.model.new_text_cache();
+        let _ = eng.prefill_embeddings_chunked(&eng.prefill_emb, &mut self.cache)?;
         Ok(())
     }
 
     fn sync_device(&self) -> Result<()> {
-        self.engine.sync_device()
+        self.engine.borrow().sync_device()
     }
 
     fn encode_user_audio_chunk(&mut self, pcm_16k: &[f32], is_last: bool) -> Result<Tensor<3>> {
-        let hidden_size = self.engine.model.text.hidden_size();
+        let eng = self.engine.borrow();
+        let hidden_size = eng.model.text.hidden_size();
         let feats = self
             .feat_stream
             .push(pcm_16k, AUDIO_IN_SAMPLE_RATE, is_last)?;
         let enc_in = if feats.frames > 0 {
             Some(Tensor::from_data(
                 TensorData::new(feats.values, [1, 128, feats.frames]),
-                &self.engine.device,
+                &eng.device,
             ))
         } else {
             None
         };
-        let proj_opt =
-            self.engine
-                .model
-                .audio
-                .encode_stream(enc_in, &mut self.enc_stream, is_last)?;
+        let proj_opt = eng
+            .model
+            .audio
+            .encode_stream(enc_in, &mut self.enc_stream, is_last)?;
         let cur_proj = match proj_opt {
             Some(t) => {
-                let t = t.cast(self.engine.precision.dtype());
+                let t = t.cast(eng.precision.dtype());
                 let n_tok = t.dims()[1];
                 if n_tok >= 2 {
                     t.slice([0..1, 0..2, 0..hidden_size])
@@ -1835,7 +1930,8 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
     }
 
     fn step_listening_audio(&mut self, embed: &Tensor<3>) -> Result<Vec<f32>> {
-        let h_last_t = self.engine.step_lm_last(embed.clone(), &mut self.cache)?;
+        let eng = self.engine.borrow();
+        let h_last_t = eng.step_lm_last(embed.clone(), &mut self.cache)?;
         P1aDuplexEngine::tensor_to_f32_vec(h_last_t)
     }
 
@@ -1844,19 +1940,21 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
         _speak_mode: SpeakMode,
         _clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
+        let eng = self.engine.borrow();
+        self.codec_stream = eng.model.codec.new_stream();
+        self.turn_text_ids.clear();
+        self.turn_text_emitted_bytes = 0;
         self.dec_state = SpeakingDecodeState {
             il_mode: InterleavedMode::Text,
             il_speaking: false,
             il_text_done: false,
-            il_slots_left: self.engine.tids.interleaved_n_text,
+            il_slots_left: eng.tids.interleaved_n_text,
             il_turn_frames: 0,
             text_history: VecDeque::new(),
             audio_history: VecDeque::new(),
         };
         self.clause_state.reset();
-        let h_open = self
-            .engine
-            .step_lm_last(self.engine.speak_open_emb.clone(), &mut self.cache)?;
+        let h_open = eng.step_lm_last(eng.speak_open_emb.clone(), &mut self.cache)?;
         self.h_asst_last = Some(h_open);
         Ok(())
     }
@@ -1869,6 +1967,7 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
         audio_temperature: f32,
         measure_ttfa_t0: Option<Instant>,
     ) -> Result<SpeakStepResult> {
+        let eng = self.engine.borrow();
         let h_ref = self.h_asst_last.as_mut().ok_or_else(|| {
             DuplexError::Protocol("missing h_asst_last in OmniP1aFrontModel Speaking mode".into())
         })?;
@@ -1876,7 +1975,7 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
             SpeakMode::ClauseAudio => {
                 let max_frames_left = max_asst_audio_frames_per_turn
                     .saturating_sub(self.clause_state.turn_audio_frames);
-                let (txt, pcm_out, fr_cnt, td, ttfa_opt) = self.engine.advance_clause_audio_chunk(
+                let (txt, pcm_out, fr_cnt, td, ttfa_opt) = eng.advance_clause_audio_chunk(
                     &mut self.cache,
                     h_ref,
                     &mut self.clause_state,
@@ -1903,7 +2002,7 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
             SpeakMode::Interleaved => {
                 let max_frames_left =
                     max_asst_audio_frames_per_turn.saturating_sub(self.dec_state.il_turn_frames);
-                let (txt_ids, frames, td, ttfa_opt) = self.engine.advance_speaking_chunk(
+                let (txt_ids, frames, td, ttfa_opt) = eng.advance_speaking_chunk(
                     &mut self.cache,
                     h_ref,
                     &mut self.dec_state,
@@ -1912,14 +2011,37 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
                     audio_temperature,
                     measure_ttfa_t0,
                 )?;
-                let txt = self.engine.decode_text_ids(&txt_ids)?;
                 let fr_cnt = frames.len();
                 self.dec_state.il_turn_frames += fr_cnt;
                 let hit_max_frames =
                     self.dec_state.il_turn_frames >= max_asst_audio_frames_per_turn;
+                let reached = td || hit_max_frames;
+
+                let (txt, pcm_24k) = if self.streaming_interleaved_pcm {
+                    let mut pcm = if !frames.is_empty() {
+                        eng.model
+                            .codec
+                            .decode_stream(&frames, &mut self.codec_stream, false)?
+                    } else {
+                        Vec::new()
+                    };
+                    if reached {
+                        pcm.extend(eng.model.codec.decode_stream(
+                            &[],
+                            &mut self.codec_stream,
+                            true,
+                        )?);
+                        self.codec_stream = eng.model.codec.new_stream();
+                    }
+                    let delta = self.take_utf8_text_delta(&txt_ids, reached)?;
+                    (delta, (!pcm.is_empty()).then_some(pcm))
+                } else {
+                    (eng.decode_text_ids(&txt_ids)?, None)
+                };
+
                 Ok(SpeakStepResult {
                     text: txt,
-                    pcm_24k: None,
+                    pcm_24k,
                     audio_frames: frames,
                     audio_frame_count: fr_cnt,
                     turn_audio_frames: self.dec_state.il_turn_frames,
@@ -1933,53 +2055,115 @@ impl P1aFrontModel for OmniP1aFrontModel<'_> {
     }
 
     fn close_speaking_turn(&mut self, close_with_reopen: bool) -> Result<()> {
+        let eng = self.engine.borrow();
         let reopen = if close_with_reopen {
-            &self.engine.reopen_after_im_end_emb
+            &eng.reopen_after_im_end_emb
         } else {
-            &self.engine.close_and_reopen_user_emb
+            &eng.close_and_reopen_user_emb
         };
-        let _ = self
-            .engine
-            .prefill_embeddings_chunked(reopen, &mut self.cache)?;
-        self.h_asst_last = None;
+        let _ = eng.prefill_embeddings_chunked(reopen, &mut self.cache)?;
+        self.clear_speaking_state();
         Ok(())
     }
 
-    fn abort_speaking_turn_for_barge_in(&mut self, speak_mode: SpeakMode) -> Result<usize> {
+    fn clear_speaking_state(&mut self) {
+        let eng = self.engine.borrow();
         self.h_asst_last = None;
+        self.codec_stream = eng.model.codec.new_stream();
+        self.turn_text_ids.clear();
+        self.turn_text_emitted_bytes = 0;
+    }
+
+    fn abort_speaking_turn_for_barge_in(
+        &mut self,
+        speak_mode: SpeakMode,
+        reopen_kv: bool,
+    ) -> Result<usize> {
+        self.clear_speaking_state();
+        let eng = self.engine.borrow();
         if speak_mode == SpeakMode::ClauseAudio {
             let dropped = self.clause_state.flush_barge_in();
-            let close_emb = if self.clause_state.hit_im_end {
-                &self.engine.reopen_after_im_end_emb
-            } else {
-                &self.engine.close_and_reopen_user_emb
-            };
-            let _ = self
-                .engine
-                .prefill_embeddings_chunked(close_emb, &mut self.cache)?;
+            if reopen_kv {
+                let close_emb = if self.clause_state.hit_im_end {
+                    &eng.reopen_after_im_end_emb
+                } else {
+                    &eng.close_and_reopen_user_emb
+                };
+                let _ = eng.prefill_embeddings_chunked(close_emb, &mut self.cache)?;
+            }
             Ok(dropped)
         } else {
-            if !self.dec_state.il_text_done {
-                let _ = self
-                    .engine
-                    .prefill_embeddings_chunked(&self.engine.text_end_emb, &mut self.cache)?;
+            if reopen_kv {
+                if !self.dec_state.il_text_done {
+                    let _ = eng.prefill_embeddings_chunked(&eng.text_end_emb, &mut self.cache)?;
+                }
+                let _ = eng
+                    .prefill_embeddings_chunked(&eng.close_and_reopen_user_emb, &mut self.cache)?;
             }
-            let _ = self.engine.prefill_embeddings_chunked(
-                &self.engine.close_and_reopen_user_emb,
-                &mut self.cache,
-            )?;
             Ok(0)
         }
     }
 
+    fn rebuild_compacted_cache(
+        &mut self,
+        history_turns: &[(String, String)],
+        reprime_audio_encoder: bool,
+    ) -> Result<()> {
+        let eng = self.engine.borrow();
+        let tids = &eng.tids;
+        let tok = &eng.model.tokenizer;
+        let nl_ids = tok.encode("\n")?;
+
+        let mut ids = vec![tids.bos_id, tids.im_start_id];
+        ids.extend(tok.encode(&format!("system\n{P1A_QA_SYSTEM_PROMPT}"))?);
+        ids.push(tids.im_end_id);
+
+        for (user_text, asst_text) in history_turns {
+            ids.extend(&nl_ids);
+            ids.push(tids.im_start_id);
+            ids.extend(tok.encode(&format!("user\n{user_text}"))?);
+            ids.push(tids.im_end_id);
+            ids.extend(&nl_ids);
+            ids.push(tids.im_start_id);
+            ids.extend(tok.encode("assistant\n")?);
+            ids.push(tids.think_start_id);
+            ids.push(tids.think_end_id);
+            ids.extend(tok.encode(asst_text)?);
+            ids.push(tids.im_end_id);
+        }
+        ids.extend(&tids.reopen_after_im_end_ids);
+
+        self.cache = eng.model.new_text_cache();
+        let _ = eng.prefill_token_ids_chunked(&ids, &mut self.cache)?;
+
+        if reprime_audio_encoder {
+            self.prime_audio_encoder_80ms()?;
+        }
+        Ok(())
+    }
+
+    fn transcribe_user_turn_pcm_16k(
+        &mut self,
+        pcm_16k: &[f32],
+        max_tokens: usize,
+    ) -> Result<String> {
+        self.engine
+            .borrow()
+            .transcribe_user_turn_pcm_16k(pcm_16k, max_tokens)
+    }
+
+    fn clause_index(&self) -> usize {
+        self.clause_state.clauses_started
+    }
+
     fn backchannel_clip_count(&self) -> usize {
-        self.engine.bc_clips.len()
+        self.engine.borrow().bc_clips.len()
     }
 
     fn backchannel_clip(&self, idx: usize, _speak_mode: SpeakMode) -> BackchannelClipRef<'_> {
-        let (text, frames) = &self.engine.bc_clips[idx];
-        let pcm_chunks = self
-            .engine
+        let eng = self.engine.borrow();
+        let (text, frames) = &eng.bc_clips[idx];
+        let pcm_chunks = eng
             .bc_clips_pcm
             .get(idx)
             .map(|(_, chunks)| chunks.as_slice())

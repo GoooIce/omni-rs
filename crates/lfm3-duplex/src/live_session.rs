@@ -1,33 +1,29 @@
-//! Real-time 160 ms `P1aContinuous` live session (`LiveP1aSession`) split from offline
-//! `P1aDuplexEngine` evaluation (`p1a_engine.rs`).
+//! Real-time 160 ms `P1aContinuous` live session (`LiveP1aSession`) unified onto the single-core
+//! `P1aCoreStepper` deep module (`p1a_stepper.rs`) via `LiveP1aStepHooks`.
 //!
-//! Keeps `crates/lfm3-omni` strictly untouched while adding live microphone conditioning,
-//! speaker echo guard, idle-lead KV pause/reset, multi-turn compacted text history, and
-//! deferred post-turn isolated Chinese ASR.
+//! Keeps `crates/lfm3-omni` strictly untouched and offline `eval-p1a` free of live-mic hooks while
+//! mounting live microphone conditioning, speaker echo guard, idle-lead KV pause/reset, multi-turn
+//! compacted text history, and deferred post-turn isolated Chinese ASR through the `P1aStepHooks`
+//! seam.
 
-use std::{collections::VecDeque, time::Instant};
+use std::{borrow::Cow, collections::VecDeque, sync::Arc, time::Instant};
 
-use burn::tensor::{Tensor, TensorData};
-use omni_lfm3::{
-    audio::AudioFeatureStream, audio_encoder::AudioEncoderStream, codec::CodecStream,
-    text::TextCache,
-};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
-    clause_audio::SpeakMode,
-    error::{DuplexError, Result},
+    clause_audio::{ClauseAudioConfig, SpeakMode},
+    error::Result,
+    eval_io::round3,
     live_mic::{
         LiveEchoGuard, LiveEchoGuardConfig, LiveIdleLeadAction, LiveIdleLeadTracker,
         LiveMicConditioner, LiveMicConditionerConfig, LiveTextHistory, LiveTurnAudioBuffer,
     },
-    p1a_engine::{
-        ClauseSpeakState, DuplexMode, InterleavedMode, P1A_QA_SYSTEM_PROMPT, P1aDuplexEngine,
-        SpeakingDecodeState, SplitMix64,
-    },
-    p1a_gate::{
-        ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, CausalAcousticStateV2, P1aBargeStateMachine,
-        P1aListenAction, P1aListenStateMachine,
+    p1a_engine::{EngineGateScorer, OmniP1aFrontModel, P1aDuplexEngine},
+    p1a_gate::CausalAcousticStateV2,
+    p1a_stepper::{
+        BARGE_RING_CAPACITY, BargeInFilterDecision, ListeningPreAction, P1aCoreMode,
+        P1aCoreStepper, P1aFrontModel, P1aGateScorer, P1aStepHooks, TurnEndKvAction,
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
 };
@@ -171,121 +167,360 @@ struct PendingPostTurnAsr {
     interrupted: bool,
 }
 
-/// Stateful real-time 160 ms `P1aContinuous` session for WebSocket / microphone streaming.
-pub struct LiveP1aSession {
-    engine: P1aDuplexEngine,
-    cache: TextCache,
-    feat_stream: AudioFeatureStream,
-    enc_stream: AudioEncoderStream,
-    codec_stream: CodecStream,
-    last_proj: Tensor<3>,
-    ac_state: CausalAcousticStateV2,
-    listen_state: Vec<f32>,
-    barge_state: Vec<f32>,
-    listen_sm: P1aListenStateMachine,
-    barge_sm: P1aBargeStateMachine,
-    mode: DuplexMode,
-    pending_user_audio: VecDeque<Tensor<3>>,
-    pending_user_ac: VecDeque<[f32; ACOUSTIC_FEAT_DIM_V2]>,
-    pending_user_pcm: VecDeque<Vec<f32>>,
-    bc_pending_pcm: VecDeque<Vec<f32>>,
-    bc_clip_cursor: usize,
+/// Live online hook adapter mounted on `P1aCoreStepper` by `LiveP1aSession`.
+///
+/// Bundles all real-time microphone/echo/idle/compaction/ASR state so the 160 ms core state
+/// machine lives exclusively in `P1aCoreStepper` and offline `eval-p1a` pays zero overhead.
+pub struct LiveP1aStepHooks {
     mic_conditioner: LiveMicConditioner,
     echo_guard: LiveEchoGuard,
     idle_tracker: LiveIdleLeadTracker,
-    idle_pre_roll: VecDeque<(Tensor<3>, [f32; ACOUSTIC_FEAT_DIM_V2])>,
     turn_audio_buf: LiveTurnAudioBuffer,
+    pending_user_pcm: VecDeque<Vec<f32>>,
     pending_asr_turn: Option<(u64, Vec<f32>)>,
     pending_post_turn: Option<PendingPostTurnAsr>,
     current_turn_id: u64,
     current_turn_asst_text: String,
     live_text_history: LiveTextHistory,
     completed_turns: usize,
-    runtime_stats: LiveSessionRuntimeStats,
-    speaking_elapsed_chunks: usize,
     turn_audio_samples_emitted: usize,
-    h_asst_last: Option<Tensor<3>>,
-    dec_state: SpeakingDecodeState,
-    clause_state: ClauseSpeakState,
-    turn_text_ids: Vec<u32>,
-    turn_text_emitted_bytes: usize,
-    rng: SplitMix64,
-    seed: u64,
-    audio_temperature: f32,
-    chunk_index: u64,
 }
 
-impl LiveP1aSession {
-    /// Initializes a live session primed with 80 ms silence on `AudioEncoderStream` and
-    /// ready to accept continuous 160 ms 16 kHz microphone PCM chunks.
-    pub fn new(engine: P1aDuplexEngine, seed: u64, audio_temperature: f32) -> Result<Self> {
-        let hidden_size = engine.model.text.hidden_size();
-        let cache = engine.model.new_text_cache();
-        let feat_stream = AudioFeatureStream::new();
-        let enc_stream = engine.model.audio.new_stream();
-        let codec_stream = engine.model.codec.new_stream();
-        let last_proj =
-            Tensor::<3>::zeros([1, 2, hidden_size], &engine.device).cast(engine.precision.dtype());
-        let listen_state = engine.gates.listen.new_state();
-        let barge_state = engine.gates.barge.new_state();
-        let il_n_text = engine.tids.interleaved_n_text;
+impl Default for LiveP1aStepHooks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        let mut session = Self {
-            engine,
-            cache,
-            feat_stream,
-            enc_stream,
-            codec_stream,
-            last_proj,
-            ac_state: CausalAcousticStateV2::new(AUDIO_IN_SAMPLE_RATE),
-            listen_state,
-            barge_state,
-            listen_sm: P1aListenStateMachine::default(),
-            barge_sm: P1aBargeStateMachine::default(),
-            mode: DuplexMode::Listening,
-            pending_user_audio: VecDeque::with_capacity(4),
-            pending_user_ac: VecDeque::with_capacity(4),
-            pending_user_pcm: VecDeque::with_capacity(4),
-            bc_pending_pcm: VecDeque::new(),
-            bc_clip_cursor: 0,
+impl LiveP1aStepHooks {
+    pub fn new() -> Self {
+        Self {
             mic_conditioner: LiveMicConditioner::default(),
             echo_guard: LiveEchoGuard::default(),
             idle_tracker: LiveIdleLeadTracker::default(),
-            idle_pre_roll: VecDeque::with_capacity(3),
             turn_audio_buf: LiveTurnAudioBuffer::default(),
+            pending_user_pcm: VecDeque::with_capacity(BARGE_RING_CAPACITY + 1),
             pending_asr_turn: None,
             pending_post_turn: None,
             current_turn_id: 0,
             current_turn_asst_text: String::new(),
             live_text_history: LiveTextHistory::default(),
             completed_turns: 0,
-            runtime_stats: LiveSessionRuntimeStats::default(),
-            speaking_elapsed_chunks: 0,
             turn_audio_samples_emitted: 0,
-            h_asst_last: None,
-            dec_state: SpeakingDecodeState {
-                il_mode: InterleavedMode::Text,
-                il_speaking: false,
-                il_text_done: false,
-                il_slots_left: il_n_text,
-                il_turn_frames: 0,
-                text_history: VecDeque::new(),
-                audio_history: VecDeque::new(),
-            },
-            clause_state: ClauseSpeakState::default(),
-            turn_text_ids: Vec::new(),
-            turn_text_emitted_bytes: 0,
-            rng: SplitMix64::new(seed),
+        }
+    }
+
+    pub fn set_mic_conditioner_config(&mut self, cfg: LiveMicConditionerConfig) {
+        self.mic_conditioner = LiveMicConditioner::new(AUDIO_IN_SAMPLE_RATE, cfg);
+    }
+
+    pub fn set_echo_guard_config(&mut self, cfg: LiveEchoGuardConfig) {
+        self.echo_guard = LiveEchoGuard::new(cfg);
+    }
+
+    pub fn set_idle_lead_threshold_chunks(&mut self, threshold_chunks: usize) {
+        self.idle_tracker = LiveIdleLeadTracker::new(threshold_chunks);
+    }
+
+    pub fn set_text_history_max_turns(&mut self, max_turns: usize) {
+        self.live_text_history = LiveTextHistory::new(max_turns);
+    }
+
+    pub fn mic_conditioner(&self) -> &LiveMicConditioner {
+        &self.mic_conditioner
+    }
+
+    pub fn echo_guard(&self) -> &LiveEchoGuard {
+        &self.echo_guard
+    }
+
+    pub fn idle_tracker(&self) -> &LiveIdleLeadTracker {
+        &self.idle_tracker
+    }
+
+    pub fn text_history(&self) -> &LiveTextHistory {
+        &self.live_text_history
+    }
+
+    pub fn current_turn_id(&self) -> u64 {
+        self.current_turn_id
+    }
+
+    pub fn has_pending_post_turn_asr(&self) -> bool {
+        self.pending_post_turn.is_some()
+    }
+
+    pub fn turn_audio_ms(&self) -> u64 {
+        ((self.turn_audio_samples_emitted as u64) * 1000) / u64::from(AUDIO_OUT_SAMPLE_RATE)
+    }
+
+    fn take_pending_post_turn(&mut self) -> Option<PendingPostTurnAsr> {
+        self.pending_post_turn.take()
+    }
+
+    fn push_completed_turn_history(&mut self, user_text: &str, asst_text: &str) {
+        self.live_text_history.push_turn(user_text, asst_text);
+    }
+}
+
+impl P1aStepHooks for LiveP1aStepHooks {
+    fn on_reset(&mut self) {
+        self.mic_conditioner.reset();
+        self.echo_guard.reset();
+        self.idle_tracker.reset_session();
+        self.turn_audio_buf.clear_all();
+        self.pending_user_pcm.clear();
+        self.pending_asr_turn = None;
+        self.pending_post_turn = None;
+        self.current_turn_id = 0;
+        self.current_turn_asst_text.clear();
+        self.live_text_history.clear();
+        self.completed_turns = 0;
+        self.turn_audio_samples_emitted = 0;
+    }
+
+    fn condition_input_pcm<'a>(&mut self, raw_pcm: &'a [f32], mode: P1aCoreMode) -> Cow<'a, [f32]> {
+        // Freeze positive AGC during SPEAKING so speaker residual echo is never amplified.
+        let allow_positive_agc = mode == P1aCoreMode::Listening;
+        Cow::Owned(
+            self.mic_conditioner
+                .process_chunk_with_mode(raw_pcm, allow_positive_agc),
+        )
+    }
+
+    fn use_offline_idle_compact(&self) -> bool {
+        false
+    }
+
+    fn emit_live_backchannel_pcm(&self) -> bool {
+        true
+    }
+
+    fn before_listening_lm(
+        &mut self,
+        pcm_16k: &[f32],
+        ac_state: &CausalAcousticStateV2,
+        bc_pending_chunks_left: usize,
+    ) -> ListeningPreAction {
+        let rms_db = ac_state.prev_rms_db;
+        let snr_db = ac_state.last_snr_db;
+        let is_speech = ac_state.speech_run > 0;
+        let is_pure_idle = is_live_pure_idle(
+            ac_state.has_had_speech,
+            rms_db,
+            snr_db,
+            is_speech,
+            bc_pending_chunks_left == 0,
+        );
+        let voice_active = is_speech || (rms_db > -46.0 && snr_db > 6.0);
+        self.turn_audio_buf
+            .push_listening_chunk(pcm_16k, voice_active);
+
+        match self.idle_tracker.step(is_pure_idle, self.completed_turns) {
+            LiveIdleLeadAction::Normal => ListeningPreAction::Normal,
+            LiveIdleLeadAction::PauseKvWrites => ListeningPreAction::PauseKvWrites,
+            LiveIdleLeadAction::ResetPrefillCache => {
+                self.mic_conditioner.reset_turn_keep_noise_floor();
+                self.turn_audio_buf.clear_turn_keep_pre_roll();
+                ListeningPreAction::ResetPrefillCache {
+                    event_name: "IDLE_LEAD_RESET",
+                    reset_acoustic_turn: true,
+                }
+            }
+            LiveIdleLeadAction::ResumeWithPreRoll => ListeningPreAction::ResumeWithPreRoll,
+        }
+    }
+
+    fn on_speak_onset(&mut self) {
+        self.current_turn_id += 1;
+        let turn_pcm = self.turn_audio_buf.take_turn_pcm();
+        self.pending_asr_turn = Some((self.current_turn_id, turn_pcm));
+        self.current_turn_asst_text.clear();
+        self.turn_audio_samples_emitted = 0;
+        self.echo_guard.reset_barge_streak();
+        self.pending_user_pcm.clear();
+    }
+
+    fn on_speaking_user_pcm(&mut self, pcm_16k: &[f32]) {
+        if self.pending_user_pcm.len() == BARGE_RING_CAPACITY {
+            self.pending_user_pcm.pop_front();
+        }
+        self.pending_user_pcm.push_back(pcm_16k.to_vec());
+    }
+
+    fn on_speaking_text(&mut self, text_delta: &str) {
+        self.current_turn_asst_text.push_str(text_delta);
+    }
+
+    fn filter_barge_in(
+        &mut self,
+        pcm_16k: &[f32],
+        raw_barge_hit: bool,
+        p_barge: f32,
+        _rms_db: f32,
+    ) -> BargeInFilterDecision {
+        let echo_chk = self.echo_guard.analyze_near_end_16k(pcm_16k);
+        let (yield_now, echo_suppressed) =
+            self.echo_guard
+                .evaluate_live_barge_in(raw_barge_hit, p_barge, echo_chk);
+        BargeInFilterDecision {
+            yield_now,
+            echo_corr: echo_chk.waveform_corr,
+            echo_resid_rms_db: echo_chk.resid_rms_db,
+            echo_suppressed,
+        }
+    }
+
+    fn on_turn_finished(&mut self, _turn_done: bool, _hit_max_frames: bool) -> TurnEndKvAction {
+        self.completed_turns += 1;
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+        self.pending_user_pcm.clear();
+
+        if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
+            self.pending_post_turn = Some(PendingPostTurnAsr {
+                turn_id,
+                pcm_16k,
+                asst_text: std::mem::take(&mut self.current_turn_asst_text),
+                interrupted: false,
+            });
+            TurnEndKvAction::DeferCompaction
+        } else {
+            self.current_turn_asst_text.clear();
+            TurnEndKvAction::CompactNow {
+                reprime_audio_encoder: true,
+            }
+        }
+    }
+
+    fn on_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
+        self.current_turn_asst_text.clear();
+        if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
+            self.pending_post_turn = Some(PendingPostTurnAsr {
+                turn_id,
+                pcm_16k,
+                asst_text: String::new(),
+                interrupted: true,
+            });
+        }
+        let pcm_skip = self.pending_user_pcm.len().saturating_sub(replay_chunks);
+        self.turn_audio_buf.seed_from_chunks(
+            self.pending_user_pcm
+                .iter()
+                .skip(pcm_skip)
+                .map(Vec::as_slice),
+        );
+        self.pending_user_pcm.clear();
+        self.completed_turns += 1;
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+        // Rebuild clean compacted KV-cache BEFORE replaying barge-in audio, dropping the half-cut
+        // assistant reply without re-priming the active causal audio encoder.
+        TurnEndKvAction::CompactNow {
+            reprime_audio_encoder: false,
+        }
+    }
+
+    fn compacted_history_turns(&self) -> Vec<(String, String)> {
+        self.live_text_history.turns().iter().cloned().collect()
+    }
+
+    fn after_step_audio(&mut self, flush_playback: bool, audio_pcm_24k: Option<&[f32]>) {
+        if let Some(pcm_24k) = audio_pcm_24k {
+            self.turn_audio_samples_emitted += pcm_24k.len();
+        }
+        if flush_playback {
+            self.echo_guard.reset();
+        } else if let Some(pcm_24k) = audio_pcm_24k
+            && !pcm_24k.is_empty()
+        {
+            self.echo_guard.push_far_end_24k(pcm_24k);
+        } else {
+            self.echo_guard
+                .push_far_end_silence(AUDIO_IN_SAMPLES_PER_CHUNK);
+        }
+    }
+}
+
+/// Stateful real-time 160 ms `P1aContinuous` session for WebSocket / microphone streaming.
+///
+/// Delegates the complete 160 ms listening/backchannel/speaking/barge-in protocol to
+/// `P1aCoreStepper` with `LiveP1aStepHooks` mounted; defaults to the production
+/// `OmniP1aFrontModel<Arc<P1aDuplexEngine>>` + `EngineGateScorer` adapters while accepting
+/// weight-free in-memory adapters via `LiveP1aSession::with_parts`.
+pub struct LiveP1aSession<M = OmniP1aFrontModel<Arc<P1aDuplexEngine>>, G = EngineGateScorer>
+where
+    M: P1aFrontModel,
+    G: P1aGateScorer,
+{
+    stepper: P1aCoreStepper<M, G, LiveP1aStepHooks>,
+    runtime_stats: LiveSessionRuntimeStats,
+    seed: u64,
+    chunk_index: u64,
+}
+
+impl LiveP1aSession {
+    /// Initializes a production live session primed with 80 ms silence on `AudioEncoderStream`
+    /// and ready to accept continuous 160 ms 16 kHz microphone PCM chunks.
+    pub fn new(engine: P1aDuplexEngine, seed: u64, audio_temperature: f32) -> Result<Self> {
+        let engine = Arc::new(engine);
+        let speak_mode = engine.speak_mode();
+        let clause_audio_cfg = engine.clause_audio_config();
+        let front = OmniP1aFrontModel::new_live(Arc::clone(&engine), seed);
+        let gates = EngineGateScorer(engine);
+        Self::with_parts(
+            front,
+            gates,
+            speak_mode,
+            clause_audio_cfg,
             seed,
-            audio_temperature: audio_temperature.clamp(0.0, 2.0),
-            chunk_index: 0,
-        };
-        session.reset(Some(seed), Some(audio_temperature))?;
-        Ok(session)
+            audio_temperature,
+        )
     }
 
     pub fn engine(&self) -> &P1aDuplexEngine {
-        &self.engine
+        self.stepper.front().engine()
+    }
+}
+
+impl<M, G> LiveP1aSession<M, G>
+where
+    M: P1aFrontModel,
+    G: P1aGateScorer,
+{
+    /// Constructs a `LiveP1aSession` over arbitrary `P1aFrontModel` / `P1aGateScorer` adapters
+    /// (used both by production `LiveP1aSession::new` and weight-free in-memory tests).
+    pub fn with_parts(
+        front: M,
+        gates: G,
+        speak_mode: SpeakMode,
+        clause_audio_cfg: ClauseAudioConfig,
+        seed: u64,
+        audio_temperature: f32,
+    ) -> Result<Self> {
+        let stepper = P1aCoreStepper::with_hooks(
+            front,
+            gates,
+            LiveP1aStepHooks::new(),
+            speak_mode,
+            clause_audio_cfg,
+            seed,
+            audio_temperature,
+        )?;
+        Ok(Self {
+            stepper,
+            runtime_stats: LiveSessionRuntimeStats::default(),
+            seed,
+            chunk_index: 0,
+        })
+    }
+
+    pub fn stepper(&self) -> &P1aCoreStepper<M, G, LiveP1aStepHooks> {
+        &self.stepper
+    }
+
+    pub fn stepper_mut(&mut self) -> &mut P1aCoreStepper<M, G, LiveP1aStepHooks> {
+        &mut self.stepper
     }
 
     pub fn runtime_stats(&self) -> LiveSessionRuntimeStats {
@@ -293,177 +528,31 @@ impl LiveP1aSession {
     }
 
     pub fn audio_temperature(&self) -> f32 {
-        self.audio_temperature
+        self.stepper.audio_temperature()
     }
 
     pub fn set_audio_temperature(&mut self, temp: f32) {
-        if temp.is_finite() {
-            self.audio_temperature = temp.clamp(0.0, 2.0);
-        }
+        self.stepper.set_audio_temperature(temp);
     }
 
     pub fn set_live_mic_conditioner_config(&mut self, cfg: LiveMicConditionerConfig) {
-        self.mic_conditioner = LiveMicConditioner::new(AUDIO_IN_SAMPLE_RATE, cfg);
+        self.stepper.hooks_mut().set_mic_conditioner_config(cfg);
     }
 
     pub fn set_live_echo_guard_config(&mut self, cfg: LiveEchoGuardConfig) {
-        self.echo_guard = LiveEchoGuard::new(cfg);
+        self.stepper.hooks_mut().set_echo_guard_config(cfg);
     }
 
-    /// Resets KV-cache, streaming encoders, acoustic frontend, and gate state machines.
+    /// Resets KV-cache, streaming encoders, acoustic frontend, gate state machines, and live hooks.
     pub fn reset(&mut self, seed: Option<u64>, audio_temperature: Option<f32>) -> Result<()> {
         if let Some(s) = seed {
             self.seed = s;
         }
-        if let Some(t) = audio_temperature {
-            self.set_audio_temperature(t);
-        }
-        self.rng = SplitMix64::new(self.seed);
+        let temp = audio_temperature.unwrap_or_else(|| self.stepper.audio_temperature());
         self.chunk_index = 0;
-
-        self.cache = self.engine.model.new_text_cache();
-        let _ = self
-            .engine
-            .model
-            .text
-            .forward_embeddings(self.engine.prefill_emb.clone(), &mut self.cache)?;
-
-        self.feat_stream = AudioFeatureStream::new();
-        self.enc_stream = self.engine.model.audio.new_stream();
-        let prime_feats =
-            self.feat_stream
-                .push(&vec![0.0_f32; 1280], AUDIO_IN_SAMPLE_RATE, false)?;
-        if prime_feats.frames > 0 {
-            let t = Tensor::from_data(
-                TensorData::new(prime_feats.values, [1, 128, prime_feats.frames]),
-                &self.engine.device,
-            );
-            let _ = self
-                .engine
-                .model
-                .audio
-                .encode_stream(Some(t), &mut self.enc_stream, false)?;
-        }
-
-        let hidden_size = self.engine.model.text.hidden_size();
-        self.last_proj = Tensor::<3>::zeros([1, 2, hidden_size], &self.engine.device)
-            .cast(self.engine.precision.dtype());
-        self.codec_stream = self.engine.model.codec.new_stream();
-        self.ac_state = CausalAcousticStateV2::new(AUDIO_IN_SAMPLE_RATE);
-        self.listen_state.fill(0.0);
-        self.barge_state.fill(0.0);
-        self.listen_sm = P1aListenStateMachine::default();
-        self.barge_sm = P1aBargeStateMachine::default();
-        self.mode = DuplexMode::Listening;
-        self.pending_user_audio.clear();
-        self.pending_user_ac.clear();
-        self.pending_user_pcm.clear();
-        self.bc_pending_pcm.clear();
-        self.mic_conditioner.reset();
-        self.echo_guard.reset();
-        self.idle_tracker.reset_session();
-        self.idle_pre_roll.clear();
-        self.turn_audio_buf.clear_all();
-        self.pending_asr_turn = None;
-        self.pending_post_turn = None;
-        self.current_turn_id = 0;
-        self.current_turn_asst_text.clear();
-        self.live_text_history.clear();
-        self.completed_turns = 0;
         self.runtime_stats.reset();
-        self.speaking_elapsed_chunks = 0;
-        self.turn_audio_samples_emitted = 0;
-        self.h_asst_last = None;
-        self.dec_state = SpeakingDecodeState {
-            il_mode: InterleavedMode::Text,
-            il_speaking: false,
-            il_text_done: false,
-            il_slots_left: self.engine.tids.interleaved_n_text,
-            il_turn_frames: 0,
-            text_history: VecDeque::new(),
-            audio_history: VecDeque::new(),
-        };
-        self.clause_state.reset();
-        self.turn_text_ids.clear();
-        self.turn_text_emitted_bytes = 0;
-        self.engine.sync_device()
-    }
-
-    fn take_utf8_text_delta(&mut self, new_ids: &[u32], flush_final: bool) -> Result<String> {
-        if !new_ids.is_empty() {
-            self.turn_text_ids.extend_from_slice(new_ids);
-        }
-        if self.turn_text_ids.is_empty() {
-            return Ok(String::new());
-        }
-        let full = self.engine.decode_text_ids(&self.turn_text_ids)?;
-        let usable = if flush_final {
-            full.as_str()
-        } else {
-            full.trim_end_matches('\u{FFFD}')
-        };
-        if usable.len() > self.turn_text_emitted_bytes
-            && usable.is_char_boundary(self.turn_text_emitted_bytes)
-        {
-            let delta = usable[self.turn_text_emitted_bytes..].to_string();
-            self.turn_text_emitted_bytes = usable.len();
-            Ok(delta)
-        } else {
-            Ok(String::new())
-        }
-    }
-
-    /// Rebuilds the live main `TextCache` from the system prompt plus compact text history
-    /// (`<= METAL_MAX_PREFILL_TOKENS`-token Metal-safe slices), eliminating multi-turn raw
-    /// `<|audio|>` KV bloat and repetition attractors while preserving multi-turn context.
-    fn rebuild_compacted_cache(&mut self, reprime_audio_encoder: bool) -> Result<()> {
-        let tids = &self.engine.tids;
-        let tok = &self.engine.model.tokenizer;
-        let nl_ids = tok.encode("\n")?;
-
-        let mut ids = vec![tids.bos_id, tids.im_start_id];
-        ids.extend(tok.encode(&format!("system\n{P1A_QA_SYSTEM_PROMPT}"))?);
-        ids.push(tids.im_end_id);
-
-        for (user_text, asst_text) in self.live_text_history.turns() {
-            ids.extend(&nl_ids);
-            ids.push(tids.im_start_id);
-            ids.extend(tok.encode(&format!("user\n{user_text}"))?);
-            ids.push(tids.im_end_id);
-            ids.extend(&nl_ids);
-            ids.push(tids.im_start_id);
-            ids.extend(tok.encode("assistant\n")?);
-            ids.push(tids.think_start_id);
-            ids.push(tids.think_end_id);
-            ids.extend(tok.encode(asst_text)?);
-            ids.push(tids.im_end_id);
-        }
-        ids.extend(&tids.reopen_after_im_end_ids);
-
-        self.cache = self.engine.model.new_text_cache();
-        let _ = self
-            .engine
-            .prefill_token_ids_chunked(&ids, &mut self.cache)?;
-
-        if reprime_audio_encoder {
-            self.feat_stream = AudioFeatureStream::new();
-            self.enc_stream = self.engine.model.audio.new_stream();
-            let prime_feats =
-                self.feat_stream
-                    .push(&vec![0.0_f32; 1280], AUDIO_IN_SAMPLE_RATE, false)?;
-            if prime_feats.frames > 0 {
-                let t = Tensor::from_data(
-                    TensorData::new(prime_feats.values, [1, 128, prime_feats.frames]),
-                    &self.engine.device,
-                );
-                let _ =
-                    self.engine
-                        .model
-                        .audio
-                        .encode_stream(Some(t), &mut self.enc_stream, false)?;
-            }
-        }
-        Ok(())
+        self.stepper.reset(self.seed, temp)?;
+        self.stepper.front().sync_device()
     }
 
     /// Runs deferred post-turn isolated Chinese ASR and (for normal turn completion) compacts
@@ -471,22 +560,28 @@ impl LiveP1aSession {
     /// Called by `p1a_server.rs` right AFTER sending `SPEAK_DONE` / `BARGE_IN` frames so TTFA
     /// and instant barge-in playback flush incur zero ASR delay.
     pub fn run_post_turn_asr(&mut self) -> Result<Option<LiveUserTranscript>> {
-        let Some(pending) = self.pending_post_turn.take() else {
+        let Some(pending) = self.stepper.hooks_mut().take_pending_post_turn() else {
             return Ok(None);
         };
         let max_tokens = if pending.interrupted { 48 } else { 96 };
         let t0 = Instant::now();
         let text = self
-            .engine
+            .stepper
+            .front_mut()
             .transcribe_user_turn_pcm_16k(&pending.pcm_16k, max_tokens)
             .unwrap_or_default();
-        self.engine.sync_device()?;
+        self.stepper.front().sync_device()?;
         let asr_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
         let mut kv_compacted = false;
         if !pending.interrupted {
-            self.live_text_history.push_turn(&text, &pending.asst_text);
-            self.rebuild_compacted_cache(true)?;
+            self.stepper
+                .hooks_mut()
+                .push_completed_turn_history(&text, &pending.asst_text);
+            let history = self.stepper.hooks().compacted_history_turns();
+            self.stepper
+                .front_mut()
+                .rebuild_compacted_cache(&history, true)?;
             self.runtime_stats.record_kv_compacted();
             kv_compacted = true;
         }
@@ -500,643 +595,90 @@ impl LiveP1aSession {
         }))
     }
 
-    /// Processes exactly one 160 ms (2,560-sample @ 16 kHz) chunk and returns telemetry +
-    /// optional 24 kHz assistant PCM for immediate WebSocket playback.
+    /// Processes exactly one 160 ms (2,560-sample @ 16 kHz) chunk through the unified
+    /// `P1aCoreStepper` and returns live telemetry + optional 24 kHz assistant PCM.
     pub fn step_chunk(&mut self, pcm_16k: &[f32]) -> Result<LiveP1aChunkOutput> {
         // Safety fallback if a direct caller stepped without calling `run_post_turn_asr()`.
-        if self.pending_post_turn.is_some() {
+        if self.stepper.hooks().has_pending_post_turn_asr() {
             let _ = self.run_post_turn_asr()?;
         }
 
-        let mut pcm_slice = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
-        let copy_len = pcm_16k.len().min(AUDIO_IN_SAMPLES_PER_CHUNK);
-        pcm_slice[..copy_len].copy_from_slice(&pcm_16k[..copy_len]);
-        // Freeze positive AGC during SPEAKING so speaker residual echo is never amplified.
-        let allow_positive_agc = self.mode == DuplexMode::Listening;
-        let pcm_cond = self
-            .mic_conditioner
-            .process_chunk_with_mode(&pcm_slice, allow_positive_agc);
-
         let c_idx = self.chunk_index;
         self.chunk_index += 1;
-        let hidden_size = self.engine.model.text.hidden_size();
+        let step = self.stepper.step_chunk(c_idx, pcm_16k, false)?;
 
-        self.engine.sync_device()?;
-        let t_chunk0 = Instant::now();
+        let event: Option<String> = step
+            .events
+            .last()
+            .and_then(|e| e.get("event"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
 
-        let feats = self
-            .feat_stream
-            .push(&pcm_cond, AUDIO_IN_SAMPLE_RATE, false)?;
-        let enc_in = if feats.frames > 0 {
-            Some(Tensor::from_data(
-                TensorData::new(feats.values, [1, 128, feats.frames]),
-                &self.engine.device,
-            ))
-        } else {
-            None
-        };
-        let proj_opt =
-            self.engine
-                .model
-                .audio
-                .encode_stream(enc_in, &mut self.enc_stream, false)?;
-        let cur_proj = match proj_opt {
-            Some(t) => {
-                let t = t.cast(self.engine.precision.dtype());
-                let n_tok = t.dims()[1];
-                if n_tok >= 2 {
-                    t.slice([0..1, 0..2, 0..hidden_size])
-                } else if n_tok == 1 {
-                    Tensor::cat(
-                        vec![
-                            self.last_proj.clone().slice([0..1, 1..2, 0..hidden_size]),
-                            t,
-                        ],
-                        1,
-                    )
-                } else {
-                    self.last_proj.clone()
-                }
-            }
-            None => self.last_proj.clone(),
-        };
-        self.last_proj = cur_proj.clone();
-
-        let a_feat = self.ac_state.step(&pcm_cond);
-        let rms_db = self.ac_state.prev_rms_db;
-        let snr_db = self.ac_state.last_snr_db;
-        let is_speech = self.ac_state.speech_run > 0;
-
-        let live_state;
-        let mut event: Option<String> = None;
-        let mut flush_playback = false;
-        let mut text_delta = String::new();
-        let mut audio_pcm_24k: Option<Vec<f32>> = None;
-        let mut p_spk_out = 0.0_f32;
-        let mut p_bc_out = 0.0_f32;
-        let mut p_barge_out = 0.0_f32;
-        let mut echo_corr_out = 0.0_f32;
-        let mut echo_resid_rms_db_out = rms_db;
-        let mut echo_suppressed_out = false;
-        let mut needs_post_turn_asr = false;
-        let mut kv_compacted = false;
-        let gate_ms;
-        let mut ttfa_mixed_ms = None;
-        let mut ttfa_first_audio_ms = None;
-
-        if self.mode == DuplexMode::Listening {
-            let is_pure_idle = is_live_pure_idle(
-                self.ac_state.has_had_speech,
-                rms_db,
-                snr_db,
-                is_speech,
-                self.bc_pending_pcm.is_empty(),
-            );
-            let voice_active = is_speech || (rms_db > -46.0 && snr_db > 6.0);
-            self.turn_audio_buf
-                .push_listening_chunk(&pcm_cond, voice_active);
-            let idle_action = self.idle_tracker.step(is_pure_idle, self.completed_turns);
-
-            if idle_action == LiveIdleLeadAction::PauseKvWrites {
-                if self.idle_pre_roll.len() == 2 {
-                    self.idle_pre_roll.pop_front();
-                }
-                self.idle_pre_roll.push_back((cur_proj, a_feat));
-                live_state = P1aLiveState::Listening;
-                gate_ms = 0.0;
-            } else {
-                match idle_action {
-                    LiveIdleLeadAction::ResetPrefillCache => {
-                        self.cache = self.engine.model.new_text_cache();
-                        let _ = self
-                            .engine
-                            .model
-                            .text
-                            .forward_embeddings(self.engine.prefill_emb.clone(), &mut self.cache)?;
-                        self.listen_state.fill(0.0);
-                        self.listen_sm.reset_turn();
-                        // Preserve learned noise_floor_db while clearing turn counters.
-                        self.ac_state.reset_turn(false);
-                        self.mic_conditioner.reset_turn_keep_noise_floor();
-                        self.turn_audio_buf.clear_turn_keep_pre_roll();
-                        event = Some("IDLE_LEAD_RESET".to_string());
-                    }
-                    LiveIdleLeadAction::ResumeWithPreRoll => {
-                        self.listen_state.fill(0.0);
-                        self.listen_sm.reset_turn();
-                        while let Some((pre_proj, pre_ac)) = self.idle_pre_roll.pop_front() {
-                            let h_pre = self.engine.step_lm_last(pre_proj, &mut self.cache)?;
-                            let h_pre_vec = P1aDuplexEngine::tensor_to_f32_vec(h_pre)?;
-                            let _ = self.engine.gates.listen.step(
-                                &h_pre_vec,
-                                &pre_ac,
-                                &mut self.listen_state,
-                            )?;
-                        }
-                    }
-                    LiveIdleLeadAction::Normal | LiveIdleLeadAction::PauseKvWrites => {}
-                }
-
-                let h_last_t = self.engine.step_lm_last(cur_proj, &mut self.cache)?;
-                let h_vec = P1aDuplexEngine::tensor_to_f32_vec(h_last_t)?;
-
-                let t_g0 = Instant::now();
-                let (_l_logits, [p_bc, p_spk]) =
-                    self.engine
-                        .gates
-                        .listen
-                        .step(&h_vec, &a_feat, &mut self.listen_state)?;
-                gate_ms = (t_g0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-                p_bc_out = p_bc;
-                p_spk_out = p_spk;
-
-                let action = self.listen_sm.step(
-                    &self.engine.gates.config,
-                    &self.ac_state,
-                    p_bc,
-                    p_spk,
-                    self.bc_pending_pcm.len(),
-                );
-
-                match action {
-                    P1aListenAction::SpeakOnset { .. } => {
-                        self.bc_pending_pcm.clear();
-                        self.mode = DuplexMode::Speaking;
-                        live_state = P1aLiveState::Speaking;
-                        event = Some("SPEAK_ONSET".to_string());
-                        self.current_turn_id += 1;
-                        let turn_pcm = self.turn_audio_buf.take_turn_pcm();
-                        self.pending_asr_turn = Some((self.current_turn_id, turn_pcm));
-                        self.current_turn_asst_text.clear();
-                        self.speaking_elapsed_chunks = 0;
-                        self.turn_audio_samples_emitted = 0;
-                        self.barge_sm.reset();
-                        self.barge_state.fill(0.0);
-                        self.echo_guard.reset_barge_streak();
-                        self.pending_user_audio.clear();
-                        self.pending_user_ac.clear();
-                        self.pending_user_pcm.clear();
-                        self.codec_stream = self.engine.model.codec.new_stream();
-                        self.turn_text_ids.clear();
-                        self.turn_text_emitted_bytes = 0;
-                        self.dec_state = SpeakingDecodeState {
-                            il_mode: InterleavedMode::Text,
-                            il_speaking: false,
-                            il_text_done: false,
-                            il_slots_left: self.engine.tids.interleaved_n_text,
-                            il_turn_frames: 0,
-                            text_history: VecDeque::new(),
-                            audio_history: VecDeque::new(),
-                        };
-                        self.clause_state.reset();
-
-                        let t_onset0 = Instant::now();
-                        let mut h_open = self
-                            .engine
-                            .step_lm_last(self.engine.speak_open_emb.clone(), &mut self.cache)?;
-
-                        let (reached_end, turn_done_clean, close_with_reopen, mut pcm_out) =
-                            if self.engine.speak_mode == SpeakMode::ClauseAudio {
-                                let max_frames_left = self
-                                    .engine
-                                    .gates
-                                    .config
-                                    .max_asst_audio_frames_per_turn
-                                    .saturating_sub(self.clause_state.turn_audio_frames);
-                                let (txt, pcm, _fr_cnt, td, ttfa_opt) =
-                                    self.engine.advance_clause_audio_chunk(
-                                        &mut self.cache,
-                                        &mut h_open,
-                                        &mut self.clause_state,
-                                        &mut self.rng,
-                                        max_frames_left,
-                                        self.audio_temperature,
-                                        Some(t_onset0),
-                                    )?;
-                                self.h_asst_last = Some(h_open);
-                                self.speaking_elapsed_chunks += 1;
-                                if let Some(ttfa) = ttfa_opt {
-                                    ttfa_mixed_ms = ttfa.ttfa_mixed_start_ms;
-                                    ttfa_first_audio_ms = ttfa.ttfa_first_audio_ms;
-                                }
-                                text_delta = txt;
-                                let reached = td
-                                    || (self.clause_state.turn_audio_frames
-                                        >= self.engine.gates.config.max_asst_audio_frames_per_turn
-                                        && self.clause_state.queue.queued_samples() == 0);
-                                (reached, td, self.clause_state.hit_im_end, pcm)
-                            } else {
-                                let max_frames_left = self
-                                    .engine
-                                    .gates
-                                    .config
-                                    .max_asst_audio_frames_per_turn
-                                    .saturating_sub(self.dec_state.il_turn_frames);
-                                let (txt_ids, frames, td, ttfa_opt) =
-                                    self.engine.advance_speaking_chunk(
-                                        &mut self.cache,
-                                        &mut h_open,
-                                        &mut self.dec_state,
-                                        &mut self.rng,
-                                        max_frames_left,
-                                        self.audio_temperature,
-                                        Some(t_onset0),
-                                    )?;
-                                self.h_asst_last = Some(h_open);
-                                self.dec_state.il_turn_frames += frames.len();
-                                self.speaking_elapsed_chunks += 1;
-
-                                if let Some(ttfa) = ttfa_opt {
-                                    ttfa_mixed_ms = ttfa.ttfa_mixed_start_ms;
-                                    ttfa_first_audio_ms = ttfa.ttfa_first_audio_ms;
-                                }
-
-                                let reached = td
-                                    || self.dec_state.il_turn_frames
-                                        >= self.engine.gates.config.max_asst_audio_frames_per_turn;
-                                text_delta = self.take_utf8_text_delta(&txt_ids, reached)?;
-
-                                let pcm = if !frames.is_empty() {
-                                    self.engine.model.codec.decode_stream(
-                                        &frames,
-                                        &mut self.codec_stream,
-                                        false,
-                                    )?
-                                } else {
-                                    Vec::new()
-                                };
-                                (reached, td, td, pcm)
-                            };
-
-                        if !text_delta.is_empty() {
-                            self.current_turn_asst_text.push_str(&text_delta);
-                        }
-
-                        if reached_end {
-                            if self.engine.speak_mode == SpeakMode::Interleaved {
-                                pcm_out.extend(self.engine.model.codec.decode_stream(
-                                    &[],
-                                    &mut self.codec_stream,
-                                    true,
-                                )?);
-                                self.codec_stream = self.engine.model.codec.new_stream();
-                            }
-                            let _ = close_with_reopen;
-                            if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-                                self.pending_post_turn = Some(PendingPostTurnAsr {
-                                    turn_id,
-                                    pcm_16k,
-                                    asst_text: std::mem::take(&mut self.current_turn_asst_text),
-                                    interrupted: false,
-                                });
-                                needs_post_turn_asr = true;
-                            } else {
-                                self.current_turn_asst_text.clear();
-                                self.rebuild_compacted_cache(true)?;
-                                kv_compacted = true;
-                            }
-                            self.mode = DuplexMode::Listening;
-                            self.speaking_elapsed_chunks = 0;
-                            self.completed_turns += 1;
-                            self.idle_tracker.reset_turn();
-                            self.idle_pre_roll.clear();
-                            self.mic_conditioner.reset_turn_keep_noise_floor();
-                            self.listen_state.fill(0.0);
-                            self.listen_sm.reset_turn();
-                            self.ac_state.reset_turn(false);
-                            event = Some(if turn_done_clean {
-                                "UTTERANCE_EOS".to_string()
-                            } else {
-                                "UTTERANCE_MAXLEN_STOP".to_string()
-                            });
-                        }
-                        if !pcm_out.is_empty() {
-                            audio_pcm_24k = Some(pcm_out);
-                        }
-                    }
-                    P1aListenAction::Backchannel => {
-                        live_state = P1aLiveState::Backchannel;
-                        event = Some("BACKCHANNEL".to_string());
-                        if !self.engine.bc_clips_pcm.is_empty() {
-                            let idx = self.bc_clip_cursor % self.engine.bc_clips_pcm.len();
-                            self.bc_clip_cursor += 1;
-                            let (bc_text, bc_chunks) = &self.engine.bc_clips_pcm[idx];
-                            text_delta = bc_text.clone();
-                            if let Some((first, rest)) = bc_chunks.split_first() {
-                                audio_pcm_24k = Some(first.clone());
-                                self.bc_pending_pcm.clear();
-                                for c in rest {
-                                    self.bc_pending_pcm.push_back(c.clone());
-                                }
-                            }
-                        }
-                    }
-                    P1aListenAction::Silent => {
-                        if let Some(next_bc_pcm) = self.bc_pending_pcm.pop_front() {
-                            live_state = P1aLiveState::Backchannel;
-                            audio_pcm_24k = Some(next_bc_pcm);
-                        } else {
-                            live_state = P1aLiveState::Listening;
-                        }
-                    }
-                }
-            }
-        } else {
-            // SPEAKING: buffer user audio in 3-chunk ring buffer & monitor post-projector BargeInGateV2.
-            if self.pending_user_audio.len() == 3 {
-                self.pending_user_audio.pop_front();
-                self.pending_user_ac.pop_front();
-                self.pending_user_pcm.pop_front();
-            }
-            self.pending_user_audio.push_back(cur_proj.clone());
-            self.pending_user_ac.push_back(a_feat);
-            self.pending_user_pcm.push_back(pcm_cond.clone());
-
-            let e_mean_t = cur_proj.mean_dim(1);
-            let e_vec = P1aDuplexEngine::tensor_to_f32_vec(e_mean_t)?;
-            let extra: [f32; BARGE_EXTRA_DIM] = [
-                ((self.speaking_elapsed_chunks as f32) / 40.0).min(3.0),
-                if self.speaking_elapsed_chunks
-                    >= self.engine.gates.config.barge_min_speaking_chunks
-                {
-                    1.0
-                } else {
-                    0.0
-                },
-            ];
-
-            let t_g0 = Instant::now();
-            let (_b_logits, [_p_cont, p_barge]) =
-                self.engine
-                    .gates
-                    .barge
-                    .step(&e_vec, &a_feat, &extra, &mut self.barge_state)?;
-            gate_ms = (t_g0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-            p_barge_out = p_barge;
-
-            let echo_chk = self.echo_guard.analyze_near_end_16k(&pcm_cond);
-            echo_corr_out = echo_chk.waveform_corr;
-            echo_resid_rms_db_out = echo_chk.resid_rms_db;
-            let raw_barge_hit = self.barge_sm.should_yield(
-                &self.engine.gates.config,
-                self.speaking_elapsed_chunks,
-                self.ac_state.last_snr_db,
-                p_barge,
-            );
-            let (yield_now, suppressed) =
-                self.echo_guard
-                    .evaluate_live_barge_in(raw_barge_hit, p_barge, echo_chk);
-            echo_suppressed_out = suppressed;
-
-            if yield_now {
-                live_state = P1aLiveState::BargeIn;
-                event = Some("YIELD_BARGE_IN".to_string());
-                flush_playback = true;
-                self.codec_stream = self.engine.model.codec.new_stream();
-                self.turn_text_ids.clear();
-                self.turn_text_emitted_bytes = 0;
-                self.current_turn_asst_text.clear();
-
-                if self.engine.speak_mode == SpeakMode::ClauseAudio {
-                    let _ = self.clause_state.flush_barge_in();
-                }
-
-                // Defer bounded ASR of the interrupted turn so `flush_playback=true` reaches the
-                // browser immediately; drop the half-cut assistant turn from `live_text_history`
-                // and rebuild a clean compacted KV-cache right away before replaying barge-in audio.
-                if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-                    self.pending_post_turn = Some(PendingPostTurnAsr {
-                        turn_id,
-                        pcm_16k,
-                        asst_text: String::new(),
-                        interrupted: true,
-                    });
-                    needs_post_turn_asr = true;
-                }
-                self.rebuild_compacted_cache(false)?;
-                kv_compacted = true;
-
-                // Losslessly replay last `barge_replay_chunks` user chunks into KV-cache + ListenGate
-                // and seed the next turn's ASR buffer with the interrupting audio.
-                let replay_n = self
-                    .pending_user_audio
-                    .len()
-                    .min(self.engine.gates.config.barge_replay_chunks);
-                let skip = self.pending_user_audio.len() - replay_n;
-                self.listen_state.fill(0.0);
-                self.listen_sm.reset_turn();
-                self.ac_state.reset_turn(true);
-                for (r_emb, r_ac) in self
-                    .pending_user_audio
-                    .iter()
-                    .skip(skip)
-                    .zip(self.pending_user_ac.iter().skip(skip))
-                {
-                    let h_r = self.engine.step_lm_last(r_emb.clone(), &mut self.cache)?;
-                    let h_r_vec = P1aDuplexEngine::tensor_to_f32_vec(h_r)?;
-                    let _ =
-                        self.engine
-                            .gates
-                            .listen
-                            .step(&h_r_vec, r_ac, &mut self.listen_state)?;
-                }
-                let pcm_skip = self.pending_user_pcm.len().saturating_sub(replay_n);
-                self.turn_audio_buf.seed_from_chunks(
-                    self.pending_user_pcm
-                        .iter()
-                        .skip(pcm_skip)
-                        .map(Vec::as_slice),
-                );
-
-                self.mode = DuplexMode::Listening;
-                self.speaking_elapsed_chunks = 0;
-                self.completed_turns += 1;
-                self.idle_tracker.reset_turn();
-                self.idle_pre_roll.clear();
-                self.mic_conditioner.reset_turn_keep_noise_floor();
-                self.barge_sm.reset();
-                self.barge_state.fill(0.0);
-                self.pending_user_audio.clear();
-                self.pending_user_ac.clear();
-                self.pending_user_pcm.clear();
-            } else {
-                live_state = P1aLiveState::Speaking;
-                let mut h_curr = self.h_asst_last.take().ok_or_else(|| {
-                    DuplexError::Protocol("missing h_asst_last in Speaking mode".into())
-                })?;
-                let (reached_end, turn_done_clean, close_with_reopen, mut pcm_out) =
-                    if self.engine.speak_mode == SpeakMode::ClauseAudio {
-                        let max_frames_left = self
-                            .engine
-                            .gates
-                            .config
-                            .max_asst_audio_frames_per_turn
-                            .saturating_sub(self.clause_state.turn_audio_frames);
-                        let (txt, pcm, _fr_cnt, td, _) = self.engine.advance_clause_audio_chunk(
-                            &mut self.cache,
-                            &mut h_curr,
-                            &mut self.clause_state,
-                            &mut self.rng,
-                            max_frames_left,
-                            self.audio_temperature,
-                            None,
-                        )?;
-                        self.h_asst_last = Some(h_curr);
-                        self.speaking_elapsed_chunks += 1;
-                        text_delta = txt;
-                        let reached = td
-                            || (self.clause_state.turn_audio_frames
-                                >= self.engine.gates.config.max_asst_audio_frames_per_turn
-                                && self.clause_state.queue.queued_samples() == 0);
-                        (reached, td, self.clause_state.hit_im_end, pcm)
-                    } else {
-                        let max_frames_left = self
-                            .engine
-                            .gates
-                            .config
-                            .max_asst_audio_frames_per_turn
-                            .saturating_sub(self.dec_state.il_turn_frames);
-                        let (txt_ids, frames, td, _) = self.engine.advance_speaking_chunk(
-                            &mut self.cache,
-                            &mut h_curr,
-                            &mut self.dec_state,
-                            &mut self.rng,
-                            max_frames_left,
-                            self.audio_temperature,
-                            None,
-                        )?;
-                        self.h_asst_last = Some(h_curr);
-                        self.dec_state.il_turn_frames += frames.len();
-                        self.speaking_elapsed_chunks += 1;
-
-                        let reached = td
-                            || self.dec_state.il_turn_frames
-                                >= self.engine.gates.config.max_asst_audio_frames_per_turn;
-                        text_delta = self.take_utf8_text_delta(&txt_ids, reached)?;
-
-                        let pcm = if !frames.is_empty() {
-                            self.engine.model.codec.decode_stream(
-                                &frames,
-                                &mut self.codec_stream,
-                                false,
-                            )?
-                        } else {
-                            Vec::new()
-                        };
-                        (reached, td, td, pcm)
-                    };
-
-                if !text_delta.is_empty() {
-                    self.current_turn_asst_text.push_str(&text_delta);
-                }
-
-                if reached_end {
-                    if self.engine.speak_mode == SpeakMode::Interleaved {
-                        pcm_out.extend(self.engine.model.codec.decode_stream(
-                            &[],
-                            &mut self.codec_stream,
-                            true,
-                        )?);
-                        self.codec_stream = self.engine.model.codec.new_stream();
-                    }
-                    let _ = close_with_reopen;
-                    if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-                        self.pending_post_turn = Some(PendingPostTurnAsr {
-                            turn_id,
-                            pcm_16k,
-                            asst_text: std::mem::take(&mut self.current_turn_asst_text),
-                            interrupted: false,
-                        });
-                        needs_post_turn_asr = true;
-                    } else {
-                        self.current_turn_asst_text.clear();
-                        self.rebuild_compacted_cache(true)?;
-                        kv_compacted = true;
-                    }
-                    self.mode = DuplexMode::Listening;
-                    self.speaking_elapsed_chunks = 0;
-                    self.completed_turns += 1;
-                    self.idle_tracker.reset_turn();
-                    self.idle_pre_roll.clear();
-                    self.mic_conditioner.reset_turn_keep_noise_floor();
-                    self.barge_sm.reset();
-                    self.barge_state.fill(0.0);
-                    self.listen_state.fill(0.0);
-                    self.listen_sm.reset_turn();
-                    self.pending_user_audio.clear();
-                    self.pending_user_ac.clear();
-                    self.pending_user_pcm.clear();
-                    self.ac_state.reset_turn(false);
-                    event = Some(if turn_done_clean {
-                        "UTTERANCE_EOS".to_string()
-                    } else {
-                        "UTTERANCE_MAXLEN_STOP".to_string()
-                    });
-                }
-                if !pcm_out.is_empty() {
-                    audio_pcm_24k = Some(pcm_out);
-                }
-            }
-        }
-
-        if let Some(ref pcm_24k) = audio_pcm_24k {
-            self.turn_audio_samples_emitted += pcm_24k.len();
-        }
-        if flush_playback {
-            self.echo_guard.reset();
-        } else if let Some(ref pcm_24k) = audio_pcm_24k
-            && !pcm_24k.is_empty()
+        let live_state = if step.flush_playback || event.as_deref() == Some("YIELD_BARGE_IN") {
+            P1aLiveState::BargeIn
+        } else if event.as_deref() == Some("BACKCHANNEL")
+            || (step.was_listening && step.mode_after == P1aCoreMode::Listening && !step.is_silent)
         {
-            self.echo_guard.push_far_end_24k(pcm_24k);
+            P1aLiveState::Backchannel
+        } else if step.mode_after == P1aCoreMode::Speaking
+            || !step.was_listening
+            || matches!(
+                event.as_deref(),
+                Some("SPEAK_ONSET" | "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+            )
+        {
+            P1aLiveState::Speaking
         } else {
-            self.echo_guard
-                .push_far_end_silence(AUDIO_IN_SAMPLES_PER_CHUNK);
-        }
+            P1aLiveState::Listening
+        };
 
-        let clause_index = self.clause_state.clauses_started;
-        let turn_audio_ms =
-            ((self.turn_audio_samples_emitted as u64) * 1000) / u64::from(AUDIO_OUT_SAMPLE_RATE);
-
-        let health_state = match self.mode {
-            DuplexMode::Listening if live_state == P1aLiveState::BargeIn => P1aLiveState::Listening,
+        let health_state = match step.mode_after {
+            P1aCoreMode::Listening if live_state == P1aLiveState::BargeIn => {
+                P1aLiveState::Listening
+            }
             _ => live_state,
         };
         self.runtime_stats.record_chunk_outcome(
             health_state,
             event.as_deref(),
-            echo_suppressed_out,
-            kv_compacted,
+            step.echo_suppressed,
+            step.kv_compacted,
         );
 
-        self.engine.sync_device()?;
-        let latency_ms = (t_chunk0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        let gate_ms = step.gate_latency_ms.map(round3).unwrap_or(0.0);
+        let ttfa_mixed_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_mixed_start_ms);
+        let ttfa_first_audio_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_first_audio_ms);
+        let turn_id = self.stepper.hooks().current_turn_id();
+        let clause_index = self.stepper.front().clause_index();
+        let turn_audio_ms = self.stepper.hooks().turn_audio_ms();
+        let needs_post_turn_asr = self.stepper.hooks().has_pending_post_turn_asr();
 
         Ok(LiveP1aChunkOutput {
-            chunk_index: c_idx,
-            turn_id: self.current_turn_id,
+            chunk_index: step.chunk_index,
+            turn_id,
             state: live_state,
             event,
-            flush_playback,
-            text_delta,
-            audio_pcm_24k,
-            p_spk: p_spk_out,
-            p_bc: p_bc_out,
-            p_barge: p_barge_out,
-            rms_db,
-            snr_db,
-            is_speech,
-            latency_ms,
+            flush_playback: step.flush_playback,
+            text_delta: step.spoken_text,
+            audio_pcm_24k: step.audio_pcm_24k,
+            p_spk: step.p_spk,
+            p_bc: step.p_bc,
+            p_barge: step.p_barge,
+            rms_db: step.rms_db,
+            snr_db: step.snr_db,
+            is_speech: step.is_speech,
+            latency_ms: step.latency_ms,
             gate_ms,
             ttfa_mixed_ms,
             ttfa_first_audio_ms,
-            audio_temperature: self.audio_temperature,
+            audio_temperature: self.stepper.audio_temperature(),
             clause_index,
             turn_audio_ms,
-            echo_corr: echo_corr_out,
-            echo_resid_rms_db: echo_resid_rms_db_out,
-            echo_suppressed: echo_suppressed_out,
+            echo_corr: step.echo_corr,
+            echo_resid_rms_db: step.echo_resid_rms_db,
+            echo_suppressed: step.echo_suppressed,
             needs_post_turn_asr,
-            kv_compacted,
+            kv_compacted: step.kv_compacted,
         })
     }
 }
@@ -1144,49 +686,52 @@ impl LiveP1aSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK;
+    use crate::{
+        p1a_gate::P1aGateConfigV2,
+        p1a_stepper::{
+            DirectProbGateScorer, InMemoryP1aFrontModel, ScriptedChunkSignal, ScriptedSpeakStep,
+            ScriptedUtterance,
+        },
+        protocol::AUDIO_OUT_SAMPLES_PER_CHUNK,
+    };
 
-    #[test]
-    fn is_pure_idle_treats_webrtc_ns_silence_floor_with_high_snr_as_idle_and_speech_as_active() {
-        // WebRTC NS pulls silence floor down to -82..-66 dBFS where minor noise fluctuations
-        // produce high relative SNR (+15..+30 dB). The absolute level guard must classify
-        // these chunks as pure idle.
-        for &(rms_db, snr_db) in &[(-82.0, 22.0), (-74.0, 18.0), (-66.0, 15.0), (-48.0, 12.0)] {
-            assert!(
-                is_live_pure_idle(false, rms_db, snr_db, false, true),
-                "expected idle at rms={rms_db} dBFS, snr={snr_db} dB"
-            );
-        }
-
-        // Low-SNR room noise above -48 dBFS without speech is also pure idle.
-        assert!(is_live_pure_idle(false, -40.0, 3.5, false, true));
-
-        // Normal human voice above -48 dBFS with strong SNR must never be misclassified as idle.
-        assert!(!is_live_pure_idle(false, -30.0, 14.0, false, true));
-        assert!(!is_live_pure_idle(false, -24.0, 18.0, true, true));
-
-        // Already-started turn speech or pending backchannel audio must never be idle.
-        assert!(!is_live_pure_idle(true, -70.0, 2.0, false, true));
-        assert!(!is_live_pure_idle(false, -70.0, 2.0, false, false));
+    fn silence_chunk() -> Vec<f32> {
+        vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK]
     }
 
-    #[test]
-    fn live_echo_guard_wiring_suppresses_loopback_and_passes_real_barge_in() {
-        let mut guard = LiveEchoGuard::default();
+    fn make_webrtc_ns_floor_chunk(db: f32, phase_idx: usize) -> Vec<f32> {
+        let amp = 10.0_f32.powf(db / 20.0) * std::f32::consts::SQRT_2;
+        (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = ((phase_idx * AUDIO_IN_SAMPLES_PER_CHUNK + i) as f32)
+                    / (AUDIO_IN_SAMPLE_RATE as f32);
+                amp * (2.0 * std::f32::consts::PI * 310.0 * t).sin()
+            })
+            .collect()
+    }
 
-        // Feed 24 kHz assistant playback into far-end reference buffer.
-        let far_24k: Vec<f32> = (0..AUDIO_OUT_SAMPLES_PER_CHUNK)
+    fn voiced_16k_chunk(amp: f32, f1: f32, f2: f32, phase: f32) -> Vec<f32> {
+        (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                amp * (0.65 * (2.0 * std::f32::consts::PI * f1 * t + phase).sin()
+                    + 0.35 * (2.0 * std::f32::consts::PI * f2 * t).sin())
+            })
+            .collect()
+    }
+
+    fn far_end_24k_wave() -> Vec<f32> {
+        (0..AUDIO_OUT_SAMPLES_PER_CHUNK)
             .map(|i| {
                 let t = (i as f32) / (AUDIO_OUT_SAMPLE_RATE as f32);
                 0.35 * (2.0 * std::f32::consts::PI * 320.0 * t).sin()
                     + 0.20 * (2.0 * std::f32::consts::PI * 690.0 * t).sin()
             })
-            .collect();
-        guard.push_far_end_24k(&far_24k);
+            .collect()
+    }
 
-        // Construct attenuated, slightly delayed speaker echo at 16 kHz (same frequencies).
-        let delay_samples = 48usize;
-        let near_echo: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+    fn delayed_speaker_echo_16k(delay_samples: usize) -> Vec<f32> {
+        (0..AUDIO_IN_SAMPLES_PER_CHUNK)
             .map(|i| {
                 if i < delay_samples {
                     0.0
@@ -1196,57 +741,446 @@ mod tests {
                         + 0.045 * (2.0 * std::f32::consts::PI * 690.0 * t).sin()
                 }
             })
-            .collect();
+            .collect()
+    }
 
-        let echo_chk = guard.analyze_near_end_16k(&near_echo);
-        let (yield_echo, suppressed_echo) = guard.evaluate_live_barge_in(true, 0.72, echo_chk);
-        assert!(
-            !yield_echo && suppressed_echo,
-            "correlated speaker echo must be suppressed (chk={echo_chk:?})"
-        );
+    #[test]
+    fn is_pure_idle_treats_webrtc_ns_silence_floor_with_high_snr_as_idle_and_speech_as_active() {
+        for &(rms_db, snr_db) in &[(-82.0, 22.0), (-74.0, 18.0), (-66.0, 15.0), (-48.0, 12.0)] {
+            assert!(
+                is_live_pure_idle(false, rms_db, snr_db, false, true),
+                "expected idle at rms={rms_db} dBFS, snr={snr_db} dB"
+            );
+        }
+        assert!(is_live_pure_idle(false, -40.0, 3.5, false, true));
+        assert!(!is_live_pure_idle(false, -30.0, 14.0, false, true));
+        assert!(!is_live_pure_idle(false, -24.0, 18.0, true, true));
+        assert!(!is_live_pure_idle(true, -70.0, 2.0, false, true));
+        assert!(!is_live_pure_idle(false, -70.0, 2.0, false, false));
+    }
 
-        // Now present strong uncorrelated near-end human speech on two consecutive chunks.
-        let near_human: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
-            .map(|i| {
-                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
-                0.28 * (2.0 * std::f32::consts::PI * 515.0 * t + 0.7).sin()
-                    + 0.16 * (2.0 * std::f32::consts::PI * 1180.0 * t).sin()
-            })
-            .collect();
-        let mut yielded = false;
-        for _ in 0..3 {
-            guard.push_far_end_24k(&far_24k);
-            let chk = guard.analyze_near_end_16k(&near_human);
-            let (y, _sup) = guard.evaluate_live_barge_in(true, 0.94, chk);
-            if y {
-                yielded = true;
-                break;
+    #[test]
+    fn live_stepper_webrtc_ns_idle_lead_resets_turn0_and_pauses_then_prerolls_multiturn() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let mut signals = vec![ScriptedChunkSignal::default(); 24];
+        // Chunk 8: trigger Turn 1 SPEAK_ONSET -> single-chunk EOS.
+        signals[8] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.92,
+            p_barge: 0.0,
+        };
+        let utt1 = ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("收到。", 2, true)]);
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt1]);
+        front.set_asr_transcripts(["你好"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            20_261_225,
+            0.4,
+        )
+        .unwrap();
+        session
+            .stepper_mut()
+            .hooks_mut()
+            .set_idle_lead_threshold_chunks(4);
+
+        // Chunks 0..=3: WebRTC NS silence floor jumping from -82 dBFS to -66 dBFS (high relative
+        // SNR spike yet below -48 dBFS pure-idle guard). Turn 0 must trigger IDLE_LEAD_RESET on
+        // chunk 3 without speaking.
+        let mut saw_idle_reset = false;
+        for c in 0..4usize {
+            let db = if c < 2 { -82.0 } else { -66.0 };
+            let pcm = make_webrtc_ns_floor_chunk(db, c);
+            let out = session.step_chunk(&pcm).unwrap();
+            assert_eq!(out.state, P1aLiveState::Listening);
+            assert!(out.audio_pcm_24k.is_none());
+            if out.event.as_deref() == Some("IDLE_LEAD_RESET") {
+                saw_idle_reset = true;
             }
         }
         assert!(
-            yielded,
-            "strong uncorrelated user barge-in must yield cleanly"
+            saw_idle_reset,
+            "expected IDLE_LEAD_RESET on WebRTC NS floor"
+        );
+        assert_eq!(session.stepper().front().prefill_reset_count, 1);
+
+        // Chunks 4..=8: user speaks, triggers Turn 1 EOS, runs post-turn ASR -> completed_turns = 1.
+        let spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+        let sil = silence_chunk();
+        for c in 4..8usize {
+            let pcm = if c < 6 { &sil } else { &spk };
+            let _ = session.step_chunk(pcm).unwrap();
+        }
+        let eos = session.step_chunk(&sil).unwrap();
+        assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
+        assert!(eos.needs_post_turn_asr);
+        let tr = session.run_post_turn_asr().unwrap().unwrap();
+        assert_eq!(tr.text, "你好");
+        assert!(tr.kv_compacted);
+
+        // Chunks 9..=14: multi-turn pure idle under WebRTC NS floor must PAUSE KV writes instead
+        // of resetting the compacted multi-turn KV-cache.
+        let reset_before_pause = session.stepper().front().prefill_reset_count;
+        for c in 9..15usize {
+            let pcm = make_webrtc_ns_floor_chunk(-74.0, c);
+            let out = session.step_chunk(&pcm).unwrap();
+            assert_eq!(out.state, P1aLiveState::Listening);
+            assert_ne!(out.event.as_deref(), Some("IDLE_LEAD_RESET"));
+        }
+        assert_eq!(
+            session.stepper().front().prefill_reset_count,
+            reset_before_pause,
+            "multi-turn idle must pause KV writes without wiping compacted history"
+        );
+        assert!(session.stepper().hooks().idle_tracker().is_kv_paused());
+        let fed_while_paused = session.stepper().front().listening_seqs_fed.len();
+        let _ = session
+            .step_chunk(&make_webrtc_ns_floor_chunk(-74.0, 15))
+            .unwrap();
+        assert_eq!(
+            session.stepper().front().listening_seqs_fed.len(),
+            fed_while_paused,
+            "KV writes must stay paused during sustained multi-turn idle"
+        );
+
+        // Chunk 16: user speaks again -> ResumeWithPreRoll replays 2 buffered pre-roll chunks
+        // plus the current chunk (total +3 listening_seqs_fed).
+        let resume = session.step_chunk(&spk).unwrap();
+        assert_eq!(resume.state, P1aLiveState::Listening);
+        assert!(!session.stepper().hooks().idle_tracker().is_kv_paused());
+        assert_eq!(
+            session.stepper().front().listening_seqs_fed.len(),
+            fed_while_paused + 3,
+            "expected 2 pre-roll chunks + 1 current chunk on ResumeWithPreRoll"
         );
     }
 
     #[test]
-    fn live_text_history_compacts_multiturn_context_and_drops_adjacent_duplicates() {
-        let mut history = LiveTextHistory::new(3);
-        history.push_turn("今天北京天气怎么样？", "今天北京晴转多云，最高二十二度。");
-        // Identical adjacent assistant reply should be deduplicated rather than reinforcing loops.
-        history.push_turn("今天北京天气怎么样？", "今天北京晴转多云，最高二十二度。");
-        assert_eq!(history.turns().len(), 1);
+    fn live_stepper_echo_guard_suppresses_false_barge_in_freezes_agc_and_passes_real_double_talk() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            barge_min_snr_db: 2.0,
+            tau_barge: 0.60,
+            barge_replay_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(), // 0: sil
+            ScriptedChunkSignal::default(), // 1: sil
+            ScriptedChunkSignal::default(), // 2: user speech
+            ScriptedChunkSignal::default(), // 3: user speech
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.92,
+                p_barge: 0.0,
+            }, // 4: SPEAK_ONSET (emits far-end 24 kHz sine wave)
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.72,
+            }, // 5: delayed speaker echo -> MUST be suppressed
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.95,
+            }, // 6: real uncorrelated user barge-in -> MUST yield
+        ];
+        let far = far_end_24k_wave();
+        let utt = ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("这是第一段语音，", 2, false).with_pcm_24k(far.clone()),
+            ScriptedSpeakStep::chunk("这是第二段语音，", 2, false).with_pcm_24k(far.clone()),
+            ScriptedSpeakStep::chunk("这段会被打断。", 2, true).with_pcm_24k(far),
+        ]);
 
-        history.push_turn("明天需要带伞吗？", "明天下午有小雨，建议带一把折叠伞。");
-        history.push_turn("那周末呢？", "周末转晴，气温会回升到二十五度。");
-        history.push_turn("帮我定个七点闹钟", "好的，已经记下明天早上七点的提醒。");
+        let front = InMemoryP1aFrontModel::new(signals, [utt]);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
 
-        // Rolling capacity of 3 drops the oldest turn while preserving exact order.
-        let turns = history.turns();
-        assert_eq!(turns.len(), 3);
-        assert_eq!(turns[0].0, "明天需要带伞吗？");
-        assert_eq!(turns[2].0, "帮我定个七点闹钟");
-        assert!(turns[2].1.contains("七点"));
+        let sil = silence_chunk();
+        let user_spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+        for c in 0..4usize {
+            let _ = session
+                .step_chunk(if c < 2 { &sil } else { &user_spk })
+                .unwrap();
+        }
+
+        // Chunk 4: SPEAK_ONSET emits real 24 kHz far-end waveform into LiveEchoGuard.
+        let onset = session.step_chunk(&sil).unwrap();
+        assert_eq!(onset.state, P1aLiveState::Speaking);
+        assert_eq!(onset.event.as_deref(), Some("SPEAK_ONSET"));
+        assert!(onset.audio_pcm_24k.is_some());
+
+        // Chunk 5: correlated delayed speaker echo arrives with raw p_barge=0.72.
+        // Echo guard must suppress false barge-in AND positive AGC must stay frozen during SPEAKING.
+        let gain_before_echo = session
+            .stepper()
+            .hooks()
+            .mic_conditioner()
+            .applied_gain_db();
+        let echo_in = delayed_speaker_echo_16k(48);
+        let echo_step = session.step_chunk(&echo_in).unwrap();
+        assert!(
+            echo_step.echo_suppressed,
+            "correlated speaker echo must be suppressed"
+        );
+        assert!(!echo_step.flush_playback);
+        assert_eq!(echo_step.state, P1aLiveState::Speaking);
+        assert_eq!(session.runtime_stats().echo_suppressed_total, 1);
+        assert!(
+            session
+                .stepper()
+                .hooks()
+                .mic_conditioner()
+                .applied_gain_db()
+                <= gain_before_echo + 1e-4,
+            "positive AGC must remain frozen during SPEAKING"
+        );
+
+        // Chunk 6: loud uncorrelated near-end human interruption -> immediate YIELD_BARGE_IN.
+        let near_human = voiced_16k_chunk(0.32, 515.0, 1180.0, 0.7);
+        let barge = session.step_chunk(&near_human).unwrap();
+        assert_eq!(barge.state, P1aLiveState::BargeIn);
+        assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+        assert!(barge.flush_playback);
+        assert!(!barge.echo_suppressed);
+        assert_eq!(session.runtime_stats().barge_in_total, 1);
+        assert_eq!(
+            session.runtime_stats().session_state,
+            P1aLiveState::Listening
+        );
+    }
+
+    #[test]
+    fn live_stepper_multiturn_text_compaction_rebuilds_cache_and_deduplicates_adjacent_replies() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        // 4 turns, each taking 5 chunks (2 sil + 2 spk + 1 SPEAK_ONSET/EOS) = 20 chunks total.
+        let mut signals = vec![ScriptedChunkSignal::default(); 20];
+        for turn in 0..4usize {
+            signals[turn * 5 + 4] = ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.92,
+                p_barge: 0.0,
+            };
+        }
+        let utterances = [
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("北京今天晴。", 2, true)]),
+            // Adjacent identical reply -> must be deduplicated by LiveTextHistory!
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("北京今天晴。", 2, true)]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("明天有小雨。", 2, true)]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("周末回温。", 2, true)]),
+        ];
+        let mut front = InMemoryP1aFrontModel::new(signals, utterances);
+        front.set_asr_transcripts(["今天天气", "再说一遍", "明天带伞吗", "周末呢"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            7,
+            0.4,
+        )
+        .unwrap();
+        session
+            .stepper_mut()
+            .hooks_mut()
+            .set_text_history_max_turns(2);
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+        for _turn in 0..4usize {
+            for c in 0..4usize {
+                let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+            }
+            let eos = session.step_chunk(&sil).unwrap();
+            assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
+            assert!(eos.needs_post_turn_asr);
+            let tr = session.run_post_turn_asr().unwrap().unwrap();
+            assert!(!tr.interrupted);
+            assert!(tr.kv_compacted);
+        }
+
+        let rebuilds = &session.stepper().front().compacted_cache_rebuilds;
+        assert_eq!(rebuilds.len(), 4);
+        // Every normal post-turn compaction must re-prime the 80 ms audio encoder.
+        assert!(rebuilds.iter().all(|(_, reprime)| *reprime));
+        // Turn 1: [今天天气 -> 北京今天晴。]
+        assert_eq!(rebuilds[0].0.len(), 1);
+        // Turn 2: identical assistant reply deduplicated -> still 1 turn!
+        assert_eq!(rebuilds[1].0.len(), 1);
+        assert_eq!(rebuilds[1].0[0].1, "北京今天晴。");
+        // Turn 3: [今天天气, 明天带伞吗]
+        assert_eq!(rebuilds[2].0.len(), 2);
+        // Turn 4 (cap=2): oldest dropped -> [明天带伞吗, 周末呢]
+        assert_eq!(
+            rebuilds[3].0,
+            vec![
+                ("明天带伞吗".to_string(), "明天有小雨。".to_string()),
+                ("周末呢".to_string(), "周末回温。".to_string()),
+            ]
+        );
+        assert_eq!(session.runtime_stats().completed_turns, 4);
+        assert_eq!(session.runtime_stats().kv_compacted_total, 4);
+    }
+
+    #[test]
+    fn live_stepper_barge_in_compacts_before_replay_and_defers_interrupted_asr() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            barge_min_speaking_chunks: 2,
+            barge_confirm_chunks: 1,
+            barge_min_snr_db: 2.0,
+            tau_barge: 0.60,
+            barge_replay_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(), // 0: sil
+            ScriptedChunkSignal::default(), // 1: sil
+            ScriptedChunkSignal::default(), // 2: user turn 1 speech
+            ScriptedChunkSignal::default(), // 3: user turn 1 speech
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.92,
+                p_barge: 0.0,
+            }, // 4: Turn 1 SPEAK_ONSET (speaking_elapsed -> 1)
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.15,
+            }, // 5: speaking chunk 2 (speaking_elapsed -> 2), user starts interrupting (seq 5)
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.96,
+            }, // 6: YIELD_BARGE_IN! Compact KV (reprime=false) BEFORE replaying [5, 6]!
+            ScriptedChunkSignal::default(), // 7: user continues interrupting utterance
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.93,
+                p_barge: 0.0,
+            }, // 8: Turn 2 SPEAK_ONSET -> EOS
+        ];
+        let utt1 = ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("半截被打断的回复，", 2, false),
+            ScriptedSpeakStep::chunk("还在继续说，", 2, false),
+            ScriptedSpeakStep::chunk("永远说不完。", 2, true),
+        ]);
+        let utt2 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("好的换个问题。", 2, true)]);
+
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt1, utt2]);
+        front.set_asr_transcripts(["第一个问题", "打断后的新问题"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            99,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.24, 260.0, 520.0, 0.2);
+
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let onset1 = session.step_chunk(&sil).unwrap();
+        assert_eq!(onset1.turn_id, 1);
+        assert_eq!(onset1.event.as_deref(), Some("SPEAK_ONSET"));
+
+        // Chunk 5: speaking continues while user begins speaking (ring[0] = seq 5).
+        let mid = session.step_chunk(&spk).unwrap();
+        assert_eq!(mid.state, P1aLiveState::Speaking);
+
+        // Chunk 6: YIELD_BARGE_IN must immediately compact KV (reprime=false), replay [5, 6],
+        // and flag deferred post-turn ASR without blocking the flush response.
+        let barge = session.step_chunk(&spk).unwrap();
+        assert_eq!(barge.state, P1aLiveState::BargeIn);
+        assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+        assert!(barge.flush_playback);
+        assert!(barge.kv_compacted);
+        assert!(barge.needs_post_turn_asr);
+        assert!(session.stepper().front().asr_calls.is_empty());
+
+        // Verify compact(turns=0,reprime=false) ran strictly BEFORE listen(5) and listen(6).
+        let kv_ops = &session.stepper().front().kv_ops;
+        let compact_pos = kv_ops
+            .iter()
+            .position(|op| op == "compact(turns=0,reprime=false)")
+            .expect("expected immediate barge-in compaction");
+        let replay5_pos = kv_ops
+            .iter()
+            .position(|op| op == "listen(5)")
+            .expect("expected replay of seq 5");
+        let replay6_pos = kv_ops
+            .iter()
+            .position(|op| op == "listen(6)")
+            .expect("expected replay of seq 6");
+        assert!(
+            compact_pos < replay5_pos && replay5_pos < replay6_pos,
+            "barge-in must compact KV before replaying interrupting audio: {kv_ops:?}"
+        );
+
+        // Run deferred interrupted ASR: bounded to 48 tokens, half-cut assistant reply NOT stored.
+        let tr1 = session.run_post_turn_asr().unwrap().unwrap();
+        assert_eq!(tr1.turn_id, 1);
+        assert_eq!(tr1.text, "第一个问题");
+        assert!(tr1.interrupted);
+        assert!(!tr1.kv_compacted);
+        assert_eq!(session.stepper().front().asr_calls[0].1, 48);
+        assert!(session.stepper().hooks().text_history().is_empty());
+
+        // Chunks 7..=8: user finishes interrupting question -> Turn 2 SPEAK_ONSET + EOS.
+        let _ = session.step_chunk(&spk).unwrap();
+        let eos2 = session.step_chunk(&sil).unwrap();
+        assert_eq!(eos2.turn_id, 2);
+        assert_eq!(eos2.event.as_deref(), Some("UTTERANCE_EOS"));
+        assert!(eos2.needs_post_turn_asr);
+
+        let tr2 = session.run_post_turn_asr().unwrap().unwrap();
+        assert_eq!(tr2.turn_id, 2);
+        assert_eq!(tr2.text, "打断后的新问题");
+        assert!(!tr2.interrupted);
+        assert!(tr2.kv_compacted);
+        // Seeded with at least 2 replayed barge-in chunks + chunk 7 + chunk 8 (>= 3 * 2560 samples)
+        // and bounded to 96 tokens for normal turn completion.
+        let (pcm_len, max_toks) = session.stepper().front().asr_calls[1];
+        assert!(
+            pcm_len >= AUDIO_IN_SAMPLES_PER_CHUNK * 3,
+            "turn 2 ASR buffer must include replayed barge-in chunks (got {pcm_len} samples)"
+        );
+        assert_eq!(max_toks, 96);
+        assert_eq!(session.stepper().hooks().text_history().len(), 1);
+        assert_eq!(
+            session.stepper().hooks().text_history().turns()[0],
+            ("打断后的新问题".to_string(), "好的换个问题。".to_string())
+        );
     }
 
     #[test]
