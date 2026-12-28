@@ -471,6 +471,193 @@
       padding: 7px 11px;
     }
 
+    .msg.announcement {
+      border-left: 3px solid var(--c-bc);
+      background: var(--surface);
+    }
+
+    .tasks-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .tasks-header h2 {
+      margin: 0;
+    }
+
+    .task-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-block-size: 240px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+
+    .task-empty {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .task-card {
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .task-card[data-status="running"] {
+      border-left: 3px solid var(--brand);
+    }
+
+    .task-card[data-status="awaiting_confirmation"] {
+      border-left: 3px solid var(--c-bc);
+      background: var(--surface);
+    }
+
+    .task-card[data-status="completed"] {
+      border-left: 3px solid var(--c-speak);
+    }
+
+    .task-card[data-status="cancelled"] {
+      border-left: 3px solid var(--c-listen);
+    }
+
+    .task-card[data-status="failed"],
+    .task-card[data-status="timed_out"] {
+      border-left: 3px solid var(--danger);
+    }
+
+    .task-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .task-title-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      min-inline-size: 0;
+    }
+
+    .task-name {
+      font-weight: 700;
+      font-size: 13px;
+      word-break: break-word;
+    }
+
+    .task-id {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .task-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .task-pill.mode-fg {
+      color: var(--brand);
+      border-color: var(--brand);
+    }
+
+    .task-pill.mode-bg {
+      color: var(--c-bc);
+      border-color: var(--c-bc);
+    }
+
+    .task-pill.status-running { color: var(--brand); }
+    .task-pill.status-awaiting_confirmation {
+      color: var(--c-bc);
+      border-color: var(--c-bc);
+    }
+    .task-pill.status-completed { color: var(--c-speak); }
+    .task-pill.status-cancelled { color: var(--muted); }
+    .task-pill.status-failed,
+    .task-pill.status-timed_out {
+      color: var(--danger);
+      border-color: var(--danger);
+    }
+
+    .task-meta-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .task-details {
+      font-size: 12.5px;
+    }
+
+    .task-details summary {
+      cursor: pointer;
+      color: var(--muted);
+      user-select: none;
+    }
+
+    .task-summary-body {
+      margin-top: 4px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 12.5px;
+    }
+
+    .task-summary-body.err {
+      color: var(--danger);
+      border-color: var(--danger);
+    }
+
+    .task-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    button.btn-task {
+      min-block-size: 32px;
+      padding: 5px 11px;
+      font-size: 12.5px;
+    }
+
+    button.btn-task.approve {
+      background: var(--c-speak);
+      border-color: var(--c-speak);
+      color: #ffffff;
+    }
+
+    button.btn-task.danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #ffffff;
+    }
+
     .msg-meta {
       font-size: 11.5px;
       color: var(--muted);
@@ -521,6 +708,7 @@
         <span class="badge" id="model-badge">loading...</span>
         <span class="badge" id="hw-badge">metal · f16</span>
         <span class="badge" id="temp-badge">T=0.40</span>
+        <span class="badge" id="tools-badge">工具 --</span>
       </div>
       <div class="badge" id="conn-badge">
         <span class="dot" id="conn-dot" aria-hidden="true"></span>
@@ -617,6 +805,16 @@
         </div>
       </section>
 
+      <section class="card" aria-label="工具与后台任务">
+        <div class="tasks-header">
+          <h2>工具与后台任务</h2>
+          <span class="badge" id="task-count-badge">0 进行中</span>
+        </div>
+        <div id="task-cards" class="task-list scroller">
+          <p class="task-empty" id="task-empty-hint">暂无工具调用或后台任务；触发前台工具、MCP 或后台委派后会在此实时显示。</p>
+        </div>
+      </section>
+
       <section class="card transcript-card">
         <h2>实时全双工对话流（听到的话 / 助手回复）</h2>
         <div id="transcript" class="transcript-list scroller" aria-label="实时对话记录"></div>
@@ -640,6 +838,7 @@
     const elModelBadge = document.getElementById('model-badge');
     const elHwBadge = document.getElementById('hw-badge');
     const elTempBadge = document.getElementById('temp-badge');
+    const elToolsBadge = document.getElementById('tools-badge');
     const elConnDot = document.getElementById('conn-dot');
     const elConnText = document.getElementById('conn-text');
     const elBtnCall = document.getElementById('btn-call');
@@ -662,6 +861,8 @@
     const elStatGate = document.getElementById('stat-gate');
     const elStatTtfa = document.getElementById('stat-ttfa');
     const elStatChunks = document.getElementById('stat-chunks');
+    const elTaskCards = document.getElementById('task-cards');
+    const elTaskCountBadge = document.getElementById('task-count-badge');
     const elTranscript = document.getElementById('transcript');
     const elAnnouncer = document.getElementById('live-announcer');
 
@@ -680,6 +881,234 @@
     let lastTtfaMs = null;
     let activeAssistantMsg = null;
     const userBubbleByTurnId = new Map();
+    const taskCardsByKey = new Map();
+
+    const TASK_STATUS_LABELS = {
+      running: '运行中',
+      awaiting_confirmation: '待确认',
+      completed: '已完成',
+      cancelled: '已取消',
+      failed: '失败',
+      timed_out: '已超时',
+    };
+
+    function formatElapsed(ms) {
+      if (ms == null || Number.isNaN(Number(ms))) return '';
+      const n = Number(ms);
+      if (n < 1000) return `${Math.round(n)} ms`;
+      return `${(n / 1000).toFixed(1)} s`;
+    }
+
+    function sendControlJson(payload) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        showError('WebSocket 未连接，无法发送控制指令。');
+        return false;
+      }
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+
+    function updateTaskCountBadge() {
+      let active = 0;
+      let waiting = 0;
+      for (const item of taskCardsByKey.values()) {
+        if (item.status === 'running') active += 1;
+        if (item.status === 'awaiting_confirmation') waiting += 1;
+      }
+      if (waiting > 0) {
+        elTaskCountBadge.textContent = `${active} 进行中 · ${waiting} 待确认`;
+      } else {
+        elTaskCountBadge.textContent = `${active} 进行中`;
+      }
+    }
+
+    function clearTaskCards() {
+      taskCardsByKey.clear();
+      elTaskCards.textContent = '';
+      const p = document.createElement('p');
+      p.className = 'task-empty';
+      p.id = 'task-empty-hint';
+      p.textContent = '暂无工具调用或后台任务；触发前台工具、MCP 或后台委派后会在此实时显示。';
+      elTaskCards.appendChild(p);
+      updateTaskCountBadge();
+    }
+
+    function renderTaskCardNode(entry) {
+      const card = document.createElement('div');
+      card.className = 'task-card';
+      card.dataset.status = entry.status;
+      card.dataset.key = entry.key;
+
+      const top = document.createElement('div');
+      top.className = 'task-top';
+
+      const titleGroup = document.createElement('div');
+      titleGroup.className = 'task-title-group';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'task-name';
+      nameEl.textContent = entry.name;
+      titleGroup.appendChild(nameEl);
+
+      const modeEl = document.createElement('span');
+      const isBg = entry.mode === 'background';
+      modeEl.className = `task-pill ${isBg ? 'mode-bg' : 'mode-fg'}`;
+      modeEl.textContent = isBg ? '后台委派' : '前台工具';
+      titleGroup.appendChild(modeEl);
+
+      if (entry.sideEffect === 'mutating') {
+        const mutEl = document.createElement('span');
+        mutEl.className = 'task-pill';
+        mutEl.textContent = '写操作';
+        titleGroup.appendChild(mutEl);
+      }
+
+      if (entry.idLabel) {
+        const idEl = document.createElement('span');
+        idEl.className = 'task-id';
+        idEl.textContent = entry.idLabel;
+        titleGroup.appendChild(idEl);
+      }
+
+      const right = document.createElement('div');
+      right.className = 'task-meta-right';
+
+      if (entry.queuedForAnnouncement) {
+        const qEl = document.createElement('span');
+        qEl.className = 'task-pill';
+        qEl.textContent = '待静默播报';
+        right.appendChild(qEl);
+      }
+
+      const elapsedStr = formatElapsed(entry.elapsedMs);
+      if (elapsedStr) {
+        const durEl = document.createElement('span');
+        durEl.textContent = elapsedStr;
+        right.appendChild(durEl);
+      }
+
+      const statusEl = document.createElement('span');
+      statusEl.className = `task-pill status-${entry.status}`;
+      statusEl.textContent = TASK_STATUS_LABELS[entry.status] || entry.status;
+      right.appendChild(statusEl);
+
+      top.appendChild(titleGroup);
+      top.appendChild(right);
+      card.appendChild(top);
+
+      const detailText = entry.error || entry.summary;
+      if (detailText) {
+        const details = document.createElement('details');
+        details.className = 'task-details';
+        if (entry.status === 'awaiting_confirmation' || entry.error) {
+          details.open = true;
+        }
+        const sumEl = document.createElement('summary');
+        const preview = detailText.length > 36 ? `${detailText.slice(0, 36)}…` : detailText;
+        sumEl.textContent = entry.error ? `查看错误 · ${preview}` : `查看结果摘要 · ${preview}`;
+        const bodyEl = document.createElement('div');
+        bodyEl.className = `task-summary-body${entry.error ? ' err' : ''}`;
+        bodyEl.textContent = detailText;
+        details.appendChild(sumEl);
+        details.appendChild(bodyEl);
+        card.appendChild(details);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'task-actions';
+
+      if (entry.kind === 'background_task_event' && entry.status === 'running' && entry.taskId) {
+        const btnCancel = document.createElement('button');
+        btnCancel.type = 'button';
+        btnCancel.className = 'btn-task danger';
+        btnCancel.textContent = '取消任务';
+        btnCancel.addEventListener('click', () => {
+          btnCancel.disabled = true;
+          if (sendControlJson({ type: 'cancel_task', task_id: entry.taskId })) {
+            announce(`已请求取消后台任务 ${entry.taskId}`);
+          } else {
+            btnCancel.disabled = false;
+          }
+        });
+        actions.appendChild(btnCancel);
+      }
+
+      if (
+        entry.kind === 'tool_call_event'
+        && (entry.awaitingConfirmation || entry.status === 'awaiting_confirmation')
+        && entry.callId
+      ) {
+        const btnApprove = document.createElement('button');
+        btnApprove.type = 'button';
+        btnApprove.className = 'btn-task approve';
+        btnApprove.textContent = '确认执行';
+
+        const btnReject = document.createElement('button');
+        btnReject.type = 'button';
+        btnReject.className = 'btn-task danger';
+        btnReject.textContent = '拒绝';
+
+        const submitDecision = (approved) => {
+          btnApprove.disabled = true;
+          btnReject.disabled = true;
+          if (sendControlJson({ type: 'confirm_tool', call_id: entry.callId, approved })) {
+            announce(approved ? `已确认执行 ${entry.name}` : `已拒绝执行 ${entry.name}`);
+          } else {
+            btnApprove.disabled = false;
+            btnReject.disabled = false;
+          }
+        };
+        btnApprove.addEventListener('click', () => submitDecision(true));
+        btnReject.addEventListener('click', () => submitDecision(false));
+
+        actions.appendChild(btnApprove);
+        actions.appendChild(btnReject);
+      }
+
+      if (actions.childNodes.length > 0) {
+        card.appendChild(actions);
+      }
+
+      return card;
+    }
+
+    function upsertTaskCard(msg) {
+      const emptyHint = document.getElementById('task-empty-hint');
+      if (emptyHint) emptyHint.remove();
+
+      const isBgEvent = msg.type === 'background_task_event';
+      const key = isBgEvent
+        ? `bg:${msg.task_id || 'unknown'}`
+        : `tc:${msg.call_id || 'unknown'}`;
+      const prev = taskCardsByKey.get(key);
+      const entry = {
+        key,
+        kind: msg.type,
+        callId: msg.call_id || null,
+        taskId: msg.task_id || null,
+        idLabel: isBgEvent ? msg.task_id : (msg.task_id ? `${msg.call_id} -> ${msg.task_id}` : msg.call_id),
+        name: msg.tool_name || (isBgEvent ? (prev && prev.name) || '后台委派任务' : '工具调用'),
+        mode: isBgEvent ? 'background' : (msg.mode || 'foreground'),
+        sideEffect: msg.side_effect || (prev && prev.sideEffect) || 'read_only',
+        status: msg.status || 'running',
+        elapsedMs: msg.elapsed_ms != null ? msg.elapsed_ms : (prev ? prev.elapsedMs : null),
+        summary: msg.summary != null ? String(msg.summary) : (prev ? prev.summary : ''),
+        error: msg.error != null ? String(msg.error) : '',
+        awaitingConfirmation: Boolean(msg.awaiting_confirmation),
+        queuedForAnnouncement: Boolean(msg.queued_for_announcement),
+        node: prev ? prev.node : null,
+      };
+
+      const freshNode = renderTaskCardNode(entry);
+      if (entry.node && entry.node.parentNode === elTaskCards) {
+        elTaskCards.replaceChild(freshNode, entry.node);
+      } else {
+        elTaskCards.prepend(freshNode);
+      }
+      entry.node = freshNode;
+      taskCardsByKey.set(key, entry);
+      updateTaskCountBadge();
+    }
 
     function announce(text) {
       elAnnouncer.textContent = '';
@@ -931,6 +1360,11 @@
 
       if (t.event === 'BACKCHANNEL') {
         appendMessage('backchannel', `侧链应和 · #${t.chunk_index} (0 KV 污染)`, t.text_delta || '嗯');
+      } else if (t.event === 'BACKGROUND_ANNOUNCEMENT_ONSET') {
+        closeAssistantTurn();
+        if (t.text_delta) {
+          activeAssistantMsg = appendMessage('announcement', `后台任务主动播报 · #${t.chunk_index}`, t.text_delta);
+        }
       } else if (t.event === 'SPEAK_ONSET') {
         closeAssistantTurn();
         if (t.turn_id) ensureUserPlaceholder(t.turn_id, t.chunk_index);
@@ -993,6 +1427,7 @@
             try { msg = JSON.parse(ev.data); } catch (_) { return; }
             if (msg.type === 'ready') {
               userBubbleByTurnId.clear();
+              clearTaskCards();
               if (!settled) {
                 settled = true;
                 resolve(sock);
@@ -1015,6 +1450,7 @@
               flushCount = 0;
               latencies = [];
               userBubbleByTurnId.clear();
+              clearTaskCards();
               closeAssistantTurn();
               player.flushImmediate();
               setStateVisual('LISTENING');
@@ -1026,13 +1462,7 @@
               elAudioTempVal.textContent = tVal;
               elTempBadge.textContent = `T=${tVal}`;
             } else if (msg.type === 'tool_call_event' || msg.type === 'background_task_event') {
-              // Wave 1 defensive dispatch; full tool/background task cards land in Wave 3.
-              if (msg.summary || msg.error) {
-                const label = msg.type === 'tool_call_event'
-                  ? `工具 ${msg.tool_name || msg.call_id || ''}`.trim()
-                  : `后台任务 ${msg.task_id || ''}`.trim();
-                appendMessage('system', label, String(msg.summary || msg.error));
-              }
+              upsertTaskCard(msg);
             } else if (msg.type === 'error' || msg.type === 'superseded') {
               showError(msg.message || '服务端返回错误');
             }
@@ -1179,6 +1609,7 @@
       } else {
         elTranscript.textContent = '';
         userBubbleByTurnId.clear();
+        clearTaskCards();
         chunkCount = 0;
         flushCount = 0;
         latencies = [];
@@ -1213,6 +1644,12 @@
         elAudioTemp.value = tVal;
         elAudioTempVal.textContent = tVal;
         elTempBadge.textContent = `T=${tVal}`;
+        if (info.tools_enabled) {
+          const mcpText = info.mcp_server_count ? ` · ${info.mcp_server_count} MCP` : '';
+          elToolsBadge.textContent = `工具 ${info.tool_count ?? 0}${mcpText}`;
+        } else {
+          elToolsBadge.textContent = '工具已关闭';
+        }
         elConnDot.className = 'dot ok';
         elConnText.textContent = `就绪 · ${(info.backend || 'metal').toUpperCase()}`;
       } catch (err) {

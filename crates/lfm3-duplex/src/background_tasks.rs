@@ -322,7 +322,11 @@ pub async fn call_capability_provider(
     });
 
     tokio::task::spawn_blocking(move || -> Result<String> {
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        // Give ureq a small grace margin over the outer `tokio::time::timeout` so `BackgroundTaskHub`
+        // classifies deadline expiry deterministically as `TimedOut` while still reaping the socket.
+        let agent = ureq::AgentBuilder::new()
+            .timeout(timeout.saturating_add(Duration::from_secs(2)))
+            .build();
         let mut req = agent.post(&url).set("Content-Type", "application/json");
         if let Some(ref key) = api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
@@ -519,10 +523,23 @@ impl BackgroundTaskHub {
                 }
                 Ok(Err(err)) => {
                     let err_msg = trim_tool_response(&err.to_string());
-                    let polite = trim_tool_response(&format!(
-                        "后台任务 {task_id_bg} 执行失败，原因：{err_msg}"
-                    ));
-                    (AsyncTaskStatus::Failed, polite, Some(err_msg))
+                    let is_timeout = err_msg.to_ascii_lowercase().contains("timed out");
+                    if is_timeout {
+                        let polite = format!(
+                            "后台任务 {task_id_bg} 已超时（超过 {} 秒），未能按时完成。",
+                            timeout.as_secs()
+                        );
+                        (
+                            AsyncTaskStatus::TimedOut,
+                            trim_tool_response(&polite),
+                            Some("background_task_timeout".to_string()),
+                        )
+                    } else {
+                        let polite = trim_tool_response(&format!(
+                            "后台任务 {task_id_bg} 执行失败，原因：{err_msg}"
+                        ));
+                        (AsyncTaskStatus::Failed, polite, Some(err_msg))
+                    }
                 }
                 Err(_) => {
                     let polite = format!(

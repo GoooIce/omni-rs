@@ -495,6 +495,17 @@ mod tests {
             "msg.type === 'error' || msg.type === 'superseded'",
             "type: 'reset'",
             "type: 'config'",
+            "type: 'cancel_task'",
+            "type: 'confirm_tool'",
+            "awaiting_confirmation",
+            "queued_for_announcement",
+            "BACKGROUND_ANNOUNCEMENT_ONSET",
+            "前台工具",
+            "后台委派",
+            "确认执行",
+            "拒绝",
+            "取消任务",
+            "clearTaskCards()",
         ] {
             assert!(
                 ui.contains(expected),
