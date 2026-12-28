@@ -29,12 +29,10 @@ use std::{
 };
 
 use burn::tensor::Device;
-use omni_lfm3::Precision;
 use serde_json::{Value, json};
 
 pub use crate::http_codec::{pcm_f32_to_le_i16_bytes, pcm_le_i16_bytes_to_f32};
 use crate::{
-    clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
     http_codec::{base64_encode, read_http_head, write_http_response, write_json_response},
     live_mic::LiveMicConditionerConfig,
@@ -44,8 +42,8 @@ use crate::{
     },
     p1a_engine::P1aDuplexEngine,
     p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage},
+    p1a_run_spec::P1aRunSpec,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
-    runtime::FrontModelPolicy,
 };
 
 const P1A_UI_HTML: &str = include_str!("p1a_ui.html");
@@ -64,19 +62,10 @@ pub struct P1aServerConfig {
     pub gates_path: PathBuf,
     pub host: String,
     pub port: u16,
-    pub backend_label: String,
-    pub precision: Precision,
     pub device: Device,
-    pub policy: FrontModelPolicy,
-    pub audio_temperature: f32,
-    pub audio_repetition_penalty: f32,
-    pub audio_repetition_window: usize,
-    pub text_repetition_penalty: f32,
-    pub speak_mode: SpeakMode,
-    pub clause_audio_config: ClauseAudioConfig,
+    pub run_spec: P1aRunSpec,
     pub live_mic_conditioner: LiveMicConditionerConfig,
     pub log_file: Option<PathBuf>,
-    pub seed: u64,
 }
 
 /// Formats a `SystemTime` as a UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
@@ -729,13 +718,7 @@ struct ReadyMetadata {
     tau_speak: f32,
     tau_bc: f32,
     tau_barge: f32,
-    audio_temperature: f32,
-    audio_rep_penalty: f32,
-    audio_rep_window: usize,
-    text_rep_penalty: f32,
-    first_clause_max_chars: usize,
-    clause_max_chars: usize,
-    speak_mode: SpeakMode,
+    run_spec: P1aRunSpec,
 }
 
 /// Static server metadata advertised by `GET /api/health` and the WebSocket `ready` frame.
@@ -743,22 +726,13 @@ struct ReadyMetadata {
 pub struct P1aServerMetadata {
     pub model_name: String,
     pub gates_name: String,
-    pub backend_label: String,
-    pub precision_label: String,
     pub loop_depth: usize,
     pub barge_enc_dim: usize,
     pub tau_speak: f32,
     pub tau_bc: f32,
     pub tau_barge: f32,
-    pub default_audio_temperature: f32,
-    pub audio_rep_penalty: f32,
-    pub audio_rep_window: usize,
-    pub text_rep_penalty: f32,
-    pub first_clause_max_chars: usize,
-    pub clause_max_chars: usize,
-    pub speak_mode: SpeakMode,
+    pub run_spec: P1aRunSpec,
     pub live_mic_conditioner_enabled: bool,
-    pub default_seed: u64,
 }
 
 struct P1aServerState {
@@ -769,27 +743,53 @@ struct P1aServerState {
     session: Arc<dyn P1aSessionPort>,
 }
 
+fn build_ready_message(
+    meta: &P1aServerMetadata,
+    active_audio_temperature: f32,
+    session_epoch: u64,
+) -> P1aServerMessage {
+    P1aServerMessage::Ready {
+        protocol: "p1a_continuous".into(),
+        model: meta.model_name.clone(),
+        gates: meta.gates_name.clone(),
+        backend: meta.run_spec.resolved_backend_label().into(),
+        precision: meta.run_spec.precision.as_str().into(),
+        audio_in_hz: AUDIO_IN_SAMPLE_RATE,
+        audio_out_hz: AUDIO_OUT_SAMPLE_RATE,
+        chunk_ms: CHUNK_MS,
+        in_samples_per_chunk: AUDIO_IN_SAMPLES_PER_CHUNK,
+        audio_temperature: active_audio_temperature,
+        speak_mode: meta.run_spec.speak_mode.as_str().into(),
+        live_mic_conditioner: meta.live_mic_conditioner_enabled,
+        tau_speak: meta.tau_speak,
+        tau_bc: meta.tau_bc,
+        tau_barge: meta.tau_barge,
+        session_epoch,
+    }
+}
+
 fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
     let stats = state.session.runtime_stats();
+    let spec = &state.meta.run_spec;
     P1aHealthResponse {
         ok: true,
         protocol: "p1a_continuous".into(),
         model: state.meta.model_name.clone(),
         gates: state.meta.gates_name.clone(),
-        backend: state.meta.backend_label.clone(),
-        precision: state.meta.precision_label.clone(),
+        backend: spec.resolved_backend_label().into(),
+        precision: spec.precision.as_str().into(),
         loop_depth: state.meta.loop_depth,
         barge_enc_dim: state.meta.barge_enc_dim,
         audio_in_sample_rate: AUDIO_IN_SAMPLE_RATE,
         audio_out_sample_rate: AUDIO_OUT_SAMPLE_RATE,
         chunk_ms: CHUNK_MS,
-        audio_temperature: state.meta.default_audio_temperature,
-        audio_rep_penalty: state.meta.audio_rep_penalty,
-        audio_rep_window: state.meta.audio_rep_window,
-        text_rep_penalty: state.meta.text_rep_penalty,
-        first_clause_max_chars: state.meta.first_clause_max_chars,
-        clause_max_chars: state.meta.clause_max_chars,
-        speak_mode: state.meta.speak_mode.as_str().into(),
+        audio_temperature: spec.audio_temperature,
+        audio_rep_penalty: spec.audio_rep_penalty,
+        audio_rep_window: spec.audio_rep_window,
+        text_rep_penalty: spec.text_rep_penalty,
+        first_clause_max_chars: spec.first_clause_max_chars,
+        clause_max_chars: spec.clause_max_chars,
+        speak_mode: spec.speak_mode.as_str().into(),
         live_mic_conditioner: state.meta.live_mic_conditioner_enabled,
         tau_speak: state.meta.tau_speak,
         tau_bc: state.meta.tau_bc,
@@ -849,8 +849,8 @@ fn handle_ws_session(
 
     // Fresh connection cleanly resets the live P1a session to a known listening state.
     let active_temp = match state.session.reset(
-        Some(state.meta.default_seed),
-        Some(state.meta.default_audio_temperature),
+        Some(state.meta.run_spec.seed),
+        Some(state.meta.run_spec.audio_temperature),
     ) {
         Ok(t) => t,
         Err(err) => {
@@ -861,24 +861,7 @@ fn handle_ws_session(
         }
     };
 
-    let ready_msg = P1aServerMessage::Ready {
-        protocol: "p1a_continuous".into(),
-        model: state.meta.model_name.clone(),
-        gates: state.meta.gates_name.clone(),
-        backend: state.meta.backend_label.clone(),
-        precision: state.meta.precision_label.clone(),
-        audio_in_hz: AUDIO_IN_SAMPLE_RATE,
-        audio_out_hz: AUDIO_OUT_SAMPLE_RATE,
-        chunk_ms: CHUNK_MS,
-        in_samples_per_chunk: AUDIO_IN_SAMPLES_PER_CHUNK,
-        audio_temperature: active_temp,
-        speak_mode: state.meta.speak_mode.as_str().into(),
-        live_mic_conditioner: state.meta.live_mic_conditioner_enabled,
-        tau_speak: state.meta.tau_speak,
-        tau_bc: state.meta.tau_bc,
-        tau_barge: state.meta.tau_barge,
-        session_epoch: my_epoch,
-    };
+    let ready_msg = build_ready_message(&state.meta, active_temp, my_epoch);
     if let Err(err) = write_ws_server_msg(reader.get_mut(), &ready_msg) {
         eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason=write_ready_error:{err}");
         state.event_logger.log(
@@ -890,7 +873,7 @@ fn handle_ws_session(
     }
     eprintln!(
         "[serve-p1a ws#{my_epoch}] CONNECTED speak_mode={} live_mic_conditioner={} tau_speak={:.2} tau_barge={:.2}",
-        state.meta.speak_mode.as_str(),
+        state.meta.run_spec.speak_mode.as_str(),
         state.meta.live_mic_conditioner_enabled,
         state.meta.tau_speak,
         state.meta.tau_barge,
@@ -899,7 +882,7 @@ fn handle_ws_session(
         my_epoch,
         "connected",
         json!({
-            "speak_mode": state.meta.speak_mode.as_str(),
+            "speak_mode": state.meta.run_spec.speak_mode.as_str(),
             "live_mic_conditioner": state.meta.live_mic_conditioner_enabled,
             "audio_temperature": active_temp,
             "tau_speak": state.meta.tau_speak,
@@ -1448,6 +1431,9 @@ pub fn serve_p1a_listener(
 /// runs Metal/Codec warmup, prints `READY http://<host>:<port>`, and serves the real-time
 /// WebSocket + Browser AEC voice console indefinitely.
 pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
+    config.run_spec.validate()?;
+    let worker_policy = config.run_spec.front_model_policy()?;
+
     let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
     let worker_stats = Arc::clone(&runtime_stats);
 
@@ -1456,21 +1442,14 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
 
     let worker_model_dir = config.model_dir.clone();
     let worker_gates_path = config.gates_path.clone();
-    let worker_precision = config.precision;
     let worker_device = config.device.clone();
-    let worker_policy = config.policy;
-    let worker_temp = config.audio_temperature;
-    let worker_audio_rep_penalty = config.audio_repetition_penalty;
-    let worker_audio_rep_window = config.audio_repetition_window;
-    let worker_text_rep_penalty = config.text_repetition_penalty;
-    let worker_speak_mode = config.speak_mode;
-    let worker_clause_cfg = config.clause_audio_config;
+    let worker_run_spec = config.run_spec;
     let worker_mic_cfg = config.live_mic_conditioner;
-    let worker_seed = config.seed;
 
     thread::Builder::new()
         .name("lfm3-duplex-p1a-gpu".into())
         .spawn(move || {
+            let worker_precision = worker_run_spec.precision_value();
             let load_t0 = Instant::now();
             eprintln!(
                 "[lfm3-duplex serve-p1a] Loading model={} gates={} ({worker_precision:?}, device={worker_device:?}, policy={worker_policy})",
@@ -1490,12 +1469,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                     return;
                 }
             };
-            engine.set_audio_temperature(worker_temp);
-            engine.set_audio_repetition_penalty(worker_audio_rep_penalty);
-            engine.set_audio_repetition_window(worker_audio_rep_window);
-            engine.set_text_repetition_penalty(worker_text_rep_penalty);
-            engine.set_speak_mode(worker_speak_mode);
-            engine.set_clause_audio_config(worker_clause_cfg);
+            if let Err(err) = engine.apply_run_spec(&worker_run_spec) {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
             eprintln!(
                 "[lfm3-duplex serve-p1a] Loaded in {:.2}s (speak_mode={}, barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, audio_rep={:.2}/{}, text_rep={:.2})",
                 load_t0.elapsed().as_secs_f64(),
@@ -1519,22 +1496,21 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 warm_t0.elapsed().as_secs_f64()
             );
 
+            let effective_spec = engine.effective_run_spec(&worker_run_spec);
             let meta = ReadyMetadata {
                 loop_depth: engine.guard().loop_depth,
                 barge_enc_dim: engine.gate_config().enc_hidden_dim,
                 tau_speak: engine.gate_config().tau_speak,
                 tau_bc: engine.gate_config().tau_bc,
                 tau_barge: engine.gate_config().tau_barge,
-                audio_temperature: worker_temp,
-                audio_rep_penalty: engine.gate_config().audio_repetition_penalty,
-                audio_rep_window: engine.gate_config().audio_repetition_window,
-                text_rep_penalty: engine.gate_config().text_repetition_penalty,
-                first_clause_max_chars: engine.clause_audio_config().first_clause_max_chars,
-                clause_max_chars: engine.clause_audio_config().clause_max_chars,
-                speak_mode: engine.speak_mode(),
+                run_spec: effective_spec,
             };
 
-            let mut session = match LiveP1aSession::new(engine, worker_seed, worker_temp) {
+            let mut session = match LiveP1aSession::new(
+                engine,
+                effective_spec.seed,
+                effective_spec.audio_temperature,
+            ) {
                 Ok(mut s) => {
                     s.set_live_mic_conditioner_config(worker_mic_cfg);
                     s
@@ -1612,22 +1588,13 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let meta = P1aServerMetadata {
         model_name,
         gates_name,
-        backend_label: config.backend_label,
-        precision_label: format!("{:?}", config.precision).to_lowercase(),
         loop_depth: ready.loop_depth,
         barge_enc_dim: ready.barge_enc_dim,
         tau_speak: ready.tau_speak,
         tau_bc: ready.tau_bc,
         tau_barge: ready.tau_barge,
-        default_audio_temperature: ready.audio_temperature,
-        audio_rep_penalty: ready.audio_rep_penalty,
-        audio_rep_window: ready.audio_rep_window,
-        text_rep_penalty: ready.text_rep_penalty,
-        first_clause_max_chars: ready.first_clause_max_chars,
-        clause_max_chars: ready.clause_max_chars,
-        speak_mode: ready.speak_mode,
+        run_spec: ready.run_spec,
         live_mic_conditioner_enabled: config.live_mic_conditioner.enabled,
-        default_seed: config.seed,
     };
     let session: Arc<dyn P1aSessionPort> =
         Arc::new(WorkerP1aSessionPort::new(cmd_tx, runtime_stats));
@@ -1635,7 +1602,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     eprintln!(
         "[lfm3-duplex serve-p1a] Ready (loop_depth={}, audio_temperature={:.2}, log_file={:?}, ws=ws://{}:{}/ws)",
         ready.loop_depth,
-        ready.audio_temperature,
+        ready.run_spec.audio_temperature,
         config.log_file.as_ref().map(|p| p.display().to_string()),
         config.host,
         config.port,
@@ -1649,7 +1616,11 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use crate::{
+        clause_audio::SpeakMode,
+        p1a_run_spec::{P1aBackend, P1aPrecision},
+    };
+    use std::{collections::BTreeSet, io::Cursor};
 
     #[test]
     fn rfc6455_websocket_accept_key_matches_official_vector() {
@@ -1768,22 +1739,18 @@ mod tests {
             meta: P1aServerMetadata {
                 model_name: "v19_merged_model".into(),
                 gates_name: "gates.safetensors".into(),
-                backend_label: "metal".into(),
-                precision_label: "f16".into(),
                 loop_depth: 1,
                 barge_enc_dim: 2048,
                 tau_speak: 0.48,
                 tau_bc: 0.52,
                 tau_barge: 0.60,
-                default_audio_temperature: 0.4,
-                audio_rep_penalty: 1.2,
-                audio_rep_window: 64,
-                text_rep_penalty: 1.1,
-                first_clause_max_chars: 16,
-                clause_max_chars: 24,
-                speak_mode: SpeakMode::ClauseAudio,
+                run_spec: P1aRunSpec {
+                    backend: P1aBackend::Metal,
+                    precision: P1aPrecision::F16,
+                    speak_mode: SpeakMode::ClauseAudio,
+                    ..P1aRunSpec::default()
+                },
                 live_mic_conditioner_enabled: true,
-                default_seed: 20_261_225,
             },
             active_ws_epoch: AtomicU64::new(1),
             active_connections: Arc::new(AtomicUsize::new(2)),
@@ -1807,26 +1774,167 @@ mod tests {
         let _ = std::fs::remove_file(&log_path);
     }
 
-    fn test_metadata() -> P1aServerMetadata {
-        P1aServerMetadata {
-            model_name: "v19_in_memory_test".into(),
-            gates_name: "gates_test.safetensors".into(),
-            backend_label: "cpu".into(),
-            precision_label: "f32".into(),
+    #[test]
+    fn health_and_ready_wire_json_preserve_exact_keys_and_values() {
+        let meta = P1aServerMetadata {
+            model_name: "v19_merged_model".into(),
+            gates_name: "gates.safetensors".into(),
             loop_depth: 1,
             barge_enc_dim: 2048,
             tau_speak: 0.48,
             tau_bc: 0.52,
             tau_barge: 0.60,
-            default_audio_temperature: 0.4,
-            audio_rep_penalty: 1.2,
-            audio_rep_window: 64,
-            text_rep_penalty: 1.1,
-            first_clause_max_chars: 16,
-            clause_max_chars: 24,
-            speak_mode: SpeakMode::ClauseAudio,
+            run_spec: P1aRunSpec {
+                backend: P1aBackend::Metal,
+                precision: P1aPrecision::F16,
+                audio_temperature: 0.45,
+                audio_rep_penalty: 1.25,
+                audio_rep_window: 48,
+                text_rep_penalty: 1.15,
+                speak_mode: SpeakMode::ClauseAudio,
+                first_clause_max_chars: 14,
+                clause_max_chars: 22,
+                seed: 77,
+                allow_experimental_loop: false,
+                max_loop_passes: 2,
+            },
             live_mic_conditioner_enabled: true,
-            default_seed: 20_261_225,
+        };
+        let state = P1aServerState {
+            meta: meta.clone(),
+            active_ws_epoch: AtomicU64::new(1),
+            active_connections: Arc::new(AtomicUsize::new(1)),
+            event_logger: Arc::new(EventLogger::open(None).unwrap()),
+            session: Arc::new(InMemoryP1aSessionPort::new(0.45)),
+        };
+
+        let health = build_health_payload(&state);
+        let health_keys: BTreeSet<&str> = health
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_health_keys: BTreeSet<&str> = [
+            "ok",
+            "protocol",
+            "model",
+            "gates",
+            "backend",
+            "precision",
+            "loop_depth",
+            "barge_enc_dim",
+            "audio_in_sample_rate",
+            "audio_out_sample_rate",
+            "chunk_ms",
+            "audio_temperature",
+            "audio_rep_penalty",
+            "audio_rep_window",
+            "text_rep_penalty",
+            "first_clause_max_chars",
+            "clause_max_chars",
+            "speak_mode",
+            "live_mic_conditioner",
+            "tau_speak",
+            "tau_bc",
+            "tau_barge",
+            "ws_path",
+            "active_connections",
+            "session_state",
+            "completed_turns",
+            "echo_suppressed_total",
+            "barge_in_total",
+            "log_file",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(health_keys, expected_health_keys);
+        assert_eq!(health["backend"], "metal");
+        assert_eq!(health["precision"], "f16");
+        assert_eq!(health["audio_temperature"], json!(0.45f32));
+        assert_eq!(health["audio_rep_penalty"], json!(1.25f32));
+        assert_eq!(health["audio_rep_window"], 48);
+        assert_eq!(health["text_rep_penalty"], json!(1.15f32));
+        assert_eq!(health["first_clause_max_chars"], 14);
+        assert_eq!(health["clause_max_chars"], 22);
+        assert_eq!(health["speak_mode"], "clause-audio");
+
+        let ready = build_ready_message(&meta, 0.45, 3);
+        let ready_val: Value = serde_json::to_value(&ready).unwrap();
+        let ready_keys: BTreeSet<&str> = ready_val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_ready_keys: BTreeSet<&str> = [
+            "type",
+            "protocol",
+            "model",
+            "gates",
+            "backend",
+            "precision",
+            "audio_in_hz",
+            "audio_out_hz",
+            "chunk_ms",
+            "in_samples_per_chunk",
+            "audio_temperature",
+            "speak_mode",
+            "live_mic_conditioner",
+            "tau_speak",
+            "tau_bc",
+            "tau_barge",
+            "session_epoch",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(ready_keys, expected_ready_keys);
+        assert_eq!(ready_val["type"], "ready");
+        assert_eq!(ready_val["backend"], "metal");
+        assert_eq!(ready_val["precision"], "f16");
+        assert_eq!(ready_val["speak_mode"], "clause-audio");
+        assert_eq!(ready_val["audio_temperature"], json!(0.45f32));
+        assert_eq!(ready_val["session_epoch"], 3);
+    }
+
+    #[test]
+    fn serve_p1a_rejects_invalid_run_spec_before_loading_model() {
+        let cfg = P1aServerConfig {
+            model_dir: PathBuf::from("/nonexistent/model"),
+            gates_path: PathBuf::from("/nonexistent/gates.safetensors"),
+            host: "127.0.0.1".into(),
+            port: 0,
+            device: Device::flex(),
+            run_spec: P1aRunSpec {
+                audio_temperature: 5.0,
+                ..P1aRunSpec::default()
+            },
+            live_mic_conditioner: LiveMicConditionerConfig::default(),
+            log_file: None,
+        };
+        let err = serve_p1a(cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid audio_temperature"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn test_metadata() -> P1aServerMetadata {
+        P1aServerMetadata {
+            model_name: "v19_in_memory_test".into(),
+            gates_name: "gates_test.safetensors".into(),
+            loop_depth: 1,
+            barge_enc_dim: 2048,
+            tau_speak: 0.48,
+            tau_bc: 0.52,
+            tau_barge: 0.60,
+            run_spec: P1aRunSpec {
+                backend: P1aBackend::Cpu,
+                precision: P1aPrecision::F32,
+                speak_mode: SpeakMode::ClauseAudio,
+                ..P1aRunSpec::default()
+            },
+            live_mic_conditioner_enabled: true,
         }
     }
 

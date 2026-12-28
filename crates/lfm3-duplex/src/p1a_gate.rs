@@ -13,6 +13,10 @@ use serde_json::Value;
 
 use crate::{
     error::{DuplexError, Result},
+    p1a_run_spec::{
+        DEFAULT_P1A_AUDIO_REP_PENALTY, DEFAULT_P1A_AUDIO_REP_WINDOW, DEFAULT_P1A_AUDIO_TEMPERATURE,
+        DEFAULT_P1A_TEXT_REP_PENALTY,
+    },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK},
 };
 
@@ -190,16 +194,16 @@ fn default_barge_min_snr_db() -> f32 {
     4.0
 }
 fn default_audio_temp() -> f32 {
-    0.4
+    DEFAULT_P1A_AUDIO_TEMPERATURE
 }
 fn default_audio_rep_penalty() -> f32 {
-    1.2
+    DEFAULT_P1A_AUDIO_REP_PENALTY
 }
 fn default_audio_rep_window() -> usize {
-    64
+    DEFAULT_P1A_AUDIO_REP_WINDOW
 }
 fn default_text_rep_penalty() -> f32 {
-    1.1
+    DEFAULT_P1A_TEXT_REP_PENALTY
 }
 fn default_text_rep_window() -> usize {
     32

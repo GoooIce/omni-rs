@@ -10,9 +10,20 @@ use crate::error::{DuplexError, Result};
 /// Official LFM3-Omni single-speaker Chinese female `audio` mode TTS prompt.
 pub const P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT: &str =
     "Perform TTS in Chinese using a female voice.";
+/// Default soft visible-character budget for the first clause (`ClauseAudio` TTFA).
+pub const DEFAULT_FIRST_CLAUSE_MAX_CHARS: usize = 16;
+/// Default soft visible-character budget for subsequent clauses.
+pub const DEFAULT_CLAUSE_MAX_CHARS: usize = 24;
+/// Minimum allowed visible-character budget for the first clause.
+pub const MIN_FIRST_CLAUSE_MAX_CHARS: usize = 6;
+/// Minimum allowed visible-character budget for subsequent clauses.
+pub const MIN_CLAUSE_MAX_CHARS: usize = 8;
+/// Upper safety cap for clause visible-character budgets.
+pub const MAX_CLAUSE_MAX_CHARS: usize = 256;
 
 /// Speaking generation strategy used by `P1aDuplexEngine` and `LiveP1aSession`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum SpeakMode {
     /// Legacy native `6 text / 12 audio` interleaved generation inside the main KV-cache.
@@ -20,6 +31,7 @@ pub enum SpeakMode {
     Interleaved,
     /// `M3` single-weight dual-mode: pure-text short clauses on main KV-cache + isolated
     /// side-chain official `audio` mode synthesis per clause (zero main KV audio pollution).
+    #[cfg_attr(feature = "native", value(name = "clause-audio"))]
     ClauseAudio,
 }
 
@@ -70,9 +82,9 @@ pub struct ClauseAudioConfig {
 impl Default for ClauseAudioConfig {
     fn default() -> Self {
         Self {
-            first_clause_max_chars: 16,
-            clause_max_chars: 24,
-            min_clause_chars: 6,
+            first_clause_max_chars: DEFAULT_FIRST_CLAUSE_MAX_CHARS,
+            clause_max_chars: DEFAULT_CLAUSE_MAX_CHARS,
+            min_clause_chars: MIN_FIRST_CLAUSE_MAX_CHARS,
             max_turn_text_tokens: 128,
             max_frames_per_clause: 150,
             silence_thresh_db: -42.0,

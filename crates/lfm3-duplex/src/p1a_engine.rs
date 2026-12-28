@@ -41,6 +41,7 @@ use crate::{
         summarize_latencies, write_wav_ieee_f32,
     },
     p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
+    p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{
         BackchannelClipRef, P1aCoreStepper, P1aFrontModel, P1aGateScorer, SpeakStepResult,
     },
@@ -572,6 +573,35 @@ impl P1aDuplexEngine {
 
     pub fn set_clause_audio_config(&mut self, cfg: ClauseAudioConfig) {
         self.clause_audio_cfg = cfg;
+    }
+
+    /// Validates and applies a unified [`P1aRunSpec`] (sampling, repetition penalties,
+    /// speak mode, and clause segmentation limits) onto this loaded engine.
+    pub fn apply_run_spec(&mut self, spec: &P1aRunSpec) -> Result<()> {
+        spec.validate()?;
+        self.set_audio_temperature(spec.audio_temperature);
+        self.set_audio_repetition_penalty(spec.audio_rep_penalty);
+        self.set_audio_repetition_window(spec.audio_rep_window);
+        self.set_text_repetition_penalty(spec.text_rep_penalty);
+        self.set_speak_mode(spec.speak_mode);
+        self.set_clause_audio_config(spec.clause_audio_config());
+        Ok(())
+    }
+
+    /// Returns a [`P1aRunSpec`] reflecting the effective runtime parameters active on this engine,
+    /// preserving backend, seed, and loop-policy settings from `base`.
+    pub fn effective_run_spec(&self, base: &P1aRunSpec) -> P1aRunSpec {
+        P1aRunSpec {
+            precision: P1aPrecision::from(self.precision),
+            audio_temperature: self.gates.config.audio_temperature,
+            audio_rep_penalty: self.gates.config.audio_repetition_penalty,
+            audio_rep_window: self.gates.config.audio_repetition_window,
+            text_rep_penalty: self.gates.config.text_repetition_penalty,
+            speak_mode: self.speak_mode,
+            first_clause_max_chars: self.clause_audio_cfg.first_clause_max_chars,
+            clause_max_chars: self.clause_audio_cfg.clause_max_chars,
+            ..*base
+        }
     }
 
     pub fn precision(&self) -> Precision {

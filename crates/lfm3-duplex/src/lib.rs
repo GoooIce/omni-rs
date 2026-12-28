@@ -16,6 +16,7 @@ pub mod live_session;
 pub mod p1a_engine;
 pub mod p1a_gate;
 pub mod p1a_protocol;
+pub mod p1a_run_spec;
 pub mod p1a_server;
 pub mod p1a_stepper;
 pub mod protocol;
@@ -23,7 +24,9 @@ pub mod runtime;
 pub mod session;
 
 pub use clause_audio::{
-    ClauseAudioConfig, ClausePlaybackQueue, P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode,
+    ClauseAudioConfig, ClausePlaybackQueue, DEFAULT_CLAUSE_MAX_CHARS,
+    DEFAULT_FIRST_CLAUSE_MAX_CHARS, MAX_CLAUSE_MAX_CHARS, MIN_CLAUSE_MAX_CHARS,
+    MIN_FIRST_CLAUSE_MAX_CHARS, P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode,
     apply_cosine_fade_in, apply_cosine_fade_out, count_visible_chars, inter_clause_pause_samples,
     should_cut_clause, split_text_into_clauses, stitch_clause_pcms, trim_leading_silence,
     trim_trailing_silence,
@@ -77,6 +80,13 @@ pub use p1a_gate::{
     P1aListenStateMachine,
 };
 pub use p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage};
+pub use p1a_run_spec::{
+    DEFAULT_P1A_AUDIO_REP_PENALTY, DEFAULT_P1A_AUDIO_REP_WINDOW, DEFAULT_P1A_AUDIO_TEMPERATURE,
+    DEFAULT_P1A_MAX_LOOP_PASSES, DEFAULT_P1A_SEED, DEFAULT_P1A_TEXT_REP_PENALTY,
+    MAX_P1A_AUDIO_REP_WINDOW, MAX_P1A_AUDIO_TEMPERATURE, MAX_P1A_REP_PENALTY,
+    MIN_P1A_AUDIO_REP_WINDOW, MIN_P1A_AUDIO_TEMPERATURE, MIN_P1A_REP_PENALTY, P1aBackend,
+    P1aPrecision, P1aRunSpec,
+};
 pub use p1a_server::{
     InMemoryP1aSessionPort, P1aServerConfig, P1aServerMetadata, P1aSessionPort,
     WorkerP1aSessionPort, WsMessage, read_ws_message, serve_p1a, serve_p1a_listener, sha1_digest,

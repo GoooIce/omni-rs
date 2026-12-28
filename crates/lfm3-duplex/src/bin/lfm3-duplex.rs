@@ -8,17 +8,15 @@ use std::{
     time::Instant,
 };
 
-use burn::tensor::Device;
 use clap::{Parser, Subcommand, ValueEnum};
 use lfm3_duplex::{
-    AUDIO_OUT_SAMPLE_RATE, CODEBOOKS_PER_FRAME, ClauseAudioConfig, DEFAULT_DUPLEX_SYSTEM_PROMPT,
-    DemoScenario, DemoServerConfig, DuplexContract, DuplexEngineConfig, DuplexLayout,
-    FrontModelPolicy, FrontModelSpec, Lfm3DuplexEngine, LiveMicConditionerConfig, P1aDuplexEngine,
-    P1aServerConfig, SpeakMode, load_episodes_jsonl, run_demo_scenario, serve_demo, serve_p1a,
-    summarize_eval_predictions, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
-    validate_front_model_spec_with_policy,
+    AUDIO_OUT_SAMPLE_RATE, CODEBOOKS_PER_FRAME, DEFAULT_DUPLEX_SYSTEM_PROMPT, DemoScenario,
+    DemoServerConfig, DuplexContract, DuplexEngineConfig, DuplexLayout, FrontModelPolicy,
+    FrontModelSpec, Lfm3DuplexEngine, LiveMicConditionerConfig, P1aBackend, P1aDuplexEngine,
+    P1aPrecision, P1aRunSpec, P1aServerConfig, load_episodes_jsonl, run_demo_scenario, serve_demo,
+    serve_p1a, summarize_eval_predictions, summarize_p1a_outputs,
+    transcribe_24k_batch_with_stock_lfm3, validate_front_model_spec_with_policy,
 };
-use omni_lfm3::Precision;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -93,11 +91,11 @@ struct DemoArgs {
     #[arg(long, default_value_t = 8866)]
     port: u16,
     /// Compute backend (`auto`, `metal`, or `cpu`).
-    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
-    backend: BackendArg,
+    #[arg(long, value_enum, default_value_t = P1aBackend::Auto)]
+    backend: P1aBackend,
     /// Floating-point precision (`f16` or `f32`).
-    #[arg(long, value_enum, default_value_t = PrecisionArg::F16)]
-    precision: PrecisionArg,
+    #[arg(long, value_enum, default_value_t = P1aPrecision::F16)]
+    precision: P1aPrecision,
     /// Optional dataset directory containing `test.jsonl` & `audio_cache/` for 1-click real-audio presets.
     /// Defaults to `artifacts/lfm3_duplex/synth_real_v6` when present on disk.
     #[arg(long)]
@@ -152,11 +150,11 @@ struct EvalRealArgs {
     #[arg(long)]
     asr_model: Option<PathBuf>,
     /// Compute backend (`auto`, `metal`, or `cpu`).
-    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
-    backend: BackendArg,
+    #[arg(long, value_enum, default_value_t = P1aBackend::Auto)]
+    backend: P1aBackend,
     /// Floating-point precision (`f16` or `f32`).
-    #[arg(long, value_enum, default_value_t = PrecisionArg::F16)]
-    precision: PrecisionArg,
+    #[arg(long, value_enum, default_value_t = P1aPrecision::F16)]
+    precision: P1aPrecision,
     /// Optional limit on the number of episodes evaluated.
     #[arg(long)]
     max_episodes: Option<usize>,
@@ -230,48 +228,15 @@ struct EvalP1aArgs {
     /// Optional unmodified stock LFM3-Omni-2B directory for post-run Chinese ASR transcription.
     #[arg(long)]
     asr_model: Option<PathBuf>,
-    /// Compute backend (`auto`, `metal`, or `cpu`).
-    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
-    backend: BackendArg,
-    /// Floating-point precision (`f16` or `f32`).
-    #[arg(long, value_enum, default_value_t = PrecisionArg::F16)]
-    precision: PrecisionArg,
     /// Optional limit on the number of episodes evaluated.
     #[arg(long)]
     max_episodes: Option<usize>,
     /// Optional limit on the number of chunks evaluated per episode.
     #[arg(long)]
     max_chunks: Option<usize>,
-    /// DepthDecoder sampling temperature (official LFM3-Omni default: 0.4).
-    #[arg(long, default_value_t = 0.4)]
-    audio_temperature: f32,
-    /// DepthDecoder repetition penalty (official LFM3-Omni default: 1.2).
-    #[arg(long, default_value_t = 1.2)]
-    audio_rep_penalty: f32,
-    /// DepthDecoder repetition window in frames (official LFM3-Omni default: 64).
-    #[arg(long, default_value_t = 64)]
-    audio_rep_window: usize,
-    /// Text decoding repetition penalty applied over the recent text window (default: 1.1).
-    #[arg(long, default_value_t = 1.1)]
-    text_rep_penalty: f32,
-    /// Speaking generation strategy (`interleaved` legacy 6:12 or `clause-audio` M3).
-    #[arg(long, value_enum, default_value_t = SpeakModeArg::Interleaved)]
-    speak_mode: SpeakModeArg,
-    /// Soft max visible chars for the first clause in `clause-audio` mode (default: 16).
-    #[arg(long, default_value_t = 16)]
-    first_clause_max_chars: usize,
-    /// Soft max visible chars for subsequent clauses in `clause-audio` mode (default: 24).
-    #[arg(long, default_value_t = 24)]
-    clause_max_chars: usize,
-    /// Deterministic base seed matching Python Stage-2b (`20261225`).
-    #[arg(long, default_value_t = 20_261_225)]
-    seed: u64,
-    /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
-    #[arg(long)]
-    allow_experimental_loop: bool,
-    /// Maximum allowed loop passes when `--allow-experimental-loop` is set (must be >= 2).
-    #[arg(long, default_value_t = 2)]
-    max_loop_passes: usize,
+    /// Shared P1a inference, clause-audio, seed, and front-model policy options.
+    #[command(flatten)]
+    run_spec: P1aRunSpec,
 }
 
 #[derive(clap::Args, Debug)]
@@ -294,48 +259,15 @@ struct ServeP1aArgs {
     /// TCP port to listen on.
     #[arg(long, default_value_t = 8765)]
     port: u16,
-    /// Compute backend (`auto`, `metal`, or `cpu`).
-    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
-    backend: BackendArg,
-    /// Floating-point precision (`f16` or `f32`).
-    #[arg(long, value_enum, default_value_t = PrecisionArg::F16)]
-    precision: PrecisionArg,
-    /// DepthDecoder sampling temperature (V14c recommended default: 0.4).
-    #[arg(long, default_value_t = 0.4)]
-    audio_temperature: f32,
-    /// DepthDecoder repetition penalty (official LFM3-Omni default: 1.2).
-    #[arg(long, default_value_t = 1.2)]
-    audio_rep_penalty: f32,
-    /// DepthDecoder repetition window in frames (official LFM3-Omni default: 64).
-    #[arg(long, default_value_t = 64)]
-    audio_rep_window: usize,
-    /// Text decoding repetition penalty applied over the recent text window (default: 1.1).
-    #[arg(long, default_value_t = 1.1)]
-    text_rep_penalty: f32,
-    /// Speaking generation strategy (`interleaved` legacy 6:12 or `clause-audio` M3).
-    #[arg(long, value_enum, default_value_t = SpeakModeArg::Interleaved)]
-    speak_mode: SpeakModeArg,
-    /// Soft max visible chars for the first clause in `clause-audio` mode (default: 16).
-    #[arg(long, default_value_t = 16)]
-    first_clause_max_chars: usize,
-    /// Soft max visible chars for subsequent clauses in `clause-audio` mode (default: 24).
-    #[arg(long, default_value_t = 24)]
-    clause_max_chars: usize,
+    /// Shared P1a inference, clause-audio, seed, and front-model policy options.
+    #[command(flatten)]
+    run_spec: P1aRunSpec,
     /// Disable live-mic 80 Hz HPF + conservative speech-only AGC conditioning on `serve-p1a`.
     #[arg(long)]
     no_live_mic_conditioner: bool,
     /// Optional JSONL file path to append structured timestamped lifecycle events.
     #[arg(long)]
     log_file: Option<PathBuf>,
-    /// Deterministic base seed for DepthDecoder sampling.
-    #[arg(long, default_value_t = 20_261_225)]
-    seed: u64,
-    /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
-    #[arg(long)]
-    allow_experimental_loop: bool,
-    /// Maximum allowed loop passes when `--allow-experimental-loop` is set (must be >= 2).
-    #[arg(long, default_value_t = 2)]
-    max_loop_passes: usize,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -346,77 +278,6 @@ enum ScenarioArg {
     SideTalk,
     AsyncDelegation,
     Compaction,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BackendArg {
-    Auto,
-    Metal,
-    Cpu,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum PrecisionArg {
-    F16,
-    F32,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum SpeakModeArg {
-    Interleaved,
-    #[value(name = "clause-audio")]
-    ClauseAudio,
-}
-
-impl From<SpeakModeArg> for SpeakMode {
-    fn from(v: SpeakModeArg) -> Self {
-        match v {
-            SpeakModeArg::Interleaved => SpeakMode::Interleaved,
-            SpeakModeArg::ClauseAudio => SpeakMode::ClauseAudio,
-        }
-    }
-}
-
-fn resolve_device(backend: BackendArg) -> Result<Device, Box<dyn std::error::Error>> {
-    match backend {
-        BackendArg::Auto => {
-            #[cfg(feature = "metal")]
-            {
-                Ok(omni_r2t2::metal_device())
-            }
-            #[cfg(all(not(feature = "metal"), feature = "cpu"))]
-            {
-                Ok(Device::flex())
-            }
-            #[cfg(all(not(feature = "metal"), not(feature = "cpu")))]
-            {
-                Err("no compute backend compiled (enable `metal` or `cpu` feature)".into())
-            }
-        }
-        BackendArg::Metal => {
-            #[cfg(feature = "metal")]
-            {
-                Ok(omni_r2t2::metal_device())
-            }
-            #[cfg(not(feature = "metal"))]
-            {
-                Err("Metal backend not compiled (build with `--features native,metal`)".into())
-            }
-        }
-        BackendArg::Cpu => {
-            #[cfg(feature = "cpu")]
-            {
-                Ok(Device::flex())
-            }
-            #[cfg(not(feature = "cpu"))]
-            {
-                Err(
-                    "CPU backend not compiled (build with `--no-default-features --features native,cpu`)"
-                        .into(),
-                )
-            }
-        }
-    }
 }
 
 fn resolve_front_model_policy(
@@ -556,34 +417,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn backend_label(backend: BackendArg) -> &'static str {
-    match backend {
-        BackendArg::Auto => {
-            #[cfg(feature = "metal")]
-            {
-                "metal"
-            }
-            #[cfg(all(not(feature = "metal"), feature = "cpu"))]
-            {
-                "cpu"
-            }
-            #[cfg(all(not(feature = "metal"), not(feature = "cpu")))]
-            {
-                "none"
-            }
-        }
-        BackendArg::Metal => "metal",
-        BackendArg::Cpu => "cpu",
-    }
-}
-
 fn run_demo(args: DemoArgs) -> Result<(), Box<dyn std::error::Error>> {
     let policy = resolve_front_model_policy(args.allow_experimental_loop, args.max_loop_passes)?;
-    let device = resolve_device(args.backend)?;
-    let precision = match args.precision {
-        PrecisionArg::F16 => Precision::F16,
-        PrecisionArg::F32 => Precision::F32,
-    };
+    let device = args.backend.resolve_device()?;
+    let precision = args.precision.to_omni_precision();
     precision.validate_device(&device)?;
 
     let layout = match args.layout.as_deref() {
@@ -619,7 +456,7 @@ fn run_demo(args: DemoArgs) -> Result<(), Box<dyn std::error::Error>> {
         model_dir: args.model,
         host: args.host,
         port: args.port,
-        backend_label: backend_label(args.backend).to_string(),
+        backend_label: args.backend.resolved_label().to_string(),
         precision,
         device,
         engine_config,
@@ -630,11 +467,8 @@ fn run_demo(args: DemoArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_eval_real(args: EvalRealArgs) -> Result<(), Box<dyn std::error::Error>> {
     let policy = resolve_front_model_policy(args.allow_experimental_loop, args.max_loop_passes)?;
-    let device = resolve_device(args.backend)?;
-    let precision = match args.precision {
-        PrecisionArg::F16 => Precision::F16,
-        PrecisionArg::F32 => Precision::F32,
-    };
+    let device = args.backend.resolve_device()?;
+    let precision = args.precision.to_omni_precision();
     precision.validate_device(&device)?;
 
     let layout = match args.layout.as_deref() {
@@ -801,12 +635,10 @@ fn run_eval_real(args: EvalRealArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let policy = resolve_front_model_policy(args.allow_experimental_loop, args.max_loop_passes)?;
-    let device = resolve_device(args.backend)?;
-    let precision = match args.precision {
-        PrecisionArg::F16 => Precision::F16,
-        PrecisionArg::F32 => Precision::F32,
-    };
+    args.run_spec.validate()?;
+    let policy = args.run_spec.front_model_policy()?;
+    let device = args.run_spec.resolve_device()?;
+    let precision = args.run_spec.precision_value();
     precision.validate_device(&device)?;
 
     let load_t0 = Instant::now();
@@ -816,16 +648,7 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.gates.display(),
     );
     let mut engine = P1aDuplexEngine::load(&args.model, &args.gates, precision, &device, policy)?;
-    engine.set_audio_temperature(args.audio_temperature);
-    engine.set_audio_repetition_penalty(args.audio_rep_penalty);
-    engine.set_audio_repetition_window(args.audio_rep_window);
-    engine.set_text_repetition_penalty(args.text_rep_penalty);
-    engine.set_speak_mode(args.speak_mode.into());
-    engine.set_clause_audio_config(ClauseAudioConfig {
-        first_clause_max_chars: args.first_clause_max_chars.max(6),
-        clause_max_chars: args.clause_max_chars.max(8),
-        ..ClauseAudioConfig::default()
-    });
+    engine.apply_run_spec(&args.run_spec)?;
     eprintln!(
         "[lfm3-duplex/p1a] Loaded in {:.2}s (speak_mode={}, guard: loop_depth={}, barge_enc_dim={}, tau_speak={:.3}, tau_bc={:.3}, tau_barge={:.3}, audio_rep={:.2}/{}, text_rep={:.2})",
         load_t0.elapsed().as_secs_f64(),
@@ -877,7 +700,9 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
             ep,
             &dataset_dir,
             wav_path.as_deref(),
-            args.seed.wrapping_add((ep_idx as u64).wrapping_mul(997)),
+            args.run_spec
+                .seed
+                .wrapping_add((ep_idx as u64).wrapping_mul(997)),
             args.max_chunks,
         )?;
         if let Some(pcm_24k) = pcm_24k_opt {
@@ -1003,12 +828,9 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let policy = resolve_front_model_policy(args.allow_experimental_loop, args.max_loop_passes)?;
-    let device = resolve_device(args.backend)?;
-    let precision = match args.precision {
-        PrecisionArg::F16 => Precision::F16,
-        PrecisionArg::F32 => Precision::F32,
-    };
+    args.run_spec.validate()?;
+    let device = args.run_spec.resolve_device()?;
+    let precision = args.run_spec.precision_value();
     precision.validate_device(&device)?;
 
     serve_p1a(P1aServerConfig {
@@ -1016,26 +838,137 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         gates_path: args.gates,
         host: args.host,
         port: args.port,
-        backend_label: backend_label(args.backend).to_string(),
-        precision,
         device,
-        policy,
-        audio_temperature: args.audio_temperature,
-        audio_repetition_penalty: args.audio_rep_penalty,
-        audio_repetition_window: args.audio_rep_window,
-        text_repetition_penalty: args.text_rep_penalty,
-        speak_mode: args.speak_mode.into(),
-        clause_audio_config: ClauseAudioConfig {
-            first_clause_max_chars: args.first_clause_max_chars.max(6),
-            clause_max_chars: args.clause_max_chars.max(8),
-            ..ClauseAudioConfig::default()
-        },
+        run_spec: args.run_spec,
         live_mic_conditioner: LiveMicConditionerConfig {
             enabled: !args.no_live_mic_conditioner,
             ..LiveMicConditionerConfig::default()
         },
         log_file: args.log_file,
-        seed: args.seed,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lfm3_duplex::SpeakMode;
+
+    #[test]
+    fn eval_p1a_and_serve_p1a_cli_defaults_match_p1a_run_spec() {
+        let eval_cli = Cli::try_parse_from([
+            "lfm3-duplex",
+            "eval-p1a",
+            "--model",
+            "model_dir",
+            "--gates",
+            "gates.safetensors",
+            "--test-jsonl",
+            "test.jsonl",
+            "--output-preds",
+            "preds.jsonl",
+        ])
+        .expect("parse eval-p1a defaults");
+        let Command::EvalP1a(eval_args) = eval_cli.command else {
+            panic!("expected EvalP1a command");
+        };
+        assert_eq!(eval_args.run_spec, P1aRunSpec::default());
+        assert_eq!(eval_args.sample_prefix, "p1a_rust");
+
+        let serve_cli =
+            Cli::try_parse_from(["lfm3-duplex", "serve-p1a"]).expect("parse serve-p1a defaults");
+        let Command::ServeP1a(serve_args) = serve_cli.command else {
+            panic!("expected ServeP1a command");
+        };
+        assert_eq!(serve_args.run_spec, P1aRunSpec::default());
+        assert_eq!(serve_args.host, "127.0.0.1");
+        assert_eq!(serve_args.port, 8765);
+        assert!(!serve_args.no_live_mic_conditioner);
+        assert_eq!(
+            serve_args.model,
+            PathBuf::from("artifacts/lfm3_duplex/stage3_rust_metal_v14c/v14c_merged_model")
+        );
+        assert_eq!(
+            serve_args.gates,
+            PathBuf::from(
+                "artifacts/lfm3_duplex/stage3_rust_metal_v14c/p1a_gates_v2_postproj.safetensors"
+            )
+        );
+    }
+
+    #[test]
+    fn eval_p1a_and_serve_p1a_accept_identical_backward_compatible_flags() {
+        let shared_flags = [
+            "--backend",
+            "metal",
+            "--precision",
+            "f32",
+            "--audio-temperature",
+            "0.6",
+            "--audio-rep-penalty",
+            "1.3",
+            "--audio-rep-window",
+            "80",
+            "--text-rep-penalty",
+            "1.15",
+            "--speak-mode",
+            "clause-audio",
+            "--first-clause-max-chars",
+            "12",
+            "--clause-max-chars",
+            "20",
+            "--seed",
+            "12345",
+            "--allow-experimental-loop",
+            "--max-loop-passes",
+            "4",
+        ];
+
+        let mut eval_argv = vec![
+            "lfm3-duplex",
+            "eval-p1a",
+            "--model",
+            "m",
+            "--gates",
+            "g",
+            "--test-jsonl",
+            "t",
+            "--output-preds",
+            "o",
+        ];
+        eval_argv.extend_from_slice(&shared_flags);
+        let Command::EvalP1a(eval_args) = Cli::try_parse_from(eval_argv).unwrap().command else {
+            panic!("expected EvalP1a");
+        };
+
+        let mut serve_argv = vec![
+            "lfm3-duplex",
+            "serve-p1a",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9000",
+            "--no-live-mic-conditioner",
+        ];
+        serve_argv.extend_from_slice(&shared_flags);
+        let Command::ServeP1a(serve_args) = Cli::try_parse_from(serve_argv).unwrap().command else {
+            panic!("expected ServeP1a");
+        };
+
+        assert_eq!(eval_args.run_spec, serve_args.run_spec);
+        assert_eq!(eval_args.run_spec.backend, P1aBackend::Metal);
+        assert_eq!(eval_args.run_spec.precision, P1aPrecision::F32);
+        assert!((eval_args.run_spec.audio_temperature - 0.6).abs() < 1e-6);
+        assert!((eval_args.run_spec.audio_rep_penalty - 1.3).abs() < 1e-6);
+        assert_eq!(eval_args.run_spec.audio_rep_window, 80);
+        assert!((eval_args.run_spec.text_rep_penalty - 1.15).abs() < 1e-6);
+        assert_eq!(eval_args.run_spec.speak_mode, SpeakMode::ClauseAudio);
+        assert_eq!(eval_args.run_spec.first_clause_max_chars, 12);
+        assert_eq!(eval_args.run_spec.clause_max_chars, 20);
+        assert_eq!(eval_args.run_spec.seed, 12345);
+        assert!(eval_args.run_spec.allow_experimental_loop);
+        assert_eq!(eval_args.run_spec.max_loop_passes, 4);
+        assert!(serve_args.no_live_mic_conditioner);
+        eval_args.run_spec.validate().unwrap();
+    }
 }
