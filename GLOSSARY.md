@@ -366,5 +366,9 @@ _Avoid_: permission prompt, safety hook
 _Avoid_: long-term prompt, raw transcript dump
 
 **Tool router**:
-在 **Front model** 发出工具意图信号或需要多工具仲裁时调用的轻量决策模型，按概率从完整内置与 MCP 工具目录中选出零个或多个具体工具，避免将完整工具定义塞入前台 **KV cache**。
+在本地直答、内置与 MCP 工具调用、**Model escalation** 与 **Backend delegation** 之间完成单次统一前置决策的轻量路由模型（同时保留 `post-arbitrate` 后置仲裁作为可选本地极速模式），避免将完整工具定义塞入前台 **KV cache**。
 _Avoid_: keyword allowlist, prompt tool dump
+
+**Model escalation**:
+将超出本地 **Front model** 能力上限的难问题交由更强流式语言模型在前台接管回答，其分句直接经前台隔离纯语音通道实时合成并全程受打断管控，与异步 **Backend delegation** 严格区分。
+_Avoid_: blocking fallback, synchronous delegation
