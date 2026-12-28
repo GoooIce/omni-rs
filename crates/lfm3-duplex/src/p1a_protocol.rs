@@ -305,6 +305,12 @@ pub struct P1aHealthResponse {
     pub log_file: Option<String>,
     pub tools_enabled: bool,
     pub tool_count: usize,
+    #[serde(default)]
+    pub mcp_server_count: usize,
+    #[serde(default)]
+    pub background_tasks_running: usize,
+    #[serde(default)]
+    pub pending_announcements: usize,
 }
 
 #[cfg(test)]

@@ -240,10 +240,17 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Creates a registry pre-populated with the Wave 2 built-in primitive (`get_current_time`).
+    /// Creates a registry pre-populated with the 3 core built-in primitives (ADR-0021):
+    /// `get_current_time`, `delegate_background`, and `cancel_background_task`.
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
         reg.register(Arc::new(GetCurrentTimeTool::new()));
+        reg.register(Arc::new(
+            crate::background_tasks::DelegateBackgroundTool::new(),
+        ));
+        reg.register(Arc::new(
+            crate::background_tasks::CancelBackgroundTaskTool::new(),
+        ));
         reg
     }
 
@@ -1354,20 +1361,22 @@ mod tests {
                 Ok(format!("ok:{name}"))
             })));
         }
-        assert_eq!(reg.len(), 16);
+        assert_eq!(reg.len(), 18);
         assert_eq!(reg.front_model_tool_count(), MAX_FRONT_MODEL_TOOLS);
 
         let specs = reg.specs_for_front_model();
         assert_eq!(specs.len(), 12);
         assert_eq!(specs[0].name, "get_current_time");
-        assert_eq!(specs[1].name, "mcp_tool_01");
-        assert_eq!(specs[11].name, "mcp_tool_11");
+        assert_eq!(specs[1].name, "delegate_background");
+        assert_eq!(specs[2].name, "cancel_background_task");
+        assert_eq!(specs[3].name, "mcp_tool_01");
+        assert_eq!(specs[11].name, "mcp_tool_09");
 
         let block = reg.render_tools_block().expect("tools block");
         assert!(block.starts_with("<tools>\n"));
         assert!(block.ends_with("\n</tools>"));
-        assert!(block.contains("mcp_tool_11"));
-        assert!(!block.contains("mcp_tool_12"));
+        assert!(block.contains("mcp_tool_09"));
+        assert!(!block.contains("mcp_tool_10"));
         assert!(!block.contains("mcp_tool_15"));
     }
 

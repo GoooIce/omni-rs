@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    background_tasks::{PROACTIVE_ANNOUNCEMENT_IDLE_MS, PendingAnnouncement},
     clause_audio::{ClauseAudioConfig, ClausePlaybackQueue, SpeakMode},
     error::Result,
     eval_io::{ChunkDecisionKind, round3},
@@ -435,6 +436,18 @@ pub trait P1aStepHooks {
         TurnEndKvAction::CloseSpeakingTurn
     }
 
+    /// Checked at the very top of `Listening` (before `LiveIdleLeadTracker::PauseKvWrites`) once
+    /// `!is_speech && bc_pending_chunks_left == 0 && continuous_idle_ms >= 1000`.
+    fn try_pop_pending_announcement(
+        &mut self,
+        _continuous_idle_ms: u64,
+    ) -> Option<PendingAnnouncement> {
+        None
+    }
+
+    /// Invoked right before opening a proactive speaking turn for a dequeued `PendingAnnouncement`.
+    fn on_background_announcement_speak_onset(&mut self, _announcement: &PendingAnnouncement) {}
+
     /// Compacted `(user, assistant)` text turns supplied when `TurnEndKvAction::CompactNow` runs.
     fn compacted_history_turns(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -526,6 +539,7 @@ where
     bc_clip_cursor: usize,
     pure_silent_listen_chunks: usize,
     speaking_elapsed_chunks: usize,
+    continuous_idle_ms: u64,
 }
 
 impl<M, G> P1aCoreStepper<M, G, OfflineP1aHooks>
@@ -595,6 +609,7 @@ where
             bc_clip_cursor: 0,
             pure_silent_listen_chunks: 0,
             speaking_elapsed_chunks: 0,
+            continuous_idle_ms: 0,
         };
         stepper.reset(seed, audio_temperature)?;
         Ok(stepper)
@@ -621,6 +636,7 @@ where
         self.bc_clip_cursor = 0;
         self.pure_silent_listen_chunks = 0;
         self.speaking_elapsed_chunks = 0;
+        self.continuous_idle_ms = 0;
         self.hooks.on_reset();
         Ok(())
     }
@@ -665,6 +681,120 @@ where
 
     pub fn pending_barge_ring_len(&self) -> usize {
         self.pending_user_audio.len()
+    }
+
+    pub fn continuous_idle_ms(&self) -> u64 {
+        self.continuous_idle_ms
+    }
+
+    /// Returns `true` iff the session is in `Listening` mode with no active speech, no pending
+    /// backchannel chunks, and continuous idle silence `>= 1000 ms` (either chunk-accumulated or
+    /// wall-clock `external_idle_ms` when mic streaming is paused).
+    pub fn can_speak_proactive_announcement(&self, external_idle_ms: u64) -> bool {
+        self.mode == P1aCoreMode::Listening
+            && self.ac_state.speech_run == 0
+            && self.bc_pending_chunks_left == 0
+            && self.continuous_idle_ms.max(external_idle_ms) >= PROACTIVE_ANNOUNCEMENT_IDLE_MS
+    }
+
+    /// Rebuilds compacted `TextCache` with a `BackgroundAnnouncement` entry (24-token chunked
+    /// prefill) and immediately enters `Speaking` mode to stream the first M3 `clause-audio`
+    /// announcement chunk while keeping `BargeInGateV2` + `LiveEchoGuard` active.
+    pub fn speak_background_announcement_step(
+        &mut self,
+        chunk_index: u64,
+        announcement: PendingAnnouncement,
+    ) -> Result<P1aStepOutput> {
+        self.front.sync_device()?;
+        let t_chunk0 = Instant::now();
+
+        self.continuous_idle_ms = 0;
+        self.bc_pending_chunks_left = 0;
+        self.bc_pending_frames.clear();
+        self.bc_pending_pcm.clear();
+        self.idle_pre_roll.clear();
+        self.mode = P1aCoreMode::Speaking;
+        self.speaking_elapsed_chunks = 0;
+        self.barge_sm.reset();
+        self.barge_state.fill(0.0);
+        self.pending_user_audio.clear();
+        self.pending_user_ac.clear();
+
+        self.hooks
+            .on_background_announcement_speak_onset(&announcement);
+        let entries = self.hooks.compacted_history_entries();
+
+        let t_onset0 = Instant::now();
+        self.front.open_tool_response_speaking_turn(
+            &entries,
+            self.speak_mode,
+            self.clause_audio_cfg,
+        )?;
+
+        let mut events = vec![json!({
+            "chunk": chunk_index,
+            "ms": chunk_index * u64::from(CHUNK_MS),
+            "event": "BACKGROUND_ANNOUNCEMENT_ONSET",
+            "task_id": announcement.task_id,
+            "tool_name": announcement.tool_name,
+            "speak_mode": self.speak_mode.as_str(),
+        })];
+        let mut is_silent = true;
+        let mut decision_kind = ChunkDecisionKind::Silent;
+        let mut spoken_text = String::new();
+        let mut audio_frames: Vec<Vec<u32>> = Vec::new();
+        let mut audio_pcm_24k: Option<Vec<f32>> = None;
+        let mut audio_frame_count = 0usize;
+        let mut ttfa_out: Option<P1aTurnTtfa> = None;
+        let mut kv_compacted = true;
+        let mut tool_call_xml_out: Option<String> = None;
+
+        self.advance_speaking_and_maybe_finish(
+            chunk_index,
+            Some(t_onset0),
+            &mut events,
+            &mut is_silent,
+            &mut decision_kind,
+            &mut spoken_text,
+            &mut audio_frames,
+            &mut audio_pcm_24k,
+            &mut audio_frame_count,
+            &mut ttfa_out,
+            &mut kv_compacted,
+            &mut tool_call_xml_out,
+        )?;
+
+        self.hooks.after_step_audio(false, audio_pcm_24k.as_deref());
+        self.front.sync_device()?;
+        let latency_ms = round3(t_chunk0.elapsed().as_secs_f64() * 1000.0);
+
+        Ok(P1aStepOutput {
+            chunk_index,
+            was_listening: true,
+            mode_after: self.mode,
+            is_silent,
+            decision_kind,
+            spoken_text,
+            audio_frames,
+            audio_pcm_24k,
+            audio_frame_count,
+            flush_playback: false,
+            events,
+            ttfa: ttfa_out,
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.0,
+            rms_db: self.ac_state.prev_rms_db,
+            snr_db: self.ac_state.last_snr_db,
+            is_speech: false,
+            echo_corr: 0.0,
+            echo_resid_rms_db: self.ac_state.prev_rms_db,
+            echo_suppressed: false,
+            kv_compacted,
+            gate_latency_ms: None,
+            latency_ms,
+            tool_call_xml: tool_call_xml_out,
+        })
     }
 
     /// Advances the unified `ClauseAudio`/`Interleaved` speaking path by one 160 ms chunk and
@@ -816,6 +946,7 @@ where
         self.front.sync_device()?;
         let t_chunk0 = Instant::now();
 
+        self.continuous_idle_ms = 0;
         self.bc_pending_chunks_left = 0;
         self.bc_pending_frames.clear();
         self.bc_pending_pcm.clear();
@@ -943,202 +1074,266 @@ where
         let mut tool_call_xml_out: Option<String> = None;
 
         if self.mode == P1aCoreMode::Listening {
-            let pre_action = self.hooks.before_listening_lm(
-                &pcm_cond,
-                &self.ac_state,
-                self.bc_pending_chunks_left,
-            );
-            if pre_action == ListeningPreAction::PauseKvWrites {
-                if self.idle_pre_roll.len() == 2 {
-                    self.idle_pre_roll.pop_front();
-                }
-                self.idle_pre_roll.push_back((cur_proj, a_feat));
+            if !is_speech && self.bc_pending_chunks_left == 0 {
+                self.continuous_idle_ms =
+                    self.continuous_idle_ms.saturating_add(u64::from(CHUNK_MS));
             } else {
-                match pre_action {
-                    ListeningPreAction::ResetPrefillCache {
-                        event_name,
-                        reset_acoustic_turn,
-                    } => {
-                        self.front.reset_prefill_cache()?;
-                        self.listen_state.fill(0.0);
-                        self.listen_sm.reset_turn();
-                        if reset_acoustic_turn {
-                            self.ac_state.reset_turn(false);
-                        }
-                        events.push(json!({
-                            "chunk": chunk_index,
-                            "ms": chunk_index * u64::from(CHUNK_MS),
-                            "event": event_name,
-                        }));
-                    }
-                    ListeningPreAction::ResumeWithPreRoll => {
-                        self.listen_state.fill(0.0);
-                        self.listen_sm.reset_turn();
-                        while let Some((pre_proj, pre_ac)) = self.idle_pre_roll.pop_front() {
-                            let h_pre_vec = self.front.step_listening_audio(&pre_proj)?;
-                            let _ = self.gates.score_listen(
-                                &h_pre_vec,
-                                &pre_ac,
-                                &mut self.listen_state,
-                            )?;
-                        }
-                    }
-                    ListeningPreAction::Normal | ListeningPreAction::PauseKvWrites => {}
-                }
+                self.continuous_idle_ms = 0;
+            }
 
-                let h_vec = self.front.step_listening_audio(&cur_proj)?;
+            // CRITICAL (ADR-0021 Wave 3): check `Pending announcement` at the VERY TOP of
+            // `Listening`, BEFORE `LiveIdleLeadTracker::PauseKvWrites`, so queued background
+            // announcements still fire cleanly during long multi-turn silence pauses.
+            if !is_speech
+                && self.bc_pending_chunks_left == 0
+                && self.continuous_idle_ms >= PROACTIVE_ANNOUNCEMENT_IDLE_MS
+                && let Some(announcement) = self
+                    .hooks
+                    .try_pop_pending_announcement(self.continuous_idle_ms)
+            {
+                self.continuous_idle_ms = 0;
+                self.idle_pre_roll.clear();
+                self.mode = P1aCoreMode::Speaking;
+                self.speaking_elapsed_chunks = 0;
+                self.barge_sm.reset();
+                self.barge_state.fill(0.0);
+                self.pending_user_audio.clear();
+                self.pending_user_ac.clear();
 
-                if self.hooks.use_offline_idle_compact() {
-                    if !self.ac_state.has_had_speech && self.ac_state.last_snr_db < 6.0 {
-                        self.pure_silent_listen_chunks += 1;
-                    } else {
-                        self.pure_silent_listen_chunks = 0;
-                    }
-
-                    if self.pure_silent_listen_chunks
-                        >= self.gates.config().idle_compact_silent_chunks
-                        && self.bc_pending_chunks_left == 0
-                    {
-                        self.front.reset_prefill_cache()?;
-                        self.pure_silent_listen_chunks = 0;
-                        self.listen_state.fill(0.0);
-                        self.listen_sm.reset_turn();
-                        events.push(json!({
-                            "chunk": chunk_index,
-                            "ms": chunk_index * u64::from(CHUNK_MS),
-                            "event": "IDLE_COMPACT_RESET",
-                        }));
-                    }
-                }
-
-                let t_g0 = Instant::now();
-                let (_l_logits, [p_bc, p_spk]) =
-                    self.gates
-                        .score_listen(&h_vec, &a_feat, &mut self.listen_state)?;
-                gate_latency_ms = Some(t_g0.elapsed().as_secs_f64() * 1000.0);
-                p_bc_out = p_bc;
-                p_spk_out = p_spk;
-
-                let action = self.listen_sm.step(
-                    self.gates.config(),
+                self.hooks
+                    .on_background_announcement_speak_onset(&announcement);
+                let entries = self.hooks.compacted_history_entries();
+                let t_onset0 = Instant::now();
+                self.front.open_tool_response_speaking_turn(
+                    &entries,
+                    self.speak_mode,
+                    self.clause_audio_cfg,
+                )?;
+                kv_compacted = true;
+                events.push(json!({
+                    "chunk": chunk_index,
+                    "ms": chunk_index * u64::from(CHUNK_MS),
+                    "event": "BACKGROUND_ANNOUNCEMENT_ONSET",
+                    "task_id": announcement.task_id,
+                    "tool_name": announcement.tool_name,
+                    "speak_mode": self.speak_mode.as_str(),
+                }));
+                self.advance_speaking_and_maybe_finish(
+                    chunk_index,
+                    Some(t_onset0),
+                    &mut events,
+                    &mut is_silent,
+                    &mut decision_kind,
+                    &mut spoken_text,
+                    &mut audio_frames,
+                    &mut audio_pcm_24k,
+                    &mut audio_frame_count,
+                    &mut ttfa_out,
+                    &mut kv_compacted,
+                    &mut tool_call_xml_out,
+                )?;
+            } else {
+                let pre_action = self.hooks.before_listening_lm(
+                    &pcm_cond,
                     &self.ac_state,
-                    p_bc,
-                    p_spk,
                     self.bc_pending_chunks_left,
                 );
-
-                match action {
-                    P1aListenAction::SpeakOnset { post_bc_upgrade } => {
-                        self.bc_pending_chunks_left = 0;
-                        self.bc_pending_frames.clear();
-                        self.bc_pending_pcm.clear();
-                        self.idle_pre_roll.clear();
-                        self.mode = P1aCoreMode::Speaking;
-                        self.speaking_elapsed_chunks = 0;
-                        self.barge_sm.reset();
-                        self.barge_state.fill(0.0);
-                        self.pending_user_audio.clear();
-                        self.pending_user_ac.clear();
-                        self.hooks.on_speak_onset();
-
-                        let t_onset0 = Instant::now();
-                        self.front
-                            .open_speaking_turn(self.speak_mode, self.clause_audio_cfg)?;
-                        events.push(json!({
-                            "chunk": chunk_index,
-                            "ms": chunk_index * u64::from(CHUNK_MS),
-                            "event": "SPEAK_ONSET",
-                            "speak_mode": self.speak_mode.as_str(),
-                            "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
-                            "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
-                            "post_bc_upgrade": post_bc_upgrade,
-                        }));
-
-                        self.advance_speaking_and_maybe_finish(
-                            chunk_index,
-                            Some(t_onset0),
-                            &mut events,
-                            &mut is_silent,
-                            &mut decision_kind,
-                            &mut spoken_text,
-                            &mut audio_frames,
-                            &mut audio_pcm_24k,
-                            &mut audio_frame_count,
-                            &mut ttfa_out,
-                            &mut kv_compacted,
-                            &mut tool_call_xml_out,
-                        )?;
+                if pre_action == ListeningPreAction::PauseKvWrites {
+                    if self.idle_pre_roll.len() == 2 {
+                        self.idle_pre_roll.pop_front();
                     }
-                    P1aListenAction::Backchannel => {
-                        let n_clips = self.front.backchannel_clip_count();
-                        if n_clips > 0 {
-                            let idx = self.bc_clip_cursor % n_clips;
-                            self.bc_clip_cursor += 1;
-                            let clip = self.front.backchannel_clip(idx, self.speak_mode);
-                            let bc_text = clip.text.to_string();
-                            is_silent = false;
-                            decision_kind = ChunkDecisionKind::SpeechText;
-                            spoken_text = bc_text.clone();
-                            let use_pcm_bc = self.speak_mode == SpeakMode::ClauseAudio
-                                || self.hooks.emit_live_backchannel_pcm();
-                            if use_pcm_bc {
-                                if let Some((first, rest)) = clip.pcm_chunks.split_first() {
-                                    audio_pcm_24k = Some(first.clone());
-                                    self.bc_pending_pcm.clear();
-                                    for c in rest {
-                                        self.bc_pending_pcm.push_back(c.clone());
-                                    }
-                                    self.bc_pending_chunks_left = self.bc_pending_pcm.len();
-                                }
-                            } else {
-                                let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(clip.frames.len());
-                                audio_frames = clip.frames[..take].to_vec();
-                                audio_frame_count = audio_frames.len();
-                                self.bc_pending_frames = clip.frames[take..].to_vec();
-                                self.bc_pending_chunks_left = self
-                                    .bc_pending_frames
-                                    .len()
-                                    .div_ceil(AUDIO_OUT_FRAMES_PER_CHUNK);
+                    self.idle_pre_roll.push_back((cur_proj, a_feat));
+                } else {
+                    match pre_action {
+                        ListeningPreAction::ResetPrefillCache {
+                            event_name,
+                            reset_acoustic_turn,
+                        } => {
+                            self.front.reset_prefill_cache()?;
+                            self.listen_state.fill(0.0);
+                            self.listen_sm.reset_turn();
+                            if reset_acoustic_turn {
+                                self.ac_state.reset_turn(false);
                             }
                             events.push(json!({
                                 "chunk": chunk_index,
                                 "ms": chunk_index * u64::from(CHUNK_MS),
-                                "event": "BACKCHANNEL",
-                                "text": bc_text,
-                                "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
-                                "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
-                                "kv_polluted": false,
+                                "event": event_name,
+                            }));
+                        }
+                        ListeningPreAction::ResumeWithPreRoll => {
+                            self.listen_state.fill(0.0);
+                            self.listen_sm.reset_turn();
+                            while let Some((pre_proj, pre_ac)) = self.idle_pre_roll.pop_front() {
+                                let h_pre_vec = self.front.step_listening_audio(&pre_proj)?;
+                                let _ = self.gates.score_listen(
+                                    &h_pre_vec,
+                                    &pre_ac,
+                                    &mut self.listen_state,
+                                )?;
+                            }
+                        }
+                        ListeningPreAction::Normal | ListeningPreAction::PauseKvWrites => {}
+                    }
+
+                    let h_vec = self.front.step_listening_audio(&cur_proj)?;
+
+                    if self.hooks.use_offline_idle_compact() {
+                        if !self.ac_state.has_had_speech && self.ac_state.last_snr_db < 6.0 {
+                            self.pure_silent_listen_chunks += 1;
+                        } else {
+                            self.pure_silent_listen_chunks = 0;
+                        }
+
+                        if self.pure_silent_listen_chunks
+                            >= self.gates.config().idle_compact_silent_chunks
+                            && self.bc_pending_chunks_left == 0
+                        {
+                            self.front.reset_prefill_cache()?;
+                            self.pure_silent_listen_chunks = 0;
+                            self.listen_state.fill(0.0);
+                            self.listen_sm.reset_turn();
+                            events.push(json!({
+                                "chunk": chunk_index,
+                                "ms": chunk_index * u64::from(CHUNK_MS),
+                                "event": "IDLE_COMPACT_RESET",
                             }));
                         }
                     }
-                    P1aListenAction::Silent => {
-                        let use_pcm_bc = self.speak_mode == SpeakMode::ClauseAudio
-                            || self.hooks.emit_live_backchannel_pcm();
-                        if use_pcm_bc {
-                            if let Some(next_bc) = self.bc_pending_pcm.pop_front() {
+
+                    let t_g0 = Instant::now();
+                    let (_l_logits, [p_bc, p_spk]) =
+                        self.gates
+                            .score_listen(&h_vec, &a_feat, &mut self.listen_state)?;
+                    gate_latency_ms = Some(t_g0.elapsed().as_secs_f64() * 1000.0);
+                    p_bc_out = p_bc;
+                    p_spk_out = p_spk;
+
+                    let action = self.listen_sm.step(
+                        self.gates.config(),
+                        &self.ac_state,
+                        p_bc,
+                        p_spk,
+                        self.bc_pending_chunks_left,
+                    );
+
+                    match action {
+                        P1aListenAction::SpeakOnset { post_bc_upgrade } => {
+                            self.continuous_idle_ms = 0;
+                            self.bc_pending_chunks_left = 0;
+                            self.bc_pending_frames.clear();
+                            self.bc_pending_pcm.clear();
+                            self.idle_pre_roll.clear();
+                            self.mode = P1aCoreMode::Speaking;
+                            self.speaking_elapsed_chunks = 0;
+                            self.barge_sm.reset();
+                            self.barge_state.fill(0.0);
+                            self.pending_user_audio.clear();
+                            self.pending_user_ac.clear();
+                            self.hooks.on_speak_onset();
+
+                            let t_onset0 = Instant::now();
+                            self.front
+                                .open_speaking_turn(self.speak_mode, self.clause_audio_cfg)?;
+                            events.push(json!({
+                                "chunk": chunk_index,
+                                "ms": chunk_index * u64::from(CHUNK_MS),
+                                "event": "SPEAK_ONSET",
+                                "speak_mode": self.speak_mode.as_str(),
+                                "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
+                                "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
+                                "post_bc_upgrade": post_bc_upgrade,
+                            }));
+
+                            self.advance_speaking_and_maybe_finish(
+                                chunk_index,
+                                Some(t_onset0),
+                                &mut events,
+                                &mut is_silent,
+                                &mut decision_kind,
+                                &mut spoken_text,
+                                &mut audio_frames,
+                                &mut audio_pcm_24k,
+                                &mut audio_frame_count,
+                                &mut ttfa_out,
+                                &mut kv_compacted,
+                                &mut tool_call_xml_out,
+                            )?;
+                        }
+                        P1aListenAction::Backchannel => {
+                            self.continuous_idle_ms = 0;
+                            let n_clips = self.front.backchannel_clip_count();
+                            if n_clips > 0 {
+                                let idx = self.bc_clip_cursor % n_clips;
+                                self.bc_clip_cursor += 1;
+                                let clip = self.front.backchannel_clip(idx, self.speak_mode);
+                                let bc_text = clip.text.to_string();
+                                is_silent = false;
+                                decision_kind = ChunkDecisionKind::SpeechText;
+                                spoken_text = bc_text.clone();
+                                let use_pcm_bc = self.speak_mode == SpeakMode::ClauseAudio
+                                    || self.hooks.emit_live_backchannel_pcm();
+                                if use_pcm_bc {
+                                    if let Some((first, rest)) = clip.pcm_chunks.split_first() {
+                                        audio_pcm_24k = Some(first.clone());
+                                        self.bc_pending_pcm.clear();
+                                        for c in rest {
+                                            self.bc_pending_pcm.push_back(c.clone());
+                                        }
+                                        self.bc_pending_chunks_left = self.bc_pending_pcm.len();
+                                    }
+                                } else {
+                                    let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(clip.frames.len());
+                                    audio_frames = clip.frames[..take].to_vec();
+                                    audio_frame_count = audio_frames.len();
+                                    self.bc_pending_frames = clip.frames[take..].to_vec();
+                                    self.bc_pending_chunks_left = self
+                                        .bc_pending_frames
+                                        .len()
+                                        .div_ceil(AUDIO_OUT_FRAMES_PER_CHUNK);
+                                }
+                                events.push(json!({
+                                    "chunk": chunk_index,
+                                    "ms": chunk_index * u64::from(CHUNK_MS),
+                                    "event": "BACKCHANNEL",
+                                    "text": bc_text,
+                                    "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
+                                    "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
+                                    "kv_polluted": false,
+                                }));
+                            }
+                        }
+                        P1aListenAction::Silent => {
+                            let use_pcm_bc = self.speak_mode == SpeakMode::ClauseAudio
+                                || self.hooks.emit_live_backchannel_pcm();
+                            if use_pcm_bc {
+                                if let Some(next_bc) = self.bc_pending_pcm.pop_front() {
+                                    is_silent = false;
+                                    decision_kind = ChunkDecisionKind::SpeechCont;
+                                    audio_pcm_24k = Some(next_bc);
+                                    self.bc_pending_chunks_left = self.bc_pending_pcm.len();
+                                } else {
+                                    is_silent = true;
+                                    decision_kind = ChunkDecisionKind::Silent;
+                                }
+                            } else if self.bc_pending_chunks_left > 0 {
                                 is_silent = false;
                                 decision_kind = ChunkDecisionKind::SpeechCont;
-                                audio_pcm_24k = Some(next_bc);
-                                self.bc_pending_chunks_left = self.bc_pending_pcm.len();
+                                let take =
+                                    AUDIO_OUT_FRAMES_PER_CHUNK.min(self.bc_pending_frames.len());
+                                audio_frames = self.bc_pending_frames.drain(..take).collect();
+                                audio_frame_count = audio_frames.len();
+                                self.bc_pending_chunks_left -= 1;
                             } else {
                                 is_silent = true;
                                 decision_kind = ChunkDecisionKind::Silent;
                             }
-                        } else if self.bc_pending_chunks_left > 0 {
-                            is_silent = false;
-                            decision_kind = ChunkDecisionKind::SpeechCont;
-                            let take = AUDIO_OUT_FRAMES_PER_CHUNK.min(self.bc_pending_frames.len());
-                            audio_frames = self.bc_pending_frames.drain(..take).collect();
-                            audio_frame_count = audio_frames.len();
-                            self.bc_pending_chunks_left -= 1;
-                        } else {
-                            is_silent = true;
-                            decision_kind = ChunkDecisionKind::Silent;
                         }
                     }
                 }
             }
         } else {
+            self.continuous_idle_ms = 0;
             // SPEAKING: maintain 3-chunk ring buffer & monitor post-projector BargeInGateV2.
             if self.pending_user_audio.len() == BARGE_RING_CAPACITY {
                 self.pending_user_audio.pop_front();

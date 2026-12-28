@@ -5,6 +5,7 @@
 //! `docs/adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md` (including the
 //! 2026-12-28 Path B amendment).
 
+pub mod background_tasks;
 mod clause_audio;
 mod error;
 mod eval_io;
@@ -22,6 +23,14 @@ pub mod protocol;
 mod runtime;
 pub mod tool_runtime;
 
+pub use background_tasks::{
+    BackendDelegationConfig, BackgroundTaskHub, CANCEL_BACKGROUND_TASK_TOOL_NAME,
+    CancelBackgroundTaskTool, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
+    DEFAULT_BACKEND_TIMEOUT_SECS, DELEGATE_BACKGROUND_TOOL_NAME, DelegateBackgroundTool,
+    MAX_BACKEND_HISTORY_TURNS, MAX_CONCURRENT_BACKGROUND_TASKS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+    PendingAnnouncement, PendingAnnouncementQueue, build_backend_chat_messages,
+    call_capability_provider,
+};
 pub use clause_audio::{ClauseAudioConfig, SpeakMode};
 pub use error::{DuplexError, Result};
 pub use eval_io::{

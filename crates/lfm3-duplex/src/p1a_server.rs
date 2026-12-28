@@ -47,15 +47,21 @@ use tokio::{
 
 pub use crate::http_codec::{pcm_f32_to_le_i16_bytes, pcm_le_i16_bytes_to_f32};
 use crate::{
+    background_tasks::{
+        BackendDelegationConfig, BackgroundTaskHub, CANCEL_BACKGROUND_TASK_TOOL_NAME,
+        DELEGATE_BACKGROUND_TOOL_NAME, MAX_BACKEND_HISTORY_TURNS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+        PendingAnnouncementQueue,
+    },
     error::{DuplexError, Result},
     http_codec::{
         base64_encode, read_http_head_async, write_http_response_async, write_json_response_async,
     },
-    live_mic::{LiveMicConditionerConfig, LiveTextHistory},
+    live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory},
     live_session::{
         LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript,
         P1aLiveState,
     },
+    mcp_client::McpClientManager,
     p1a_engine::P1aDuplexEngine,
     p1a_protocol::{
         AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
@@ -90,6 +96,8 @@ pub struct P1aServerConfig {
     pub run_spec: P1aRunSpec,
     pub live_mic_conditioner: LiveMicConditionerConfig,
     pub tools_enabled: bool,
+    pub mcp_config: Option<PathBuf>,
+    pub backend_delegation: BackendDelegationConfig,
     pub log_file: Option<PathBuf>,
 }
 
@@ -100,6 +108,9 @@ pub struct P1aToolRuntimeHandle {
     pub filler_cache: Arc<FillerAudioCache>,
     pub filler_grace_ms: u64,
     pub confirmation_timeout: Duration,
+    pub background_hub: Arc<BackgroundTaskHub>,
+    pub mcp_server_count: usize,
+    pub announcement_idle_ms: u64,
 }
 
 impl Default for P1aToolRuntimeHandle {
@@ -109,6 +120,9 @@ impl Default for P1aToolRuntimeHandle {
             filler_cache: Arc::new(FillerAudioCache::default()),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
+            background_hub: Arc::new(BackgroundTaskHub::default()),
+            mcp_server_count: 0,
+            announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
         }
     }
 }
@@ -632,6 +646,28 @@ pub trait P1aSessionPort: Send + Sync {
         Box::pin(async { Ok(0) })
     }
 
+    /// Attaches the shared [`PendingAnnouncementQueue`] so both streaming PCM `step_chunk` and
+    /// idle-timer polling share one atomic announcement queue without double-popping.
+    fn attach_pending_announcements(&self, _queue: PendingAnnouncementQueue) {}
+
+    /// Returns up to the latest `max_turns` pure-text [`LiveHistoryEntry`] items for
+    /// `Backend delegation` (never includes raw audio).
+    fn recent_text_history<'a>(
+        &'a self,
+        _max_turns: usize,
+    ) -> P1aSessionFuture<'a, Result<Vec<LiveHistoryEntry>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Checks whether the session is idle (`Listening && !is_speech && bc_pending == 0 &&
+    /// idle >= 1.0 s`) and, if a `PendingAnnouncement` is queued, speaks its first chunk.
+    fn poll_pending_announcement<'a>(
+        &'a self,
+        _external_idle_ms: u64,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Snapshot of runtime observability counters surfaced by `GET /api/health`.
     fn runtime_stats(&self) -> LiveSessionRuntimeStats;
 }
@@ -670,6 +706,17 @@ enum WorkerCmd {
     },
     BumpTurnEpoch {
         reply: oneshot::Sender<Result<u64>>,
+    },
+    AttachPendingAnnouncements {
+        queue: PendingAnnouncementQueue,
+    },
+    RecentTextHistory {
+        max_turns: usize,
+        reply: oneshot::Sender<Result<Vec<LiveHistoryEntry>>>,
+    },
+    PollPendingAnnouncement {
+        external_idle_ms: u64,
+        reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
     },
 }
 
@@ -885,6 +932,37 @@ impl P1aSessionPort for WorkerP1aSessionPort {
         })
     }
 
+    fn attach_pending_announcements(&self, queue: PendingAnnouncementQueue) {
+        let _ = self.send_cmd(WorkerCmd::AttachPendingAnnouncements { queue });
+    }
+
+    fn recent_text_history<'a>(
+        &'a self,
+        max_turns: usize,
+    ) -> P1aSessionFuture<'a, Result<Vec<LiveHistoryEntry>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::RecentTextHistory { max_turns, reply })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn poll_pending_announcement<'a>(
+        &'a self,
+        external_idle_ms: u64,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::PollPendingAnnouncement {
+                external_idle_ms,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
     fn runtime_stats(&self) -> LiveSessionRuntimeStats {
         self.runtime_stats.lock().map(|s| *s).unwrap_or_default()
     }
@@ -895,10 +973,14 @@ struct InMemorySessionInner {
     audio_temperature: f32,
     next_chunk_index: u64,
     turn_epoch: u64,
+    continuous_idle_ms: u64,
+    last_chunk_is_speech: bool,
+    pending_announcements: PendingAnnouncementQueue,
     text_history: LiveTextHistory,
     scripted_chunks: VecDeque<Result<LiveP1aChunkOutput>>,
     scripted_asrs: VecDeque<Result<Option<LiveUserTranscript>>>,
     scripted_tool_speaks: VecDeque<Result<Option<LiveP1aChunkOutput>>>,
+    scripted_announcement_speaks: VecDeque<Result<Option<LiveP1aChunkOutput>>>,
     scripted_cancel_outcomes: VecDeque<Result<Option<P1aServerMessage>>>,
     scripted_confirm_outcomes: VecDeque<Result<Option<P1aServerMessage>>>,
     next_reset_error: Option<String>,
@@ -957,6 +1039,18 @@ impl InMemoryP1aSessionPort {
     pub fn push_tool_speak_outcome(&self, outcome: Result<Option<LiveP1aChunkOutput>>) {
         if let Ok(mut g) = self.inner.lock() {
             g.scripted_tool_speaks.push_back(outcome);
+        }
+    }
+
+    pub fn push_announcement_speak_outcome(&self, outcome: Result<Option<LiveP1aChunkOutput>>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.scripted_announcement_speaks.push_back(outcome);
+        }
+    }
+
+    pub fn seed_qa_history(&self, user_text: &str, assistant_text: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            let _ = g.text_history.push_turn(user_text, assistant_text);
         }
     }
 
@@ -1077,6 +1171,8 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
             }
             g.next_chunk_index = 0;
             g.turn_epoch = 0;
+            g.continuous_idle_ms = 0;
+            g.last_chunk_is_speech = false;
             g.text_history.clear();
             g.runtime_stats.reset();
             Ok(g.audio_temperature)
@@ -1160,6 +1256,12 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 } else {
                     out.state
                 };
+                g.last_chunk_is_speech = out.is_speech;
+                if health_state == P1aLiveState::Listening && !out.is_speech {
+                    g.continuous_idle_ms = g.continuous_idle_ms.saturating_add(u64::from(CHUNK_MS));
+                } else {
+                    g.continuous_idle_ms = 0;
+                }
                 g.runtime_stats.record_chunk_outcome(
                     health_state,
                     out.event.as_deref(),
@@ -1364,6 +1466,106 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
             g.turn_epoch += 1;
             Ok(g.turn_epoch)
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn attach_pending_announcements(&self, queue: PendingAnnouncementQueue) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.pending_announcements = queue;
+        }
+    }
+
+    fn recent_text_history<'a>(
+        &'a self,
+        max_turns: usize,
+    ) -> P1aSessionFuture<'a, Result<Vec<LiveHistoryEntry>>> {
+        let res = (|| {
+            let g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            Ok(g.text_history.recent_entries(max_turns))
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn poll_pending_announcement<'a>(
+        &'a self,
+        external_idle_ms: u64,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            if g.runtime_stats.session_state != P1aLiveState::Listening
+                || g.last_chunk_is_speech
+                || g.continuous_idle_ms.max(external_idle_ms) < PROACTIVE_ANNOUNCEMENT_IDLE_MS
+            {
+                return Ok(None);
+            }
+            let Some(ann) = g.pending_announcements.pop_front() else {
+                return Ok(None);
+            };
+            g.continuous_idle_ms = 0;
+            let spoken = if let Some(scripted) = g.scripted_announcement_speaks.pop_front() {
+                scripted?
+            } else {
+                let chunk_index = g.next_chunk_index;
+                g.next_chunk_index += 1;
+                Some(LiveP1aChunkOutput {
+                    chunk_index,
+                    turn_id: 0,
+                    state: P1aLiveState::Speaking,
+                    event: Some("BACKGROUND_ANNOUNCEMENT_ONSET".into()),
+                    flush_playback: false,
+                    text_delta: format!("刚才后台任务{}有结果了：{}", ann.task_id, ann.summary),
+                    audio_pcm_24k: Some(vec![0.11_f32; 480]),
+                    p_spk: 0.0,
+                    p_bc: 0.0,
+                    p_barge: 0.0,
+                    rms_db: -50.0,
+                    snr_db: 0.0,
+                    is_speech: false,
+                    latency_ms: 4.0,
+                    gate_ms: 0.0,
+                    ttfa_mixed_ms: Some(4.0),
+                    ttfa_first_audio_ms: Some(6.0),
+                    audio_temperature: g.audio_temperature,
+                    clause_index: 1,
+                    turn_audio_ms: 20,
+                    echo_corr: 0.0,
+                    echo_resid_rms_db: -50.0,
+                    echo_suppressed: false,
+                    needs_post_turn_asr: false,
+                    kv_compacted: true,
+                    tool_trigger: None,
+                })
+            };
+            if let Some(ref out) = spoken {
+                let _ = g.text_history.push_background_announcement(
+                    &ann.task_id,
+                    ann.tool_name.as_deref(),
+                    &ann.summary,
+                    &out.text_delta,
+                );
+                let next_state = if matches!(
+                    out.event.as_deref(),
+                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+                ) {
+                    P1aLiveState::Listening
+                } else {
+                    out.state
+                };
+                g.runtime_stats.record_chunk_outcome(
+                    next_state,
+                    out.event.as_deref(),
+                    false,
+                    out.kv_compacted,
+                );
+            }
+            Ok(spoken)
         })();
         Box::pin(async move { res })
     }
@@ -1625,14 +1827,15 @@ impl ForegroundToolCoordinator {
 
         match decision {
             GateDecision::AllowImmediate => {
-                self.spawn_foreground_execution(
+                self.dispatch_approved_tool(
                     trigger.call_id,
                     trigger.turn_epoch,
                     trigger.user_text,
                     trigger.call,
                     tool,
                     push_tx,
-                );
+                )
+                .await;
             }
             GateDecision::RequireConfirmation {
                 call_id,
@@ -1750,14 +1953,15 @@ impl ForegroundToolCoordinator {
                     }));
                 }
                 if let Some(tool) = self.tool_runtime.registry.get(&pending.tool_spec.name) {
-                    self.spawn_foreground_execution(
+                    self.dispatch_approved_tool(
                         pending.call_id,
                         pending.turn_epoch,
                         pending.user_text,
                         pending.call,
                         tool,
                         push_tx,
-                    );
+                    )
+                    .await;
                     Ok(None)
                 } else {
                     Ok(Some(P1aServerMessage::error(format!(
@@ -1826,6 +2030,204 @@ impl ForegroundToolCoordinator {
                 format!("tool confirmation {call_id} already consumed"),
             ))),
             ConfirmResolution::NotFound { .. } => Err(()),
+        }
+    }
+
+    /// Routes an already `Side-effect gate`-approved tool call across the 3 execution paths:
+    /// 1. Built-in `cancel_background_task` (`< 1 ms`, foreground, aborts `BackgroundTaskHub`);
+    /// 2. Built-in `delegate_background` or any MCP tool configured with `mode: "background"`
+    ///    (submits to `BackgroundTaskHub`, immediately speaks 1-sentence confirmation);
+    /// 3. Standard `Foreground` tool (`250 ms` silent grace + pre-cached filler + `turn_epoch`).
+    async fn dispatch_approved_tool(
+        self: &Arc<Self>,
+        call_id: String,
+        turn_epoch: u64,
+        user_text: String,
+        call: crate::tool_runtime::ParsedToolCall,
+        tool: Arc<dyn crate::tool_runtime::ToolExecutor>,
+        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
+    ) {
+        let spec = tool.spec().clone();
+        let started_at = Instant::now();
+
+        if call.name == CANCEL_BACKGROUND_TASK_TOOL_NAME {
+            let target_id = call
+                .arguments
+                .get("task_id")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cancelled = self
+                .tool_runtime
+                .background_hub
+                .cancel_task(target_id, Some(&push_tx));
+            let resp_text = match &cancelled {
+                Some(P1aServerMessage::BackgroundTaskEvent { task_id, .. }) => {
+                    format!("已取消后台任务 {task_id}。")
+                }
+                _ => match target_id {
+                    Some(id) => format!("没有找到正在运行的后台任务 {id}。"),
+                    None => "当前没有正在运行的后台任务。".to_string(),
+                },
+            };
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
+                call_id: call_id.clone(),
+                tool_name: spec.name.clone(),
+                mode: ToolExecMode::Foreground,
+                side_effect: spec.side_effect,
+                status: AsyncTaskStatus::Completed,
+                turn_epoch: Some(turn_epoch),
+                task_id: match &cancelled {
+                    Some(P1aServerMessage::BackgroundTaskEvent { task_id, .. }) => {
+                        Some(task_id.clone())
+                    }
+                    _ => target_id.map(ToString::to_string),
+                },
+                elapsed_ms: Some(elapsed_ms),
+                summary: Some(resp_text.clone()),
+                error: None,
+                awaiting_confirmation: false,
+            }));
+            self.inject_and_push_immediate_reply(
+                call_id,
+                turn_epoch,
+                user_text,
+                call.raw_xml,
+                resp_text,
+                &push_tx,
+            )
+            .await;
+            return;
+        }
+
+        if call.name == DELEGATE_BACKGROUND_TOOL_NAME || spec.mode == ToolExecMode::Background {
+            let submit_res = if call.name == DELEGATE_BACKGROUND_TOOL_NAME {
+                let goal = call
+                    .arguments
+                    .get("goal")
+                    .or_else(|| call.arguments.get("query"))
+                    .or_else(|| call.arguments.get("prompt"))
+                    .or_else(|| call.arguments.get("task"))
+                    .cloned()
+                    .unwrap_or_else(|| user_text.clone());
+                let history = self
+                    .session
+                    .recent_text_history(MAX_BACKEND_HISTORY_TURNS)
+                    .await
+                    .unwrap_or_default();
+                self.tool_runtime.background_hub.submit_delegation(
+                    goal,
+                    user_text.clone(),
+                    history,
+                    push_tx.clone(),
+                )
+            } else {
+                self.tool_runtime.background_hub.submit_background_tool(
+                    tool,
+                    call.arguments.clone(),
+                    push_tx.clone(),
+                )
+            };
+
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            match submit_res {
+                Ok((task_id, ack_text)) => {
+                    let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
+                        call_id: call_id.clone(),
+                        tool_name: spec.name.clone(),
+                        mode: ToolExecMode::Background,
+                        side_effect: spec.side_effect,
+                        status: AsyncTaskStatus::Completed,
+                        turn_epoch: Some(turn_epoch),
+                        task_id: Some(task_id.clone()),
+                        elapsed_ms: Some(elapsed_ms),
+                        summary: Some(ack_text.clone()),
+                        error: None,
+                        awaiting_confirmation: false,
+                    }));
+                    self.event_logger.log(
+                        self.ws_epoch,
+                        "background_task_submitted",
+                        json!({
+                            "call_id": call_id,
+                            "task_id": task_id,
+                            "tool_name": spec.name,
+                            "turn_epoch": turn_epoch,
+                        }),
+                    );
+                    self.inject_and_push_immediate_reply(
+                        call_id,
+                        turn_epoch,
+                        user_text,
+                        call.raw_xml,
+                        ack_text,
+                        &push_tx,
+                    )
+                    .await;
+                }
+                Err(cap_msg) => {
+                    let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
+                        call_id: call_id.clone(),
+                        tool_name: spec.name.clone(),
+                        mode: ToolExecMode::Background,
+                        side_effect: spec.side_effect,
+                        status: AsyncTaskStatus::Failed,
+                        turn_epoch: Some(turn_epoch),
+                        task_id: None,
+                        elapsed_ms: Some(elapsed_ms),
+                        summary: Some(cap_msg.clone()),
+                        error: Some(cap_msg.clone()),
+                        awaiting_confirmation: false,
+                    }));
+                    self.inject_and_push_immediate_reply(
+                        call_id,
+                        turn_epoch,
+                        user_text,
+                        call.raw_xml,
+                        cap_msg,
+                        &push_tx,
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+
+        self.spawn_foreground_execution(call_id, turn_epoch, user_text, call, tool, push_tx);
+    }
+
+    async fn inject_and_push_immediate_reply(
+        &self,
+        call_id: String,
+        turn_epoch: u64,
+        user_text: String,
+        raw_xml: String,
+        response_text: String,
+        push_tx: &tokio_mpsc::UnboundedSender<P1aServerPush>,
+    ) {
+        if let Ok(Some(spoken_out)) = self
+            .session
+            .inject_tool_response_and_speak(
+                call_id,
+                turn_epoch,
+                user_text,
+                raw_xml,
+                trim_tool_response(&response_text),
+            )
+            .await
+        {
+            if self.current_turn_epoch.load(Ordering::Acquire) != turn_epoch {
+                return;
+            }
+            let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::from_chunk_output(
+                &spoken_out,
+            )));
+            if let Some(pcm) = spoken_out.audio_pcm_24k
+                && !pcm.is_empty()
+            {
+                let _ = push_tx.send(P1aServerPush::AudioPcm24k(pcm));
+            }
         }
     }
 
@@ -2075,6 +2477,12 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
         log_file: state.event_logger.path_string(),
         tools_enabled: state.meta.tools_enabled,
         tool_count: state.meta.tool_count,
+        mcp_server_count: state.tool_runtime.mcp_server_count,
+        background_tasks_running: state.tool_runtime.background_hub.running_count(),
+        pending_announcements: state
+            .tool_runtime
+            .background_hub
+            .pending_announcement_count(),
     }
 }
 
@@ -2223,6 +2631,14 @@ async fn handle_ws_session_async(
     });
 
     let mut push_open = true;
+    let mut idle_since: Option<Instant> = Some(Instant::now());
+    let mut proactive_speaking_active = false;
+    let announce_notify = state
+        .tool_runtime
+        .background_hub
+        .announcements()
+        .notify_handle();
+    let announce_idle_dur = Duration::from_millis(state.tool_runtime.announcement_idle_ms);
     let disconnect_reason: String;
     loop {
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
@@ -2230,6 +2646,18 @@ async fn handle_ws_session_async(
             disconnect_reason = "superseded".to_string();
             break;
         }
+
+        let has_pending_announcement = state.meta.tools_enabled
+            && state
+                .tool_runtime
+                .background_hub
+                .pending_announcement_count()
+                > 0;
+        let idle_wait_dur = if has_pending_announcement && !proactive_speaking_active {
+            idle_since.map(|since| announce_idle_dur.saturating_sub(since.elapsed()))
+        } else {
+            None
+        };
 
         let msg = tokio::select! {
             biased;
@@ -2278,6 +2706,119 @@ async fn handle_ws_session_async(
                     }
                 }
             }
+            // Proactive `Pending announcement` idle timer: fires once user has been silent >= 1.0 s
+            // even when mic streaming is paused / muted (no PCM frames arriving).
+            _ = async {
+                match idle_wait_dur {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if idle_wait_dur.is_some() => {
+                let elapsed_ms = idle_since
+                    .map(|since| since.elapsed().as_millis() as u64)
+                    .unwrap_or(0)
+                    .max(state.tool_runtime.announcement_idle_ms);
+                match state.session.poll_pending_announcement(elapsed_ms).await {
+                    Ok(Some(out)) => {
+                        state.event_logger.log(
+                            my_epoch,
+                            "background_announcement_speak",
+                            json!({
+                                "chunk_index": out.chunk_index,
+                                "event": out.event,
+                                "text_delta": out.text_delta,
+                            }),
+                        );
+                        let telemetry = P1aServerMessage::from_chunk_output(&out);
+                        if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
+                            disconnect_reason = format!("write_announcement_telemetry_error: {e}");
+                            break;
+                        }
+                        if let Some(ref pcm_24k) = out.audio_pcm_24k
+                            && !pcm_24k.is_empty()
+                        {
+                            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
+                            if let Err(e) =
+                                write_ws_with_timeout(write_ws_binary_async(&mut writer, &raw))
+                                    .await
+                            {
+                                disconnect_reason = format!("write_announcement_audio_error: {e}");
+                                break;
+                            }
+                        }
+                        let still_speaking = out.state == P1aLiveState::Speaking
+                            && !matches!(
+                                out.event.as_deref(),
+                                Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+                            );
+                        if still_speaking {
+                            proactive_speaking_active = true;
+                            idle_since = None;
+                        } else {
+                            proactive_speaking_active = false;
+                            idle_since = Some(Instant::now());
+                        }
+                    }
+                    Ok(None) => {
+                        // Session is busy or has not met the idle threshold yet; re-check briefly.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(err) => {
+                        let _ = write_ws_server_msg_async(
+                            &mut writer,
+                            &P1aServerMessage::error(err.to_string()),
+                        )
+                        .await;
+                        idle_since = Some(Instant::now());
+                    }
+                }
+                continue;
+            }
+            // Wake immediately when a background task completes and enqueues an announcement.
+            _ = announce_notify.notified(),
+                if state.meta.tools_enabled && !has_pending_announcement && !proactive_speaking_active => {
+                continue;
+            }
+            // Continue multi-chunk proactive announcement smoothly even if client mic is paused.
+            _ = tokio::time::sleep(Duration::from_millis(u64::from(CHUNK_MS))),
+                if proactive_speaking_active => {
+                let silent_pcm = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+                match state.session.step_chunk(silent_pcm).await {
+                    Ok(out) => {
+                        let telemetry = P1aServerMessage::from_chunk_output(&out);
+                        if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
+                            disconnect_reason = format!("write_proactive_cont_error: {e}");
+                            break;
+                        }
+                        if let Some(ref pcm_24k) = out.audio_pcm_24k
+                            && !pcm_24k.is_empty()
+                        {
+                            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
+                            if let Err(e) =
+                                write_ws_with_timeout(write_ws_binary_async(&mut writer, &raw))
+                                    .await
+                            {
+                                disconnect_reason = format!("write_proactive_audio_error: {e}");
+                                break;
+                            }
+                        }
+                        if out.state != P1aLiveState::Speaking
+                            || matches!(
+                                out.event.as_deref(),
+                                Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+                            )
+                        {
+                            proactive_speaking_active = false;
+                            idle_since = Some(Instant::now());
+                        }
+                    }
+                    Err(_) => {
+                        proactive_speaking_active = false;
+                        idle_since = Some(Instant::now());
+                    }
+                }
+                continue;
+            }
         };
 
         match msg {
@@ -2322,6 +2863,9 @@ async fn handle_ws_session_async(
                         audio_temperature,
                     } => {
                         tool_coordinator.cancel_all_silent(true);
+                        state.tool_runtime.background_hub.cancel_all();
+                        idle_since = Some(Instant::now());
+                        proactive_speaking_active = false;
                         match state.session.reset(seed, audio_temperature).await {
                             Ok(temp) => {
                                 if let Err(e) = write_ws_server_msg_async(
@@ -2381,23 +2925,38 @@ async fn handle_ws_session_async(
                             "cancel_task",
                             json!({ "task_id": task_id }),
                         );
-                        match state.session.cancel_task(task_id).await {
-                            Ok(Some(ack)) => {
-                                if let Err(e) = write_ws_server_msg_async(&mut writer, &ack).await {
-                                    disconnect_reason = format!("write_cancel_task_error: {e}");
-                                    break;
-                                }
+                        if let Some(cancelled_ev) = state
+                            .tool_runtime
+                            .background_hub
+                            .cancel_task(Some(&task_id), None)
+                        {
+                            if let Err(e) =
+                                write_ws_server_msg_async(&mut writer, &cancelled_ev).await
+                            {
+                                disconnect_reason = format!("write_cancel_task_error: {e}");
+                                break;
                             }
-                            Ok(None) => {}
-                            Err(err) => {
-                                if let Err(e) = write_ws_server_msg_async(
-                                    &mut writer,
-                                    &P1aServerMessage::error(err.to_string()),
-                                )
-                                .await
-                                {
-                                    disconnect_reason = format!("write_cancel_err_error: {e}");
-                                    break;
+                        } else {
+                            match state.session.cancel_task(task_id).await {
+                                Ok(Some(ack)) => {
+                                    if let Err(e) =
+                                        write_ws_server_msg_async(&mut writer, &ack).await
+                                    {
+                                        disconnect_reason = format!("write_cancel_task_error: {e}");
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    if let Err(e) = write_ws_server_msg_async(
+                                        &mut writer,
+                                        &P1aServerMessage::error(err.to_string()),
+                                    )
+                                    .await
+                                    {
+                                        disconnect_reason = format!("write_cancel_err_error: {e}");
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2477,6 +3036,23 @@ async fn handle_ws_session_async(
 
                 match state.session.step_chunk(pcm_16k).await {
                     Ok(out) => {
+                        if out.state == P1aLiveState::Listening && !out.is_speech {
+                            if idle_since.is_none() {
+                                idle_since = Some(Instant::now());
+                            }
+                            proactive_speaking_active = false;
+                        } else {
+                            idle_since = None;
+                            if out.flush_playback
+                                || out.state == P1aLiveState::BargeIn
+                                || matches!(
+                                    out.event.as_deref(),
+                                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+                                )
+                            {
+                                proactive_speaking_active = false;
+                            }
+                        }
                         let audio_samples = out.audio_pcm_24k.as_ref().map_or(0, Vec::len);
                         let chunk_audio_ms =
                             ((audio_samples as u64) * 1000) / u64::from(AUDIO_OUT_SAMPLE_RATE);
@@ -2735,6 +3311,7 @@ async fn handle_ws_session_async(
     }
 
     tool_coordinator.cancel_all_silent(false);
+    state.tool_runtime.background_hub.cancel_all();
     reader_task.abort();
     eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
     state.event_logger.log(
@@ -2888,6 +3465,7 @@ pub async fn serve_p1a_async_with_tools(
     log_file: Option<PathBuf>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
+    session.attach_pending_announcements(tool_runtime.background_hub.announcements().clone());
     let event_logger = Arc::new(EventLogger::open(log_file)?);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let (epoch_tx, _epoch_rx) = watch::channel(0u64);
@@ -3011,17 +3589,40 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     config.run_spec.validate()?;
     let worker_policy = config.run_spec.front_model_policy()?;
 
+    let rt = build_p1a_tokio_runtime()?;
+    let mut tool_registry = if config.tools_enabled {
+        ToolRegistry::with_builtins()
+    } else {
+        ToolRegistry::new()
+    };
+    let mcp_manager = if config.tools_enabled
+        && let Some(ref mcp_path) = config.mcp_config
+    {
+        let mgr = rt.block_on(McpClientManager::connect_from_path(mcp_path))?;
+        let added = mgr.register_into(&mut tool_registry);
+        eprintln!(
+            "[lfm3-duplex serve-p1a] Connected {} MCP server(s) from {} ({added} tool(s), total={})",
+            mgr.server_count(),
+            mcp_path.display(),
+            tool_registry.len(),
+        );
+        Some(mgr)
+    } else {
+        None
+    };
+    let mcp_server_count = mcp_manager
+        .as_ref()
+        .map_or(0, McpClientManager::server_count);
+    let tool_registry = Arc::new(tool_registry);
+    let background_hub = Arc::new(BackgroundTaskHub::new(config.backend_delegation.clone()));
+    let worker_announcements = background_hub.announcements().clone();
+
     let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
     let worker_stats = Arc::clone(&runtime_stats);
 
     let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ReadyMetadata>>(1);
 
-    let tool_registry = Arc::new(if config.tools_enabled {
-        ToolRegistry::with_builtins()
-    } else {
-        ToolRegistry::new()
-    });
     let worker_tools_enabled = config.tools_enabled;
     let worker_tool_defs = if config.tools_enabled {
         tool_registry.chat_template_tools()
@@ -3131,6 +3732,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             ) {
                 Ok(mut s) => {
                     s.set_live_mic_conditioner_config(worker_mic_cfg);
+                    s.attach_pending_announcements(worker_announcements);
                     s
                 }
                 Err(err) => {
@@ -3218,6 +3820,23 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                         let new_epoch = session.bump_turn_epoch();
                         let _ = reply.send(Ok(new_epoch));
                     }
+                    WorkerCmd::AttachPendingAnnouncements { queue } => {
+                        session.attach_pending_announcements(queue);
+                    }
+                    WorkerCmd::RecentTextHistory { max_turns, reply } => {
+                        let entries = session.recent_text_history(max_turns);
+                        let _ = reply.send(Ok(entries));
+                    }
+                    WorkerCmd::PollPendingAnnouncement {
+                        external_idle_ms,
+                        reply,
+                    } => {
+                        let res = session.try_speak_pending_announcement(external_idle_ms);
+                        if let Ok(mut guard) = worker_stats.lock() {
+                            *guard = session.runtime_stats();
+                        }
+                        let _ = reply.send(res);
+                    }
                 }
             }
         })
@@ -3256,11 +3875,13 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         filler_cache: Arc::new(FillerAudioCache::from_i16_clips(ready.filler_clips)),
         filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
         confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
+        background_hub,
+        mcp_server_count,
+        announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
     };
     let session: Arc<dyn P1aSessionPort> =
         Arc::new(WorkerP1aSessionPort::new(cmd_tx, runtime_stats));
 
-    let rt = build_p1a_tokio_runtime()?;
     let bind_addr = format!("{}:{}", config.host, config.port);
     let log_file_for_msg = config.log_file.as_ref().map(|p| p.display().to_string());
     let host = config.host;
@@ -3271,17 +3892,23 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             .await
             .map_err(|e| DuplexError::Protocol(format!("bind {bind_addr}: {e}")))?;
         eprintln!(
-            "[lfm3-duplex serve-p1a] Ready (tokio runtime, loop_depth={}, tools_enabled={}, tool_count={}, audio_temperature={:.2}, log_file={:?}, ws=ws://{host}:{port}/ws)",
+            "[lfm3-duplex serve-p1a] Ready (tokio runtime, loop_depth={}, tools_enabled={}, tool_count={}, mcp_servers={}, audio_temperature={:.2}, log_file={:?}, ws=ws://{host}:{port}/ws)",
             ready.loop_depth,
             ready.tools_enabled,
             ready.tool_count,
+            mcp_server_count,
             ready.run_spec.audio_temperature,
             log_file_for_msg,
         );
         println!("READY http://{host}:{port}");
         let _ = std::io::stdout().flush();
 
-        serve_p1a_async_with_tools(listener, meta, session, tool_runtime, log_file, None).await
+        let res =
+            serve_p1a_async_with_tools(listener, meta, session, tool_runtime, log_file, None).await;
+        if let Some(mgr) = mcp_manager {
+            mgr.shutdown().await;
+        }
+        res
     })
 }
 
@@ -3621,12 +4248,18 @@ mod tests {
             "log_file",
             "tools_enabled",
             "tool_count",
+            "mcp_server_count",
+            "background_tasks_running",
+            "pending_announcements",
         ]
         .into_iter()
         .collect();
         assert_eq!(health_keys, expected_health_keys);
         assert_eq!(health["tools_enabled"], true);
         assert_eq!(health["tool_count"], 1);
+        assert_eq!(health["mcp_server_count"], 0);
+        assert_eq!(health["background_tasks_running"], 0);
+        assert_eq!(health["pending_announcements"], 0);
         assert_eq!(health["backend"], "metal");
         assert_eq!(health["precision"], "f16");
         assert_eq!(health["audio_temperature"], json!(0.45f32));
@@ -3689,6 +4322,8 @@ mod tests {
             },
             live_mic_conditioner: LiveMicConditionerConfig::default(),
             tools_enabled: true,
+            mcp_config: None,
+            backend_delegation: BackendDelegationConfig::default(),
             log_file: None,
         };
         let err = serve_p1a(cfg).unwrap_err();
@@ -4550,6 +5185,13 @@ mod tests {
                     WorkerCmd::BumpTurnEpoch { reply } => {
                         let _ = reply.send(Ok(1));
                     }
+                    WorkerCmd::AttachPendingAnnouncements { .. } => {}
+                    WorkerCmd::RecentTextHistory { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    WorkerCmd::PollPendingAnnouncement { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
                 }
             }
         });
@@ -4702,6 +5344,7 @@ mod tests {
             filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![filler_clip])),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(30),
+            ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn P1aSessionPort>,
@@ -4832,6 +5475,7 @@ mod tests {
             filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![filler_clip])),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(30),
+            ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn P1aSessionPort>,
@@ -4964,6 +5608,7 @@ mod tests {
             filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![vec![999i16; 320]])),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(30),
+            ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn P1aSessionPort>,
@@ -5088,6 +5733,7 @@ mod tests {
             filler_cache: Arc::new(FillerAudioCache::default()),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(30),
+            ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn P1aSessionPort>,
@@ -5221,6 +5867,634 @@ mod tests {
         }
         assert_eq!(exec_count.load(Ordering::Acquire), 1);
         assert!(port.text_history().validate_g1_integrity());
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn async_loopback_delegate_background_survives_chat_and_barge_in_then_announces_on_mic_idle()
+     {
+        // Local OpenAI-compatible mock Capability provider on 127.0.0.1:0.
+        let llm_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let llm_req_clone = Arc::clone(&llm_requests);
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&llm_req_clone);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = TokioBufReader::new(read_half);
+                    let Ok(Some(head)) = read_http_head_async(&mut reader, 16 * 1024).await else {
+                        return;
+                    };
+                    let len: usize = head
+                        .headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    if len > 0 && reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if let Ok(req) = serde_json::from_slice::<Value>(&body)
+                        && let Ok(mut g) = captured.lock()
+                    {
+                        g.push(req);
+                    }
+                    // Delay long enough to overlap with ordinary chat + hard barge-in.
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                    let resp = json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "后台研究完成：推荐采用双生命周期异步架构。" }
+                        }]
+                    });
+                    let _ = write_json_response_async(&mut write_half, 200, "OK", &resp).await;
+                });
+            }
+        });
+
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        // Seed 6 QA history turns so we verify only last 5 turns are sent (zero audio).
+        for i in 1..=6 {
+            port.seed_qa_history(&format!("历史问{i}"), &format!("历史答{i}"));
+        }
+
+        // Chunk 0: trigger delegate_background.
+        let xml = "<tool_call>\n<function=delegate_background>\n<parameter=goal>\n调研异步双工架构\n</parameter>\n</function>\n</tool_call>";
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            0,
+            "tc-bg-submit",
+            1,
+            "帮我后台调研一下",
+            "delegate_background",
+            xml,
+        )));
+        // Chunk 1: ordinary user speech while bg-1 is running (must NOT cancel bg-1!).
+        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
+            chunk_index: 1,
+            turn_id: 2,
+            state: P1aLiveState::Listening,
+            event: None,
+            flush_playback: false,
+            text_delta: String::new(),
+            audio_pcm_24k: None,
+            p_spk: 0.1,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: -20.0,
+            snr_db: 16.0,
+            is_speech: true,
+            latency_ms: 2.0,
+            gate_ms: 0.1,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 0,
+            turn_audio_ms: 0,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -20.0,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            kv_compacted: false,
+            tool_trigger: None,
+        }));
+        // Chunk 2: hard barge-in bumping turn_epoch while bg-1 is STILL running (must NOT cancel bg-1!).
+        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
+            chunk_index: 2,
+            turn_id: 3,
+            state: P1aLiveState::BargeIn,
+            event: Some("YIELD_BARGE_IN".into()),
+            flush_playback: true,
+            text_delta: String::new(),
+            audio_pcm_24k: None,
+            p_spk: 0.0,
+            p_bc: 0.0,
+            p_barge: 0.97,
+            rms_db: -18.0,
+            snr_db: 18.0,
+            is_speech: true,
+            latency_ms: 2.0,
+            gate_ms: 0.1,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 0,
+            turn_audio_ms: 0,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -18.0,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            kv_compacted: true,
+            tool_trigger: None,
+        }));
+        // Chunk 3: user goes silent (Listening, is_speech=false), then STOPS sending PCM (mic paused!).
+        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
+            chunk_index: 3,
+            turn_id: 3,
+            state: P1aLiveState::Listening,
+            event: None,
+            flush_playback: false,
+            text_delta: String::new(),
+            audio_pcm_24k: None,
+            p_spk: 0.0,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: -70.0,
+            snr_db: 0.0,
+            is_speech: false,
+            latency_ms: 1.5,
+            gate_ms: 0.1,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 0,
+            turn_audio_ms: 0,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -70.0,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            kv_compacted: false,
+            tool_trigger: None,
+        }));
+
+        let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig {
+            base_url: format!("http://{llm_addr}/v1"),
+            model: "group/never-stuck".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+            max_concurrent: 2,
+        }));
+        let tool_runtime = P1aToolRuntimeHandle {
+            registry: Arc::new(ToolRegistry::with_builtins()),
+            background_hub: Arc::clone(&bg_hub),
+            announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+        )
+        .await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "MMMMMMMMMMMMMMMMMMMMMM==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+        // Re-seed history after initial WS connect reset!
+        for i in 1..=6 {
+            port.seed_qa_history(&format!("历史问{i}"), &format!("历史答{i}"));
+        }
+
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        ws.send_binary(&pcm).await;
+
+        // Expect: trigger Telemetry, BackgroundTaskEvent(Running), ToolCallEvent(Completed, Background),
+        // immediate 1-sentence spoken confirmation Telemetry + Binary PCM.
+        let mut saw_bg_running = false;
+        let mut saw_tool_bg_done = false;
+        let mut saw_immediate_speak = false;
+        for _ in 0..8 {
+            match ws.recv_raw().await {
+                Some(WsMessage::Text(txt)) => {
+                    let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
+                    match msg {
+                        P1aServerMessage::BackgroundTaskEvent {
+                            task_id,
+                            status: AsyncTaskStatus::Running,
+                            ..
+                        } if task_id == "bg-1" => saw_bg_running = true,
+                        P1aServerMessage::ToolCallEvent {
+                            mode: ToolExecMode::Background,
+                            task_id: Some(ref tid),
+                            status: AsyncTaskStatus::Completed,
+                            ..
+                        } if tid == "bg-1" => saw_tool_bg_done = true,
+                        P1aServerMessage::Telemetry {
+                            state, text_delta, ..
+                        } if state == "SPEAKING" && text_delta.contains("bg-1") => {
+                            saw_immediate_speak = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(WsMessage::Binary(_)) if saw_immediate_speak => break,
+                _ => {}
+            }
+        }
+        assert!(saw_bg_running);
+        assert!(saw_tool_bg_done);
+        assert!(saw_immediate_speak);
+
+        // Send chunk 1 (user talking) + chunk 2 (YIELD_BARGE_IN) while bg-1 is in-flight!
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry {
+                is_speech: true,
+                ..
+            }
+        ));
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry {
+                flush_playback: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            bg_hub.running_count(),
+            1,
+            "bg-1 MUST survive ordinary chat and turn_epoch barge-in!"
+        );
+
+        // Wait for bg-1 to complete while user is STILL active (last chunk had is_speech=true).
+        // Server immediately pushes BackgroundTaskEvent(Completed, queued_for_announcement=true)
+        // WITHOUT interrupting the user!
+        match ws.recv_server_msg().await {
+            P1aServerMessage::BackgroundTaskEvent {
+                task_id,
+                status,
+                summary,
+                queued_for_announcement,
+                ..
+            } => {
+                assert_eq!(task_id, "bg-1");
+                assert_eq!(status, AsyncTaskStatus::Completed);
+                assert!(queued_for_announcement);
+                assert!(summary.unwrap().contains("双生命周期异步架构"));
+            }
+            other => panic!("expected Completed BackgroundTaskEvent, got {other:?}"),
+        }
+        // Confirm no proactive speech interrupts while user was talking.
+        let premature = tokio::time::timeout(
+            Duration::from_millis(250),
+            read_ws_message_async(&mut ws.reader),
+        )
+        .await;
+        assert!(
+            premature.is_err(),
+            "must NOT proactively speak while user is active"
+        );
+
+        // Now send chunk 3 (Listening, silent) and STOP sending PCM (mic paused!).
+        let t_idle0 = Instant::now();
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry {
+                state,
+                is_speech: false,
+                ..
+            } if state == "LISTENING"
+        ));
+
+        // With ZERO further PCM frames sent, once >= 1.0 s idle elapses, tokio::select! idle timer
+        // MUST proactively speak the queued announcement!
+        let ann_msg = tokio::time::timeout(Duration::from_secs(3), ws.recv_server_msg())
+            .await
+            .expect("proactive announcement should fire after >= 1.0s mic pause");
+        let idle_elapsed = t_idle0.elapsed();
+        assert!(
+            idle_elapsed >= Duration::from_millis(900),
+            "proactive announcement fired too early: {idle_elapsed:?}"
+        );
+        match ann_msg {
+            P1aServerMessage::Telemetry {
+                state,
+                event,
+                text_delta,
+                ..
+            } => {
+                assert_eq!(state, "SPEAKING");
+                assert_eq!(event.as_deref(), Some("BACKGROUND_ANNOUNCEMENT_ONSET"));
+                assert!(text_delta.contains("bg-1"));
+                assert!(text_delta.contains("双生命周期异步架构"));
+            }
+            other => panic!("expected proactive announcement Telemetry, got {other:?}"),
+        }
+        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
+
+        // Verify Capability provider received ONLY last 5 turns (历史问2..=历史问6) and zero audio.
+        {
+            let guard = llm_requests.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            let wire = serde_json::to_string(&guard[0]).unwrap();
+            assert!(!wire.contains("历史问1"));
+            assert!(wire.contains("历史问2"));
+            assert!(wire.contains("历史问6"));
+            assert!(!wire.contains("audio"));
+        }
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+        llm_task.abort();
+    }
+
+    #[tokio::test]
+    async fn async_loopback_background_task_dual_cancel_via_voice_tool_and_ui_control() {
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let mut registry = ToolRegistry::with_builtins();
+        registry.register(Arc::new(crate::tool_runtime::AsyncToolExecutor::new(
+            crate::tool_runtime::ToolSpec {
+                name: "mcp_slow_job".into(),
+                description: "Slow background MCP tool".into(),
+                parameters_schema: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+                side_effect: ToolSideEffect::ReadOnly,
+                mode: ToolExecMode::Background,
+            },
+            |_args| async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok("never finishes".to_string())
+            },
+        )));
+
+        let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig {
+            timeout: Duration::from_secs(30),
+            max_concurrent: 2,
+            ..BackendDelegationConfig::default()
+        }));
+
+        // Chunk 0: submit bg-1 via mcp_slow_job.
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            0,
+            "tc-bg-1",
+            1,
+            "启动任务1",
+            "mcp_slow_job",
+            "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n1\n</parameter>\n</function>\n</tool_call>",
+        )));
+        // Chunk 1: submit bg-2 via mcp_slow_job.
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            1,
+            "tc-bg-2",
+            2,
+            "启动任务2",
+            "mcp_slow_job",
+            "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n2\n</parameter>\n</function>\n</tool_call>",
+        )));
+        // Chunk 2: submit 3rd task -> blocked by concurrency cap = 2!
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            2,
+            "tc-bg-3",
+            3,
+            "启动任务3",
+            "mcp_slow_job",
+            "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n3\n</parameter>\n</function>\n</tool_call>",
+        )));
+        // Chunk 3: voice cancel_background_task without task_id -> cancels most recent (bg-2)!
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            3,
+            "tc-cancel-voice",
+            4,
+            "取消刚才那个后台任务",
+            "cancel_background_task",
+            "<tool_call>\n<function=cancel_background_task>\n</function>\n</tool_call>",
+        )));
+
+        let tool_runtime = P1aToolRuntimeHandle {
+            registry: Arc::new(registry),
+            background_hub: Arc::clone(&bg_hub),
+            mcp_server_count: 1,
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+        )
+        .await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "NNNNNNNNNNNNNNNNNNNNNN==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+
+        // Submit bg-1 and bg-2.
+        for expected_tid in ["bg-1", "bg-2"] {
+            ws.send_binary(&pcm).await;
+            let mut saw_tid = false;
+            for _ in 0..8 {
+                match ws.recv_raw().await {
+                    Some(WsMessage::Text(txt)) => {
+                        if let Ok(P1aServerMessage::BackgroundTaskEvent {
+                            task_id,
+                            status: AsyncTaskStatus::Running,
+                            ..
+                        }) = serde_json::from_str::<P1aServerMessage>(&txt)
+                            && task_id == expected_tid
+                        {
+                            saw_tid = true;
+                        }
+                    }
+                    Some(WsMessage::Binary(_)) if saw_tid => break,
+                    _ => {}
+                }
+            }
+            assert!(saw_tid, "expected {expected_tid} Running");
+        }
+        assert_eq!(bg_hub.running_count(), 2);
+
+        // Verify /api/health reports mcp_server_count=1 and background_tasks_running=2!
+        {
+            let mut http = TokioTcpStream::connect(server.addr).await.unwrap();
+            http.write_all(
+                b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut raw = String::new();
+            http.read_to_string(&mut raw).await.unwrap();
+            let (_, health_body) = raw.split_once("\r\n\r\n").expect("HTTP response body");
+            let health: P1aHealthResponse = serde_json::from_str(health_body).unwrap();
+            assert_eq!(health.mcp_server_count, 1);
+            assert_eq!(health.background_tasks_running, 2);
+        }
+
+        // 3rd background submission hits concurrency cap = 2 without starting a 3rd task.
+        ws.send_binary(&pcm).await;
+        let mut saw_cap_error = false;
+        for _ in 0..8 {
+            match ws.recv_raw().await {
+                Some(WsMessage::Text(txt)) => {
+                    if let Ok(P1aServerMessage::ToolCallEvent {
+                        status: AsyncTaskStatus::Failed,
+                        error: Some(err),
+                        ..
+                    }) = serde_json::from_str::<P1aServerMessage>(&txt)
+                        && err.contains("2 个后台任务")
+                    {
+                        saw_cap_error = true;
+                    }
+                }
+                Some(WsMessage::Binary(_)) if saw_cap_error => break,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_cap_error,
+            "3rd background task must be rejected by cap=2"
+        );
+        assert_eq!(bg_hub.running_count(), 2);
+
+        // 1. Voice cancel_background_task (no task_id -> cancels most recent bg-2).
+        ws.send_binary(&pcm).await;
+        let mut saw_voice_cancel = false;
+        for _ in 0..8 {
+            match ws.recv_raw().await {
+                Some(WsMessage::Text(txt)) => {
+                    if let Ok(P1aServerMessage::BackgroundTaskEvent {
+                        task_id,
+                        status: AsyncTaskStatus::Cancelled,
+                        ..
+                    }) = serde_json::from_str::<P1aServerMessage>(&txt)
+                        && task_id == "bg-2"
+                    {
+                        saw_voice_cancel = true;
+                    }
+                }
+                Some(WsMessage::Binary(_)) if saw_voice_cancel => break,
+                _ => {}
+            }
+        }
+        assert!(saw_voice_cancel, "voice cancel must abort bg-2");
+        assert_eq!(bg_hub.running_count(), 1);
+
+        // 2. UI CancelTask control cancels remaining bg-1 through the exact same hub entry point.
+        ws.send_control(&P1aClientControl::CancelTask {
+            task_id: "bg-1".into(),
+        })
+        .await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::BackgroundTaskEvent {
+                task_id, status, ..
+            } => {
+                assert_eq!(task_id, "bg-1");
+                assert_eq!(status, AsyncTaskStatus::Cancelled);
+            }
+            other => panic!("expected UI cancel BackgroundTaskEvent for bg-1, got {other:?}"),
+        }
+        assert_eq!(bg_hub.running_count(), 0);
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn async_loopback_mutating_background_mcp_tool_requires_side_effect_gate_approval() {
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let mut registry = ToolRegistry::with_builtins();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_clone = Arc::clone(&ran);
+        registry.register(Arc::new(crate::tool_runtime::AsyncToolExecutor::new(
+            crate::tool_runtime::ToolSpec {
+                name: "mcp_deploy_staging".into(),
+                description: "Mutating background MCP tool".into(),
+                parameters_schema: json!({"type": "object", "properties": {"env": {"type": "string"}}}),
+                side_effect: ToolSideEffect::Mutating,
+                mode: ToolExecMode::Background,
+            },
+            move |args| {
+                let ran_inner = Arc::clone(&ran_clone);
+                async move {
+                    ran_inner.fetch_add(1, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(format!("部署完成：{}", args.get("env").cloned().unwrap_or_default()))
+                }
+            },
+        )));
+
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            0,
+            "tc-mut-bg",
+            1,
+            "帮我部署到预发环境",
+            "mcp_deploy_staging",
+            "<tool_call>\n<function=mcp_deploy_staging>\n<parameter=env>\nstaging\n</parameter>\n</function>\n</tool_call>",
+        )));
+
+        let bg_hub = Arc::new(BackgroundTaskHub::default());
+        let tool_runtime = P1aToolRuntimeHandle {
+            registry: Arc::new(registry),
+            background_hub: Arc::clone(&bg_hub),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+        )
+        .await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "OOOOOOOOOOOOOOOOOOOOOO==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        match ws.recv_server_msg().await {
+            P1aServerMessage::ToolCallEvent {
+                call_id,
+                mode,
+                side_effect,
+                status,
+                awaiting_confirmation,
+                ..
+            } => {
+                assert_eq!(call_id, "tc-mut-bg");
+                assert_eq!(mode, ToolExecMode::Background);
+                assert_eq!(side_effect, ToolSideEffect::Mutating);
+                assert_eq!(status, AsyncTaskStatus::AwaitingConfirmation);
+                assert!(awaiting_confirmation);
+            }
+            other => panic!("expected AwaitingConfirmation, got {other:?}"),
+        }
+        assert_eq!(ran.load(Ordering::Acquire), 0);
+        assert_eq!(bg_hub.running_count(), 0);
+
+        // Approve once -> submits to BackgroundTaskHub and completes with queued announcement.
+        ws.send_control(&P1aClientControl::ConfirmTool {
+            call_id: "tc-mut-bg".into(),
+            approved: true,
+        })
+        .await;
+
+        let mut saw_bg_completed = false;
+        for _ in 0..10 {
+            if let Some(WsMessage::Text(txt)) = ws.recv_raw().await
+                && let Ok(P1aServerMessage::BackgroundTaskEvent {
+                    task_id,
+                    tool_name: Some(name),
+                    status: AsyncTaskStatus::Completed,
+                    summary: Some(sum),
+                    queued_for_announcement: true,
+                    ..
+                }) = serde_json::from_str::<P1aServerMessage>(&txt)
+            {
+                assert_eq!(task_id, "bg-1");
+                assert_eq!(name, "mcp_deploy_staging");
+                assert_eq!(sum, "部署完成：staging");
+                saw_bg_completed = true;
+                break;
+            }
+        }
+        assert!(saw_bg_completed);
+        assert_eq!(ran.load(Ordering::Acquire), 1);
 
         ws.send_close().await;
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));

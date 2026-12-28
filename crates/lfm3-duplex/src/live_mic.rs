@@ -911,6 +911,12 @@ impl LiveTextHistory {
         &self.entries
     }
 
+    /// Returns up to the latest `limit` structured history entries in chronological order.
+    pub fn recent_entries(&self, limit: usize) -> Vec<LiveHistoryEntry> {
+        let skip = self.entries.len().saturating_sub(limit);
+        self.entries.iter().skip(skip).cloned().collect()
+    }
+
     /// Backward-compatible projection of QA / completed tool turns as `(user, assistant)` pairs.
     pub fn turns(&self) -> Vec<(String, String)> {
         self.entries
@@ -1085,6 +1091,32 @@ impl LiveTextHistory {
             spoken_text: spk.to_string(),
         });
         true
+    }
+
+    /// Attaches the spoken assistant announcement text to the most recent matching
+    /// `BackgroundAnnouncement` entry once proactive speaking finishes.
+    pub fn update_background_announcement_spoken_text(
+        &mut self,
+        task_id: &str,
+        spoken_text: &str,
+    ) -> bool {
+        let trimmed = spoken_text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        for entry in self.entries.iter_mut().rev() {
+            if let LiveHistoryEntry::BackgroundAnnouncement {
+                task_id: id,
+                spoken_text: slot,
+                ..
+            } = entry
+                && id == task_id
+            {
+                *slot = trimmed.to_string();
+                return true;
+            }
+        }
+        false
     }
 
     /// Verifies G1 prompt integrity across all stored entries: every `<tool_call>` has a

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    background_tasks::{PendingAnnouncement, PendingAnnouncementQueue},
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::Result,
     eval_io::round3,
@@ -189,6 +190,8 @@ pub struct LiveP1aStepHooks {
     current_turn_id: u64,
     current_turn_asst_text: String,
     active_tool_speak_call_id: Option<String>,
+    active_announcement_task_id: Option<String>,
+    pending_announcements: PendingAnnouncementQueue,
     live_text_history: LiveTextHistory,
     completed_turns: usize,
     turn_audio_samples_emitted: usize,
@@ -213,6 +216,8 @@ impl LiveP1aStepHooks {
             current_turn_id: 0,
             current_turn_asst_text: String::new(),
             active_tool_speak_call_id: None,
+            active_announcement_task_id: None,
+            pending_announcements: PendingAnnouncementQueue::new(),
             live_text_history: LiveTextHistory::default(),
             completed_turns: 0,
             turn_audio_samples_emitted: 0,
@@ -249,6 +254,18 @@ impl LiveP1aStepHooks {
 
     pub fn text_history(&self) -> &LiveTextHistory {
         &self.live_text_history
+    }
+
+    pub fn set_pending_announcements(&mut self, queue: PendingAnnouncementQueue) {
+        self.pending_announcements = queue;
+    }
+
+    pub fn pending_announcements(&self) -> &PendingAnnouncementQueue {
+        &self.pending_announcements
+    }
+
+    pub fn pop_pending_announcement(&mut self) -> Option<PendingAnnouncement> {
+        self.pending_announcements.pop_front()
     }
 
     pub fn current_turn_id(&self) -> u64 {
@@ -298,6 +315,8 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.current_turn_id = 0;
         self.current_turn_asst_text.clear();
         self.active_tool_speak_call_id = None;
+        self.active_announcement_task_id = None;
+        self.pending_announcements.clear();
         self.live_text_history.clear();
         self.completed_turns = 0;
         self.turn_audio_samples_emitted = 0;
@@ -410,6 +429,15 @@ impl P1aStepHooks for LiveP1aStepHooks {
             };
         }
 
+        if let Some(task_id) = self.active_announcement_task_id.take() {
+            let spoken = std::mem::take(&mut self.current_turn_asst_text);
+            self.live_text_history
+                .update_background_announcement_spoken_text(&task_id, &spoken);
+            return TurnEndKvAction::CompactNow {
+                reprime_audio_encoder: true,
+            };
+        }
+
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
             self.pending_post_turn = Some(PendingPostTurnAsr {
                 turn_id,
@@ -446,8 +474,32 @@ impl P1aStepHooks for LiveP1aStepHooks {
         }
     }
 
+    fn try_pop_pending_announcement(
+        &mut self,
+        _continuous_idle_ms: u64,
+    ) -> Option<PendingAnnouncement> {
+        self.pending_announcements.pop_front()
+    }
+
+    fn on_background_announcement_speak_onset(&mut self, announcement: &PendingAnnouncement) {
+        self.live_text_history.push_background_announcement(
+            &announcement.task_id,
+            announcement.tool_name.as_deref(),
+            &announcement.summary,
+            "",
+        );
+        self.active_announcement_task_id = Some(announcement.task_id.clone());
+        self.active_tool_speak_call_id = None;
+        self.idle_tracker.reset_turn();
+        self.current_turn_asst_text.clear();
+        self.turn_audio_samples_emitted = 0;
+        self.echo_guard.reset_barge_streak();
+        self.pending_user_pcm.clear();
+    }
+
     fn on_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
         self.active_tool_speak_call_id = None;
+        self.active_announcement_task_id = None;
         self.current_turn_asst_text.clear();
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
             self.pending_post_turn = Some(PendingPostTurnAsr {
@@ -589,6 +641,108 @@ where
 
     pub fn text_history(&self) -> &LiveTextHistory {
         self.stepper.hooks().text_history()
+    }
+
+    pub fn recent_text_history(&self, max_turns: usize) -> Vec<LiveHistoryEntry> {
+        self.stepper
+            .hooks()
+            .text_history()
+            .recent_entries(max_turns)
+    }
+
+    pub fn attach_pending_announcements(&mut self, queue: PendingAnnouncementQueue) {
+        self.stepper.hooks_mut().set_pending_announcements(queue);
+    }
+
+    pub fn enqueue_pending_announcement(&mut self, announcement: PendingAnnouncement) {
+        self.stepper
+            .hooks()
+            .pending_announcements()
+            .enqueue(announcement);
+    }
+
+    /// Attempts to dequeue and proactively speak the oldest `PendingAnnouncement` when the
+    /// session is in `Listening` mode, `!is_speech`, `bc_pending_chunks_left == 0`, and
+    /// continuous idle silence (chunk-accumulated or wall-clock `external_idle_ms`) is `>= 1000 ms`.
+    pub fn try_speak_pending_announcement(
+        &mut self,
+        external_idle_ms: u64,
+    ) -> Result<Option<LiveP1aChunkOutput>> {
+        if !self
+            .stepper
+            .can_speak_proactive_announcement(external_idle_ms)
+        {
+            return Ok(None);
+        }
+        let Some(announcement) = self.stepper.hooks_mut().pop_pending_announcement() else {
+            return Ok(None);
+        };
+        let c_idx = self.chunk_index;
+        self.chunk_index += 1;
+        let step = self
+            .stepper
+            .speak_background_announcement_step(c_idx, announcement)?;
+
+        let event: Option<String> = step
+            .events
+            .last()
+            .and_then(|e| e.get("event"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let live_state = if step.mode_after == P1aCoreMode::Speaking
+            || matches!(
+                event.as_deref(),
+                Some("BACKGROUND_ANNOUNCEMENT_ONSET" | "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+            ) {
+            P1aLiveState::Speaking
+        } else {
+            P1aLiveState::Listening
+        };
+        let health_state = match step.mode_after {
+            P1aCoreMode::Listening => P1aLiveState::Listening,
+            P1aCoreMode::Speaking => P1aLiveState::Speaking,
+        };
+        self.runtime_stats.record_chunk_outcome(
+            health_state,
+            event.as_deref(),
+            false,
+            step.kv_compacted,
+        );
+
+        let turn_id = self.stepper.hooks().current_turn_id();
+        let clause_index = self.stepper.front().clause_index();
+        let turn_audio_ms = self.stepper.hooks().turn_audio_ms();
+        let ttfa_mixed_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_mixed_start_ms);
+        let ttfa_first_audio_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_first_audio_ms);
+
+        Ok(Some(LiveP1aChunkOutput {
+            chunk_index: step.chunk_index,
+            turn_id,
+            state: live_state,
+            event,
+            flush_playback: false,
+            text_delta: step.spoken_text,
+            audio_pcm_24k: step.audio_pcm_24k,
+            p_spk: 0.0,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: step.rms_db,
+            snr_db: step.snr_db,
+            is_speech: false,
+            latency_ms: step.latency_ms,
+            gate_ms: 0.0,
+            ttfa_mixed_ms,
+            ttfa_first_audio_ms,
+            audio_temperature: self.stepper.audio_temperature(),
+            clause_index,
+            turn_audio_ms,
+            echo_corr: 0.0,
+            echo_resid_rms_db: step.echo_resid_rms_db,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            kv_compacted: step.kv_compacted,
+            tool_trigger: None,
+        }))
     }
 
     pub fn stepper(&self) -> &P1aCoreStepper<M, G, LiveP1aStepHooks> {
@@ -871,7 +1025,12 @@ where
             || !step.was_listening
             || matches!(
                 event.as_deref(),
-                Some("SPEAK_ONSET" | "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+                Some(
+                    "SPEAK_ONSET"
+                        | "BACKGROUND_ANNOUNCEMENT_ONSET"
+                        | "UTTERANCE_EOS"
+                        | "UTTERANCE_MAXLEN_STOP"
+                )
             )
         {
             P1aLiveState::Speaking
@@ -1544,5 +1703,205 @@ mod tests {
             1
         );
         assert!(session.text_history().validate_g1_integrity());
+    }
+
+    #[test]
+    fn live_stepper_proactive_announcement_waits_for_1s_silence_fires_during_pause_kv_writes_and_allows_barge_in()
+     {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            barge_min_snr_db: 2.0,
+            tau_barge: 0.60,
+            barge_replay_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let mut signals = vec![ScriptedChunkSignal::default(); 30];
+        // Chunk 4: Turn 1 SPEAK_ONSET -> EOS (so completed_turns becomes 1 -> PauseKvWrites eligible).
+        signals[4] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.92,
+            p_barge: 0.0,
+        };
+        // Chunk 14 (chunk right after announcement starts at chunk 13): user barges in!
+        signals[14] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.96,
+        };
+
+        let turn1 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("好的，没问题。", 2, true)]);
+        let far = far_end_24k_wave();
+        let announcement_utt = ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("刚才你让我查的资料有结果了，", 2, false)
+                .with_pcm_24k(far.clone()),
+            ScriptedSpeakStep::chunk("第二段详情会被打断。", 2, true).with_pcm_24k(far),
+        ]);
+
+        let mut front = InMemoryP1aFrontModel::new(signals, [turn1, announcement_utt]);
+        front.set_asr_transcripts(["先聊一下"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            2026,
+            0.4,
+        )
+        .unwrap();
+        // Enter PauseKvWrites after just 3 pure-idle chunks (480 ms < 1000 ms), so PauseKvWrites
+        // is ALREADY active before the 1.0 s proactive announcement threshold is reached!
+        session
+            .stepper_mut()
+            .hooks_mut()
+            .set_idle_lead_threshold_chunks(3);
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+
+        // Complete Turn 1 so completed_turns = 1.
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let eos = session.step_chunk(&sil).unwrap();
+        assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
+        let _ = session.run_post_turn_asr().unwrap();
+
+        // Enqueue PendingAnnouncement while user speaks -> MUST NOT interrupt user speech!
+        session.enqueue_pending_announcement(PendingAnnouncement {
+            task_id: "bg-1".into(),
+            tool_name: Some("delegate_background".into()),
+            summary: "Rust 异步运行时对比完成".into(),
+            status: crate::p1a_protocol::AsyncTaskStatus::Completed,
+            elapsed_ms: 1_200,
+        });
+        let while_talking = session.step_chunk(&spk).unwrap();
+        assert_eq!(while_talking.state, P1aLiveState::Listening);
+        assert!(while_talking.audio_pcm_24k.is_none());
+        assert_eq!(
+            session.stepper().hooks().pending_announcements().len(),
+            1,
+            "announcement must remain queued while user is speaking"
+        );
+
+        // Chunks 6..=12 (chunk 6 is 1-chunk acoustic speech_run hangover, chunks 7..=12 are
+        // 6 silent chunks = 960 ms < 1000 ms): must stay silent AND enter PauseKvWrites.
+        for c in 6..13usize {
+            let out = session
+                .step_chunk(&make_webrtc_ns_floor_chunk(-74.0, c))
+                .unwrap();
+            assert_eq!(
+                out.state,
+                P1aLiveState::Listening,
+                "must not announce before 1.0s silence (chunk {c})"
+            );
+            assert!(out.audio_pcm_24k.is_none());
+        }
+        assert!(
+            session.stepper().hooks().idle_tracker().is_kv_paused(),
+            "PauseKvWrites must be active before 1.0s announcement fires"
+        );
+        assert_eq!(session.stepper().hooks().pending_announcements().len(), 1);
+
+        // Chunk 13 (7th silent chunk = 1120 ms >= 1000 ms): fires EVEN DURING PauseKvWrites!
+        let ann_out = session
+            .step_chunk(&make_webrtc_ns_floor_chunk(-74.0, 13))
+            .unwrap();
+        assert_eq!(ann_out.state, P1aLiveState::Speaking);
+        assert_eq!(
+            ann_out.event.as_deref(),
+            Some("BACKGROUND_ANNOUNCEMENT_ONSET")
+        );
+        assert!(ann_out.text_delta.contains("有结果了"));
+        assert!(ann_out.audio_pcm_24k.is_some());
+        assert!(session.stepper().hooks().pending_announcements().is_empty());
+        assert!(session.text_history().entries().iter().any(|e| matches!(
+            e,
+            LiveHistoryEntry::BackgroundAnnouncement { task_id, .. } if task_id == "bg-1"
+        )));
+
+        // Chunk 13: user barges in mid-announcement -> BargeInGateV2 + LiveEchoGuard yield immediately!
+        let near_human = voiced_16k_chunk(0.32, 515.0, 1180.0, 0.7);
+        let barge = session.step_chunk(&near_human).unwrap();
+        assert_eq!(barge.state, P1aLiveState::BargeIn);
+        assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+        assert!(barge.flush_playback);
+    }
+
+    #[test]
+    fn live_stepper_proactive_announcement_never_interrupts_active_speaking_or_backchannel() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let mut signals = vec![ScriptedChunkSignal::default(); 10];
+        signals[4] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.92,
+            p_barge: 0.0,
+        };
+        let utt_long = ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("正在回答别的话题，", 2, false),
+            ScriptedSpeakStep::chunk("还没说完。", 2, true),
+        ]);
+        let ann_utt = ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+            "后台任务结果到了。",
+            2,
+            true,
+        )]);
+        let front = InMemoryP1aFrontModel::new(signals, [utt_long, ann_utt]);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        // Chunk 4: enters Speaking mode on another topic.
+        let onset = session.step_chunk(&sil).unwrap();
+        assert_eq!(onset.state, P1aLiveState::Speaking);
+
+        // Enqueue announcement while assistant is mid-sentence -> MUST NOT interrupt!
+        session.enqueue_pending_announcement(PendingAnnouncement {
+            task_id: "bg-busy".into(),
+            tool_name: Some("delegate_background".into()),
+            summary: "报告完成".into(),
+            status: crate::p1a_protocol::AsyncTaskStatus::Completed,
+            elapsed_ms: 800,
+        });
+        assert!(
+            session
+                .try_speak_pending_announcement(5_000)
+                .unwrap()
+                .is_none(),
+            "must never interrupt assistant while Speaking"
+        );
+        assert_eq!(session.stepper().hooks().pending_announcements().len(), 1);
+
+        // Finish current utterance -> back to Listening; external 1.0s idle now speaks cleanly.
+        let eos = session.step_chunk(&sil).unwrap();
+        assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
+        let _ = session.run_post_turn_asr().unwrap();
+
+        let spoken = session
+            .try_speak_pending_announcement(1_000)
+            .unwrap()
+            .expect("should speak once back in silent Listening >= 1.0s");
+        assert_eq!(spoken.text_delta, "后台任务结果到了。");
+        assert!(spoken.audio_pcm_24k.is_some());
+        assert!(session.stepper().hooks().pending_announcements().is_empty());
     }
 }

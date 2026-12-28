@@ -10,9 +10,10 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use lfm3_duplex::{
-    AUDIO_OUT_SAMPLE_RATE, CODEBOOKS_PER_FRAME, DuplexContract, FrontModelPolicy, FrontModelSpec,
-    LiveMicConditionerConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig, load_episodes_jsonl,
-    serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
+    AUDIO_OUT_SAMPLE_RATE, BackendDelegationConfig, CODEBOOKS_PER_FRAME, DEFAULT_BACKEND_BASE_URL,
+    DEFAULT_BACKEND_MODEL, DEFAULT_BACKEND_TIMEOUT_SECS, DuplexContract, FrontModelPolicy,
+    FrontModelSpec, LiveMicConditionerConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
+    load_episodes_jsonl, serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
     validate_front_model_spec_with_policy,
 };
 
@@ -130,6 +131,21 @@ struct ServeP1aArgs {
     /// Disable native XML `<tool_call>` built-in tools on `serve-p1a`.
     #[arg(long)]
     no_tools: bool,
+    /// Optional MCP `mcpServers` JSON configuration file path (`stdio` + Streamable HTTP).
+    #[arg(long)]
+    mcp_config: Option<PathBuf>,
+    /// OpenAI-compatible `Capability provider` base URL for `delegate_background`.
+    #[arg(long, default_value = DEFAULT_BACKEND_BASE_URL)]
+    backend_base_url: String,
+    /// Backend model identifier sent to the `Capability provider`.
+    #[arg(long, default_value = DEFAULT_BACKEND_MODEL)]
+    backend_model: String,
+    /// Optional Bearer API key for the `Capability provider` (falls back to env vars).
+    #[arg(long)]
+    backend_api_key: Option<String>,
+    /// Per-background-task timeout in seconds for `delegate_background` and background MCP tools.
+    #[arg(long, default_value_t = DEFAULT_BACKEND_TIMEOUT_SECS)]
+    backend_timeout_secs: u64,
     /// Optional JSONL file path to append structured timestamped lifecycle events.
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -422,6 +438,14 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
             ..LiveMicConditionerConfig::default()
         },
         tools_enabled: !args.no_tools,
+        mcp_config: args.mcp_config,
+        backend_delegation: BackendDelegationConfig {
+            base_url: args.backend_base_url,
+            model: args.backend_model,
+            api_key: args.backend_api_key,
+            timeout: std::time::Duration::from_secs(args.backend_timeout_secs.max(1)),
+            ..BackendDelegationConfig::default()
+        },
         log_file: args.log_file,
     })?;
     Ok(())
@@ -485,6 +509,13 @@ mod tests {
         assert_eq!(serve_args.port, 8765);
         assert!(!serve_args.no_live_mic_conditioner);
         assert!(!serve_args.no_tools);
+        assert!(serve_args.mcp_config.is_none());
+        assert_eq!(serve_args.backend_base_url, DEFAULT_BACKEND_BASE_URL);
+        assert_eq!(serve_args.backend_model, DEFAULT_BACKEND_MODEL);
+        assert_eq!(
+            serve_args.backend_timeout_secs,
+            DEFAULT_BACKEND_TIMEOUT_SECS
+        );
         assert_eq!(
             serve_args.model,
             PathBuf::from("artifacts/lfm3_duplex/stage3_rust_metal_v14c/v14c_merged_model")
@@ -551,6 +582,14 @@ mod tests {
             "9000",
             "--no-live-mic-conditioner",
             "--no-tools",
+            "--mcp-config",
+            "mcp.json",
+            "--backend-base-url",
+            "http://127.0.0.1:4321/v1",
+            "--backend-model",
+            "custom/model",
+            "--backend-timeout-secs",
+            "45",
         ];
         serve_argv.extend_from_slice(&shared_flags);
         let Command::ServeP1a(serve_args) = Cli::try_parse_from(serve_argv).unwrap().command else {
@@ -572,6 +611,10 @@ mod tests {
         assert_eq!(eval_args.run_spec.max_loop_passes, 4);
         assert!(serve_args.no_live_mic_conditioner);
         assert!(serve_args.no_tools);
+        assert_eq!(serve_args.mcp_config, Some(PathBuf::from("mcp.json")));
+        assert_eq!(serve_args.backend_base_url, "http://127.0.0.1:4321/v1");
+        assert_eq!(serve_args.backend_model, "custom/model");
+        assert_eq!(serve_args.backend_timeout_secs, 45);
         eval_args.run_spec.validate().unwrap();
     }
 }
