@@ -23,11 +23,12 @@
 5. **Q5 — 异步滚动维护有界 `Session summary`**：
    - 被 **`Progressive compaction`** 挤出近期文本对话窗的旧轮次，由后台模型异步滚动压缩进单条有界文本记忆块 **`Session summary`**，按顺序注入于近窗之前；当未配置后台模型或后台请求失败时平滑省略，不阻塞前台 160 ms 全双工节拍。
 
-6. **Q6 — 两段式 `Tool router`（避免完整工具定义塞入前台 `KV cache`）**：
-   - 前台 `2B` **`Front model`** 不再承载完整内置与 MCP 工具目录 Schema，仅保留轻量工具意图信号（或触发后置仲裁条件），由独立轻量决策模型 **`Tool router`** 按概率从完整内置与 MCP 工具目录中选出零个或多个具体工具：
+6. **Q6 — 两段式 / 后置仲裁 `Tool router`（避免完整工具定义塞入前台 `KV cache`）**：
+   - 前台 `2B` **`Front model`** 不再承载完整内置与 MCP 工具目录 Schema，仅保留精简核心声明或单触发信号，由独立轻量决策模型 **`Tool router`** 按概率从完整内置与 MCP 工具目录中选出零个或多个具体工具：
      - 默认调用本机 Magpie `POST http://127.0.0.1:3425/v1/systemone`（`choice` 模式）驱动 `devnas/spark-nv35/nemotron-3.5-decision-8b`；
      - 支持通过显式配置切换至 `devnas/spark-thx02/THX-02` 或完全关闭；
-     - 全程 `fail-open`（路由器不可达或超时时绝不阻断主对话）；当 `8766` 单触发召回闸门生效时平滑退回后置仲裁。
+     - 全程 `fail-open`（路由器不可达或超时时绝不阻断主对话）；当 `8766` 单触发召回闸门未达标时自动切换默认模式为 `post-arbitrate` 后置仲裁。
+   - **Wave 3 `8766` 10 场景实测召回闸门结论**：在 `v19_merged_model`（2B）上实测 `two-stage`（单虚拟 `request_tool` 触发器）工具召回率为 `3/6`（低于 `5/6` 门槛）；按 Q7=A 决议默认模式已自动切换为 `post-arbitrate`（精简核心 schema + 多轮尾置 `<tools>` + System One `nemotron-3.5-decision-8b` 全目录仲裁），实测 `10/10` 全过、置信度 `0.9951–0.9970`、仲裁耗时 `106.9–193.3 ms`，同时保留 `--tool-routing-mode two-stage` 供显式开启。
 
 7. **Q7 — `Attention` 预计算 GPU RoPE 表上限由 `2048` 提升至 `4096`**：
    - 将 `crates/lfm3-omni/src/text.rs` 中 `Attention::load` 的预计算表长度从 `max_position_embeddings.clamp(1, 2048)` 调整为 `max_position_embeddings.clamp(1, 4096)`，使 `0..4096` 范围内完全命中 GPU 驻留表、消除超过 `2048` 后每步按需分配与上传 `rope_tables` 的额外开销，同时保证与按需计算的 `0..4096` 数值完全等价，并继续遵守 `METAL_MAX_PREFILL_TOKENS = 24` 分块 prefill 约束。
@@ -72,5 +73,5 @@
 
 - `GLOSSARY.md` 核对并补充 **`Conversation checkpoint`** 的 `_Avoid_` 约束，修订 **`Progressive compaction`** 移除旧「保留数分钟原始音频切片」表述，并在「全双工实时交互」下新增 **`Session summary`** 与 **`Tool router`**。
 - [docs/lfm3-duplex.md](../lfm3-duplex.md) 同步更新 `crates/lfm3-omni/` 边界条款以指向本 ADR。
-- 实施拆分为四个渐进波次：Wave 1 落地领域文档与 `DecodeCache` / `TextCache` 深拷贝快照接缝及 `RoPE 4096`（附 CPU + Metal 跨页多轮恢复与 `>= 2048` RoPE 数值等价单测）；Wave 2–4 在 `crates/lfm3-duplex` 接入两级快照、轮末压缩与 `Session summary`、可抢占空闲 `post_turn_asr` 与两段式 `Tool router`。
+- 实施拆分为四个渐进波次：Wave 1 落地领域文档与 `DecodeCache` / `TextCache` 深拷贝快照接缝及 `RoPE 4096`（附 CPU + Metal 跨页多轮恢复与 `>= 2048` RoPE 数值等价单测）；Wave 2–3 在 `crates/lfm3-duplex` 接入两级快照、轮末压缩与 `Session summary`、可抢占空闲 `post_turn_asr` 与 `Tool router`（经 `8766` 10 场景实测 `two-stage` 召回 `3/6 < 5/6`，默认已切为 `post-arbitrate` 且 `10/10` 通过，保留 `--tool-routing-mode two-stage`）；Wave 4 完成 ADR-0022 回填、线性快进合回 `main`、全量门禁与 10 轮连续压测 / `E01–E10` 零回归验收。
 - `TextCache::snapshot` / `restore_from` 显式限定为 `CacheStorage::Linear`，对 `Looped` / `UMolt` 及 `model_id` 不匹配返回明确错误，不侵入离线、半双工、`LoopLFM3` 或 `U-LFM3-Omni` 既有路径。

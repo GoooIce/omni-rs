@@ -22,7 +22,7 @@ Single source of truth for full-duplex Chinese voice interaction (`lfm3-duplex-v
   - [ADR-0019](adr/0019-duplex-studio-calling-agent-prelabeling.md): Calling-agent prelabeling workflow.
   - [ADR-0020](adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md): `P1aContinuous` zero-control-token listening stream, post-projector `BargeInGateV2`, `V14c` merged base, and live `serve-p1a` runtime.
   - [ADR-0021](adr/0021-lfm3-duplex-tokio-mcp-and-dual-mode-tools.md): `tokio` async `serve-p1a` runtime, MCP (`stdio` + Streamable HTTP) tool integration, dual-mode (`Foreground tool call` / `Backend delegation`) lifecycle isolation, and `Side-effect gate`.
-  - [ADR-0022](adr/0022-lfm3-duplex-checkpoints-compaction-asr-and-tool-router.md): two-level `Conversation checkpoint` deep-copy seam (`DecodeCache::deep_clone` / `TextCacheSnapshot`), `RoPE 4096` precomputation, turn-boundary `Progressive compaction` with bounded `Session summary`, preemptible idle `post_turn_asr`, and two-stage `Tool router`.
+  - [ADR-0022](adr/0022-lfm3-duplex-checkpoints-compaction-asr-and-tool-router.md): two-level `Conversation checkpoint` deep-copy seam (`DecodeCache::deep_clone` / `TextCacheSnapshot`), `RoPE 4096` precomputation, turn-boundary `Progressive compaction` with bounded `Session summary`, preemptible idle `post_turn_asr`, and `Tool router` (`post-arbitrate` default per `8766` recall gate; `--tool-routing-mode two-stage` opt-in).
 
 ## Hidden Engineering Constraints
 
