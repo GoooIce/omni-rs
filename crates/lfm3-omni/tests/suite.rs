@@ -4,6 +4,7 @@ mod audio_encoder_reference;
 mod audio_reference;
 mod causal_audio_session;
 mod chat_reference;
+mod checkpoint_reference;
 mod cli_reference;
 mod codec_encoder_checkpoint;
 mod codec_reference;

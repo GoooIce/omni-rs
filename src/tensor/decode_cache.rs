@@ -30,6 +30,25 @@ impl DecodeCache {
     pub fn clear(&mut self) {
         *self = Self::new(self.paged);
     }
+    /// Deep-copy this cache into an independent instance with no shared mutable
+    /// backing storage (`Conversation checkpoint`, ADR-0022).
+    ///
+    /// On paged Metal/WGPU stores, active pages are copied into a freshly
+    /// allocated atlas and `reader` is cleared to `None` so subsequent
+    /// `omni_kernel::paged::write` calls never alias or corrupt the snapshot.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            dense: self.dense.copy_range(0, self.dense.len()),
+            paged: self.paged,
+            len: self.len,
+            #[cfg(any(feature = "wgpu", feature = "metal"))]
+            store: if self.len == 0 {
+                None
+            } else {
+                self.store.as_ref().map(|store| store.deep_clone(self.len))
+            },
+        }
+    }
     pub fn forward(
         &mut self,
         q: Tensor<4>,
@@ -82,6 +101,52 @@ struct Store {
 }
 #[cfg(any(feature = "wgpu", feature = "metal"))]
 impl Store {
+    fn deep_clone(&self, len: usize) -> Self {
+        const PAGE: usize = 16;
+        let Some(atlas) = &self.atlas else {
+            return Self::default();
+        };
+        let needed = len.div_ceil(PAGE);
+        if needed == 0 || self.pages == 0 {
+            return Self::default();
+        }
+        let [total_pages, two, page, kv, d] = atlas.dims();
+        assert_eq!(two, 2);
+        assert_eq!(page, PAGE);
+        assert!(
+            total_pages.is_multiple_of(self.pages),
+            "paged atlas rows must be a multiple of pages per batch"
+        );
+        let b = total_pages / self.pages;
+        let active_pages = needed.min(self.pages);
+        let mut next = Tensor::empty(
+            [b * active_pages, 2, PAGE, kv, d],
+            (&atlas.device(), atlas.dtype()),
+        );
+        for i in 0..b {
+            next = next.slice_assign(
+                [
+                    i * active_pages..(i + 1) * active_pages,
+                    0..2,
+                    0..PAGE,
+                    0..kv,
+                    0..d,
+                ],
+                atlas.clone().slice([
+                    i * self.pages..i * self.pages + active_pages,
+                    0..2,
+                    0..PAGE,
+                    0..kv,
+                    0..d,
+                ]),
+            );
+        }
+        Self {
+            atlas: Some(next),
+            reader: None,
+            pages: active_pages,
+        }
+    }
     fn forward(
         &mut self,
         q: Tensor<4>,
@@ -271,5 +336,174 @@ mod tests {
         let device = crate::tensor::tests::metal_device();
         run(&device, FloatDType::F32, 3e-5);
         run(&device, FloatDType::F16, 2e-3);
+    }
+
+    fn run_deep_clone_isolation(
+        device: &Device,
+        precision: FloatDType,
+        paged: bool,
+        tolerance: f32,
+    ) {
+        let cpu = Device::flex();
+        let make_qkv = |b: usize, n: usize, d: usize, seed: usize| {
+            let data = |h: usize, salt: usize| {
+                TensorData::new(
+                    (0..b * h * n * d)
+                        .map(|i| ((i * 17 + salt + seed * 193) as f32 * 0.053).sin() * 0.65)
+                        .collect::<Vec<_>>(),
+                    [b, h, n, d],
+                )
+            };
+            (data(4, 11), data(2, 23), data(2, 37))
+        };
+        let to_vec = |t: Tensor<4>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let assert_close = |actual: &[f32], expected: &[f32], tol: f32| {
+            assert_eq!(actual.len(), expected.len());
+            let error = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                actual.iter().all(|x| x.is_finite()) && error <= tol,
+                "max abs error {error} > {tol}"
+            );
+        };
+
+        // Empty cache deep_clone stays empty and reusable.
+        let empty = DecodeCache::new(paged);
+        let empty_clone = empty.deep_clone();
+        assert!(empty_clone.is_empty());
+
+        for (b, d) in [(1, 8), (2, 64)] {
+            // Prefix crosses the 16-token page boundary (20 tokens = 2 pages).
+            let (pq, pk, pv) = make_qkv(b, 20, d, 1);
+            // Suffix A (18 tokens + 1 decode token) forces page growth 2 -> 4 pages.
+            let (aq1, ak1, av1) = make_qkv(b, 18, d, 2);
+            let (aq2, ak2, av2) = make_qkv(b, 1, d, 3);
+            // Suffix B (22 tokens + 1 decode token) takes a different branch and grows 2 -> 4 pages.
+            let (bq1, bk1, bv1) = make_qkv(b, 22, d, 4);
+            let (bq2, bk2, bv2) = make_qkv(b, 1, d, 5);
+            // Overwrite payload that rewinds the live cache to offset 0 to try to clobber page 0..2.
+            let (oq, ok, ov) = make_qkv(b, 40, d, 99);
+
+            let opts = |offset: usize| AttentionOptions {
+                causal: true,
+                offset,
+                ..Default::default()
+            };
+
+            // Reference outputs on CPU dense cache.
+            let mut ref_a = DecodeCache::new(false);
+            let _ = ref_a.forward(
+                Tensor::from_data(pq.clone(), &cpu),
+                Tensor::from_data(pk.clone(), &cpu),
+                Tensor::from_data(pv.clone(), &cpu),
+                opts(0),
+            );
+            let exp_a1 = to_vec(ref_a.forward(
+                Tensor::from_data(aq1.clone(), &cpu),
+                Tensor::from_data(ak1.clone(), &cpu),
+                Tensor::from_data(av1.clone(), &cpu),
+                opts(20),
+            ));
+            let exp_a2 = to_vec(ref_a.forward(
+                Tensor::from_data(aq2.clone(), &cpu),
+                Tensor::from_data(ak2.clone(), &cpu),
+                Tensor::from_data(av2.clone(), &cpu),
+                opts(38),
+            ));
+
+            let mut ref_b = DecodeCache::new(false);
+            let _ = ref_b.forward(
+                Tensor::from_data(pq.clone(), &cpu),
+                Tensor::from_data(pk.clone(), &cpu),
+                Tensor::from_data(pv.clone(), &cpu),
+                opts(0),
+            );
+            let exp_b1 = to_vec(ref_b.forward(
+                Tensor::from_data(bq1.clone(), &cpu),
+                Tensor::from_data(bk1.clone(), &cpu),
+                Tensor::from_data(bv1.clone(), &cpu),
+                opts(20),
+            ));
+            let exp_b2 = to_vec(ref_b.forward(
+                Tensor::from_data(bq2.clone(), &cpu),
+                Tensor::from_data(bk2.clone(), &cpu),
+                Tensor::from_data(bv2.clone(), &cpu),
+                opts(42),
+            ));
+
+            let run_step = |cache: &mut DecodeCache,
+                            q: &TensorData,
+                            k: &TensorData,
+                            v: &TensorData,
+                            offset: usize| {
+                cache.forward(
+                    Tensor::<4>::from_data(q.clone(), device).cast(precision),
+                    Tensor::<4>::from_data(k.clone(), device).cast(precision),
+                    Tensor::<4>::from_data(v.clone(), device).cast(precision),
+                    opts(offset),
+                )
+            };
+
+            // Live cache prefills prefix, takes snapshot (without reading back!),
+            // then immediately grows, rewinds to 0, and overwrites all slots in place.
+            let mut live = DecodeCache::new(paged);
+            let _live_prefix = run_step(&mut live, &pq, &pk, &pv, 0);
+            let snap = live.deep_clone();
+            assert_eq!(snap.len(), 20);
+
+            let live_a1 = run_step(&mut live, &aq1, &ak1, &av1, 20);
+            let live_a2 = run_step(&mut live, &aq2, &ak2, &av2, 38);
+            // Rewind live cache to 0 and overwrite with unrelated values (tests zero aliasing).
+            let _live_overwrite = run_step(&mut live, &oq, &ok, &ov, 0);
+
+            // Restore #1 -> branch B (cross-page write + growth).
+            let mut r1 = snap.deep_clone();
+            assert_eq!(r1.len(), 20);
+            let r1_b1 = run_step(&mut r1, &bq1, &bk1, &bv1, 20);
+            let r1_b2 = run_step(&mut r1, &bq2, &bk2, &bv2, 42);
+
+            // Restore #2 -> branch A again (verifies snapshot stayed unpolluted across restores).
+            let mut r2 = snap.deep_clone();
+            assert_eq!(r2.len(), 20);
+            let r2_a1 = run_step(&mut r2, &aq1, &ak1, &av1, 20);
+            let r2_a2 = run_step(&mut r2, &aq2, &ak2, &av2, 38);
+
+            // Defer all GPU readbacks until after every write/overwrite/restore has been queued.
+            let live_a1_vec = to_vec(live_a1);
+            let live_a2_vec = to_vec(live_a2);
+            let r1_b1_vec = to_vec(r1_b1);
+            let r1_b2_vec = to_vec(r1_b2);
+            let r2_a1_vec = to_vec(r2_a1);
+            let r2_a2_vec = to_vec(r2_a2);
+
+            assert_close(&live_a1_vec, &exp_a1, tolerance);
+            assert_close(&live_a2_vec, &exp_a2, tolerance);
+            assert_close(&r1_b1_vec, &exp_b1, tolerance);
+            assert_close(&r1_b2_vec, &exp_b2, tolerance);
+            assert_close(&r2_a1_vec, &exp_a1, tolerance);
+            assert_close(&r2_a2_vec, &exp_a2, tolerance);
+            // Bitwise equality between live branch A and second-restore branch A.
+            assert_eq!(live_a1_vec, r2_a1_vec);
+            assert_eq!(live_a2_vec, r2_a2_vec);
+        }
+    }
+
+    #[test]
+    fn decode_cache_deep_clone_isolates_dense_and_cpu_paged() {
+        run_deep_clone_isolation(&Device::flex(), FloatDType::F32, false, 1e-6);
+        run_deep_clone_isolation(&Device::flex(), FloatDType::F32, true, 1e-6);
+    }
+
+    #[test]
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    fn decode_cache_deep_clone_isolates_metal_dense_and_paged() {
+        let device = crate::tensor::tests::metal_device();
+        run_deep_clone_isolation(&device, FloatDType::F32, false, 3e-5);
+        run_deep_clone_isolation(&device, FloatDType::F32, true, 3e-5);
+        run_deep_clone_isolation(&device, FloatDType::F16, false, 2e-3);
+        run_deep_clone_isolation(&device, FloatDType::F16, true, 2e-3);
     }
 }

@@ -116,6 +116,51 @@ pub(crate) enum LayerState {
     WindowedAttention(KvCache),
 }
 
+impl LayerState {
+    fn deep_clone(&self) -> Self {
+        match self {
+            Self::Conv(history) => Self::Conv(history.as_ref().map(|t| {
+                let [b, h, ctx] = t.dims();
+                if b == 0 || h == 0 || ctx == 0 {
+                    t.clone()
+                } else {
+                    Tensor::empty([b, h, ctx], (&t.device(), t.dtype()))
+                        .slice_assign([0..b, 0..h, 0..ctx], t.clone())
+                }
+            })),
+            Self::PagedAttention(history) => Self::PagedAttention(history.deep_clone()),
+            Self::WindowedAttention(history) => {
+                Self::WindowedAttention(history.copy_range(0, history.len()))
+            }
+        }
+    }
+}
+
+/// Self-contained deep-copied snapshot of a linear `TextCache`
+/// (`Conversation checkpoint`, ADR-0022).
+///
+/// Restoring from a snapshot performs another deep copy so the snapshot
+/// remains immutable and reusable across multiple restores without sharing
+/// mutable paged-KV buffers.
+pub struct TextCacheSnapshot {
+    model_id: u64,
+    length: usize,
+    decoder_skipped_tokens: usize,
+    layers: Vec<LayerState>,
+}
+
+impl TextCacheSnapshot {
+    pub fn len(&self) -> usize {
+        self.length
+    }
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+    pub fn decoder_skipped_tokens(&self) -> usize {
+        self.decoder_skipped_tokens
+    }
+}
+
 enum CacheStorage {
     Linear(Vec<LayerState>),
     Looped {
@@ -196,6 +241,46 @@ impl TextCache {
             }
         }
         self.length = 0;
+    }
+    /// Capture an immutable deep-copied `Conversation checkpoint` of a linear cache.
+    ///
+    /// Returns an error when called on non-`Linear` (`Looped` / `UMolt`) cache storage.
+    pub fn snapshot(&self) -> Result<TextCacheSnapshot> {
+        let CacheStorage::Linear(layers) = &self.storage else {
+            return Err(Error::Inference(
+                "TextCache::snapshot only supports Linear cache storage".into(),
+            ));
+        };
+        Ok(TextCacheSnapshot {
+            model_id: self.model_id,
+            length: self.length,
+            decoder_skipped_tokens: self.decoder_skipped_tokens(),
+            layers: layers.iter().map(LayerState::deep_clone).collect(),
+        })
+    }
+    /// Restore this linear cache from a previously captured `TextCacheSnapshot`.
+    ///
+    /// Deep-copies all layer states so `snapshot` can be restored repeatedly
+    /// without cross-talk or mutable paged-KV aliasing.
+    pub fn restore_from(&mut self, snapshot: &TextCacheSnapshot) -> Result<()> {
+        if self.model_id != snapshot.model_id {
+            return Err(Error::Inference(
+                "TextCache::restore_from snapshot belongs to a different model".into(),
+            ));
+        }
+        let CacheStorage::Linear(layers) = &mut self.storage else {
+            return Err(Error::Inference(
+                "TextCache::restore_from only supports Linear cache storage".into(),
+            ));
+        };
+        if layers.len() != snapshot.layers.len() {
+            return Err(Error::Inference(
+                "TextCache::restore_from layer count mismatch".into(),
+            ));
+        }
+        *layers = snapshot.layers.iter().map(LayerState::deep_clone).collect();
+        self.length = snapshot.length;
+        Ok(())
     }
 }
 
@@ -427,7 +512,7 @@ impl Attention {
             d,
         )?;
         let qkv_gate = concat_linear_outputs(&[&q, &k, &v, &gate]);
-        let table_len = c.max_position_embeddings.clamp(1, 2048);
+        let table_len = c.max_position_embeddings.clamp(1, 4096);
         let (cos4, sin4) = tensor::rope_tables(&frequencies, 0, table_len, FloatDType::F32, d);
         let rope_cos = cos4.reshape([table_len, c.head_dim]);
         let rope_sin = sin4.reshape([table_len, c.head_dim]);
@@ -3319,4 +3404,187 @@ pub fn mean_kl_logp_tensors(teacher_logp: &Tensor<2>, student_logp: &Tensor<2>) 
         .try_to_vec::<f32>()
         .map_err(|e| Error::Inference(format!("read gpu kl scalar: {e}")))?[0];
     Ok(f64::from(val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn synthetic_text_fixture() -> (Config, Weights) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text");
+        let config = Config::load(&dir).expect("load synthetic text config");
+        let weights = Weights::open_file(&dir.join("synthetic.bin")).expect("open synthetic.bin");
+        (config, weights)
+    }
+
+    #[test]
+    fn text_cache_snapshot_rejects_non_linear_storage() {
+        let (config, weights) = synthetic_text_fixture();
+        let model = TextModel::from_weights(
+            &weights,
+            config.text_config,
+            Precision::F32,
+            &Device::flex(),
+        )
+        .unwrap();
+        let linear_cache = model.new_cache();
+        let linear_snap = linear_cache.snapshot().unwrap();
+        assert!(linear_snap.is_empty());
+        assert_eq!(linear_snap.len(), 0);
+
+        let mut looped_cache = TextCache {
+            model_id: model.id,
+            length: 0,
+            storage: CacheStorage::Looped {
+                prelude: Vec::new(),
+                core_passes: Vec::new(),
+                coda: Vec::new(),
+            },
+        };
+        assert!(looped_cache.snapshot().is_err());
+        assert!(looped_cache.restore_from(&linear_snap).is_err());
+
+        let mut umolt_cache = TextCache {
+            model_id: model.id,
+            length: 0,
+            storage: CacheStorage::UMolt {
+                encoder: Vec::new(),
+                decoder_local: Vec::new(),
+                cross_kv: Vec::new(),
+                decoder_pos: 0,
+                decoder_skipped_tokens: 0,
+            },
+        };
+        assert!(umolt_cache.snapshot().is_err());
+        assert!(umolt_cache.restore_from(&linear_snap).is_err());
+    }
+
+    fn verify_rope_4096_equivalence(device: &Device, precision: FloatDType, logit_tol: f32) {
+        let (mut config, weights) = synthetic_text_fixture();
+        config.text_config.max_position_embeddings = 4096;
+        let model_precision = match precision {
+            FloatDType::F16 => Precision::F16,
+            _ => Precision::F32,
+        };
+        let model_4096 = TextModel::from_weights(
+            &weights,
+            config.text_config.clone(),
+            model_precision,
+            device,
+        )
+        .unwrap();
+
+        // Verify Attention precomputed tables reach 4096 and match on-the-fly rope_tables bit-for-bit.
+        let mut attn_checked = 0usize;
+        for layer in &model_4096.layers {
+            if let Operator::Attention(attn) = &layer.operator {
+                attn_checked += 1;
+                assert_eq!(attn.rope_cos.dims(), [4096, attn.head_dim]);
+                assert_eq!(attn.rope_sin.dims(), [4096, attn.head_dim]);
+                for (pos, n) in [
+                    (0, 16),
+                    (2040, 16),
+                    (2048, 24),
+                    (3072, 24),
+                    (4088, 8),
+                    (4096, 8),
+                ] {
+                    let (cos_a, sin_a) = attn.rope_slice(pos, n, device);
+                    let (cos_ref4, sin_ref4) =
+                        tensor::rope_tables(&attn.frequencies, pos, n, FloatDType::F32, device);
+                    let cos_a_v = cos_a.into_data().try_to_vec::<f32>().unwrap();
+                    let cos_r_v = cos_ref4
+                        .reshape([n, attn.head_dim])
+                        .into_data()
+                        .try_to_vec::<f32>()
+                        .unwrap();
+                    let sin_a_v = sin_a.into_data().try_to_vec::<f32>().unwrap();
+                    let sin_r_v = sin_ref4
+                        .reshape([n, attn.head_dim])
+                        .into_data()
+                        .try_to_vec::<f32>()
+                        .unwrap();
+                    assert_eq!(cos_a_v, cos_r_v, "cos mismatch at pos={pos}, n={n}");
+                    assert_eq!(sin_a_v, sin_r_v, "sin mismatch at pos={pos}, n={n}");
+                }
+            }
+        }
+        assert!(
+            attn_checked >= 2,
+            "expected full + sliding attention layers"
+        );
+
+        // Build a control model whose precomputed RoPE tables are truncated to the old 2048 cap,
+        // forcing dynamic rope_tables fallback for pos >= 2048, and verify end-to-end logit parity.
+        let mut model_2048_cap =
+            TextModel::from_weights(&weights, config.text_config, model_precision, device).unwrap();
+        for layer in &mut model_2048_cap.layers {
+            if let Operator::Attention(attn) = &mut layer.operator {
+                attn.rope_cos = attn.rope_cos.clone().slice([0..2048, 0..attn.head_dim]);
+                attn.rope_sin = attn.rope_sin.clone().slice([0..2048, 0..attn.head_dim]);
+            }
+        }
+
+        // Advance both caches past position 2048 in 24-token chunks (respecting Metal's 24-tok cap).
+        let vocab = model_4096.vocab_size() as u32;
+        let total = 2072usize;
+        let tokens: Vec<u32> = (0..total).map(|i| ((i * 7 + 3) as u32) % vocab).collect();
+        let mut cache_4096 = model_4096.new_cache();
+        let mut cache_2048 = model_2048_cap.new_cache();
+
+        let mut pos = 0;
+        let mut last_4096 = Vec::new();
+        let mut last_2048 = Vec::new();
+        while pos < total {
+            let end = (pos + 24).min(total);
+            let h4 = model_4096
+                .forward(&tokens[pos..end], &mut cache_4096)
+                .unwrap();
+            let h2 = model_2048_cap
+                .forward(&tokens[pos..end], &mut cache_2048)
+                .unwrap();
+            if end >= 2048 {
+                let l4 = model_4096
+                    .logits(h4)
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let l2 = model_2048_cap
+                    .logits(h2)
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let max_err = l4
+                    .iter()
+                    .zip(&l2)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    l4.iter().all(|x| x.is_finite()) && max_err <= logit_tol,
+                    "RoPE >=2048 logit drift at {pos}..{end}: max_err={max_err}"
+                );
+                last_4096 = l4;
+                last_2048 = l2;
+            }
+            pos = end;
+        }
+        assert_eq!(cache_4096.len(), total);
+        assert!(!last_4096.is_empty() && last_4096.len() == last_2048.len());
+    }
+
+    #[test]
+    fn rope_4096_table_matches_dynamic_fallback_cpu() {
+        verify_rope_4096_equivalence(&Device::flex(), FloatDType::F32, 0.0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    fn rope_4096_table_matches_dynamic_fallback_metal() {
+        let device = omni_r2t2::metal_device();
+        verify_rope_4096_equivalence(&device, FloatDType::F32, 1e-5);
+        verify_rope_4096_equivalence(&device, FloatDType::F16, 1e-3);
+    }
 }

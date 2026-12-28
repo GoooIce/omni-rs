@@ -37,6 +37,6 @@ pub use rekey::{
     UnrolledStage, UnrolledStep, VIEW_EDIT_FORMAT_NAME, VIEW_EDIT_FORMAT_VERSION, ViewEditSpec,
     export_internalized_checkpoint, verify_safetensors_byte_check,
 };
-pub use text::{TextCache, TextModel};
+pub use text::{TextCache, TextCacheSnapshot, TextModel};
 pub use umolt_adapter::{LoadedUMoltAdapter, UMoltConfig, UMoltRuntimeOptions};
 pub use vision::{VisionPatchBackup, box_resample_patchifier};
