@@ -570,8 +570,8 @@ fn p1a_stepper_public_seam_drives_multichunk_bc_and_ring_wraparound_barge_replay
     );
 }
 
-#[test]
-fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
+#[tokio::test]
+async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
     let port = InMemoryP1aSessionPort::new(0.4);
     port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
         chunk_index: 0,
@@ -613,11 +613,13 @@ fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
 
     let temp = port
         .set_audio_temperature(0.45)
+        .await
         .expect("set audio temperature");
     assert!((temp - 0.45).abs() < 1e-6);
 
     let out = port
         .step_chunk(vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK])
+        .await
         .expect("step chunk through session port");
     let msg = P1aServerMessage::from_chunk_output(&out);
     let wire = serde_json::to_value(&msg).expect("serialize telemetry");
@@ -626,4 +628,14 @@ fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
     assert_eq!(wire["event"], "SPEAK_ONSET");
     assert_eq!(wire["text_delta"], "你好");
     assert_eq!(wire["audio_samples"], AUDIO_OUT_SAMPLES_PER_CHUNK);
+
+    let cancel_msg = port
+        .cancel_task("bg-9".into())
+        .await
+        .expect("cancel task via session port")
+        .expect("cancel ack message");
+    assert_eq!(
+        serde_json::to_value(&cancel_msg).unwrap()["type"],
+        "background_task_event"
+    );
 }

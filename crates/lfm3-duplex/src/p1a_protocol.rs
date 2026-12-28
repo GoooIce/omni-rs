@@ -1,17 +1,83 @@
 //! Strongly-typed RFC 6455 WebSocket & HTTP `/api/health` wire protocol contracts for
 //! `lfm3-duplex serve-p1a`.
 //!
-//! Single source of truth for all 8 server-to-client (downlink) JSON message variants
+//! Single source of truth for all server-to-client (downlink) JSON message variants
 //! (`ready`, `telemetry`, `user_transcript`, `reset_ok`, `config_ok`, `pong`, `error`,
-//! `superseded`) and all 3 client-to-server (uplink) JSON control commands (`reset`, `config`,
-//! `ping`). Wire keys and nullable fields are kept 100% compatible with `p1a_ui.html`.
+//! `superseded`, `tool_call_event`, `background_task_event`) and all client-to-server (uplink)
+//! JSON control commands (`reset`, `config`, `ping`, `cancel_task`, `confirm_tool`).
+//! Wire keys and nullable fields are kept 100% compatible with `p1a_ui.html`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::live_session::{LiveP1aChunkOutput, LiveUserTranscript};
 
-/// All 3 client-to-server JSON control commands accepted on `GET /ws`.
+/// Executor side-effect classification enforced by the `Side-effect gate` (ADR-0021).
+///
+/// `ReadOnly` tools run without user confirmation; `Mutating` tools require single-use spoken
+/// or UI approval. MCP tools without `readOnlyHint: true` default conservatively to `Mutating`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSideEffect {
+    ReadOnly,
+    Mutating,
+}
+
+impl ToolSideEffect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Mutating => "mutating",
+        }
+    }
+}
+
+/// Execution lifecycle mode for dual-mode async tools (ADR-0021).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecMode {
+    /// Bound to the current `turn_epoch`; cancelled immediately on hard barge-in.
+    Foreground,
+    /// Bound to a cross-turn `task_id`; survives ordinary turns until finished, timed out,
+    /// or explicitly cancelled.
+    Background,
+}
+
+impl ToolExecMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Foreground => "foreground",
+            Self::Background => "background",
+        }
+    }
+}
+
+/// Lifecycle state shared by foreground tool calls and background delegation tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsyncTaskStatus {
+    Running,
+    AwaitingConfirmation,
+    Completed,
+    Cancelled,
+    Failed,
+    TimedOut,
+}
+
+impl AsyncTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::AwaitingConfirmation => "awaiting_confirmation",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+/// All client-to-server JSON control commands accepted on `GET /ws`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum P1aClientControl {
@@ -29,9 +95,16 @@ pub enum P1aClientControl {
         #[serde(default)]
         ts: Option<Value>,
     },
+    CancelTask {
+        task_id: String,
+    },
+    ConfirmTool {
+        call_id: String,
+        approved: bool,
+    },
 }
 
-/// All 8 server-to-client JSON messages emitted on `GET /ws`.
+/// All server-to-client JSON messages emitted on `GET /ws`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum P1aServerMessage {
@@ -96,6 +169,37 @@ pub enum P1aServerMessage {
     },
     Superseded {
         message: String,
+    },
+    ToolCallEvent {
+        call_id: String,
+        tool_name: String,
+        mode: ToolExecMode,
+        side_effect: ToolSideEffect,
+        status: AsyncTaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        awaiting_confirmation: bool,
+    },
+    BackgroundTaskEvent {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        status: AsyncTaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        queued_for_announcement: bool,
     },
 }
 
@@ -208,7 +312,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn client_control_enum_parses_all_3_uplink_types_and_rejects_unknown() {
+    fn client_control_enum_parses_all_5_uplink_types_and_rejects_unknown() {
         let reset: P1aClientControl =
             serde_json::from_str(r#"{"type":"reset","seed":42,"audio_temperature":0.55}"#).unwrap();
         assert_eq!(
@@ -237,12 +341,32 @@ mod tests {
             }
         );
 
+        let cancel: P1aClientControl =
+            serde_json::from_str(r#"{"type":"cancel_task","task_id":"bg-42"}"#).unwrap();
+        assert_eq!(
+            cancel,
+            P1aClientControl::CancelTask {
+                task_id: "bg-42".into(),
+            }
+        );
+
+        let confirm: P1aClientControl =
+            serde_json::from_str(r#"{"type":"confirm_tool","call_id":"tc-7","approved":true}"#)
+                .unwrap();
+        assert_eq!(
+            confirm,
+            P1aClientControl::ConfirmTool {
+                call_id: "tc-7".into(),
+                approved: true,
+            }
+        );
+
         assert!(serde_json::from_str::<P1aClientControl>(r#"{"type":"bogus"}"#).is_err());
         assert!(serde_json::from_str::<P1aClientControl>("not-json").is_err());
     }
 
     #[test]
-    fn server_message_enum_roundtrips_all_8_downlink_types_with_exact_wire_tags() {
+    fn server_message_enum_roundtrips_all_10_downlink_types_with_exact_wire_tags() {
         let chunk = LiveP1aChunkOutput {
             chunk_index: 7,
             turn_id: 2,
@@ -310,6 +434,34 @@ mod tests {
             ("pong", P1aServerMessage::pong(Some(json!(999)))),
             ("error", P1aServerMessage::error("bad payload")),
             ("superseded", P1aServerMessage::superseded("replaced")),
+            (
+                "tool_call_event",
+                P1aServerMessage::ToolCallEvent {
+                    call_id: "tc-1".into(),
+                    tool_name: "mcp.calendar.create".into(),
+                    mode: ToolExecMode::Foreground,
+                    side_effect: ToolSideEffect::Mutating,
+                    status: AsyncTaskStatus::AwaitingConfirmation,
+                    turn_epoch: Some(4),
+                    task_id: None,
+                    elapsed_ms: Some(12),
+                    summary: Some("Create meeting tomorrow at 10:00".into()),
+                    error: None,
+                    awaiting_confirmation: true,
+                },
+            ),
+            (
+                "background_task_event",
+                P1aServerMessage::BackgroundTaskEvent {
+                    task_id: "bg-1".into(),
+                    tool_name: Some("delegate_background".into()),
+                    status: AsyncTaskStatus::Completed,
+                    elapsed_ms: Some(4_210),
+                    summary: Some("已汇总三条方案".into()),
+                    error: None,
+                    queued_for_announcement: true,
+                },
+            ),
         ];
 
         for (expected_tag, msg) in samples {
@@ -330,6 +482,7 @@ mod tests {
             "msg.type === 'user_transcript'",
             "msg.type === 'reset_ok'",
             "msg.type === 'config_ok'",
+            "msg.type === 'tool_call_event' || msg.type === 'background_task_event'",
             "msg.type === 'error' || msg.type === 'superseded'",
             "type: 'reset'",
             "type: 'config'",
@@ -338,6 +491,30 @@ mod tests {
                 ui.contains(expected),
                 "p1a_ui.html missing expected protocol branch {expected:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tool_protocol_enums_serialize_to_canonical_snake_case() {
+        assert_eq!(ToolSideEffect::ReadOnly.as_str(), "read_only");
+        assert_eq!(ToolSideEffect::Mutating.as_str(), "mutating");
+        assert_eq!(ToolExecMode::Foreground.as_str(), "foreground");
+        assert_eq!(ToolExecMode::Background.as_str(), "background");
+        for (status, expected) in [
+            (AsyncTaskStatus::Running, "running"),
+            (
+                AsyncTaskStatus::AwaitingConfirmation,
+                "awaiting_confirmation",
+            ),
+            (AsyncTaskStatus::Completed, "completed"),
+            (AsyncTaskStatus::Cancelled, "cancelled"),
+            (AsyncTaskStatus::Failed, "failed"),
+            (AsyncTaskStatus::TimedOut, "timed_out"),
+        ] {
+            assert_eq!(status.as_str(), expected);
+            assert_eq!(serde_json::to_value(status).unwrap(), json!(expected));
+            let parsed: AsyncTaskStatus = serde_json::from_value(json!(expected)).unwrap();
+            assert_eq!(parsed, status);
         }
     }
 }

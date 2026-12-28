@@ -1,28 +1,34 @@
-//! Zero-dependency local HTTP/1.1 + RFC 6455 WebSocket server for real-time 160 ms
-//! `P1aContinuous` Chinese full-duplex voice interaction (`lfm3-duplex serve-p1a`).
+//! Local HTTP/1.1 + RFC 6455 WebSocket server running on `tokio` for real-time 160 ms
+//! `P1aContinuous` Chinese full-duplex voice interaction (`lfm3-duplex serve-p1a`, ADR-0021).
 //!
 //! Architecture:
-//! - One dedicated Metal/CPU worker thread (`lfm3-duplex-p1a-gpu`) owns `LiveP1aSession`
-//!   so all GPU inference is strictly serialized without lock contention.
+//! - One dedicated blocking Metal/CPU worker thread (`lfm3-duplex-p1a-gpu`) owns `LiveP1aSession`
+//!   so all GPU inference is strictly serialized and never blocks the `tokio` executor.
+//! - `tokio` async tasks serve HTTP `/`, `/api/health`, and RFC 6455 `GET /ws` sessions with a
+//!   `tokio::select!` loop concurrently multiplexing client uplink frames, server-initiated
+//!   asynchronous pushes (tool events, background task updates, proactive announcement audio),
+//!   and immediate session-takeover (`superseded`) notifications.
 //! - Browser clients connect via `GET /ws` (RFC 6455 WebSocket):
 //!   - Client -> Server: binary frames carrying little-endian `i16` 16 kHz mono PCM
 //!     (typically 2,560 samples = 5,120 bytes = 160 ms), or JSON text control commands
-//!     (`{"type":"reset"}`, `{"type":"config","audio_temperature":0.4}`, `{"type":"ping"}`).
+//!     (`reset`, `config`, `ping`, `cancel_task`, `confirm_tool`).
 //!   - Server -> Client: for each processed 160 ms chunk, sends a JSON `telemetry` text frame
-//!     (state, event, `flush_playback`, `text_delta`, gate probabilities, acoustic level,
-//!     latency & TTFA), followed immediately by a binary frame of little-endian `i16` 24 kHz
-//!     mono PCM whenever assistant speech or side-chain backchannel audio was produced.
+//!     followed immediately by a binary frame of little-endian `i16` 24 kHz mono PCM whenever
+//!     assistant speech or side-chain backchannel audio was produced, plus asynchronous
+//!     `tool_call_event` / `background_task_event` and audio pushes even while the client is idle.
 
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
-    io::{BufReader, BufWriter, Read, Write},
-    net::{TcpListener, TcpStream},
+    future::Future,
+    io::{BufWriter, Write},
+    net::TcpListener,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc,
+        mpsc as std_mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,18 +36,31 @@ use std::{
 
 use burn::tensor::Device;
 use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader},
+    net::{
+        TcpListener as TokioTcpListener, TcpStream as TokioTcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{mpsc as tokio_mpsc, oneshot, watch},
+};
 
 pub use crate::http_codec::{pcm_f32_to_le_i16_bytes, pcm_le_i16_bytes_to_f32};
 use crate::{
     error::{DuplexError, Result},
-    http_codec::{base64_encode, read_http_head, write_http_response, write_json_response},
+    http_codec::{
+        base64_encode, read_http_head_async, write_http_response_async, write_json_response_async,
+    },
     live_mic::LiveMicConditionerConfig,
     live_session::{
         LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript,
         P1aLiveState,
     },
     p1a_engine::P1aDuplexEngine,
-    p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage},
+    p1a_protocol::{
+        AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
+        ToolSideEffect,
+    },
     p1a_run_spec::P1aRunSpec,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
 };
@@ -52,8 +71,8 @@ const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_WS_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_INBOUND_CHANNEL_CAP: usize = 64;
 
 /// Configuration for launching the live `P1aContinuous` WebSocket + Browser AEC server.
 #[derive(Clone, Debug)]
@@ -235,10 +254,12 @@ pub enum WsMessage {
     Close,
 }
 
-fn read_single_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
+async fn read_single_ws_frame_async<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
     let mut hdr = [0u8; 2];
-    match reader.read_exact(&mut hdr) {
-        Ok(()) => {}
+    match reader.read_exact(&mut hdr).await {
+        Ok(_) => {}
         Err(e)
             if matches!(
                 e.kind(),
@@ -260,12 +281,12 @@ fn read_single_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<Option<(bool
         0..=125 => usize::from(len7),
         126 => {
             let mut ext = [0u8; 2];
-            reader.read_exact(&mut ext)?;
+            reader.read_exact(&mut ext).await?;
             usize::from(u16::from_be_bytes(ext))
         }
         127 => {
             let mut ext = [0u8; 8];
-            reader.read_exact(&mut ext)?;
+            reader.read_exact(&mut ext).await?;
             let raw = u64::from_be_bytes(ext);
             usize::try_from(raw).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "ws frame length overflow")
@@ -282,7 +303,7 @@ fn read_single_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<Option<(bool
 
     let mask_key = if masked {
         let mut mk = [0u8; 4];
-        reader.read_exact(&mut mk)?;
+        reader.read_exact(&mut mk).await?;
         Some(mk)
     } else {
         None
@@ -290,7 +311,7 @@ fn read_single_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<Option<(bool
 
     let mut payload = vec![0u8; payload_len];
     if payload_len > 0 {
-        reader.read_exact(&mut payload)?;
+        reader.read_exact(&mut payload).await?;
     }
     if let Some(mk) = mask_key {
         for (i, b) in payload.iter_mut().enumerate() {
@@ -300,13 +321,15 @@ fn read_single_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<Option<(bool
     Ok(Some((fin, opcode, payload)))
 }
 
-/// Reads one complete (possibly fragmented) RFC 6455 WebSocket message.
-pub fn read_ws_message<R: Read>(reader: &mut R) -> std::io::Result<Option<WsMessage>> {
+/// Asynchronous counterpart to [`read_ws_message`] operating over `tokio::io::AsyncRead`.
+pub async fn read_ws_message_async<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<WsMessage>> {
     let mut frag_opcode: Option<u8> = None;
     let mut frag_buf: Vec<u8> = Vec::new();
 
     loop {
-        let Some((fin, opcode, payload)) = read_single_ws_frame(reader)? else {
+        let Some((fin, opcode, payload)) = read_single_ws_frame_async(reader).await? else {
             return Ok(None);
         };
         match opcode {
@@ -364,8 +387,12 @@ pub fn read_ws_message<R: Read>(reader: &mut R) -> std::io::Result<Option<WsMess
     }
 }
 
-/// Writes a single unmasked server-to-client RFC 6455 WebSocket frame.
-pub fn write_ws_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+/// Asynchronous counterpart to [`write_ws_frame`] operating over `tokio::io::AsyncWrite`.
+pub async fn write_ws_frame_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
     let mut header = [0u8; 10];
     header[0] = 0x80 | (opcode & 0x0F);
     let len = payload.len();
@@ -381,54 +408,145 @@ pub fn write_ws_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> s
         header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
         10
     };
-    writer.write_all(&header[..hdr_len])?;
+    writer.write_all(&header[..hdr_len]).await?;
     if !payload.is_empty() {
-        writer.write_all(payload)?;
+        writer.write_all(payload).await?;
     }
-    writer.flush()
+    writer.flush().await
 }
 
-pub fn write_ws_text<W: Write>(writer: &mut W, text: &str) -> std::io::Result<()> {
-    write_ws_frame(writer, 0x1, text.as_bytes())
+pub async fn write_ws_text_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    text: &str,
+) -> std::io::Result<()> {
+    write_ws_frame_async(writer, 0x1, text.as_bytes()).await
 }
 
-pub fn write_ws_binary<W: Write>(writer: &mut W, data: &[u8]) -> std::io::Result<()> {
-    write_ws_frame(writer, 0x2, data)
+pub async fn write_ws_binary_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> std::io::Result<()> {
+    write_ws_frame_async(writer, 0x2, data).await
 }
 
-pub fn write_ws_pong<W: Write>(writer: &mut W, payload: &[u8]) -> std::io::Result<()> {
-    write_ws_frame(writer, 0xA, payload)
+pub async fn write_ws_pong_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    write_ws_frame_async(writer, 0xA, payload).await
 }
 
-pub fn write_ws_close<W: Write>(writer: &mut W) -> std::io::Result<()> {
-    write_ws_frame(writer, 0x8, &1000u16.to_be_bytes())
+pub async fn write_ws_close_async<W: AsyncWrite + Unpin>(writer: &mut W) -> std::io::Result<()> {
+    write_ws_frame_async(writer, 0x8, &1000u16.to_be_bytes()).await
 }
 
-fn write_ws_server_msg<W: Write>(writer: &mut W, msg: &P1aServerMessage) -> std::io::Result<()> {
+async fn write_ws_with_timeout<F>(fut: F) -> std::io::Result<()>
+where
+    F: Future<Output = std::io::Result<()>>,
+{
+    tokio::time::timeout(WS_WRITE_TIMEOUT, fut)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ws write timed out"))?
+}
+
+async fn write_ws_server_msg_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &P1aServerMessage,
+) -> std::io::Result<()> {
     let text = msg
         .to_json_string()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_ws_text(writer, &text)
+    write_ws_with_timeout(write_ws_text_async(writer, &text)).await
 }
 
-/// Narrow session port decoupling RFC 6455 WebSocket & HTTP handling from the underlying
-/// inference execution model.
+/// Asynchronous server-initiated WebSocket push event (tool status, background task updates,
+/// or proactive announcement audio) delivered via `tokio::select!` even while the client is idle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum P1aServerPush {
+    /// Structured JSON downlink message (e.g. `ToolCallEvent`, `BackgroundTaskEvent`,
+    /// or proactive `Telemetry`).
+    Message(P1aServerMessage),
+    /// Synthesized or pre-cached 24 kHz mono `f32` PCM audio encoded as a binary i16 LE frame.
+    AudioPcm24k(Vec<f32>),
+}
+
+async fn write_server_push_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    push: &P1aServerPush,
+) -> std::io::Result<()> {
+    match push {
+        P1aServerPush::Message(msg) => write_ws_server_msg_async(writer, msg).await,
+        P1aServerPush::AudioPcm24k(pcm_24k) => {
+            if pcm_24k.is_empty() {
+                return Ok(());
+            }
+            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
+            write_ws_with_timeout(write_ws_binary_async(writer, &raw)).await
+        }
+    }
+}
+
+/// Boxed `Send` future alias keeping [`P1aSessionPort`] dyn-compatible (`Arc<dyn P1aSessionPort>`).
+pub type P1aSessionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Narrow async session port decoupling `tokio` RFC 6455 WebSocket & HTTP handling from the
+/// underlying inference execution model so the `tokio` executor is never blocked by Metal GPU work.
 ///
-/// Production uses [`WorkerP1aSessionPort`] (wrapping the dedicated `lfm3-duplex-p1a-gpu` worker
-/// thread and `LiveP1aSession`); weight-free end-to-end protocol tests use
-/// [`InMemoryP1aSessionPort`].
+/// Production uses [`WorkerP1aSessionPort`] (forwarding over `tokio::sync::mpsc` + `oneshot` to
+/// the dedicated blocking `lfm3-duplex-p1a-gpu` thread owning `LiveP1aSession`); weight-free
+/// end-to-end loopback tests use [`InMemoryP1aSessionPort`].
 pub trait P1aSessionPort: Send + Sync {
     /// Resets the live session to listening state and returns the active `audio_temperature`.
-    fn reset(&self, seed: Option<u64>, audio_temperature: Option<f32>) -> Result<f32>;
+    fn reset<'a>(
+        &'a self,
+        seed: Option<u64>,
+        audio_temperature: Option<f32>,
+    ) -> P1aSessionFuture<'a, Result<f32>>;
 
     /// Updates `audio_temperature` live and returns the applied clamped value.
-    fn set_audio_temperature(&self, audio_temperature: f32) -> Result<f32>;
+    fn set_audio_temperature<'a>(
+        &'a self,
+        audio_temperature: f32,
+    ) -> P1aSessionFuture<'a, Result<f32>>;
 
     /// Processes one 160 ms 16 kHz mono PCM chunk.
-    fn step_chunk(&self, pcm_16k: Vec<f32>) -> Result<LiveP1aChunkOutput>;
+    fn step_chunk<'a>(
+        &'a self,
+        pcm_16k: Vec<f32>,
+    ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>>;
 
     /// Runs deferred post-turn ASR and optional KV compaction when requested by `step_chunk`.
-    fn run_post_turn_asr(&self) -> Result<Option<LiveUserTranscript>>;
+    fn run_post_turn_asr<'a>(&'a self) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>>;
+
+    /// Handles a client `cancel_task` control command (Wave 3 connects this to the background
+    /// delegation scheduler) and optionally returns an immediate downlink status event.
+    fn cancel_task<'a>(
+        &'a self,
+        task_id: String,
+    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
+        let _ = task_id;
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Handles a client `confirm_tool` control command (Wave 2/3 connects this to the
+    /// `Side-effect gate`) and optionally returns an immediate downlink status event.
+    fn confirm_tool<'a>(
+        &'a self,
+        call_id: String,
+        approved: bool,
+    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
+        let _ = (call_id, approved);
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Registers the active WebSocket connection's server-push sender for `ws_epoch` so
+    /// asynchronous tool events, background task updates, and announcements can be pushed to an
+    /// idle client.
+    fn attach_push_channel(&self, _ws_epoch: u64, _tx: tokio_mpsc::UnboundedSender<P1aServerPush>) {
+    }
+
+    /// Detaches the registered server-push sender when `ws_epoch` disconnects.
+    fn detach_push_channel(&self, _ws_epoch: u64) {}
 
     /// Snapshot of runtime observability counters surfaced by `GET /api/health`.
     fn runtime_stats(&self) -> LiveSessionRuntimeStats;
@@ -438,83 +556,177 @@ enum WorkerCmd {
     Reset {
         seed: Option<u64>,
         audio_temperature: Option<f32>,
-        reply: mpsc::SyncSender<Result<f32>>,
+        reply: oneshot::Sender<Result<f32>>,
     },
     SetConfig {
         audio_temperature: f32,
-        reply: mpsc::SyncSender<Result<f32>>,
+        reply: oneshot::Sender<Result<f32>>,
     },
     StepChunk {
         pcm_16k: Vec<f32>,
-        reply: mpsc::SyncSender<Result<LiveP1aChunkOutput>>,
+        reply: oneshot::Sender<Result<LiveP1aChunkOutput>>,
     },
     RunPostTurnAsr {
-        reply: mpsc::SyncSender<Result<Option<LiveUserTranscript>>>,
+        reply: oneshot::Sender<Result<Option<LiveUserTranscript>>>,
     },
 }
 
-/// Production [`P1aSessionPort`] adapter forwarding commands to the serialized GPU worker thread
-/// that owns `LiveP1aSession`.
+/// Production [`P1aSessionPort`] adapter forwarding commands asynchronously over
+/// `tokio::sync::mpsc` + `tokio::sync::oneshot` to the dedicated serialized blocking GPU thread
+/// (`lfm3-duplex-p1a-gpu`) that owns `LiveP1aSession`.
 pub struct WorkerP1aSessionPort {
-    worker_tx: Mutex<mpsc::Sender<WorkerCmd>>,
+    worker_tx: tokio_mpsc::UnboundedSender<WorkerCmd>,
     runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
+    active_push: Mutex<Option<(u64, tokio_mpsc::UnboundedSender<P1aServerPush>)>>,
 }
 
 impl WorkerP1aSessionPort {
     fn new(
-        worker_tx: mpsc::Sender<WorkerCmd>,
+        worker_tx: tokio_mpsc::UnboundedSender<WorkerCmd>,
         runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
     ) -> Self {
         Self {
-            worker_tx: Mutex::new(worker_tx),
+            worker_tx,
             runtime_stats,
+            active_push: Mutex::new(None),
         }
     }
 
     fn send_cmd(&self, cmd: WorkerCmd) -> Result<()> {
-        let tx = self
-            .worker_tx
-            .lock()
-            .map_err(|_| DuplexError::Protocol("P1a worker channel lock poisoned".into()))?;
-        tx.send(cmd)
+        self.worker_tx
+            .send(cmd)
             .map_err(|_| DuplexError::Protocol("worker_channel_closed".into()))
+    }
+
+    /// Pushes an asynchronous server event (tool status, background task update, or announcement
+    /// audio) to the currently attached WebSocket connection without touching the GPU thread.
+    pub fn push_server_event(&self, event: P1aServerPush) -> bool {
+        let Ok(guard) = self.active_push.lock() else {
+            return false;
+        };
+        guard.as_ref().is_some_and(|(_, tx)| tx.send(event).is_ok())
+    }
+}
+
+fn default_cancel_task_ack(task_id: String) -> P1aServerMessage {
+    P1aServerMessage::BackgroundTaskEvent {
+        task_id,
+        tool_name: None,
+        status: AsyncTaskStatus::Cancelled,
+        elapsed_ms: Some(0),
+        summary: Some("task cancellation acknowledged".into()),
+        error: None,
+        queued_for_announcement: false,
+    }
+}
+
+fn default_confirm_tool_ack(call_id: String, approved: bool) -> P1aServerMessage {
+    P1aServerMessage::ToolCallEvent {
+        call_id,
+        tool_name: String::new(),
+        mode: ToolExecMode::Foreground,
+        side_effect: ToolSideEffect::Mutating,
+        status: if approved {
+            AsyncTaskStatus::Running
+        } else {
+            AsyncTaskStatus::Cancelled
+        },
+        turn_epoch: None,
+        task_id: None,
+        elapsed_ms: Some(0),
+        summary: Some(if approved {
+            "tool confirmation approved".into()
+        } else {
+            "tool confirmation rejected".into()
+        }),
+        error: None,
+        awaiting_confirmation: false,
     }
 }
 
 impl P1aSessionPort for WorkerP1aSessionPort {
-    fn reset(&self, seed: Option<u64>, audio_temperature: Option<f32>) -> Result<f32> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(WorkerCmd::Reset {
-            seed,
-            audio_temperature,
-            reply,
-        })?;
-        rx.recv()
-            .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+    fn reset<'a>(
+        &'a self,
+        seed: Option<u64>,
+        audio_temperature: Option<f32>,
+    ) -> P1aSessionFuture<'a, Result<f32>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::Reset {
+                seed,
+                audio_temperature,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
     }
 
-    fn set_audio_temperature(&self, audio_temperature: f32) -> Result<f32> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(WorkerCmd::SetConfig {
-            audio_temperature,
-            reply,
-        })?;
-        rx.recv()
-            .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+    fn set_audio_temperature<'a>(
+        &'a self,
+        audio_temperature: f32,
+    ) -> P1aSessionFuture<'a, Result<f32>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::SetConfig {
+                audio_temperature,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
     }
 
-    fn step_chunk(&self, pcm_16k: Vec<f32>) -> Result<LiveP1aChunkOutput> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(WorkerCmd::StepChunk { pcm_16k, reply })?;
-        rx.recv()
-            .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+    fn step_chunk<'a>(
+        &'a self,
+        pcm_16k: Vec<f32>,
+    ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::StepChunk { pcm_16k, reply })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
     }
 
-    fn run_post_turn_asr(&self) -> Result<Option<LiveUserTranscript>> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(WorkerCmd::RunPostTurnAsr { reply })?;
-        rx.recv()
-            .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+    fn run_post_turn_asr<'a>(&'a self) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::RunPostTurnAsr { reply })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn cancel_task<'a>(
+        &'a self,
+        task_id: String,
+    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
+        Box::pin(async move { Ok(Some(default_cancel_task_ack(task_id))) })
+    }
+
+    fn confirm_tool<'a>(
+        &'a self,
+        call_id: String,
+        approved: bool,
+    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
+        Box::pin(async move { Ok(Some(default_confirm_tool_ack(call_id, approved))) })
+    }
+
+    fn attach_push_channel(&self, ws_epoch: u64, tx: tokio_mpsc::UnboundedSender<P1aServerPush>) {
+        if let Ok(mut guard) = self.active_push.lock()
+            && guard.as_ref().is_none_or(|(cur, _)| *cur <= ws_epoch)
+        {
+            *guard = Some((ws_epoch, tx));
+        }
+    }
+
+    fn detach_push_channel(&self, ws_epoch: u64) {
+        if let Ok(mut guard) = self.active_push.lock()
+            && guard.as_ref().is_some_and(|(cur, _)| *cur == ws_epoch)
+        {
+            *guard = None;
+        }
     }
 
     fn runtime_stats(&self) -> LiveSessionRuntimeStats {
@@ -528,16 +740,21 @@ struct InMemorySessionInner {
     next_chunk_index: u64,
     scripted_chunks: VecDeque<Result<LiveP1aChunkOutput>>,
     scripted_asrs: VecDeque<Result<Option<LiveUserTranscript>>>,
+    scripted_cancel_outcomes: VecDeque<Result<Option<P1aServerMessage>>>,
+    scripted_confirm_outcomes: VecDeque<Result<Option<P1aServerMessage>>>,
     next_reset_error: Option<String>,
     runtime_stats: LiveSessionRuntimeStats,
     reset_calls: Vec<(Option<u64>, Option<f32>)>,
     config_calls: Vec<f32>,
     step_chunk_lens: Vec<usize>,
     asr_call_count: usize,
+    cancel_task_calls: Vec<String>,
+    confirm_tool_calls: Vec<(String, bool)>,
+    active_push: Option<(u64, tokio_mpsc::UnboundedSender<P1aServerPush>)>,
 }
 
 /// Pure in-memory weight-free [`P1aSessionPort`] adapter for deterministic end-to-end loopback
-/// tests of the RFC 6455 WebSocket + HTTP `/api/health` protocol without Metal or 2B weights.
+/// tests of the `tokio` RFC 6455 WebSocket + HTTP `/api/health` protocol without Metal or 2B weights.
 pub struct InMemoryP1aSessionPort {
     inner: Mutex<InMemorySessionInner>,
 }
@@ -562,6 +779,40 @@ impl InMemoryP1aSessionPort {
         if let Ok(mut g) = self.inner.lock() {
             g.scripted_asrs.push_back(outcome);
         }
+    }
+
+    pub fn push_cancel_task_outcome(&self, outcome: Result<Option<P1aServerMessage>>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.scripted_cancel_outcomes.push_back(outcome);
+        }
+    }
+
+    pub fn push_confirm_tool_outcome(&self, outcome: Result<Option<P1aServerMessage>>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.scripted_confirm_outcomes.push_back(outcome);
+        }
+    }
+
+    /// Pushes a server-initiated event directly into the currently attached WebSocket session.
+    pub fn push_server_event(&self, event: P1aServerPush) -> bool {
+        let Ok(g) = self.inner.lock() else {
+            return false;
+        };
+        g.active_push
+            .as_ref()
+            .is_some_and(|(_, tx)| tx.send(event).is_ok())
+    }
+
+    /// Convenience wrapper around [`Self::push_server_event`] for JSON downlink messages.
+    pub fn push_server_message(&self, msg: P1aServerMessage) -> bool {
+        self.push_server_event(P1aServerPush::Message(msg))
+    }
+
+    pub fn has_attached_push_channel(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.active_push.is_some())
+            .unwrap_or(false)
     }
 
     pub fn set_next_reset_error(&self, message: Option<String>) {
@@ -600,108 +851,203 @@ impl InMemoryP1aSessionPort {
     pub fn asr_call_count(&self) -> usize {
         self.inner.lock().map(|g| g.asr_call_count).unwrap_or(0)
     }
+
+    pub fn cancel_task_calls(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|g| g.cancel_task_calls.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn confirm_tool_calls(&self) -> Vec<(String, bool)> {
+        self.inner
+            .lock()
+            .map(|g| g.confirm_tool_calls.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl P1aSessionPort for InMemoryP1aSessionPort {
-    fn reset(&self, seed: Option<u64>, audio_temperature: Option<f32>) -> Result<f32> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-        g.reset_calls.push((seed, audio_temperature));
-        if let Some(msg) = g.next_reset_error.take() {
-            return Err(DuplexError::Protocol(msg));
-        }
-        if let Some(t) = audio_temperature
-            && t.is_finite()
-        {
-            g.audio_temperature = t.clamp(0.0, 2.0);
-        }
-        g.next_chunk_index = 0;
-        g.runtime_stats.reset();
-        Ok(g.audio_temperature)
+    fn reset<'a>(
+        &'a self,
+        seed: Option<u64>,
+        audio_temperature: Option<f32>,
+    ) -> P1aSessionFuture<'a, Result<f32>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            g.reset_calls.push((seed, audio_temperature));
+            if let Some(msg) = g.next_reset_error.take() {
+                return Err(DuplexError::Protocol(msg));
+            }
+            if let Some(t) = audio_temperature
+                && t.is_finite()
+            {
+                g.audio_temperature = t.clamp(0.0, 2.0);
+            }
+            g.next_chunk_index = 0;
+            g.runtime_stats.reset();
+            Ok(g.audio_temperature)
+        })();
+        Box::pin(async move { res })
     }
 
-    fn set_audio_temperature(&self, audio_temperature: f32) -> Result<f32> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-        g.config_calls.push(audio_temperature);
-        if audio_temperature.is_finite() {
-            g.audio_temperature = audio_temperature.clamp(0.0, 2.0);
-        }
-        Ok(g.audio_temperature)
+    fn set_audio_temperature<'a>(
+        &'a self,
+        audio_temperature: f32,
+    ) -> P1aSessionFuture<'a, Result<f32>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            g.config_calls.push(audio_temperature);
+            if audio_temperature.is_finite() {
+                g.audio_temperature = audio_temperature.clamp(0.0, 2.0);
+            }
+            Ok(g.audio_temperature)
+        })();
+        Box::pin(async move { res })
     }
 
-    fn step_chunk(&self, pcm_16k: Vec<f32>) -> Result<LiveP1aChunkOutput> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-        g.step_chunk_lens.push(pcm_16k.len());
-        let outcome = if let Some(scripted) = g.scripted_chunks.pop_front() {
-            scripted
-        } else {
-            let chunk_index = g.next_chunk_index;
-            g.next_chunk_index += 1;
-            Ok(LiveP1aChunkOutput {
-                chunk_index,
-                turn_id: 0,
-                state: P1aLiveState::Listening,
-                event: None,
-                flush_playback: false,
-                text_delta: String::new(),
-                audio_pcm_24k: None,
-                p_spk: 0.05,
-                p_bc: 0.02,
-                p_barge: 0.0,
-                rms_db: -60.0,
-                snr_db: 0.0,
-                is_speech: false,
-                latency_ms: 1.25,
-                gate_ms: 0.125,
-                ttfa_mixed_ms: None,
-                ttfa_first_audio_ms: None,
-                audio_temperature: g.audio_temperature,
-                clause_index: 0,
-                turn_audio_ms: 0,
-                echo_corr: 0.0,
-                echo_resid_rms_db: -60.0,
-                echo_suppressed: false,
-                needs_post_turn_asr: false,
-                kv_compacted: false,
-            })
-        };
-        if let Ok(ref out) = outcome {
-            let health_state = if out.state == P1aLiveState::BargeIn {
-                P1aLiveState::Listening
+    fn step_chunk<'a>(
+        &'a self,
+        pcm_16k: Vec<f32>,
+    ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            g.step_chunk_lens.push(pcm_16k.len());
+            let outcome = if let Some(scripted) = g.scripted_chunks.pop_front() {
+                scripted
             } else {
-                out.state
+                let chunk_index = g.next_chunk_index;
+                g.next_chunk_index += 1;
+                Ok(LiveP1aChunkOutput {
+                    chunk_index,
+                    turn_id: 0,
+                    state: P1aLiveState::Listening,
+                    event: None,
+                    flush_playback: false,
+                    text_delta: String::new(),
+                    audio_pcm_24k: None,
+                    p_spk: 0.05,
+                    p_bc: 0.02,
+                    p_barge: 0.0,
+                    rms_db: -60.0,
+                    snr_db: 0.0,
+                    is_speech: false,
+                    latency_ms: 1.25,
+                    gate_ms: 0.125,
+                    ttfa_mixed_ms: None,
+                    ttfa_first_audio_ms: None,
+                    audio_temperature: g.audio_temperature,
+                    clause_index: 0,
+                    turn_audio_ms: 0,
+                    echo_corr: 0.0,
+                    echo_resid_rms_db: -60.0,
+                    echo_suppressed: false,
+                    needs_post_turn_asr: false,
+                    kv_compacted: false,
+                })
             };
-            g.runtime_stats.record_chunk_outcome(
-                health_state,
-                out.event.as_deref(),
-                out.echo_suppressed,
-                out.kv_compacted,
-            );
-        }
-        outcome
+            if let Ok(ref out) = outcome {
+                let health_state = if out.state == P1aLiveState::BargeIn {
+                    P1aLiveState::Listening
+                } else {
+                    out.state
+                };
+                g.runtime_stats.record_chunk_outcome(
+                    health_state,
+                    out.event.as_deref(),
+                    out.echo_suppressed,
+                    out.kv_compacted,
+                );
+            }
+            outcome
+        })();
+        Box::pin(async move { res })
     }
 
-    fn run_post_turn_asr(&self) -> Result<Option<LiveUserTranscript>> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-        g.asr_call_count += 1;
-        let outcome = g.scripted_asrs.pop_front().unwrap_or(Ok(None));
-        if let Ok(Some(ref tr)) = outcome
-            && tr.kv_compacted
+    fn run_post_turn_asr<'a>(&'a self) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            g.asr_call_count += 1;
+            let outcome = g.scripted_asrs.pop_front().unwrap_or(Ok(None));
+            if let Ok(Some(ref tr)) = outcome
+                && tr.kv_compacted
+            {
+                g.runtime_stats.record_kv_compacted();
+            }
+            outcome
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn cancel_task<'a>(
+        &'a self,
+        task_id: String,
+    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            g.cancel_task_calls.push(task_id.clone());
+            if let Some(scripted) = g.scripted_cancel_outcomes.pop_front() {
+                scripted
+            } else {
+                Ok(Some(default_cancel_task_ack(task_id)))
+            }
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn confirm_tool<'a>(
+        &'a self,
+        call_id: String,
+        approved: bool,
+    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            g.confirm_tool_calls.push((call_id.clone(), approved));
+            if let Some(scripted) = g.scripted_confirm_outcomes.pop_front() {
+                scripted
+            } else {
+                Ok(Some(default_confirm_tool_ack(call_id, approved)))
+            }
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn attach_push_channel(&self, ws_epoch: u64, tx: tokio_mpsc::UnboundedSender<P1aServerPush>) {
+        if let Ok(mut g) = self.inner.lock()
+            && g.active_push
+                .as_ref()
+                .is_none_or(|(cur, _)| *cur <= ws_epoch)
         {
-            g.runtime_stats.record_kv_compacted();
+            g.active_push = Some((ws_epoch, tx));
         }
-        outcome
+    }
+
+    fn detach_push_channel(&self, ws_epoch: u64) {
+        if let Ok(mut g) = self.inner.lock()
+            && g.active_push
+                .as_ref()
+                .is_some_and(|(cur, _)| *cur == ws_epoch)
+        {
+            g.active_push = None;
+        }
     }
 
     fn runtime_stats(&self) -> LiveSessionRuntimeStats {
@@ -738,6 +1084,7 @@ pub struct P1aServerMetadata {
 struct P1aServerState {
     meta: P1aServerMetadata,
     active_ws_epoch: AtomicU64,
+    epoch_tx: watch::Sender<u64>,
     active_connections: Arc<AtomicUsize>,
     event_logger: Arc<EventLogger>,
     session: Arc<dyn P1aSessionPort>,
@@ -818,51 +1165,80 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-fn send_superseded_and_close<W: Write>(writer: &mut W) {
+struct PushChannelGuard {
+    session: Arc<dyn P1aSessionPort>,
+    ws_epoch: u64,
+}
+
+impl Drop for PushChannelGuard {
+    fn drop(&mut self) {
+        self.session.detach_push_channel(self.ws_epoch);
+    }
+}
+
+async fn send_superseded_and_close_async<W: AsyncWrite + Unpin>(writer: &mut W) {
     let notice = P1aServerMessage::superseded(
         "A newer WebSocket session took ownership of the live P1a engine.",
     );
-    let _ = write_ws_server_msg(writer, &notice);
-    let _ = write_ws_close(writer);
+    let _ = write_ws_server_msg_async(writer, &notice).await;
+    let _ = write_ws_with_timeout(write_ws_close_async(writer)).await;
 }
 
-fn handle_ws_session(
-    mut reader: BufReader<TcpStream>,
+async fn handle_ws_session_async(
+    mut reader: TokioBufReader<OwnedReadHalf>,
+    mut writer: OwnedWriteHalf,
     state: Arc<P1aServerState>,
     client_key: &str,
 ) {
     let accept = ws_accept_key(client_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if write_ws_with_timeout(async {
+        writer.write_all(handshake.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .is_err()
     {
-        let stream = reader.get_mut();
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(WS_READ_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(WS_WRITE_TIMEOUT));
-        let handshake = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
-            return;
-        }
+        return;
     }
 
     let my_epoch = state.active_ws_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut epoch_rx = state.epoch_tx.subscribe();
+    let _ = state.epoch_tx.send(my_epoch);
+    let observed_epoch = *epoch_rx.borrow_and_update();
+    if observed_epoch != my_epoch || state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
+        send_superseded_and_close_async(&mut writer).await;
+        return;
+    }
 
     // Fresh connection cleanly resets the live P1a session to a known listening state.
-    let active_temp = match state.session.reset(
-        Some(state.meta.run_spec.seed),
-        Some(state.meta.run_spec.audio_temperature),
-    ) {
+    let active_temp = match state
+        .session
+        .reset(
+            Some(state.meta.run_spec.seed),
+            Some(state.meta.run_spec.audio_temperature),
+        )
+        .await
+    {
         Ok(t) => t,
         Err(err) => {
             let _ =
-                write_ws_server_msg(reader.get_mut(), &P1aServerMessage::error(err.to_string()));
-            let _ = write_ws_close(reader.get_mut());
+                write_ws_server_msg_async(&mut writer, &P1aServerMessage::error(err.to_string()))
+                    .await;
+            let _ = write_ws_with_timeout(write_ws_close_async(&mut writer)).await;
             return;
         }
     };
 
+    if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
+        send_superseded_and_close_async(&mut writer).await;
+        return;
+    }
+
     let ready_msg = build_ready_message(&state.meta, active_temp, my_epoch);
-    if let Err(err) = write_ws_server_msg(reader.get_mut(), &ready_msg) {
+    if let Err(err) = write_ws_server_msg_async(&mut writer, &ready_msg).await {
         eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason=write_ready_error:{err}");
         state.event_logger.log(
             my_epoch,
@@ -871,6 +1247,14 @@ fn handle_ws_session(
         );
         return;
     }
+
+    let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
+    state.session.attach_push_channel(my_epoch, push_tx);
+    let _push_guard = PushChannelGuard {
+        session: Arc::clone(&state.session),
+        ws_epoch: my_epoch,
+    };
+
     eprintln!(
         "[serve-p1a ws#{my_epoch}] CONNECTED speak_mode={} live_mic_conditioner={} tau_speak={:.2} tau_barge={:.2}",
         state.meta.run_spec.speak_mode.as_str(),
@@ -891,49 +1275,88 @@ fn handle_ws_session(
         }),
     );
 
+    // Dedicated cancellation-safe WS frame reader task feeding `ws_in_rx` so `tokio::select!`
+    // never drops a partially read RFC 6455 frame when a push event or supersede fires.
+    let (ws_in_tx, mut ws_in_rx) =
+        tokio_mpsc::channel::<std::io::Result<Option<WsMessage>>>(WS_INBOUND_CHANNEL_CAP);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_ws_message_async(&mut reader).await;
+            let stop = matches!(res, Ok(None) | Ok(Some(WsMessage::Close)) | Err(_));
+            if ws_in_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    let mut push_open = true;
     let disconnect_reason: String;
     loop {
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-            send_superseded_and_close(reader.get_mut());
+            send_superseded_and_close_async(&mut writer).await;
             disconnect_reason = "superseded".to_string();
             break;
         }
 
-        let msg = match read_ws_message(&mut reader) {
-            Ok(Some(m)) => m,
-            Ok(None) => {
-                disconnect_reason = "client_eof".to_string();
-                break;
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                // Keep idle WebSocket alive; re-check epoch and keep waiting.
+        let msg = tokio::select! {
+            biased;
+            changed = epoch_rx.changed() => {
+                if changed.is_err() || *epoch_rx.borrow_and_update() != my_epoch {
+                    send_superseded_and_close_async(&mut writer).await;
+                    disconnect_reason = "superseded".to_string();
+                    break;
+                }
                 continue;
             }
-            Err(e) => {
-                disconnect_reason = format!("read_error: {e}");
-                break;
+            push_opt = push_rx.recv(), if push_open => {
+                if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
+                    send_superseded_and_close_async(&mut writer).await;
+                    disconnect_reason = "superseded".to_string();
+                    break;
+                }
+                match push_opt {
+                    Some(push) => {
+                        if let Err(e) = write_server_push_async(&mut writer, &push).await {
+                            disconnect_reason = format!("write_push_error: {e}");
+                            break;
+                        }
+                    }
+                    None => {
+                        push_open = false;
+                    }
+                }
+                continue;
+            }
+            ws_opt = ws_in_rx.recv() => {
+                if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
+                    send_superseded_and_close_async(&mut writer).await;
+                    disconnect_reason = "superseded".to_string();
+                    break;
+                }
+                match ws_opt {
+                    Some(Ok(Some(m))) => m,
+                    Some(Ok(None)) | None => {
+                        disconnect_reason = "client_eof".to_string();
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        disconnect_reason = format!("read_error: {e}");
+                        break;
+                    }
+                }
             }
         };
 
-        if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-            send_superseded_and_close(reader.get_mut());
-            disconnect_reason = "superseded".to_string();
-            break;
-        }
-
         match msg {
             WsMessage::Close => {
-                let _ = write_ws_close(reader.get_mut());
+                let _ = write_ws_with_timeout(write_ws_close_async(&mut writer)).await;
                 disconnect_reason = "client_close".to_string();
                 break;
             }
             WsMessage::Ping(payload) => {
-                if let Err(e) = write_ws_pong(reader.get_mut(), &payload) {
+                if let Err(e) =
+                    write_ws_with_timeout(write_ws_pong_async(&mut writer, &payload)).await
+                {
                     disconnect_reason = format!("write_pong_error: {e}");
                     break;
                 }
@@ -944,7 +1367,7 @@ fn handle_ws_session(
                     Ok(v) => v,
                     Err(e) => {
                         let err_msg = P1aServerMessage::error(format!("invalid control JSON: {e}"));
-                        if let Err(we) = write_ws_server_msg(reader.get_mut(), &err_msg) {
+                        if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
                             disconnect_reason = format!("write_error_msg: {we}");
                             break;
                         }
@@ -954,7 +1377,8 @@ fn handle_ws_session(
                 match parsed {
                     P1aClientControl::Ping { ts } => {
                         if let Err(e) =
-                            write_ws_server_msg(reader.get_mut(), &P1aServerMessage::pong(ts))
+                            write_ws_server_msg_async(&mut writer, &P1aServerMessage::pong(ts))
+                                .await
                         {
                             disconnect_reason = format!("write_pong_json_error: {e}");
                             break;
@@ -963,21 +1387,25 @@ fn handle_ws_session(
                     P1aClientControl::Reset {
                         seed,
                         audio_temperature,
-                    } => match state.session.reset(seed, audio_temperature) {
+                    } => match state.session.reset(seed, audio_temperature).await {
                         Ok(temp) => {
-                            if let Err(e) = write_ws_server_msg(
-                                reader.get_mut(),
+                            if let Err(e) = write_ws_server_msg_async(
+                                &mut writer,
                                 &P1aServerMessage::reset_ok(temp),
-                            ) {
+                            )
+                            .await
+                            {
                                 disconnect_reason = format!("write_reset_ok_error: {e}");
                                 break;
                             }
                         }
                         Err(err) => {
-                            if let Err(e) = write_ws_server_msg(
-                                reader.get_mut(),
+                            if let Err(e) = write_ws_server_msg_async(
+                                &mut writer,
                                 &P1aServerMessage::error(err.to_string()),
-                            ) {
+                            )
+                            .await
+                            {
                                 disconnect_reason = format!("write_reset_err_error: {e}");
                                 break;
                             }
@@ -985,24 +1413,82 @@ fn handle_ws_session(
                     },
                     P1aClientControl::Config { audio_temperature } => {
                         if let Some(temp) = audio_temperature {
-                            match state.session.set_audio_temperature(temp) {
+                            match state.session.set_audio_temperature(temp).await {
                                 Ok(applied) => {
-                                    if let Err(e) = write_ws_server_msg(
-                                        reader.get_mut(),
+                                    if let Err(e) = write_ws_server_msg_async(
+                                        &mut writer,
                                         &P1aServerMessage::config_ok(applied),
-                                    ) {
+                                    )
+                                    .await
+                                    {
                                         disconnect_reason = format!("write_config_ok_error: {e}");
                                         break;
                                     }
                                 }
                                 Err(err) => {
-                                    if let Err(e) = write_ws_server_msg(
-                                        reader.get_mut(),
+                                    if let Err(e) = write_ws_server_msg_async(
+                                        &mut writer,
                                         &P1aServerMessage::error(err.to_string()),
-                                    ) {
+                                    )
+                                    .await
+                                    {
                                         disconnect_reason = format!("write_config_err_error: {e}");
                                         break;
                                     }
+                                }
+                            }
+                        }
+                    }
+                    P1aClientControl::CancelTask { task_id } => {
+                        state.event_logger.log(
+                            my_epoch,
+                            "cancel_task",
+                            json!({ "task_id": task_id }),
+                        );
+                        match state.session.cancel_task(task_id).await {
+                            Ok(Some(ack)) => {
+                                if let Err(e) = write_ws_server_msg_async(&mut writer, &ack).await {
+                                    disconnect_reason = format!("write_cancel_task_error: {e}");
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                if let Err(e) = write_ws_server_msg_async(
+                                    &mut writer,
+                                    &P1aServerMessage::error(err.to_string()),
+                                )
+                                .await
+                                {
+                                    disconnect_reason = format!("write_cancel_err_error: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    P1aClientControl::ConfirmTool { call_id, approved } => {
+                        state.event_logger.log(
+                            my_epoch,
+                            "confirm_tool",
+                            json!({ "call_id": call_id, "approved": approved }),
+                        );
+                        match state.session.confirm_tool(call_id, approved).await {
+                            Ok(Some(ack)) => {
+                                if let Err(e) = write_ws_server_msg_async(&mut writer, &ack).await {
+                                    disconnect_reason = format!("write_confirm_tool_error: {e}");
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                if let Err(e) = write_ws_server_msg_async(
+                                    &mut writer,
+                                    &P1aServerMessage::error(err.to_string()),
+                                )
+                                .await
+                                {
+                                    disconnect_reason = format!("write_confirm_err_error: {e}");
+                                    break;
                                 }
                             }
                         }
@@ -1013,10 +1499,12 @@ fn handle_ws_session(
                 let pcm_16k = match pcm_le_i16_bytes_to_f32(&bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        if let Err(we) = write_ws_server_msg(
-                            reader.get_mut(),
+                        if let Err(we) = write_ws_server_msg_async(
+                            &mut writer,
                             &P1aServerMessage::error(e.to_string()),
-                        ) {
+                        )
+                        .await
+                        {
                             disconnect_reason = format!("write_pcm_err_error: {we}");
                             break;
                         }
@@ -1029,14 +1517,14 @@ fn handle_ws_session(
                         pcm_16k.len(),
                         AUDIO_IN_SAMPLES_PER_CHUNK
                     ));
-                    if let Err(we) = write_ws_server_msg(reader.get_mut(), &err_msg) {
+                    if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
                         disconnect_reason = format!("write_frame_len_err_error: {we}");
                         break;
                     }
                     continue;
                 }
 
-                match state.session.step_chunk(pcm_16k) {
+                match state.session.step_chunk(pcm_16k).await {
                     Ok(out) => {
                         let audio_samples = out.audio_pcm_24k.as_ref().map_or(0, Vec::len);
                         let chunk_audio_ms =
@@ -1210,7 +1698,7 @@ fn handle_ws_session(
                             );
                         }
                         let telemetry = P1aServerMessage::from_chunk_output(&out);
-                        if let Err(e) = write_ws_server_msg(reader.get_mut(), &telemetry) {
+                        if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
                             disconnect_reason = format!("write_telemetry_error: {e}");
                             break;
                         }
@@ -1218,13 +1706,16 @@ fn handle_ws_session(
                             && !pcm_24k.is_empty()
                         {
                             let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-                            if let Err(e) = write_ws_binary(reader.get_mut(), &raw) {
+                            if let Err(e) =
+                                write_ws_with_timeout(write_ws_binary_async(&mut writer, &raw))
+                                    .await
+                            {
                                 disconnect_reason = format!("write_audio_error: {e}");
                                 break;
                             }
                         }
                         if out.needs_post_turn_asr
-                            && let Ok(Some(tr)) = state.session.run_post_turn_asr()
+                            && let Ok(Some(tr)) = state.session.run_post_turn_asr().await
                         {
                             eprintln!(
                                 "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} interrupted={} kv_compacted={} text={:?}",
@@ -1255,17 +1746,19 @@ fn handle_ws_session(
                                 );
                             }
                             let tr_msg = P1aServerMessage::from_user_transcript(&tr);
-                            if let Err(e) = write_ws_server_msg(reader.get_mut(), &tr_msg) {
+                            if let Err(e) = write_ws_server_msg_async(&mut writer, &tr_msg).await {
                                 disconnect_reason = format!("write_user_asr_error: {e}");
                                 break;
                             }
                         }
                     }
                     Err(err) => {
-                        if let Err(e) = write_ws_server_msg(
-                            reader.get_mut(),
+                        if let Err(e) = write_ws_server_msg_async(
+                            &mut writer,
                             &P1aServerMessage::error(err.to_string()),
-                        ) {
+                        )
+                        .await
+                        {
                             disconnect_reason = format!("write_step_err_error: {e}");
                             break;
                         }
@@ -1275,6 +1768,7 @@ fn handle_ws_session(
         }
     }
 
+    reader_task.abort();
     eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
     state.event_logger.log(
         my_epoch,
@@ -1283,39 +1777,56 @@ fn handle_ws_session(
     );
 }
 
-fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
-    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
-    let mut reader = BufReader::new(stream);
+async fn handle_client_async(stream: TokioTcpStream, state: Arc<P1aServerState>) {
+    let _ = stream.set_nodelay(true);
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = TokioBufReader::new(read_half);
 
-    let req = match read_http_head(&mut reader, MAX_HTTP_HEADER_BYTES) {
-        Ok(Some(req)) => req,
-        Ok(None) => return,
-        Err(err) => {
-            let _ = write_json_response(
-                reader.get_mut(),
-                400,
-                "Bad Request",
-                &json!({ "ok": false, "error": err.to_string() }),
-            );
+    let req = match tokio::time::timeout(
+        HTTP_TIMEOUT,
+        read_http_head_async(&mut reader, MAX_HTTP_HEADER_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(req))) => req,
+        Ok(Ok(None)) | Err(_) => return,
+        Ok(Err(err)) => {
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_json_response_async(
+                    &mut write_half,
+                    400,
+                    "Bad Request",
+                    &json!({ "ok": false, "error": err.to_string() }),
+                ),
+            )
+            .await;
             return;
         }
     };
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
-            let _ = write_http_response(
-                reader.get_mut(),
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                "no-cache",
-                P1A_UI_HTML.as_bytes(),
-            );
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_http_response_async(
+                    &mut write_half,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    "no-cache",
+                    P1A_UI_HTML.as_bytes(),
+                ),
+            )
+            .await;
         }
         ("GET", "/api/health") => {
             let payload = build_health_payload(&state);
-            let _ = write_json_response(reader.get_mut(), 200, "OK", &payload);
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_json_response_async(&mut write_half, 200, "OK", &payload),
+            )
+            .await;
         }
         ("GET", "/ws") => {
             let is_ws = req
@@ -1324,47 +1835,150 @@ fn handle_client(stream: TcpStream, state: Arc<P1aServerState>) {
                 .map(|v| v.eq_ignore_ascii_case("websocket"))
                 .unwrap_or(false);
             let Some(ws_key) = req.headers.get("sec-websocket-key").cloned() else {
-                let _ = write_json_response(
-                    reader.get_mut(),
-                    400,
-                    "Bad Request",
-                    &json!({ "ok": false, "error": "missing Sec-WebSocket-Key header" }),
-                );
+                let _ = tokio::time::timeout(
+                    HTTP_TIMEOUT,
+                    write_json_response_async(
+                        &mut write_half,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": "missing Sec-WebSocket-Key header" }),
+                    ),
+                )
+                .await;
                 return;
             };
             if !is_ws {
-                let _ = write_json_response(
-                    reader.get_mut(),
-                    426,
-                    "Upgrade Required",
-                    &json!({ "ok": false, "error": "expected Upgrade: websocket" }),
-                );
+                let _ = tokio::time::timeout(
+                    HTTP_TIMEOUT,
+                    write_json_response_async(
+                        &mut write_half,
+                        426,
+                        "Upgrade Required",
+                        &json!({ "ok": false, "error": "expected Upgrade: websocket" }),
+                    ),
+                )
+                .await;
                 return;
             }
-            handle_ws_session(reader, state, &ws_key);
+            handle_ws_session_async(reader, write_half, state, &ws_key).await;
         }
         ("OPTIONS", _) => {
-            let _ = write_http_response(
-                reader.get_mut(),
-                204,
-                "No Content",
-                "text/plain",
-                "no-store",
-                b"",
-            );
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_http_response_async(
+                    &mut write_half,
+                    204,
+                    "No Content",
+                    "text/plain",
+                    "no-store",
+                    b"",
+                ),
+            )
+            .await;
         }
         _ => {
-            let _ = write_json_response(
-                reader.get_mut(),
-                404,
-                "Not Found",
-                &json!({ "ok": false, "error": format!("route not found: {} {}", req.method, req.path) }),
-            );
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_json_response_async(
+                    &mut write_half,
+                    404,
+                    "Not Found",
+                    &json!({ "ok": false, "error": format!("route not found: {} {}", req.method, req.path) }),
+                ),
+            )
+            .await;
         }
     }
 }
 
-/// Runs the zero-dependency HTTP/1.1 + RFC 6455 WebSocket accept loop on a bound `TcpListener`
+/// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop on a bound `tokio::net::TcpListener`
+/// over any async [`P1aSessionPort`] implementation (production GPU worker or in-memory test adapter).
+pub async fn serve_p1a_async(
+    listener: TokioTcpListener,
+    meta: P1aServerMetadata,
+    session: Arc<dyn P1aSessionPort>,
+    log_file: Option<PathBuf>,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> Result<()> {
+    let event_logger = Arc::new(EventLogger::open(log_file)?);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let (epoch_tx, _epoch_rx) = watch::channel(0u64);
+    let state = Arc::new(P1aServerState {
+        meta,
+        active_ws_epoch: AtomicU64::new(0),
+        epoch_tx,
+        active_connections: Arc::clone(&active_conns),
+        event_logger,
+        session,
+    });
+
+    loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        let accept_res = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(rx) = shutdown.as_mut() {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break;
+            }
+            res = listener.accept() => res,
+        };
+        let (mut stream, _) = match accept_res {
+            Ok(conn) => conn,
+            Err(err) => {
+                eprintln!("[lfm3-duplex serve-p1a] accept error: {err}");
+                continue;
+            }
+        };
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_json_response_async(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({ "ok": false, "error": "too many concurrent connections" }),
+                ),
+            )
+            .await;
+            continue;
+        }
+        let conn_guard = ActiveConnGuard {
+            counter: Arc::clone(&active_conns),
+        };
+        let state_clone = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _guard = conn_guard;
+            handle_client_async(stream, state_clone).await;
+        });
+    }
+    Ok(())
+}
+
+fn build_p1a_tokio_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_name("lfm3-duplex-p1a-rt")
+        .enable_all()
+        .build()
+        .map_err(|e| DuplexError::Protocol(format!("build tokio runtime: {e}")))
+}
+
+/// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop on a standard `std::net::TcpListener`
 /// over any [`P1aSessionPort`] implementation (production GPU worker or in-memory test adapter).
 pub fn serve_p1a_listener(
     listener: TcpListener,
@@ -1373,63 +1987,37 @@ pub fn serve_p1a_listener(
     log_file: Option<PathBuf>,
     shutdown: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
-    let event_logger = Arc::new(EventLogger::open(log_file)?);
-    let active_conns = Arc::new(AtomicUsize::new(0));
-    let state = Arc::new(P1aServerState {
-        meta,
-        active_ws_epoch: AtomicU64::new(0),
-        active_connections: Arc::clone(&active_conns),
-        event_logger,
-        session,
-    });
-
-    for incoming in listener.incoming() {
-        if shutdown
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
-            break;
-        }
-        let stream = match incoming {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("[lfm3-duplex serve-p1a] accept error: {err}");
-                continue;
-            }
-        };
-        if shutdown
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
-            break;
-        }
-        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_CONCURRENT_CONNS {
-            active_conns.fetch_sub(1, Ordering::AcqRel);
-            let mut s = stream;
-            let _ = write_json_response(
-                &mut s,
-                503,
-                "Service Unavailable",
-                &json!({ "ok": false, "error": "too many concurrent connections" }),
-            );
-            continue;
-        }
-        let conn_guard = ActiveConnGuard {
-            counter: Arc::clone(&active_conns),
-        };
-        let state_clone = Arc::clone(&state);
-        thread::spawn(move || {
-            let _guard = conn_guard;
-            handle_client(stream, state_clone);
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| DuplexError::Protocol(format!("set listener nonblocking: {e}")))?;
+    let rt = build_p1a_tokio_runtime()?;
+    rt.block_on(async move {
+        let tokio_listener = TokioTcpListener::from_std(listener)
+            .map_err(|e| DuplexError::Protocol(format!("adopt std TcpListener into tokio: {e}")))?;
+        let shutdown_rx = shutdown.map(|flag| {
+            let (tx, rx) = watch::channel(flag.load(Ordering::Acquire));
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    tick.tick().await;
+                    if flag.load(Ordering::Acquire) {
+                        let _ = tx.send(true);
+                        break;
+                    }
+                    if tx.is_closed() {
+                        break;
+                    }
+                }
+            });
+            rx
         });
-    }
-    Ok(())
+        serve_p1a_async(tokio_listener, meta, session, log_file, shutdown_rx).await
+    })
 }
 
-/// Loads static-merged `V14c` + `P1aGatesV2` on a dedicated serialized GPU worker thread,
+/// Loads static-merged `V14c` + `P1aGatesV2` on a dedicated serialized blocking GPU worker thread,
 /// runs Metal/Codec warmup, prints `READY http://<host>:<port>`, and serves the real-time
-/// WebSocket + Browser AEC voice console indefinitely.
+/// `tokio` WebSocket + Browser AEC voice console indefinitely.
 pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     config.run_spec.validate()?;
     let worker_policy = config.run_spec.front_model_policy()?;
@@ -1437,8 +2025,8 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
     let worker_stats = Arc::clone(&runtime_stats);
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<ReadyMetadata>>(1);
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ReadyMetadata>>(1);
 
     let worker_model_dir = config.model_dir.clone();
     let worker_gates_path = config.gates_path.clone();
@@ -1525,7 +2113,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 return;
             }
 
-            while let Ok(cmd) = cmd_rx.recv() {
+            while let Some(cmd) = cmd_rx.blocking_recv() {
                 match cmd {
                     WorkerCmd::Reset {
                         seed,
@@ -1570,10 +2158,6 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         DuplexError::Protocol("P1a GPU worker exited before becoming ready".into())
     })??;
 
-    let bind_addr = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&bind_addr)
-        .map_err(|e| DuplexError::Protocol(format!("bind {bind_addr}: {e}")))?;
-
     let model_name = config
         .model_dir
         .file_name()
@@ -1599,18 +2183,27 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let session: Arc<dyn P1aSessionPort> =
         Arc::new(WorkerP1aSessionPort::new(cmd_tx, runtime_stats));
 
-    eprintln!(
-        "[lfm3-duplex serve-p1a] Ready (loop_depth={}, audio_temperature={:.2}, log_file={:?}, ws=ws://{}:{}/ws)",
-        ready.loop_depth,
-        ready.run_spec.audio_temperature,
-        config.log_file.as_ref().map(|p| p.display().to_string()),
-        config.host,
-        config.port,
-    );
-    println!("READY http://{}:{}", config.host, config.port);
-    let _ = std::io::stdout().flush();
+    let rt = build_p1a_tokio_runtime()?;
+    let bind_addr = format!("{}:{}", config.host, config.port);
+    let log_file_for_msg = config.log_file.as_ref().map(|p| p.display().to_string());
+    let host = config.host;
+    let port = config.port;
+    let log_file = config.log_file;
+    rt.block_on(async move {
+        let listener = TokioTcpListener::bind(&bind_addr)
+            .await
+            .map_err(|e| DuplexError::Protocol(format!("bind {bind_addr}: {e}")))?;
+        eprintln!(
+            "[lfm3-duplex serve-p1a] Ready (tokio runtime, loop_depth={}, audio_temperature={:.2}, log_file={:?}, ws=ws://{host}:{port}/ws)",
+            ready.loop_depth,
+            ready.run_spec.audio_temperature,
+            log_file_for_msg,
+        );
+        println!("READY http://{host}:{port}");
+        let _ = std::io::stdout().flush();
 
-    serve_p1a_listener(listener, meta, session, config.log_file, None)
+        serve_p1a_async(listener, meta, session, log_file, None).await
+    })
 }
 
 #[cfg(test)]
@@ -1620,7 +2213,94 @@ mod tests {
         clause_audio::SpeakMode,
         p1a_run_spec::{P1aBackend, P1aPrecision},
     };
-    use std::{collections::BTreeSet, io::Cursor};
+    use std::{
+        collections::BTreeSet,
+        io::{BufReader, Cursor, Read},
+        net::TcpStream,
+    };
+
+    fn read_ws_message_sync<R: Read>(reader: &mut R) -> std::io::Result<Option<WsMessage>> {
+        let mut frag_opcode: Option<u8> = None;
+        let mut frag_buf: Vec<u8> = Vec::new();
+        loop {
+            let mut hdr = [0u8; 2];
+            match reader.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+            let fin = (hdr[0] & 0x80) != 0;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len7 = hdr[1] & 0x7F;
+            let payload_len: usize = match len7 {
+                0..=125 => usize::from(len7),
+                126 => {
+                    let mut ext = [0u8; 2];
+                    reader.read_exact(&mut ext)?;
+                    usize::from(u16::from_be_bytes(ext))
+                }
+                127 => {
+                    let mut ext = [0u8; 8];
+                    reader.read_exact(&mut ext)?;
+                    usize::try_from(u64::from_be_bytes(ext)).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let mask_key = if masked {
+                let mut mk = [0u8; 4];
+                reader.read_exact(&mut mk)?;
+                Some(mk)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; payload_len];
+            if payload_len > 0 {
+                reader.read_exact(&mut payload)?;
+            }
+            if let Some(mk) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mk[i & 3];
+                }
+            }
+            match opcode {
+                0x8 => return Ok(Some(WsMessage::Close)),
+                0x9 => return Ok(Some(WsMessage::Ping(payload))),
+                0xA => return Ok(Some(WsMessage::Pong(payload))),
+                0x1 | 0x2 if fin => {
+                    return Ok(Some(if opcode == 0x1 {
+                        WsMessage::Text(String::from_utf8(payload).unwrap())
+                    } else {
+                        WsMessage::Binary(payload)
+                    }));
+                }
+                0x1 | 0x2 => {
+                    frag_opcode = Some(opcode);
+                    frag_buf = payload;
+                }
+                0x0 => {
+                    frag_buf.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(Some(if frag_opcode == Some(0x1) {
+                            WsMessage::Text(String::from_utf8(frag_buf).unwrap())
+                        } else {
+                            WsMessage::Binary(frag_buf)
+                        }));
+                    }
+                }
+                other => panic!("unexpected opcode 0x{other:x}"),
+            }
+        }
+    }
 
     #[test]
     fn rfc6455_websocket_accept_key_matches_official_vector() {
@@ -1631,30 +2311,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ws_frame_roundtrip_handles_masked_client_and_server_frames() {
+    #[tokio::test]
+    async fn ws_frame_roundtrip_handles_masked_client_and_server_frames() {
         // 1. Server-to-client unmasked text + 16-bit binary frame (5,120 bytes = 160 ms PCM)
         let mut wire = Vec::new();
-        write_ws_text(&mut wire, "{\"type\":\"ready\"}").unwrap();
+        write_ws_text_async(&mut wire, "{\"type\":\"ready\"}")
+            .await
+            .unwrap();
         let pcm_bytes = vec![0x2Au8; 5120];
-        write_ws_binary(&mut wire, &pcm_bytes).unwrap();
-        write_ws_pong(&mut wire, b"ok").unwrap();
-        write_ws_close(&mut wire).unwrap();
+        write_ws_binary_async(&mut wire, &pcm_bytes).await.unwrap();
+        write_ws_pong_async(&mut wire, b"ok").await.unwrap();
+        write_ws_close_async(&mut wire).await.unwrap();
 
         let mut cur = Cursor::new(wire);
         assert_eq!(
-            read_ws_message(&mut cur).unwrap(),
+            read_ws_message_async(&mut cur).await.unwrap(),
             Some(WsMessage::Text("{\"type\":\"ready\"}".into()))
         );
         assert_eq!(
-            read_ws_message(&mut cur).unwrap(),
+            read_ws_message_async(&mut cur).await.unwrap(),
             Some(WsMessage::Binary(pcm_bytes))
         );
         assert_eq!(
-            read_ws_message(&mut cur).unwrap(),
+            read_ws_message_async(&mut cur).await.unwrap(),
             Some(WsMessage::Pong(b"ok".to_vec()))
         );
-        assert_eq!(read_ws_message(&mut cur).unwrap(), Some(WsMessage::Close));
+        assert_eq!(
+            read_ws_message_async(&mut cur).await.unwrap(),
+            Some(WsMessage::Close)
+        );
 
         // 2. Masked fragmented client text frame
         let mask = [0x37u8, 0xFA, 0x21, 0x3D];
@@ -1677,7 +2362,7 @@ mod tests {
         }
         let mut cur2 = Cursor::new(masked_wire);
         assert_eq!(
-            read_ws_message(&mut cur2).unwrap(),
+            read_ws_message_async(&mut cur2).await.unwrap(),
             Some(WsMessage::Text("{\"type\":\"reset\"}".into()))
         );
     }
@@ -1735,6 +2420,7 @@ mod tests {
             barge_in_total: 1,
             kv_compacted_total: 2,
         });
+        let (epoch_tx, _epoch_rx) = watch::channel(1u64);
         let state = P1aServerState {
             meta: P1aServerMetadata {
                 model_name: "v19_merged_model".into(),
@@ -1753,6 +2439,7 @@ mod tests {
                 live_mic_conditioner_enabled: true,
             },
             active_ws_epoch: AtomicU64::new(1),
+            epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(2)),
             event_logger: logger,
             session,
@@ -1800,9 +2487,11 @@ mod tests {
             },
             live_mic_conditioner_enabled: true,
         };
+        let (epoch_tx, _epoch_rx) = watch::channel(1u64);
         let state = P1aServerState {
             meta: meta.clone(),
             active_ws_epoch: AtomicU64::new(1),
+            epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(1)),
             event_logger: Arc::new(EventLogger::open(None).unwrap()),
             session: Arc::new(InMemoryP1aSessionPort::new(0.45)),
@@ -2056,7 +2745,7 @@ mod tests {
         }
 
         fn recv_raw(&mut self) -> Option<WsMessage> {
-            read_ws_message(&mut self.reader).unwrap()
+            read_ws_message_sync(&mut self.reader).unwrap()
         }
 
         fn recv_server_msg(&mut self) -> P1aServerMessage {
@@ -2248,15 +2937,15 @@ mod tests {
             other => panic!("expected client1 Ready, got {other:?}"),
         }
 
-        // Client 2 takes ownership of the live session (epoch -> 2).
+        // Client 2 takes ownership of the live session (epoch -> 2), immediately pushing
+        // `superseded` + WS Close to Client 1 via `tokio::sync::watch` without Client 1
+        // having to send another frame.
         let mut client2 = TestWsClient::connect(server.addr, "BBBBBBBBBBBBBBBBBBBBBB==");
         match client2.recv_server_msg() {
             P1aServerMessage::Ready { session_epoch, .. } => assert_eq!(session_epoch, 2),
             other => panic!("expected client2 Ready, got {other:?}"),
         }
 
-        // Any subsequent activity on Client 1 immediately yields `superseded` + WS Close.
-        client1.send_control(&P1aClientControl::Ping { ts: Some(json!(1)) });
         match client1.recv_server_msg() {
             P1aServerMessage::Superseded { message } => {
                 assert!(message.contains("newer WebSocket session"));
@@ -2343,5 +3032,488 @@ mod tests {
 
         ws.send_close();
         assert_eq!(ws.recv_raw(), Some(WsMessage::Close));
+    }
+
+    struct AsyncLoopbackServer {
+        addr: std::net::SocketAddr,
+        shutdown_tx: watch::Sender<bool>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl AsyncLoopbackServer {
+        async fn start(session: Arc<dyn P1aSessionPort>) -> Self {
+            let listener = TokioTcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind async loopback 127.0.0.1:0");
+            let addr = listener.local_addr().expect("local_addr");
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let meta = test_metadata();
+            let task = tokio::spawn(async move {
+                let _ = serve_p1a_async(listener, meta, session, None, Some(shutdown_rx)).await;
+            });
+            Self {
+                addr,
+                shutdown_tx,
+                task: Some(task),
+            }
+        }
+
+        async fn stop(mut self) {
+            let _ = self.shutdown_tx.send(true);
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+        }
+    }
+
+    impl Drop for AsyncLoopbackServer {
+        fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    struct AsyncTestWsClient {
+        reader: TokioBufReader<OwnedReadHalf>,
+        writer: OwnedWriteHalf,
+    }
+
+    impl AsyncTestWsClient {
+        async fn connect(addr: std::net::SocketAddr, key: &str) -> Self {
+            let mut stream = TokioTcpStream::connect(addr)
+                .await
+                .expect("async connect ws");
+            let req = format!(
+                "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let (read_half, writer) = stream.into_split();
+            let mut reader = TokioBufReader::new(read_half);
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                reader.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let head_str = String::from_utf8(head).unwrap();
+            assert!(
+                head_str.starts_with("HTTP/1.1 101 Switching Protocols"),
+                "unexpected handshake: {head_str}"
+            );
+            let expected_accept = ws_accept_key(key);
+            assert!(
+                head_str.contains(&format!("Sec-WebSocket-Accept: {expected_accept}")),
+                "missing accept key {expected_accept} in {head_str}"
+            );
+            Self { reader, writer }
+        }
+
+        async fn send_masked_frame(&mut self, opcode: u8, payload: &[u8]) {
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut hdr = Vec::with_capacity(14 + payload.len());
+            hdr.push(0x80 | (opcode & 0x0F));
+            let len = payload.len();
+            if len <= 125 {
+                hdr.push(0x80 | (len as u8));
+            } else if len <= u16::MAX as usize {
+                hdr.push(0x80 | 126);
+                hdr.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                hdr.push(0x80 | 127);
+                hdr.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            hdr.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                hdr.push(b ^ mask[i & 3]);
+            }
+            self.writer.write_all(&hdr).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn send_control(&mut self, ctrl: &P1aClientControl) {
+            let json = serde_json::to_string(ctrl).unwrap();
+            self.send_masked_frame(0x1, json.as_bytes()).await;
+        }
+
+        async fn send_binary(&mut self, data: &[u8]) {
+            self.send_masked_frame(0x2, data).await;
+        }
+
+        async fn send_ping(&mut self, data: &[u8]) {
+            self.send_masked_frame(0x9, data).await;
+        }
+
+        async fn send_close(&mut self) {
+            self.send_masked_frame(0x8, &1000u16.to_be_bytes()).await;
+        }
+
+        async fn recv_raw(&mut self) -> Option<WsMessage> {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                read_ws_message_async(&mut self.reader),
+            )
+            .await
+            .expect("ws recv timed out")
+            .expect("ws recv io error")
+        }
+
+        async fn recv_server_msg(&mut self) -> P1aServerMessage {
+            match self.recv_raw().await {
+                Some(WsMessage::Text(text)) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                    panic!("failed to parse P1aServerMessage from {text:?}: {e}")
+                }),
+                other => panic!("expected text P1aServerMessage, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn async_loopback_server_pushes_tool_and_background_events_while_client_is_silent() {
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "DDDDDDDDDDDDDDDDDDDDDD==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready {
+                session_epoch: 1,
+                ..
+            }
+        ));
+
+        // Wait briefly for `attach_push_channel` to settle (runs right after `Ready` send).
+        for _ in 0..50 {
+            if port.has_attached_push_channel() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(port.has_attached_push_channel());
+
+        // Client sends ZERO PCM frames and ZERO control messages; server asynchronously pushes
+        // ToolCallEvent, BackgroundTaskEvent, and 24 kHz announcement audio in real time.
+        let tool_ev = P1aServerMessage::ToolCallEvent {
+            call_id: "tc-101".into(),
+            tool_name: "get_current_time".into(),
+            mode: ToolExecMode::Foreground,
+            side_effect: ToolSideEffect::ReadOnly,
+            status: AsyncTaskStatus::Completed,
+            turn_epoch: Some(1),
+            task_id: None,
+            elapsed_ms: Some(4),
+            summary: Some("2026-12-28 11:45".into()),
+            error: None,
+            awaiting_confirmation: false,
+        };
+        let bg_ev = P1aServerMessage::BackgroundTaskEvent {
+            task_id: "bg-202".into(),
+            tool_name: Some("delegate_background".into()),
+            status: AsyncTaskStatus::Completed,
+            elapsed_ms: Some(3_420),
+            summary: Some("报告已整理完成".into()),
+            error: None,
+            queued_for_announcement: true,
+        };
+        let announce_pcm: Vec<f32> = (0..480).map(|i| ((i as f32) * 0.1).sin() * 0.2).collect();
+
+        assert!(port.push_server_message(tool_ev.clone()));
+        assert!(port.push_server_message(bg_ev.clone()));
+        assert!(port.push_server_event(P1aServerPush::AudioPcm24k(announce_pcm.clone())));
+
+        assert_eq!(ws.recv_server_msg().await, tool_ev);
+        assert_eq!(ws.recv_server_msg().await, bg_ev);
+        match ws.recv_raw().await {
+            Some(WsMessage::Binary(raw)) => {
+                let decoded = pcm_le_i16_bytes_to_f32(&raw).unwrap();
+                assert_eq!(decoded.len(), announce_pcm.len());
+                assert!((decoded[10] - announce_pcm[10]).abs() < 2e-4);
+            }
+            other => panic!("expected pushed binary 24 kHz audio frame, got {other:?}"),
+        }
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn async_loopback_new_connection_immediately_supersedes_idle_previous_client() {
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
+
+        let mut client1 = AsyncTestWsClient::connect(server.addr, "EEEEEEEEEEEEEEEEEEEEEE==").await;
+        assert!(matches!(
+            client1.recv_server_msg().await,
+            P1aServerMessage::Ready {
+                session_epoch: 1,
+                ..
+            }
+        ));
+
+        // Client 1 stays completely silent while Client 2 connects and takes over.
+        let t0 = Instant::now();
+        let mut client2 = AsyncTestWsClient::connect(server.addr, "FFFFFFFFFFFFFFFFFFFFFF==").await;
+        assert!(matches!(
+            client2.recv_server_msg().await,
+            P1aServerMessage::Ready {
+                session_epoch: 2,
+                ..
+            }
+        ));
+
+        // Client 1 must be woken immediately by `tokio::sync::watch` without sending any frame.
+        match client1.recv_server_msg().await {
+            P1aServerMessage::Superseded { message } => {
+                assert!(message.contains("newer WebSocket session"));
+            }
+            other => panic!("expected immediate Superseded on idle client1, got {other:?}"),
+        }
+        assert_eq!(client1.recv_raw().await, Some(WsMessage::Close));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "supersede took too long: {:?}",
+            t0.elapsed()
+        );
+
+        client2.send_close().await;
+        assert_eq!(client2.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn async_loopback_cancel_task_and_confirm_tool_controls_roundtrip_and_dispatch() {
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "GGGGGGGGGGGGGGGGGGGGGG==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        // 1. Uplink cancel_task -> dispatched and acknowledged with BackgroundTaskEvent(Cancelled).
+        ws.send_control(&P1aClientControl::CancelTask {
+            task_id: "bg-77".into(),
+        })
+        .await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::BackgroundTaskEvent {
+                task_id,
+                status,
+                queued_for_announcement,
+                ..
+            } => {
+                assert_eq!(task_id, "bg-77");
+                assert_eq!(status, AsyncTaskStatus::Cancelled);
+                assert!(!queued_for_announcement);
+            }
+            other => panic!("expected BackgroundTaskEvent ack, got {other:?}"),
+        }
+
+        // 2. Uplink confirm_tool (approved=true and approved=false) -> dispatched with exact args.
+        ws.send_control(&P1aClientControl::ConfirmTool {
+            call_id: "tc-approve".into(),
+            approved: true,
+        })
+        .await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::ToolCallEvent {
+                call_id,
+                status,
+                side_effect,
+                awaiting_confirmation,
+                ..
+            } => {
+                assert_eq!(call_id, "tc-approve");
+                assert_eq!(status, AsyncTaskStatus::Running);
+                assert_eq!(side_effect, ToolSideEffect::Mutating);
+                assert!(!awaiting_confirmation);
+            }
+            other => panic!("expected ToolCallEvent approved ack, got {other:?}"),
+        }
+
+        ws.send_control(&P1aClientControl::ConfirmTool {
+            call_id: "tc-deny".into(),
+            approved: false,
+        })
+        .await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::ToolCallEvent {
+                call_id,
+                status,
+                awaiting_confirmation,
+                ..
+            } => {
+                assert_eq!(call_id, "tc-deny");
+                assert_eq!(status, AsyncTaskStatus::Cancelled);
+                assert!(!awaiting_confirmation);
+            }
+            other => panic!("expected ToolCallEvent denied ack, got {other:?}"),
+        }
+
+        assert_eq!(port.cancel_task_calls(), vec!["bg-77".to_string()]);
+        assert_eq!(
+            port.confirm_tool_calls(),
+            vec![("tc-approve".into(), true), ("tc-deny".into(), false)]
+        );
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn async_loopback_full_legacy_protocol_and_worker_thread_isolation_work_end_to_end() {
+        // Verify WorkerP1aSessionPort bridges tokio async calls to a dedicated blocking std::thread
+        // without blocking the tokio executor.
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
+        let worker_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
+        let worker_thread = thread::spawn(move || {
+            let mut temp = 0.4_f32;
+            while let Some(cmd) = cmd_rx.blocking_recv() {
+                match cmd {
+                    WorkerCmd::Reset {
+                        audio_temperature,
+                        reply,
+                        ..
+                    } => {
+                        if let Some(t) = audio_temperature {
+                            temp = t;
+                        }
+                        let _ = reply.send(Ok(temp));
+                    }
+                    WorkerCmd::SetConfig {
+                        audio_temperature,
+                        reply,
+                    } => {
+                        temp = audio_temperature;
+                        let _ = reply.send(Ok(temp));
+                    }
+                    WorkerCmd::StepChunk { reply, .. } => {
+                        let _ = reply.send(Ok(LiveP1aChunkOutput {
+                            chunk_index: 0,
+                            turn_id: 1,
+                            state: P1aLiveState::Speaking,
+                            event: Some("SPEAK_ONSET".into()),
+                            flush_playback: false,
+                            text_delta: "好的".into(),
+                            audio_pcm_24k: Some(vec![0.15_f32; 320]),
+                            p_spk: 0.9,
+                            p_bc: 0.02,
+                            p_barge: 0.0,
+                            rms_db: -25.0,
+                            snr_db: 12.0,
+                            is_speech: true,
+                            latency_ms: 8.0,
+                            gate_ms: 0.1,
+                            ttfa_mixed_ms: Some(8.0),
+                            ttfa_first_audio_ms: Some(12.0),
+                            audio_temperature: temp,
+                            clause_index: 1,
+                            turn_audio_ms: 160,
+                            echo_corr: 0.0,
+                            echo_resid_rms_db: -25.0,
+                            echo_suppressed: false,
+                            needs_post_turn_asr: true,
+                            kv_compacted: false,
+                        }));
+                    }
+                    WorkerCmd::RunPostTurnAsr { reply } => {
+                        let _ = reply.send(Ok(Some(LiveUserTranscript {
+                            turn_id: 1,
+                            text: "现在几点了".into(),
+                            asr_ms: 40.0,
+                            interrupted: false,
+                            kv_compacted: false,
+                        })));
+                    }
+                }
+            }
+        });
+
+        let worker_port = Arc::new(WorkerP1aSessionPort::new(cmd_tx, worker_stats));
+        let server =
+            AsyncLoopbackServer::start(Arc::clone(&worker_port) as Arc<dyn P1aSessionPort>).await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "HHHHHHHHHHHHHHHHHHHHHH==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready {
+                session_epoch: 1,
+                ..
+            }
+        ));
+
+        // 160 ms PCM -> telemetry + binary 24 kHz audio + user_transcript via dedicated blocking thread.
+        let in_pcm = pcm_f32_to_le_i16_bytes(&vec![0.05_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        ws.send_binary(&in_pcm).await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry {
+                text_delta,
+                audio_samples,
+                ..
+            } => {
+                assert_eq!(text_delta, "好的");
+                assert_eq!(audio_samples, 320);
+            }
+            other => panic!("expected Telemetry, got {other:?}"),
+        }
+        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(b)) if b.len() == 640));
+        match ws.recv_server_msg().await {
+            P1aServerMessage::UserTranscript { text, .. } => assert_eq!(text, "现在几点了"),
+            other => panic!("expected UserTranscript, got {other:?}"),
+        }
+
+        // Legacy controls + RFC 6455 ping still work seamlessly.
+        ws.send_control(&P1aClientControl::Config {
+            audio_temperature: Some(0.55),
+        })
+        .await;
+        assert_eq!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::config_ok(0.55)
+        );
+
+        ws.send_control(&P1aClientControl::Reset {
+            seed: Some(7),
+            audio_temperature: Some(0.3),
+        })
+        .await;
+        assert_eq!(ws.recv_server_msg().await, P1aServerMessage::reset_ok(0.3));
+
+        ws.send_control(&P1aClientControl::Ping {
+            ts: Some(json!(42)),
+        })
+        .await;
+        assert_eq!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::pong(Some(json!(42)))
+        );
+
+        ws.send_ping(b"ok").await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Pong(b"ok".to_vec())));
+
+        // Server push also works on WorkerP1aSessionPort without touching GPU thread.
+        let push_msg = P1aServerMessage::BackgroundTaskEvent {
+            task_id: "bg-worker-1".into(),
+            tool_name: Some("delegate_background".into()),
+            status: AsyncTaskStatus::Running,
+            elapsed_ms: Some(250),
+            summary: Some("正在后台整理".into()),
+            error: None,
+            queued_for_announcement: false,
+        };
+        assert!(worker_port.push_server_event(P1aServerPush::Message(push_msg.clone())));
+        assert_eq!(ws.recv_server_msg().await, push_msg);
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+        drop(worker_port);
+        worker_thread.join().expect("worker thread exited cleanly");
     }
 }

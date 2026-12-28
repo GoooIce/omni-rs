@@ -1,12 +1,10 @@
 //! Zero-dependency HTTP/1.1 head parsing, response writing, RFC 4648 Base64 encoding,
 //! and little-endian signed 16-bit PCM encoding helpers used by `serve-p1a`.
 
-use std::{
-    collections::HashMap,
-    io::{BufRead, Read, Write},
-};
+use std::collections::HashMap;
 
 use serde_json::Value;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{DuplexError, Result};
 
@@ -87,36 +85,7 @@ pub fn pcm_le_i16_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>> {
-    let mut raw = Vec::new();
-    let mut limited = reader.take((max_bytes.saturating_add(1)) as u64);
-    let n = limited
-        .read_until(b'\n', &mut raw)
-        .map_err(|e| DuplexError::Protocol(format!("HTTP read failed: {e}")))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if raw.len() > max_bytes {
-        return Err(DuplexError::Protocol(format!(
-            "HTTP headers exceed {max_bytes} byte cap"
-        )));
-    }
-    let line = String::from_utf8(raw)
-        .map_err(|e| DuplexError::Protocol(format!("non-UTF-8 HTTP headers: {e}")))?;
-    Ok(Some(line))
-}
-
-/// Reads and parses an HTTP/1.1 request line and headers from `reader` up through the blank
-/// `\r\n` terminator without consuming any bytes belonging to the request body or upgraded
-/// WebSocket stream. Returns `Ok(None)` on clean EOF before any bytes arrive.
-pub fn read_http_head<R: BufRead>(
-    reader: &mut R,
-    max_header_bytes: usize,
-) -> Result<Option<HttpHead>> {
-    let Some(request_line) = read_bounded_line(reader, max_header_bytes)? else {
-        return Ok(None);
-    };
-    let mut total_bytes = request_line.len();
+fn parse_request_line(request_line: &str) -> Result<(String, String)> {
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
     let method = parts
@@ -131,11 +100,49 @@ pub fn read_http_head<R: BufRead>(
         .next()
         .unwrap_or(raw_target)
         .to_string();
+    Ok((method, path))
+}
+
+async fn read_bounded_line_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut raw = Vec::new();
+    let mut limited = AsyncReadExt::take(reader, (max_bytes.saturating_add(1)) as u64);
+    let n = limited
+        .read_until(b'\n', &mut raw)
+        .await
+        .map_err(|e| DuplexError::Protocol(format!("HTTP read failed: {e}")))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        return Err(DuplexError::Protocol(format!(
+            "HTTP headers exceed {max_bytes} byte cap"
+        )));
+    }
+    let line = String::from_utf8(raw)
+        .map_err(|e| DuplexError::Protocol(format!("non-UTF-8 HTTP headers: {e}")))?;
+    Ok(Some(line))
+}
+
+/// Reads and parses an HTTP/1.1 request line and headers from an async `reader` up through the
+/// blank `\r\n` terminator without consuming any bytes belonging to the request body or upgraded
+/// WebSocket stream. Returns `Ok(None)` on clean EOF before any bytes arrive.
+pub async fn read_http_head_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_header_bytes: usize,
+) -> Result<Option<HttpHead>> {
+    let Some(request_line) = read_bounded_line_async(reader, max_header_bytes).await? else {
+        return Ok(None);
+    };
+    let mut total_bytes = request_line.len();
+    let (method, path) = parse_request_line(&request_line)?;
 
     let mut headers = HashMap::new();
     loop {
         let remaining = max_header_bytes.saturating_sub(total_bytes);
-        let Some(line) = read_bounded_line(reader, remaining)? else {
+        let Some(line) = read_bounded_line_async(reader, remaining).await? else {
             return Err(DuplexError::Protocol(
                 "unexpected EOF while reading HTTP headers".into(),
             ));
@@ -162,9 +169,21 @@ pub fn read_http_head<R: BufRead>(
     }))
 }
 
+fn format_http_header(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    cache_control: &str,
+    content_len: usize,
+) -> String {
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {content_len}\r\nCache-Control: {cache_control}\r\nConnection: close\r\n\r\n"
+    )
+}
+
 /// Writes an HTTP/1.1 response with `Content-Type`, `Content-Length`, `Cache-Control`, and
-/// `Connection: close`.
-pub fn write_http_response<W: Write>(
+/// `Connection: close` over a `tokio::io::AsyncWrite` stream.
+pub async fn write_http_response_async<W: AsyncWrite + Unpin>(
     writer: &mut W,
     status: u16,
     reason: &str,
@@ -172,24 +191,21 @@ pub fn write_http_response<W: Write>(
     cache_control: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    write!(
-        writer,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache_control}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )?;
-    writer.write_all(body)?;
-    writer.flush()
+    let head = format_http_header(status, reason, content_type, cache_control, body.len());
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(body).await?;
+    writer.flush().await
 }
 
-/// Writes a UTF-8 JSON HTTP/1.1 response with `Cache-Control: no-store`.
-pub fn write_json_response<W: Write>(
+/// Writes a UTF-8 JSON HTTP/1.1 response with `Cache-Control: no-store` over `tokio::io::AsyncWrite`.
+pub async fn write_json_response_async<W: AsyncWrite + Unpin>(
     writer: &mut W,
     status: u16,
     reason: &str,
     payload: &Value,
 ) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    write_http_response(
+    write_http_response_async(
         writer,
         status,
         reason,
@@ -197,12 +213,13 @@ pub fn write_json_response<W: Write>(
         "no-store",
         &bytes,
     )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufReader, Cursor};
+    use std::io::Cursor;
 
     #[test]
     fn base64_encode_matches_rfc4648_vectors() {
@@ -227,16 +244,17 @@ mod tests {
         assert!(pcm_le_i16_bytes_to_f32(&[1, 2, 3]).is_err());
     }
 
-    #[test]
-    fn read_http_head_preserves_pipelined_ws_bytes_and_enforces_header_cap() {
+    #[tokio::test]
+    async fn read_http_head_async_preserves_pipelined_ws_bytes_and_enforces_header_cap() {
         let mut wire = Vec::new();
         wire.extend_from_slice(
             b"GET /ws?token=abc HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         );
         wire.extend_from_slice(b"WS_TAIL_BYTES");
 
-        let mut reader = BufReader::new(Cursor::new(wire));
-        let head = read_http_head(&mut reader, 4096)
+        let mut reader = tokio::io::BufReader::new(Cursor::new(wire));
+        let head = read_http_head_async(&mut reader, 4096)
+            .await
             .expect("read head")
             .expect("some head");
         assert_eq!(head.method, "GET");
@@ -251,27 +269,34 @@ mod tests {
         );
 
         let mut tail = Vec::new();
-        reader.read_to_end(&mut tail).expect("read tail");
+        reader.read_to_end(&mut tail).await.expect("read tail");
         assert_eq!(tail, b"WS_TAIL_BYTES");
 
         // Header cap rejects an oversized single line even without a newline terminator.
         let oversized = vec![b'A'; 2048];
-        let mut over_reader = BufReader::new(Cursor::new(oversized));
-        assert!(read_http_head(&mut over_reader, 128).is_err());
+        let mut over_reader = tokio::io::BufReader::new(Cursor::new(oversized));
+        assert!(read_http_head_async(&mut over_reader, 128).await.is_err());
 
         // Mid-header EOF is rejected; clean empty EOF yields Ok(None).
         let mut truncated =
-            BufReader::new(Cursor::new(b"GET / HTTP/1.1\r\nHost: x\r\n".as_slice()));
-        assert!(read_http_head(&mut truncated, 4096).is_err());
+            tokio::io::BufReader::new(Cursor::new(b"GET / HTTP/1.1\r\nHost: x\r\n".as_slice()));
+        assert!(read_http_head_async(&mut truncated, 4096).await.is_err());
 
-        let mut empty = BufReader::new(Cursor::new(Vec::<u8>::new()));
-        assert!(read_http_head(&mut empty, 4096).unwrap().is_none());
+        let mut empty = tokio::io::BufReader::new(Cursor::new(Vec::<u8>::new()));
+        assert!(
+            read_http_head_async(&mut empty, 4096)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
-    #[test]
-    fn write_json_response_emits_expected_http_headers_and_body() {
+    #[tokio::test]
+    async fn write_json_response_async_emits_expected_http_headers_and_body() {
         let mut out = Vec::new();
-        write_json_response(&mut out, 200, "OK", &serde_json::json!({"ok": true})).unwrap();
+        write_json_response_async(&mut out, 200, "OK", &serde_json::json!({"ok": true}))
+            .await
+            .unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(rendered.contains("Content-Type: application/json; charset=utf-8\r\n"));

@@ -32,11 +32,14 @@ pub use live_session::{
 };
 pub use p1a_engine::{P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, summarize_p1a_outputs};
 pub use p1a_gate::{P1aGateConfigV2, P1aGatesV2};
-pub use p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage};
+pub use p1a_protocol::{
+    AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
+    ToolSideEffect,
+};
 pub use p1a_run_spec::{P1aBackend, P1aPrecision, P1aRunSpec};
 pub use p1a_server::{
-    InMemoryP1aSessionPort, P1aServerConfig, P1aServerMetadata, P1aSessionPort,
-    WorkerP1aSessionPort, serve_p1a, serve_p1a_listener,
+    InMemoryP1aSessionPort, P1aServerConfig, P1aServerMetadata, P1aServerPush, P1aSessionFuture,
+    P1aSessionPort, WorkerP1aSessionPort, serve_p1a, serve_p1a_async, serve_p1a_listener,
 };
 pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
 pub use protocol::{

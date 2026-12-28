@@ -1025,6 +1025,14 @@
               const tVal = Number(msg.audio_temperature).toFixed(2);
               elAudioTempVal.textContent = tVal;
               elTempBadge.textContent = `T=${tVal}`;
+            } else if (msg.type === 'tool_call_event' || msg.type === 'background_task_event') {
+              // Wave 1 defensive dispatch; full tool/background task cards land in Wave 3.
+              if (msg.summary || msg.error) {
+                const label = msg.type === 'tool_call_event'
+                  ? `工具 ${msg.tool_name || msg.call_id || ''}`.trim()
+                  : `后台任务 ${msg.task_id || ''}`.trim();
+                appendMessage('system', label, String(msg.summary || msg.error));
+              }
             } else if (msg.type === 'error' || msg.type === 'superseded') {
               showError(msg.message || '服务端返回错误');
             }
