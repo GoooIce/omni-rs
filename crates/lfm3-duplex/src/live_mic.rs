@@ -5,6 +5,8 @@
 
 use std::collections::VecDeque;
 use std::f32::consts::PI;
+use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,36 @@ use crate::protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OU
 
 /// Default number of consecutive pure-idle listening chunks before rolling lead reset (~2.88 s).
 pub const DEFAULT_IDLE_LEAD_RESET_CHUNKS: usize = 18;
+
+/// Soft guardrail for continuous single-turn `LISTENING` KV writes (`375 * 160 ms = 60.0 s`,
+/// `750` audio tokens) even when `has_had_speech == true` prevents the 2.88 s idle reset.
+pub const DEFAULT_LISTEN_GUARDRAIL_CHUNKS: usize = 375;
+
+/// Near-window token budget ceiling for `Progressive compaction` (`ADR-0022`).
+pub const NEAR_WINDOW_MAX_TOKENS: usize = 512;
+
+/// Hard minimum number of recent complete entries always retained in the near window.
+pub const NEAR_WINDOW_MIN_ENTRIES: usize = 2;
+
+/// Maximum Unicode character length retained for a single entry's `user_text` transcript.
+pub const MAX_HISTORY_USER_TEXT_CHARS: usize = 240;
+
+/// Minimum evicted entries accumulated before triggering an async `Session summary` refresh.
+pub const SESSION_SUMMARY_TRIGGER_ENTRIES: usize = 2;
+
+/// Minimum evicted tokens accumulated before triggering an async `Session summary` refresh.
+pub const SESSION_SUMMARY_TRIGGER_TOKENS: usize = 120;
+
+/// Hard token ceiling for the rolling `Session summary` slot (`ADR-0022`).
+pub const SESSION_SUMMARY_MAX_TOKENS: usize = 200;
+
+/// Hard Unicode character ceiling for the rolling `Session summary` slot (~150–180 Chinese chars).
+pub const SESSION_SUMMARY_MAX_CHARS: usize = 180;
+
+const MAX_PENDING_SUMMARY_ENTRIES: usize = 32;
+
+/// Shared token-counting callback (`Arc` so `LiveTextHistory` stays `Clone + Send + Sync`).
+pub type TokenCounter = Arc<dyn Fn(&str) -> usize + Send + Sync>;
 
 /// Configuration for conservative real-time microphone conditioning (`serve-p1a`).
 #[derive(Clone, Copy, Debug)]
@@ -265,27 +297,52 @@ pub enum LiveIdleLeadAction {
     /// Multi-turn (`completed_turns > 0`): user activity resumed after `PauseKvWrites`;
     /// replay buffered pre-roll chunks into preserved `TextCache` before stepping current chunk.
     ResumeWithPreRoll,
+    /// Single-turn continuous listening reached `listen_guardrail_chunks` (`375` chunks = `60.0 s`
+    /// = `750` audio tokens) without triggering `SPEAK_ONSET`: losslessly restore from
+    /// `committed_history_checkpoint` + listening reopen while preserving committed history and
+    /// `Session summary`.
+    ListenGuardrailReset,
 }
 
-/// Pure, unit-testable pre-speech idle rolling tracker for `LiveP1aSession`.
+/// Pure, unit-testable pre-speech idle rolling tracker + 60 s listening guardrail for `LiveP1aSession`.
 #[derive(Clone, Debug)]
 pub struct LiveIdleLeadTracker {
     threshold_chunks: usize,
+    listen_guardrail_chunks: usize,
     pure_silent_chunks: usize,
+    listening_kv_chunks_written: usize,
     kv_paused: bool,
 }
 
 impl LiveIdleLeadTracker {
     pub fn new(threshold_chunks: usize) -> Self {
+        Self::with_guardrail(threshold_chunks, DEFAULT_LISTEN_GUARDRAIL_CHUNKS)
+    }
+
+    pub fn with_guardrail(threshold_chunks: usize, listen_guardrail_chunks: usize) -> Self {
         Self {
             threshold_chunks: threshold_chunks.max(4),
+            listen_guardrail_chunks: listen_guardrail_chunks.max(4),
             pure_silent_chunks: 0,
+            listening_kv_chunks_written: 0,
             kv_paused: false,
         }
     }
 
     pub fn threshold_chunks(&self) -> usize {
         self.threshold_chunks
+    }
+
+    pub fn listen_guardrail_chunks(&self) -> usize {
+        self.listen_guardrail_chunks
+    }
+
+    pub fn set_listen_guardrail_chunks(&mut self, chunks: usize) {
+        self.listen_guardrail_chunks = chunks.max(4);
+    }
+
+    pub fn listening_kv_chunks_written(&self) -> usize {
+        self.listening_kv_chunks_written
     }
 
     pub fn is_kv_paused(&self) -> bool {
@@ -298,11 +355,13 @@ impl LiveIdleLeadTracker {
 
     pub fn reset_session(&mut self) {
         self.pure_silent_chunks = 0;
+        self.listening_kv_chunks_written = 0;
         self.kv_paused = false;
     }
 
     pub fn reset_turn(&mut self) {
         self.pure_silent_chunks = 0;
+        self.listening_kv_chunks_written = 0;
         self.kv_paused = false;
     }
 
@@ -313,7 +372,18 @@ impl LiveIdleLeadTracker {
             self.pure_silent_chunks = 0;
             if self.kv_paused {
                 self.kv_paused = false;
+                self.listening_kv_chunks_written =
+                    self.listening_kv_chunks_written.saturating_add(1);
+                if self.listening_kv_chunks_written >= self.listen_guardrail_chunks {
+                    self.listening_kv_chunks_written = 1;
+                    return LiveIdleLeadAction::ListenGuardrailReset;
+                }
                 return LiveIdleLeadAction::ResumeWithPreRoll;
+            }
+            self.listening_kv_chunks_written = self.listening_kv_chunks_written.saturating_add(1);
+            if self.listening_kv_chunks_written >= self.listen_guardrail_chunks {
+                self.listening_kv_chunks_written = 1;
+                return LiveIdleLeadAction::ListenGuardrailReset;
             }
             return LiveIdleLeadAction::Normal;
         }
@@ -326,10 +396,18 @@ impl LiveIdleLeadTracker {
         if self.pure_silent_chunks >= self.threshold_chunks {
             self.pure_silent_chunks = 0;
             if completed_turns == 0 {
+                self.listening_kv_chunks_written = 1;
                 return LiveIdleLeadAction::ResetPrefillCache;
             }
             self.kv_paused = true;
             return LiveIdleLeadAction::PauseKvWrites;
+        }
+
+        self.listening_kv_chunks_written = self.listening_kv_chunks_written.saturating_add(1);
+        if self.listening_kv_chunks_written >= self.listen_guardrail_chunks {
+            self.pure_silent_chunks = 0;
+            self.listening_kv_chunks_written = 1;
+            return LiveIdleLeadAction::ListenGuardrailReset;
         }
         LiveIdleLeadAction::Normal
     }
@@ -777,6 +855,33 @@ impl LiveTurnAudioBuffer {
         self.recording = false;
     }
 
+    /// Resets the current turn recording while retaining only the latest `pre_roll_chunks` (3)
+    /// audio chunks as pre-roll (used by the 60 s continuous listening soft guardrail even when
+    /// `recording == true`).
+    pub fn reset_turn_keep_recent_pre_roll(&mut self) {
+        if self.recording && !self.captured.is_empty() {
+            let max_keep_samples = self.pre_roll_chunks * AUDIO_IN_SAMPLES_PER_CHUNK;
+            let keep_start = self.captured.len().saturating_sub(max_keep_samples);
+            let tail = self.captured[keep_start..].to_vec();
+            self.pre_roll.clear();
+            for chunk in tail.chunks(AUDIO_IN_SAMPLES_PER_CHUNK) {
+                if !chunk.is_empty() {
+                    if self.pre_roll.len() == self.pre_roll_chunks {
+                        self.pre_roll.pop_front();
+                    }
+                    self.pre_roll.push_back(chunk.to_vec());
+                }
+            }
+        }
+        self.captured.clear();
+        self.recording = false;
+    }
+
+    #[cfg(test)]
+    pub fn pre_roll_len(&self) -> usize {
+        self.pre_roll.len()
+    }
+
     pub fn seed_from_chunks<'a>(&mut self, chunks: impl IntoIterator<Item = &'a [f32]>) {
         self.pre_roll.clear();
         self.captured.clear();
@@ -883,24 +988,254 @@ impl LiveHistoryEntry {
     }
 }
 
-/// Bounded multi-turn compacted text history for `LiveP1aSession` (`serve-p1a`).
+/// Lightweight conservative token estimator used in weight-free tests or when no real
+/// tokenizer callback is attached. Counts non-ASCII characters (CJK) as ~1 token each and
+/// ASCII runs at ~4 chars/token (always `>= 1` for non-empty text).
+pub fn estimate_text_tokens(text: &str) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut non_ascii = 0usize;
+    let mut ascii = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    (non_ascii + ascii.div_ceil(4)).max(1)
+}
+
+/// Estimates total prompt tokens occupied by one [`LiveHistoryEntry`] (including ChatML role
+/// headers / `<think></think>` / tool framing overhead).
+pub fn estimate_entry_tokens_with<F: Fn(&str) -> usize>(
+    entry: &LiveHistoryEntry,
+    count_fn: &F,
+) -> usize {
+    match entry {
+        LiveHistoryEntry::Qa {
+            user_text,
+            assistant_text,
+        } => 12 + count_fn(user_text) + count_fn(assistant_text),
+        LiveHistoryEntry::ToolInteraction {
+            user_text,
+            tool_call_xml,
+            tool_response_text,
+            final_assistant_text,
+            ..
+        } => {
+            let mut total =
+                24 + count_fn(user_text) + count_fn(tool_call_xml) + count_fn(tool_response_text);
+            if let Some(final_text) = final_assistant_text
+                && !final_text.trim().is_empty()
+            {
+                total += 8 + count_fn(final_text);
+            }
+            total
+        }
+        LiveHistoryEntry::BackgroundAnnouncement {
+            task_id,
+            summary,
+            spoken_text,
+            ..
+        } => {
+            let mut total = 14 + count_fn(task_id) + count_fn(summary);
+            if !spoken_text.trim().is_empty() {
+                total += 8 + count_fn(spoken_text);
+            }
+            total
+        }
+    }
+}
+
+/// Truncates a single entry's `user_text` safely to `<= MAX_HISTORY_USER_TEXT_CHARS` Unicode
+/// characters so an anomalously long ASR transcript cannot blow out the near-window budget.
+pub fn sanitize_history_user_text(user_text: &str) -> String {
+    let trimmed = user_text.trim();
+    if trimmed.is_empty() {
+        return "（语音提问）".to_string();
+    }
+    let count = trimmed.chars().count();
+    if count <= MAX_HISTORY_USER_TEXT_CHARS {
+        return trimmed.to_string();
+    }
+    let keep = MAX_HISTORY_USER_TEXT_CHARS.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Sanitizes and hard-truncates a rolling `Session summary` to both `<= max_chars` Unicode
+/// characters and `<= max_tokens` tokens, stripping any stray ChatML or tool XML control tags.
+pub fn truncate_session_summary(
+    raw: &str,
+    max_chars: usize,
+    max_tokens: usize,
+    counter: Option<&TokenCounter>,
+) -> String {
+    let mut cleaned = raw.trim().to_string();
+    for marker in [
+        "<|startoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tools>",
+        "</tools>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    ] {
+        cleaned = cleaned.replace(marker, "");
+    }
+    let compact: String = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.is_empty() || max_chars == 0 || max_tokens == 0 {
+        return String::new();
+    }
+
+    let count_toks = |s: &str| -> usize {
+        if let Some(c) = counter {
+            c(s)
+        } else {
+            estimate_text_tokens(s)
+        }
+    };
+
+    let chars: Vec<char> = compact.chars().collect();
+    let mut end = chars.len().min(max_chars);
+    let mut candidate: String = chars[..end].iter().collect();
+    while end > 0 && count_toks(&candidate) > max_tokens {
+        end -= 1;
+        candidate = chars[..end].iter().collect();
+    }
+    candidate.trim().to_string()
+}
+
+/// One evicted near-window entry queued for asynchronous rolling merge into `Session summary`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSummaryItem {
+    seq: u64,
+    entry: LiveHistoryEntry,
+    tokens: usize,
+}
+
+/// Snapshot payload handed to the async background `Session summary` task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummaryJob {
+    pub existing_summary: Option<String>,
+    pub evicted_entries: Vec<LiveHistoryEntry>,
+    pub up_to_seq: u64,
+    pub pending_tokens: usize,
+}
+
+/// Token-budget-driven `Progressive compaction` text history for `LiveP1aSession` (`ADR-0022`).
 ///
-/// Stores completed QA turns, G1-complete tool interactions, and Wave 3 background
-/// announcements as compact text so rebuilding `TextCache` between turns eliminates raw
-/// `<|audio|>` KV bloat while preventing identical-reply attractors.
-#[derive(Clone, Debug)]
+/// Retains the recent near window within `NEAR_WINDOW_MAX_TOKENS (512)` while guaranteeing at
+/// least `NEAR_WINDOW_MIN_ENTRIES (2)` complete entries, queues evicted turns in
+/// `pending_summary_entries` for asynchronous `Session summary` rolling compression, and tracks
+/// monotonic `history_revision` / `summary_revision` for two-tier `Conversation checkpoint`.
+#[derive(Clone)]
 pub struct LiveTextHistory {
     entries: VecDeque<LiveHistoryEntry>,
-    max_turns: usize,
+    entry_tokens: VecDeque<usize>,
+    total_tokens: usize,
+    max_tokens: usize,
+    min_entries: usize,
+    max_turns: Option<usize>,
+    token_counter: Option<TokenCounter>,
+    pending_summary_entries: VecDeque<PendingSummaryItem>,
+    pending_summary_tokens: usize,
+    next_evict_seq: u64,
+    session_summary: Option<String>,
     history_revision: u64,
+    summary_revision: u64,
+}
+
+impl fmt::Debug for LiveTextHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveTextHistory")
+            .field("entries_len", &self.entries.len())
+            .field("total_tokens", &self.total_tokens)
+            .field("max_tokens", &self.max_tokens)
+            .field("min_entries", &self.min_entries)
+            .field("max_turns", &self.max_turns)
+            .field("pending_summary_len", &self.pending_summary_entries.len())
+            .field("pending_summary_tokens", &self.pending_summary_tokens)
+            .field("has_session_summary", &self.session_summary.is_some())
+            .field("history_revision", &self.history_revision)
+            .field("summary_revision", &self.summary_revision)
+            .finish()
+    }
 }
 
 impl LiveTextHistory {
+    /// Creates a count-capped history (backward-compatible constructor used by explicit-cap tests)
+    /// while still enforcing `NEAR_WINDOW_MAX_TOKENS`.
     pub fn new(max_turns: usize) -> Self {
+        let cap = max_turns.max(1);
         Self {
-            entries: VecDeque::with_capacity(max_turns.max(1) + 1),
-            max_turns: max_turns.max(1),
+            entries: VecDeque::with_capacity(cap + 1),
+            entry_tokens: VecDeque::with_capacity(cap + 1),
+            total_tokens: 0,
+            max_tokens: NEAR_WINDOW_MAX_TOKENS,
+            min_entries: cap.min(NEAR_WINDOW_MIN_ENTRIES),
+            max_turns: Some(cap),
+            token_counter: None,
+            pending_summary_entries: VecDeque::new(),
+            pending_summary_tokens: 0,
+            next_evict_seq: 0,
+            session_summary: None,
             history_revision: 0,
+            summary_revision: 0,
+        }
+    }
+
+    /// Creates a pure token-budget-driven near-window history (`ADR-0022`).
+    pub fn with_token_budget(max_tokens: usize, min_entries: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(8),
+            entry_tokens: VecDeque::with_capacity(8),
+            total_tokens: 0,
+            max_tokens: max_tokens.max(32),
+            min_entries: min_entries.max(1),
+            max_turns: None,
+            token_counter: None,
+            pending_summary_entries: VecDeque::new(),
+            pending_summary_tokens: 0,
+            next_evict_seq: 0,
+            session_summary: None,
+            history_revision: 0,
+            summary_revision: 0,
+        }
+    }
+
+    /// Attaches a real tokenizer callback (or test estimator) and recounts cached entry lengths.
+    pub fn set_token_counter(&mut self, counter: TokenCounter) {
+        self.token_counter = Some(counter);
+        let mut total = 0usize;
+        self.entry_tokens.clear();
+        for entry in &self.entries {
+            let toks = self.count_entry_tokens(entry);
+            self.entry_tokens.push_back(toks);
+            total = total.saturating_add(toks);
+        }
+        self.total_tokens = total;
+        self.evict_to_budget();
+    }
+
+    fn count_entry_tokens(&self, entry: &LiveHistoryEntry) -> usize {
+        if let Some(ref counter) = self.token_counter {
+            estimate_entry_tokens_with(entry, &|s| counter(s))
+        } else {
+            estimate_entry_tokens_with(entry, &estimate_text_tokens)
         }
     }
 
@@ -908,10 +1243,102 @@ impl LiveTextHistory {
         self.history_revision
     }
 
+    pub fn summary_revision(&self) -> u64 {
+        self.summary_revision
+    }
+
+    pub fn total_tokens(&self) -> usize {
+        self.total_tokens
+    }
+
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    pub fn min_entries(&self) -> usize {
+        self.min_entries
+    }
+
+    pub fn pending_summary_len(&self) -> usize {
+        self.pending_summary_entries.len()
+    }
+
+    pub fn pending_summary_tokens(&self) -> usize {
+        self.pending_summary_tokens
+    }
+
+    pub fn session_summary(&self) -> Option<&str> {
+        self.session_summary.as_deref()
+    }
+
+    /// Returns `true` when evicted entries have accumulated enough volume to trigger an async
+    /// `Session summary` refresh (`>= 2` entries OR `>= 120` evicted tokens).
+    pub fn should_trigger_summary(&self) -> bool {
+        self.pending_summary_entries.len() >= SESSION_SUMMARY_TRIGGER_ENTRIES
+            || self.pending_summary_tokens >= SESSION_SUMMARY_TRIGGER_TOKENS
+    }
+
+    /// Captures a read-only [`SessionSummaryJob`] if the trigger threshold is met.
+    pub fn snapshot_summary_job(&self) -> Option<SessionSummaryJob> {
+        if !self.should_trigger_summary() {
+            return None;
+        }
+        let up_to_seq = self.pending_summary_entries.back()?.seq;
+        let evicted_entries = self
+            .pending_summary_entries
+            .iter()
+            .map(|item| item.entry.clone())
+            .collect();
+        Some(SessionSummaryJob {
+            existing_summary: self.session_summary.clone(),
+            evicted_entries,
+            up_to_seq,
+            pending_tokens: self.pending_summary_tokens,
+        })
+    }
+
+    /// Applies an asynchronously computed rolling `Session summary`, hard-truncating it to
+    /// `<= SESSION_SUMMARY_MAX_CHARS (180)` chars and `<= SESSION_SUMMARY_MAX_TOKENS (200)` tokens,
+    /// draining merged `pending_summary_entries` up to `up_to_seq`, and bumping `summary_revision`.
+    pub fn apply_session_summary(&mut self, raw_summary: &str, up_to_seq: u64) -> bool {
+        let clean = truncate_session_summary(
+            raw_summary,
+            SESSION_SUMMARY_MAX_CHARS,
+            SESSION_SUMMARY_MAX_TOKENS,
+            self.token_counter.as_ref(),
+        );
+        if clean.is_empty() {
+            return false;
+        }
+        while let Some(front) = self.pending_summary_entries.front() {
+            if front.seq <= up_to_seq {
+                if let Some(removed) = self.pending_summary_entries.pop_front() {
+                    self.pending_summary_tokens =
+                        self.pending_summary_tokens.saturating_sub(removed.tokens);
+                }
+            } else {
+                break;
+            }
+        }
+        self.session_summary = Some(clean);
+        self.summary_revision = self.summary_revision.saturating_add(1);
+        true
+    }
+
     pub fn clear(&mut self) {
-        if !self.entries.is_empty() {
-            self.entries.clear();
+        let had_entries = !self.entries.is_empty();
+        let had_summary = self.session_summary.is_some();
+        self.entries.clear();
+        self.entry_tokens.clear();
+        self.total_tokens = 0;
+        self.pending_summary_entries.clear();
+        self.pending_summary_tokens = 0;
+        self.session_summary = None;
+        if had_entries {
             self.history_revision = self.history_revision.saturating_add(1);
+        }
+        if had_summary {
+            self.summary_revision = self.summary_revision.saturating_add(1);
         }
     }
 
@@ -954,20 +1381,61 @@ impl LiveTextHistory {
     }
 
     fn clean_user_text(user_text: &str) -> String {
-        let u = user_text.trim();
-        if u.is_empty() {
-            "（语音提问）".to_string()
-        } else {
-            u.to_string()
+        sanitize_history_user_text(user_text)
+    }
+
+    fn evict_to_budget(&mut self) -> bool {
+        let mut evicted_any = false;
+        while self.entries.len() > 1
+            && ((self.entries.len() > self.min_entries && self.total_tokens > self.max_tokens)
+                || self.max_turns.is_some_and(|cap| self.entries.len() > cap))
+        {
+            if let (Some(entry), Some(toks)) =
+                (self.entries.pop_front(), self.entry_tokens.pop_front())
+            {
+                self.total_tokens = self.total_tokens.saturating_sub(toks);
+                self.next_evict_seq = self.next_evict_seq.saturating_add(1);
+                if self.pending_summary_entries.len() >= MAX_PENDING_SUMMARY_ENTRIES
+                    && let Some(dropped) = self.pending_summary_entries.pop_front()
+                {
+                    self.pending_summary_tokens =
+                        self.pending_summary_tokens.saturating_sub(dropped.tokens);
+                }
+                self.pending_summary_tokens = self.pending_summary_tokens.saturating_add(toks);
+                self.pending_summary_entries.push_back(PendingSummaryItem {
+                    seq: self.next_evict_seq,
+                    entry,
+                    tokens: toks,
+                });
+                evicted_any = true;
+            } else {
+                break;
+            }
         }
+        evicted_any
     }
 
     fn push_entry_bounded(&mut self, entry: LiveHistoryEntry) {
-        if self.entries.len() == self.max_turns {
-            self.entries.pop_front();
-        }
+        let toks = self.count_entry_tokens(&entry);
         self.entries.push_back(entry);
+        self.entry_tokens.push_back(toks);
+        self.total_tokens = self.total_tokens.saturating_add(toks);
+        let _ = self.evict_to_budget();
         self.history_revision = self.history_revision.saturating_add(1);
+    }
+
+    fn recount_entry_at(&mut self, idx: usize) {
+        if let Some(entry) = self.entries.get(idx) {
+            let new_toks = self.count_entry_tokens(entry);
+            if let Some(old_toks) = self.entry_tokens.get_mut(idx) {
+                self.total_tokens = self
+                    .total_tokens
+                    .saturating_sub(*old_toks)
+                    .saturating_add(new_toks);
+                *old_toks = new_toks;
+            }
+        }
+        let _ = self.evict_to_budget();
     }
 
     /// Appends a completed QA turn, skipping empty assistant replies and deduplicating consecutive
@@ -1045,7 +1513,8 @@ impl LiveTextHistory {
         if trimmed.is_empty() {
             return false;
         }
-        for entry in self.entries.iter_mut().rev() {
+        let mut updated_idx = None;
+        for (idx, entry) in self.entries.iter_mut().enumerate().rev() {
             if let LiveHistoryEntry::ToolInteraction {
                 call_id: id,
                 final_assistant_text: slot,
@@ -1054,9 +1523,14 @@ impl LiveTextHistory {
                 && id == call_id
             {
                 *slot = Some(trimmed.to_string());
-                self.history_revision = self.history_revision.saturating_add(1);
-                return true;
+                updated_idx = Some(idx);
+                break;
             }
+        }
+        if let Some(idx) = updated_idx {
+            self.recount_entry_at(idx);
+            self.history_revision = self.history_revision.saturating_add(1);
+            return true;
         }
         false
     }
@@ -1067,7 +1541,9 @@ impl LiveTextHistory {
         if trimmed.is_empty() {
             return false;
         }
-        for entry in self.entries.iter_mut().rev() {
+        let clean = sanitize_history_user_text(trimmed);
+        let mut updated_idx = None;
+        for (idx, entry) in self.entries.iter_mut().enumerate().rev() {
             if let LiveHistoryEntry::ToolInteraction {
                 call_id: id,
                 user_text: slot,
@@ -1075,10 +1551,15 @@ impl LiveTextHistory {
             } = entry
                 && id == call_id
             {
-                *slot = trimmed.to_string();
-                self.history_revision = self.history_revision.saturating_add(1);
-                return true;
+                *slot = clean;
+                updated_idx = Some(idx);
+                break;
             }
+        }
+        if let Some(idx) = updated_idx {
+            self.recount_entry_at(idx);
+            self.history_revision = self.history_revision.saturating_add(1);
+            return true;
         }
         false
     }
@@ -1116,7 +1597,8 @@ impl LiveTextHistory {
         if trimmed.is_empty() {
             return false;
         }
-        for entry in self.entries.iter_mut().rev() {
+        let mut updated_idx = None;
+        for (idx, entry) in self.entries.iter_mut().enumerate().rev() {
             if let LiveHistoryEntry::BackgroundAnnouncement {
                 task_id: id,
                 spoken_text: slot,
@@ -1125,9 +1607,14 @@ impl LiveTextHistory {
                 && id == task_id
             {
                 *slot = trimmed.to_string();
-                self.history_revision = self.history_revision.saturating_add(1);
-                return true;
+                updated_idx = Some(idx);
+                break;
             }
+        }
+        if let Some(idx) = updated_idx {
+            self.recount_entry_at(idx);
+            self.history_revision = self.history_revision.saturating_add(1);
+            return true;
         }
         false
     }
@@ -1148,7 +1635,7 @@ impl LiveTextHistory {
 
 impl Default for LiveTextHistory {
     fn default() -> Self {
-        Self::new(5)
+        Self::with_token_budget(NEAR_WINDOW_MAX_TOKENS, NEAR_WINDOW_MIN_ENTRIES)
     }
 }
 
@@ -1540,5 +2027,139 @@ mod tests {
             hist.turns(),
             vec![("现在几点了".to_string(), "现在是中午12点整。".to_string())]
         );
+    }
+
+    #[test]
+    fn token_budget_near_window_evicts_to_512_tokens_and_enforces_2_entry_floor() {
+        let mut hist = LiveTextHistory::default();
+        assert_eq!(hist.max_tokens(), NEAR_WINDOW_MAX_TOKENS);
+        assert_eq!(hist.min_entries(), NEAR_WINDOW_MIN_ENTRIES);
+        // Deterministic 1-char = 1-token counter for exact boundary checks.
+        hist.set_token_counter(Arc::new(|s: &str| s.chars().count()));
+
+        // 1. Two huge entries (> 512 tokens combined) MUST BOTH stay due to >=2 hard floor!
+        let long_u1 = "问".repeat(180);
+        let long_a1 = "答".repeat(180);
+        let long_u2 = "再".repeat(180);
+        let long_a2 = "回".repeat(180);
+        assert!(hist.push_turn(&long_u1, &long_a1));
+        assert!(hist.push_turn(&long_u2, &long_a2));
+        assert_eq!(
+            hist.len(),
+            2,
+            "must retain at least 2 entries even over 512 tok"
+        );
+        assert!(hist.total_tokens() > NEAR_WINDOW_MAX_TOKENS);
+        assert_eq!(hist.pending_summary_len(), 0);
+        assert!(!hist.should_trigger_summary());
+
+        // 2. Pushing a 3rd entry evicts entry #1 into pending_summary_entries and bumps history_revision!
+        let rev_before = hist.history_revision();
+        assert!(hist.push_turn("第三个问题", "第三个简短回答。"));
+        assert_eq!(
+            hist.len(),
+            2,
+            "must evict oldest down to 2-entry floor when over 512 tok"
+        );
+        assert!(hist.history_revision() > rev_before);
+        assert_eq!(hist.pending_summary_len(), 1);
+        assert!(
+            hist.pending_summary_tokens() >= SESSION_SUMMARY_TRIGGER_TOKENS,
+            "single large evicted turn (>=120 tok) must cross token trigger threshold"
+        );
+        assert!(hist.should_trigger_summary());
+
+        // 3. Two small evicted entries (< 120 tok total) cross the >=2 entries threshold!
+        let mut small = LiveTextHistory::with_token_budget(80, NEAR_WINDOW_MIN_ENTRIES);
+        small.set_token_counter(Arc::new(|s: &str| s.chars().count()));
+        assert!(small.push_turn("问题一", "回答一")); // ~18 tok
+        assert!(small.push_turn("问题二", "回答二")); // ~18 tok
+        assert!(small.push_turn("问题三", "回答三")); // ~18 tok
+        assert!(small.push_turn("问题四", "回答四")); // ~18 tok (72 <= 80)
+        assert_eq!(small.pending_summary_len(), 0);
+        assert!(small.push_turn("问题五", "回答五")); // 90 > 80 -> evicts 1
+        assert_eq!(small.pending_summary_len(), 1);
+        assert!(!small.should_trigger_summary());
+        assert!(small.push_turn("问题六", "回答六")); // evicts 2nd -> crosses >=2 entries!
+        assert_eq!(small.pending_summary_len(), 2);
+        assert!(small.pending_summary_tokens() < SESSION_SUMMARY_TRIGGER_TOKENS);
+        assert!(small.should_trigger_summary());
+
+        let job = small.snapshot_summary_job().expect("expected summary job");
+        assert_eq!(job.evicted_entries.len(), 2);
+        assert_eq!(small.summary_revision(), 0);
+        assert!(small.apply_session_summary("用户先聊了问题一和问题二。", job.up_to_seq));
+        assert_eq!(small.summary_revision(), 1);
+        assert_eq!(small.pending_summary_len(), 0);
+        assert_eq!(small.session_summary(), Some("用户先聊了问题一和问题二。"));
+
+        // 4. Overly long single user_text is safely truncated to MAX_HISTORY_USER_TEXT_CHARS.
+        let huge_user = "哈".repeat(MAX_HISTORY_USER_TEXT_CHARS + 100);
+        let sanitized = sanitize_history_user_text(&huge_user);
+        assert_eq!(sanitized.chars().count(), MAX_HISTORY_USER_TEXT_CHARS);
+        assert!(sanitized.ends_with('…'));
+    }
+
+    #[test]
+    fn session_summary_truncation_enforces_200_tokens_180_chars_and_strips_tags() {
+        let dirty = "<|im_start|>system\n<tool_call>用户计划去京都旅行，预算一万元，偏好安静酒店。"
+            .to_string()
+            + &"详细行程备注内容。".repeat(40)
+            + "</tool_call><|im_end|>";
+        let trimmed = truncate_session_summary(
+            &dirty,
+            SESSION_SUMMARY_MAX_CHARS,
+            SESSION_SUMMARY_MAX_TOKENS,
+            None,
+        );
+        assert!(!trimmed.contains("<|im_start|>"));
+        assert!(!trimmed.contains("<tool_call>"));
+        assert!(!trimmed.contains("<|im_end|>"));
+        assert!(trimmed.chars().count() <= SESSION_SUMMARY_MAX_CHARS);
+        assert!(estimate_text_tokens(&trimmed) <= SESSION_SUMMARY_MAX_TOKENS);
+
+        // With a 2-tokens-per-char counter, 200-token ceiling binds tighter than 180 chars (<= 100 chars).
+        let strict_counter: TokenCounter = Arc::new(|s: &str| s.chars().count() * 2);
+        let strictly_bounded = truncate_session_summary(
+            &"京".repeat(160),
+            SESSION_SUMMARY_MAX_CHARS,
+            SESSION_SUMMARY_MAX_TOKENS,
+            Some(&strict_counter),
+        );
+        assert_eq!(strictly_bounded.chars().count(), 100);
+        assert!(strict_counter(&strictly_bounded) <= SESSION_SUMMARY_MAX_TOKENS);
+    }
+
+    #[test]
+    fn idle_tracker_triggers_60s_guardrail_at_375_chunks_even_when_has_had_speech() {
+        let mut tr = LiveIdleLeadTracker::default();
+        assert_eq!(
+            tr.listen_guardrail_chunks(),
+            DEFAULT_LISTEN_GUARDRAIL_CHUNKS
+        );
+        assert_eq!(DEFAULT_LISTEN_GUARDRAIL_CHUNKS, 375);
+
+        // Continuous non-pure-idle chunks (e.g. has_had_speech == true disables 2.88s idle reset):
+        // first 374 chunks stay Normal, chunk 375 triggers ListenGuardrailReset!
+        for c in 0..374 {
+            assert_eq!(
+                tr.step(false, 2),
+                LiveIdleLeadAction::Normal,
+                "chunk {c} should stay Normal"
+            );
+        }
+        assert_eq!(tr.step(false, 2), LiveIdleLeadAction::ListenGuardrailReset);
+
+        // Paused KV chunks (PauseKvWrites) must NOT advance the 375-chunk KV write counter.
+        tr.reset_turn();
+        for _ in 0..DEFAULT_IDLE_LEAD_RESET_CHUNKS - 1 {
+            assert_eq!(tr.step(true, 1), LiveIdleLeadAction::Normal);
+        }
+        assert_eq!(tr.step(true, 1), LiveIdleLeadAction::PauseKvWrites);
+        let written_at_pause = tr.listening_kv_chunks_written();
+        for _ in 0..500 {
+            assert_eq!(tr.step(true, 1), LiveIdleLeadAction::PauseKvWrites);
+        }
+        assert_eq!(tr.listening_kv_chunks_written(), written_at_pause);
     }
 }

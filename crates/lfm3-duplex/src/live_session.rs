@@ -19,7 +19,7 @@ use crate::{
     live_mic::{
         LiveEchoGuard, LiveEchoGuardConfig, LiveHistoryEntry, LiveIdleLeadAction,
         LiveIdleLeadTracker, LiveMicConditioner, LiveMicConditionerConfig, LiveTextHistory,
-        LiveTurnAudioBuffer,
+        LiveTurnAudioBuffer, SessionSummaryJob, TokenCounter, estimate_text_tokens,
     },
     p1a_engine::{EngineGateScorer, OmniP1aFrontModel, P1aDuplexEngine},
     p1a_gate::CausalAcousticStateV2,
@@ -241,11 +241,38 @@ impl LiveP1aStepHooks {
     }
 
     pub fn set_idle_lead_threshold_chunks(&mut self, threshold_chunks: usize) {
-        self.idle_tracker = LiveIdleLeadTracker::new(threshold_chunks);
+        let guardrail = self.idle_tracker.listen_guardrail_chunks();
+        self.idle_tracker = LiveIdleLeadTracker::with_guardrail(threshold_chunks, guardrail);
+    }
+
+    pub fn set_listen_guardrail_chunks(&mut self, guardrail_chunks: usize) {
+        self.idle_tracker
+            .set_listen_guardrail_chunks(guardrail_chunks);
     }
 
     pub fn set_text_history_max_turns(&mut self, max_turns: usize) {
         self.live_text_history = LiveTextHistory::new(max_turns);
+    }
+
+    pub fn set_text_history_token_budget(&mut self, max_tokens: usize, min_entries: usize) {
+        self.live_text_history = LiveTextHistory::with_token_budget(max_tokens, min_entries);
+    }
+
+    pub fn set_text_history_token_counter(&mut self, counter: TokenCounter) {
+        self.live_text_history.set_token_counter(counter);
+    }
+
+    pub fn turn_audio_buf(&self) -> &LiveTurnAudioBuffer {
+        &self.turn_audio_buf
+    }
+
+    pub fn snapshot_summary_job(&self) -> Option<SessionSummaryJob> {
+        self.live_text_history.snapshot_summary_job()
+    }
+
+    pub fn apply_session_summary(&mut self, summary: &str, up_to_seq: u64) -> bool {
+        self.live_text_history
+            .apply_session_summary(summary, up_to_seq)
     }
 
     pub fn mic_conditioner(&self) -> &LiveMicConditioner {
@@ -407,6 +434,15 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 }
             }
             LiveIdleLeadAction::ResumeWithPreRoll => ListeningPreAction::ResumeWithPreRoll,
+            LiveIdleLeadAction::ListenGuardrailReset => {
+                self.mic_conditioner.reset_turn_keep_noise_floor();
+                self.turn_audio_buf.reset_turn_keep_recent_pre_roll();
+                ListeningPreAction::RestoreCommittedCheckpoint {
+                    event_name: Some("LISTEN_GUARDRAIL_RESET"),
+                    reset_acoustic_turn: true,
+                    reset_listen_gate: true,
+                }
+            }
         }
     }
 
@@ -590,9 +626,12 @@ impl P1aStepHooks for LiveP1aStepHooks {
     fn compacted_history_payload(&self) -> CompactedHistoryPayload {
         CompactedHistoryPayload {
             entries: self.live_text_history.entries().iter().cloned().collect(),
-            session_summary: None,
+            session_summary: self
+                .live_text_history
+                .session_summary()
+                .map(ToString::to_string),
             history_revision: self.live_text_history.history_revision(),
-            summary_revision: 0,
+            summary_revision: self.live_text_history.summary_revision(),
         }
     }
 
@@ -629,6 +668,7 @@ where
     seed: u64,
     chunk_index: u64,
     turn_epoch: u64,
+    summary_epoch: u64,
     next_tool_call_seq: u64,
 }
 
@@ -639,16 +679,26 @@ impl LiveP1aSession {
         let engine = Arc::new(engine);
         let speak_mode = engine.speak_mode();
         let clause_audio_cfg = engine.clause_audio_config();
+        let tok_engine = Arc::clone(&engine);
         let front = OmniP1aFrontModel::new_live(Arc::clone(&engine), seed);
         let gates = EngineGateScorer(engine);
-        Self::with_parts(
+        let mut session = Self::with_parts(
             front,
             gates,
             speak_mode,
             clause_audio_cfg,
             seed,
             audio_temperature,
-        )
+        )?;
+        session
+            .stepper_mut()
+            .hooks_mut()
+            .set_text_history_token_counter(Arc::new(move |text: &str| {
+                tok_engine
+                    .count_text_tokens(text)
+                    .unwrap_or_else(|| estimate_text_tokens(text))
+            }));
+        Ok(session)
     }
 
     pub fn engine(&self) -> &P1aDuplexEngine {
@@ -686,8 +736,38 @@ where
             seed,
             chunk_index: 0,
             turn_epoch: 0,
+            summary_epoch: 0,
             next_tool_call_seq: 0,
         })
+    }
+
+    pub fn summary_epoch(&self) -> u64 {
+        self.summary_epoch
+    }
+
+    /// Returns a pending asynchronous `Session summary` job paired with the current
+    /// `summary_epoch` once evicted turns cross the `>= 2` entries OR `>= 120` tokens threshold.
+    pub fn poll_pending_summary_job(&self) -> Option<(u64, SessionSummaryJob)> {
+        self.stepper
+            .hooks()
+            .snapshot_summary_job()
+            .map(|job| (self.summary_epoch, job))
+    }
+
+    /// Applies a completed asynchronous `Session summary` iff `summary_epoch` still matches the
+    /// live session (silently dropping stale completions after a `reset`).
+    pub fn apply_session_summary(
+        &mut self,
+        summary_epoch: u64,
+        up_to_seq: u64,
+        summary: &str,
+    ) -> bool {
+        if summary_epoch != self.summary_epoch {
+            return false;
+        }
+        self.stepper
+            .hooks_mut()
+            .apply_session_summary(summary, up_to_seq)
     }
 
     pub fn turn_epoch(&self) -> u64 {
@@ -842,6 +922,7 @@ where
         let temp = audio_temperature.unwrap_or_else(|| self.stepper.audio_temperature());
         self.chunk_index = 0;
         self.turn_epoch = 0;
+        self.summary_epoch = self.summary_epoch.saturating_add(1);
         self.next_tool_call_seq = 0;
         self.runtime_stats.reset();
         self.stepper.reset(self.seed, temp)?;
@@ -2284,5 +2365,125 @@ mod tests {
             last_compact < last_listen,
             "lazy checkpoint restore must precede step_listening_audio: {kv_ops:?}"
         );
+    }
+
+    #[test]
+    fn live_session_60s_listen_guardrail_resets_losslessly_preserving_history_summary_and_3_chunk_pre_roll()
+     {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let mut signals = vec![ScriptedChunkSignal::default(); 400];
+        // Turn 1 speaks on chunk 4 -> EOS; Turn 2 speaks on chunk 9 -> EOS.
+        signals[4] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.94,
+            p_barge: 0.0,
+        };
+        signals[9] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.94,
+            p_barge: 0.0,
+        };
+        let utt1 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第一轮回答。", 2, true)]);
+        let utt2 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第二轮回答。", 2, true)]);
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt1, utt2]);
+        front.set_asr_transcripts(["第一问", "第二问"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+
+        // Complete 2 turns so live_text_history has 2 committed entries.
+        for _turn in 0..2 {
+            for c in 0..4usize {
+                let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+            }
+            let eos = session.step_chunk(&sil).unwrap();
+            assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
+            let _ = session.run_post_turn_asr().unwrap();
+        }
+        assert_eq!(session.text_history().len(), 2);
+
+        // Apply a rolling Session summary and verify it propagates into next rebuild as PrefixRebuild.
+        let epoch0 = session.summary_epoch();
+        assert!(session.apply_session_summary(epoch0, 0, "用户此前讨论了项目架构和东京行程。"));
+        assert_eq!(
+            session.text_history().session_summary(),
+            Some("用户此前讨论了项目架构和东京行程。")
+        );
+
+        // Stream 375 continuous voiced listening chunks (has_had_speech == true disables 2.88s idle
+        // tracker) with p_spk = 0.0 so SPEAK_ONSET never triggers!
+        let mut guardrail_out = None;
+        for i in 0..crate::live_mic::DEFAULT_LISTEN_GUARDRAIL_CHUNKS {
+            let out = session.step_chunk(&spk).unwrap();
+            if out.event.as_deref() == Some("LISTEN_GUARDRAIL_RESET") {
+                assert_eq!(
+                    i,
+                    crate::live_mic::DEFAULT_LISTEN_GUARDRAIL_CHUNKS - 1,
+                    "60s guardrail must trigger on exactly the 375th listening chunk"
+                );
+                guardrail_out = Some(out);
+            }
+        }
+        let reset_out = guardrail_out.expect("expected LISTEN_GUARDRAIL_RESET on 375th chunk");
+        assert!(reset_out.kv_compacted);
+        assert_eq!(
+            reset_out.kv_compaction.map(|s| s.rebuild_mode),
+            Some(crate::p1a_stepper::KvRebuildMode::PrefixRebuild),
+            "summary_revision changed since last rebuild, so guardrail refresh must rebuild from prefix with summary intact"
+        );
+        // Committed near-window history AND Session summary MUST be 100% preserved!
+        assert_eq!(session.text_history().len(), 2);
+        assert_eq!(
+            session.text_history().session_summary(),
+            Some("用户此前讨论了项目架构和东京行程。")
+        );
+        // Turn audio buffer must have been cleared down to 0 captured samples + 3 pre-roll chunks!
+        assert_eq!(session.stepper().hooks().turn_audio_buf().len_samples(), 0);
+        assert_eq!(session.stepper().hooks().turn_audio_buf().pre_roll_len(), 3);
+
+        // Verify next 375-chunk guardrail hits CheckpointRestore (0 history recomputation) once
+        // summary_revision is already committed!
+        session
+            .stepper_mut()
+            .hooks_mut()
+            .set_listen_guardrail_chunks(6);
+        let mut second_reset = None;
+        for _ in 0..6 {
+            let out = session.step_chunk(&spk).unwrap();
+            if out.event.as_deref() == Some("LISTEN_GUARDRAIL_RESET") {
+                second_reset = Some(out);
+                break;
+            }
+        }
+        let second_out = second_reset.expect("expected second guardrail reset");
+        assert_eq!(
+            second_out.kv_compaction.map(|s| s.rebuild_mode),
+            Some(crate::p1a_stepper::KvRebuildMode::CheckpointRestore)
+        );
+
+        // Verify session.reset() bumps summary_epoch and rejects stale summary applications!
+        session.reset(None, None).unwrap();
+        assert!(session.summary_epoch() > epoch0);
+        assert!(
+            !session.apply_session_summary(epoch0, 99, "过期的旧会话摘要"),
+            "stale summary_epoch must be silently discarded after reset"
+        );
+        assert!(session.text_history().session_summary().is_none());
     }
 }

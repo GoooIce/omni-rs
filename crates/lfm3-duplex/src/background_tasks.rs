@@ -29,7 +29,10 @@ use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
 use crate::{
     error::{DuplexError, Result},
-    live_mic::LiveHistoryEntry,
+    live_mic::{
+        LiveHistoryEntry, SESSION_SUMMARY_MAX_CHARS, SESSION_SUMMARY_MAX_TOKENS, SessionSummaryJob,
+        truncate_session_summary,
+    },
     p1a_protocol::{AsyncTaskStatus, P1aServerMessage, ToolExecMode, ToolSideEffect},
     p1a_server::P1aServerPush,
     tool_runtime::{ToolExecutor, ToolFuture, ToolSpec, trim_tool_response},
@@ -64,6 +67,17 @@ const MAX_PENDING_ANNOUNCEMENTS: usize = 16;
 const BACKEND_DELEGATION_SYSTEM_PROMPT: &str = "你是全双工语音助手的后台研究与推理能力提供者。\
 请基于提供的纯文本对话历史和委派目标，直接给出准确、自然、适合中文语音播报的简明结论。\
 严格控制在 200 字以内，不要使用 Markdown 标题、代码块或多余客套。";
+
+const SESSION_SUMMARY_SYSTEM_PROMPT: &str = "你是全双工中文语音对话的上下文摘要压缩器。\
+请将已有会话摘要与新移出近窗的早期对话合并为一条紧凑、客观的中文背景记忆。\
+保留用户身份/偏好/核心诉求/已确认结论，去掉寒暄与冗余细节，严格控制在 150 字以内，\
+不使用 Markdown、项目符号或角色标签，直接输出摘要正文。";
+
+/// Default timeout ceiling (seconds) for an asynchronous background `Session summary` call.
+pub const DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS: u64 = 15;
+
+/// Default cooldown (seconds) after a failed `Session summary` request before retrying.
+pub const DEFAULT_SESSION_SUMMARY_FAILURE_COOLDOWN_SECS: u64 = 30;
 
 /// Configuration for the OpenAI-compatible `Capability provider` and `BackgroundTaskHub`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +314,367 @@ fn extract_openai_message_content(resp_json: &Value) -> Result<String> {
         ));
     }
     Ok(trimmed)
+}
+
+/// Builds the pure-text OpenAI `/chat/completions` `messages` payload for rolling
+/// `Session summary` compression of evicted near-window turns.
+pub fn build_session_summary_messages(
+    existing_summary: Option<&str>,
+    evicted_entries: &[LiveHistoryEntry],
+) -> Vec<Value> {
+    let mut lines = Vec::new();
+    if let Some(prev) = existing_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("【已有摘要】\n{prev}"));
+    }
+    lines.push("【新移出近窗的早期对话】".to_string());
+    for entry in evicted_entries {
+        match entry {
+            LiveHistoryEntry::Qa {
+                user_text,
+                assistant_text,
+            } => {
+                lines.push(format!("用户：{}", user_text.trim()));
+                lines.push(format!("助手：{}", assistant_text.trim()));
+            }
+            LiveHistoryEntry::ToolInteraction {
+                user_text,
+                tool_response_text,
+                final_assistant_text,
+                ..
+            } => {
+                lines.push(format!("用户：{}", user_text.trim()));
+                let reply = final_assistant_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| tool_response_text.trim());
+                lines.push(format!("助手（工具结果）：{reply}"));
+            }
+            LiveHistoryEntry::BackgroundAnnouncement {
+                summary,
+                spoken_text,
+                ..
+            } => {
+                let text = if !spoken_text.trim().is_empty() {
+                    spoken_text.trim()
+                } else {
+                    summary.trim()
+                };
+                lines.push(format!("后台播报：{text}"));
+            }
+        }
+    }
+    vec![
+        json!({
+            "role": "system",
+            "content": SESSION_SUMMARY_SYSTEM_PROMPT,
+        }),
+        json!({
+            "role": "user",
+            "content": lines.join("\n"),
+        }),
+    ]
+}
+
+fn extract_openai_message_raw(resp_json: &Value) -> Result<String> {
+    let choice = resp_json
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| DuplexError::Protocol("backend response missing choices[0]".into()))?;
+    let content = choice
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .or_else(|| choice.get("text"))
+        .ok_or_else(|| {
+            DuplexError::Protocol("backend response missing choices[0].message.content".into())
+        })?;
+
+    let raw = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    };
+    Ok(raw)
+}
+
+/// Calls the configured OpenAI-compatible `Capability provider` asynchronously inside
+/// `tokio::task::spawn_blocking` to merge evicted near-window turns into a bounded
+/// `Session summary` (`<= 180` chars / `<= 200` tokens). Never blocks the GPU or audio thread.
+pub async fn call_session_summary_provider(
+    config: &BackendDelegationConfig,
+    existing_summary: Option<&str>,
+    evicted_entries: &[LiveHistoryEntry],
+) -> Result<String> {
+    if config.base_url.trim().is_empty() || config.model.trim().is_empty() {
+        return Err(DuplexError::Protocol(
+            "session summary backend is not configured".into(),
+        ));
+    }
+    if evicted_entries.is_empty() {
+        return Err(DuplexError::Protocol(
+            "session summary called with zero evicted entries".into(),
+        ));
+    }
+    let url = config.chat_completions_url();
+    let model = config.model.clone();
+    let api_key = config.effective_api_key();
+    let timeout = config
+        .timeout
+        .min(Duration::from_secs(DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS));
+    let messages = build_session_summary_messages(existing_summary, evicted_entries);
+    let body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+        "max_tokens": SESSION_SUMMARY_MAX_TOKENS,
+    });
+
+    let fut = tokio::task::spawn_blocking(move || -> Result<String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(timeout.saturating_add(Duration::from_secs(2)))
+            .build();
+        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        if let Some(ref key) = api_key {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+        let resp = match req.send_json(body) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                let err_body = r.into_string().unwrap_or_default();
+                return Err(DuplexError::Protocol(format!(
+                    "session summary HTTP {code}: {}",
+                    trim_tool_response(&err_body)
+                )));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(DuplexError::Protocol(format!(
+                    "session summary transport error: {t}"
+                )));
+            }
+        };
+        let text = resp
+            .into_string()
+            .map_err(|e| DuplexError::Protocol(format!("session summary read body failed: {e}")))?;
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| DuplexError::Protocol(format!("session summary invalid JSON: {e}")))?;
+        let raw = extract_openai_message_raw(&parsed)?;
+        let clean = truncate_session_summary(
+            &raw,
+            SESSION_SUMMARY_MAX_CHARS,
+            SESSION_SUMMARY_MAX_TOKENS,
+            None,
+        );
+        if clean.is_empty() {
+            return Err(DuplexError::Protocol(
+                "session summary provider returned empty content".into(),
+            ));
+        }
+        Ok(clean)
+    });
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(join_err)) => Err(DuplexError::Protocol(format!(
+            "session summary worker join error: {join_err}"
+        ))),
+        Err(_) => Err(DuplexError::Protocol(format!(
+            "session summary timed out after {}ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+struct SummaryCoordinatorInner {
+    in_flight: bool,
+    active_ws_epoch: u64,
+    active_summary_epoch: u64,
+    abort_handle: Option<tokio::task::AbortHandle>,
+    cooldown_until: Option<Instant>,
+}
+
+/// Single-flight asynchronous coordinator for rolling `Session summary` updates (`ADR-0022`).
+///
+/// Guarantees:
+/// - At most 1 in-flight summarization task per session;
+/// - Bound to `(ws_epoch, summary_epoch)`: reset or connection preemption immediately aborts any
+///   in-flight task and silently discards stale completions;
+/// - Fail-open degradation: unconfigured backend, HTTP errors, or timeouts silently preserve the
+///   previous summary and enter a short cooldown without ever disrupting live audio.
+pub struct SessionSummaryCoordinator {
+    config: Option<BackendDelegationConfig>,
+    failure_cooldown: Duration,
+    inner: Arc<Mutex<SummaryCoordinatorInner>>,
+}
+
+impl Default for SessionSummaryCoordinator {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl SessionSummaryCoordinator {
+    /// Creates a disabled coordinator (pure token-budget FIFO with zero background HTTP calls).
+    pub fn disabled() -> Self {
+        Self::new(None)
+    }
+
+    /// Creates a coordinator backed by `config` (treated as disabled when `base_url` or `model` is empty).
+    pub fn new(config: Option<BackendDelegationConfig>) -> Self {
+        let effective =
+            config.filter(|c| !c.base_url.trim().is_empty() && !c.model.trim().is_empty());
+        Self {
+            config: effective,
+            failure_cooldown: Duration::from_secs(DEFAULT_SESSION_SUMMARY_FAILURE_COOLDOWN_SECS),
+            inner: Arc::new(Mutex::new(SummaryCoordinatorInner {
+                in_flight: false,
+                active_ws_epoch: 0,
+                active_summary_epoch: 0,
+                abort_handle: None,
+                cooldown_until: None,
+            })),
+        }
+    }
+
+    pub fn with_failure_cooldown(mut self, cooldown: Duration) -> Self {
+        self.failure_cooldown = cooldown;
+        self
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.config.is_some()
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.inner.lock().map(|g| g.in_flight).unwrap_or(false)
+    }
+
+    /// Aborts any in-flight summary task and binds the coordinator to a new `(ws_epoch, summary_epoch)`.
+    pub fn reset_epoch(&self, ws_epoch: u64, summary_epoch: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(handle) = g.abort_handle.take() {
+                handle.abort();
+            }
+            g.in_flight = false;
+            g.active_ws_epoch = ws_epoch;
+            g.active_summary_epoch = summary_epoch;
+            g.cooldown_until = None;
+        }
+    }
+
+    /// Spawns at most one in-flight summarization task using a custom async `provider` closure
+    /// (used directly by both production HTTP calls and fast deterministic unit tests).
+    pub fn maybe_spawn_with<F, Fut, C, CFut>(
+        &self,
+        ws_epoch: u64,
+        summary_epoch: u64,
+        job: SessionSummaryJob,
+        provider: F,
+        on_complete: C,
+    ) -> bool
+    where
+        F: FnOnce(SessionSummaryJob) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String>> + Send + 'static,
+        C: FnOnce(u64, u64, Result<String>) -> CFut + Send + 'static,
+        CFut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if !self.is_enabled() {
+            return false;
+        }
+        let now = Instant::now();
+        {
+            let Ok(mut g) = self.inner.lock() else {
+                return false;
+            };
+            if g.in_flight {
+                return false;
+            }
+            if g.cooldown_until.is_some_and(|until| now < until) {
+                return false;
+            }
+            g.in_flight = true;
+            g.active_ws_epoch = ws_epoch;
+            g.active_summary_epoch = summary_epoch;
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let failure_cooldown = self.failure_cooldown;
+        let up_to_seq = job.up_to_seq;
+
+        let handle = tokio::spawn(async move {
+            let res = provider(job).await;
+            let still_current = {
+                if let Ok(mut g) = inner.lock() {
+                    let current =
+                        g.active_ws_epoch == ws_epoch && g.active_summary_epoch == summary_epoch;
+                    if current {
+                        g.in_flight = false;
+                        g.abort_handle = None;
+                        if res.is_err() {
+                            g.cooldown_until = Some(Instant::now() + failure_cooldown);
+                        } else {
+                            g.cooldown_until = None;
+                        }
+                    }
+                    current
+                } else {
+                    false
+                }
+            };
+            if still_current {
+                on_complete(summary_epoch, up_to_seq, res).await;
+            }
+        });
+
+        if let Ok(mut g) = self.inner.lock() {
+            if g.active_ws_epoch == ws_epoch
+                && g.active_summary_epoch == summary_epoch
+                && g.in_flight
+            {
+                g.abort_handle = Some(handle.abort_handle());
+            } else {
+                handle.abort();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Spawns a single-flight HTTP `Session summary` refresh against the configured Magpie
+    /// `Capability provider` inside `tokio::task::spawn_blocking`.
+    pub fn maybe_spawn_http<C, CFut>(
+        &self,
+        ws_epoch: u64,
+        summary_epoch: u64,
+        job: SessionSummaryJob,
+        on_complete: C,
+    ) -> bool
+    where
+        C: FnOnce(u64, u64, Result<String>) -> CFut + Send + 'static,
+        CFut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Some(cfg) = self.config.clone() else {
+            return false;
+        };
+        self.maybe_spawn_with(
+            ws_epoch,
+            summary_epoch,
+            job,
+            move |job| async move {
+                call_session_summary_provider(
+                    &cfg,
+                    job.existing_summary.as_deref(),
+                    &job.evicted_entries,
+                )
+                .await
+            },
+            on_complete,
+        )
+    }
 }
 
 /// Invokes the configured OpenAI-compatible `Capability provider` asynchronously using `ureq 2.12`
@@ -1069,5 +1444,166 @@ mod tests {
         ));
         assert_eq!(hub.running_count(), 0);
         assert_eq!(hub.pending_announcement_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn session_summary_coordinator_enforces_single_flight_epoch_fencing_and_graceful_degradation()
+     {
+        let make_job = |seq: u64| SessionSummaryJob {
+            existing_summary: None,
+            evicted_entries: vec![
+                LiveHistoryEntry::Qa {
+                    user_text: "我下周去东京".into(),
+                    assistant_text: "好的，注意天气。".into(),
+                },
+                LiveHistoryEntry::Qa {
+                    user_text: "推荐一家酒店".into(),
+                    assistant_text: "可以考虑新宿附近。".into(),
+                },
+            ],
+            up_to_seq: seq,
+            pending_tokens: 140,
+        };
+
+        // 1. Disabled / empty backend degrades cleanly to no-op.
+        let disabled = SessionSummaryCoordinator::disabled();
+        assert!(!disabled.is_enabled());
+        assert!(!disabled.maybe_spawn_with(
+            1,
+            0,
+            make_job(2),
+            |_job| async { Ok("ignored".to_string()) },
+            |_e, _s, _r| async {},
+        ));
+
+        let empty_cfg = SessionSummaryCoordinator::new(Some(BackendDelegationConfig {
+            base_url: "   ".into(),
+            ..BackendDelegationConfig::default()
+        }));
+        assert!(!empty_cfg.is_enabled());
+
+        // 2. Single-flight + reset epoch fencing: second spawn while in-flight is rejected, and
+        // reset_epoch drops the stale completion without invoking on_complete.
+        let coord = SessionSummaryCoordinator::new(Some(BackendDelegationConfig::default()))
+            .with_failure_cooldown(Duration::from_millis(50));
+        let applied = Arc::new(Mutex::new(Vec::<(u64, u64, String)>::new()));
+        let gate = Arc::new(Notify::new());
+
+        let gate_task = Arc::clone(&gate);
+        let applied_cb = Arc::clone(&applied);
+        assert!(coord.maybe_spawn_with(
+            1,
+            0,
+            make_job(2),
+            move |_job| async move {
+                gate_task.notified().await;
+                Ok("过期摘要".to_string())
+            },
+            move |epoch, seq, res| {
+                let applied_cb = Arc::clone(&applied_cb);
+                async move {
+                    if let Ok(s) = res {
+                        applied_cb.lock().unwrap().push((epoch, seq, s));
+                    }
+                }
+            },
+        ));
+        assert!(coord.is_in_flight());
+        // Concurrent second spawn must be rejected (single-flight).
+        assert!(!coord.maybe_spawn_with(
+            1,
+            0,
+            make_job(3),
+            |_job| async { Ok("second".to_string()) },
+            |_e, _s, _r| async {},
+        ));
+        // Reset session before task 1 finishes -> aborts & fences stale result!
+        coord.reset_epoch(1, 1);
+        gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!coord.is_in_flight());
+        assert!(
+            applied.lock().unwrap().is_empty(),
+            "stale pre-reset summary must be silently dropped"
+        );
+
+        // 3. Failure sets cooldown and does not panic; after cooldown, live mock HTTP succeeds
+        // and enforces <= 180 chars / <= 200 tokens truncation!
+        let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+        assert!(coord.maybe_spawn_with(
+            1,
+            1,
+            make_job(4),
+            |_job| async { Err(DuplexError::Protocol("simulated backend down".into())) },
+            move |_e, _s, res| async move {
+                let _ = err_tx.send(res.is_err());
+            },
+        ));
+        assert!(err_rx.await.unwrap());
+        // Immediately during cooldown -> skipped gracefully.
+        assert!(!coord.maybe_spawn_with(
+            1,
+            1,
+            make_job(4),
+            |_job| async { Ok("blocked by cooldown".to_string()) },
+            |_e, _s, _r| async {},
+        ));
+        tokio::time::sleep(Duration::from_millis(65)).await;
+
+        // Spawn local mock OpenAI HTTP server returning an oversized summary (>220 chars).
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = TokioBufReader::new(read_half);
+                if let Ok(Some(head)) = read_http_head_async(&mut reader, 16 * 1024).await {
+                    let content_len: usize = head
+                        .headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    let resp = json!({
+                        "choices": [{
+                            "message": {
+                                "content": format!("用户下周去东京出差，偏好新宿附近酒店。{}", "补充背景信息。".repeat(30))
+                            }
+                        }]
+                    });
+                    let _ = write_json_response_async(&mut write_half, 200, "OK", &resp).await;
+                }
+            }
+        });
+        let http_coord = SessionSummaryCoordinator::new(Some(BackendDelegationConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "group/never-stuck".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+            max_concurrent: 2,
+        }));
+        let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
+        assert!(http_coord.maybe_spawn_http(
+            2,
+            0,
+            make_job(5),
+            move |epoch, up_to_seq, res| async move {
+                let _ = ok_tx.send((epoch, up_to_seq, res));
+            },
+        ));
+        let (epoch, up_to_seq, summary_res) = tokio::time::timeout(Duration::from_secs(3), ok_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(epoch, 0);
+        assert_eq!(up_to_seq, 5);
+        let summary = summary_res.expect("mock HTTP summary must succeed");
+        assert!(summary.contains("东京"));
+        assert!(summary.chars().count() <= SESSION_SUMMARY_MAX_CHARS);
+        assert!(crate::live_mic::estimate_text_tokens(&summary) <= SESSION_SUMMARY_MAX_TOKENS);
+        server_task.abort();
     }
 }

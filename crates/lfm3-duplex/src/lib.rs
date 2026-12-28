@@ -26,10 +26,12 @@ pub mod tool_runtime;
 pub use background_tasks::{
     BackendDelegationConfig, BackgroundTaskHub, CANCEL_BACKGROUND_TASK_TOOL_NAME,
     CancelBackgroundTaskTool, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
-    DEFAULT_BACKEND_TIMEOUT_SECS, DELEGATE_BACKGROUND_TOOL_NAME, DelegateBackgroundTool,
+    DEFAULT_BACKEND_TIMEOUT_SECS, DEFAULT_SESSION_SUMMARY_FAILURE_COOLDOWN_SECS,
+    DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS, DELEGATE_BACKGROUND_TOOL_NAME, DelegateBackgroundTool,
     MAX_BACKEND_HISTORY_TURNS, MAX_CONCURRENT_BACKGROUND_TASKS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-    PendingAnnouncement, PendingAnnouncementQueue, build_backend_chat_messages,
-    call_capability_provider,
+    PendingAnnouncement, PendingAnnouncementQueue, SessionSummaryCoordinator,
+    build_backend_chat_messages, build_session_summary_messages, call_capability_provider,
+    call_session_summary_provider,
 };
 pub use clause_audio::{ClauseAudioConfig, SpeakMode};
 pub use error::{DuplexError, Result};
@@ -37,7 +39,13 @@ pub use eval_io::{
     ChunkDecisionKind, EpisodePrediction, EpisodeRecord, load_episodes_jsonl, percentile,
     transcribe_24k_batch_with_stock_lfm3,
 };
-pub use live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory};
+pub use live_mic::{
+    DEFAULT_LISTEN_GUARDRAIL_CHUNKS, LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory,
+    MAX_HISTORY_USER_TEXT_CHARS, NEAR_WINDOW_MAX_TOKENS, NEAR_WINDOW_MIN_ENTRIES,
+    SESSION_SUMMARY_MAX_CHARS, SESSION_SUMMARY_MAX_TOKENS, SESSION_SUMMARY_TRIGGER_ENTRIES,
+    SESSION_SUMMARY_TRIGGER_TOKENS, SessionSummaryJob, TokenCounter, estimate_entry_tokens_with,
+    estimate_text_tokens, sanitize_history_user_text, truncate_session_summary,
+};
 pub use live_session::{
     LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState,
 };

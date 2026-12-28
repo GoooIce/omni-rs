@@ -1088,6 +1088,11 @@ impl P1aDuplexEngine {
         }
     }
 
+    /// Exact tokenizer length used by `LiveTextHistory` for 512-token near-window accounting.
+    pub(crate) fn count_text_tokens(&self, text: &str) -> Option<usize> {
+        self.model.tokenizer.encode(text).ok().map(|ids| ids.len())
+    }
+
     /// Configures native LFM3 XML tool calling on this engine via `omni_lfm3::chat::ChatTemplate`.
     /// Passing an empty `tool_defs` disables tools and restores the exact Wave 1 base prefill.
     /// Recomputes the immutable `prefix_checkpoint_with_tools` baseline and bumps `prefix_revision`.

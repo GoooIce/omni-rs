@@ -50,13 +50,13 @@ use crate::{
     background_tasks::{
         BackendDelegationConfig, BackgroundTaskHub, CANCEL_BACKGROUND_TASK_TOOL_NAME,
         DELEGATE_BACKGROUND_TOOL_NAME, MAX_BACKEND_HISTORY_TURNS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-        PendingAnnouncementQueue,
+        PendingAnnouncementQueue, SessionSummaryCoordinator,
     },
     error::{DuplexError, Result},
     http_codec::{
         base64_encode, read_http_head_async, write_http_response_async, write_json_response_async,
     },
-    live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory},
+    live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory, SessionSummaryJob},
     live_session::{
         LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript,
         P1aLiveState,
@@ -109,6 +109,7 @@ pub struct P1aToolRuntimeHandle {
     pub filler_grace_ms: u64,
     pub confirmation_timeout: Duration,
     pub background_hub: Arc<BackgroundTaskHub>,
+    pub summary_coordinator: Arc<SessionSummaryCoordinator>,
     pub mcp_server_count: usize,
     pub announcement_idle_ms: u64,
 }
@@ -121,6 +122,7 @@ impl Default for P1aToolRuntimeHandle {
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
             background_hub: Arc::new(BackgroundTaskHub::default()),
+            summary_coordinator: Arc::new(SessionSummaryCoordinator::disabled()),
             mcp_server_count: 0,
             announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
         }
@@ -679,6 +681,24 @@ pub trait P1aSessionPort: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Returns a pending asynchronous `Session summary` job paired with its `summary_epoch` once
+    /// evicted near-window turns cross the summary trigger threshold.
+    fn poll_summary_job<'a>(
+        &'a self,
+    ) -> P1aSessionFuture<'a, Result<Option<(u64, SessionSummaryJob)>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Applies an asynchronously computed rolling `Session summary` iff `summary_epoch` matches.
+    fn apply_session_summary<'a>(
+        &'a self,
+        _summary_epoch: u64,
+        _up_to_seq: u64,
+        _summary: String,
+    ) -> P1aSessionFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Snapshot of runtime observability counters surfaced by `GET /api/health`.
     fn runtime_stats(&self) -> LiveSessionRuntimeStats;
 }
@@ -733,6 +753,15 @@ enum WorkerCmd {
     PollPendingAnnouncement {
         external_idle_ms: u64,
         reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
+    },
+    PollSummaryJob {
+        reply: oneshot::Sender<Result<Option<(u64, SessionSummaryJob)>>>,
+    },
+    ApplySessionSummary {
+        summary_epoch: u64,
+        up_to_seq: u64,
+        summary: String,
+        reply: oneshot::Sender<Result<bool>>,
     },
 }
 
@@ -996,6 +1025,36 @@ impl P1aSessionPort for WorkerP1aSessionPort {
         })
     }
 
+    fn poll_summary_job<'a>(
+        &'a self,
+    ) -> P1aSessionFuture<'a, Result<Option<(u64, SessionSummaryJob)>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::PollSummaryJob { reply })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn apply_session_summary<'a>(
+        &'a self,
+        summary_epoch: u64,
+        up_to_seq: u64,
+        summary: String,
+    ) -> P1aSessionFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::ApplySessionSummary {
+                summary_epoch,
+                up_to_seq,
+                summary,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
     fn runtime_stats(&self) -> LiveSessionRuntimeStats {
         self.runtime_stats.lock().map(|s| *s).unwrap_or_default()
     }
@@ -1006,6 +1065,7 @@ struct InMemorySessionInner {
     audio_temperature: f32,
     next_chunk_index: u64,
     turn_epoch: u64,
+    summary_epoch: u64,
     continuous_idle_ms: u64,
     last_chunk_is_speech: bool,
     pending_announcements: PendingAnnouncementQueue,
@@ -1212,6 +1272,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
             }
             g.next_chunk_index = 0;
             g.turn_epoch = 0;
+            g.summary_epoch = g.summary_epoch.saturating_add(1);
             g.continuous_idle_ms = 0;
             g.last_chunk_is_speech = false;
             g.text_history.clear();
@@ -1657,6 +1718,40 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 );
             }
             Ok(spoken)
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn poll_summary_job<'a>(
+        &'a self,
+    ) -> P1aSessionFuture<'a, Result<Option<(u64, SessionSummaryJob)>>> {
+        let res = (|| {
+            let g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            Ok(g.text_history
+                .snapshot_summary_job()
+                .map(|job| (g.summary_epoch, job)))
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn apply_session_summary<'a>(
+        &'a self,
+        summary_epoch: u64,
+        up_to_seq: u64,
+        summary: String,
+    ) -> P1aSessionFuture<'a, Result<bool>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            if summary_epoch != g.summary_epoch {
+                return Ok(false);
+            }
+            Ok(g.text_history.apply_session_summary(&summary, up_to_seq))
         })();
         Box::pin(async move { res })
     }
@@ -2671,6 +2766,10 @@ async fn handle_ws_session_async(
     // Fresh connection cleanly cancels any lingering background tasks/announcements from a prior
     // (possibly superseded) connection and resets the live P1a session to a known listening state.
     state.tool_runtime.background_hub.cancel_all();
+    state
+        .tool_runtime
+        .summary_coordinator
+        .reset_epoch(my_epoch, 0);
     let active_temp = match state
         .session
         .reset(
@@ -2999,6 +3098,10 @@ async fn handle_ws_session_async(
                     } => {
                         tool_coordinator.cancel_all_silent(true);
                         state.tool_runtime.background_hub.cancel_all();
+                        state
+                            .tool_runtime
+                            .summary_coordinator
+                            .reset_epoch(my_epoch, u64::MAX);
                         idle_since = Some(Instant::now());
                         proactive_speaking_active = false;
                         match state.session.reset(seed, audio_temperature).await {
@@ -3292,6 +3395,27 @@ async fn handle_ws_session_async(
                                         }),
                                     );
                                 }
+                                "LISTEN_GUARDRAIL_RESET" => {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] LISTEN_GUARDRAIL_RESET ch=#{} rms={:.1}dB",
+                                        out.chunk_index, out.rms_db,
+                                    );
+                                    let mut payload = json!({
+                                        "chunk_index": out.chunk_index,
+                                        "rms_db": out.rms_db,
+                                    });
+                                    if let Some(stats) = out.kv_compaction {
+                                        payload["rebuild_mode"] =
+                                            json!(stats.rebuild_mode.as_str());
+                                        payload["prefill_tokens"] = json!(stats.prefill_tokens);
+                                        payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                                    }
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "listen_guardrail_reset",
+                                        payload,
+                                    );
+                                }
                                 _ => {}
                             }
                         }
@@ -3323,6 +3447,7 @@ async fn handle_ws_session_async(
                                 payload["rebuild_ms"] = json!(stats.rebuild_ms);
                             }
                             state.event_logger.log(my_epoch, "kv_compacted", payload);
+                            maybe_spawn_session_summary(&state, my_epoch).await;
                         }
                         if !out.text_delta.is_empty()
                             && out.event.as_deref() != Some("BACKCHANNEL")
@@ -3434,6 +3559,7 @@ async fn handle_ws_session_async(
                                     payload["rebuild_ms"] = json!(stats.rebuild_ms);
                                 }
                                 state.event_logger.log(my_epoch, "kv_compacted", payload);
+                                maybe_spawn_session_summary(&state, my_epoch).await;
                             }
                             let tr_msg = P1aServerMessage::from_user_transcript(&tr);
                             if let Err(e) = write_ws_server_msg_async(&mut writer, &tr_msg).await {
@@ -3553,6 +3679,10 @@ async fn handle_ws_session_async(
     // superseded connection exiting late cannot cancel tasks spawned by the newer ws_epoch.
     if state.active_ws_epoch.load(Ordering::Acquire) == my_epoch {
         state.tool_runtime.background_hub.cancel_all();
+        state
+            .tool_runtime
+            .summary_coordinator
+            .reset_epoch(my_epoch, u64::MAX);
     }
     reader_task.abort();
     eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
@@ -3560,6 +3690,62 @@ async fn handle_ws_session_async(
         my_epoch,
         "disconnected",
         json!({"reason": disconnect_reason}),
+    );
+}
+
+async fn maybe_spawn_session_summary(state: &Arc<P1aServerState>, my_epoch: u64) {
+    if !state.tool_runtime.summary_coordinator.is_enabled()
+        || state.tool_runtime.summary_coordinator.is_in_flight()
+    {
+        return;
+    }
+    let Ok(Some((summary_epoch, job))) = state.session.poll_summary_job().await else {
+        return;
+    };
+    let evicted_count = job.evicted_entries.len();
+    let pending_tokens = job.pending_tokens;
+    let state_cb = Arc::clone(state);
+    let _ = state.tool_runtime.summary_coordinator.maybe_spawn_http(
+        my_epoch,
+        summary_epoch,
+        job,
+        move |epoch, up_to_seq, res| async move {
+            if state_cb.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
+                return;
+            }
+            match res {
+                Ok(summary) => {
+                    let chars = summary.chars().count();
+                    if let Ok(true) = state_cb
+                        .session
+                        .apply_session_summary(epoch, up_to_seq, summary)
+                        .await
+                    {
+                        state_cb.event_logger.log(
+                            my_epoch,
+                            "session_summary_updated",
+                            json!({
+                                "summary_epoch": epoch,
+                                "up_to_seq": up_to_seq,
+                                "evicted_count": evicted_count,
+                                "pending_tokens": pending_tokens,
+                                "summary_chars": chars,
+                            }),
+                        );
+                    }
+                }
+                Err(err) => {
+                    state_cb.event_logger.log(
+                        my_epoch,
+                        "session_summary_failed",
+                        json!({
+                            "summary_epoch": epoch,
+                            "error": err.to_string(),
+                        }),
+                    );
+                }
+            }
+        },
     );
 }
 
@@ -4091,6 +4277,19 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                         }
                         let _ = reply.send(res);
                     }
+                    WorkerCmd::PollSummaryJob { reply } => {
+                        let _ = reply.send(Ok(session.poll_pending_summary_job()));
+                    }
+                    WorkerCmd::ApplySessionSummary {
+                        summary_epoch,
+                        up_to_seq,
+                        summary,
+                        reply,
+                    } => {
+                        let applied =
+                            session.apply_session_summary(summary_epoch, up_to_seq, &summary);
+                        let _ = reply.send(Ok(applied));
+                    }
                 }
             }
         })
@@ -4124,12 +4323,16 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         tools_enabled: ready.tools_enabled,
         tool_count: ready.tool_count,
     };
+    let summary_coordinator = Arc::new(SessionSummaryCoordinator::new(Some(
+        config.backend_delegation.clone(),
+    )));
     let tool_runtime = P1aToolRuntimeHandle {
         registry: tool_registry,
         filler_cache: Arc::new(FillerAudioCache::from_i16_clips(ready.filler_clips)),
         filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
         confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
         background_hub,
+        summary_coordinator,
         mcp_server_count,
         announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
     };
@@ -5452,6 +5655,12 @@ mod tests {
                     }
                     WorkerCmd::PollPendingAnnouncement { reply, .. } => {
                         let _ = reply.send(Ok(None));
+                    }
+                    WorkerCmd::PollSummaryJob { reply } => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    WorkerCmd::ApplySessionSummary { reply, .. } => {
+                        let _ = reply.send(Ok(false));
                     }
                 }
             }
