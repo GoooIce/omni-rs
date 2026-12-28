@@ -25,9 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import random
-import subprocess
 import sys
-import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import wave
 
@@ -54,13 +52,12 @@ from multi_axis_judge import (
     judge_semantic_axis2,
     score_static_dynamic_barge_in_timing,
     summarize_judge_health,
-    transcribe_wavs_with_stock_asr,
 )
 from p1a_run_spec import P1aRunSpec, resolve_run_spec
 from pareto_decision import (
+    DEFAULT_PARETO_THRESHOLDS,
     PAIRED_EVAL_SEED_STRIDE,
     PAIRED_LOCKED_EVAL_SEEDS,
-    DEFAULT_PARETO_THRESHOLDS,
     ParetoThresholds,
     aggregate_paired_aux_seed_runs,
     aggregate_paired_canary_seed_runs,
@@ -77,6 +74,15 @@ from pareto_decision import (
     summarize_canary_episode_list as _summarize_canary_episode_list,
 )
 from rsi_ledger import BARGE_IN_SCORER_VERSION, DEFAULT_TEXT_REPETITION_PENALTY, MODEL_DIR, RELEASE_BINARY
+from rust_eval_runner import (
+    AsrBackfillFn,
+    CommandExecutor,
+    CommandResult,
+    RustEvalRunner,
+    run_paired_rust_eval_p1a,
+    run_rust_eval_p1a,
+    select_canary_asr_mode,
+)
 
 
 def seed_eval_rng(seed: int, device: str = "cpu") -> int:
@@ -111,113 +117,6 @@ def _write_pcm24k_wav(pcm_24k: Sequence[float], out_path: Path) -> None:
         wf.writeframes(pcm16.tobytes())
 
 
-def run_rust_eval_p1a(
-    model_dir: Path,
-    gates_path: Path,
-    test_jsonl: Path,
-    out_dir: Path,
-    *,
-    run_spec: Optional[P1aRunSpec] = None,
-    dataset_dir: Optional[Path] = None,
-    backend: Optional[str] = None,
-    precision: Optional[str] = None,
-    audio_temperature: Optional[float] = None,
-    audio_rep_penalty: Optional[float] = None,
-    audio_rep_window: Optional[int] = None,
-    text_repetition_penalty: Optional[float] = None,
-    seed: int = 20261225,
-    run_asr: bool = True,
-    asr_mode: str = "rust_with_fallback",
-    sample_prefix: str = "p1a_rsi",
-    speak_mode: Optional[str] = None,
-    first_clause_max_chars: Optional[int] = None,
-    clause_max_chars: Optional[int] = None,
-    loop_depth: Optional[int] = None,
-) -> Dict[str, Any]:
-    """Invoke compiled Release+Metal `./target/release/lfm3-duplex eval-p1a` and return artifact paths."""
-    spec = resolve_run_spec(
-        run_spec,
-        backend=backend,
-        precision=precision,
-        audio_temperature=audio_temperature,
-        audio_rep_penalty=audio_rep_penalty,
-        audio_rep_window=audio_rep_window,
-        text_rep_penalty=text_repetition_penalty,
-        speak_mode=speak_mode,
-        first_clause_max_chars=first_clause_max_chars,
-        clause_max_chars=clause_max_chars,
-        loop_depth=loop_depth,
-    )
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    preds_jsonl = out_dir / "preds.jsonl"
-    summary_json = out_dir / "latency_summary.json"
-    events_json = out_dir / "events_telemetry.json"
-    samples_dir = out_dir / "pred_wavs"
-    samples_dir.mkdir(parents=True, exist_ok=True)
-
-    cmd = [
-        str(RELEASE_BINARY),
-        "eval-p1a",
-        "--model", str(model_dir),
-        "--gates", str(gates_path),
-        "--test-jsonl", str(test_jsonl),
-        "--dataset-dir", str(dataset_dir or test_jsonl.parent),
-        "--output-preds", str(preds_jsonl),
-        "--samples-dir", str(samples_dir),
-        "--sample-prefix", sample_prefix,
-        "--summary-json", str(summary_json),
-        "--events-json", str(events_json),
-        *spec.to_eval_cli_args(seed=seed),
-    ]
-    use_rust_asr = bool(run_asr and asr_mode != "stock_py")
-    if use_rust_asr:
-        cmd.extend(["--asr-model", str(MODEL_DIR)])
-
-    t0 = time.perf_counter()
-    print(f"[Gate] Running native Rust/Metal eval-p1a on {test_jsonl.name} (asr_mode={asr_mode})...", flush=True)
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    used_py_asr_fallback = bool(run_asr and asr_mode == "stock_py")
-    if proc.returncode != 0 and use_rust_asr and "Too much shared memory requested" in (proc.stderr or ""):
-        print(
-            "[Gate] Native Rust --asr-model hit Apple Metal 32KB shared-mem limit on long WAV; "
-            "re-running native Rust/Metal eval-p1a without --asr-model and scoring spoken WAVs with Frozen-Stock LFM3 ASR...",
-            flush=True,
-        )
-        cmd_no_asr = [c for i, c in enumerate(cmd) if c != "--asr-model" and (i == 0 or cmd[i - 1] != "--asr-model")]
-        proc = subprocess.run(cmd_no_asr, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        used_py_asr_fallback = True
-    elapsed = round(time.perf_counter() - t0, 2)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"lfm3-duplex eval-p1a failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout[-2000:]}\nSTDERR:\n{proc.stderr[-2000:]}"
-        )
-    if used_py_asr_fallback and preds_jsonl.is_file():
-        rows = [json.loads(l) for l in preds_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
-        wav_items: List[Tuple[str, Path]] = []
-        for r in rows:
-            has_spoken = any(not c.get("is_silent", True) for c in r.get("chunks", []))
-            dw = r.get("decoded_audio_wav")
-            if has_spoken and dw and Path(dw).is_file():
-                wav_items.append((r["episode_id"], Path(dw)))
-        asr_map = transcribe_wavs_with_stock_asr(wav_items, device="mps", model_dir=MODEL_DIR)
-        for r in rows:
-            if r["episode_id"] in asr_map:
-                r["asr_transcript"] = asr_map[r["episode_id"]]
-        preds_jsonl.write_text(
-            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-            encoding="utf-8",
-        )
-    return {
-        "preds_jsonl": str(preds_jsonl),
-        "summary_json": str(summary_json),
-        "events_json": str(events_json),
-        "samples_dir": str(samples_dir),
-        "elapsed_seconds": elapsed,
-        "py_asr_fallback": used_py_asr_fallback,
-    }
-
-
 def evaluate_locked_e01_e10_rust(
     model_dir: Path,
     gates_path: Path,
@@ -239,6 +138,9 @@ def evaluate_locked_e01_e10_rust(
     loop_depth: Optional[int] = None,
     ood_eval_dir: Optional[Path] = None,
     v10_report_path: Optional[Path] = None,
+    runner: Optional[RustEvalRunner] = None,
+    executor: Optional[CommandExecutor] = None,
+    asr_backfill: Optional[AsrBackfillFn] = None,
 ) -> Dict[str, Any]:
     """Run native Rust/Metal `eval-p1a` on locked `E01-E10` with paired multi-seed averaging to damp FP16 T=0.4 jitter."""
     import duplex_eval_scoring as DES
@@ -268,26 +170,44 @@ def evaluate_locked_e01_e10_rust(
         v10_report = json.loads(resolved_v10_report.read_text(encoding="utf-8"))
         v10_base_arm = v10_report.get("all_arms", {}).get("V10_base")
 
+    if runner is not None:
+        run_infos = runner.run_paired_seeds(
+            model_dir,
+            gates_path,
+            resolved_ood_dir / "test.jsonl",
+            out_dir,
+            seeds_tuple,
+            run_spec=spec,
+            dataset_dir=resolved_ood_dir,
+            run_asr=True,
+            asr_mode="stock_py",
+            sample_prefix=arm_name.lower(),
+        )
+    else:
+        use_module_hook = executor is None and asr_backfill is None
+        run_infos = run_paired_rust_eval_p1a(
+            model_dir,
+            gates_path,
+            resolved_ood_dir / "test.jsonl",
+            out_dir,
+            seeds_tuple,
+            run_spec=spec,
+            dataset_dir=resolved_ood_dir,
+            run_asr=True,
+            asr_mode="stock_py",
+            sample_prefix=arm_name.lower(),
+            executor=executor,
+            asr_backfill=asr_backfill,
+            single_runner=(run_rust_eval_p1a if use_module_hook else None),
+        )
+
     seed_runs: List[Dict[str, Any]] = []
     primary_detailed: Optional[Dict[str, Any]] = None
     primary_latency: Optional[Dict[str, Any]] = None
     primary_preds_path: Optional[Path] = None
     primary_samples_dir: Optional[str] = None
 
-    for s_idx, cur_seed in enumerate(seeds_tuple):
-        run_out = out_dir if s_idx == 0 else (out_dir / f"seed_{cur_seed}")
-        run_info = run_rust_eval_p1a(
-            model_dir,
-            gates_path,
-            resolved_ood_dir / "test.jsonl",
-            run_out,
-            run_spec=spec,
-            dataset_dir=resolved_ood_dir,
-            seed=cur_seed,
-            run_asr=True,
-            asr_mode="stock_py",
-            sample_prefix=f"{arm_name.lower()}_s{s_idx}" if s_idx > 0 else arm_name.lower(),
-        )
+    for s_idx, (cur_seed, run_info) in enumerate(zip(seeds_tuple, run_infos)):
         preds_path = Path(run_info["preds_jsonl"])
         rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
         rust_tel = json.loads(Path(run_info["events_json"]).read_text(encoding="utf-8"))
@@ -815,6 +735,9 @@ def evaluate_rotating_canary_rust(
     first_clause_max_chars: Optional[int] = None,
     clause_max_chars: Optional[int] = None,
     loop_depth: Optional[int] = None,
+    runner: Optional[RustEvalRunner] = None,
+    executor: Optional[CommandExecutor] = None,
+    asr_backfill: Optional[AsrBackfillFn] = None,
 ) -> Dict[str, Any]:
     """Run paired multi-seed native Rust/Metal `eval-p1a` on the Rotating Unseen Canary + 4-axis semantic judge."""
     import eval_zh_duplex as EZ
@@ -837,31 +760,46 @@ def evaluate_rotating_canary_rust(
     test_jsonl = Path(canary_meta["test_jsonl"])
     dataset_dir = Path(canary_meta["dataset_dir"])
     canary_eps = EZ.load_jsonl(test_jsonl)
-    max_chunks = max((len(ep.get("chunks", [])) for ep in canary_eps), default=0)
-    # Long narrative canary episodes (>135 chunks / >21.6 s) exceed Apple Metal 32KB shared memory
-    # in native --asr-model; run native Rust/Metal eval-p1a once and score WAVs via Frozen-Stock LFM3 ASR.
-    asr_mode = "stock_py" if max_chunks > 135 else "rust_with_fallback"
+    asr_mode = select_canary_asr_mode(canary_eps)
     seeds_tuple = tuple(int(s) for s in (eval_seeds if eval_seeds else derive_canary_eval_seeds(seed, 3)))
+
+    if runner is not None:
+        run_infos = runner.run_paired_seeds(
+            model_dir,
+            gates_path,
+            test_jsonl,
+            out_dir,
+            seeds_tuple,
+            run_spec=spec,
+            dataset_dir=dataset_dir,
+            run_asr=True,
+            asr_mode=asr_mode,
+            sample_prefix=arm_name.lower(),
+        )
+    else:
+        use_module_hook = executor is None and asr_backfill is None
+        run_infos = run_paired_rust_eval_p1a(
+            model_dir,
+            gates_path,
+            test_jsonl,
+            out_dir,
+            seeds_tuple,
+            run_spec=spec,
+            dataset_dir=dataset_dir,
+            run_asr=True,
+            asr_mode=asr_mode,
+            sample_prefix=arm_name.lower(),
+            executor=executor,
+            asr_backfill=asr_backfill,
+            single_runner=(run_rust_eval_p1a if use_module_hook else None),
+        )
 
     # Cache semantic LLM judge calls across paired seeds when (episode_id, text, asr) is identical
     judge_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     seed_runs: List[Dict[str, Any]] = []
     primary_latency: Optional[Dict[str, Any]] = None
 
-    for s_idx, cur_seed in enumerate(seeds_tuple):
-        run_out = out_dir if s_idx == 0 else (out_dir / f"seed_{cur_seed}")
-        run_info = run_rust_eval_p1a(
-            model_dir,
-            gates_path,
-            test_jsonl,
-            run_out,
-            run_spec=spec,
-            dataset_dir=dataset_dir,
-            seed=cur_seed,
-            run_asr=True,
-            asr_mode=asr_mode,
-            sample_prefix=f"{arm_name.lower()}_s{s_idx}" if s_idx > 0 else arm_name.lower(),
-        )
+    for s_idx, (cur_seed, run_info) in enumerate(zip(seeds_tuple, run_infos)):
         preds_rows = EZ.load_jsonl(Path(run_info["preds_jsonl"]))
         preds_by_id = {r["episode_id"]: r for r in preds_rows}
         rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
