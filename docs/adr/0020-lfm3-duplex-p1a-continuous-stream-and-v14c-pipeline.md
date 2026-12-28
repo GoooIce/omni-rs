@@ -88,6 +88,59 @@
 ## 后果与后续方向
 
 - [GLOSSARY.md](../../GLOSSARY.md) 在「全双工实时交互」章节补充 6 项领域术语：`P1aContinuous`、`DuplexListenGate`、`BargeInGate`、`CausalAcousticStateV2`、`Side-chain backchannel`、`Static-merged V14c checkpoint`。
-- [ADR-0017](0017-lfm3-duplex-time-sliced-architecture.md) 保留 160 ms 时间片节拍、去视频文本通道、单遍 `T=1` 主干边界与独立 crate `crates/lfm3-duplex` 决策，其每块控制符包裹方案由本 ADR 的 `P1aContinuous` 替代（代码内旧布局仅作回归测试兼容保留）。
+- [ADR-0017](0017-lfm3-duplex-time-sliced-architecture.md) 保留 160 ms 时间片节拍、去视频文本通道、单遍 `T=1` 主干边界与独立 crate `crates/lfm3-duplex` 决策，其每块控制符包裹方案由本 ADR 的 `P1aContinuous` 替代（初版曾暂留旧布局作回归测试兼容，已由下方 **2026-12-28 路径 B 修订** 正式裁定退役删除）。
 - **多约束复杂语义的后续演进约束**：当前纯 No-Think `V14c` 在 2B 规模下的开放域多约束长句（如 `E01`）诚实切题上限为 `~4.5–5.0 / 7`。后续如需冲刺 `6.5–7/7`，**仅应探索 Higgs 式「边听边单调 ASR 增量流」**（依托单调转写极低熵特性 `val_asr ≈ 0.135`，在用户讲话期间流式沉淀语义而不增加句尾首音延迟），**严禁回退到句尾压缩摘要 `<think>`**。
 - **实时服务与端侧集成（已落地）**：在维持 `crates/lfm3-omni` 零改动前提下，已将 `P1aContinuous` 状态机扩展为完整实时服务入口 `lfm3-duplex serve-p1a`：`crates/lfm3-duplex/src/live_session.rs`（自 `p1a_engine.rs` 拆出的 `LiveP1aSession` 多轮紧凑 KV 历史与异步用户 ASR）、`crates/lfm3-duplex/src/clause_audio.rs`（`SpeakMode::ClauseAudio` 分句切音与余弦拼接）、`crates/lfm3-duplex/src/live_mic.rs`（`LiveMicConditioner` 实时前处理、`LiveEchoGuard` 回声防护与 `LiveIdleLeadTracker` 静默前导复位）、`crates/lfm3-duplex/src/p1a_server.rs`（HTTP `/api/health`、RFC 6455 WebSocket 服务与结构化 JSONL 事件日志）及内嵌前端 `crates/lfm3-duplex/src/p1a_ui.html`（经 `include_str!` 编入）。最新全双工系统地图与 `V19 M3 + LiveMic` 约束见 [docs/lfm3-duplex.md](../lfm3-duplex.md)。
+
+## 路径 B 修订（2026-12-28）：按 ADR-0013 减法裁剪旧 v6 栈、旧 demo 与零生产适配器 Phase-0 壳
+
+针对本 ADR 2026-12-25 初版（「代码内旧布局仅作回归测试兼容保留」）与 [ADR-0013](0013-architecture-subtraction-and-deep-seams.md)（删除零生产适配器的冻结代码与冗余壳，深化核心模块边界）之间的张力，结合全双工架构深化前置切片（`#120`/`#121` 统一 `P1aCoreStepper`、`#125` 强类型 `serve-p1a` 协议与会话端口、`#127` 抽出中立 `eval_io` / `http_codec`、`#130` 统一 `P1aRunSpec`）已全部落地，正式裁定采用 **路径 B（显式修订本 ADR，执行减法裁剪而非保留 `legacy` 特性分支）**（追踪 `#128` / `#129`）：
+
+### 1. 裁定结论与理由
+
+1. **已被完全取代且零生产调用方**：`eval-p1a` 与 `serve-p1a`（`P1aContinuous` + `V19 M3`）已完整覆盖离线闭环评测与本机实时浏览器交互；`#127` 抽出中立 `eval_io.rs` 与 `http_codec.rs` 后，活跃 `P1aContinuous` 栈对 `engine.rs`（旧 `v6_onset_only` / `v4_compact` / `v3` 推理引擎）与 `demo.rs` / `demo.html`（旧 HTTP/1.1 演示服务与页面）的反向依赖已归零。
+2. **清除零生产适配器的 Phase-0 冻结壳**：对照 [ADR-0013](0013-architecture-subtraction-and-deep-seams.md) §3 准则，Phase-0 遗留的 `session.rs`（`DuplexSession` / `FrontModelStepper` / `SpeechSynthesizer` / `DemoScenario`）、`delegation.rs`（`ToolExecutor` / `DelegationProvider` / `DelegationHub`）与 `compaction.rs`（`ProgressiveCompaction`）在全仓生产路径中均只有测试桩而无真实适配器（实时会话已由 `P1aCoreStepper` + `LiveP1aSession` + `LiveTextHistory` 承接，评测记录已由 `eval_io::EpisodeRecord` 承接，语料标注与 Python 契约由 `experiments/lfm3_duplex/contract.py` 与 `duplex-studio/` 独立维护）。
+3. **避免条件编译双轨维护税**：若改走 `legacy` Cargo feature 隔离（路径 A），仍需长期维护近 6,000 行死亡路径及其特性矩阵编译测试，并继续撑大 `crates/lfm3-duplex/src/lib.rs` 顶层导出面；直接减法裁剪可将 `crates/lfm3-duplex` 收敛为围绕 `P1aContinuous` 与仍在生效的 160 ms 核心契约/`FrontModelGuard` 构建的深模块，且继续严守 **`crates/lfm3-omni` 零改动** 边界。
+
+### 2. 删除清单（源码、前端与废弃 CLI 子命令）
+
+- **移除旧 `demo` 栈**：
+  - `crates/lfm3-duplex/src/demo.rs`（旧 HTTP/1.1 演示服务）
+  - `crates/lfm3-duplex/src/demo.html`（旧演示前端页面）
+  - `crates/lfm3-duplex/src/http_codec.rs` 中仅服务旧 `demo.rs` 的死辅助（`HttpRequest`、`read_http_request`、`base64_decode`、`pcm_f32_to_i16_b64`、`pcm_i16_b64_to_f32`）
+- **移除废弃 `v6` 推理壳**：
+  - `crates/lfm3-duplex/src/engine.rs`（`Lfm3DuplexEngine`、`LiveDuplexSession`、`DuplexLayout`、`DuplexTokenIds`、`DuplexEngineConfig`、`summarize_eval_predictions`、`parse_background_actions` 等）
+- **移除零生产适配器的 Phase-0 模拟/桩壳**：
+  - `crates/lfm3-duplex/src/session.rs`（`DuplexSession`、`FrontModelStepper`、`SpeechSynthesizer`、`MockSpeechSynthesizer`、`DemoScenario`、`run_demo_scenario`）
+  - `crates/lfm3-duplex/src/delegation.rs`（`DelegationHub`、`ToolExecutor`、`DelegationProvider`、离线桩与未接入的 OpenAI 请求/响应编解码）
+  - `crates/lfm3-duplex/src/compaction.rs`（`ProgressiveCompaction`、`CompactedSegment`、`CompactionConfig`）
+  - `crates/lfm3-duplex/src/runtime.rs` 中仅服务 `session.rs` 的零生产胶水（`DuplexAudioFrontend`、`AudioChunkFeatures`、`CodecAudioSynthesizer`、`synthesize_audio_output`、`synthesize_silence_pcm`）与 `error.rs` 中对应的 `Compaction` / `Delegation` 错误变体
+- **受影响的废弃 CLI 子命令（`crates/lfm3-duplex/src/bin/lfm3-duplex.rs` 移除）**：
+  - `lfm3-duplex eval-real`（仅驱动已退役的 `v6` `Lfm3DuplexEngine`，由 `eval-p1a` 替代）
+  - `lfm3-duplex demo`（仅启动已退役的 `demo.rs` / `demo.html`，由 `serve-p1a` 替代）
+  - `lfm3-duplex simulate`（仅驱动已退役的 Phase-0 离线桩模拟器 `DemoScenario`）
+
+### 3. 允许保留清单（后续顶层接口收缩卡 `#129` 契约边界）
+
+- **活跃 `P1aContinuous` 运行时与中立基础模块**：
+  - `p1a_engine`（`eval-p1a` 引擎 `P1aDuplexEngine`、`OmniP1aFrontModel`、`EngineGateScorer`、`METAL_MAX_PREFILL_TOKENS`）
+  - `p1a_stepper`（`P1aCoreStepper` 单核状态机、`P1aFrontModel` / `P1aGateScorer` 接缝与无权重内存测试桩）
+  - `p1a_gate`（`CausalAcousticStateV2`、`DuplexListenGateV2`、`BargeInGateV2`、`P1aGatesV2`、`P1aGateConfigV2` 与双门控状态机）
+  - `p1a_run_spec`（统一配置 `P1aRunSpec`、`P1aBackend`、`P1aPrecision`）
+  - `p1a_protocol`（强类型实时协议 `P1aClientControl`、`P1aServerMessage`、`P1aHealthResponse`）
+  - `p1a_server` 与 `p1a_ui.html`（`serve-p1a` HTTP/WS 接入、`P1aSessionPort`、`WorkerP1aSessionPort`、`InMemoryP1aSessionPort`、`P1aServerConfig`、`P1aServerMetadata`）
+  - `live_session`（`LiveP1aSession`、`LiveP1aChunkOutput`、`LiveUserTranscript`、`LiveSessionRuntimeStats`、`P1aLiveState`）
+  - `live_mic`（`LiveMicConditioner`、`LiveEchoGuard`、`LiveIdleLeadTracker`、`LiveTextHistory`、`LiveTurnAudioBuffer`）
+  - `clause_audio`（`SpeakMode`、`ClauseAudioConfig`、`ClausePlaybackQueue` 与分句余弦拼接）
+  - `eval_io`（中立评测 I/O、`EpisodeRecord`、`EpisodePrediction`、`ChunkDecisionKind`、延迟统计、IEEE f32 WAV 与冻结原版 ASR）
+  - `http_codec`（`serve-p1a` 复用的 HTTP 头解析、响应写出、Base64 与 LE i16 PCM 编解码）
+  - `error`（`DuplexError`、`Result`）
+- **仍在生效的 160 ms 协议常量、`FrontModelGuard` 与契约校验**：
+  - `protocol`（160 ms 音频/码本常量、`FORMAT_NAME` / `FORMAT_VERSION`、`DuplexContract`、`DuplexControlTokens`、`DuplexChunk` 及其校验，与 `experiments/lfm3_duplex/contract.py` / `duplex-studio/` 及 `scripts/pre-commit` 保持一致）
+  - `runtime`（`FrontModelPolicy`、`FrontModelSpec`、`FrontModelGuard` 与 `validate_front_model*` / `validate_front_text_model*` / `validate_front_model_spec*` 守卫）
+- **保留的 CLI 子命令（`lfm3-duplex`）**：
+  - `eval-p1a`（现役 `P1aContinuous` 离线闭环评测）
+  - `serve-p1a`（现役 `P1aContinuous` 实时 WebSocket + 浏览器 AEC 语音服务）
+  - `contract`（输出/校验 `lfm3-duplex-v1` 跨语言 160 ms 协议 JSON 契约）
+  - `check-policy`（基于 `FrontModelGuard` 校验候选前台模型单遍 `T=1` 或实验循环策略）
+- **顶层接口收缩原则（`#129`）**：将内部实现模块收为 crate 私有 `mod`，仅公开 `protocol` 与 `p1a_stepper` 两个结构化子命名空间，并在 `lib.rs` 根部仅重导出 `P1aContinuous`（`eval-p1a` / `serve-p1a` / `P1aCoreStepper` / `P1aRunSpec` / 协议与会话端口）及核心 160 ms 契约 / `FrontModelGuard` 的窄接口。

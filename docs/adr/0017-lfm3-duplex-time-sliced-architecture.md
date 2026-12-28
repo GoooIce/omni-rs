@@ -1,6 +1,6 @@
 # lfm3-duplex 时间片全双工中文架构与独立 Crate 边界
 
-> **2026-12-25 演进说明**：本决策确立的 160 ms 时间片节拍、去视频双侧文本通道、单遍 `T=1` 默认策略与独立 crate `crates/lfm3-duplex` 边界继续有效；但静听期每 160 ms 写入回合控制符包裹的旧块协议（`v6_onset_only` 等）已由 [ADR-0020](0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md) 的 `P1aContinuous` 零控制符连续倾听协议与 `V14c` 静态合并底座替代。
+> **2026-12-25 / 2026-12-28 演进说明**：本决策确立的 160 ms 时间片节拍、去视频双侧文本通道、单遍 `T=1` 默认策略（`FrontModelGuard`）、`lfm3-duplex-v1` 跨语言契约校验与独立 crate `crates/lfm3-duplex` 边界继续有效；静听期每 160 ms 写入回合控制符包裹的旧块协议（`v6_onset_only` 等）已由 [ADR-0020](0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md) 的 `P1aContinuous` 零控制符连续倾听协议与 `V14c` 静态合并底座替代，且旧 `v6` 推理壳、旧 `demo` 与零生产适配器的 Phase-0 模拟/桩壳已按 [ADR-0020](0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md) 2026-12-28「路径 B 修订」与 [ADR-0013](0013-architecture-subtraction-and-deep-seams.md) 正式退役删除。
 
 2026-12-18：面向借鉴 Higgs Realtime Duplex 的中文实时全双工交互目标，在 `LiquidAI/LFM3-Omni-2B` 本地端侧约束下确立 **文本替代视频、原生 160 ms 时间片交错、默认单遍 `T=1` 可合并中文主干（同时保留显式 opt-in 的 `Loop adapter` 实验策略）与独立 crate `crates/lfm3-duplex`** 的演进架构。本决策不修改 `crates/lfm3-omni` 既有的轮次式 `Omni conversation`、`LoopLFM3`（[ADR-0008](0008-looplfm3-recurrent-adapter.md)）或 `U-LFM3-Omni`（[ADR-0015](0015-u-lfm3-omni-architecture.md)）默认生产路径。
 
