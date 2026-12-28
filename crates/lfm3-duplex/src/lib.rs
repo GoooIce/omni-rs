@@ -15,6 +15,7 @@ pub mod live_mic;
 pub mod live_session;
 pub mod p1a_engine;
 pub mod p1a_gate;
+pub mod p1a_protocol;
 pub mod p1a_server;
 pub mod p1a_stepper;
 pub mod protocol;
@@ -75,9 +76,11 @@ pub use p1a_gate::{
     DuplexListenGateV2, P1aBargeStateMachine, P1aGateConfigV2, P1aGatesV2, P1aListenAction,
     P1aListenStateMachine,
 };
+pub use p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage};
 pub use p1a_server::{
-    P1aServerConfig, WsMessage, read_ws_message, serve_p1a, sha1_digest, write_ws_binary,
-    write_ws_close, write_ws_pong, write_ws_text, ws_accept_key,
+    InMemoryP1aSessionPort, P1aServerConfig, P1aServerMetadata, P1aSessionPort,
+    WorkerP1aSessionPort, WsMessage, read_ws_message, serve_p1a, serve_p1a_listener, sha1_digest,
+    write_ws_binary, write_ws_close, write_ws_pong, write_ws_text, ws_accept_key,
 };
 pub use p1a_stepper::{
     BARGE_RING_CAPACITY, BackchannelClipRef, BargeInFilterDecision, DirectProbGateScorer,
