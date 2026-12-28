@@ -1,0 +1,874 @@
+//! Probabilistic `Tool router` backed by Magpie System One (`POST /v1/systemone`, ADR-0022).
+//!
+//! Decouples tool selection from the 2B `Front model`'s KV-cache:
+//! - In `ToolRoutingMode::TwoStage` (Q7=A), the 2B `Front model` mounts only a single compact
+//!   trigger schema (`request_tool`, ~80–110 tok fixed prefix) while ordinary chat incurs 0 ASR
+//!   and 0 decision-model round-trips. Upon trigger, fast turn ASR feeds `ToolRouter` to pick
+//!   among the full built-in + MCP tool catalog plus `none`.
+//! - In `ToolRoutingMode::PostArbitrate` (Q7=C fallback), the 2B `Front model` retains core tool
+//!   declarations (amortized by Wave 2 `prefix_checkpoint`), and every `<tool_call>` is audited
+//!   and corrected (confirm / reroute / suppress to `none`) by `ToolRouter` over the full catalog.
+//! - Strictly **fail-open**: any HTTP error, 1500 ms timeout, unreachable host, or malformed
+//!   response degrades smoothly without stalling live 160 ms duplex conversation.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    future::Future,
+    pin::Pin,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    background_tasks::{CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME},
+    error::{DuplexError, Result},
+    eval_io::round3,
+    live_mic::LiveHistoryEntry,
+    tool_runtime::{GetCurrentTimeTool, ToolSpec},
+};
+
+/// Default local Magpie System One base URL (`POST /v1/systemone`).
+pub const DEFAULT_DECISION_BASE_URL: &str = "http://127.0.0.1:3425";
+
+/// Default decision model served by local Magpie System One (supports switching to
+/// `devnas/spark-thx02/THX-02` or `"off"` / `""` to disable).
+pub const DEFAULT_DECISION_MODEL: &str = "devnas/spark-nv35/nemotron-3.5-decision-8b";
+
+/// Default HTTP timeout (ms) for System One `Tool router` requests.
+pub const DEFAULT_DECISION_TIMEOUT_MS: u64 = 1500;
+
+/// Minimum calibrated decision confidence required to dispatch a concrete tool instead of `none`.
+pub const DEFAULT_DECISION_CONFIDENCE_THRESHOLD: f64 = 0.55;
+
+/// Single compact generic trigger function name mounted in `ToolRoutingMode::TwoStage`.
+pub const REQUEST_TOOL_TRIGGER_NAME: &str = "request_tool";
+
+const MAX_CRITERION_CHARS: usize = 84;
+const MAX_USER_UTTERANCE_CHARS: usize = 160;
+const MAX_HISTORY_SNIPPETS: usize = 2;
+const MAX_HISTORY_SNIPPET_CHARS: usize = 48;
+
+/// Tool routing strategy bridging the 2B `Front model` and the probabilistic `Tool router`.
+///
+/// Defaults to `PostArbitrate` per the Q7=A `8766` real-weight recall gate: `v19_merged_model`
+/// (2B) scored 3/6 tool recall on the abstract `request_tool` trigger (`two-stage`) vs. 5/5
+/// single-turn tool recall + 4/4 zero-misfire chat under `post-arbitrate` with System One
+/// full-catalog semantic arbitration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(clap::ValueEnum))]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolRoutingMode {
+    /// Mount a single generic trigger (`request_tool`) in 2B KV; System One selects the tool.
+    TwoStage,
+    /// Retain compact core tool declarations in 2B KV; System One arbitrates & corrects every `<tool_call>`.
+    #[default]
+    PostArbitrate,
+}
+
+impl ToolRoutingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TwoStage => "two-stage",
+            Self::PostArbitrate => "post-arbitrate",
+        }
+    }
+}
+
+/// Configuration for the Magpie System One `Tool router`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolRouterConfig {
+    pub decision_base_url: String,
+    pub decision_model: String,
+    pub routing_mode: ToolRoutingMode,
+    pub timeout_ms: u64,
+    pub confidence_threshold: f64,
+}
+
+impl Default for ToolRouterConfig {
+    fn default() -> Self {
+        Self {
+            decision_base_url: DEFAULT_DECISION_BASE_URL.to_string(),
+            decision_model: DEFAULT_DECISION_MODEL.to_string(),
+            routing_mode: ToolRoutingMode::default(),
+            timeout_ms: DEFAULT_DECISION_TIMEOUT_MS,
+            confidence_threshold: DEFAULT_DECISION_CONFIDENCE_THRESHOLD,
+        }
+    }
+}
+
+impl ToolRouterConfig {
+    /// Returns a disabled configuration (`decision_model = "off"`).
+    pub fn disabled() -> Self {
+        Self {
+            decision_model: "off".to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when both `decision_base_url` and `decision_model` are configured and
+    /// `decision_model` is not `"off"`.
+    pub fn is_enabled(&self) -> bool {
+        let model = self.decision_model.trim();
+        !model.is_empty()
+            && !model.eq_ignore_ascii_case("off")
+            && !self.decision_base_url.trim().is_empty()
+    }
+
+    /// Resolves the normalized `POST /v1/systemone` endpoint URL.
+    pub fn endpoint_url(&self) -> String {
+        let trimmed = self.decision_base_url.trim().trim_end_matches('/');
+        if trimmed.ends_with("/v1/systemone") {
+            trimmed.to_string()
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/systemone")
+        } else {
+            format!("{trimmed}/v1/systemone")
+        }
+    }
+}
+
+/// One candidate tool exposed to the probabilistic `Tool router`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub requires_arguments: bool,
+}
+
+impl ToolCatalogEntry {
+    pub fn from_spec(spec: &ToolSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            requires_arguments: tool_spec_requires_arguments(spec),
+        }
+    }
+}
+
+/// Input context supplied to [`ToolRouter::route`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolRouteRequest {
+    pub user_text: String,
+    pub recent_history: Vec<String>,
+    pub candidate_tool: Option<String>,
+    pub catalog: Vec<ToolCatalogEntry>,
+}
+
+/// Calibrated decision returned by [`ToolRouter::route`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolRouteDecision {
+    /// Selected concrete tool name (`None` means direct answer / `"none"`).
+    pub selected_tool: Option<String>,
+    /// Raw choice string returned by System One (or `"fail_open"` / `"disabled"`).
+    pub raw_choice: String,
+    /// Calibrated confidence reported by System One (`0.0..=1.0`).
+    pub confidence: f64,
+    /// Full probability distribution across candidate tools + `"none"`.
+    pub probabilities: BTreeMap<String, f64>,
+    /// End-to-end decision request latency (ms).
+    pub latency_ms: f64,
+    /// Non-empty when fail-open degradation or low-confidence fallback occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+impl ToolRouteDecision {
+    pub fn is_fail_open(&self) -> bool {
+        self.fallback_reason.is_some()
+            && self.raw_choice != "none"
+            && !self
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("below_confidence_threshold"))
+    }
+}
+
+/// Boxed `Send` future alias keeping [`ToolRouter`] dyn-compatible (`Arc<dyn ToolRouter>`).
+pub type ToolRouteFuture<'a> = Pin<Box<dyn Future<Output = ToolRouteDecision> + Send + 'a>>;
+
+/// Pluggable probabilistic `Tool router` seam (real `SystemOneToolRouter` in production;
+/// deterministic `StaticToolRouter` in weight-free / zero-network tests).
+pub trait ToolRouter: Send + Sync {
+    fn is_enabled(&self) -> bool;
+    fn routing_mode(&self) -> ToolRoutingMode;
+    fn route<'a>(&'a self, req: ToolRouteRequest) -> ToolRouteFuture<'a>;
+}
+
+/// Returns the ultra-compact single-trigger function schema mounted in 2B KV-cache under
+/// `ToolRoutingMode::TwoStage` (shrinking fixed tool prefix from ~341–962 tok to ~80–110 tok).
+pub fn request_tool_chat_template_def() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": REQUEST_TOOL_TRIGGER_NAME,
+            "description": "当用户询问当前时间、日期、星期、节假日、还有几天过年，或要求放后台深度调研对比分析、取消后台任务、调用外部工具时调用；日常闲聊、问候、算术、笑话或问助手能力/上下文长度时不要调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    })
+}
+
+/// Returns compact core tool declarations for `ToolRoutingMode::PostArbitrate` so the 2B
+/// `Front model` retains native in-distribution recall while keeping `<tools>` tight inside the
+/// 256-token sliding-attention window (amortized by Wave 2 `prefix_checkpoint`); full tool
+/// catalog arbitration and rerouting are handled by `SystemOneToolRouter`.
+pub fn compact_post_arbitrate_tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
+    let mut defs = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let compact_desc: String = match spec.name.as_str() {
+            GetCurrentTimeTool::NAME => "查询当前时间、日期、星期或节假日。".to_string(),
+            DELEGATE_BACKGROUND_TOOL_NAME => "将耗时研究、对比分析放到后台异步执行。".to_string(),
+            CANCEL_BACKGROUND_TASK_TOOL_NAME => "取消运行中的后台任务。".to_string(),
+            _ => truncate_chars(&spec.description, 48),
+        };
+        let compact_params = match spec.name.as_str() {
+            GetCurrentTimeTool::NAME | CANCEL_BACKGROUND_TASK_TOOL_NAME => json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+            DELEGATE_BACKGROUND_TOOL_NAME => json!({
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string"}
+                },
+                "required": ["goal"]
+            }),
+            _ => spec.parameters_schema.clone(),
+        };
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": spec.name,
+                "description": compact_desc,
+                "parameters": compact_params,
+            }
+        }));
+    }
+    defs
+}
+
+/// Returns `true` when `spec` declares required parameters (or non-empty object properties).
+pub fn tool_spec_requires_arguments(spec: &ToolSpec) -> bool {
+    let required_non_empty = spec
+        .parameters_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if required_non_empty {
+        return true;
+    }
+    spec.parameters_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| !obj.is_empty())
+}
+
+/// Formats a native LFM3-Omni `<tool_call>` XML block for a routed tool invocation.
+pub fn format_lfm3_tool_call_xml(tool_name: &str, arguments: &BTreeMap<String, String>) -> String {
+    let mut xml = format!("<tool_call>\n<function={tool_name}>\n");
+    for (k, v) in arguments {
+        xml.push_str(&format!("<parameter={k}>\n{v}\n</parameter>\n"));
+    }
+    xml.push_str("</function>\n</tool_call>");
+    xml
+}
+
+/// Extracts compact recent-turn text snippets (`<= 2` turns) for `ToolRouteRequest.recent_history`.
+pub fn format_recent_history_snippets(entries: &[LiveHistoryEntry]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries.iter().rev().take(MAX_HISTORY_SNIPPETS).rev() {
+        match entry {
+            LiveHistoryEntry::Qa {
+                user_text,
+                assistant_text,
+            } => {
+                out.push(format!(
+                    "U:{} A:{}",
+                    truncate_chars(user_text, MAX_HISTORY_SNIPPET_CHARS / 2),
+                    truncate_chars(assistant_text, MAX_HISTORY_SNIPPET_CHARS / 2),
+                ));
+            }
+            LiveHistoryEntry::ToolInteraction {
+                user_text,
+                final_assistant_text,
+                ..
+            } => {
+                let asst = final_assistant_text.as_deref().unwrap_or("");
+                out.push(format!(
+                    "U:{} A:{}",
+                    truncate_chars(user_text, MAX_HISTORY_SNIPPET_CHARS / 2),
+                    truncate_chars(asst, MAX_HISTORY_SNIPPET_CHARS / 2),
+                ));
+            }
+            LiveHistoryEntry::BackgroundAnnouncement { summary, .. } => {
+                out.push(format!(
+                    "BG:{}",
+                    truncate_chars(summary, MAX_HISTORY_SNIPPET_CHARS)
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+fn concise_criterion_for_tool(entry: &ToolCatalogEntry) -> String {
+    match entry.name.as_str() {
+        GetCurrentTimeTool::NAME => {
+            "Query current time, date, weekday, holidays, or days until a festival.".to_string()
+        }
+        DELEGATE_BACKGROUND_TOOL_NAME => {
+            "Run deep research, detailed comparison, or complex async task in background."
+                .to_string()
+        }
+        CANCEL_BACKGROUND_TASK_TOOL_NAME => "Cancel a running background task.".to_string(),
+        _ => truncate_chars(&entry.description, MAX_CRITERION_CHARS),
+    }
+}
+
+/// Builds a compact `POST /v1/systemone` request JSON guaranteed to fit well inside the
+/// 512-token physical batch ceiling of `nemotron-3.5-decision-8b` (typically ~230–360 tokens).
+pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Value {
+    let mut state = Map::new();
+    state.insert(
+        "user".to_string(),
+        Value::String(truncate_chars(&req.user_text, MAX_USER_UTTERANCE_CHARS)),
+    );
+    let hist: Vec<Value> = req
+        .recent_history
+        .iter()
+        .rev()
+        .take(MAX_HISTORY_SNIPPETS)
+        .rev()
+        .map(|s| Value::String(truncate_chars(s, MAX_HISTORY_SNIPPET_CHARS)))
+        .collect();
+    if !hist.is_empty() {
+        state.insert("history".to_string(), Value::Array(hist));
+    }
+
+    let mut criteria = Map::new();
+    for entry in &req.catalog {
+        if entry.name == REQUEST_TOOL_TRIGGER_NAME || entry.name == "none" {
+            continue;
+        }
+        criteria.insert(
+            entry.name.clone(),
+            Value::String(concise_criterion_for_tool(entry)),
+        );
+    }
+    criteria.insert(
+        "none".to_string(),
+        Value::String(
+            "Direct answer without tools (chat, greeting, math, jokes, general QA, assistant info/context length)."
+                .to_string(),
+        ),
+    );
+
+    json!({
+        "model": model,
+        "state": Value::Object(state),
+        "questions": {
+            "tool_choice": {
+                "type": "choice",
+                "instructions": "Pick the best tool for the user's request, or none for normal chat/QA/jokes/math/capability questions.",
+                "criteria": Value::Object(criteria),
+            }
+        }
+    })
+}
+
+/// Parses the live-verified Magpie System One `POST /v1/systemone` choice response JSON:
+/// `answers.tool_choice.{choice, confidence, probabilities}`.
+pub fn parse_system_one_choice_response(
+    raw: &Value,
+    allowed_tools: &HashSet<String>,
+    confidence_threshold: f64,
+    latency_ms: f64,
+) -> Result<ToolRouteDecision> {
+    let answer = raw
+        .get("answers")
+        .and_then(|a| a.get("tool_choice"))
+        .ok_or_else(|| {
+            DuplexError::Protocol("systemone response missing answers.tool_choice".into())
+        })?;
+    let choice = answer
+        .get("choice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DuplexError::Protocol("systemone response missing tool_choice.choice".into())
+        })?;
+
+    let mut probabilities = BTreeMap::new();
+    if let Some(probs) = answer.get("probabilities").and_then(Value::as_object) {
+        for (k, v) in probs {
+            if let Some(p) = v.as_f64()
+                && p.is_finite()
+            {
+                probabilities.insert(k.clone(), p);
+            }
+        }
+    }
+
+    let confidence = answer
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .or_else(|| probabilities.get(choice).copied())
+        .unwrap_or(0.0);
+
+    if choice.eq_ignore_ascii_case("none") {
+        return Ok(ToolRouteDecision {
+            selected_tool: None,
+            raw_choice: "none".to_string(),
+            confidence,
+            probabilities,
+            latency_ms,
+            fallback_reason: None,
+        });
+    }
+
+    if !allowed_tools.contains(choice) {
+        return Ok(ToolRouteDecision {
+            selected_tool: None,
+            raw_choice: choice.to_string(),
+            confidence,
+            probabilities,
+            latency_ms,
+            fallback_reason: Some(format!("unknown_choice:{choice}")),
+        });
+    }
+
+    let choice_prob = probabilities.get(choice).copied().unwrap_or(confidence);
+    if confidence < confidence_threshold || choice_prob < confidence_threshold {
+        return Ok(ToolRouteDecision {
+            selected_tool: None,
+            raw_choice: choice.to_string(),
+            confidence,
+            probabilities,
+            latency_ms,
+            fallback_reason: Some(format!(
+                "below_confidence_threshold:{confidence:.3}<{confidence_threshold:.2}"
+            )),
+        });
+    }
+
+    Ok(ToolRouteDecision {
+        selected_tool: Some(choice.to_string()),
+        raw_choice: choice.to_string(),
+        confidence,
+        probabilities,
+        latency_ms,
+        fallback_reason: None,
+    })
+}
+
+/// Production HTTP [`ToolRouter`] calling local Magpie System One via `ureq` inside
+/// `tokio::task::spawn_blocking` with strict fail-open semantics.
+pub struct SystemOneToolRouter {
+    config: ToolRouterConfig,
+}
+
+impl SystemOneToolRouter {
+    pub fn new(config: ToolRouterConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &ToolRouterConfig {
+        &self.config
+    }
+}
+
+impl ToolRouter for SystemOneToolRouter {
+    fn is_enabled(&self) -> bool {
+        self.config.is_enabled()
+    }
+
+    fn routing_mode(&self) -> ToolRoutingMode {
+        self.config.routing_mode
+    }
+
+    fn route<'a>(&'a self, req: ToolRouteRequest) -> ToolRouteFuture<'a> {
+        let cfg = self.config.clone();
+        Box::pin(async move {
+            if !cfg.is_enabled() {
+                return ToolRouteDecision {
+                    selected_tool: None,
+                    raw_choice: "disabled".to_string(),
+                    confidence: 0.0,
+                    probabilities: BTreeMap::new(),
+                    latency_ms: 0.0,
+                    fallback_reason: Some("router_disabled".to_string()),
+                };
+            }
+            if req.user_text.trim().is_empty() {
+                return ToolRouteDecision {
+                    selected_tool: None,
+                    raw_choice: "none".to_string(),
+                    confidence: 1.0,
+                    probabilities: BTreeMap::new(),
+                    latency_ms: 0.0,
+                    fallback_reason: Some("empty_user_text".to_string()),
+                };
+            }
+
+            let t0 = Instant::now();
+            let endpoint = cfg.endpoint_url();
+            let model = cfg.decision_model.clone();
+            let timeout = Duration::from_millis(cfg.timeout_ms.max(100));
+            let threshold = cfg.confidence_threshold;
+            let allowed_tools: HashSet<String> =
+                req.catalog.iter().map(|e| e.name.clone()).collect();
+            let body = build_system_one_request_body(&model, &req);
+
+            let blocking = tokio::task::spawn_blocking(move || -> Result<Value> {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(timeout)
+                    .timeout_read(timeout)
+                    .timeout_write(timeout)
+                    .timeout(timeout)
+                    .build();
+                let resp = agent
+                    .post(&endpoint)
+                    .set("Content-Type", "application/json")
+                    .send_json(body)
+                    .map_err(|e| DuplexError::Protocol(format!("systemone_http_error: {e}")))?;
+                resp.into_json::<Value>()
+                    .map_err(|e| DuplexError::Protocol(format!("systemone_json_error: {e}")))
+            })
+            .await;
+
+            let latency_ms = round3(t0.elapsed().as_secs_f64() * 1000.0);
+            match blocking {
+                Ok(Ok(raw)) => match parse_system_one_choice_response(
+                    &raw,
+                    &allowed_tools,
+                    threshold,
+                    latency_ms,
+                ) {
+                    Ok(decision) => decision,
+                    Err(err) => ToolRouteDecision {
+                        selected_tool: None,
+                        raw_choice: "fail_open".to_string(),
+                        confidence: 0.0,
+                        probabilities: BTreeMap::new(),
+                        latency_ms,
+                        fallback_reason: Some(err.to_string()),
+                    },
+                },
+                Ok(Err(err)) => ToolRouteDecision {
+                    selected_tool: None,
+                    raw_choice: "fail_open".to_string(),
+                    confidence: 0.0,
+                    probabilities: BTreeMap::new(),
+                    latency_ms,
+                    fallback_reason: Some(err.to_string()),
+                },
+                Err(join_err) => ToolRouteDecision {
+                    selected_tool: None,
+                    raw_choice: "fail_open".to_string(),
+                    confidence: 0.0,
+                    probabilities: BTreeMap::new(),
+                    latency_ms,
+                    fallback_reason: Some(format!("systemone_join_error: {join_err}")),
+                },
+            }
+        })
+    }
+}
+
+/// Deterministic zero-network [`ToolRouter`] for weight-free unit & WebSocket loopback tests.
+pub struct StaticToolRouter<F>
+where
+    F: Fn(&ToolRouteRequest) -> ToolRouteDecision + Send + Sync,
+{
+    enabled: bool,
+    mode: ToolRoutingMode,
+    handler: F,
+}
+
+impl<F> StaticToolRouter<F>
+where
+    F: Fn(&ToolRouteRequest) -> ToolRouteDecision + Send + Sync,
+{
+    pub fn new(mode: ToolRoutingMode, handler: F) -> Self {
+        Self {
+            enabled: true,
+            mode,
+            handler,
+        }
+    }
+
+    pub fn disabled(mode: ToolRoutingMode, handler: F) -> Self {
+        Self {
+            enabled: false,
+            mode,
+            handler,
+        }
+    }
+}
+
+impl<F> ToolRouter for StaticToolRouter<F>
+where
+    F: Fn(&ToolRouteRequest) -> ToolRouteDecision + Send + Sync,
+{
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn routing_mode(&self) -> ToolRoutingMode {
+        self.mode
+    }
+
+    fn route<'a>(&'a self, req: ToolRouteRequest) -> ToolRouteFuture<'a> {
+        let out = (self.handler)(&req);
+        Box::pin(async move { out })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn sample_catalog() -> Vec<ToolCatalogEntry> {
+        vec![
+            ToolCatalogEntry {
+                name: GetCurrentTimeTool::NAME.into(),
+                description: "Get local date and time".into(),
+                requires_arguments: false,
+            },
+            ToolCatalogEntry {
+                name: DELEGATE_BACKGROUND_TOOL_NAME.into(),
+                description: "Delegate deep async research to background agent".into(),
+                requires_arguments: true,
+            },
+            ToolCatalogEntry {
+                name: CANCEL_BACKGROUND_TASK_TOOL_NAME.into(),
+                description: "Cancel background task".into(),
+                requires_arguments: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn config_handles_off_empty_and_endpoint_normalization() {
+        let def = ToolRouterConfig::default();
+        assert!(def.is_enabled());
+        assert_eq!(def.endpoint_url(), "http://127.0.0.1:3425/v1/systemone");
+
+        let with_v1 = ToolRouterConfig {
+            decision_base_url: "http://127.0.0.1:3425/v1/".into(),
+            decision_model: "devnas/spark-thx02/THX-02".into(),
+            ..ToolRouterConfig::default()
+        };
+        assert!(with_v1.is_enabled());
+        assert_eq!(with_v1.endpoint_url(), "http://127.0.0.1:3425/v1/systemone");
+
+        for off in ["off", "OFF", "", "   "] {
+            let cfg = ToolRouterConfig {
+                decision_model: off.into(),
+                ..ToolRouterConfig::default()
+            };
+            assert!(!cfg.is_enabled(), "model={off:?} must disable ToolRouter");
+        }
+    }
+
+    #[test]
+    fn parser_matches_live_probed_systemone_schema_and_enforces_confidence_threshold() {
+        let allowed: HashSet<String> = ["get_current_time", "delegate_background"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+
+        // Exact live-probed Magpie response structure.
+        let live_ok = json!({
+            "model": "nemotron-3.5-decision-8b",
+            "answers": {
+                "tool_choice": {
+                    "type": "choice",
+                    "choice": "get_current_time",
+                    "probabilities": {
+                        "get_current_time": 0.9977,
+                        "delegate_background": 0.0006,
+                        "none": 0.0017
+                    },
+                    "confidence": 0.9966
+                }
+            },
+            "usage": {"input_tokens": 194, "output_tokens": 0}
+        });
+        let dec = parse_system_one_choice_response(&live_ok, &allowed, 0.55, 102.5).unwrap();
+        assert_eq!(dec.selected_tool.as_deref(), Some("get_current_time"));
+        assert!((dec.confidence - 0.9966).abs() < 1e-6);
+        assert!(dec.fallback_reason.is_none());
+
+        // Explicit `none` choice.
+        let live_none = json!({
+            "answers": {
+                "tool_choice": {
+                    "type": "choice",
+                    "choice": "none",
+                    "probabilities": {"get_current_time": 0.001, "none": 0.998},
+                    "confidence": 0.997
+                }
+            }
+        });
+        let dec_none = parse_system_one_choice_response(&live_none, &allowed, 0.55, 98.0).unwrap();
+        assert!(dec_none.selected_tool.is_none());
+        assert_eq!(dec_none.raw_choice, "none");
+        assert!(dec_none.fallback_reason.is_none());
+
+        // Low-confidence tool choice (< 0.55) degrades cleanly to direct answer (`None`).
+        let low_conf = json!({
+            "answers": {
+                "tool_choice": {
+                    "type": "choice",
+                    "choice": "delegate_background",
+                    "probabilities": {"delegate_background": 0.49, "none": 0.45},
+                    "confidence": 0.48
+                }
+            }
+        });
+        let dec_low = parse_system_one_choice_response(&low_conf, &allowed, 0.55, 95.0).unwrap();
+        assert!(dec_low.selected_tool.is_none());
+        assert!(
+            dec_low
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("below_confidence_threshold")
+        );
+    }
+
+    #[test]
+    fn request_body_uses_object_criteria_and_compact_single_trigger_schema() {
+        let req = ToolRouteRequest {
+            user_text: "现在几点了".into(),
+            recent_history: vec!["U:你好 A:你好".into()],
+            candidate_tool: Some(REQUEST_TOOL_TRIGGER_NAME.into()),
+            catalog: sample_catalog(),
+        };
+        let body = build_system_one_request_body(DEFAULT_DECISION_MODEL, &req);
+        assert_eq!(body["model"], DEFAULT_DECISION_MODEL);
+        let criteria = body["questions"]["tool_choice"]["criteria"]
+            .as_object()
+            .expect("criteria must be a JSON object");
+        assert!(criteria.contains_key("get_current_time"));
+        assert!(criteria.contains_key("delegate_background"));
+        assert!(criteria.contains_key("none"));
+        assert!(!criteria.contains_key(REQUEST_TOOL_TRIGGER_NAME));
+
+        let trig = request_tool_chat_template_def();
+        assert_eq!(trig["function"]["name"], REQUEST_TOOL_TRIGGER_NAME);
+        assert!(
+            trig["function"]["parameters"]["required"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn systemone_router_succeeds_against_local_mock_and_fails_open_on_error_or_unreachable() {
+        // 1. Mock local HTTP server returning live-compatible System One choice JSON.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let mut header_end = None;
+                while header_end.is_none() {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    header_end = req_buf.windows(4).position(|w| w == b"\r\n\r\n");
+                }
+                if let Some(end) = header_end {
+                    let headers = String::from_utf8_lossy(&req_buf[..end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while req_buf.len() < end + 4 + content_len {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+                if idx == 0 {
+                    let body = r#"{"model":"nemotron-3.5-decision-8b","answers":{"tool_choice":{"type":"choice","choice":"get_current_time","probabilities":{"get_current_time":0.996,"none":0.004},"confidence":0.995}},"usage":{"input_tokens":240,"output_tokens":0}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let router = SystemOneToolRouter::new(ToolRouterConfig {
+            decision_base_url: format!("http://{addr}"),
+            timeout_ms: 1500,
+            ..ToolRouterConfig::default()
+        });
+        let req = ToolRouteRequest {
+            user_text: "现在几点了".into(),
+            recent_history: Vec::new(),
+            candidate_tool: Some(REQUEST_TOOL_TRIGGER_NAME.into()),
+            catalog: sample_catalog(),
+        };
+
+        let ok_dec = router.route(req.clone()).await;
+        assert_eq!(ok_dec.selected_tool.as_deref(), Some("get_current_time"));
+        assert!(!ok_dec.is_fail_open());
+
+        // 2. HTTP 500 fails open cleanly without panicking or hanging.
+        let err_dec = router.route(req.clone()).await;
+        assert!(err_dec.selected_tool.is_none());
+        assert!(err_dec.is_fail_open());
+        server_thread.join().unwrap();
+
+        // 3. Unreachable port fails open cleanly.
+        let dead_router = SystemOneToolRouter::new(ToolRouterConfig {
+            decision_base_url: "http://127.0.0.1:1".into(),
+            timeout_ms: 400,
+            ..ToolRouterConfig::default()
+        });
+        let dead_dec = dead_router.route(req).await;
+        assert!(dead_dec.selected_tool.is_none());
+        assert!(dead_dec.is_fail_open());
+    }
+}

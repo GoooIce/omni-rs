@@ -60,8 +60,9 @@ use crate::{
     },
     runtime::{FrontModelGuard, FrontModelPolicy, validate_front_model_with_policy},
     tool_runtime::{
-        LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, TOOL_FILLER_PHRASES,
-        build_effective_text_only_suppress_ids, normalize_for_spoken_tts, parse_lfm3_tool_call,
+        LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, ParsedToolCall,
+        TOOL_FILLER_PHRASES, ToolSpec, build_effective_text_only_suppress_ids,
+        normalize_for_spoken_tts, parse_lfm3_tool_call,
     },
 };
 
@@ -1088,10 +1089,13 @@ pub struct P1aDuplexEngine {
     pub(crate) speak_mode: SpeakMode,
     clause_audio_cfg: ClauseAudioConfig,
     pub(crate) tools_enabled: bool,
+    pub(crate) legacy_post_qa_tool_boost: bool,
     pub(crate) tool_defs: Vec<Value>,
     pub(crate) prefix_revision: u64,
     pub(crate) prefix_checkpoint_no_tools: Option<PrefixCheckpoint>,
     pub(crate) prefix_checkpoint_with_tools: Option<PrefixCheckpoint>,
+    trailing_tools_reopen_emb: Option<Tensor<3>>,
+    trailing_tools_reopen_len: usize,
     asr_prefix_checkpoint: Option<PrefixCheckpoint>,
     asr_prefix_emb: Tensor<3>,
     asr_suffix_emb: Tensor<3>,
@@ -1160,10 +1164,13 @@ impl P1aDuplexEngine {
             speak_mode: SpeakMode::Interleaved,
             clause_audio_cfg: ClauseAudioConfig::default(),
             tools_enabled: false,
+            legacy_post_qa_tool_boost: false,
             tool_defs: Vec::new(),
             prefix_revision: 1,
             prefix_checkpoint_no_tools: None,
             prefix_checkpoint_with_tools: None,
+            trailing_tools_reopen_emb: None,
+            trailing_tools_reopen_len: 0,
             asr_prefix_checkpoint: None,
             asr_prefix_emb,
             asr_suffix_emb,
@@ -1343,6 +1350,8 @@ impl P1aDuplexEngine {
             self.tools_enabled = false;
             self.tool_defs.clear();
             self.prefix_checkpoint_with_tools = None;
+            self.trailing_tools_reopen_emb = None;
+            self.trailing_tools_reopen_len = 0;
             self.prefill_emb = self.base_prefill_emb.clone();
             return Ok(());
         }
@@ -1354,6 +1363,18 @@ impl P1aDuplexEngine {
         let prefix_ids = self.model.tokenizer.encode(&prefix_rendered)?;
         self.prefix_checkpoint_with_tools =
             self.build_prefix_checkpoint(&prefix_ids, self.prefix_revision)?;
+        // Build compact trailing `<tools>` system block + user reopen suffix used on multi-turn
+        // listening when ToolRouter is active (keeps `<tools>` inside the 256-tok sliding window
+        // and ShortConv L=7 recency across arbitrary turns with ZERO logit boost).
+        let trailing_sys_raw =
+            render_system_prefix_with_chat_template(&self.chat_template, "", Some(&tool_defs))?;
+        let trailing_sys = trailing_sys_raw
+            .strip_prefix("<|startoftext|>")
+            .unwrap_or(&trailing_sys_raw);
+        let mut trailing_ids = self.model.tokenizer.encode(trailing_sys)?;
+        trailing_ids.extend(&self.tids.reopen_user_after_nl_ids);
+        self.trailing_tools_reopen_len = trailing_ids.len();
+        self.trailing_tools_reopen_emb = Some(self.model.text.embed_tokens(&trailing_ids)?);
         let mut full_prefill_ids = prefix_ids;
         full_prefill_ids.extend(&self.tids.reopen_user_after_nl_ids);
         self.prefill_emb = self.model.text.embed_tokens(&full_prefill_ids)?;
@@ -1474,6 +1495,8 @@ impl P1aDuplexEngine {
         self.set_text_repetition_penalty(spec.text_rep_penalty);
         self.set_speak_mode(spec.speak_mode);
         self.set_clause_audio_config(spec.clause_audio_config());
+        // Completely bypass legacy +4.0 post-QA logit boost whenever ToolRouter is active.
+        self.legacy_post_qa_tool_boost = !spec.tool_router_config().is_enabled();
         Ok(())
     }
 
@@ -1489,7 +1512,84 @@ impl P1aDuplexEngine {
             speak_mode: self.speak_mode,
             first_clause_max_chars: self.clause_audio_cfg.first_clause_max_chars,
             clause_max_chars: self.clause_audio_cfg.clause_max_chars,
-            ..*base
+            ..base.clone()
+        }
+    }
+
+    /// Dynamically mounts ONLY `tool_spec` on a temporary isolated `TextCache` to extract
+    /// structured `<tool_call>` arguments for a routed parameterized tool (zero main KV pollution).
+    pub fn extract_tool_arguments_for_single_tool(
+        &self,
+        tool_spec: &ToolSpec,
+        entries: &[LiveHistoryEntry],
+        session_summary: Option<&str>,
+        user_text: &str,
+    ) -> Result<Option<ParsedToolCall>> {
+        let single_def = [tool_spec.to_chat_template_json()];
+        let mut messages = Vec::with_capacity(2 + entries.len() * 3);
+        messages.push(json!({
+            "role": "system",
+            "content": "根据用户请求提取工具调用参数，只输出对应的工具调用。",
+        }));
+        if let Some(summary) = session_summary.map(str::trim).filter(|s| !s.is_empty()) {
+            messages.push(json!({
+                "role": "system",
+                "content": format!("[会话上下文摘要]\n{summary}"),
+            }));
+        }
+        messages.extend(build_history_entry_messages(entries));
+        messages.push(json!({
+            "role": "user",
+            "content": user_text,
+        }));
+        let rendered = self.chat_template.render(
+            &messages,
+            Some(&single_def),
+            RenderOptions {
+                add_generation_prompt: true,
+                preserve_thinking: false,
+                enable_thinking: false,
+            },
+        )?;
+        let prompt_ids = self.model.tokenizer.encode(&rendered)?;
+        let mut temp_cache = self.model.new_text_cache();
+        if self
+            .prefill_token_ids_chunked(&prompt_ids, &mut temp_cache)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        // Seed `<tool_call>` so the 2B model directly fills `<function=...>...</tool_call>`.
+        let mut xml_ids = vec![self.tids.tool_call_start_id];
+        let mut h_cur = self.step_lm_last(
+            self.model
+                .text
+                .embed_tokens(&[self.tids.tool_call_start_id])?,
+            &mut temp_cache,
+        )?;
+        let empty_hist = VecDeque::new();
+        for _ in 0..MAX_TOOL_CALL_XML_TOKENS {
+            let next_tid = self.sample_text_token_greedy_rep(
+                &h_cur,
+                &self.tids.text_only_suppress_ids_with_tools,
+                1.0,
+                &empty_hist,
+            )?;
+            if self.tids.eos_token_ids.contains(&next_tid) {
+                break;
+            }
+            xml_ids.push(next_tid);
+            if next_tid == self.tids.tool_call_end_id {
+                break;
+            }
+            h_cur =
+                self.step_lm_last(self.model.text.embed_tokens(&[next_tid])?, &mut temp_cache)?;
+        }
+        self.sync_device()?;
+        let raw_xml = self.model.tokenizer.decode(&xml_ids, false)?;
+        match parse_lfm3_tool_call(&raw_xml) {
+            Ok(call) if call.name == tool_spec.name => Ok(Some(call)),
+            _ => Ok(None),
         }
     }
 
@@ -2935,14 +3035,19 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
             Ok(String::new())
         }
     }
-    fn apply_history_base_checkpoint(
+    fn apply_history_base_checkpoint_for_mode(
         &mut self,
         full_ids: &[u32],
         payload: &CompactedHistoryPayload,
         update_committed: bool,
+        use_tools_prefix: bool,
     ) -> Result<(KvRebuildMode, usize)> {
         let eng = self.engine.borrow();
-        let prefix_ckpt = eng.active_prefix_checkpoint();
+        let prefix_ckpt = if use_tools_prefix {
+            eng.prefix_checkpoint_with_tools.as_ref()
+        } else {
+            eng.prefix_checkpoint_no_tools.as_ref()
+        };
         let plan = plan_checkpoint_transition(
             full_ids,
             prefix_ckpt.map(|c| &c.meta),
@@ -2951,7 +3056,7 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
             payload.history_revision,
             payload.entries.len(),
             payload.summary_revision,
-            eng.tools_enabled,
+            use_tools_prefix,
         );
 
         let (rebuild_mode, prefill_tokens, need_new_snapshot) = match plan {
@@ -3010,12 +3115,27 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
                     history_revision: payload.history_revision,
                     committed_entry_count: payload.entries.len(),
                     summary_revision: payload.summary_revision,
-                    tools_enabled: eng.tools_enabled,
+                    tools_enabled: use_tools_prefix,
                 },
             });
         }
 
         Ok((rebuild_mode, prefill_tokens))
+    }
+
+    fn apply_history_base_checkpoint(
+        &mut self,
+        full_ids: &[u32],
+        payload: &CompactedHistoryPayload,
+        update_committed: bool,
+    ) -> Result<(KvRebuildMode, usize)> {
+        let use_tools_prefix = self.engine.borrow().tools_enabled;
+        self.apply_history_base_checkpoint_for_mode(
+            full_ids,
+            payload,
+            update_committed,
+            use_tools_prefix,
+        )
     }
 
     fn restore_active_prefix_for_listening(&mut self, reset_committed: bool) -> Result<()> {
@@ -3184,7 +3304,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         };
         self.clause_state.reset();
         self.clause_state.post_qa_tool_boost =
-            eng.tools_enabled && self.last_compacted_ended_with_qa;
+            eng.tools_enabled && eng.legacy_post_qa_tool_boost && self.last_compacted_ended_with_qa;
         let h_open = eng.step_lm_last(eng.speak_open_emb.clone(), &mut self.cache)?;
         self.h_asst_last = Some(h_open);
         Ok(())
@@ -3380,29 +3500,59 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         reprime_audio_encoder: bool,
     ) -> Result<()> {
         let t0 = Instant::now();
-        let (full_ids, reopen_len, post_qa_boost) = {
+        let (full_ids, reopen_len, post_qa_boost, use_trailing_tools) = {
             let eng = self.engine.borrow();
+            let use_trailing = eng.tools_enabled
+                && !eng.legacy_post_qa_tool_boost
+                && !payload.entries.is_empty()
+                && eng.trailing_tools_reopen_emb.is_some();
+            let base_tools = if use_trailing {
+                None
+            } else {
+                eng.active_tool_defs()
+            };
             let base_rendered = render_history_base_with_chat_template(
                 &eng.chat_template,
                 eng.effective_system_prompt(),
                 payload.session_summary.as_deref(),
                 &payload.entries,
-                eng.active_tool_defs(),
+                base_tools,
             )?;
             let ids = eng.model.tokenizer.encode(&base_rendered)?;
+            let r_len = if use_trailing {
+                eng.trailing_tools_reopen_len
+            } else {
+                eng.tids.reopen_user_after_nl_ids.len()
+            };
             (
                 ids,
-                eng.tids.reopen_user_after_nl_ids.len(),
+                r_len,
                 should_apply_post_qa_tool_boost(&payload.entries, eng.tools_enabled),
+                use_trailing,
             )
         };
 
-        let (rebuild_mode, base_prefill_tokens) =
-            self.apply_history_base_checkpoint(&full_ids, payload, true)?;
+        let use_tools_prefix = if use_trailing_tools {
+            false
+        } else {
+            self.engine.borrow().tools_enabled
+        };
+        let (rebuild_mode, base_prefill_tokens) = self.apply_history_base_checkpoint_for_mode(
+            &full_ids,
+            payload,
+            true,
+            use_tools_prefix,
+        )?;
         {
             let eng = self.engine.borrow();
-            let _ =
-                eng.prefill_embeddings_chunked(&eng.reopen_user_after_nl_emb, &mut self.cache)?;
+            let reopen_emb = if use_trailing_tools {
+                eng.trailing_tools_reopen_emb
+                    .as_ref()
+                    .unwrap_or(&eng.reopen_user_after_nl_emb)
+            } else {
+                &eng.reopen_user_after_nl_emb
+            };
+            let _ = eng.prefill_embeddings_chunked(reopen_emb, &mut self.cache)?;
         }
         self.last_compacted_ended_with_qa = post_qa_boost;
         self.last_kv_compaction = Some(KvCompactionStats {
@@ -3601,6 +3751,20 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             self.stashed_turn_audio_embeds = None;
         }
         eng.transcribe_user_turn_pcm_16k_detailed(pcm_16k, max_tokens)
+    }
+
+    fn extract_single_tool_call(
+        &mut self,
+        tool_spec: &ToolSpec,
+        payload: &CompactedHistoryPayload,
+        user_text: &str,
+    ) -> Result<Option<ParsedToolCall>> {
+        self.engine.borrow().extract_tool_arguments_for_single_tool(
+            tool_spec,
+            &payload.entries,
+            payload.session_summary.as_deref(),
+            user_text,
+        )
     }
 
     fn clause_index(&self) -> usize {

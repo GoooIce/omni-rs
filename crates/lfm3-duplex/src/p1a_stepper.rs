@@ -33,6 +33,7 @@ use crate::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
         AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,
     },
+    tool_runtime::{ParsedToolCall, ToolSpec},
 };
 
 /// Capacity of the speaking-phase user-audio ring buffer used for lossless barge-in replay.
@@ -339,6 +340,17 @@ pub trait P1aFrontModel {
             decode_steps,
             audio_ms,
         })
+    }
+
+    /// Dynamically mounts ONLY `tool_spec` on a temporary isolated `TextCache` to extract
+    /// structured arguments for a routed parameterized tool (zero main KV-cache pollution).
+    fn extract_single_tool_call(
+        &mut self,
+        _tool_spec: &ToolSpec,
+        _payload: &CompactedHistoryPayload,
+        _user_text: &str,
+    ) -> Result<Option<ParsedToolCall>> {
+        Ok(None)
     }
 
     /// Number of clauses started in the active/most-recent speaking turn (`ClauseAudio` telemetry).

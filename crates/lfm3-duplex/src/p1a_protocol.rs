@@ -318,6 +318,10 @@ pub struct P1aHealthResponse {
     pub background_tasks_running: usize,
     #[serde(default)]
     pub pending_announcements: usize,
+    #[serde(default)]
+    pub tool_router_enabled: bool,
+    #[serde(default)]
+    pub tool_routing_mode: String,
 }
 
 #[cfg(test)]

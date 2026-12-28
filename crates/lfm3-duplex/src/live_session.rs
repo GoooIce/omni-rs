@@ -34,8 +34,8 @@ use crate::{
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
     tool_runtime::{
-        CANCELLED_BARGE_IN_TOOL_RESPONSE, ForegroundToolTrigger, parse_lfm3_tool_call,
-        trim_tool_response,
+        CANCELLED_BARGE_IN_TOOL_RESPONSE, ForegroundToolTrigger, ParsedToolCall, ToolSpec,
+        parse_lfm3_tool_call, trim_tool_response,
     },
 };
 
@@ -1311,6 +1311,19 @@ where
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
         }))
+    }
+
+    /// Dynamically mounts ONLY `tool_spec` on a temporary isolated `TextCache` to extract
+    /// structured arguments for a routed parameterized tool without polluting main KV-cache.
+    pub fn extract_single_tool_call(
+        &mut self,
+        tool_spec: &ToolSpec,
+        user_text: &str,
+    ) -> Result<Option<ParsedToolCall>> {
+        let payload = self.stepper.hooks().compacted_history_payload();
+        self.stepper
+            .front_mut()
+            .extract_single_tool_call(tool_spec, &payload, user_text)
     }
 
     /// Processes exactly one 160 ms (2,560-sample @ 16 kHz) chunk through the unified

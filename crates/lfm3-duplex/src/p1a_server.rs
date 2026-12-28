@@ -18,7 +18,7 @@
 //!     `tool_call_event` / `background_task_event` and audio pushes even while the client is idle.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
     future::Future,
     io::{BufWriter, Write},
@@ -69,10 +69,17 @@ use crate::{
     },
     p1a_run_spec::P1aRunSpec,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
+    tool_router::{
+        REQUEST_TOOL_TRIGGER_NAME, SystemOneToolRouter, ToolCatalogEntry, ToolRouteRequest,
+        ToolRouter, ToolRouterConfig, ToolRoutingMode, compact_post_arbitrate_tool_defs,
+        format_lfm3_tool_call_xml, format_recent_history_snippets, request_tool_chat_template_def,
+        tool_spec_requires_arguments,
+    },
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
         FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ForegroundToolTrigger, GateDecision,
-        SideEffectGate, ToolRegistry, builtin_tool_matches_user_intent, trim_tool_response,
+        ParsedToolCall, SideEffectGate, ToolRegistry, ToolSpec, builtin_tool_matches_user_intent,
+        trim_tool_response,
     },
 };
 
@@ -106,6 +113,7 @@ pub struct P1aServerConfig {
 #[derive(Clone)]
 pub struct P1aToolRuntimeHandle {
     pub registry: Arc<ToolRegistry>,
+    pub tool_router: Arc<dyn ToolRouter>,
     pub filler_cache: Arc<FillerAudioCache>,
     pub filler_grace_ms: u64,
     pub confirmation_timeout: Duration,
@@ -119,6 +127,7 @@ impl Default for P1aToolRuntimeHandle {
     fn default() -> Self {
         Self {
             registry: Arc::new(ToolRegistry::with_builtins()),
+            tool_router: Arc::new(SystemOneToolRouter::new(ToolRouterConfig::disabled())),
             filler_cache: Arc::new(FillerAudioCache::default()),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
@@ -700,6 +709,16 @@ pub trait P1aSessionPort: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    /// Dynamically mounts ONLY `tool_spec` on a temporary isolated `TextCache` to extract
+    /// structured arguments for a routed parameterized tool.
+    fn extract_single_tool_call<'a>(
+        &'a self,
+        _tool_spec: ToolSpec,
+        _user_text: String,
+    ) -> P1aSessionFuture<'a, Result<Option<ParsedToolCall>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Snapshot of runtime observability counters surfaced by `GET /api/health`.
     fn runtime_stats(&self) -> LiveSessionRuntimeStats;
 }
@@ -763,6 +782,11 @@ enum WorkerCmd {
         up_to_seq: u64,
         summary: String,
         reply: oneshot::Sender<Result<bool>>,
+    },
+    ExtractSingleToolCall {
+        tool_spec: ToolSpec,
+        user_text: String,
+        reply: oneshot::Sender<Result<Option<ParsedToolCall>>>,
     },
 }
 
@@ -1049,6 +1073,23 @@ impl P1aSessionPort for WorkerP1aSessionPort {
                 summary_epoch,
                 up_to_seq,
                 summary,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn extract_single_tool_call<'a>(
+        &'a self,
+        tool_spec: ToolSpec,
+        user_text: String,
+    ) -> P1aSessionFuture<'a, Result<Option<ParsedToolCall>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::ExtractSingleToolCall {
+                tool_spec,
+                user_text,
                 reply,
             })?;
             rx.await
@@ -2711,6 +2752,13 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
             .tool_runtime
             .background_hub
             .pending_announcement_count(),
+        tool_router_enabled: state.tool_runtime.tool_router.is_enabled(),
+        tool_routing_mode: state
+            .tool_runtime
+            .tool_router
+            .routing_mode()
+            .as_str()
+            .into(),
     }
 }
 
@@ -3574,9 +3622,28 @@ async fn handle_ws_session_async(
                             break;
                         }
                         let mut post_turn_asr_text: Option<String> = None;
+                        let mut routing_filler_sent = false;
+                        let tool_grace_start = out.tool_trigger.as_ref().map(|_| Instant::now());
                         if out.needs_post_turn_asr && out.tool_trigger.is_some() {
                             pending_idle_asr_since = None;
-                            if let Ok(Some(tr)) = state.session.run_post_turn_asr().await {
+                            let grace_ms = state.tool_runtime.filler_grace_ms;
+                            let asr_fut = state.session.run_post_turn_asr();
+                            tokio::pin!(asr_fut);
+                            let filler_timer = tokio::time::sleep(Duration::from_millis(grace_ms));
+                            tokio::pin!(filler_timer);
+                            let asr_res = loop {
+                                tokio::select! {
+                                    biased;
+                                    res = &mut asr_fut => break res,
+                                    _ = &mut filler_timer, if !routing_filler_sent => {
+                                        routing_filler_sent = true;
+                                        for chunk_i16 in state.tool_runtime.filler_cache.next_clip_i16_chunks() {
+                                            let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(chunk_i16));
+                                        }
+                                    }
+                                }
+                            };
+                            if let Ok(Some(tr)) = asr_res {
                                 post_turn_asr_text = Some(tr.text.clone());
                                 if let Err(e) =
                                     emit_user_transcript_and_log(&state, my_epoch, &mut writer, &tr)
@@ -3625,13 +3692,174 @@ async fn handle_ws_session_async(
                                 {
                                     trigger.user_text = text.clone();
                                 }
-                                if !builtin_tool_matches_user_intent(
-                                    &trigger.call.name,
-                                    &trigger.user_text,
-                                ) {
+                                let mut suppress_reason: Option<String> = None;
+                                if state.tool_runtime.tool_router.is_enabled() {
+                                    let routing_mode =
+                                        state.tool_runtime.tool_router.routing_mode();
+                                    let history_entries = state
+                                        .session
+                                        .recent_text_history(2)
+                                        .await
+                                        .unwrap_or_default();
+                                    let catalog: Vec<ToolCatalogEntry> = state
+                                        .tool_runtime
+                                        .registry
+                                        .specs_for_front_model()
+                                        .iter()
+                                        .map(ToolCatalogEntry::from_spec)
+                                        .collect();
+                                    let route_req = ToolRouteRequest {
+                                        user_text: trigger.user_text.clone(),
+                                        recent_history: format_recent_history_snippets(
+                                            &history_entries,
+                                        ),
+                                        candidate_tool: Some(trigger.call.name.clone()),
+                                        catalog,
+                                    };
+                                    let remaining_grace_ms = tool_grace_start
+                                        .map(|t0| {
+                                            state
+                                                .tool_runtime
+                                                .filler_grace_ms
+                                                .saturating_sub(t0.elapsed().as_millis() as u64)
+                                        })
+                                        .unwrap_or(state.tool_runtime.filler_grace_ms);
+                                    let route_fut = state.tool_runtime.tool_router.route(route_req);
+                                    tokio::pin!(route_fut);
+                                    let route_timer = tokio::time::sleep(Duration::from_millis(
+                                        remaining_grace_ms,
+                                    ));
+                                    tokio::pin!(route_timer);
+                                    let decision = loop {
+                                        tokio::select! {
+                                            biased;
+                                            dec = &mut route_fut => break dec,
+                                            _ = &mut route_timer, if !routing_filler_sent => {
+                                                routing_filler_sent = true;
+                                                for chunk_i16 in state.tool_runtime.filler_cache.next_clip_i16_chunks() {
+                                                    let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(chunk_i16));
+                                                }
+                                            }
+                                        }
+                                    };
                                     eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] TOOL_CALL_SUPPRESSED tool={} user_text={:?}",
-                                        trigger.call.name, trigger.user_text,
+                                        "[serve-p1a ws#{my_epoch}] TOOL_ROUTER mode={} candidate={} -> selected={:?} raw={} conf={:.3} ms={:.1} fallback={:?} user={:?}",
+                                        routing_mode.as_str(),
+                                        trigger.call.name,
+                                        decision.selected_tool,
+                                        decision.raw_choice,
+                                        decision.confidence,
+                                        decision.latency_ms,
+                                        decision.fallback_reason,
+                                        trigger.user_text,
+                                    );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "tool_router_decision",
+                                        json!({
+                                            "call_id": trigger.call_id,
+                                            "routing_mode": routing_mode.as_str(),
+                                            "candidate_tool": trigger.call.name,
+                                            "selected_tool": decision.selected_tool,
+                                            "raw_choice": decision.raw_choice,
+                                            "confidence": decision.confidence,
+                                            "probabilities": decision.probabilities,
+                                            "latency_ms": decision.latency_ms,
+                                            "fallback_reason": decision.fallback_reason,
+                                            "user_text": trigger.user_text,
+                                        }),
+                                    );
+                                    if let Some(selected_name) = decision.selected_tool {
+                                        if selected_name != trigger.call.name
+                                            && let Some(tool_exec) =
+                                                state.tool_runtime.registry.get(&selected_name)
+                                        {
+                                            let spec = tool_exec.spec().clone();
+                                            let new_call = if selected_name
+                                                == DELEGATE_BACKGROUND_TOOL_NAME
+                                            {
+                                                let mut args = BTreeMap::new();
+                                                args.insert(
+                                                    "goal".to_string(),
+                                                    trigger.user_text.clone(),
+                                                );
+                                                ParsedToolCall {
+                                                    raw_xml: format_lfm3_tool_call_xml(
+                                                        &selected_name,
+                                                        &args,
+                                                    ),
+                                                    name: selected_name,
+                                                    arguments: args,
+                                                }
+                                            } else if !tool_spec_requires_arguments(&spec)
+                                                || selected_name == CANCEL_BACKGROUND_TASK_TOOL_NAME
+                                            {
+                                                let args = BTreeMap::new();
+                                                ParsedToolCall {
+                                                    raw_xml: format_lfm3_tool_call_xml(
+                                                        &selected_name,
+                                                        &args,
+                                                    ),
+                                                    name: selected_name,
+                                                    arguments: args,
+                                                }
+                                            } else {
+                                                match state
+                                                    .session
+                                                    .extract_single_tool_call(
+                                                        spec,
+                                                        trigger.user_text.clone(),
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(Some(extracted)) => extracted,
+                                                    _ => {
+                                                        let args = BTreeMap::new();
+                                                        ParsedToolCall {
+                                                            raw_xml: format_lfm3_tool_call_xml(
+                                                                &selected_name,
+                                                                &args,
+                                                            ),
+                                                            name: selected_name,
+                                                            arguments: args,
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            trigger.call = new_call;
+                                        }
+                                    } else if decision.is_fail_open()
+                                        && routing_mode == ToolRoutingMode::PostArbitrate
+                                        && trigger.call.name != REQUEST_TOOL_TRIGGER_NAME
+                                    {
+                                        // Fail-open degradation in post-arbitrate mode: keep the
+                                        // front model's concrete tool guarded by the legacy matcher.
+                                        if !builtin_tool_matches_user_intent(
+                                            &trigger.call.name,
+                                            &trigger.user_text,
+                                        ) {
+                                            suppress_reason = Some("fail_open_legacy_guard".into());
+                                        }
+                                    } else {
+                                        suppress_reason = Some(
+                                            decision
+                                                .fallback_reason
+                                                .unwrap_or_else(|| "tool_router_none".into()),
+                                        );
+                                    }
+                                } else if trigger.call.name == REQUEST_TOOL_TRIGGER_NAME
+                                    || !builtin_tool_matches_user_intent(
+                                        &trigger.call.name,
+                                        &trigger.user_text,
+                                    )
+                                {
+                                    suppress_reason = Some("legacy_intent_guard".into());
+                                }
+
+                                if let Some(reason) = suppress_reason {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] TOOL_CALL_SUPPRESSED tool={} reason={} user_text={:?}",
+                                        trigger.call.name, reason, trigger.user_text,
                                     );
                                     state.event_logger.log(
                                         my_epoch,
@@ -3640,6 +3868,7 @@ async fn handle_ws_session_async(
                                             "call_id": trigger.call_id,
                                             "tool_name": trigger.call.name,
                                             "turn_epoch": trigger.turn_epoch,
+                                            "reason": reason,
                                             "user_text": trigger.user_text,
                                         }),
                                     );
@@ -4169,17 +4398,23 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ReadyMetadata>>(1);
 
+    let tool_router_cfg = config.run_spec.tool_router_config();
+    let tool_router_enabled = config.tools_enabled && tool_router_cfg.is_enabled();
     let worker_tools_enabled = config.tools_enabled;
-    let worker_tool_defs = if config.tools_enabled {
-        tool_registry.chat_template_tools()
-    } else {
+    let worker_tool_defs = if !config.tools_enabled {
         Vec::new()
+    } else if tool_router_enabled && tool_router_cfg.routing_mode == ToolRoutingMode::TwoStage {
+        vec![request_tool_chat_template_def()]
+    } else if tool_router_enabled {
+        compact_post_arbitrate_tool_defs(&tool_registry.specs_for_front_model())
+    } else {
+        tool_registry.chat_template_tools()
     };
 
     let worker_model_dir = config.model_dir.clone();
     let worker_gates_path = config.gates_path.clone();
     let worker_device = config.device.clone();
-    let worker_run_spec = config.run_spec;
+    let worker_run_spec = config.run_spec.clone();
     let worker_mic_cfg = config.live_mic_conditioner;
 
     thread::Builder::new()
@@ -4265,7 +4500,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 tau_speak: engine.gate_config().tau_speak,
                 tau_bc: engine.gate_config().tau_bc,
                 tau_barge: engine.gate_config().tau_barge,
-                run_spec: effective_spec,
+                run_spec: effective_spec.clone(),
                 tools_enabled: engine.tools_enabled(),
                 tool_count: engine.tool_count(),
                 filler_clips,
@@ -4408,6 +4643,14 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                             session.apply_session_summary(summary_epoch, up_to_seq, &summary);
                         let _ = reply.send(Ok(applied));
                     }
+                    WorkerCmd::ExtractSingleToolCall {
+                        tool_spec,
+                        user_text,
+                        reply,
+                    } => {
+                        let res = session.extract_single_tool_call(&tool_spec, &user_text);
+                        let _ = reply.send(res);
+                    }
                 }
             }
         })
@@ -4436,16 +4679,22 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         tau_speak: ready.tau_speak,
         tau_bc: ready.tau_bc,
         tau_barge: ready.tau_barge,
-        run_spec: ready.run_spec,
+        run_spec: ready.run_spec.clone(),
         live_mic_conditioner_enabled: config.live_mic_conditioner.enabled,
         tools_enabled: ready.tools_enabled,
-        tool_count: ready.tool_count,
+        tool_count: tool_registry.front_model_tool_count(),
     };
     let summary_coordinator = Arc::new(SessionSummaryCoordinator::new(Some(
         config.backend_delegation.clone(),
     )));
+    let tool_router: Arc<dyn ToolRouter> = if config.tools_enabled {
+        Arc::new(SystemOneToolRouter::new(tool_router_cfg.clone()))
+    } else {
+        Arc::new(SystemOneToolRouter::new(ToolRouterConfig::disabled()))
+    };
     let tool_runtime = P1aToolRuntimeHandle {
         registry: tool_registry,
+        tool_router,
         filler_cache: Arc::new(FillerAudioCache::from_i16_clips(ready.filler_clips)),
         filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
         confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
@@ -4768,6 +5017,7 @@ mod tests {
                 seed: 77,
                 allow_experimental_loop: false,
                 max_loop_passes: 2,
+                ..P1aRunSpec::default()
             },
             live_mic_conditioner_enabled: true,
             tools_enabled: true,
@@ -4826,6 +5076,8 @@ mod tests {
             "mcp_server_count",
             "background_tasks_running",
             "pending_announcements",
+            "tool_router_enabled",
+            "tool_routing_mode",
         ]
         .into_iter()
         .collect();
@@ -5799,6 +6051,9 @@ mod tests {
                     }
                     WorkerCmd::ApplySessionSummary { reply, .. } => {
                         let _ = reply.send(Ok(false));
+                    }
+                    WorkerCmd::ExtractSingleToolCall { reply, .. } => {
+                        let _ = reply.send(Ok(None));
                     }
                 }
             }
@@ -7561,5 +7816,239 @@ mod tests {
         assert_eq!(d["decode_ms"], 92.1);
         assert_eq!(d["decode_steps"], 4);
         assert_eq!(d["audio_ms"], 1120);
+    }
+
+    #[tokio::test]
+    async fn wave3_tool_router_two_stage_and_post_arbitrate_reroute_suppress_and_fail_open() {
+        use crate::tool_router::{StaticToolRouter, ToolRouteDecision};
+
+        // --- Part A: two-stage routes `request_tool` -> `get_current_time` and suppresses `none`.
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let mut trig_time = make_tool_trigger_chunk(
+            0,
+            "tc-ts-1",
+            1,
+            "",
+            REQUEST_TOOL_TRIGGER_NAME,
+            "<tool_call>\n<function=request_tool>\n</function>\n</tool_call>",
+        );
+        trig_time.needs_post_turn_asr = true;
+        port.push_chunk_outcome(Ok(trig_time));
+        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
+            turn_id: 1,
+            text: "现在几点了".into(),
+            asr_ms: 85.0,
+            interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 25.0,
+            decode_ms: 60.0,
+            decode_steps: 5,
+            audio_ms: 1280,
+            kv_compacted: false,
+            kv_compaction: None,
+        })));
+
+        let mut trig_chat = make_tool_trigger_chunk(
+            1,
+            "tc-ts-2",
+            2,
+            "",
+            REQUEST_TOOL_TRIGGER_NAME,
+            "<tool_call>\n<function=request_tool>\n</function>\n</tool_call>",
+        );
+        trig_chat.needs_post_turn_asr = true;
+        port.push_chunk_outcome(Ok(trig_chat));
+        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
+            turn_id: 2,
+            text: "给我讲个笑话".into(),
+            asr_ms: 75.0,
+            interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 20.0,
+            decode_ms: 55.0,
+            decode_steps: 6,
+            audio_ms: 1120,
+            kv_compacted: false,
+            kv_compaction: None,
+        })));
+
+        let router_ts = Arc::new(StaticToolRouter::new(ToolRoutingMode::TwoStage, |req| {
+            if req.user_text.contains("几点") {
+                ToolRouteDecision {
+                    selected_tool: Some("get_current_time".into()),
+                    raw_choice: "get_current_time".into(),
+                    confidence: 0.996,
+                    probabilities: BTreeMap::new(),
+                    latency_ms: 12.0,
+                    fallback_reason: None,
+                }
+            } else {
+                ToolRouteDecision {
+                    selected_tool: None,
+                    raw_choice: "none".into(),
+                    confidence: 0.995,
+                    probabilities: BTreeMap::new(),
+                    latency_ms: 11.0,
+                    fallback_reason: None,
+                }
+            }
+        }));
+        let runtime_ts = P1aToolRuntimeHandle {
+            tool_router: router_ts,
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server_ts = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            runtime_ts,
+        )
+        .await;
+
+        let mut ws = AsyncTestWsClient::connect(server_ts.addr, "TTTTTTTTTTTTTTTTTTTTTT==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+
+        // Turn 1: request_tool -> routed to get_current_time -> tool executes & speaks result.
+        ws.send_binary(&pcm).await;
+        let mut saw_time_tool = false;
+        for _ in 0..8 {
+            match ws.recv_server_msg().await {
+                P1aServerMessage::ToolCallEvent {
+                    tool_name, status, ..
+                } if tool_name == "get_current_time" && status == AsyncTaskStatus::Completed => {
+                    saw_time_tool = true;
+                }
+                P1aServerMessage::Telemetry { text_delta, .. }
+                    if text_delta.contains("结果是：") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_time_tool,
+            "two-stage request_tool must dispatch get_current_time"
+        );
+        // Drain trailing binary audio from tool reply.
+        let _ = ws.recv_raw().await;
+
+        // Turn 2: request_tool -> router returns `none` -> direct spoken reply, 0 tool events.
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::UserTranscript { .. }
+        ));
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry { text_delta, .. } => {
+                assert!(text_delta.contains("直接回答：给我讲个笑话"));
+            }
+            other => panic!("expected direct answer on two-stage none, got {other:?}"),
+        }
+        let _ = ws.recv_raw().await;
+        assert_eq!(port.suppressed_tool_direct_speaks().len(), 1);
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server_ts.stop().await;
+
+        // --- Part B: post-arbitrate corrects misselected `delegate_background` -> `get_current_time`
+        // and fails open cleanly on router errors without hanging.
+        let port_pa = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let mut trig_wrong = make_tool_trigger_chunk(
+            0,
+            "tc-pa-1",
+            1,
+            "",
+            DELEGATE_BACKGROUND_TOOL_NAME,
+            "<tool_call>\n<function=delegate_background>\n<parameter=goal>现在几点了</parameter>\n</function>\n</tool_call>",
+        );
+        trig_wrong.needs_post_turn_asr = true;
+        port_pa.push_chunk_outcome(Ok(trig_wrong));
+        port_pa.push_asr_outcome(Ok(Some(LiveUserTranscript {
+            turn_id: 1,
+            text: "现在几点了".into(),
+            asr_ms: 80.0,
+            interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 20.0,
+            decode_ms: 60.0,
+            decode_steps: 5,
+            audio_ms: 1280,
+            kv_compacted: false,
+            kv_compaction: None,
+        })));
+
+        let router_pa = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::PostArbitrate,
+            |req| {
+                assert_eq!(
+                    req.candidate_tool.as_deref(),
+                    Some(DELEGATE_BACKGROUND_TOOL_NAME)
+                );
+                ToolRouteDecision {
+                    selected_tool: Some("get_current_time".into()),
+                    raw_choice: "get_current_time".into(),
+                    confidence: 0.997,
+                    probabilities: BTreeMap::new(),
+                    latency_ms: 15.0,
+                    fallback_reason: None,
+                }
+            },
+        ));
+        let runtime_pa = P1aToolRuntimeHandle {
+            tool_router: router_pa,
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server_pa = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port_pa) as Arc<dyn P1aSessionPort>,
+            runtime_pa,
+        )
+        .await;
+
+        let mut ws2 = AsyncTestWsClient::connect(server_pa.addr, "PPPPPPPPPPPPPPPPPPPPPP==").await;
+        assert!(matches!(
+            ws2.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+        ws2.send_binary(&pcm).await;
+        let mut saw_corrected_time = false;
+        let mut saw_delegate = false;
+        for _ in 0..8 {
+            match ws2.recv_server_msg().await {
+                P1aServerMessage::ToolCallEvent {
+                    tool_name, status, ..
+                } => {
+                    if tool_name == DELEGATE_BACKGROUND_TOOL_NAME {
+                        saw_delegate = true;
+                    }
+                    if tool_name == "get_current_time" && status == AsyncTaskStatus::Completed {
+                        saw_corrected_time = true;
+                    }
+                }
+                P1aServerMessage::Telemetry { text_delta, .. }
+                    if text_delta.contains("结果是：") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_corrected_time && !saw_delegate,
+            "post-arbitrate must correct misselected delegate_background to get_current_time"
+        );
+        let _ = ws2.recv_raw().await;
+        ws2.send_close().await;
+        assert_eq!(ws2.recv_raw().await, Some(WsMessage::Close));
+        server_pa.stop().await;
     }
 }

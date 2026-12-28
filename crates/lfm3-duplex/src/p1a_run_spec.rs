@@ -16,6 +16,9 @@ use crate::{
     },
     error::{DuplexError, Result},
     runtime::FrontModelPolicy,
+    tool_router::{
+        DEFAULT_DECISION_BASE_URL, DEFAULT_DECISION_MODEL, ToolRouterConfig, ToolRoutingMode,
+    },
 };
 
 /// Official LFM3-Omni DepthDecoder sampling temperature default.
@@ -201,11 +204,19 @@ fn default_max_loop_passes() -> usize {
     DEFAULT_P1A_MAX_LOOP_PASSES
 }
 
+fn default_decision_base_url() -> String {
+    DEFAULT_DECISION_BASE_URL.to_string()
+}
+
+fn default_decision_model() -> String {
+    DEFAULT_DECISION_MODEL.to_string()
+}
+
 /// Unified `P1aContinuous` inference, clause segmentation, and front-model policy specification.
 ///
 /// Flattened directly into both `eval-p1a` and `serve-p1a` CLI definitions under `feature = "native"`
 /// and nested directly inside `P1aServerConfig`, worker ready metadata, and `P1aServerMetadata`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "native", derive(clap::Args))]
 pub struct P1aRunSpec {
     /// Compute backend (`auto`, `metal`, or `cpu`).
@@ -297,6 +308,30 @@ pub struct P1aRunSpec {
     )]
     #[serde(default = "default_max_loop_passes")]
     pub max_loop_passes: usize,
+
+    /// Magpie System One decision endpoint base URL for `Tool router` (`POST /v1/systemone`).
+    #[cfg_attr(
+        feature = "native",
+        arg(long, default_value = DEFAULT_DECISION_BASE_URL)
+    )]
+    #[serde(default = "default_decision_base_url")]
+    pub decision_base_url: String,
+
+    /// Decision model ID for `Tool router` (`off` or empty disables; e.g. `devnas/spark-thx02/THX-02`).
+    #[cfg_attr(
+        feature = "native",
+        arg(long, default_value = DEFAULT_DECISION_MODEL)
+    )]
+    #[serde(default = "default_decision_model")]
+    pub decision_model: String,
+
+    /// Tool routing mode (`two-stage` single trigger or `post-arbitrate` verification).
+    #[cfg_attr(
+        feature = "native",
+        arg(long, value_enum, default_value_t = ToolRoutingMode::default())
+    )]
+    #[serde(default)]
+    pub tool_routing_mode: ToolRoutingMode,
 }
 
 impl Default for P1aRunSpec {
@@ -314,6 +349,9 @@ impl Default for P1aRunSpec {
             seed: DEFAULT_P1A_SEED,
             allow_experimental_loop: false,
             max_loop_passes: DEFAULT_P1A_MAX_LOOP_PASSES,
+            decision_base_url: default_decision_base_url(),
+            decision_model: default_decision_model(),
+            tool_routing_mode: ToolRoutingMode::default(),
         }
     }
 }
@@ -406,6 +444,16 @@ impl P1aRunSpec {
     /// Resolves the Burn compute [`Device`] for `self.backend`.
     pub fn resolve_device(&self) -> Result<Device> {
         self.backend.resolve_device()
+    }
+
+    /// Builds a [`ToolRouterConfig`] from the decision endpoint, model, and routing mode flags.
+    pub fn tool_router_config(&self) -> ToolRouterConfig {
+        ToolRouterConfig {
+            decision_base_url: self.decision_base_url.clone(),
+            decision_model: self.decision_model.clone(),
+            routing_mode: self.tool_routing_mode,
+            ..ToolRouterConfig::default()
+        }
     }
 }
 
@@ -646,6 +694,12 @@ mod tests {
             "--allow-experimental-loop",
             "--max-loop-passes",
             "3",
+            "--decision-base-url",
+            "http://127.0.0.1:4444",
+            "--decision-model",
+            "devnas/spark-thx02/THX-02",
+            "--tool-routing-mode",
+            "two-stage",
         ])
         .unwrap();
 
@@ -660,6 +714,14 @@ mod tests {
         assert_eq!(parsed.spec.clause_max_chars, 28);
         assert_eq!(parsed.spec.seed, 42);
         assert!(parsed.spec.allow_experimental_loop);
+        assert_eq!(parsed.spec.decision_base_url, "http://127.0.0.1:4444");
+        assert_eq!(parsed.spec.decision_model, "devnas/spark-thx02/THX-02");
+        assert_eq!(parsed.spec.tool_routing_mode, ToolRoutingMode::TwoStage);
+        assert!(parsed.spec.tool_router_config().is_enabled());
+
+        let off = Harness::try_parse_from(["harness", "--decision-model", "off"]).unwrap();
+        assert!(!off.spec.tool_router_config().is_enabled());
+        assert_eq!(off.spec.tool_routing_mode, ToolRoutingMode::PostArbitrate);
         assert_eq!(parsed.spec.max_loop_passes, 3);
         parsed.spec.validate().unwrap();
         assert_eq!(
