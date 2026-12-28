@@ -366,6 +366,7 @@ class ServeP1aServer:
         model_dir: Path,
         gates_path: Path,
         *,
+        run_spec: Optional[Any] = None,
         binary: Path = DEFAULT_RELEASE_BINARY,
         host: str = "127.0.0.1",
         port: Optional[int] = None,
@@ -385,6 +386,7 @@ class ServeP1aServer:
     ) -> None:
         self.model_dir = Path(model_dir)
         self.gates_path = Path(gates_path)
+        self.run_spec = run_spec
         self.binary = Path(binary)
         self.host = str(host)
         self.port = int(port) if port is not None else find_free_port(self.host)
@@ -429,6 +431,9 @@ class ServeP1aServer:
             "--port",
             str(self.port),
         ]
+        if self.run_spec is not None:
+            cmd.extend(self.run_spec.to_serve_cli_args(seed=self.seed))
+            return cmd
         if self.backend is not None:
             cmd.extend(["--backend", str(self.backend)])
         cmd.extend(

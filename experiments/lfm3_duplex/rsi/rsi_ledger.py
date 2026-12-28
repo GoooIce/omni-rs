@@ -29,8 +29,43 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
-if str(EXP_DUPLEX_DIR) not in sys.path:
-    sys.path.insert(0, str(EXP_DUPLEX_DIR))
+RSI_DIR = Path(__file__).resolve().parent
+for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from .p1a_run_spec import (
+        DEFAULT_AUDIO_REPETITION_PENALTY,
+        DEFAULT_AUDIO_REPETITION_WINDOW,
+        DEFAULT_AUDIO_TEMPERATURE,
+        DEFAULT_BACKEND,
+        DEFAULT_CLAUSE_MAX_CHARS,
+        DEFAULT_FIRST_CLAUSE_MAX_CHARS,
+        DEFAULT_LIVE_MIC_CONDITIONER,
+        DEFAULT_LOOP_DEPTH,
+        DEFAULT_PRECISION,
+        DEFAULT_SPEAK_MODE,
+        DEFAULT_TEXT_REPETITION_PENALTY,
+        P1aRunSpec,
+        resolve_run_spec,
+    )
+except ImportError:
+    from p1a_run_spec import (
+        DEFAULT_AUDIO_REPETITION_PENALTY,
+        DEFAULT_AUDIO_REPETITION_WINDOW,
+        DEFAULT_AUDIO_TEMPERATURE,
+        DEFAULT_BACKEND,
+        DEFAULT_CLAUSE_MAX_CHARS,
+        DEFAULT_FIRST_CLAUSE_MAX_CHARS,
+        DEFAULT_LIVE_MIC_CONDITIONER,
+        DEFAULT_LOOP_DEPTH,
+        DEFAULT_PRECISION,
+        DEFAULT_SPEAK_MODE,
+        DEFAULT_TEXT_REPETITION_PENALTY,
+        P1aRunSpec,
+        resolve_run_spec,
+    )
 
 DEFAULT_RSI_ROOT = REPO_ROOT / "artifacts" / "lfm3_duplex" / "rsi_engine"
 READONLY_STAGE3_DIR = REPO_ROOT / "artifacts" / "lfm3_duplex" / "stage3_rust_metal_v14c"
@@ -505,48 +540,25 @@ DEFAULT_LONG_CONTEXT_MAX_DURATION_S = 13.0
 DEFAULT_PHASE_B_SHORT_SQA_ANCHOR_MIN = 0.40
 DEFAULT_PHASE_B_NEW_HARD_MAX = 0.25
 DEFAULT_PHASE_C_BACKBONE_ANCHOR_KD = 0.25
-DEFAULT_TEXT_REPETITION_PENALTY = 1.1
-DEFAULT_SPEAK_MODE = "interleaved"
-DEFAULT_FIRST_CLAUSE_MAX_CHARS = 16
-DEFAULT_CLAUSE_MAX_CHARS = 24
-DEFAULT_AUDIO_TEMPERATURE = 0.4
-DEFAULT_AUDIO_REPETITION_PENALTY = 1.2
-DEFAULT_AUDIO_REPETITION_WINDOW = 64
 BARGE_IN_SCORER_VERSION = "v2_early_eos_fair"
 LOCKED_BLIND_EVAL_SEED = 20261225
+
+
+def resolve_champion_run_spec(
+    champ: Optional[Dict[str, Any]],
+    **overrides: Any,
+) -> P1aRunSpec:
+    """Resolve an immutable `P1aRunSpec` from `champion.json` with backward-compatible defaults."""
+    return P1aRunSpec.from_champion_dict(champ, **overrides)
 
 
 def resolve_champion_inference_defaults(champ: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Read inference defaults from `champion.json` with backward-compatible fallbacks.
 
-    Legacy champions (e.g., Round 0 / Round 11) omit `speak_mode` and default to
-    `"interleaved"`. M3 champions declare `speak_mode: "clause-audio"` and clause /
-    repetition parameters either at top level or under `inference_defaults`.
+    Delegates to `P1aRunSpec.from_champion_dict()` so legacy champions (e.g., Round 0 /
+    Round 11) and M3/LiveMic champions share one canonical parser.
     """
-    src = champ if isinstance(champ, dict) else {}
-    nested = src.get("inference_defaults")
-    inf = nested if isinstance(nested, dict) else {}
-
-    def _pick(key: str, default: Any) -> Any:
-        if key in inf and inf[key] is not None:
-            return inf[key]
-        if key in src and src[key] is not None:
-            return src[key]
-        return default
-
-    speak_mode = str(_pick("speak_mode", DEFAULT_SPEAK_MODE)).strip() or DEFAULT_SPEAK_MODE
-    if speak_mode not in ("interleaved", "clause-audio"):
-        raise ValueError(f"Unsupported champion speak_mode: {speak_mode!r}")
-
-    return {
-        "speak_mode": speak_mode,
-        "first_clause_max_chars": int(_pick("first_clause_max_chars", DEFAULT_FIRST_CLAUSE_MAX_CHARS)),
-        "clause_max_chars": int(_pick("clause_max_chars", DEFAULT_CLAUSE_MAX_CHARS)),
-        "audio_temperature": float(_pick("audio_temperature", DEFAULT_AUDIO_TEMPERATURE)),
-        "audio_rep_penalty": float(_pick("audio_rep_penalty", DEFAULT_AUDIO_REPETITION_PENALTY)),
-        "audio_rep_window": int(_pick("audio_rep_window", DEFAULT_AUDIO_REPETITION_WINDOW)),
-        "text_rep_penalty": float(_pick("text_rep_penalty", DEFAULT_TEXT_REPETITION_PENALTY)),
-    }
+    return resolve_champion_run_spec(champ).to_champion_inference_defaults()
 
 
 def build_phase_b_pool_weights(

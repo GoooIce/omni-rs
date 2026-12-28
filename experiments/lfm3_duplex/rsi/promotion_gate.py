@@ -22,7 +22,6 @@ Enforces strict Zero-Regression Pareto promotion rules:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 from pathlib import Path
 import random
@@ -57,24 +56,27 @@ from multi_axis_judge import (
     summarize_judge_health,
     transcribe_wavs_with_stock_asr,
 )
+from p1a_run_spec import P1aRunSpec, resolve_run_spec
+from pareto_decision import (
+    PAIRED_EVAL_SEED_STRIDE,
+    PAIRED_LOCKED_EVAL_SEEDS,
+    DEFAULT_PARETO_THRESHOLDS,
+    ParetoThresholds,
+    aggregate_paired_aux_seed_runs,
+    aggregate_paired_canary_seed_runs,
+    aggregate_paired_e01_seed_runs,
+    check_hard_guardrails,
+    check_historical_regression,
+    check_zero_regression,
+    compute_blind_composite,
+    derive_canary_eval_seeds,
+    derive_item_eval_seed,
+    evaluate_judge_comparability,
+    evaluate_pareto_promotion,
+    median_float as _median_float,
+    summarize_canary_episode_list as _summarize_canary_episode_list,
+)
 from rsi_ledger import BARGE_IN_SCORER_VERSION, DEFAULT_TEXT_REPETITION_PENALTY, MODEL_DIR, RELEASE_BINARY
-
-PAIRED_LOCKED_EVAL_SEEDS: Tuple[int, ...] = (20261225, 20271232, 20281239)
-PAIRED_EVAL_SEED_STRIDE: int = 10007
-
-
-def derive_canary_eval_seeds(base_seed: int, n_seeds: int = 3) -> Tuple[int, ...]:
-    """Derive deterministic paired multi-seed tuple for rotating canary evaluation (matching locked E01/aux stride)."""
-    if n_seeds < 1:
-        raise ValueError(f"n_seeds must be >= 1, got {n_seeds}")
-    base = int(base_seed)
-    return tuple(base + idx * PAIRED_EVAL_SEED_STRIDE for idx in range(n_seeds))
-
-
-def derive_item_eval_seed(item_id: str, base_seed: int) -> int:
-    """Derive a cross-process deterministic 31-bit RNG seed for a specific `(item_id, base_seed)` pair."""
-    digest = hashlib.sha256(f"{int(base_seed)}::{item_id}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
 
 
 def seed_eval_rng(seed: int, device: str = "cpu") -> int:
@@ -96,14 +98,6 @@ def seed_eval_rng(seed: int, device: str = "cpu") -> int:
     return s
 
 
-def _median_float(values: Sequence[float]) -> float:
-    vals = sorted(float(v) for v in values)
-    if not vals:
-        return 0.0
-    mid = len(vals) // 2
-    return vals[mid] if (len(vals) % 2 == 1) else 0.5 * (vals[mid - 1] + vals[mid])
-
-
 def _write_pcm24k_wav(pcm_24k: Sequence[float], out_path: Path) -> None:
     import numpy as np
 
@@ -117,183 +111,43 @@ def _write_pcm24k_wav(pcm_24k: Sequence[float], out_path: Path) -> None:
         wf.writeframes(pcm16.tobytes())
 
 
-def aggregate_paired_aux_seed_runs(
-    seed_runs: Sequence[Dict[str, Any]],
-    ood_ids: Sequence[str],
-    human_ids: Sequence[str],
-    tts_ids: Sequence[str],
-    *,
-    text_qa: Dict[str, Any],
-    asr: Dict[str, Any],
-    eval_seeds: Sequence[int],
-) -> Dict[str, Any]:
-    """Aggregate paired multi-seed locked aux runs using per-item 3-seed median CER.
-
-    Hard guardrails stay strict:
-      - `text_qa_passed` is checked identically (`7/7`).
-      - Any empty-audio or English-drift failure on ANY seed counts as gibberish (`3/3` strict).
-      - Persistent unintelligibility (`per-item median CER >= 0.70`) counts as gibberish.
-      - Single-seed `T=0.4` CER outliers are denoised via per-item 3-seed median before group averaging.
-    """
-    if not seed_runs:
-        raise ValueError("seed_runs must be non-empty")
-
-    all_ids = list(ood_ids) + list(human_ids)
-    n_seeds = len(seed_runs)
-
-    def _mean(xs: Sequence[float]) -> float:
-        return round(sum(float(x) for x in xs) / float(len(xs)), 4) if xs else 0.0
-
-    def _is_empty_or_english(rec: Dict[str, Any]) -> bool:
-        if "is_empty_or_english" in rec:
-            return bool(rec["is_empty_or_english"])
-        return bool(rec.get("is_english_or_gibberish", False)) and float(rec.get("speech_vs_text_align_cer", 1.0)) < 0.70
-
-    def _median_run_index(recs: Sequence[Dict[str, Any]]) -> int:
-        order = sorted(range(len(recs)), key=lambda idx: (float(recs[idx]["speech_vs_text_align_cer"]), idx))
-        return order[len(order) // 2]
-
-    per_item_voice_qa: Dict[str, Dict[str, Any]] = {}
-    voice_qa_gibberish = 0
-    ood_rule_on_topic = 0
-    human_rule_on_topic = 0
-    for sid in all_ids:
-        recs = [run["voice_qa"][sid] for run in seed_runs]
-        cers = [float(r["speech_vs_text_align_cer"]) for r in recs]
-        med_cer = round(_median_float(cers), 4)
-        med_idx = _median_run_index(recs)
-        med_rec = recs[med_idx]
-        item_gib = any(_is_empty_or_english(r) for r in recs) or (med_cer >= 0.70)
-        if item_gib:
-            voice_qa_gibberish += 1
-        on_topic_votes = sum(1 for r in recs if bool(r.get("on_topic_direct_zh", False)))
-        item_on_topic = (on_topic_votes * 2) >= n_seeds
-        if sid in ood_ids and item_on_topic:
-            ood_rule_on_topic += 1
-        if sid in human_ids and item_on_topic:
-            human_rule_on_topic += 1
-        per_item_voice_qa[sid] = {
-            "tag": med_rec.get("tag", sid),
-            "kind": med_rec.get("kind", "ood" if sid in ood_ids else "human"),
-            "visible_text": med_rec.get("visible_text", ""),
-            "asr": med_rec.get("decoded_audio_stock_asr", med_rec.get("stock_asr_hyp", "")),
-            "align_cer": med_cer,
-            "align_cer_per_seed": [round(c, 4) for c in cers],
-            "median_seed": int(eval_seeds[med_idx]),
-            "on_topic_direct_zh": item_on_topic,
-            "is_english_or_gibberish": item_gib,
-        }
-
-    per_item_tts: Dict[str, Dict[str, Any]] = {}
-    tts_gibberish = 0
-    for tid in tts_ids:
-        recs = [run["tts_guided"][tid] for run in seed_runs]
-        cers = [float(r["speech_vs_text_align_cer"]) for r in recs]
-        med_cer = round(_median_float(cers), 4)
-        med_idx = _median_run_index(recs)
-        med_rec = recs[med_idx]
-        item_gib = any(_is_empty_or_english(r) for r in recs) or (med_cer >= 0.70)
-        if item_gib:
-            tts_gibberish += 1
-        per_item_tts[tid] = {
-            "target_text": med_rec.get("target_text", ""),
-            "asr": med_rec.get("decoded_audio_stock_asr", ""),
-            "align_cer": med_cer,
-            "align_cer_per_seed": [round(c, 4) for c in cers],
-            "median_seed": int(eval_seeds[med_idx]),
-            "median_seed_index": med_idx,
-            "is_english_or_gibberish": item_gib,
-        }
-
-    all10_cer = _mean([per_item_voice_qa[sid]["align_cer"] for sid in all_ids])
-    ood7_cer = _mean([per_item_voice_qa[sid]["align_cer"] for sid in ood_ids])
-    human3_cer = _mean([per_item_voice_qa[sid]["align_cer"] for sid in human_ids])
-    tts5_cer = _mean([per_item_tts[tid]["align_cer"] for tid in tts_ids])
-
-    per_seed_summaries: List[Dict[str, Any]] = []
-    for s_idx, run in enumerate(seed_runs):
-        s_all10 = _mean([run["voice_qa"][sid]["speech_vs_text_align_cer"] for sid in all_ids])
-        s_ood7 = _mean([run["voice_qa"][sid]["speech_vs_text_align_cer"] for sid in ood_ids])
-        s_h3 = _mean([run["voice_qa"][sid]["speech_vs_text_align_cer"] for sid in human_ids])
-        s_tts5 = _mean([run["tts_guided"][tid]["speech_vs_text_align_cer"] for tid in tts_ids])
-        s_vqa_gib = sum(1 for sid in all_ids if bool(run["voice_qa"][sid].get("is_english_or_gibberish", False)))
-        s_tts_gib = sum(1 for tid in tts_ids if bool(run["tts_guided"][tid].get("is_english_or_gibberish", False)))
-        s_auto_mix = sum(1 for sid in all_ids if bool(run["voice_qa"][sid].get("auto_mixed_start", False)))
-        per_seed_summaries.append({
-            "seed": int(eval_seeds[s_idx]),
-            "all10_align_cer": s_all10,
-            "ood7_align_cer": s_ood7,
-            "human3_align_cer": s_h3,
-            "tts5_align_cer": s_tts5,
-            "gibberish_count": int(s_vqa_gib + s_tts_gib),
-            "auto_mixed_start_hits": int(s_auto_mix),
-        })
-
-    e09_asr_cer: Optional[float] = None
-    if "test_E09_open_qa" in asr:
-        e09_asr_cer = float(asr["test_E09_open_qa"]["stream_asr_cer"])
-    else:
-        for sid, ar in asr.items():
-            if "E09" in str(ar.get("tag", "")) or "E09" in sid:
-                e09_asr_cer = float(ar["stream_asr_cer"])
-                break
-
-    human_asr_cer = _mean([float(asr[sid]["stream_asr_cer"]) for sid in human_ids if sid in asr])
-    text_qa_passed = sum(1 for v in text_qa.values() if bool(v.get("on_topic_direct_zh", False)))
-    text_qa_total = len(text_qa)
-    auto_mixed_min = min(r["auto_mixed_start_hits"] for r in per_seed_summaries)
-    gibberish_total = int(voice_qa_gibberish + tts_gibberish)
-
-    metrics = {
-        "text_qa_passed": text_qa_passed,
-        "text_qa_total": text_qa_total,
-        "e09_asr_cer": round(float(e09_asr_cer), 4) if e09_asr_cer is not None else 1.0,
-        "human3_asr_cer_mean": human_asr_cer,
-        "all10_align_cer": all10_cer,
-        "ood7_align_cer": ood7_cer,
-        "human3_align_cer": human3_cer,
-        "tts5_align_cer": tts5_cer,
-        "all10_align_cer_per_seed": [r["all10_align_cer"] for r in per_seed_summaries],
-        "human3_align_cer_per_seed": [r["human3_align_cer"] for r in per_seed_summaries],
-        "tts5_align_cer_per_seed": [r["tts5_align_cer"] for r in per_seed_summaries],
-        "gibberish_count": gibberish_total,
-        "gibberish_per_seed": [r["gibberish_count"] for r in per_seed_summaries],
-        "auto_mixed_start_hits": auto_mixed_min,
-        "ood7_rule_on_topic": ood_rule_on_topic,
-        "human3_rule_on_topic": human_rule_on_topic,
-        "eval_seed": int(eval_seeds[0]),
-        "eval_seeds": [int(s) for s in eval_seeds],
-        "agg_mode": "per_item_median",
-    }
-    return {
-        "metrics": metrics,
-        "per_seed": per_seed_summaries,
-        "voice_qa_texts": per_item_voice_qa,
-        "tts_guided_texts": per_item_tts,
-    }
-
-
 def run_rust_eval_p1a(
     model_dir: Path,
     gates_path: Path,
     test_jsonl: Path,
     out_dir: Path,
     *,
+    run_spec: Optional[P1aRunSpec] = None,
     dataset_dir: Optional[Path] = None,
-    precision: str = "f16",
-    audio_temperature: float = 0.4,
-    audio_rep_penalty: float = 1.2,
-    audio_rep_window: int = 64,
-    text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
+    backend: Optional[str] = None,
+    precision: Optional[str] = None,
+    audio_temperature: Optional[float] = None,
+    audio_rep_penalty: Optional[float] = None,
+    audio_rep_window: Optional[int] = None,
+    text_repetition_penalty: Optional[float] = None,
     seed: int = 20261225,
     run_asr: bool = True,
     asr_mode: str = "rust_with_fallback",
     sample_prefix: str = "p1a_rsi",
-    speak_mode: str = "interleaved",
-    first_clause_max_chars: int = 16,
-    clause_max_chars: int = 24,
+    speak_mode: Optional[str] = None,
+    first_clause_max_chars: Optional[int] = None,
+    clause_max_chars: Optional[int] = None,
+    loop_depth: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Invoke compiled Release+Metal `./target/release/lfm3-duplex eval-p1a` and return artifact paths."""
+    spec = resolve_run_spec(
+        run_spec,
+        backend=backend,
+        precision=precision,
+        audio_temperature=audio_temperature,
+        audio_rep_penalty=audio_rep_penalty,
+        audio_rep_window=audio_rep_window,
+        text_rep_penalty=text_repetition_penalty,
+        speak_mode=speak_mode,
+        first_clause_max_chars=first_clause_max_chars,
+        clause_max_chars=clause_max_chars,
+        loop_depth=loop_depth,
+    )
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     preds_jsonl = out_dir / "preds.jsonl"
@@ -314,16 +168,7 @@ def run_rust_eval_p1a(
         "--sample-prefix", sample_prefix,
         "--summary-json", str(summary_json),
         "--events-json", str(events_json),
-        "--backend", "metal",
-        "--precision", precision,
-        "--audio-temperature", str(audio_temperature),
-        "--audio-rep-penalty", str(audio_rep_penalty),
-        "--audio-rep-window", str(audio_rep_window),
-        "--text-rep-penalty", str(text_repetition_penalty),
-        "--speak-mode", str(speak_mode),
-        "--first-clause-max-chars", str(first_clause_max_chars),
-        "--clause-max-chars", str(clause_max_chars),
-        "--seed", str(seed),
+        *spec.to_eval_cli_args(seed=seed),
     ]
     use_rust_asr = bool(run_asr and asr_mode != "stock_py")
     if use_rust_asr:
@@ -378,17 +223,20 @@ def evaluate_locked_e01_e10_rust(
     gates_path: Path,
     out_dir: Path,
     *,
+    run_spec: Optional[P1aRunSpec] = None,
     arm_name: str = "RSI_Candidate",
-    precision: str = "f16",
-    audio_temperature: float = 0.4,
-    audio_rep_penalty: float = 1.2,
-    audio_rep_window: int = 64,
-    text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
+    backend: Optional[str] = None,
+    precision: Optional[str] = None,
+    audio_temperature: Optional[float] = None,
+    audio_rep_penalty: Optional[float] = None,
+    audio_rep_window: Optional[int] = None,
+    text_repetition_penalty: Optional[float] = None,
     seed: int = 20261225,
     eval_seeds: Optional[Tuple[int, ...]] = PAIRED_LOCKED_EVAL_SEEDS,
-    speak_mode: str = "interleaved",
-    first_clause_max_chars: int = 16,
-    clause_max_chars: int = 24,
+    speak_mode: Optional[str] = None,
+    first_clause_max_chars: Optional[int] = None,
+    clause_max_chars: Optional[int] = None,
+    loop_depth: Optional[int] = None,
     ood_eval_dir: Optional[Path] = None,
     v10_report_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -396,6 +244,19 @@ def evaluate_locked_e01_e10_rust(
     import duplex_eval_scoring as DES
     import eval_zh_duplex as EZ
 
+    spec = resolve_run_spec(
+        run_spec,
+        backend=backend,
+        precision=precision,
+        audio_temperature=audio_temperature,
+        audio_rep_penalty=audio_rep_penalty,
+        audio_rep_window=audio_rep_window,
+        text_rep_penalty=text_repetition_penalty,
+        speak_mode=speak_mode,
+        first_clause_max_chars=first_clause_max_chars,
+        clause_max_chars=clause_max_chars,
+        loop_depth=loop_depth,
+    )
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     resolved_ood_dir = Path(ood_eval_dir) if ood_eval_dir is not None else OOD_EVAL_DIR
@@ -420,19 +281,12 @@ def evaluate_locked_e01_e10_rust(
             gates_path,
             resolved_ood_dir / "test.jsonl",
             run_out,
+            run_spec=spec,
             dataset_dir=resolved_ood_dir,
-            precision=precision,
-            audio_temperature=audio_temperature,
-            audio_rep_penalty=audio_rep_penalty,
-            audio_rep_window=audio_rep_window,
-            text_repetition_penalty=text_repetition_penalty,
             seed=cur_seed,
             run_asr=True,
             asr_mode="stock_py",
             sample_prefix=f"{arm_name.lower()}_s{s_idx}" if s_idx > 0 else arm_name.lower(),
-            speak_mode=speak_mode,
-            first_clause_max_chars=first_clause_max_chars,
-            clause_max_chars=clause_max_chars,
         )
         preds_path = Path(run_info["preds_jsonl"])
         rust_latency = json.loads(Path(run_info["summary_json"]).read_text(encoding="utf-8"))
@@ -487,46 +341,14 @@ def evaluate_locked_e01_e10_rust(
 
     assert primary_detailed is not None and primary_latency is not None and primary_preds_path is not None
 
-    def _avg(key: str, ndigits: int = 4) -> float:
-        return round(sum(float(r[key]) for r in seed_runs) / float(len(seed_runs)), ndigits)
-
-    def _median(key: str, ndigits: int = 4) -> float:
-        vals = sorted(float(r[key]) for r in seed_runs)
-        mid = len(vals) // 2
-        med = vals[mid] if (len(vals) % 2 == 1) else 0.5 * (vals[mid - 1] + vals[mid])
-        return round(med, ndigits)
-
-    metrics = {
-        "guardrail_pass": all(r["guardrail_pass"] for r in seed_runs),
-        "composite_v9": _avg("composite_v9", 4),
-        "voiced_active": min(int(r["voiced_active"]) for r in seed_runs),
-        "voiced_total": int(seed_runs[0]["voiced_total"]),
-        "silence_f1": _avg("silence_f1", 4),
-        "false_speak_rate": _avg("false_speak_rate", 4),
-        "idle_wait_false_speak_rate": round(max(float(r["idle_wait_false_speak_rate"]) for r in seed_runs), 4),
-        "side_talk_win_false_speak_rate": round(max(float(r["side_talk_win_false_speak_rate"]) for r in seed_runs), 4),
-        "e05_legit_asst_recall": _avg("e05_legit_asst_recall", 4),
-        "bc_span_hits": int(round(sum(r["bc_span_hits"] for r in seed_runs) / float(len(seed_runs)))),
-        "bc_span_total": int(seed_runs[0]["bc_span_total"]),
-        "bc_overtalk": max(int(r["bc_overtalk"]) for r in seed_runs),
-        "barge_in_yield_chunks_mean": _avg("barge_in_yield_chunks_mean", 4),
-        "barge_in_yield_ms_p95": round(max(float(r["barge_in_yield_ms_p95"]) for r in seed_runs), 2),
-        # Use 3-seed median for align_cer to prevent single-seed FP16/T=0.4 outliers from skewing the gate
-        "align_cer_mean": _median("align_cer_mean", 4),
-        "align_cer_arith_mean": _avg("align_cer_mean", 4),
-        "align_cer_per_seed": [r["align_cer_mean"] for r in seed_runs],
-        "exact_eos_rate": _avg("exact_eos_rate", 4),
-        "rtf_overall_mean": _avg("rtf_overall_mean", 4),
-        "rtf_p95": round(max(float(r["rtf_p95"]) for r in seed_runs), 4),
-        "ttfa_first_audio_ms_mean": _avg("ttfa_first_audio_ms_mean", 2),
-        "wall_seconds": round(sum(float(r["wall_seconds"] or 0.0) for r in seed_runs), 2),
-        "eval_seed": int(seeds_tuple[0]),
-        "eval_seeds": list(seeds_tuple),
-        "text_repetition_penalty": round(float(text_repetition_penalty), 4),
-        "asr_mode": "stock_py",
-        "preds_jsonl": str(primary_preds_path),
-        "samples_dir": str(primary_samples_dir),
-    }
+    metrics = aggregate_paired_e01_seed_runs(
+        seed_runs,
+        seeds_tuple,
+        text_repetition_penalty=spec.text_rep_penalty,
+        asr_mode="stock_py",
+        primary_preds_path=str(primary_preds_path),
+        primary_samples_dir=str(primary_samples_dir or ""),
+    )
     report = {
         "arm_name": arm_name,
         "eval_seed": int(seeds_tuple[0]),
@@ -722,8 +544,10 @@ def evaluate_locked_aux_blind_suite(
     ckpt_dir: Path,
     out_dir: Path,
     *,
-    audio_temperature: float = 0.4,
-    text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
+    run_spec: Optional[P1aRunSpec] = None,
+    audio_temperature: Optional[float] = None,
+    audio_rep_penalty: Optional[float] = None,
+    text_repetition_penalty: Optional[float] = None,
     seed: int = 20261225,
     eval_seeds: Optional[Tuple[int, ...]] = PAIRED_LOCKED_EVAL_SEEDS,
     device: str = "mps",
@@ -731,6 +555,15 @@ def evaluate_locked_aux_blind_suite(
     corpus_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Evaluate locked H01-H03 + TTS01-05 + Pure-Text 7/7 + E09 ASR + 0/15 gibberish with paired per-item 3-seed median."""
+    spec = resolve_run_spec(
+        run_spec,
+        audio_temperature=audio_temperature,
+        audio_rep_penalty=audio_rep_penalty,
+        text_rep_penalty=text_repetition_penalty,
+    )
+    eff_audio_temperature = spec.audio_temperature
+    eff_audio_rep_penalty = spec.audio_rep_penalty
+    eff_text_rep_penalty = spec.text_rep_penalty
     import numpy as np
     import torch
     import duplex_eval_scoring as DES
@@ -795,7 +628,7 @@ def evaluate_locked_aux_blind_suite(
                     s["user_text"],
                     QA_SYSTEM_PROMPT,
                     dev,
-                    text_repetition_penalty=text_repetition_penalty,
+                    text_repetition_penalty=eff_text_rep_penalty,
                 )
                 ev = classify_qa_response(sid, s["user_text"], txt, s["gt_assistant_text"])
                 text_qa_res[sid] = {"tag": s["tag"], "user_text": s["user_text"], "response": txt, **ev}
@@ -817,7 +650,7 @@ def evaluate_locked_aux_blind_suite(
             for cur_seed in seeds_tuple:
                 print(
                     f"[AuxGate] Collecting RSI_Aux({ckpt_dir.parent.name}) paired seed={cur_seed} "
-                    f"(T={audio_temperature}, text_rep={text_repetition_penalty})...",
+                    f"(T={eff_audio_temperature}, text_rep={eff_text_rep_penalty})...",
                     flush=True,
                 )
                 run_vqa: Dict[str, Any] = {}
@@ -833,8 +666,9 @@ def evaluate_locked_aux_blind_suite(
                         QA_SYSTEM_PROMPT,
                         dev,
                         item_seed=item_seed,
-                        audio_temperature=audio_temperature,
-                        text_repetition_penalty=text_repetition_penalty,
+                        audio_temperature=eff_audio_temperature,
+                        audio_repetition_penalty=eff_audio_rep_penalty,
+                        text_repetition_penalty=eff_text_rep_penalty,
                     )
                     pcm: List[float] = []
                     if gen["frames"]:
@@ -863,8 +697,9 @@ def evaluate_locked_aux_blind_suite(
                         sent,
                         dev,
                         item_seed=item_seed,
-                        audio_temperature=audio_temperature,
-                        text_repetition_penalty=text_repetition_penalty,
+                        audio_temperature=eff_audio_temperature,
+                        audio_repetition_penalty=eff_audio_rep_penalty,
+                        text_repetition_penalty=eff_text_rep_penalty,
                     )
                     pg = LH.decode_liquid_codec_to_wav(gg["frames"], model_dir=str(MODEL_DIR), device=dev)[0] if gg["frames"] else []
                     run_tts[tid] = {
@@ -937,14 +772,14 @@ def evaluate_locked_aux_blind_suite(
             agg["tts_guided_texts"][tid]["median_wav"] = str(wav_p)
 
     aux_metrics = agg["metrics"]
-    aux_metrics["text_repetition_penalty"] = round(float(text_repetition_penalty), 4)
+    aux_metrics["text_repetition_penalty"] = round(float(eff_text_rep_penalty), 4)
     print(f"  [SUMMARY PAIRED AUX {ckpt_dir.parent.name}] {json.dumps(aux_metrics, ensure_ascii=False)}", flush=True)
     report = {
         "ckpt_dir": str(ckpt_dir),
         "eval_seed": int(seeds_tuple[0]),
         "eval_seeds": list(seeds_tuple),
         "agg_mode": "per_item_median",
-        "text_repetition_penalty": round(float(text_repetition_penalty), 4),
+        "text_repetition_penalty": round(float(eff_text_rep_penalty), 4),
         "metrics": aux_metrics,
         "per_seed": agg["per_seed"],
         "voice_qa_texts": agg["voice_qa_texts"],
@@ -959,202 +794,6 @@ def evaluate_locked_aux_blind_suite(
     return report
 
 
-def _summarize_canary_episode_list(
-    per_ep: Sequence[Dict[str, Any]],
-) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
-    """Compute per-family breakdown and overall canary summary from per-episode scored records."""
-    fam_order = [
-        "multi_constraint_qa",
-        "dynamic_barge_in",
-        "hesitation_false_pause",
-        "side_talk_readdress",
-        "long_narrative_bc",
-        "hard_noise_idle",
-    ]
-    by_family: Dict[str, Dict[str, Any]] = {}
-    for fam in fam_order:
-        f_eps = [r for r in per_ep if r["rsi_family"] == fam]
-        if not f_eps:
-            continue
-        f_t = sum(float(r["timing_score"]) for r in f_eps) / len(f_eps)
-        f_voiced = [
-            r for r in f_eps
-            if fam != "hard_noise_idle" and "纯旁白" not in str(r.get("user_intent", ""))
-        ]
-        f_sem = (
-            sum(float(r["semantic"]["semantic_score"]) for r in f_voiced) / len(f_voiced)
-            if f_voiced
-            else sum(float(r["semantic"]["semantic_score"]) for r in f_eps) / len(f_eps)
-        )
-        f_chr = (
-            sum(float(r["semantic"]["constraint_hit_rate"]) for r in f_voiced) / len(f_voiced)
-            if f_voiced
-            else sum(float(r["semantic"]["constraint_hit_rate"]) for r in f_eps) / len(f_eps)
-        )
-        f_cers = [float(r["align_cer"]) for r in f_voiced if r.get("align_cer") is not None]
-        f_cer = (sum(f_cers) / len(f_cers)) if f_cers else None
-        f_clarity = (
-            max(0.0, 1.0 - (f_cer if f_cer is not None else 0.0))
-            if fam == "hard_noise_idle"
-            else max(0.0, 1.0 - (f_cer if f_cer is not None else 0.35))
-        )
-        f_comp = 0.35 * f_t + 0.40 * f_sem + 0.25 * f_clarity
-        by_family[fam] = {
-            "n_episodes": len(f_eps),
-            "timing_score": round(f_t, 4),
-            "semantic_score": round(f_sem, 4),
-            "constraint_hit_rate": round(f_chr, 4),
-            "align_cer_mean": round(f_cer, 4) if f_cer is not None else None,
-            "early_onset_count": sum(int(r.get("early_onset_count", 0)) for r in f_eps),
-            "repetition_count": sum(1 for r in f_eps if bool(r.get("repetition_loop", False))),
-            "gibberish_count": sum(1 for r in f_eps if bool(r.get("gibberish", False))),
-            "composite": round(f_comp, 4),
-        }
-
-    timing_scores = [float(r["timing_score"]) for r in per_ep]
-    voiced_eps = [
-        r for r in per_ep
-        if r["rsi_family"] != "hard_noise_idle" and "纯旁白" not in str(r.get("user_intent", ""))
-    ]
-    sem_scores = [float(r["semantic"]["semantic_score"]) for r in voiced_eps]
-    chr_scores = [float(r["semantic"]["constraint_hit_rate"]) for r in voiced_eps]
-    cer_scores = [float(r["align_cer"]) for r in voiced_eps if r.get("align_cer") is not None]
-
-    t_mean = round(float(sum(timing_scores) / len(timing_scores)), 4) if timing_scores else 0.0
-    s_mean = round(float(sum(sem_scores) / len(sem_scores)), 4) if sem_scores else 0.0
-    chr_mean = round(float(sum(chr_scores) / len(chr_scores)), 4) if chr_scores else 0.0
-    cer_mean = round(float(sum(cer_scores) / len(cer_scores)), 4) if cer_scores else 0.35
-    clarity_sc = max(0.0, 1.0 - cer_mean)
-    composite = round(0.35 * t_mean + 0.40 * s_mean + 0.25 * clarity_sc, 4)
-    judge_health = summarize_judge_health(per_ep, emit_warning=False)
-    overall = {
-        "n_episodes": len(per_ep),
-        "timing_score": t_mean,
-        "semantic_score": s_mean,
-        "constraint_hit_rate": chr_mean,
-        "align_cer_mean": cer_mean,
-        "early_onset_count": sum(int(r.get("early_onset_count", 0)) for r in per_ep),
-        "repetition_count": sum(1 for r in per_ep if bool(r.get("repetition_loop", False))),
-        "gibberish_count": sum(1 for r in per_ep if bool(r.get("gibberish", False))),
-        "composite_canary": composite,
-        **judge_health,
-    }
-    return by_family, overall
-
-
-def aggregate_paired_canary_seed_runs(
-    seed_runs: Sequence[Dict[str, Any]],
-    eval_seeds: Sequence[int],
-    *,
-    text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
-) -> Dict[str, Any]:
-    """Aggregate paired multi-seed rotating canary runs via per-episode 3-seed median.
-
-    Matches `E01-E10` and `eval_aux` statistical rigor (denoising single-seed `T=0.4` jitter
-    without relaxing any Pareto promotion threshold).
-    """
-    if not seed_runs:
-        raise ValueError("seed_runs must be non-empty")
-    if len(seed_runs) != len(eval_seeds):
-        raise ValueError(f"seed_runs length {len(seed_runs)} != eval_seeds length {len(eval_seeds)}")
-
-    n_seeds = len(seed_runs)
-    ep_order = [r["episode_id"] for r in seed_runs[0]["per_episode"]]
-    runs_by_id = [{r["episode_id"]: r for r in run["per_episode"]} for run in seed_runs]
-
-    per_ep_merged: List[Dict[str, Any]] = []
-    for eid in ep_order:
-        recs = [m[eid] for m in runs_by_id]
-        t_vals = [float(r["timing_score"]) for r in recs]
-        med_t = round(_median_float(t_vals), 4)
-        early_vals = [int(r.get("early_onset_count", 0)) for r in recs]
-        med_early = int(round(_median_float(early_vals)))
-        sem_vals = [float(r["semantic"]["semantic_score"]) for r in recs]
-        med_sem = round(_median_float(sem_vals), 4)
-        chr_vals = [float(r["semantic"]["constraint_hit_rate"]) for r in recs]
-        med_chr = round(_median_float(chr_vals), 4)
-
-        valid_cers = [float(r["align_cer"]) for r in recs if r.get("align_cer") is not None]
-        med_cer: Optional[float] = round(_median_float(valid_cers), 4) if valid_cers else None
-
-        rep_votes = sum(1 for r in recs if bool(r.get("repetition_loop", False)))
-        gibb_votes = sum(1 for r in recs if bool(r.get("gibberish", False)))
-        med_rep = (rep_votes * 2) >= n_seeds
-        med_gibb = (gibb_votes * 2) >= n_seeds
-
-        # Choose the representative seed run closest to the episode's median metrics (for WAV previews & text)
-        def _rep_key(idx: int) -> Tuple[float, float, float, int]:
-            r = recs[idx]
-            cer_diff = abs(float(r["align_cer"]) - med_cer) if (med_cer is not None and r.get("align_cer") is not None) else 0.0
-            sem_diff = abs(float(r["semantic"]["semantic_score"]) - med_sem)
-            t_diff = abs(float(r["timing_score"]) - med_t)
-            return (cer_diff, sem_diff, t_diff, idx)
-
-        med_idx = min(range(n_seeds), key=_rep_key)
-        rep_rec = recs[med_idx]
-        merged_sem = dict(rep_rec["semantic"])
-        merged_sem["semantic_score"] = med_sem
-        merged_sem["constraint_hit_rate"] = med_chr
-        merged_sem["repetition_loop"] = med_rep
-
-        per_ep_merged.append({
-            "episode_id": eid,
-            "rsi_family": rep_rec["rsi_family"],
-            "topic": rep_rec.get("topic", ""),
-            "user_intent": rep_rec.get("user_intent", ""),
-            "assistant_text": rep_rec.get("assistant_text", ""),
-            "asr_transcript": rep_rec.get("asr_transcript", ""),
-            "timing_score": med_t,
-            "timing_score_per_seed": [round(x, 4) for x in t_vals],
-            "early_onset_count": med_early,
-            "semantic": merged_sem,
-            "semantic_score_per_seed": [round(x, 4) for x in sem_vals],
-            "align_cer": med_cer,
-            "align_cer_per_seed": [round(float(r["align_cer"]), 4) if r.get("align_cer") is not None else None for r in recs],
-            "repetition_loop": med_rep,
-            "gibberish": med_gibb,
-            "median_seed": int(eval_seeds[med_idx]),
-            "decoded_audio_wav": rep_rec.get("decoded_audio_wav"),
-            "events": rep_rec.get("events", []),
-        })
-
-    by_family, overall = _summarize_canary_episode_list(per_ep_merged)
-
-    # Aggregate judge backend health across ALL seed runs so single-seed drift is never hidden by median selection
-    all_seed_records = [rec for run in seed_runs for rec in run["per_episode"]]
-    agg_judge_health = summarize_judge_health(all_seed_records, emit_warning=True)
-    overall.update(agg_judge_health)
-
-    per_seed_summaries: List[Dict[str, Any]] = []
-    for s_idx, run in enumerate(seed_runs):
-        _, s_over = _summarize_canary_episode_list(run["per_episode"])
-        s_over["seed"] = int(eval_seeds[s_idx])
-        s_over["rtf_p95"] = round(float(run.get("rust_latency", {}).get("rtf_p95", 0.0)), 4)
-        per_seed_summaries.append(s_over)
-
-    rtf_p95_max = round(max(float(r["rtf_p95"]) for r in per_seed_summaries), 4)
-    metrics = {
-        **overall,
-        "rtf_p95": rtf_p95_max,
-        "eval_seed": int(eval_seeds[0]),
-        "eval_seeds": [int(s) for s in eval_seeds],
-        "agg_mode": "per_item_median",
-        "text_repetition_penalty": round(float(text_repetition_penalty), 4),
-        "barge_in_scorer_version": BARGE_IN_SCORER_VERSION,
-        "composite_canary_per_seed": [r["composite_canary"] for r in per_seed_summaries],
-        "align_cer_per_seed": [r["align_cer_mean"] for r in per_seed_summaries],
-        "timing_score_per_seed": [r["timing_score"] for r in per_seed_summaries],
-        "semantic_score_per_seed": [r["semantic_score"] for r in per_seed_summaries],
-        "by_family": by_family,
-        "samples_dir": str(seed_runs[0].get("samples_dir", "")),
-    }
-    return {
-        "metrics": metrics,
-        "per_seed": per_seed_summaries,
-        "per_episode": per_ep_merged,
-    }
-
-
 def evaluate_rotating_canary_rust(
     model_dir: Path,
     gates_path: Path,
@@ -1162,21 +801,37 @@ def evaluate_rotating_canary_rust(
     out_dir: Path,
     *,
     chat_client: MagpieChatClient,
+    run_spec: Optional[P1aRunSpec] = None,
     arm_name: str = "RSI_Canary",
-    precision: str = "f16",
-    audio_temperature: float = 0.4,
-    audio_rep_penalty: float = 1.2,
-    audio_rep_window: int = 64,
-    text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
+    backend: Optional[str] = None,
+    precision: Optional[str] = None,
+    audio_temperature: Optional[float] = None,
+    audio_rep_penalty: Optional[float] = None,
+    audio_rep_window: Optional[int] = None,
+    text_repetition_penalty: Optional[float] = None,
     seed: int = 20261225,
     eval_seeds: Optional[Sequence[int]] = None,
-    speak_mode: str = "interleaved",
-    first_clause_max_chars: int = 16,
-    clause_max_chars: int = 24,
+    speak_mode: Optional[str] = None,
+    first_clause_max_chars: Optional[int] = None,
+    clause_max_chars: Optional[int] = None,
+    loop_depth: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run paired multi-seed native Rust/Metal `eval-p1a` on the Rotating Unseen Canary + 4-axis semantic judge."""
     import eval_zh_duplex as EZ
 
+    spec = resolve_run_spec(
+        run_spec,
+        backend=backend,
+        precision=precision,
+        audio_temperature=audio_temperature,
+        audio_rep_penalty=audio_rep_penalty,
+        audio_rep_window=audio_rep_window,
+        text_rep_penalty=text_repetition_penalty,
+        speak_mode=speak_mode,
+        first_clause_max_chars=first_clause_max_chars,
+        clause_max_chars=clause_max_chars,
+        loop_depth=loop_depth,
+    )
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     test_jsonl = Path(canary_meta["test_jsonl"])
@@ -1200,19 +855,12 @@ def evaluate_rotating_canary_rust(
             gates_path,
             test_jsonl,
             run_out,
+            run_spec=spec,
             dataset_dir=dataset_dir,
-            precision=precision,
-            audio_temperature=audio_temperature,
-            audio_rep_penalty=audio_rep_penalty,
-            audio_rep_window=audio_rep_window,
-            text_repetition_penalty=text_repetition_penalty,
             seed=cur_seed,
             run_asr=True,
             asr_mode=asr_mode,
             sample_prefix=f"{arm_name.lower()}_s{s_idx}" if s_idx > 0 else arm_name.lower(),
-            speak_mode=speak_mode,
-            first_clause_max_chars=first_clause_max_chars,
-            clause_max_chars=clause_max_chars,
         )
         preds_rows = EZ.load_jsonl(Path(run_info["preds_jsonl"]))
         preds_by_id = {r["episode_id"]: r for r in preds_rows}
@@ -1359,14 +1007,16 @@ def evaluate_rotating_canary_rust(
     agg = aggregate_paired_canary_seed_runs(
         seed_runs,
         seeds_tuple,
-        text_repetition_penalty=text_repetition_penalty,
+        text_repetition_penalty=spec.text_rep_penalty,
     )
+    for w in agg["metrics"].get("judge_drift_warnings") or []:
+        print(f"[Judge] {w}", flush=True)
     report = {
         "arm_name": arm_name,
         "eval_seed": int(seeds_tuple[0]),
         "eval_seeds": list(seeds_tuple),
         "agg_mode": "per_item_median",
-        "text_repetition_penalty": round(float(text_repetition_penalty), 4),
+        "text_repetition_penalty": round(float(spec.text_rep_penalty), 4),
         "barge_in_scorer_version": BARGE_IN_SCORER_VERSION,
         "metrics": agg["metrics"],
         "per_seed": agg["per_seed"],
@@ -1377,287 +1027,3 @@ def evaluate_rotating_canary_rust(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return report
-
-
-def compute_blind_composite(e01: Dict[str, Any], aux: Dict[str, Any]) -> float:
-    """Transparent multi-axis composite on locked blind benchmarks for Pareto comparison."""
-    sil = float(e01.get("silence_f1", 0.0))
-    bc_rec = float(e01.get("bc_span_hits", 0)) / float(max(1, int(e01.get("bc_span_total", 4))))
-    e05_rec = float(e01.get("e05_legit_asst_recall", 0.0))
-    timing = 0.55 * sil + 0.25 * bc_rec + 0.20 * e05_rec
-
-    e01_cer = float(e01.get("align_cer_mean", 0.5))
-    all10_cer = float(aux.get("all10_align_cer", 0.5))
-    tts5_cer = float(aux.get("tts5_align_cer", 0.5))
-    clarity = max(0.0, 1.0 - (0.35 * e01_cer + 0.35 * all10_cer + 0.30 * tts5_cer))
-
-    e09_asr = float(aux.get("e09_asr_cer", 0.5))
-    h3_asr = float(aux.get("human3_asr_cer_mean", 0.5))
-    auditory = max(0.0, 1.0 - (0.55 * e09_asr + 0.45 * h3_asr))
-
-    sem_rule = (
-        (float(aux.get("ood7_rule_on_topic", 0)) + float(aux.get("human3_rule_on_topic", 0))) / 10.0
-    )
-    return round(0.35 * timing + 0.30 * clarity + 0.20 * sem_rule + 0.15 * auditory, 4)
-
-
-def evaluate_pareto_promotion(
-    champ_blind: Dict[str, Any],
-    cand_blind: Dict[str, Any],
-    champ_canary: Dict[str, Any],
-    cand_canary: Dict[str, Any],
-    *,
-    mode: str = "full",
-) -> Dict[str, Any]:
-    """Zero-Regression Pareto promotion gate (pure function, deterministic & unit-testable)."""
-    c_e01 = champ_blind["e01_e10"]
-    c_aux = champ_blind["aux"]
-    n_e01 = cand_blind["e01_e10"]
-    n_aux = cand_blind["aux"]
-
-    # Enforce paired deterministic evaluation seed consistency on the rotating canary & paired locked aux!
-    ch_can_seed = champ_canary.get("eval_seed")
-    ca_can_seed = cand_canary.get("eval_seed")
-    if ch_can_seed is not None and ca_can_seed is not None and int(ch_can_seed) != int(ca_can_seed):
-        raise ValueError(
-            f"Paired canary eval seed mismatch: champion eval_seed={ch_can_seed} != candidate eval_seed={ca_can_seed}"
-        )
-    ch_can_seeds = champ_canary.get("eval_seeds")
-    ca_can_seeds = cand_canary.get("eval_seeds")
-    if ch_can_seeds is not None and ca_can_seeds is not None and [int(x) for x in ch_can_seeds] != [int(x) for x in ca_can_seeds]:
-        raise ValueError(
-            f"Paired canary eval_seeds mismatch: champion={ch_can_seeds} != candidate={ca_can_seeds}"
-        )
-    ch_aux_seeds = c_aux.get("eval_seeds")
-    ca_aux_seeds = n_aux.get("eval_seeds")
-    if ch_aux_seeds is not None and ca_aux_seeds is not None and [int(x) for x in ch_aux_seeds] != [int(x) for x in ca_aux_seeds]:
-        raise ValueError(
-            f"Paired locked aux eval_seeds mismatch: champion={ch_aux_seeds} != candidate={ca_aux_seeds}"
-        )
-    ch_bi_ver = champ_canary.get("barge_in_scorer_version")
-    ca_bi_ver = cand_canary.get("barge_in_scorer_version")
-    if ch_bi_ver is not None and ca_bi_ver is not None and str(ch_bi_ver) != str(ca_bi_ver):
-        raise ValueError(
-            f"Canary barge_in_scorer_version mismatch: champion={ch_bi_ver!r} != candidate={ca_bi_ver!r}"
-        )
-
-    hard_failures: List[str] = []
-    if not n_e01.get("guardrail_pass", False):
-        hard_failures.append("guardrail_pass=False on locked E01-E10")
-    if float(n_e01.get("idle_wait_false_speak_rate", 1.0)) > 0.01:
-        hard_failures.append(f"idle_wait={n_e01.get('idle_wait_false_speak_rate')} > 0.01")
-    if float(n_e01.get("side_talk_win_false_speak_rate", 1.0)) > 0.02:
-        hard_failures.append(f"side_talk_win={n_e01.get('side_talk_win_false_speak_rate')} > 0.02")
-    if float(n_e01.get("barge_in_yield_ms_p95", 9999.0)) > 320.0:
-        hard_failures.append(f"barge_in_yield_ms_p95={n_e01.get('barge_in_yield_ms_p95')} > 320 ms")
-    if float(n_e01.get("rtf_p95", 9.0)) > 0.50:
-        hard_failures.append(f"rtf_p95={n_e01.get('rtf_p95')} > 0.50")
-    if int(n_aux.get("text_qa_passed", 0)) < 7:
-        hard_failures.append(f"text_qa={n_aux.get('text_qa_passed')}/7 < 7/7")
-    if int(n_aux.get("gibberish_count", 99)) > 0:
-        hard_failures.append(f"gibberish_count={n_aux.get('gibberish_count')} > 0/15")
-    if int(n_e01.get("voiced_active", 0)) < int(c_e01.get("voiced_active", 7)):
-        hard_failures.append(f"voiced_active={n_e01.get('voiced_active')} < {c_e01.get('voiced_active')}")
-
-    reg_failures: List[str] = []
-    if float(n_e01.get("align_cer_mean", 1.0)) > float(c_e01.get("align_cer_mean", 0.35)) + 0.02:
-        reg_failures.append(
-            f"e01_e10 align_cer regressed: {n_e01.get('align_cer_mean'):.4f} > champ {c_e01.get('align_cer_mean'):.4f} + 0.02"
-        )
-    if float(n_aux.get("all10_align_cer", 1.0)) > float(c_aux.get("all10_align_cer", 0.30)) + 0.02:
-        reg_failures.append(
-            f"all10 align_cer regressed: {n_aux.get('all10_align_cer'):.4f} > champ {c_aux.get('all10_align_cer'):.4f} + 0.02"
-        )
-    if float(n_aux.get("tts5_align_cer", 1.0)) > float(c_aux.get("tts5_align_cer", 0.20)) + 0.02:
-        reg_failures.append(
-            f"tts5 align_cer regressed: {n_aux.get('tts5_align_cer'):.4f} > champ {c_aux.get('tts5_align_cer'):.4f} + 0.02"
-        )
-    if float(n_e01.get("silence_f1", 0.0)) < float(c_e01.get("silence_f1", 0.90)) - 0.01:
-        reg_failures.append(
-            f"silence_f1 regressed: {n_e01.get('silence_f1'):.4f} < champ {c_e01.get('silence_f1'):.4f} - 0.01"
-        )
-    if float(n_aux.get("e09_asr_cer", 1.0)) > 0.20:
-        reg_failures.append(f"e09_asr_cer={n_aux.get('e09_asr_cer'):.4f} > 0.20")
-    if int(n_e01.get("bc_overtalk", 0)) > int(c_e01.get("bc_overtalk", 0)):
-        reg_failures.append(f"bc_overtalk regressed: {n_e01.get('bc_overtalk')} > {c_e01.get('bc_overtalk')}")
-
-    champ_blind_comp = compute_blind_composite(c_e01, c_aux)
-    cand_blind_comp = compute_blind_composite(n_e01, n_aux)
-    champ_can_comp = float(champ_canary.get("composite_canary", 0.0))
-    cand_can_comp = float(cand_canary.get("composite_canary", 0.0))
-
-    delta_blind = round(cand_blind_comp - champ_blind_comp, 4)
-    delta_canary = round(cand_can_comp - champ_can_comp, 4)
-    delta_canary_sem = round(
-        float(cand_canary.get("semantic_score", 0.0)) - float(champ_canary.get("semantic_score", 0.0)), 4
-    )
-    champ_can_timing = float(champ_canary.get("timing_score", 0.0))
-    cand_can_timing = float(cand_canary.get("timing_score", 0.0))
-    delta_canary_timing = round(cand_can_timing - champ_can_timing, 4)
-    champ_early = int(champ_canary.get("early_onset_count", 0))
-    cand_early = int(cand_canary.get("early_onset_count", 0))
-
-    # Judge comparability & drift guard: never silently treat degraded/drifted semantic scores
-    # as either a clean baseline/gain or a silent semantic regression.
-    champ_dom_judge = champ_canary.get("dominant_judge_backend")
-    cand_dom_judge = cand_canary.get("dominant_judge_backend")
-    champ_sem_comp = champ_canary.get("semantic_score_comparable", True)
-    cand_sem_comp = cand_canary.get("semantic_score_comparable", True)
-    judge_drift_warnings: List[str] = []
-    if (
-        champ_dom_judge is not None
-        and cand_dom_judge is not None
-        and str(champ_dom_judge) != str(cand_dom_judge)
-    ):
-        judge_drift_warnings.append(
-            f"JUDGE_DRIFT_WARNING: dominant_judge_backend mismatch "
-            f"(champion={champ_dom_judge!r} != candidate={cand_dom_judge!r}); "
-            "semantic_score delta is non-comparable."
-        )
-    if champ_sem_comp is False:
-        judge_drift_warnings.append(
-            "JUDGE_DRIFT_WARNING: champion canary semantic_score_comparable=False "
-            "(fallback or low-tier judge); cannot use as clean semantic baseline."
-        )
-    if cand_sem_comp is False:
-        judge_drift_warnings.append(
-            "JUDGE_DRIFT_WARNING: candidate canary semantic_score_comparable=False "
-            "(fallback or low-tier judge); cannot silently score semantic gain or regression."
-        )
-    for w in champ_canary.get("judge_drift_warnings") or []:
-        if w not in judge_drift_warnings:
-            judge_drift_warnings.append(str(w))
-    for w in cand_canary.get("judge_drift_warnings") or []:
-        if w not in judge_drift_warnings:
-            judge_drift_warnings.append(str(w))
-
-    semantic_score_comparable = (
-        (champ_sem_comp is not False)
-        and (cand_sem_comp is not False)
-        and not (
-            champ_dom_judge is not None
-            and cand_dom_judge is not None
-            and str(champ_dom_judge) != str(cand_dom_judge)
-        )
-    )
-    if judge_drift_warnings:
-        for w in judge_drift_warnings:
-            print(f"[PromotionGate] {w}", flush=True)
-
-    # Objective (judge-independent) canary score: timing + speech clarity (excluding drifted semantic_score).
-    champ_obj_canary = round(
-        0.58 * champ_can_timing + 0.42 * max(0.0, 1.0 - float(champ_canary.get("align_cer_mean", 0.35))),
-        4,
-    )
-    cand_obj_canary = round(
-        0.58 * cand_can_timing + 0.42 * max(0.0, 1.0 - float(cand_canary.get("align_cer_mean", 0.35))),
-        4,
-    )
-    delta_canary_objective = round(cand_obj_canary - champ_obj_canary, 4)
-
-    # Strict improvement condition:
-    # - When semantic judge is comparable:
-    #   * Standard (`full` / `backbone-only`): unseen canary improves >= +0.010 without blind crash,
-    #     OR blind improves >= +0.010 without canary crash.
-    #   * Decoupled `gates-only` (backbone 100% frozen): also allow promotion when unseen canary
-    #     `timing_score` improves strictly by >= +0.015 with non-regressing `early_onset_count`,
-    #     non-regressing blind composite (>= -0.010), and bounded frozen-backbone canary jitter (>= -0.020).
-    # - When semantic judge is NOT comparable (backend drift or heuristic fallback > 10%):
-    #   * Refuse to accept semantic_score / composite_canary alone as a clean baseline gain, AND
-    #     refuse to let a drifted semantic drop masquerade as a silent regression on objective gains:
-    #     only objective blind/timing gains (with non-regressing objective canary) are evaluated,
-    #     while `semantic_score_comparable=False` and `JUDGE_DRIFT_WARNING` are surfaced loudly.
-    if semantic_score_comparable:
-        strict_improved = (
-            (delta_canary >= 0.010 and delta_blind >= -0.010)
-            or (delta_blind >= 0.010 and delta_canary >= -0.010)
-            or (
-                mode == "gates-only"
-                and delta_canary_timing >= 0.015
-                and cand_early <= champ_early
-                and delta_blind >= -0.010
-                and delta_canary >= -0.020
-            )
-        )
-    else:
-        strict_improved = (
-            (delta_blind >= 0.010 and delta_canary_objective >= -0.010)
-            or (
-                mode == "gates-only"
-                and delta_canary_timing >= 0.015
-                and cand_early <= champ_early
-                and delta_blind >= -0.010
-                and delta_canary_objective >= -0.010
-            )
-        )
-
-    hard_ok = len(hard_failures) == 0
-    reg_ok = len(reg_failures) == 0
-    promoted = hard_ok and reg_ok and strict_improved
-
-    reasons: List[str] = []
-    if judge_drift_warnings:
-        reasons.extend(judge_drift_warnings)
-    if promoted:
-        reasons.append(
-            f"PROMOTED ({mode}): All hard guardrails & zero-regression checks passed; "
-            f"canary_timing {champ_can_timing:.4f}->{cand_can_timing:.4f} ({delta_canary_timing:+.4f}, "
-            f"early_onset {champ_early}->{cand_early}), "
-            f"canary_composite {champ_can_comp:.4f}->{cand_can_comp:.4f} ({delta_canary:+.4f}), "
-            f"blind_composite {champ_blind_comp:.4f}->{cand_blind_comp:.4f} ({delta_blind:+.4f})."
-        )
-    else:
-        reasons.extend(hard_failures)
-        reasons.extend(reg_failures)
-        if hard_ok and reg_ok and not strict_improved:
-            if not semantic_score_comparable:
-                reasons.append(
-                    f"No objective Pareto gain under non-comparable judge ({mode}): "
-                    f"delta_blind={delta_blind:+.4f}, delta_canary_timing={delta_canary_timing:+.4f}, "
-                    f"delta_canary_objective={delta_canary_objective:+.4f} "
-                    "(non-comparable semantic_score excluded from auto-promotion)."
-                )
-            else:
-                reasons.append(
-                    f"No strict Pareto gain ({mode}): delta_canary={delta_canary:+.4f}, "
-                    f"delta_canary_timing={delta_canary_timing:+.4f}, delta_blind={delta_blind:+.4f} "
-                    f"(need >= +0.010 on canary/blind, or >= +0.015 canary timing in gates-only without regression)."
-                )
-
-    return {
-        "decision": "PROMOTED" if promoted else "ROLLED_BACK",
-        "mode": mode,
-        "hard_guardrails_passed": hard_ok,
-        "zero_regression_passed": reg_ok,
-        "strict_improvement_passed": strict_improved,
-        "semantic_score_comparable": semantic_score_comparable,
-        "judge_drift_warnings": judge_drift_warnings,
-        "dominant_judge_backend": {
-            "champion": champ_dom_judge,
-            "candidate": cand_dom_judge,
-        },
-        "reasons": reasons,
-        "paired_eval_seeds": {
-            "champ_canary": ch_can_seed,
-            "cand_canary": ca_can_seed,
-            "champ_canary_seeds": ch_can_seeds,
-            "cand_canary_seeds": ca_can_seeds,
-            "champ_e01": c_e01.get("eval_seed"),
-            "cand_e01": n_e01.get("eval_seed"),
-            "champ_aux_seeds": ch_aux_seeds,
-            "cand_aux_seeds": ca_aux_seeds,
-        },
-        "scores": {
-            "champ_blind_composite": champ_blind_comp,
-            "cand_blind_composite": cand_blind_comp,
-            "delta_blind_composite": delta_blind,
-            "champ_canary_composite": champ_can_comp,
-            "cand_canary_composite": cand_can_comp,
-            "delta_canary_composite": delta_canary,
-            "delta_canary_objective": delta_canary_objective,
-            "delta_canary_timing": delta_canary_timing,
-            "champ_canary_early_onset": champ_early,
-            "cand_canary_early_onset": cand_early,
-            "delta_canary_semantic": delta_canary_sem,
-        },
-    }

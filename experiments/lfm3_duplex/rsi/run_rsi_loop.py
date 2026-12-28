@@ -60,6 +60,7 @@ from rsi_ledger import (
     DEFAULT_RSI_ROOT,
     DEFAULT_TEXT_REPETITION_PENALTY,
     LOCKED_BLIND_EVAL_SEED,
+    P1aRunSpec,
     READONLY_V14C_CKPT,
     READONLY_V14C_GATES,
     READONLY_V14C_MERGED,
@@ -72,8 +73,9 @@ from rsi_ledger import (
     load_champion,
     now_iso,
     resolve_backbone_hparams,
-    resolve_champion_inference_defaults,
+    resolve_champion_run_spec,
     resolve_round_mode,
+    resolve_run_spec,
     save_champion,
     summarize_past_pitfalls,
 )
@@ -86,10 +88,11 @@ DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home
 def ensure_round0_baseline(
     rsi_root: Path,
     *,
+    run_spec: Optional[P1aRunSpec] = None,
     device: str = "mps",
-    precision: str = "f16",
-    audio_temperature: float = 0.4,
-    text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
+    precision: Optional[str] = None,
+    audio_temperature: Optional[float] = None,
+    text_repetition_penalty: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run and register Round 0 (V14c + P1aGatesV2 postproj) locked blind metrics if not yet initialized."""
     existing = load_champion(rsi_root)
@@ -97,6 +100,12 @@ def ensure_round0_baseline(
         print(f"[Round 0] Reusing registered champion: {existing['label']} (round {existing['round_id']})", flush=True)
         return existing
 
+    spec = resolve_run_spec(
+        run_spec,
+        precision=precision,
+        audio_temperature=audio_temperature,
+        text_rep_penalty=text_repetition_penalty,
+    )
     r0_dir = rsi_root / "rounds" / "round_00_baseline"
     r0_dir.mkdir(parents=True, exist_ok=True)
 
@@ -105,17 +114,14 @@ def ensure_round0_baseline(
         READONLY_V14C_MERGED,
         READONLY_V14C_GATES,
         r0_dir / "eval_e01_e10",
+        run_spec=spec,
         arm_name="Round0_V14c_P1aV2",
-        precision=precision,
-        audio_temperature=audio_temperature,
-        text_repetition_penalty=text_repetition_penalty,
         seed=LOCKED_BLIND_EVAL_SEED,
     )
     aux_rep = evaluate_locked_aux_blind_suite(
         READONLY_V14C_CKPT,
         r0_dir / "eval_aux",
-        audio_temperature=audio_temperature,
-        text_repetition_penalty=text_repetition_penalty,
+        run_spec=spec,
         seed=LOCKED_BLIND_EVAL_SEED,
         eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
         device=device,
@@ -254,10 +260,11 @@ def run_single_round(
     lr_scale_override: Optional[float] = None,
     sqa_kl_alpha_override: Optional[float] = None,
     rsi_sqa_kl_alpha_override: Optional[float] = None,
+    run_spec: Optional[P1aRunSpec] = None,
     device: str = "mps",
-    precision: str = "f16",
-    audio_temperature: float = 0.4,
-    text_repetition_penalty: float = DEFAULT_TEXT_REPETITION_PENALTY,
+    precision: Optional[str] = None,
+    audio_temperature: Optional[float] = None,
+    text_repetition_penalty: Optional[float] = None,
     seed: int = 20261225,
     preview_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -265,6 +272,22 @@ def run_single_round(
     t_round = time.perf_counter()
     champ = load_champion(rsi_root)
     assert champ is not None, "Round 0 champion must be initialized first."
+
+    champ_run_spec = (
+        resolve_run_spec(
+            run_spec,
+            precision=precision,
+            audio_temperature=audio_temperature,
+            text_rep_penalty=text_repetition_penalty,
+        )
+        if run_spec is not None
+        else resolve_champion_run_spec(
+            champ,
+            precision=precision,
+            audio_temperature=audio_temperature,
+            text_rep_penalty=text_repetition_penalty,
+        )
+    )
 
     pitfalls = summarize_past_pitfalls(rsi_root)
     hp = resolve_backbone_hparams(
@@ -293,19 +316,14 @@ def run_single_round(
         f"\n==================== RSI ROUND {round_id} START (mode={mode}, champ={champ['label']}, "
         f"free={free_gb_start:.1f} GiB, lr_scale={lr_scale:.2f}, kl={sqa_kl_alpha:.2f}/{rsi_sqa_kl_alpha:.2f}, "
         f"pb_steps={eff_phase_b_steps}, pb_tts={eff_phase_b_tts_ratio:.2f}, pb_eos={eff_phase_b_eos_weight:.2f}, "
-        f"long_ctx={eff_long_context_ratio:.2f}, text_rep={text_repetition_penalty:.2f}) ====================",
+        f"long_ctx={eff_long_context_ratio:.2f}, text_rep={champ_run_spec.text_rep_penalty:.2f}, "
+        f"speak_mode={champ_run_spec.speak_mode}) ====================",
         flush=True,
     )
 
     champ_model_dir = Path(champ["merged_model_dir"])
     champ_gates_path = Path(champ["gates_path"])
     champ_ckpt_dir = Path(champ["ckpt_dir"])
-    champ_inf = resolve_champion_inference_defaults(champ)
-    champ_speak_mode = str(champ_inf["speak_mode"])
-    champ_first_clause_max_chars = int(champ_inf["first_clause_max_chars"])
-    champ_clause_max_chars = int(champ_inf["clause_max_chars"])
-    champ_audio_rep_penalty = float(champ_inf["audio_rep_penalty"])
-    champ_audio_rep_window = int(champ_inf["audio_rep_window"])
 
     # Deterministic paired evaluation seeds shared identically by Champion & Candidate
     canary_eval_seed = int(seed + round_id * 1009)
@@ -334,14 +352,14 @@ def run_single_round(
             list(cached_m.get("eval_seeds") or []) == list(canary_eval_seeds)
             and cached_m.get("agg_mode") == "per_item_median"
             and cached_m.get("barge_in_scorer_version") == BARGE_IN_SCORER_VERSION
-            and abs(float(cached_m.get("text_repetition_penalty", 1.0)) - float(text_repetition_penalty)) < 1e-4
+            and abs(float(cached_m.get("text_repetition_penalty", 1.0)) - champ_run_spec.text_rep_penalty) < 1e-4
         ):
             print(f"[Round {round_id}] Reusing existing paired 3-seed Champion canary eval {champ_can_rep_path}", flush=True)
             champ_canary_rep = cached_can
     if champ_canary_rep is None:
         print(
             f"\n[Round {round_id}] Scoring current Champion on Rotating Unseen Canary "
-            f"({canary_episodes} eps, paired 3 seeds={list(canary_eval_seeds)}, text_rep={text_repetition_penalty:.2f})...",
+            f"({canary_episodes} eps, paired 3 seeds={list(canary_eval_seeds)}, text_rep={champ_run_spec.text_rep_penalty:.2f})...",
             flush=True,
         )
         champ_canary_rep = evaluate_rotating_canary_rust(
@@ -350,17 +368,10 @@ def run_single_round(
             canary_meta,
             round_dir / "eval_canary_champion",
             chat_client=chat_client,
+            run_spec=champ_run_spec,
             arm_name=f"R{round_id}_Champ_Canary",
-            precision=precision,
-            audio_temperature=audio_temperature,
-            audio_rep_penalty=champ_audio_rep_penalty,
-            audio_rep_window=champ_audio_rep_window,
-            text_repetition_penalty=text_repetition_penalty,
             seed=canary_eval_seed,
             eval_seeds=canary_eval_seeds,
-            speak_mode=champ_speak_mode,
-            first_clause_max_chars=champ_first_clause_max_chars,
-            clause_max_chars=champ_clause_max_chars,
         )
 
     # 2. Run live dynamic user simulation against Champion over native Rust/Metal `serve-p1a` WebSocket!
@@ -377,18 +388,11 @@ def run_single_round(
             sim_dir,
             chat_client=chat_client,
             tts_client=tts_client,
+            run_spec=champ_run_spec,
             total_episodes=sim_episodes,
             round_id=round_id,
             seed=seed + round_id * 313,
             extra_forbidden_norms=canary_forbidden_norms,
-            precision=precision,
-            audio_temperature=audio_temperature,
-            audio_rep_penalty=champ_audio_rep_penalty,
-            audio_rep_window=champ_audio_rep_window,
-            text_repetition_penalty=text_repetition_penalty,
-            speak_mode=champ_speak_mode,
-            first_clause_max_chars=champ_first_clause_max_chars,
-            clause_max_chars=champ_clause_max_chars,
         )
 
     # 3. 4-Axis Anti-Goodhart Judge & Failure Clustering
@@ -512,7 +516,7 @@ def run_single_round(
     print(
         f"\n[Round {round_id}] Running Native Rust/Metal Blind Promotion Gate "
         f"(locked_seeds={list(PAIRED_LOCKED_EVAL_SEEDS)}, paired_canary_seeds={list(canary_eval_seeds)}, "
-        f"text_rep={text_repetition_penalty:.2f})...",
+        f"text_rep={champ_run_spec.text_rep_penalty:.2f})...",
         flush=True,
     )
     # Pair Champion E01-E10 on the exact same compiled binary, text_rep & 3 deterministic seeds
@@ -521,7 +525,7 @@ def run_single_round(
     if (
         list(champ_e01_existing.get("eval_seeds") or []) != list(PAIRED_LOCKED_EVAL_SEEDS)
         or champ_e01_existing.get("asr_mode") != "stock_py"
-        or abs(float(champ_e01_existing.get("text_repetition_penalty", -1.0)) - float(text_repetition_penalty)) > 1e-4
+        or abs(float(champ_e01_existing.get("text_repetition_penalty", -1.0)) - champ_run_spec.text_rep_penalty) > 1e-4
     ):
         champ_e01_rep_p = round_dir / "eval_e01_e10_champion" / "e01_e10_eval_report.json"
         if champ_e01_rep_p.is_file():
@@ -529,24 +533,17 @@ def run_single_round(
         else:
             print(
                 f"[Round {round_id}] Scoring current Champion ({champ['label']}) on paired 3-seed Locked E01-E10 "
-                f"(text_rep={text_repetition_penalty:.2f})...",
+                f"(text_rep={champ_run_spec.text_rep_penalty:.2f})...",
                 flush=True,
             )
             champ_e01_rep = evaluate_locked_e01_e10_rust(
                 champ_model_dir,
                 champ_gates_path,
                 round_dir / "eval_e01_e10_champion",
+                run_spec=champ_run_spec,
                 arm_name=f"R{round_id}_Champ",
-                precision=precision,
-                audio_temperature=audio_temperature,
-                audio_rep_penalty=champ_audio_rep_penalty,
-                audio_rep_window=champ_audio_rep_window,
-                text_repetition_penalty=text_repetition_penalty,
                 seed=locked_eval_seed,
                 eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
-                speak_mode=champ_speak_mode,
-                first_clause_max_chars=champ_first_clause_max_chars,
-                clause_max_chars=champ_clause_max_chars,
             )
         champ_blind_for_gate["e01_e10"] = champ_e01_rep["metrics"]
         champ_blind_for_gate["blind_composite"] = compute_blind_composite(
@@ -558,7 +555,7 @@ def run_single_round(
     if (
         list(champ_aux_existing.get("eval_seeds") or []) != list(PAIRED_LOCKED_EVAL_SEEDS)
         or champ_aux_existing.get("agg_mode") != "per_item_median"
-        or abs(float(champ_aux_existing.get("text_repetition_penalty", 1.0)) - float(text_repetition_penalty)) > 1e-4
+        or abs(float(champ_aux_existing.get("text_repetition_penalty", 1.0)) - champ_run_spec.text_rep_penalty) > 1e-4
     ):
         champ_aux_rep_p = round_dir / "eval_aux_champion" / "aux_blind_report.json"
         if champ_aux_rep_p.is_file():
@@ -566,14 +563,13 @@ def run_single_round(
         else:
             print(
                 f"[Round {round_id}] Scoring current Champion ({champ['label']}) on paired 3-seed Locked Aux "
-                f"(text_rep={text_repetition_penalty:.2f})...",
+                f"(text_rep={champ_run_spec.text_rep_penalty:.2f})...",
                 flush=True,
             )
             champ_aux_rep = evaluate_locked_aux_blind_suite(
                 champ_ckpt_dir,
                 round_dir / "eval_aux_champion",
-                audio_temperature=audio_temperature,
-                text_repetition_penalty=text_repetition_penalty,
+                run_spec=champ_run_spec,
                 seed=locked_eval_seed,
                 eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
                 device=device,
@@ -587,24 +583,16 @@ def run_single_round(
         cand_merged_dir,
         cand_gates_path,
         round_dir / "eval_e01_e10_candidate",
+        run_spec=champ_run_spec,
         arm_name=f"R{round_id}_Cand",
-        precision=precision,
-        audio_temperature=audio_temperature,
-        audio_rep_penalty=champ_audio_rep_penalty,
-        audio_rep_window=champ_audio_rep_window,
-        text_repetition_penalty=text_repetition_penalty,
         seed=locked_eval_seed,
         eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
-        speak_mode=champ_speak_mode,
-        first_clause_max_chars=champ_first_clause_max_chars,
-        clause_max_chars=champ_clause_max_chars,
     )
     if backbone_changed:
         cand_aux_rep = evaluate_locked_aux_blind_suite(
             cand_ckpt_dir,
             round_dir / "eval_aux_candidate",
-            audio_temperature=audio_temperature,
-            text_repetition_penalty=text_repetition_penalty,
+            run_spec=champ_run_spec,
             seed=locked_eval_seed,
             eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
             device=device,
@@ -619,17 +607,10 @@ def run_single_round(
         canary_meta,
         round_dir / "eval_canary_candidate",
         chat_client=chat_client,
+        run_spec=champ_run_spec,
         arm_name=f"R{round_id}_Cand_Canary",
-        precision=precision,
-        audio_temperature=audio_temperature,
-        audio_rep_penalty=champ_audio_rep_penalty,
-        audio_rep_window=champ_audio_rep_window,
-        text_repetition_penalty=text_repetition_penalty,
         seed=canary_eval_seed,
         eval_seeds=canary_eval_seeds,
-        speak_mode=champ_speak_mode,
-        first_clause_max_chars=champ_first_clause_max_chars,
-        clause_max_chars=champ_clause_max_chars,
     )
 
     cand_blind_metrics = {
@@ -664,6 +645,7 @@ def run_single_round(
     mode_tag = {"gates-only": "GatesOnly", "backbone-only": "Backbone", "full": "Full"}.get(mode, mode)
     if decision == "PROMOTED":
         old_merged = Path(champ["merged_model_dir"])
+        inf_defaults = champ_run_spec.to_champion_inference_defaults()
         new_champ = {
             "schema_version": "lfm3-duplex-rsi-champion-v1",
             "round_id": round_id,
@@ -675,22 +657,8 @@ def run_single_round(
             "gates_path": str(cand_gates_path.resolve()),
             "ckpt_dir": str(cand_ckpt_dir.resolve()),
             "readonly_anchor": False,
-            "speak_mode": champ_speak_mode,
-            "first_clause_max_chars": champ_first_clause_max_chars,
-            "clause_max_chars": champ_clause_max_chars,
-            "audio_temperature": float(audio_temperature),
-            "audio_rep_penalty": champ_audio_rep_penalty,
-            "audio_rep_window": champ_audio_rep_window,
-            "text_rep_penalty": float(text_repetition_penalty),
-            "inference_defaults": {
-                "speak_mode": champ_speak_mode,
-                "first_clause_max_chars": champ_first_clause_max_chars,
-                "clause_max_chars": champ_clause_max_chars,
-                "audio_temperature": float(audio_temperature),
-                "audio_rep_penalty": champ_audio_rep_penalty,
-                "audio_rep_window": champ_audio_rep_window,
-                "text_rep_penalty": float(text_repetition_penalty),
-            },
+            **inf_defaults,
+            "inference_defaults": dict(inf_defaults),
             "locked_blind_metrics": cand_blind_metrics,
             "last_canary_metrics": cand_canary_rep["metrics"],
         }
@@ -716,7 +684,8 @@ def run_single_round(
             "rotating_canary": canary_eval_seed,
             "rotating_canary_seeds": list(canary_eval_seeds),
         },
-        "text_repetition_penalty": round(float(text_repetition_penalty), 4),
+        "text_repetition_penalty": round(float(champ_run_spec.text_rep_penalty), 4),
+        "run_spec": champ_run_spec.to_champion_inference_defaults(),
         "decision": decision,
         "decision_reasons": verdict["reasons"],
         "verdict_details": verdict,

@@ -42,11 +42,13 @@ from p1a_ws_client import (
 )
 from rsi_ledger import (
     ASSISTANT_VOICE,
+    P1aRunSpec,
     RELEASE_BINARY,
     RSI_USER_VOICES,
     VAL_USER_VOICES,
     assert_zero_leakage,
     normalize_text,
+    resolve_run_spec,
 )
 
 IN_SR = 16_000
@@ -970,20 +972,38 @@ def run_simulation_suite(
     *,
     chat_client: MagpieChatClient,
     tts_client: MagpieTtsClient,
+    run_spec: Optional[P1aRunSpec] = None,
     total_episodes: int = 24,
     round_id: int = 1,
     seed: int = 20261225,
     extra_forbidden_norms: Optional[Set[str]] = None,
-    precision: str = "f16",
-    audio_temperature: float = 0.4,
-    audio_rep_penalty: float = 1.2,
-    audio_rep_window: int = 64,
-    text_repetition_penalty: float = 1.1,
-    speak_mode: str = "interleaved",
-    first_clause_max_chars: int = 16,
-    clause_max_chars: int = 24,
+    backend: Optional[str] = None,
+    precision: Optional[str] = None,
+    audio_temperature: Optional[float] = None,
+    audio_rep_penalty: Optional[float] = None,
+    audio_rep_window: Optional[int] = None,
+    text_repetition_penalty: Optional[float] = None,
+    speak_mode: Optional[str] = None,
+    first_clause_max_chars: Optional[int] = None,
+    clause_max_chars: Optional[int] = None,
+    loop_depth: Optional[int] = None,
+    live_mic_conditioner: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run all 6 adversarial families live over native Rust/Metal `serve-p1a` WebSocket."""
+    spec = resolve_run_spec(
+        run_spec,
+        backend=backend,
+        precision=precision,
+        audio_temperature=audio_temperature,
+        audio_rep_penalty=audio_rep_penalty,
+        audio_rep_window=audio_rep_window,
+        text_rep_penalty=text_repetition_penalty,
+        speak_mode=speak_mode,
+        first_clause_max_chars=first_clause_max_chars,
+        clause_max_chars=clause_max_chars,
+        loop_depth=loop_depth,
+        live_mic_conditioner=live_mic_conditioner,
+    )
     out_dir = Path(out_dir)
     wav_dir = out_dir / "wavs"
     wav_dir.mkdir(parents=True, exist_ok=True)
@@ -1031,14 +1051,7 @@ def run_simulation_suite(
     with ServeP1aServer(
         model_dir,
         gates_path,
-        precision=precision,
-        audio_temperature=audio_temperature,
-        audio_rep_penalty=audio_rep_penalty,
-        audio_rep_window=audio_rep_window,
-        text_repetition_penalty=text_repetition_penalty,
-        speak_mode=speak_mode,
-        first_clause_max_chars=first_clause_max_chars,
-        clause_max_chars=clause_max_chars,
+        run_spec=spec,
         seed=seed,
     ) as srv:
         ws, ws_ready = srv.connect_ws(timeout=90.0)
@@ -1048,7 +1061,7 @@ def run_simulation_suite(
                 fam = sp["family"]
                 rng = np.random.default_rng(int(sp["seed"]))
                 if idx > 0:
-                    ws.reset(seed=int(sp["seed"]), audio_temperature=audio_temperature)
+                    ws.reset(seed=int(sp["seed"]), audio_temperature=spec.audio_temperature)
 
                 if fam == "dynamic_barge_in":
                     run_res = _run_dynamic_barge_in_episode(ws, sp, chat_client, tts_client, rng)

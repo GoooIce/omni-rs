@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 __all__ = [
+    "p1a_run_spec",
+    "pareto_decision",
     "rsi_ledger",
     "magpie_client",
     "user_simulator",
