@@ -325,7 +325,7 @@ pub struct P1aRunSpec {
     #[serde(default = "default_decision_model")]
     pub decision_model: String,
 
-    /// Tool routing mode (`two-stage` single trigger or `post-arbitrate` verification).
+    /// Tool routing mode (`unified-pre-speak`, `post-arbitrate`, or `two-stage`).
     #[cfg_attr(
         feature = "native",
         arg(long, value_enum, default_value_t = ToolRoutingMode::default())
@@ -721,7 +721,7 @@ mod tests {
 
         let off = Harness::try_parse_from(["harness", "--decision-model", "off"]).unwrap();
         assert!(!off.spec.tool_router_config().is_enabled());
-        assert_eq!(off.spec.tool_routing_mode, ToolRoutingMode::PostArbitrate);
+        assert_eq!(off.spec.tool_routing_mode, ToolRoutingMode::UnifiedPreSpeak);
         assert_eq!(parsed.spec.max_loop_passes, 3);
         parsed.spec.validate().unwrap();
         assert_eq!(

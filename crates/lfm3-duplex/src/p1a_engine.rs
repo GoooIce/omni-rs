@@ -3896,10 +3896,23 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         )?;
         let full_ids = eng.model.tokenizer.encode(&base_rendered)?;
 
-        // Restore from `prefix_checkpoint_no_tools` without disturbing `committed_history_checkpoint`
-        // (which stays aligned to `tools_enabled = true` for subsequent incremental turns).
-        let (rebuild_mode, base_prefill_tokens) = if let Some(ref prefix) =
-            eng.prefix_checkpoint_no_tools
+        // Fast incremental path in `UnifiedPreSpeak` (`tools_enabled = false`): restore from
+        // `committed_history_checkpoint` and prefill only the current user text turn; otherwise
+        // restore from `prefix_checkpoint_no_tools` without disturbing a `tools_enabled = true`
+        // `committed_history_checkpoint`.
+        let (rebuild_mode, base_prefill_tokens) = if let Some(ref ckpt) =
+            self.committed_history_checkpoint
+            && !ckpt.meta.tools_enabled
+            && ckpt.meta.prefix_revision == eng.prefix_revision
+            && full_ids.starts_with(&ckpt.meta.token_ids)
+        {
+            self.cache.restore_from(&ckpt.snapshot)?;
+            let delta = &full_ids[ckpt.meta.token_ids.len()..];
+            if !delta.is_empty() {
+                let _ = eng.prefill_token_ids_chunked(delta, &mut self.cache)?;
+            }
+            (KvRebuildMode::Incremental, delta.len())
+        } else if let Some(ref prefix) = eng.prefix_checkpoint_no_tools
             && full_ids.starts_with(&prefix.meta.token_ids)
         {
             self.cache.restore_from(&prefix.snapshot)?;
@@ -3943,6 +3956,12 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
 
     fn take_last_kv_compaction(&mut self) -> Option<KvCompactionStats> {
         self.last_kv_compaction.take()
+    }
+
+    fn stash_turn_audio_embeds_for_pre_speak_asr(&mut self) {
+        if !self.turn_audio_embeds.is_empty() {
+            self.stashed_turn_audio_embeds = Some(self.turn_audio_embeds.drain(..).collect());
+        }
     }
 
     fn transcribe_user_turn_pcm_16k(

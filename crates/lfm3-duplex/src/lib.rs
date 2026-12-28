@@ -50,7 +50,7 @@ pub use live_mic::{
 };
 pub use live_session::{
     ConversationContextSnapshot, IDLE_ASR_MIN_SILENT_CHUNKS, LiveP1aChunkOutput, LiveP1aSession,
-    LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState,
+    LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState, PreSpeakRouteTrigger,
 };
 pub use mcp_client::{
     DEFAULT_MCP_RPC_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpClientManager, McpConfig,
@@ -91,11 +91,13 @@ pub use runtime::{
 };
 pub use tool_router::{
     DEFAULT_DECISION_BASE_URL, DEFAULT_DECISION_CONFIDENCE_THRESHOLD, DEFAULT_DECISION_MODEL,
-    DEFAULT_DECISION_TIMEOUT_MS, REQUEST_TOOL_TRIGGER_NAME, StaticToolRouter, SystemOneToolRouter,
-    ToolCatalogEntry, ToolRouteDecision, ToolRouteFuture, ToolRouteRequest, ToolRouter,
-    ToolRouterConfig, ToolRoutingMode, build_system_one_request_body,
+    DEFAULT_DECISION_TIMEOUT_MS, ESCALATE_FOREGROUND_CHOICE, FRONT_DIRECT_CHOICE,
+    REQUEST_TOOL_TRIGGER_NAME, StaticToolRouter, SystemOneToolRouter, ToolCatalogEntry,
+    ToolRouteDecision, ToolRouteFuture, ToolRouteRequest, ToolRouter, ToolRouterConfig,
+    ToolRoutingMode, UnifiedRouteTarget, build_system_one_request_body,
     compact_post_arbitrate_tool_defs, format_lfm3_tool_call_xml, format_recent_history_snippets,
-    parse_system_one_choice_response, request_tool_chat_template_def, tool_spec_requires_arguments,
+    is_empty_or_punctuation_only, l2_norm_f32, parse_system_one_choice_response,
+    request_tool_chat_template_def, tool_spec_requires_arguments,
 };
 pub use tool_runtime::{
     AsyncToolExecutor, CANCELLED_BARGE_IN_TOOL_RESPONSE, CANCELLED_REJECTED_TOOL_RESPONSE,

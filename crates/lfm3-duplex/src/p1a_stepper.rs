@@ -313,6 +313,10 @@ pub trait P1aFrontModel {
         None
     }
 
+    /// Stashes accumulated listening-phase streaming audio embeddings for immediate zero-reencode
+    /// pre-speak ASR without opening a 2B speaking turn (`ToolRoutingMode::UnifiedPreSpeak`).
+    fn stash_turn_audio_embeds_for_pre_speak_asr(&mut self) {}
+
     /// Runs isolated post-turn ASR on captured 16 kHz user PCM (used by live deferred ASR).
     fn transcribe_user_turn_pcm_16k(
         &mut self,
@@ -612,6 +616,10 @@ pub trait P1aStepHooks {
         }
     }
 
+    /// Invoked when `SPEAK_ONSET` is intercepted in `UnifiedPreSpeak` mode before the 2B
+    /// `Front model` starts speaking, stashing turn PCM for immediate pre-speak ASR.
+    fn on_pre_speak_intercept(&mut self) {}
+
     /// Invoked when a speaking turn completes via `UTTERANCE_EOS` or `UTTERANCE_MAXLEN_STOP`.
     fn on_turn_finished(&mut self, _turn_done: bool, _hit_max_frames: bool) -> TurnEndKvAction {
         TurnEndKvAction::CloseSpeakingTurn
@@ -771,6 +779,9 @@ pub struct P1aStepOutput {
     pub latency_ms: f64,
     pub tool_call_xml: Option<String>,
     pub cancelled_external_speak: Option<ExternalSpeakCancellation>,
+    /// Populated with onset `h_t` hidden state vector when `pre_speak_intercept` intercepts
+    /// `SPEAK_ONSET` (`PRE_SPEAK_ROUTE_ONSET`) before opening a 2B speaking turn.
+    pub pre_speak_onset_h_t: Option<Vec<f32>>,
 }
 
 /// Unified 160 ms `P1aContinuous` core state machine parameterized over a `P1aFrontModel`
@@ -804,6 +815,7 @@ where
     pure_silent_listen_chunks: usize,
     speaking_elapsed_chunks: usize,
     continuous_idle_ms: u64,
+    pre_speak_intercept: bool,
 }
 
 impl<M, G> P1aCoreStepper<M, G, OfflineP1aHooks>
@@ -875,6 +887,7 @@ where
             pure_silent_listen_chunks: 0,
             speaking_elapsed_chunks: 0,
             continuous_idle_ms: 0,
+            pre_speak_intercept: false,
         };
         stepper.reset(seed, audio_temperature)?;
         Ok(stepper)
@@ -923,6 +936,14 @@ where
         if temp.is_finite() {
             self.audio_temperature = temp.clamp(0.0, 2.0);
         }
+    }
+
+    pub fn set_pre_speak_intercept(&mut self, enabled: bool) {
+        self.pre_speak_intercept = enabled;
+    }
+
+    pub fn pre_speak_intercept(&self) -> bool {
+        self.pre_speak_intercept
     }
 
     pub fn front(&self) -> &M {
@@ -1085,6 +1106,7 @@ where
             latency_ms,
             tool_call_xml: None,
             cancelled_external_speak: None,
+            pre_speak_onset_h_t: None,
         }))
     }
 
@@ -1216,6 +1238,7 @@ where
             latency_ms: 0.0,
             tool_call_xml: None,
             cancelled_external_speak: None,
+            pre_speak_onset_h_t: None,
         }))
     }
 
@@ -1368,6 +1391,7 @@ where
             latency_ms,
             tool_call_xml: tool_call_xml_out,
             cancelled_external_speak: None,
+            pre_speak_onset_h_t: None,
         })
     }
 
@@ -1623,6 +1647,7 @@ where
             latency_ms,
             tool_call_xml: tool_call_xml_out,
             cancelled_external_speak: None,
+            pre_speak_onset_h_t: None,
         })
     }
 
@@ -1723,6 +1748,7 @@ where
             latency_ms,
             tool_call_xml: tool_call_xml_out,
             cancelled_external_speak: None,
+            pre_speak_onset_h_t: None,
         })
     }
 
@@ -1771,6 +1797,7 @@ where
         let mut gate_latency_ms: Option<f64> = None;
         let mut tool_call_xml_out: Option<String> = None;
         let mut cancelled_external_speak: Option<ExternalSpeakCancellation> = None;
+        let mut pre_speak_onset_h_t: Option<Vec<f32>> = None;
 
         if self.mode == P1aCoreMode::Listening {
             if !is_speech && self.bc_pending_chunks_left == 0 {
@@ -1945,47 +1972,72 @@ where
 
                     match action {
                         P1aListenAction::SpeakOnset { post_bc_upgrade } => {
-                            self.continuous_idle_ms = 0;
-                            self.bc_pending_chunks_left = 0;
-                            self.bc_pending_frames.clear();
-                            self.bc_pending_pcm.clear();
-                            self.idle_pre_roll.clear();
-                            self.mode = P1aCoreMode::Speaking;
-                            self.speaking_elapsed_chunks = 0;
-                            self.barge_sm.reset();
-                            self.barge_state.fill(0.0);
-                            self.pending_user_audio.clear();
-                            self.pending_user_ac.clear();
-                            self.hooks.on_speak_onset();
+                            if self.pre_speak_intercept {
+                                self.continuous_idle_ms = 0;
+                                self.bc_pending_chunks_left = 0;
+                                self.bc_pending_frames.clear();
+                                self.bc_pending_pcm.clear();
+                                self.idle_pre_roll.clear();
+                                self.listen_state.fill(0.0);
+                                self.listen_sm.reset_turn();
+                                self.ac_state.reset_turn(false);
+                                self.pending_user_audio.clear();
+                                self.pending_user_ac.clear();
+                                self.front.stash_turn_audio_embeds_for_pre_speak_asr();
+                                self.hooks.on_pre_speak_intercept();
+                                pre_speak_onset_h_t = Some(h_vec);
+                                events.push(json!({
+                                    "chunk": chunk_index,
+                                    "ms": chunk_index * u64::from(CHUNK_MS),
+                                    "event": "PRE_SPEAK_ROUTE_ONSET",
+                                    "speak_mode": self.speak_mode.as_str(),
+                                    "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
+                                    "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
+                                    "post_bc_upgrade": post_bc_upgrade,
+                                }));
+                            } else {
+                                self.continuous_idle_ms = 0;
+                                self.bc_pending_chunks_left = 0;
+                                self.bc_pending_frames.clear();
+                                self.bc_pending_pcm.clear();
+                                self.idle_pre_roll.clear();
+                                self.mode = P1aCoreMode::Speaking;
+                                self.speaking_elapsed_chunks = 0;
+                                self.barge_sm.reset();
+                                self.barge_state.fill(0.0);
+                                self.pending_user_audio.clear();
+                                self.pending_user_ac.clear();
+                                self.hooks.on_speak_onset();
 
-                            let t_onset0 = Instant::now();
-                            self.front
-                                .open_speaking_turn(self.speak_mode, self.clause_audio_cfg)?;
-                            events.push(json!({
-                                "chunk": chunk_index,
-                                "ms": chunk_index * u64::from(CHUNK_MS),
-                                "event": "SPEAK_ONSET",
-                                "speak_mode": self.speak_mode.as_str(),
-                                "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
-                                "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
-                                "post_bc_upgrade": post_bc_upgrade,
-                            }));
+                                let t_onset0 = Instant::now();
+                                self.front
+                                    .open_speaking_turn(self.speak_mode, self.clause_audio_cfg)?;
+                                events.push(json!({
+                                    "chunk": chunk_index,
+                                    "ms": chunk_index * u64::from(CHUNK_MS),
+                                    "event": "SPEAK_ONSET",
+                                    "speak_mode": self.speak_mode.as_str(),
+                                    "p_spk": (f64::from(p_spk) * 10000.0).round() / 10000.0,
+                                    "p_bc": (f64::from(p_bc) * 10000.0).round() / 10000.0,
+                                    "post_bc_upgrade": post_bc_upgrade,
+                                }));
 
-                            self.advance_speaking_and_maybe_finish(
-                                chunk_index,
-                                Some(t_onset0),
-                                &mut events,
-                                &mut is_silent,
-                                &mut decision_kind,
-                                &mut spoken_text,
-                                &mut audio_frames,
-                                &mut audio_pcm_24k,
-                                &mut audio_frame_count,
-                                &mut ttfa_out,
-                                &mut kv_compacted,
-                                &mut kv_compaction,
-                                &mut tool_call_xml_out,
-                            )?;
+                                self.advance_speaking_and_maybe_finish(
+                                    chunk_index,
+                                    Some(t_onset0),
+                                    &mut events,
+                                    &mut is_silent,
+                                    &mut decision_kind,
+                                    &mut spoken_text,
+                                    &mut audio_frames,
+                                    &mut audio_pcm_24k,
+                                    &mut audio_frame_count,
+                                    &mut ttfa_out,
+                                    &mut kv_compacted,
+                                    &mut kv_compaction,
+                                    &mut tool_call_xml_out,
+                                )?;
+                            }
                         }
                         P1aListenAction::Backchannel => {
                             self.continuous_idle_ms = 0;
@@ -2276,6 +2328,7 @@ where
             latency_ms,
             tool_call_xml: tool_call_xml_out,
             cancelled_external_speak,
+            pre_speak_onset_h_t,
         })
     }
 }
@@ -2470,6 +2523,7 @@ pub struct InMemoryP1aFrontModel {
     pub direct_text_speaking_turns: Vec<(CompactedHistoryPayload, String)>,
     pub last_kv_compaction: Option<KvCompactionStats>,
     pub asr_calls: Vec<(usize, usize)>,
+    pub pre_speak_stash_count: usize,
     pub kv_ops: Vec<String>,
 }
 
@@ -2526,6 +2580,7 @@ impl InMemoryP1aFrontModel {
             direct_text_speaking_turns: Vec::new(),
             last_kv_compaction: None,
             asr_calls: Vec::new(),
+            pre_speak_stash_count: 0,
             kv_ops: Vec::new(),
         }
     }
@@ -2862,6 +2917,10 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
 
     fn take_last_kv_compaction(&mut self) -> Option<KvCompactionStats> {
         self.last_kv_compaction.take()
+    }
+
+    fn stash_turn_audio_embeds_for_pre_speak_asr(&mut self) {
+        self.pre_speak_stash_count += 1;
     }
 
     fn transcribe_user_turn_pcm_16k(

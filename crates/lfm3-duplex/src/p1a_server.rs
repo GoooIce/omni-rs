@@ -53,6 +53,7 @@ use crate::{
         PendingAnnouncementQueue, SessionSummaryCoordinator,
     },
     error::{DuplexError, Result},
+    eval_io::round3,
     http_codec::{
         base64_encode, read_http_head_async, write_http_response_async, write_json_response_async,
     },
@@ -72,9 +73,10 @@ use crate::{
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     tool_router::{
         REQUEST_TOOL_TRIGGER_NAME, SystemOneToolRouter, ToolCatalogEntry, ToolRouteRequest,
-        ToolRouter, ToolRouterConfig, ToolRoutingMode, compact_post_arbitrate_tool_defs,
-        format_lfm3_tool_call_xml, format_recent_history_snippets, request_tool_chat_template_def,
-        tool_spec_requires_arguments,
+        ToolRouter, ToolRouterConfig, ToolRoutingMode, UnifiedRouteTarget,
+        compact_post_arbitrate_tool_defs, format_lfm3_tool_call_xml,
+        format_recent_history_snippets, is_empty_or_punctuation_only, l2_norm_f32,
+        request_tool_chat_template_def, tool_spec_requires_arguments,
     },
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
@@ -108,6 +110,7 @@ pub struct P1aServerConfig {
     pub mcp_config: Option<PathBuf>,
     pub backend_delegation: BackendDelegationConfig,
     pub log_file: Option<PathBuf>,
+    pub dump_route_features: Option<PathBuf>,
 }
 
 /// Pluggable async tool runtime configuration injected into `serve_p1a_async_with_tools`.
@@ -122,6 +125,7 @@ pub struct P1aToolRuntimeHandle {
     pub summary_coordinator: Arc<SessionSummaryCoordinator>,
     pub mcp_server_count: usize,
     pub announcement_idle_ms: u64,
+    pub dump_route_features: Option<PathBuf>,
 }
 
 impl Default for P1aToolRuntimeHandle {
@@ -136,6 +140,7 @@ impl Default for P1aToolRuntimeHandle {
             summary_coordinator: Arc::new(SessionSummaryCoordinator::disabled()),
             mcp_server_count: 0,
             announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+            dump_route_features: None,
         }
     }
 }
@@ -218,6 +223,19 @@ impl EventLogger {
             "event": event,
             "data": data,
         });
+        if let Ok(line) = serde_json::to_string(&record) {
+            let _ = writeln!(writer, "{line}");
+            let _ = writer.flush();
+        }
+    }
+
+    fn log_raw(&self, record: Value) {
+        let Ok(mut guard) = self.writer.lock() else {
+            return;
+        };
+        let Some(writer) = guard.as_mut() else {
+            return;
+        };
         if let Ok(line) = serde_json::to_string(&record) {
             let _ = writeln!(writer, "{line}");
             let _ = writer.flush();
@@ -1611,12 +1629,15 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     kv_compacted: false,
                     kv_compaction: None,
                     tool_trigger: None,
+                    pre_speak_trigger: None,
                     cancelled_external_speak: None,
                 })
             };
             if let Ok(ref out) = outcome {
                 if let Some(ref trig) = out.tool_trigger {
                     g.turn_epoch = g.turn_epoch.max(trig.turn_epoch);
+                } else if let Some(ref pre) = out.pre_speak_trigger {
+                    g.turn_epoch = g.turn_epoch.max(pre.turn_epoch);
                 } else if out.flush_playback
                     || out.state == P1aLiveState::BargeIn
                     || matches!(out.event.as_deref(), Some("YIELD_BARGE_IN" | "SPEAK_ONSET"))
@@ -1768,6 +1789,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 kv_compacted: true,
                 kv_compaction: None,
                 tool_trigger: None,
+                pre_speak_trigger: None,
                 cancelled_external_speak: None,
             }))
         })();
@@ -1843,6 +1865,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     kv_compacted: true,
                     kv_compaction: None,
                     tool_trigger: None,
+                    pre_speak_trigger: None,
                     cancelled_external_speak: None,
                 })
             };
@@ -1999,6 +2022,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 kv_compacted: false,
                 kv_compaction: None,
                 tool_trigger: None,
+                pre_speak_trigger: None,
                 cancelled_external_speak: None,
             };
             g.runtime_stats.record_chunk_outcome(
@@ -2180,6 +2204,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     kv_compacted: true,
                     kv_compaction: None,
                     tool_trigger: None,
+                    pre_speak_trigger: None,
                     cancelled_external_speak: None,
                 })
             };
@@ -2287,6 +2312,7 @@ struct P1aServerState {
     epoch_tx: watch::Sender<u64>,
     active_connections: Arc<AtomicUsize>,
     event_logger: Arc<EventLogger>,
+    route_feature_dumper: Arc<EventLogger>,
     session: Arc<dyn P1aSessionPort>,
     tool_runtime: P1aToolRuntimeHandle,
 }
@@ -4062,6 +4088,235 @@ async fn handle_ws_session_async(
                         let mut post_turn_asr_text: Option<String> = None;
                         let mut routing_filler_sent = false;
                         let tool_grace_start = out.tool_trigger.as_ref().map(|_| Instant::now());
+                        if let Some(pre) = out.pre_speak_trigger {
+                            pending_idle_asr_since = None;
+                            let asr_tr = state.session.run_post_turn_asr().await.ok().flatten();
+                            let (user_text, asr_ms) = match asr_tr.as_ref() {
+                                Some(tr) => (tr.text.clone(), tr.asr_ms),
+                                None => (String::new(), 0.0),
+                            };
+                            let h_t_dim = pre.onset_h_t.len();
+                            let h_t_l2_norm = round3(l2_norm_f32(&pre.onset_h_t));
+
+                            if is_empty_or_punctuation_only(&user_text) {
+                                eprintln!(
+                                    "[serve-p1a ws#{my_epoch}] UNIFIED_ROUTE turn=#{} ch=#{} asr_ms={:.1} empty_asr={:?} -> resume_listening (h_dim={} l2={:.3})",
+                                    pre.turn_id,
+                                    pre.chunk_index,
+                                    asr_ms,
+                                    user_text,
+                                    h_t_dim,
+                                    h_t_l2_norm,
+                                );
+                                state.event_logger.log(
+                                    my_epoch,
+                                    "unified_route_trace",
+                                    json!({
+                                        "turn_id": pre.turn_id,
+                                        "turn_epoch": pre.turn_epoch,
+                                        "chunk_index": pre.chunk_index,
+                                        "user_text": user_text,
+                                        "asr_ms": asr_ms,
+                                        "raw_choice": "empty_asr_resume_listening",
+                                        "resolved_route": "resume_listening",
+                                        "confidence": 1.0,
+                                        "probabilities": {},
+                                        "router_latency_ms": 0.0,
+                                        "h_t_dim": h_t_dim,
+                                        "h_t_l2_norm": h_t_l2_norm,
+                                    }),
+                                );
+                                state.route_feature_dumper.log_raw(json!({
+                                    "ts": format_utc_iso8601(SystemTime::now()),
+                                    "ws_epoch": my_epoch,
+                                    "turn_id": pre.turn_id,
+                                    "turn_epoch": pre.turn_epoch,
+                                    "chunk_index": pre.chunk_index,
+                                    "user_text": user_text,
+                                    "asr_ms": asr_ms,
+                                    "raw_choice": "empty_asr_resume_listening",
+                                    "resolved_route": "resume_listening",
+                                    "confidence": 1.0,
+                                    "probabilities": {},
+                                    "router_latency_ms": 0.0,
+                                    "h_t_dim": h_t_dim,
+                                    "h_t_l2_norm": h_t_l2_norm,
+                                    "h_t": pre.onset_h_t,
+                                }));
+                            } else {
+                                if let Some(ref tr) = asr_tr
+                                    && let Err(e) = emit_user_transcript_and_log(
+                                        &state,
+                                        my_epoch,
+                                        &mut writer,
+                                        tr,
+                                    )
+                                    .await
+                                {
+                                    disconnect_reason = format!("write_pre_speak_asr_error: {e}");
+                                    break;
+                                }
+
+                                let history_entries = state
+                                    .session
+                                    .recent_text_history(2)
+                                    .await
+                                    .unwrap_or_default();
+                                let catalog: Vec<ToolCatalogEntry> = if state.meta.tools_enabled {
+                                    state
+                                        .tool_runtime
+                                        .registry
+                                        .specs_for_front_model()
+                                        .iter()
+                                        .map(ToolCatalogEntry::from_spec)
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let bg_cfg = state.tool_runtime.background_hub.config();
+                                let allow_background_delegation = state.meta.tools_enabled
+                                    && !bg_cfg.base_url.trim().is_empty()
+                                    && !bg_cfg.model.trim().is_empty()
+                                    && !bg_cfg.model.trim().eq_ignore_ascii_case("off");
+                                let route_req = ToolRouteRequest {
+                                    user_text: user_text.clone(),
+                                    recent_history: format_recent_history_snippets(
+                                        &history_entries,
+                                    ),
+                                    candidate_tool: None,
+                                    catalog,
+                                    unified_mode: true,
+                                    allow_escalation: false,
+                                    allow_background_delegation,
+                                };
+                                let decision = if state.tool_runtime.tool_router.is_enabled() {
+                                    state.tool_runtime.tool_router.route(route_req).await
+                                } else {
+                                    crate::tool_router::ToolRouteDecision {
+                                        selected_tool: None,
+                                        escalate_foreground: false,
+                                        raw_choice: "disabled".into(),
+                                        confidence: 0.0,
+                                        probabilities: BTreeMap::new(),
+                                        latency_ms: 0.0,
+                                        fallback_reason: Some("router_disabled".into()),
+                                    }
+                                };
+                                let target = decision.unified_target();
+                                let resolved_route = match &target {
+                                    UnifiedRouteTarget::FrontDirect => "front_direct".to_string(),
+                                    UnifiedRouteTarget::EscalateForeground => {
+                                        "escalate_foreground".to_string()
+                                    }
+                                    UnifiedRouteTarget::Tool(name) => format!("tool:{name}"),
+                                };
+                                eprintln!(
+                                    "[serve-p1a ws#{my_epoch}] UNIFIED_ROUTE turn=#{} ch=#{} asr_ms={:.1} choice={} -> {} conf={:.3} router_ms={:.1} fallback={:?} h_dim={} l2={:.3} user={:?}",
+                                    pre.turn_id,
+                                    pre.chunk_index,
+                                    asr_ms,
+                                    decision.raw_choice,
+                                    resolved_route,
+                                    decision.confidence,
+                                    decision.latency_ms,
+                                    decision.fallback_reason,
+                                    h_t_dim,
+                                    h_t_l2_norm,
+                                    user_text,
+                                );
+                                state.event_logger.log(
+                                    my_epoch,
+                                    "unified_route_trace",
+                                    json!({
+                                        "turn_id": pre.turn_id,
+                                        "turn_epoch": pre.turn_epoch,
+                                        "chunk_index": pre.chunk_index,
+                                        "user_text": user_text,
+                                        "asr_ms": asr_ms,
+                                        "raw_choice": decision.raw_choice,
+                                        "resolved_route": resolved_route,
+                                        "selected_tool": decision.selected_tool,
+                                        "escalate_foreground": decision.escalate_foreground,
+                                        "confidence": decision.confidence,
+                                        "probabilities": decision.probabilities,
+                                        "router_latency_ms": decision.latency_ms,
+                                        "fallback_reason": decision.fallback_reason,
+                                        "h_t_dim": h_t_dim,
+                                        "h_t_l2_norm": h_t_l2_norm,
+                                    }),
+                                );
+                                state.route_feature_dumper.log_raw(json!({
+                                    "ts": format_utc_iso8601(SystemTime::now()),
+                                    "ws_epoch": my_epoch,
+                                    "turn_id": pre.turn_id,
+                                    "turn_epoch": pre.turn_epoch,
+                                    "chunk_index": pre.chunk_index,
+                                    "user_text": user_text,
+                                    "asr_ms": asr_ms,
+                                    "raw_choice": decision.raw_choice,
+                                    "resolved_route": resolved_route,
+                                    "selected_tool": decision.selected_tool,
+                                    "escalate_foreground": decision.escalate_foreground,
+                                    "confidence": decision.confidence,
+                                    "probabilities": decision.probabilities,
+                                    "router_latency_ms": decision.latency_ms,
+                                    "fallback_reason": decision.fallback_reason,
+                                    "h_t_dim": h_t_dim,
+                                    "h_t_l2_norm": h_t_l2_norm,
+                                    "h_t": pre.onset_h_t,
+                                }));
+
+                                match target {
+                                    UnifiedRouteTarget::Tool(selected_name)
+                                        if state.meta.tools_enabled
+                                            && state
+                                                .tool_runtime
+                                                .registry
+                                                .get(&selected_name)
+                                                .is_some() =>
+                                    {
+                                        let call = build_routed_tool_call(
+                                            &state,
+                                            &selected_name,
+                                            &user_text,
+                                        )
+                                        .await;
+                                        let trigger = ForegroundToolTrigger {
+                                            call_id: format!(
+                                                "tc-{}-{}",
+                                                pre.turn_epoch, pre.turn_id
+                                            ),
+                                            turn_epoch: pre.turn_epoch,
+                                            turn_id: pre.turn_id,
+                                            user_text,
+                                            call,
+                                        };
+                                        tool_coordinator
+                                            .handle_tool_trigger(trigger, push_tx.clone())
+                                            .await;
+                                    }
+                                    UnifiedRouteTarget::FrontDirect
+                                    | UnifiedRouteTarget::EscalateForeground
+                                    | UnifiedRouteTarget::Tool(_) => {
+                                        if let Err(e) = emit_direct_speak_and_log(
+                                            &state,
+                                            my_epoch,
+                                            &mut writer,
+                                            pre.turn_epoch,
+                                            user_text,
+                                            "unified_pre_speak_front_direct",
+                                        )
+                                        .await
+                                        {
+                                            disconnect_reason =
+                                                format!("write_unified_direct_error: {e}");
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if out.needs_post_turn_asr && out.tool_trigger.is_some() {
                             pending_idle_asr_since = None;
                             let grace_ms = state.tool_runtime.filler_grace_ms;
@@ -4157,6 +4412,7 @@ async fn handle_ws_session_async(
                                         ),
                                         candidate_tool: Some(trigger.call.name.clone()),
                                         catalog,
+                                        ..ToolRouteRequest::default()
                                     };
                                     let remaining_grace_ms = tool_grace_start
                                         .map(|t0| {
@@ -4219,62 +4475,18 @@ async fn handle_ws_session_async(
                                     );
                                     if let Some(selected_name) = decision.selected_tool {
                                         if selected_name != trigger.call.name
-                                            && let Some(tool_exec) =
-                                                state.tool_runtime.registry.get(&selected_name)
+                                            && state
+                                                .tool_runtime
+                                                .registry
+                                                .get(&selected_name)
+                                                .is_some()
                                         {
-                                            let spec = tool_exec.spec().clone();
-                                            let new_call = if selected_name
-                                                == DELEGATE_BACKGROUND_TOOL_NAME
-                                            {
-                                                let mut args = BTreeMap::new();
-                                                args.insert(
-                                                    "goal".to_string(),
-                                                    trigger.user_text.clone(),
-                                                );
-                                                ParsedToolCall {
-                                                    raw_xml: format_lfm3_tool_call_xml(
-                                                        &selected_name,
-                                                        &args,
-                                                    ),
-                                                    name: selected_name,
-                                                    arguments: args,
-                                                }
-                                            } else if !tool_spec_requires_arguments(&spec)
-                                                || selected_name == CANCEL_BACKGROUND_TASK_TOOL_NAME
-                                            {
-                                                let args = BTreeMap::new();
-                                                ParsedToolCall {
-                                                    raw_xml: format_lfm3_tool_call_xml(
-                                                        &selected_name,
-                                                        &args,
-                                                    ),
-                                                    name: selected_name,
-                                                    arguments: args,
-                                                }
-                                            } else {
-                                                match state
-                                                    .session
-                                                    .extract_single_tool_call(
-                                                        spec,
-                                                        trigger.user_text.clone(),
-                                                    )
-                                                    .await
-                                                {
-                                                    Ok(Some(extracted)) => extracted,
-                                                    _ => {
-                                                        let args = BTreeMap::new();
-                                                        ParsedToolCall {
-                                                            raw_xml: format_lfm3_tool_call_xml(
-                                                                &selected_name,
-                                                                &args,
-                                                            ),
-                                                            name: selected_name,
-                                                            arguments: args,
-                                                        }
-                                                    }
-                                                }
-                                            };
-                                            trigger.call = new_call;
+                                            trigger.call = build_routed_tool_call(
+                                                &state,
+                                                &selected_name,
+                                                &trigger.user_text,
+                                            )
+                                            .await;
                                         }
                                     } else if decision.is_fail_open()
                                         && routing_mode == ToolRoutingMode::PostArbitrate
@@ -4320,55 +4532,19 @@ async fn handle_ws_session_async(
                                             "user_text": trigger.user_text,
                                         }),
                                     );
-                                    if let Ok(Some(direct_out)) = state
-                                        .session
-                                        .speak_direct_for_suppressed_tool(
-                                            trigger.turn_epoch,
-                                            trigger.user_text,
-                                        )
-                                        .await
+                                    if let Err(e) = emit_direct_speak_and_log(
+                                        &state,
+                                        my_epoch,
+                                        &mut writer,
+                                        trigger.turn_epoch,
+                                        trigger.user_text,
+                                        "suppressed_tool_direct_speak",
+                                    )
+                                    .await
                                     {
-                                        if direct_out.kv_compacted {
-                                            let mut payload = json!({
-                                                "chunk_index": direct_out.chunk_index,
-                                                "turn_id": direct_out.turn_id,
-                                                "trigger": "suppressed_tool_direct_speak",
-                                            });
-                                            if let Some(stats) = direct_out.kv_compaction {
-                                                payload["rebuild_mode"] =
-                                                    json!(stats.rebuild_mode.as_str());
-                                                payload["prefill_tokens"] =
-                                                    json!(stats.prefill_tokens);
-                                                payload["rebuild_ms"] = json!(stats.rebuild_ms);
-                                            }
-                                            state.event_logger.log(
-                                                my_epoch,
-                                                "kv_compacted",
-                                                payload,
-                                            );
-                                        }
-                                        let tel = P1aServerMessage::from_chunk_output(&direct_out);
-                                        if let Err(e) =
-                                            write_ws_server_msg_async(&mut writer, &tel).await
-                                        {
-                                            disconnect_reason =
-                                                format!("write_direct_telemetry_error: {e}");
-                                            break;
-                                        }
-                                        if let Some(ref pcm_24k) = direct_out.audio_pcm_24k
-                                            && !pcm_24k.is_empty()
-                                        {
-                                            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-                                            if let Err(e) = write_ws_with_timeout(
-                                                write_ws_binary_async(&mut writer, &raw),
-                                            )
-                                            .await
-                                            {
-                                                disconnect_reason =
-                                                    format!("write_direct_audio_error: {e}");
-                                                break;
-                                            }
-                                        }
+                                        disconnect_reason =
+                                            format!("write_direct_telemetry_error: {e}");
+                                        break;
                                     }
                                 } else {
                                     tool_coordinator
@@ -4431,6 +4607,99 @@ async fn handle_ws_session_async(
         "disconnected",
         json!({"reason": disconnect_reason}),
     );
+}
+
+async fn build_routed_tool_call(
+    state: &Arc<P1aServerState>,
+    selected_name: &str,
+    user_text: &str,
+) -> ParsedToolCall {
+    let spec_opt = state
+        .tool_runtime
+        .registry
+        .get(selected_name)
+        .map(|exec| exec.spec().clone());
+    if selected_name == DELEGATE_BACKGROUND_TOOL_NAME {
+        let mut args = BTreeMap::new();
+        args.insert("goal".to_string(), user_text.to_string());
+        ParsedToolCall {
+            raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
+            name: selected_name.to_string(),
+            arguments: args,
+        }
+    } else if selected_name == CANCEL_BACKGROUND_TASK_TOOL_NAME
+        || spec_opt
+            .as_ref()
+            .is_none_or(|spec| !tool_spec_requires_arguments(spec))
+    {
+        let args = BTreeMap::new();
+        ParsedToolCall {
+            raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
+            name: selected_name.to_string(),
+            arguments: args,
+        }
+    } else if let Some(spec) = spec_opt {
+        match state
+            .session
+            .extract_single_tool_call(spec, user_text.to_string())
+            .await
+        {
+            Ok(Some(extracted)) => extracted,
+            _ => {
+                let args = BTreeMap::new();
+                ParsedToolCall {
+                    raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
+                    name: selected_name.to_string(),
+                    arguments: args,
+                }
+            }
+        }
+    } else {
+        let args = BTreeMap::new();
+        ParsedToolCall {
+            raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
+            name: selected_name.to_string(),
+            arguments: args,
+        }
+    }
+}
+
+async fn emit_direct_speak_and_log<W: AsyncWrite + Unpin>(
+    state: &Arc<P1aServerState>,
+    my_epoch: u64,
+    writer: &mut W,
+    turn_epoch: u64,
+    user_text: String,
+    trigger_label: &str,
+) -> std::io::Result<()> {
+    if let Ok(Some(direct_out)) = state
+        .session
+        .speak_direct_for_suppressed_tool(turn_epoch, user_text)
+        .await
+    {
+        if direct_out.kv_compacted {
+            let mut payload = json!({
+                "chunk_index": direct_out.chunk_index,
+                "turn_id": direct_out.turn_id,
+                "trigger": trigger_label,
+            });
+            if let Some(stats) = direct_out.kv_compaction {
+                payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
+                payload["prefill_tokens"] = json!(stats.prefill_tokens);
+                payload["rebuild_ms"] = json!(stats.rebuild_ms);
+            }
+            state.event_logger.log(my_epoch, "kv_compacted", payload);
+        }
+        let tel = P1aServerMessage::from_chunk_output(&direct_out);
+        write_ws_server_msg_async(writer, &tel).await?;
+        if let Some(ref pcm_24k) = direct_out.audio_pcm_24k
+            && !pcm_24k.is_empty()
+        {
+            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
+            write_ws_with_timeout(write_ws_binary_async(writer, &raw)).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn emit_user_transcript_and_log<W: AsyncWrite + Unpin>(
@@ -4702,6 +4971,8 @@ pub async fn serve_p1a_async_with_tools(
 ) -> Result<()> {
     session.attach_pending_announcements(tool_runtime.background_hub.announcements().clone());
     let event_logger = Arc::new(EventLogger::open(log_file)?);
+    let route_feature_dumper =
+        Arc::new(EventLogger::open(tool_runtime.dump_route_features.clone())?);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let (epoch_tx, _epoch_rx) = watch::channel(0u64);
     let state = Arc::new(P1aServerState {
@@ -4710,6 +4981,7 @@ pub async fn serve_p1a_async_with_tools(
         epoch_tx,
         active_connections: Arc::clone(&active_conns),
         event_logger,
+        route_feature_dumper,
         session,
         tool_runtime,
     });
@@ -4860,8 +5132,12 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
 
     let tool_router_cfg = config.run_spec.tool_router_config();
     let tool_router_enabled = config.tools_enabled && tool_router_cfg.is_enabled();
+    let unified_pre_speak_active =
+        tool_router_enabled && tool_router_cfg.routing_mode == ToolRoutingMode::UnifiedPreSpeak;
     let worker_tools_enabled = config.tools_enabled;
-    let worker_tool_defs = if !config.tools_enabled {
+    // In `UnifiedPreSpeak` mode, 2B main KV completely removes `<tools>` (clean 36-tok no-tool
+    // system prompt) so 2B never hallucinates `<tool_call>` XML; routing happens before speaking.
+    let worker_tool_defs = if !config.tools_enabled || unified_pre_speak_active {
         Vec::new()
     } else if tool_router_enabled && tool_router_cfg.routing_mode == ToolRoutingMode::TwoStage {
         vec![request_tool_chat_template_def()]
@@ -4912,10 +5188,12 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 return;
             }
             eprintln!(
-                "[lfm3-duplex serve-p1a] Loaded in {:.2}s (speak_mode={}, tools_enabled={}, tool_count={}, barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, audio_rep={:.2}/{}, text_rep={:.2})",
+                "[lfm3-duplex serve-p1a] Loaded in {:.2}s (speak_mode={}, tools_enabled={}, kv_tools_mounted={}, unified_pre_speak={}, tool_count={}, barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, audio_rep={:.2}/{}, text_rep={:.2})",
                 load_t0.elapsed().as_secs_f64(),
                 engine.speak_mode().as_str(),
+                worker_tools_enabled,
                 engine.tools_enabled(),
+                unified_pre_speak_active,
                 engine.tool_count(),
                 engine.gate_config().enc_hidden_dim,
                 engine.gate_config().tau_speak,
@@ -4932,7 +5210,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 return;
             }
             let effective_spec = engine.effective_run_spec(&worker_run_spec);
-            let filler_clips = if engine.tools_enabled() {
+            let filler_clips = if worker_tools_enabled {
                 match engine.prewarm_tool_filler_clips(effective_spec.seed) {
                     Ok(clips) => {
                         eprintln!(
@@ -4976,7 +5254,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 tau_bc: engine.gate_config().tau_bc,
                 tau_barge: engine.gate_config().tau_barge,
                 run_spec: effective_spec.clone(),
-                tools_enabled: engine.tools_enabled(),
+                tools_enabled: worker_tools_enabled,
                 tool_count: engine.tool_count(),
                 filler_clips,
                 thinking_filler_clips,
@@ -4989,6 +5267,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             ) {
                 Ok(mut s) => {
                     s.set_live_mic_conditioner_config(worker_mic_cfg);
+                    s.set_pre_speak_intercept(unified_pre_speak_active);
                     s.attach_pending_announcements(worker_announcements);
                     s
                 }
@@ -5241,6 +5520,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         summary_coordinator,
         mcp_server_count,
         announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+        dump_route_features: config.dump_route_features,
     };
     let session: Arc<dyn P1aSessionPort> =
         Arc::new(WorkerP1aSessionPort::new(cmd_tx, runtime_stats));
@@ -5513,6 +5793,7 @@ mod tests {
             epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(2)),
             event_logger: logger,
+            route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             session,
             tool_runtime: P1aToolRuntimeHandle::default(),
         };
@@ -5569,6 +5850,7 @@ mod tests {
             epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(1)),
             event_logger: Arc::new(EventLogger::open(None).unwrap()),
+            route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             session: Arc::new(InMemoryP1aSessionPort::new(0.45)),
             tool_runtime: P1aToolRuntimeHandle::default(),
         };
@@ -5691,6 +5973,7 @@ mod tests {
             mcp_config: None,
             backend_delegation: BackendDelegationConfig::default(),
             log_file: None,
+            dump_route_features: None,
         };
         let err = serve_p1a(cfg).unwrap_err();
         assert!(
@@ -5888,6 +6171,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
         port.push_asr_outcome(Ok(Some(LiveUserTranscript {
@@ -6549,6 +6833,7 @@ mod tests {
                             kv_compacted: false,
                             kv_compaction: None,
                             tool_trigger: None,
+                            pre_speak_trigger: None,
                             cancelled_external_speak: None,
                         }));
                     }
@@ -6748,6 +7033,7 @@ mod tests {
                 user_text: user_text.to_string(),
                 call,
             }),
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }
     }
@@ -7018,6 +7304,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
 
@@ -7400,6 +7687,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
         // Chunk 2: hard barge-in bumping turn_epoch while bg-1 is STILL running (must NOT cancel bg-1!).
@@ -7434,6 +7722,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
         // Chunk 3: user goes silent (Listening, is_speech=false), then STOPS sending PCM (mic paused!).
@@ -7468,6 +7757,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
 
@@ -8203,6 +8493,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
         // Chunk 1: Fast back-to-back Turn 2 EOS overwrites Turn 1 -> emits skipped turn 1 immediately.
@@ -8237,6 +8528,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
         // Chunk 2: 2nd silent listening chunk -> ready_for_idle_asr = true!
@@ -8271,6 +8563,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }));
         port.push_asr_outcome(Ok(Some(LiveUserTranscript {
@@ -8446,6 +8739,7 @@ mod tests {
             if req.user_text.contains("几点") {
                 ToolRouteDecision {
                     selected_tool: Some("get_current_time".into()),
+                    escalate_foreground: false,
                     raw_choice: "get_current_time".into(),
                     confidence: 0.996,
                     probabilities: BTreeMap::new(),
@@ -8455,6 +8749,7 @@ mod tests {
             } else {
                 ToolRouteDecision {
                     selected_tool: None,
+                    escalate_foreground: false,
                     raw_choice: "none".into(),
                     confidence: 0.995,
                     probabilities: BTreeMap::new(),
@@ -8564,6 +8859,7 @@ mod tests {
                 );
                 ToolRouteDecision {
                     selected_tool: Some("get_current_time".into()),
+                    escalate_foreground: false,
                     raw_choice: "get_current_time".into(),
                     confidence: 0.997,
                     probabilities: BTreeMap::new(),
@@ -8691,5 +8987,272 @@ mod tests {
             .expect("filler chunk 0");
         assert_eq!(first.len(), 320);
         assert_eq!(port.played_fillers(), vec![(epoch, 320)]);
+    }
+
+    #[tokio::test]
+    async fn unified_pre_speak_routes_front_direct_tools_empty_asr_fail_open_and_dumps_features() {
+        use crate::live_session::PreSpeakRouteTrigger;
+        use crate::tool_router::{FRONT_DIRECT_CHOICE, StaticToolRouter, ToolRouteDecision};
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lfm3_duplex_unified_route_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp_dir.join("events.jsonl");
+        let feat_path = tmp_dir.join("route_features.jsonl");
+
+        let make_pre_speak_chunk =
+            |chunk_index: u64, turn_id: u64, turn_epoch: u64| LiveP1aChunkOutput {
+                chunk_index,
+                turn_id,
+                state: P1aLiveState::Listening,
+                event: Some("PRE_SPEAK_ROUTE_ONSET".into()),
+                flush_playback: false,
+                text_delta: String::new(),
+                audio_pcm_24k: None,
+                p_spk: 0.92,
+                p_bc: 0.04,
+                p_barge: 0.0,
+                rms_db: -24.0,
+                snr_db: 12.0,
+                is_speech: false,
+                latency_ms: 4.0,
+                gate_ms: 0.2,
+                ttfa_mixed_ms: None,
+                ttfa_first_audio_ms: None,
+                audio_temperature: 0.4,
+                clause_index: 0,
+                turn_audio_ms: 0,
+                echo_corr: 0.0,
+                echo_resid_rms_db: -24.0,
+                echo_suppressed: false,
+                needs_post_turn_asr: true,
+                has_pending_idle_asr: false,
+                ready_for_idle_asr: false,
+                skipped_user_transcripts: Vec::new(),
+                kv_compacted: false,
+                kv_compaction: None,
+                tool_trigger: None,
+                pre_speak_trigger: Some(PreSpeakRouteTrigger {
+                    turn_epoch,
+                    turn_id,
+                    chunk_index,
+                    p_spk: 0.92,
+                    p_bc: 0.04,
+                    onset_h_t: vec![3.0, 4.0],
+                }),
+                cancelled_external_speak: None,
+            };
+        let make_asr = |turn_id: u64, text: &str| LiveUserTranscript {
+            turn_id,
+            text: text.into(),
+            asr_ms: 95.0,
+            interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 25.0,
+            decode_ms: 70.0,
+            decode_steps: text.chars().count(),
+            audio_ms: 1120,
+            kv_compacted: false,
+            kv_compaction: None,
+        };
+
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        // Turn 1: front_direct ("你好")
+        port.push_chunk_outcome(Ok(make_pre_speak_chunk(0, 1, 1)));
+        port.push_asr_outcome(Ok(Some(make_asr(1, "你好"))));
+        // Turn 2: get_current_time ("现在几点了")
+        port.push_chunk_outcome(Ok(make_pre_speak_chunk(1, 2, 2)));
+        port.push_asr_outcome(Ok(Some(make_asr(2, "现在几点了"))));
+        // Turn 3: empty/punctuation noise ("。。。") -> skip router, resume listening
+        port.push_chunk_outcome(Ok(make_pre_speak_chunk(2, 3, 3)));
+        port.push_asr_outcome(Ok(Some(make_asr(3, "。。。"))));
+        // Turn 4: router timeout / fail-open -> fallback to front_direct
+        port.push_chunk_outcome(Ok(make_pre_speak_chunk(3, 4, 4)));
+        port.push_asr_outcome(Ok(Some(make_asr(4, "我叫什么名字"))));
+
+        let router_calls = Arc::new(AtomicUsize::new(0));
+        let router_calls_clone = Arc::clone(&router_calls);
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            move |req| {
+                router_calls_clone.fetch_add(1, Ordering::AcqRel);
+                assert!(
+                    req.unified_mode,
+                    "UnifiedPreSpeak must set unified_mode=true"
+                );
+                if req.user_text.contains("几点") {
+                    ToolRouteDecision {
+                        selected_tool: Some("get_current_time".into()),
+                        escalate_foreground: false,
+                        raw_choice: "get_current_time".into(),
+                        confidence: 0.99,
+                        probabilities: BTreeMap::from([("get_current_time".into(), 0.99)]),
+                        latency_ms: 14.0,
+                        fallback_reason: None,
+                    }
+                } else if req.user_text.contains("名字") {
+                    ToolRouteDecision {
+                        selected_tool: None,
+                        escalate_foreground: false,
+                        raw_choice: "fail_open".into(),
+                        confidence: 0.0,
+                        probabilities: BTreeMap::new(),
+                        latency_ms: 1500.0,
+                        fallback_reason: Some("systemone_http_error: timeout".into()),
+                    }
+                } else {
+                    ToolRouteDecision {
+                        selected_tool: None,
+                        escalate_foreground: false,
+                        raw_choice: FRONT_DIRECT_CHOICE.into(),
+                        confidence: 0.98,
+                        probabilities: BTreeMap::from([(FRONT_DIRECT_CHOICE.into(), 0.98)]),
+                        latency_ms: 12.0,
+                        fallback_reason: None,
+                    }
+                }
+            },
+        ));
+
+        let runtime = P1aToolRuntimeHandle {
+            tool_router: router,
+            dump_route_features: Some(feat_path.clone()),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_p1a_async_with_tools(
+            listener,
+            test_metadata(),
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            runtime,
+            Some(log_path.clone()),
+            Some(shutdown_rx),
+        ));
+
+        let mut ws = AsyncTestWsClient::connect(addr, "UUUUUUUUUUUUUUUUUUUUUU==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+
+        // Turn 1: front_direct -> telemetry(PRE_SPEAK_ROUTE_ONSET), user_transcript, direct telemetry + audio
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        match ws.recv_server_msg().await {
+            P1aServerMessage::UserTranscript { text, .. } => assert_eq!(text, "你好"),
+            other => panic!("expected UserTranscript for turn 1, got {other:?}"),
+        }
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry { text_delta, .. } => {
+                assert!(text_delta.contains("直接回答：你好"));
+            }
+            other => panic!("expected direct speak telemetry for turn 1, got {other:?}"),
+        }
+        let _ = ws.recv_raw().await; // binary audio
+
+        // Turn 2: get_current_time -> tool executes & speaks result
+        ws.send_binary(&pcm).await;
+        let mut saw_time_tool = false;
+        for _ in 0..8 {
+            match ws.recv_server_msg().await {
+                P1aServerMessage::ToolCallEvent {
+                    tool_name, status, ..
+                } if tool_name == "get_current_time" && status == AsyncTaskStatus::Completed => {
+                    saw_time_tool = true;
+                }
+                P1aServerMessage::Telemetry { text_delta, .. }
+                    if text_delta.contains("结果是：") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_time_tool,
+            "UnifiedPreSpeak must dispatch get_current_time"
+        );
+        let _ = ws.recv_raw().await; // binary audio
+
+        // Turn 3: punctuation-only ASR ("。。。") -> only PRE_SPEAK_ROUTE_ONSET telemetry, 0 router calls
+        ws.send_binary(&pcm).await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry { event, .. } => {
+                assert_eq!(event.as_deref(), Some("PRE_SPEAK_ROUTE_ONSET"));
+            }
+            other => panic!("expected PRE_SPEAK_ROUTE_ONSET telemetry, got {other:?}"),
+        }
+
+        // Turn 4: router fail-open -> direct speak fallback
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        match ws.recv_server_msg().await {
+            P1aServerMessage::UserTranscript { text, .. } => assert_eq!(text, "我叫什么名字"),
+            other => panic!("expected UserTranscript for turn 4, got {other:?}"),
+        }
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry { text_delta, .. } => {
+                assert!(text_delta.contains("直接回答：我叫什么名字"));
+            }
+            other => panic!("expected fail-open direct speak for turn 4, got {other:?}"),
+        }
+        let _ = ws.recv_raw().await; // binary audio
+
+        // Router was called exactly 3 times (turn 3 empty/punctuation skipped router!).
+        assert_eq!(router_calls.load(Ordering::Acquire), 3);
+        assert_eq!(port.suppressed_tool_direct_speaks().len(), 2);
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+
+        // Verify lightweight `unified_route_trace` in default JSONL (no full h_t array)
+        // AND full `h_t` vector in `--dump-route-features` JSONL.
+        let events_txt = std::fs::read_to_string(&log_path).unwrap();
+        let traces: Vec<Value> = events_txt
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["event"] == "unified_route_trace")
+            .collect();
+        assert_eq!(traces.len(), 4);
+        assert_eq!(traces[0]["data"]["h_t_dim"], 2);
+        assert_eq!(traces[0]["data"]["h_t_l2_norm"], 5.0);
+        assert!(
+            traces[0]["data"].get("h_t").is_none(),
+            "default unified_route_trace must stay lightweight without full h_t array"
+        );
+        assert_eq!(
+            traces[2]["data"]["raw_choice"],
+            "empty_asr_resume_listening"
+        );
+
+        let feat_txt = std::fs::read_to_string(&feat_path).unwrap();
+        let feats: Vec<Value> = feat_txt
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        assert_eq!(feats.len(), 4);
+        assert_eq!(feats[0]["h_t"], json!([3.0, 4.0]));
+        assert_eq!(feats[0]["resolved_route"], "front_direct");
+        assert_eq!(feats[1]["resolved_route"], "tool:get_current_time");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

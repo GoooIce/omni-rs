@@ -45,35 +45,76 @@ pub const DEFAULT_DECISION_CONFIDENCE_THRESHOLD: f64 = 0.55;
 /// Single compact generic trigger function name mounted in `ToolRoutingMode::TwoStage`.
 pub const REQUEST_TOOL_TRIGGER_NAME: &str = "request_tool";
 
+/// Unified pre-speak choice selecting local 2B `Front model` direct answer.
+pub const FRONT_DIRECT_CHOICE: &str = "front_direct";
+
+/// Unified pre-speak choice selecting foreground streaming `Model escalation`.
+pub const ESCALATE_FOREGROUND_CHOICE: &str = "escalate_foreground";
+
 const MAX_CRITERION_CHARS: usize = 84;
 const MAX_USER_UTTERANCE_CHARS: usize = 160;
 const MAX_HISTORY_SNIPPETS: usize = 2;
 const MAX_HISTORY_SNIPPET_CHARS: usize = 48;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Returns `true` when `text` contains no Unicode alphanumeric characters (empty, whitespace,
+/// or punctuation-only false-trigger noise).
+pub fn is_empty_or_punctuation_only(text: &str) -> bool {
+    !text.chars().any(char::is_alphanumeric)
+}
+
+/// Computes the Euclidean L2 norm of a float vector (used for lightweight `unified_route_trace`
+/// telemetry of onset hidden state `h_t` without dumping full 2048-dim arrays into default logs).
+pub fn l2_norm_f32(vec: &[f32]) -> f64 {
+    vec.iter()
+        .map(|&v| {
+            let x = f64::from(v);
+            x * x
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
 /// Tool routing strategy bridging the 2B `Front model` and the probabilistic `Tool router`.
 ///
-/// Defaults to `PostArbitrate` per the Q7=A `8766` real-weight recall gate: `v19_merged_model`
-/// (2B) scored 3/6 tool recall on the abstract `request_tool` trigger (`two-stage`) vs. 5/5
-/// single-turn tool recall + 4/4 zero-misfire chat under `post-arbitrate` with System One
-/// full-catalog semantic arbitration.
+/// Defaults to `UnifiedPreSpeak` (ADR-0023): intercepts `SPEAK_ONSET` before the 2B model speaks,
+/// removes `<tools>` from the 2B main KV prefix (clean 36-token system prompt), runs fast
+/// zero-reencode ASR, and issues one System One `choice` across `front_direct`,
+/// `escalate_foreground`, concrete tools, and `delegate_background`. `PostArbitrate` and
+/// `TwoStage` remain available for explicit opt-in to local-2B-first latency.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "native", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolRoutingMode {
+    /// Intercept `SPEAK_ONSET` before 2B speaks; zero `<tools>` in 2B KV; 1-shot 4-way System One routing.
+    #[default]
+    UnifiedPreSpeak,
     /// Mount a single generic trigger (`request_tool`) in 2B KV; System One selects the tool.
     TwoStage,
     /// Retain compact core tool declarations in 2B KV; System One arbitrates & corrects every `<tool_call>`.
-    #[default]
     PostArbitrate,
 }
 
 impl ToolRoutingMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::UnifiedPreSpeak => "unified-pre-speak",
             Self::TwoStage => "two-stage",
             Self::PostArbitrate => "post-arbitrate",
         }
     }
+}
+
+/// High-level dispatch target resolved from a unified pre-speak [`ToolRouteDecision`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnifiedRouteTarget {
+    FrontDirect,
+    EscalateForeground,
+    Tool(String),
 }
 
 /// Configuration for the Magpie System One `Tool router`.
@@ -148,24 +189,49 @@ impl ToolCatalogEntry {
 }
 
 /// Input context supplied to [`ToolRouter::route`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRouteRequest {
     pub user_text: String,
     pub recent_history: Vec<String>,
     pub candidate_tool: Option<String>,
     pub catalog: Vec<ToolCatalogEntry>,
+    /// When `true`, builds the 4-way `UnifiedPreSpeak` choice schema (`front_direct`,
+    /// optional `escalate_foreground`, tools, optional `delegate_background`).
+    pub unified_mode: bool,
+    /// Exposes `escalate_foreground` as a valid choice when foreground `Model escalation` is enabled.
+    pub allow_escalation: bool,
+    /// Exposes `delegate_background` as a valid choice when `--backend-model` is available.
+    pub allow_background_delegation: bool,
+}
+
+impl Default for ToolRouteRequest {
+    fn default() -> Self {
+        Self {
+            user_text: String::new(),
+            recent_history: Vec::new(),
+            candidate_tool: None,
+            catalog: Vec::new(),
+            unified_mode: false,
+            allow_escalation: false,
+            allow_background_delegation: true,
+        }
+    }
 }
 
 /// Calibrated decision returned by [`ToolRouter::route`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolRouteDecision {
-    /// Selected concrete tool name (`None` means direct answer / `"none"`).
+    /// Selected concrete tool name (`None` means direct answer / `"none"` / `"front_direct"`
+    /// or foreground `Model escalation` when `escalate_foreground == true`).
     pub selected_tool: Option<String>,
+    /// True when System One selected `escalate_foreground` above confidence threshold.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub escalate_foreground: bool,
     /// Raw choice string returned by System One (or `"fail_open"` / `"disabled"`).
     pub raw_choice: String,
     /// Calibrated confidence reported by System One (`0.0..=1.0`).
     pub confidence: f64,
-    /// Full probability distribution across candidate tools + `"none"`.
+    /// Full probability distribution across candidate choices.
     pub probabilities: BTreeMap<String, f64>,
     /// End-to-end decision request latency (ms).
     pub latency_ms: f64,
@@ -178,10 +244,23 @@ impl ToolRouteDecision {
     pub fn is_fail_open(&self) -> bool {
         self.fallback_reason.is_some()
             && self.raw_choice != "none"
+            && self.raw_choice != FRONT_DIRECT_CHOICE
             && !self
                 .fallback_reason
                 .as_deref()
                 .is_some_and(|r| r.starts_with("below_confidence_threshold"))
+    }
+
+    /// Resolves this decision to the canonical 3-branch unified dispatch target (`FrontDirect`,
+    /// `EscalateForeground`, or `Tool(name)`). Strictly fails open to `FrontDirect`.
+    pub fn unified_target(&self) -> UnifiedRouteTarget {
+        if self.escalate_foreground {
+            UnifiedRouteTarget::EscalateForeground
+        } else if let Some(ref tool) = self.selected_tool {
+            UnifiedRouteTarget::Tool(tool.clone())
+        } else {
+            UnifiedRouteTarget::FrontDirect
+        }
     }
 }
 
@@ -325,14 +404,19 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
-fn concise_criterion_for_tool(entry: &ToolCatalogEntry) -> String {
+fn concise_criterion_for_tool(entry: &ToolCatalogEntry, unified_mode: bool) -> String {
     match entry.name.as_str() {
         GetCurrentTimeTool::NAME => {
             "Query current time, date, weekday, holidays, or days until a festival.".to_string()
         }
         DELEGATE_BACKGROUND_TOOL_NAME => {
-            "Run deep research, detailed comparison, or complex async task in background."
-                .to_string()
+            if unified_mode {
+                "User explicitly asks to run in background, or heavy multi-step research/long comparison."
+                    .to_string()
+            } else {
+                "Run deep research, detailed comparison, or complex async task in background."
+                    .to_string()
+            }
         }
         CANCEL_BACKGROUND_TASK_TOOL_NAME => "Cancel a running background task.".to_string(),
         _ => truncate_chars(&entry.description, MAX_CRITERION_CHARS),
@@ -340,7 +424,7 @@ fn concise_criterion_for_tool(entry: &ToolCatalogEntry) -> String {
 }
 
 /// Builds a compact `POST /v1/systemone` request JSON guaranteed to fit well inside the
-/// 512-token physical batch ceiling of `nemotron-3.5-decision-8b` (typically ~230–360 tokens).
+/// 512-token physical batch ceiling of `nemotron-3.5-decision-8b` (typically ~230–380 tokens).
 pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Value {
     let mut state = Map::new();
     state.insert(
@@ -360,13 +444,72 @@ pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Val
     }
 
     let mut criteria = Map::new();
+    if req.unified_mode {
+        criteria.insert(
+            FRONT_DIRECT_CHOICE.to_string(),
+            Value::String(
+                "Greetings, small talk, simple memory recall (my name), mic check, or short acknowledgements (ok/continue)."
+                    .to_string(),
+            ),
+        );
+        if req.allow_escalation {
+            criteria.insert(
+                ESCALATE_FOREGROUND_CHOICE.to_string(),
+                Value::String(
+                    "Knowledge QA, tech/code/math reasoning, multi-constraint explanations, jokes/stories, emotional comfort, or unbacked live info (e.g. weather)."
+                        .to_string(),
+                ),
+            );
+        }
+        for entry in &req.catalog {
+            if entry.name == REQUEST_TOOL_TRIGGER_NAME
+                || entry.name == "none"
+                || entry.name == FRONT_DIRECT_CHOICE
+                || entry.name == ESCALATE_FOREGROUND_CHOICE
+            {
+                continue;
+            }
+            if entry.name == DELEGATE_BACKGROUND_TOOL_NAME && !req.allow_background_delegation {
+                continue;
+            }
+            criteria.insert(
+                entry.name.clone(),
+                Value::String(concise_criterion_for_tool(entry, true)),
+            );
+        }
+
+        let instructions = if req.allow_escalation {
+            "Pick one route: front_direct for simple greeting/recall/ack, escalate_foreground for QA/reasoning/jokes/comfort/unbacked live info, a matching tool, or delegate_background for heavy async research."
+        } else {
+            "Pick one route: front_direct for normal chat/QA/jokes/math, a matching tool, or delegate_background for heavy async research."
+        };
+        return json!({
+            "model": model,
+            "state": Value::Object(state),
+            "questions": {
+                "tool_choice": {
+                    "type": "choice",
+                    "instructions": instructions,
+                    "criteria": Value::Object(criteria),
+                }
+            }
+        });
+    }
+
     for entry in &req.catalog {
-        if entry.name == REQUEST_TOOL_TRIGGER_NAME || entry.name == "none" {
+        if entry.name == REQUEST_TOOL_TRIGGER_NAME
+            || entry.name == "none"
+            || entry.name == FRONT_DIRECT_CHOICE
+            || entry.name == ESCALATE_FOREGROUND_CHOICE
+        {
+            continue;
+        }
+        if entry.name == DELEGATE_BACKGROUND_TOOL_NAME && !req.allow_background_delegation {
             continue;
         }
         criteria.insert(
             entry.name.clone(),
-            Value::String(concise_criterion_for_tool(entry)),
+            Value::String(concise_criterion_for_tool(entry, false)),
         );
     }
     criteria.insert(
@@ -431,10 +574,16 @@ pub fn parse_system_one_choice_response(
         .or_else(|| probabilities.get(choice).copied())
         .unwrap_or(0.0);
 
-    if choice.eq_ignore_ascii_case("none") {
+    if choice.eq_ignore_ascii_case("none") || choice.eq_ignore_ascii_case(FRONT_DIRECT_CHOICE) {
+        let canonical = if choice.eq_ignore_ascii_case(FRONT_DIRECT_CHOICE) {
+            FRONT_DIRECT_CHOICE
+        } else {
+            "none"
+        };
         return Ok(ToolRouteDecision {
             selected_tool: None,
-            raw_choice: "none".to_string(),
+            escalate_foreground: false,
+            raw_choice: canonical.to_string(),
             confidence,
             probabilities,
             latency_ms,
@@ -445,6 +594,7 @@ pub fn parse_system_one_choice_response(
     if !allowed_tools.contains(choice) {
         return Ok(ToolRouteDecision {
             selected_tool: None,
+            escalate_foreground: false,
             raw_choice: choice.to_string(),
             confidence,
             probabilities,
@@ -457,6 +607,7 @@ pub fn parse_system_one_choice_response(
     if confidence < confidence_threshold || choice_prob < confidence_threshold {
         return Ok(ToolRouteDecision {
             selected_tool: None,
+            escalate_foreground: false,
             raw_choice: choice.to_string(),
             confidence,
             probabilities,
@@ -467,8 +618,21 @@ pub fn parse_system_one_choice_response(
         });
     }
 
+    if choice == ESCALATE_FOREGROUND_CHOICE {
+        return Ok(ToolRouteDecision {
+            selected_tool: None,
+            escalate_foreground: true,
+            raw_choice: ESCALATE_FOREGROUND_CHOICE.to_string(),
+            confidence,
+            probabilities,
+            latency_ms,
+            fallback_reason: None,
+        });
+    }
+
     Ok(ToolRouteDecision {
         selected_tool: Some(choice.to_string()),
+        escalate_foreground: false,
         raw_choice: choice.to_string(),
         confidence,
         probabilities,
@@ -508,6 +672,7 @@ impl ToolRouter for SystemOneToolRouter {
             if !cfg.is_enabled() {
                 return ToolRouteDecision {
                     selected_tool: None,
+                    escalate_foreground: false,
                     raw_choice: "disabled".to_string(),
                     confidence: 0.0,
                     probabilities: BTreeMap::new(),
@@ -518,7 +683,12 @@ impl ToolRouter for SystemOneToolRouter {
             if req.user_text.trim().is_empty() {
                 return ToolRouteDecision {
                     selected_tool: None,
-                    raw_choice: "none".to_string(),
+                    escalate_foreground: false,
+                    raw_choice: if req.unified_mode {
+                        FRONT_DIRECT_CHOICE.to_string()
+                    } else {
+                        "none".to_string()
+                    },
                     confidence: 1.0,
                     probabilities: BTreeMap::new(),
                     latency_ms: 0.0,
@@ -531,8 +701,17 @@ impl ToolRouter for SystemOneToolRouter {
             let model = cfg.decision_model.clone();
             let timeout = Duration::from_millis(cfg.timeout_ms.max(100));
             let threshold = cfg.confidence_threshold;
-            let allowed_tools: HashSet<String> =
-                req.catalog.iter().map(|e| e.name.clone()).collect();
+            let mut allowed_tools: HashSet<String> = req
+                .catalog
+                .iter()
+                .filter(|e| {
+                    e.name != DELEGATE_BACKGROUND_TOOL_NAME || req.allow_background_delegation
+                })
+                .map(|e| e.name.clone())
+                .collect();
+            if req.unified_mode && req.allow_escalation {
+                allowed_tools.insert(ESCALATE_FOREGROUND_CHOICE.to_string());
+            }
             let body = build_system_one_request_body(&model, &req);
 
             let blocking = tokio::task::spawn_blocking(move || -> Result<Value> {
@@ -563,6 +742,7 @@ impl ToolRouter for SystemOneToolRouter {
                     Ok(decision) => decision,
                     Err(err) => ToolRouteDecision {
                         selected_tool: None,
+                        escalate_foreground: false,
                         raw_choice: "fail_open".to_string(),
                         confidence: 0.0,
                         probabilities: BTreeMap::new(),
@@ -572,6 +752,7 @@ impl ToolRouter for SystemOneToolRouter {
                 },
                 Ok(Err(err)) => ToolRouteDecision {
                     selected_tool: None,
+                    escalate_foreground: false,
                     raw_choice: "fail_open".to_string(),
                     confidence: 0.0,
                     probabilities: BTreeMap::new(),
@@ -580,6 +761,7 @@ impl ToolRouter for SystemOneToolRouter {
                 },
                 Err(join_err) => ToolRouteDecision {
                     selected_tool: None,
+                    escalate_foreground: false,
                     raw_choice: "fail_open".to_string(),
                     confidence: 0.0,
                     probabilities: BTreeMap::new(),
@@ -763,6 +945,7 @@ mod tests {
             recent_history: vec!["U:你好 A:你好".into()],
             candidate_tool: Some(REQUEST_TOOL_TRIGGER_NAME.into()),
             catalog: sample_catalog(),
+            ..ToolRouteRequest::default()
         };
         let body = build_system_one_request_body(DEFAULT_DECISION_MODEL, &req);
         assert_eq!(body["model"], DEFAULT_DECISION_MODEL);
@@ -849,6 +1032,7 @@ mod tests {
             recent_history: Vec::new(),
             candidate_tool: Some(REQUEST_TOOL_TRIGGER_NAME.into()),
             catalog: sample_catalog(),
+            ..ToolRouteRequest::default()
         };
 
         let ok_dec = router.route(req.clone()).await;
@@ -870,5 +1054,150 @@ mod tests {
         let dead_dec = dead_router.route(req).await;
         assert!(dead_dec.selected_tool.is_none());
         assert!(dead_dec.is_fail_open());
+    }
+
+    #[test]
+    fn unified_pre_speak_schema_and_parser_cover_all_four_routes_and_helpers() {
+        assert_eq!(ToolRoutingMode::default(), ToolRoutingMode::UnifiedPreSpeak);
+        assert_eq!(
+            ToolRoutingMode::UnifiedPreSpeak.as_str(),
+            "unified-pre-speak"
+        );
+        assert!(is_empty_or_punctuation_only(""));
+        assert!(is_empty_or_punctuation_only("   ，。！？...  "));
+        assert!(!is_empty_or_punctuation_only("你好！"));
+        assert!(!is_empty_or_punctuation_only("42"));
+        assert!((l2_norm_f32(&[3.0, 4.0]) - 5.0).abs() < 1e-6);
+
+        // Request body includes front_direct + escalate_foreground + tools + delegate_background.
+        let req_all = ToolRouteRequest {
+            user_text: "解释一下量子纠缠".into(),
+            recent_history: vec!["U:你好 A:你好".into()],
+            candidate_tool: None,
+            catalog: sample_catalog(),
+            unified_mode: true,
+            allow_escalation: true,
+            allow_background_delegation: true,
+        };
+        let body_all = build_system_one_request_body(DEFAULT_DECISION_MODEL, &req_all);
+        let criteria = body_all["questions"]["tool_choice"]["criteria"]
+            .as_object()
+            .unwrap();
+        assert!(criteria.contains_key(FRONT_DIRECT_CHOICE));
+        assert!(criteria.contains_key(ESCALATE_FOREGROUND_CHOICE));
+        assert!(criteria.contains_key("get_current_time"));
+        assert!(criteria.contains_key("delegate_background"));
+        assert!(!criteria.contains_key("none"));
+
+        // When escalation and background delegation are disabled, both are omitted from criteria.
+        let req_min = ToolRouteRequest {
+            allow_escalation: false,
+            allow_background_delegation: false,
+            ..req_all
+        };
+        let body_min = build_system_one_request_body(DEFAULT_DECISION_MODEL, &req_min);
+        let criteria_min = body_min["questions"]["tool_choice"]["criteria"]
+            .as_object()
+            .unwrap();
+        assert!(criteria_min.contains_key(FRONT_DIRECT_CHOICE));
+        assert!(!criteria_min.contains_key(ESCALATE_FOREGROUND_CHOICE));
+        assert!(!criteria_min.contains_key("delegate_background"));
+        assert!(criteria_min.contains_key("get_current_time"));
+
+        let allowed: HashSet<String> = [
+            "get_current_time",
+            "delegate_background",
+            ESCALATE_FOREGROUND_CHOICE,
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+
+        // 1. front_direct
+        let dec_front = parse_system_one_choice_response(
+            &json!({
+                "answers": {
+                    "tool_choice": {
+                        "choice": "front_direct",
+                        "probabilities": {"front_direct": 0.98, "escalate_foreground": 0.02},
+                        "confidence": 0.98
+                    }
+                }
+            }),
+            &allowed,
+            0.55,
+            88.0,
+        )
+        .unwrap();
+        assert_eq!(dec_front.unified_target(), UnifiedRouteTarget::FrontDirect);
+        assert!(!dec_front.is_fail_open());
+
+        // 2. escalate_foreground
+        let dec_esc = parse_system_one_choice_response(
+            &json!({
+                "answers": {
+                    "tool_choice": {
+                        "choice": "escalate_foreground",
+                        "probabilities": {"escalate_foreground": 0.94, "front_direct": 0.05},
+                        "confidence": 0.94
+                    }
+                }
+            }),
+            &allowed,
+            0.55,
+            91.0,
+        )
+        .unwrap();
+        assert_eq!(
+            dec_esc.unified_target(),
+            UnifiedRouteTarget::EscalateForeground
+        );
+        assert!(dec_esc.escalate_foreground);
+        assert!(dec_esc.selected_tool.is_none());
+
+        // 3. escalate_foreground rejected if not in allowed set (e.g. --escalation-model off)
+        let allowed_no_esc: HashSet<String> = ["get_current_time"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        let dec_esc_off = parse_system_one_choice_response(
+            &json!({
+                "answers": {
+                    "tool_choice": {
+                        "choice": "escalate_foreground",
+                        "confidence": 0.99
+                    }
+                }
+            }),
+            &allowed_no_esc,
+            0.55,
+            90.0,
+        )
+        .unwrap();
+        assert_eq!(
+            dec_esc_off.unified_target(),
+            UnifiedRouteTarget::FrontDirect
+        );
+
+        // 4. concrete tool & delegate_background
+        let dec_bg = parse_system_one_choice_response(
+            &json!({
+                "answers": {
+                    "tool_choice": {
+                        "choice": "delegate_background",
+                        "probabilities": {"delegate_background": 0.91, "escalate_foreground": 0.07},
+                        "confidence": 0.91
+                    }
+                }
+            }),
+            &allowed,
+            0.55,
+            94.0,
+        )
+        .unwrap();
+        assert_eq!(
+            dec_bg.unified_target(),
+            UnifiedRouteTarget::Tool("delegate_background".into())
+        );
     }
 }

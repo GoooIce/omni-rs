@@ -149,6 +149,10 @@ struct ServeP1aArgs {
     /// Optional JSONL file path to append structured timestamped lifecycle events.
     #[arg(long)]
     log_file: Option<PathBuf>,
+    /// Optional JSONL file path to dump full onset `h_t` feature vectors + unified route labels
+    /// for offline distillation of a local `<0.1 ms` `DifficultyGate` (disabled by default).
+    #[arg(long)]
+    dump_route_features: Option<PathBuf>,
 }
 
 fn resolve_front_model_policy(
@@ -447,6 +451,7 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
             ..BackendDelegationConfig::default()
         },
         log_file: args.log_file,
+        dump_route_features: args.dump_route_features,
     })?;
     Ok(())
 }

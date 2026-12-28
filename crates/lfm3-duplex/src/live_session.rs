@@ -188,6 +188,19 @@ pub struct ConversationContextSnapshot {
     pub recent_entries: Vec<LiveHistoryEntry>,
 }
 
+/// Trigger emitted when `ToolRoutingMode::UnifiedPreSpeak` intercepts `SPEAK_ONSET` before the
+/// 2B `Front model` starts speaking, carrying the fenced `turn_epoch` and onset `h_t` vector
+/// for fast zero-reencode ASR, 1-shot System One routing, and offline distillation logging.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreSpeakRouteTrigger {
+    pub turn_epoch: u64,
+    pub turn_id: u64,
+    pub chunk_index: u64,
+    pub p_spk: f32,
+    pub p_bc: f32,
+    pub onset_h_t: Vec<f32>,
+}
+
 /// Output produced by one 160 ms step of `LiveP1aSession`.
 #[derive(Clone, Debug)]
 pub struct LiveP1aChunkOutput {
@@ -214,7 +227,8 @@ pub struct LiveP1aChunkOutput {
     pub echo_corr: f32,
     pub echo_resid_rms_db: f32,
     pub echo_suppressed: bool,
-    /// True ONLY when immediate ASR is required for tool routing (`TOOL_CALL_TRIGGERED`).
+    /// True ONLY when immediate ASR is required for tool routing (`TOOL_CALL_TRIGGERED`) or
+    /// `UnifiedPreSpeak` pre-speak routing (`PRE_SPEAK_ROUTE_ONSET`).
     pub needs_post_turn_asr: bool,
     /// True when the single-slot preemptible idle ASR holds a completed/interrupted turn.
     pub has_pending_idle_asr: bool,
@@ -226,6 +240,8 @@ pub struct LiveP1aChunkOutput {
     pub kv_compacted: bool,
     pub kv_compaction: Option<KvCompactionStats>,
     pub tool_trigger: Option<ForegroundToolTrigger>,
+    /// Populated when `ToolRoutingMode::UnifiedPreSpeak` intercepts `SPEAK_ONSET` before 2B speaks.
+    pub pre_speak_trigger: Option<PreSpeakRouteTrigger>,
     /// Populated when `YIELD_BARGE_IN` interrupts an active external streaming speak turn so
     /// the server can immediately abort the upstream SSE HTTP stream.
     pub cancelled_external_speak: Option<ExternalSpeakCancellation>,
@@ -236,6 +252,7 @@ struct PendingPostTurnAsr {
     pcm_16k: Vec<f32>,
     interrupted: bool,
     tool_call_id: Option<String>,
+    is_pre_speak_route: bool,
 }
 
 /// Live online hook adapter mounted on `P1aCoreStepper` by `LiveP1aSession`.
@@ -612,6 +629,36 @@ impl P1aStepHooks for LiveP1aStepHooks {
         }
     }
 
+    fn on_pre_speak_intercept(&mut self) {
+        self.current_turn_id += 1;
+        self.active_external_speak = None;
+        self.active_direct_user_text = None;
+        self.active_tool_speak_call_id = None;
+        self.active_announcement_task_id = None;
+        self.current_turn_asst_text.clear();
+        self.turn_audio_samples_emitted = 0;
+        self.echo_guard.reset_barge_streak();
+        self.pending_user_pcm.clear();
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+        if let Some(old) = self.pending_idle_asr.take() {
+            self.skipped_user_transcripts
+                .push(LiveUserTranscript::skipped(old.turn_id, old.interrupted));
+        }
+        self.idle_asr_silent_chunks = 0;
+        let turn_pcm = self.turn_audio_buf.take_turn_pcm();
+        self.pending_tool_asr = Some(PendingPostTurnAsr {
+            turn_id: self.current_turn_id,
+            pcm_16k: turn_pcm,
+            interrupted: false,
+            tool_call_id: None,
+            is_pre_speak_route: true,
+        });
+        // Lazily restore `committed_history_checkpoint` if we resume listening without opening
+        // a speaking turn (e.g. empty/noise ASR or slow tool/escalation wait).
+        self.kv_needs_listening_restore = true;
+    }
+
     fn on_turn_finished(&mut self, _turn_done: bool, _hit_max_frames: bool) -> TurnEndKvAction {
         self.completed_turns += 1;
         self.idle_tracker.reset_turn();
@@ -664,6 +711,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 pcm_16k,
                 interrupted: false,
                 tool_call_id: None,
+                is_pre_speak_route: false,
             });
             TurnEndKvAction::CompactNow {
                 reprime_audio_encoder: true,
@@ -692,6 +740,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 pcm_16k,
                 interrupted: false,
                 tool_call_id: None,
+                is_pre_speak_route: false,
             });
         }
         // Defer KV compaction: the next step is almost always `open_tool_response_speaking_turn`
@@ -835,6 +884,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 pcm_16k,
                 interrupted: true,
                 tool_call_id: None,
+                is_pre_speak_route: false,
             });
         }
         let pcm_skip = self.pending_user_pcm.len().saturating_sub(replay_chunks);
@@ -1129,6 +1179,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }))
     }
@@ -1321,6 +1372,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }))
     }
@@ -1343,6 +1395,14 @@ where
 
     pub fn set_audio_temperature(&mut self, temp: f32) {
         self.stepper.set_audio_temperature(temp);
+    }
+
+    pub fn set_pre_speak_intercept(&mut self, enabled: bool) {
+        self.stepper.set_pre_speak_intercept(enabled);
+    }
+
+    pub fn pre_speak_intercept(&self) -> bool {
+        self.stepper.pre_speak_intercept()
     }
 
     pub fn set_live_mic_conditioner_config(&mut self, cfg: LiveMicConditionerConfig) {
@@ -1395,7 +1455,7 @@ where
                 .hooks_mut()
                 .live_text_history
                 .update_tool_user_text(call_id, &detailed.text);
-        } else if !pending.interrupted {
+        } else if !pending.interrupted && !pending.is_pre_speak_route {
             self.stepper
                 .hooks_mut()
                 .live_text_history
@@ -1543,6 +1603,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }))
     }
@@ -1631,6 +1692,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
+            pre_speak_trigger: None,
             cancelled_external_speak: None,
         }))
     }
@@ -1664,12 +1726,13 @@ where
             .events
             .iter()
             .any(|e| e.get("event").and_then(Value::as_str) == Some("SPEAK_ONSET"));
+        let has_pre_speak_onset = step.pre_speak_onset_h_t.is_some();
         let has_barge_in = step.flush_playback
             || step
                 .events
                 .iter()
                 .any(|e| e.get("event").and_then(Value::as_str) == Some("YIELD_BARGE_IN"));
-        if has_speak_onset || has_barge_in {
+        if has_speak_onset || has_barge_in || has_pre_speak_onset {
             self.turn_epoch += 1;
         }
 
@@ -1682,6 +1745,16 @@ where
 
         let mut tool_trigger: Option<ForegroundToolTrigger> = None;
         let turn_id = self.stepper.hooks().current_turn_id();
+        let pre_speak_trigger = step
+            .pre_speak_onset_h_t
+            .map(|onset_h_t| PreSpeakRouteTrigger {
+                turn_epoch: self.turn_epoch,
+                turn_id,
+                chunk_index: step.chunk_index,
+                p_spk: step.p_spk,
+                p_bc: step.p_bc,
+                onset_h_t,
+            });
         if let Some(raw_xml) = step.tool_call_xml {
             match parse_lfm3_tool_call(&raw_xml) {
                 Ok(call) => {
@@ -1709,9 +1782,10 @@ where
         }
 
         let live_state = if tool_trigger.is_some()
+            || pre_speak_trigger.is_some()
             || matches!(
                 event.as_deref(),
-                Some("TOOL_CALL_PARSE_ERROR" | "FILLER_END")
+                Some("TOOL_CALL_PARSE_ERROR" | "FILLER_END" | "PRE_SPEAK_ROUTE_ONSET")
             ) {
             P1aLiveState::Listening
         } else if step.flush_playback || event.as_deref() == Some("YIELD_BARGE_IN") {
@@ -1763,6 +1837,7 @@ where
                     | "YIELD_BARGE_IN"
                     | "TOOL_CALL_TRIGGERED"
                     | "TOOL_CALL_PARSE_ERROR"
+                    | "PRE_SPEAK_ROUTE_ONSET"
             )
         );
         if self.stepper.hooks().has_pending_idle_asr() {
@@ -1818,6 +1893,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger,
+            pre_speak_trigger,
             cancelled_external_speak: step.cancelled_external_speak,
         })
     }
@@ -3540,5 +3616,89 @@ mod tests {
             session.stepper().hooks().turn_audio_buf().len_samples() > 0,
             "real interrupting user speech must be preserved in LiveTurnAudioBuffer"
         );
+    }
+
+    #[test]
+    fn unified_pre_speak_intercepts_speak_onset_stashes_embeds_captures_ht_and_skips_duplicate_asr()
+    {
+        let sil = silence_chunk();
+        let speech = make_webrtc_ns_floor_chunk(-20.0, 0);
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(), // 0: sil
+            ScriptedChunkSignal::default(), // 1: sil
+            ScriptedChunkSignal::default(), // 2: speech
+            ScriptedChunkSignal::default(), // 3: speech
+            ScriptedChunkSignal {
+                p_bc: 0.12,
+                p_spk: 0.91,
+                p_barge: 0.0,
+            }, // 4: SPEAK_ONSET intercepted -> PRE_SPEAK_ROUTE_ONSET
+            ScriptedChunkSignal::default(), // 5: post-turn listening chunk
+        ];
+        let utt =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("你好，我在呢。", 2, true)]);
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt]);
+        front.set_asr_transcripts(["你好听得到吗"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+        session.set_pre_speak_intercept(true);
+
+        for c in 0..4 {
+            let out = session
+                .step_chunk(if c < 2 { &sil } else { &speech })
+                .unwrap();
+            assert!(out.pre_speak_trigger.is_none());
+        }
+
+        // Chunk 4: SPEAK_ONSET is intercepted BEFORE 2B opens a speaking turn!
+        let intercepted = session.step_chunk(&sil).unwrap();
+        assert_eq!(intercepted.state, P1aLiveState::Listening);
+        assert_eq!(intercepted.event.as_deref(), Some("PRE_SPEAK_ROUTE_ONSET"));
+        assert!(intercepted.needs_post_turn_asr);
+        assert_eq!(session.stepper().front().speaking_turns_opened, 0);
+        assert_eq!(session.stepper().front().pre_speak_stash_count, 1);
+
+        let pre = intercepted
+            .pre_speak_trigger
+            .expect("must emit PreSpeakRouteTrigger");
+        assert_eq!(pre.turn_epoch, 1);
+        assert_eq!(pre.turn_id, 1);
+        assert_eq!(pre.onset_h_t, vec![0.12, 0.91]);
+
+        // Run fast pre-speak ASR immediately; returns transcript without touching empty history yet.
+        let tr = session.run_post_turn_asr().unwrap().expect("pre-speak ASR");
+        assert_eq!(tr.turn_id, 1);
+        assert_eq!(tr.text, "你好听得到吗");
+        assert_eq!(session.stepper().front().asr_calls.len(), 1);
+
+        // Route chooses `front_direct` -> opens direct text speaking turn without `<tools>`.
+        let direct = session
+            .speak_direct_for_suppressed_tool(pre.turn_epoch, &tr.text)
+            .unwrap()
+            .expect("direct speak output");
+        assert_eq!(direct.text_delta, "你好，我在呢。");
+        assert_eq!(direct.event.as_deref(), Some("UTTERANCE_EOS"));
+        // Zero duplicate idle ASR scheduled after direct speak finishes!
+        assert!(!direct.has_pending_idle_asr);
+        assert!(!direct.needs_post_turn_asr);
+        assert_eq!(
+            session.text_history().turns(),
+            vec![("你好听得到吗".to_string(), "你好，我在呢。".to_string())]
+        );
+        assert!(session.run_post_turn_asr().unwrap().is_none());
+        assert_eq!(session.stepper().front().asr_calls.len(), 1);
     }
 }
