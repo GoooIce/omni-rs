@@ -625,8 +625,9 @@ impl BackgroundTaskHub {
         Some(event)
     }
 
-    /// Cancels all running background tasks and clears queued announcements (used on full
-    /// session `reset` or disconnect; never called on ordinary `turn_epoch` barge-in).
+    /// Cancels all running background tasks, clears queued announcements, and resets the
+    /// per-session task sequence counter (used on full session `reset` or disconnect; never
+    /// called on ordinary `turn_epoch` barge-in).
     pub fn cancel_all(&self) {
         if let Ok(mut guard) = self.running.lock() {
             for task in guard.drain(..) {
@@ -634,6 +635,7 @@ impl BackgroundTaskHub {
             }
         }
         self.announcements.clear();
+        self.next_seq.store(0, Ordering::Release);
     }
 }
 
@@ -655,15 +657,18 @@ impl DelegateBackgroundTool {
         Self {
             spec: ToolSpec {
                 name: Self::NAME.to_string(),
-                description:
-                    "将需要深度研究、长文本分析或复杂推理的任务委派给后台模型异步执行，不阻塞当前全双工语音对话。"
-                        .to_string(),
+                description: concat!(
+                    "将需要深度对比、调研或长文本分析的任务放到后台异步执行并在完成后汇报。",
+                    "仅当用户明确要求放到后台或做好了再告诉我时调用；",
+                    "普通问答、闲聊和简单算术（如一加一等于几）不要调用。"
+                )
+                .to_string(),
                 parameters_schema: json!({
                     "type": "object",
                     "properties": {
                         "goal": {
                             "type": "string",
-                            "description": "要交给后台处理的具体任务目标或问题"
+                            "description": "要放到后台异步执行的深度对比、调研或长任务目标"
                         }
                     },
                     "required": ["goal"]
@@ -709,9 +714,11 @@ impl CancelBackgroundTaskTool {
         Self {
             spec: ToolSpec {
                 name: Self::NAME.to_string(),
-                description:
-                    "取消正在运行的后台任务；不传 task_id 时默认取消最近启动的一个后台任务。"
-                        .to_string(),
+                description: concat!(
+                    "取消正在运行的后台任务；仅当用户明确要求取消后台任务时调用，",
+                    "不传 task_id 时默认取消最近启动的一个后台任务。"
+                )
+                .to_string(),
                 parameters_schema: json!({
                     "type": "object",
                     "properties": {

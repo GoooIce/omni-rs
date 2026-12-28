@@ -47,7 +47,10 @@ pub use mcp_client::{
     McpToolExecutor, McpTransportKind, classify_mcp_side_effect, coerce_mcp_arguments,
     extract_mcp_call_content, load_mcp_config, parse_mcp_config_str, parse_sse_jsonrpc_response,
 };
-pub use p1a_engine::{P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, summarize_p1a_outputs};
+pub use p1a_engine::{
+    P1A_QA_SYSTEM_PROMPT, P1A_QA_TOOLS_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput,
+    P1aEvalSummary, summarize_p1a_outputs,
+};
 pub use p1a_gate::{P1aGateConfigV2, P1aGatesV2};
 pub use p1a_protocol::{
     AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
@@ -78,6 +81,7 @@ pub use tool_runtime::{
     LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, LFM3_TOOL_XML_SPECIAL_TOKEN_RANGE,
     MAX_FRONT_MODEL_TOOLS, MAX_TOOL_RESPONSE_CHARS, ParsedToolCall, PendingToolConfirmation,
     SideEffectGate, SyncToolExecutor, TOOL_FILLER_PHRASES, ToolExecutor, ToolFuture, ToolRegistry,
-    ToolSpec, build_effective_text_only_suppress_ids, format_local_time_with_offset,
-    normalize_for_spoken_tts, parse_lfm3_tool_call, trim_tool_response,
+    ToolSpec, build_effective_text_only_suppress_ids, builtin_tool_matches_user_intent,
+    format_local_time_concise, format_local_time_with_offset, normalize_for_spoken_tts,
+    parse_lfm3_tool_call, trim_tool_response,
 };

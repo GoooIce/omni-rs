@@ -205,6 +205,20 @@ pub trait P1aFrontModel {
         self.open_speaking_turn(speak_mode, clause_cfg)
     }
 
+    /// Rebuilds compacted `TextCache` without `<tools>` ending with a pure-text user turn +
+    /// `<|im_start|>assistant\n<think></think>` so a suppressed misfired tool call falls back
+    /// immediately to a direct spoken answer.
+    fn open_direct_text_speaking_turn(
+        &mut self,
+        entries: &[LiveHistoryEntry],
+        _user_text: &str,
+        speak_mode: SpeakMode,
+        clause_cfg: ClauseAudioConfig,
+    ) -> Result<()> {
+        self.rebuild_compacted_cache_entries(entries, false)?;
+        self.open_speaking_turn(speak_mode, clause_cfg)
+    }
+
     /// Runs isolated post-turn ASR on captured 16 kHz user PCM (used by live deferred ASR).
     fn transcribe_user_turn_pcm_16k(
         &mut self,
@@ -969,6 +983,101 @@ where
             "chunk": chunk_index,
             "ms": chunk_index * u64::from(CHUNK_MS),
             "event": "TOOL_RESPONSE_SPEAK_ONSET",
+            "speak_mode": self.speak_mode.as_str(),
+        })];
+        let mut is_silent = true;
+        let mut decision_kind = ChunkDecisionKind::Silent;
+        let mut spoken_text = String::new();
+        let mut audio_frames: Vec<Vec<u32>> = Vec::new();
+        let mut audio_pcm_24k: Option<Vec<f32>> = None;
+        let mut audio_frame_count = 0usize;
+        let mut ttfa_out: Option<P1aTurnTtfa> = None;
+        let mut kv_compacted = true;
+        let mut tool_call_xml_out: Option<String> = None;
+
+        self.advance_speaking_and_maybe_finish(
+            chunk_index,
+            Some(t_onset0),
+            &mut events,
+            &mut is_silent,
+            &mut decision_kind,
+            &mut spoken_text,
+            &mut audio_frames,
+            &mut audio_pcm_24k,
+            &mut audio_frame_count,
+            &mut ttfa_out,
+            &mut kv_compacted,
+            &mut tool_call_xml_out,
+        )?;
+
+        self.hooks.after_step_audio(false, audio_pcm_24k.as_deref());
+        self.front.sync_device()?;
+        let latency_ms = round3(t_chunk0.elapsed().as_secs_f64() * 1000.0);
+
+        Ok(P1aStepOutput {
+            chunk_index,
+            was_listening: false,
+            mode_after: self.mode,
+            is_silent,
+            decision_kind,
+            spoken_text,
+            audio_frames,
+            audio_pcm_24k,
+            audio_frame_count,
+            flush_playback: false,
+            events,
+            ttfa: ttfa_out,
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.0,
+            rms_db: self.ac_state.prev_rms_db,
+            snr_db: self.ac_state.last_snr_db,
+            is_speech: false,
+            echo_corr: 0.0,
+            echo_resid_rms_db: self.ac_state.prev_rms_db,
+            echo_suppressed: false,
+            kv_compacted,
+            gate_latency_ms: None,
+            latency_ms,
+            tool_call_xml: tool_call_xml_out,
+        })
+    }
+
+    /// Rebuilds compacted `TextCache` with pure-text `user_text` (tools omitted) and immediately
+    /// enters `Speaking` mode to answer directly after a misfired built-in tool call is suppressed.
+    pub fn speak_direct_user_text_step(
+        &mut self,
+        chunk_index: u64,
+        entries: &[LiveHistoryEntry],
+        user_text: &str,
+    ) -> Result<P1aStepOutput> {
+        self.front.sync_device()?;
+        let t_chunk0 = Instant::now();
+
+        self.continuous_idle_ms = 0;
+        self.bc_pending_chunks_left = 0;
+        self.bc_pending_frames.clear();
+        self.bc_pending_pcm.clear();
+        self.idle_pre_roll.clear();
+        self.mode = P1aCoreMode::Speaking;
+        self.speaking_elapsed_chunks = 0;
+        self.barge_sm.reset();
+        self.barge_state.fill(0.0);
+        self.pending_user_audio.clear();
+        self.pending_user_ac.clear();
+
+        let t_onset0 = Instant::now();
+        self.front.open_direct_text_speaking_turn(
+            entries,
+            user_text,
+            self.speak_mode,
+            self.clause_audio_cfg,
+        )?;
+
+        let mut events = vec![json!({
+            "chunk": chunk_index,
+            "ms": chunk_index * u64::from(CHUNK_MS),
+            "event": "SPEAK_ONSET",
             "speak_mode": self.speak_mode.as_str(),
         })];
         let mut is_silent = true;

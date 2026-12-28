@@ -190,6 +190,7 @@ pub struct LiveP1aStepHooks {
     current_turn_id: u64,
     current_turn_asst_text: String,
     active_tool_speak_call_id: Option<String>,
+    active_direct_user_text: Option<String>,
     active_announcement_task_id: Option<String>,
     pending_announcements: PendingAnnouncementQueue,
     live_text_history: LiveTextHistory,
@@ -216,6 +217,7 @@ impl LiveP1aStepHooks {
             current_turn_id: 0,
             current_turn_asst_text: String::new(),
             active_tool_speak_call_id: None,
+            active_direct_user_text: None,
             active_announcement_task_id: None,
             pending_announcements: PendingAnnouncementQueue::new(),
             live_text_history: LiveTextHistory::default(),
@@ -290,6 +292,16 @@ impl LiveP1aStepHooks {
 
     fn begin_tool_response_speak(&mut self, call_id: &str) {
         self.active_tool_speak_call_id = Some(call_id.to_string());
+        self.active_direct_user_text = None;
+        self.current_turn_asst_text.clear();
+        self.turn_audio_samples_emitted = 0;
+        self.echo_guard.reset_barge_streak();
+        self.pending_user_pcm.clear();
+    }
+
+    fn begin_direct_text_speak(&mut self, user_text: &str) {
+        self.active_tool_speak_call_id = None;
+        self.active_direct_user_text = Some(user_text.to_string());
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
@@ -315,6 +327,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.current_turn_id = 0;
         self.current_turn_asst_text.clear();
         self.active_tool_speak_call_id = None;
+        self.active_direct_user_text = None;
         self.active_announcement_task_id = None;
         self.pending_announcements.clear();
         self.live_text_history.clear();
@@ -429,6 +442,14 @@ impl P1aStepHooks for LiveP1aStepHooks {
             };
         }
 
+        if let Some(user_text) = self.active_direct_user_text.take() {
+            let spoken = std::mem::take(&mut self.current_turn_asst_text);
+            self.live_text_history.push_turn(&user_text, &spoken);
+            return TurnEndKvAction::CompactNow {
+                reprime_audio_encoder: true,
+            };
+        }
+
         if let Some(task_id) = self.active_announcement_task_id.take() {
             let spoken = std::mem::take(&mut self.current_turn_asst_text);
             self.live_text_history
@@ -499,6 +520,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
 
     fn on_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
         self.active_tool_speak_call_id = None;
+        self.active_direct_user_text = None;
         self.active_announcement_task_id = None;
         self.current_turn_asst_text.clear();
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
@@ -899,6 +921,89 @@ where
             || matches!(
                 event.as_deref(),
                 Some("TOOL_RESPONSE_SPEAK_ONSET" | "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+            ) {
+            P1aLiveState::Speaking
+        } else {
+            P1aLiveState::Listening
+        };
+        let health_state = match step.mode_after {
+            P1aCoreMode::Listening => P1aLiveState::Listening,
+            P1aCoreMode::Speaking => P1aLiveState::Speaking,
+        };
+        self.runtime_stats.record_chunk_outcome(
+            health_state,
+            event.as_deref(),
+            false,
+            step.kv_compacted,
+        );
+
+        let turn_id = self.stepper.hooks().current_turn_id();
+        let clause_index = self.stepper.front().clause_index();
+        let turn_audio_ms = self.stepper.hooks().turn_audio_ms();
+        let ttfa_mixed_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_mixed_start_ms);
+        let ttfa_first_audio_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_first_audio_ms);
+
+        Ok(Some(LiveP1aChunkOutput {
+            chunk_index: step.chunk_index,
+            turn_id,
+            state: live_state,
+            event,
+            flush_playback: false,
+            text_delta: step.spoken_text,
+            audio_pcm_24k: step.audio_pcm_24k,
+            p_spk: 0.0,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: step.rms_db,
+            snr_db: step.snr_db,
+            is_speech: false,
+            latency_ms: step.latency_ms,
+            gate_ms: 0.0,
+            ttfa_mixed_ms,
+            ttfa_first_audio_ms,
+            audio_temperature: self.stepper.audio_temperature(),
+            clause_index,
+            turn_audio_ms,
+            echo_corr: 0.0,
+            echo_resid_rms_db: step.echo_resid_rms_db,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            kv_compacted: step.kv_compacted,
+            tool_trigger: None,
+        }))
+    }
+
+    /// Fallback spoken entry point when the post-ASR built-in tool intent guard suppresses a
+    /// misfired `<tool_call>`: rebuilds `TextCache` without `<tools>` using the verified
+    /// `user_text`, records a clean `Qa` turn upon completion, and immediately streams the first
+    /// M3 `clause-audio` chunk.
+    pub fn speak_direct_for_suppressed_tool(
+        &mut self,
+        turn_epoch: u64,
+        user_text: &str,
+    ) -> Result<Option<LiveP1aChunkOutput>> {
+        if turn_epoch != self.turn_epoch {
+            return Ok(None);
+        }
+        let entries = self.stepper.hooks().compacted_history_entries();
+        self.stepper.hooks_mut().begin_direct_text_speak(user_text);
+
+        let c_idx = self.chunk_index;
+        self.chunk_index += 1;
+        let step = self
+            .stepper
+            .speak_direct_user_text_step(c_idx, &entries, user_text)?;
+
+        let event: Option<String> = step
+            .events
+            .last()
+            .and_then(|e| e.get("event"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let live_state = if step.mode_after == P1aCoreMode::Speaking
+            || matches!(
+                event.as_deref(),
+                Some("SPEAK_ONSET" | "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
             ) {
             P1aLiveState::Speaking
         } else {
@@ -1903,5 +2008,94 @@ mod tests {
         assert_eq!(spoken.text_delta, "后台任务结果到了。");
         assert!(spoken.audio_pcm_24k.is_some());
         assert!(session.stepper().hooks().pending_announcements().is_empty());
+    }
+
+    #[test]
+    fn live_session_preserves_tools_and_triggers_get_current_time_on_turn_after_suppressed_tool() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let mut signals = vec![ScriptedChunkSignal::default(); 16];
+        signals[4] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.94,
+            p_barge: 0.0,
+        };
+        signals[9] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.95,
+            p_barge: 0.0,
+        };
+        let tool_xml = "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>";
+        // Utterance 0 (Turn 1): misfired get_current_time -> suppressed -> fallback direct speak (Utterance 1)
+        // Utterance 2 (Turn 2): genuine get_current_time on "今天是多少号？" MUST still trigger cleanly!
+        let utt_t1_misfire =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(tool_xml)]);
+        let utt_t1_direct = ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+            "我现在的上下文是很长的。",
+            2,
+            true,
+        )]);
+        let utt_t2_date_tool =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(tool_xml)]);
+        let mut front =
+            InMemoryP1aFrontModel::new(signals, [utt_t1_misfire, utt_t1_direct, utt_t2_date_tool]);
+        front.set_asr_transcripts([
+            "你现在的上下文有多长怎么感觉你的上下文不是很长的样子",
+            "今天是多少号？",
+        ]);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.20, 220.0, 440.0, 0.0);
+        // Turn 1 speech -> misfired get_current_time
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let trig1 = session.step_chunk(&sil).unwrap();
+        assert_eq!(trig1.event.as_deref(), Some("TOOL_CALL_TRIGGERED"));
+        let tr1 = session.run_post_turn_asr().unwrap().expect("turn 1 ASR");
+        assert!(!crate::tool_runtime::builtin_tool_matches_user_intent(
+            "get_current_time",
+            &tr1.text
+        ));
+
+        // Suppressed tool -> direct spoken fallback -> finishes UTTERANCE_EOS and compacts Qa turn.
+        let direct = session
+            .speak_direct_for_suppressed_tool(trig1.tool_trigger.unwrap().turn_epoch, &tr1.text)
+            .unwrap()
+            .expect("direct fallback chunk");
+        assert_eq!(direct.text_delta, "我现在的上下文是很长的。");
+        assert_eq!(direct.event.as_deref(), Some("UTTERANCE_EOS"));
+        assert!(direct.kv_compacted);
+        assert_eq!(session.text_history().entries().len(), 1);
+        assert!(matches!(
+            session.text_history().entries()[0],
+            LiveHistoryEntry::Qa { .. }
+        ));
+
+        // Turn 2 speech ("今天是多少号？") -> tools remain intact and get_current_time triggers!
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let trig2 = session.step_chunk(&sil).unwrap();
+        assert_eq!(trig2.event.as_deref(), Some("TOOL_CALL_TRIGGERED"));
+        let t2 = trig2.tool_trigger.expect("turn 2 tool trigger");
+        assert_eq!(t2.call.name, "get_current_time");
+        let tr2 = session.run_post_turn_asr().unwrap().expect("turn 2 ASR");
+        assert!(crate::tool_runtime::builtin_tool_matches_user_intent(
+            &t2.call.name,
+            &tr2.text
+        ));
     }
 }

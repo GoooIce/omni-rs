@@ -347,8 +347,172 @@ impl ToolRegistry {
     }
 }
 
-/// Built-in read-only foreground primitive returning local date, Chinese weekday, 24-hour time,
-/// and UTC timezone offset in `< 1 ms` with zero external crate dependencies.
+/// Lightweight post-ASR intent guard for built-in tools (`get_current_time`,
+/// `delegate_background`, `cancel_background_task`) to prevent 2B audio-token misfires on
+/// everyday speech (e.g. calling `get_current_time` merely because the user said "现在").
+///
+/// External MCP tools and turns with empty ASR transcripts always pass through untouched.
+pub fn builtin_tool_matches_user_intent(tool_name: &str, user_text: &str) -> bool {
+    let trimmed = user_text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match tool_name {
+        GetCurrentTimeTool::NAME => {
+            const TIME_AND_CALENDAR_SIGNALS: &[&str] = &[
+                // Clock / time
+                "几点",
+                "几时",
+                "时间",
+                "钟点",
+                "时刻",
+                "时辰",
+                // Date / day / month / year / weekday / calendar
+                "日期",
+                "几号",
+                "多少号",
+                "哪号",
+                "什么日子",
+                "啥日子",
+                "什么节",
+                "啥节",
+                "哪天",
+                "哪一天",
+                "几月",
+                "哪月",
+                "哪年",
+                "几年",
+                "今年",
+                "星期",
+                "周几",
+                "礼拜",
+                "日历",
+                "农历",
+                "阴历",
+                "阳历",
+                "公历",
+                // Holidays / vacations that depend on today's date
+                "节假日",
+                "假日",
+                "假期",
+                "长假",
+                "放假",
+                "节日",
+                "过节",
+                "元旦",
+                "春节",
+                "清明",
+                "劳动节",
+                "五一",
+                "端午",
+                "中秋",
+                "国庆",
+                // English equivalents
+                "what time",
+                "current time",
+                "what date",
+                "today's date",
+                "what day",
+                "which day",
+                "weekday",
+                "clock",
+                "calendar",
+                "holiday",
+                "vacation",
+                "date",
+            ];
+            if TIME_AND_CALENDAR_SIGNALS
+                .iter()
+                .any(|sig| trimmed.contains(sig) || lower.contains(sig))
+            {
+                return true;
+            }
+            // Contextual "今天/今日/明天/昨天/today" when paired with an explicit query cue.
+            const DAY_REFS: &[&str] = &["今天", "今日", "明天", "昨天", "today"];
+            const QUERY_CUES: &[&str] = &[
+                "几", "多少", "什么", "啥", "哪", "查", "看", "问", "what", "which",
+            ];
+            DAY_REFS
+                .iter()
+                .any(|d| trimmed.contains(d) || lower.contains(d))
+                && QUERY_CUES
+                    .iter()
+                    .any(|q| trimmed.contains(q) || lower.contains(q))
+        }
+        crate::background_tasks::DELEGATE_BACKGROUND_TOOL_NAME => {
+            const BG_SIGNALS: &[&str] = &[
+                "后台",
+                "异步",
+                "稍后",
+                "做好了",
+                "查完",
+                "算完",
+                "写完",
+                "完成后",
+                "回头",
+                "深度",
+                "调研",
+                "研究",
+                "对比",
+                "比较",
+                "分析",
+                "报告",
+                "总结",
+                "整理",
+                "详细",
+                "方案",
+                "攻略",
+                "规划",
+                "查一下",
+                "算一下",
+                "查询",
+                "计算",
+                "节假日",
+                "假日",
+                "假期",
+                "长假",
+                "放假",
+                "background",
+                "async",
+                "research",
+                "compare",
+                "analyze",
+                "analysis",
+                "report",
+                "calculate",
+                "holiday",
+            ];
+            BG_SIGNALS
+                .iter()
+                .any(|sig| trimmed.contains(sig) || lower.contains(sig))
+        }
+        crate::background_tasks::CANCEL_BACKGROUND_TASK_TOOL_NAME => {
+            const CANCEL_SIGNALS: &[&str] = &[
+                "取消",
+                "停止",
+                "停掉",
+                "中止",
+                "中断",
+                "别查",
+                "别做",
+                "不用查",
+                "不用做",
+                "算了",
+                "cancel",
+                "stop",
+                "abort",
+            ];
+            CANCEL_SIGNALS
+                .iter()
+                .any(|sig| trimmed.contains(sig) || lower.contains(sig))
+        }
+        _ => true,
+    }
+}
+
+/// Built-in read-only foreground primitive returning concise local date, Chinese weekday, and
+/// 24-hour HH:MM time JSON in `< 1 ms` with zero external crate dependencies.
 pub struct GetCurrentTimeTool {
     spec: ToolSpec,
 }
@@ -366,7 +530,11 @@ impl GetCurrentTimeTool {
         Self {
             spec: ToolSpec {
                 name: Self::NAME.to_string(),
-                description: "获取当前本地日期、星期、24小时制时间与时区偏移。".to_string(),
+                description: concat!(
+                    "Get the current local date, weekday, and 24-hour clock time. ",
+                    "Call when the user asks what time it is, today's date, the day of the week, or upcoming holidays."
+                )
+                .to_string(),
                 parameters_schema: json!({
                     "type": "object",
                     "properties": {},
@@ -378,12 +546,13 @@ impl GetCurrentTimeTool {
         }
     }
 
-    /// Formats the current system time in the host's local timezone.
+    /// Formats the current system time in the host's local timezone as concise spoken-friendly JSON
+    /// (`{"date":"YYYY年MM月DD日","weekday":"星期X","time":"HH:MM"}`, without seconds or UTC suffix).
     pub fn format_now() -> String {
         let now = SystemTime::now();
         let unix_secs = unix_seconds(now);
         let offset_secs = local_utc_offset_seconds(unix_secs);
-        format_local_time_with_offset(unix_secs, offset_secs)
+        format_local_time_concise(unix_secs, offset_secs)
     }
 }
 
@@ -405,9 +574,10 @@ fn unix_seconds(time: SystemTime) -> i64 {
     }
 }
 
-/// Formats `unix_secs` with `offset_secs` east of UTC into local date, Chinese weekday,
-/// 24-hour time, and ISO timezone offset (`YYYY-MM-DD 星期X HH:MM:SS ±HH:MM`).
-pub fn format_local_time_with_offset(unix_secs: i64, offset_secs: i32) -> String {
+fn civil_from_local_secs(
+    unix_secs: i64,
+    offset_secs: i32,
+) -> (i64, u64, u64, &'static str, i64, i64, i64) {
     let local_secs = unix_secs + i64::from(offset_secs);
     let days = local_secs.div_euclid(86_400);
     let rem = local_secs.rem_euclid(86_400);
@@ -437,7 +607,33 @@ pub fn format_local_time_with_offset(unix_secs: i64, offset_secs: i32) -> String
         "星期五",
         "星期六",
     ];
-    let weekday = ZH_WEEKDAYS[weekday_idx];
+    (
+        year,
+        month,
+        day,
+        ZH_WEEKDAYS[weekday_idx],
+        hour,
+        minute,
+        second,
+    )
+}
+
+/// Formats `unix_secs` with `offset_secs` east of UTC into concise spoken-friendly JSON
+/// (`{"date":"YYYY年MM月DD日 星期X","weekday":"星期X","time":"HH:MM"}`), omitting noisy seconds
+/// and `UTC±HH:MM` suffixes for natural Chinese voice readback.
+pub fn format_local_time_concise(unix_secs: i64, offset_secs: i32) -> String {
+    let (year, month, day, weekday, hour, minute, _second) =
+        civil_from_local_secs(unix_secs, offset_secs);
+    format!(
+        r#"{{"date":"{year:04}年{month:02}月{day:02}日 {weekday}","weekday":"{weekday}","time":"{hour:02}:{minute:02}"}}"#
+    )
+}
+
+/// Formats `unix_secs` with `offset_secs` east of UTC into local date, Chinese weekday,
+/// 24-hour time, and ISO timezone offset (`YYYY-MM-DD 星期X HH:MM:SS ±HH:MM`).
+pub fn format_local_time_with_offset(unix_secs: i64, offset_secs: i32) -> String {
+    let (year, month, day, weekday, hour, minute, second) =
+        civil_from_local_secs(unix_secs, offset_secs);
 
     let sign = if offset_secs >= 0 { '+' } else { '-' };
     let abs_off = offset_secs.unsigned_abs();
@@ -1424,13 +1620,18 @@ mod tests {
         // 2026-12-28 03:59:15 UTC == 2026-12-28 11:59:15 +08:00 (Monday / 星期一)
         let formatted = format_local_time_with_offset(1_798_430_355, 8 * 3_600);
         assert_eq!(formatted, "2026-12-28 星期一 11:59:15 UTC+08:00");
+        let concise = format_local_time_concise(1_798_430_355, 8 * 3_600);
+        assert_eq!(
+            concise,
+            r#"{"date":"2026年12月28日 星期一","weekday":"星期一","time":"11:59"}"#
+        );
 
         let reg = ToolRegistry::with_builtins();
         let tool = reg.get(GetCurrentTimeTool::NAME).expect("builtin tool");
         assert_eq!(tool.spec().side_effect, ToolSideEffect::ReadOnly);
         assert_eq!(tool.spec().mode, ToolExecMode::Foreground);
 
-        // Warm one call then verify steady-state latency and structure.
+        // Warm one call then verify steady-state latency and concise JSON structure.
         let _ = tool.invoke(BTreeMap::new()).await.unwrap();
         let t0 = Instant::now();
         let out = tool.invoke(BTreeMap::new()).await.unwrap();
@@ -1439,9 +1640,113 @@ mod tests {
             elapsed < Duration::from_millis(5),
             "get_current_time took too long: {elapsed:?}"
         );
-        assert!(out.contains("星期"), "missing weekday in {out:?}");
-        assert!(out.contains("UTC"), "missing timezone offset in {out:?}");
-        assert!(out.contains(':'), "missing 24h time in {out:?}");
+        let parsed: Value = serde_json::from_str(&out).expect("concise JSON");
+        assert!(
+            parsed["date"].as_str().unwrap_or_default().contains('年'),
+            "missing Chinese date in {out:?}"
+        );
+        assert!(
+            parsed["weekday"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("星期"),
+            "missing weekday in {out:?}"
+        );
+        assert_eq!(
+            parsed["time"].as_str().unwrap_or_default().len(),
+            5,
+            "expected HH:MM without seconds in {out:?}"
+        );
+        assert!(!out.contains("UTC"), "must omit noisy UTC suffix: {out:?}");
+    }
+
+    #[test]
+    fn builtin_tool_intent_guard_blocks_everyday_misfires_and_passes_genuine_and_mcp_calls() {
+        // Genuine time / date / calendar / holiday queries pass.
+        for q in [
+            "现在几点了",
+            "现在几点了？",
+            "今天是什么日子？",
+            "今天是多少号？",
+            "今天星期几",
+            "今天几号？",
+            "现在是什么时间",
+            "最近有什么节假日吗？",
+            "可以查一下现在今天是多少号，然后算一下最近的节假日是什么时候。",
+            "今年农历几月几号",
+            "下一个长假是什么时候",
+            "what time is it",
+            "what date is today",
+            "any upcoming holiday",
+        ] {
+            assert!(
+                builtin_tool_matches_user_intent(GetCurrentTimeTool::NAME, q),
+                "expected get_current_time to pass for {q:?}"
+            );
+        }
+        // Everyday utterances merely containing "现在"/"当前" must be blocked.
+        for q in [
+            "你现在的上下文有多长怎么感觉你的上下文不是很长的样子",
+            "你现在的上下文有多长，怎么感觉你的上下文不是很长的样子",
+            "你现在能干嘛？",
+            "你当前支持什么功能",
+            "那你能做什么？",
+            "一加一等于几？",
+            "给我讲个简短的笑话",
+        ] {
+            assert!(
+                !builtin_tool_matches_user_intent(GetCurrentTimeTool::NAME, q),
+                "expected get_current_time to be suppressed for {q:?}"
+            );
+        }
+        // Background delegation: explicit deep/background/holiday lookup requests pass; simple QA/math blocked.
+        for q in [
+            "帮我放后台深度对比一下 Rust 的 tokio 和 async-std，做好了再告诉我",
+            "帮我查一下最近有什么节假日",
+            "可以查一下现在今天是多少号，然后算一下最近的节假日是什么时候。",
+        ] {
+            assert!(
+                builtin_tool_matches_user_intent(
+                    crate::background_tasks::DELEGATE_BACKGROUND_TOOL_NAME,
+                    q
+                ),
+                "expected delegate_background to pass for {q:?}"
+            );
+        }
+        for q in [
+            "一加一等于几？",
+            "你现在的上下文有多长怎么感觉你的上下文不是很长的样子",
+            "你现在能干嘛？",
+            "给我讲个简短的笑话",
+            "现在几点了",
+            "今天是什么日子？",
+        ] {
+            assert!(
+                !builtin_tool_matches_user_intent(
+                    crate::background_tasks::DELEGATE_BACKGROUND_TOOL_NAME,
+                    q
+                ),
+                "expected delegate_background to be suppressed for {q:?}"
+            );
+        }
+        // Cancel background task.
+        assert!(builtin_tool_matches_user_intent(
+            crate::background_tasks::CANCEL_BACKGROUND_TASK_TOOL_NAME,
+            "取消刚才那个后台任务"
+        ));
+        assert!(!builtin_tool_matches_user_intent(
+            crate::background_tasks::CANCEL_BACKGROUND_TASK_TOOL_NAME,
+            "一加一等于几？"
+        ));
+        // Empty ASR or external MCP tools always pass through untouched.
+        assert!(builtin_tool_matches_user_intent(
+            GetCurrentTimeTool::NAME,
+            ""
+        ));
+        assert!(builtin_tool_matches_user_intent(
+            "mcp_custom_weather",
+            "你现在的上下文有多长"
+        ));
     }
 
     #[test]

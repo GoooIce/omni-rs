@@ -72,7 +72,7 @@ use crate::{
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
         FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ForegroundToolTrigger, GateDecision,
-        SideEffectGate, ToolRegistry, trim_tool_response,
+        SideEffectGate, ToolRegistry, builtin_tool_matches_user_intent, trim_tool_response,
     },
 };
 
@@ -621,6 +621,17 @@ pub trait P1aSessionPort: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Fallback direct spoken reply when the post-ASR built-in tool intent guard suppresses a
+    /// misfired `<tool_call>` without emitting any tool event.
+    fn speak_direct_for_suppressed_tool<'a>(
+        &'a self,
+        turn_epoch: u64,
+        user_text: String,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        let _ = (turn_epoch, user_text);
+        Box::pin(async { Ok(None) })
+    }
+
     /// Idempotently records a G1 cancelled `<tool_response>` into `LiveTextHistory` when a
     /// foreground tool is aborted on barge-in, rejected by user, or timed out.
     fn record_cancelled_tool_response<'a>(
@@ -695,6 +706,11 @@ enum WorkerCmd {
         user_text: String,
         tool_call_xml: String,
         response_text: String,
+        reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
+    },
+    SpeakDirectForSuppressedTool {
+        turn_epoch: u64,
+        user_text: String,
         reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
     },
     RecordCancelledToolResponse {
@@ -901,6 +917,23 @@ impl P1aSessionPort for WorkerP1aSessionPort {
         })
     }
 
+    fn speak_direct_for_suppressed_tool<'a>(
+        &'a self,
+        turn_epoch: u64,
+        user_text: String,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::SpeakDirectForSuppressedTool {
+                turn_epoch,
+                user_text,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
     fn record_cancelled_tool_response<'a>(
         &'a self,
         call_id: String,
@@ -992,6 +1025,7 @@ struct InMemorySessionInner {
     cancel_task_calls: Vec<String>,
     confirm_tool_calls: Vec<(String, bool)>,
     injected_tool_responses: Vec<(String, u64, String)>,
+    suppressed_tool_direct_speaks: Vec<(u64, String)>,
     cancelled_tool_responses: Vec<(String, u64, String)>,
     active_push: Option<(u64, tokio_mpsc::UnboundedSender<P1aServerPush>)>,
 }
@@ -1065,6 +1099,13 @@ impl InMemoryP1aSessionPort {
         self.inner
             .lock()
             .map(|g| g.injected_tool_responses.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn suppressed_tool_direct_speaks(&self) -> Vec<(u64, String)> {
+        self.inner
+            .lock()
+            .map(|g| g.suppressed_tool_direct_speaks.clone())
             .unwrap_or_default()
     }
 
@@ -1349,6 +1390,52 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
         {
             g.active_push = None;
         }
+    }
+
+    fn speak_direct_for_suppressed_tool<'a>(
+        &'a self,
+        turn_epoch: u64,
+        user_text: String,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            g.suppressed_tool_direct_speaks
+                .push((turn_epoch, user_text.clone()));
+            let c_idx = g.next_chunk_index;
+            g.next_chunk_index += 1;
+            Ok(Some(LiveP1aChunkOutput {
+                chunk_index: c_idx,
+                turn_id: turn_epoch,
+                state: P1aLiveState::Speaking,
+                event: Some("UTTERANCE_EOS".into()),
+                flush_playback: false,
+                text_delta: format!("直接回答：{user_text}"),
+                audio_pcm_24k: Some(vec![0.05_f32; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK]),
+                p_spk: 0.0,
+                p_bc: 0.0,
+                p_barge: 0.0,
+                rms_db: -40.0,
+                snr_db: 0.0,
+                is_speech: false,
+                latency_ms: 8.0,
+                gate_ms: 0.0,
+                ttfa_mixed_ms: Some(12.0),
+                ttfa_first_audio_ms: Some(16.0),
+                audio_temperature: g.audio_temperature,
+                clause_index: 1,
+                turn_audio_ms: 160,
+                echo_corr: 0.0,
+                echo_resid_rms_db: -40.0,
+                echo_suppressed: false,
+                needs_post_turn_asr: false,
+                kv_compacted: true,
+                tool_trigger: None,
+            }))
+        })();
+        Box::pin(async move { res })
     }
 
     fn inject_tool_response_and_speak<'a>(
@@ -2548,7 +2635,9 @@ async fn handle_ws_session_async(
         return;
     }
 
-    // Fresh connection cleanly resets the live P1a session to a known listening state.
+    // Fresh connection cleanly cancels any lingering background tasks/announcements from a prior
+    // (possibly superseded) connection and resets the live P1a session to a known listening state.
+    state.tool_runtime.background_hub.cancel_all();
     let active_temp = match state
         .session
         .reset(
@@ -3241,9 +3330,11 @@ async fn handle_ws_session_async(
                                 break;
                             }
                         }
+                        let mut post_turn_asr_text: Option<String> = None;
                         if out.needs_post_turn_asr
                             && let Ok(Some(tr)) = state.session.run_post_turn_asr().await
                         {
+                            post_turn_asr_text = Some(tr.text.clone());
                             eprintln!(
                                 "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} interrupted={} kv_compacted={} text={:?}",
                                 tr.turn_id, tr.asr_ms, tr.interrupted, tr.kv_compacted, tr.text,
@@ -3279,10 +3370,66 @@ async fn handle_ws_session_async(
                             }
                         }
                         if state.meta.tools_enabled {
-                            if let Some(trigger) = out.tool_trigger {
-                                tool_coordinator
-                                    .handle_tool_trigger(trigger, push_tx.clone())
-                                    .await;
+                            if let Some(mut trigger) = out.tool_trigger {
+                                if trigger.user_text.trim().is_empty()
+                                    && let Some(ref text) = post_turn_asr_text
+                                {
+                                    trigger.user_text = text.clone();
+                                }
+                                if !builtin_tool_matches_user_intent(
+                                    &trigger.call.name,
+                                    &trigger.user_text,
+                                ) {
+                                    eprintln!(
+                                        "[serve-p1a ws#{my_epoch}] TOOL_CALL_SUPPRESSED tool={} user_text={:?}",
+                                        trigger.call.name, trigger.user_text,
+                                    );
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "tool_call_suppressed",
+                                        json!({
+                                            "call_id": trigger.call_id,
+                                            "tool_name": trigger.call.name,
+                                            "turn_epoch": trigger.turn_epoch,
+                                            "user_text": trigger.user_text,
+                                        }),
+                                    );
+                                    if let Ok(Some(direct_out)) = state
+                                        .session
+                                        .speak_direct_for_suppressed_tool(
+                                            trigger.turn_epoch,
+                                            trigger.user_text,
+                                        )
+                                        .await
+                                    {
+                                        let tel = P1aServerMessage::from_chunk_output(&direct_out);
+                                        if let Err(e) =
+                                            write_ws_server_msg_async(&mut writer, &tel).await
+                                        {
+                                            disconnect_reason =
+                                                format!("write_direct_telemetry_error: {e}");
+                                            break;
+                                        }
+                                        if let Some(ref pcm_24k) = direct_out.audio_pcm_24k
+                                            && !pcm_24k.is_empty()
+                                        {
+                                            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
+                                            if let Err(e) = write_ws_with_timeout(
+                                                write_ws_binary_async(&mut writer, &raw),
+                                            )
+                                            .await
+                                            {
+                                                disconnect_reason =
+                                                    format!("write_direct_audio_error: {e}");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    tool_coordinator
+                                        .handle_tool_trigger(trigger, push_tx.clone())
+                                        .await;
+                                }
                             } else if out.flush_playback
                                 || out.state == P1aLiveState::BargeIn
                                 || matches!(
@@ -3311,7 +3458,11 @@ async fn handle_ws_session_async(
     }
 
     tool_coordinator.cancel_all_silent(false);
-    state.tool_runtime.background_hub.cancel_all();
+    // Only clear shared BackgroundTaskHub when this connection is still the active owner so a
+    // superseded connection exiting late cannot cancel tasks spawned by the newer ws_epoch.
+    if state.active_ws_epoch.load(Ordering::Acquire) == my_epoch {
+        state.tool_runtime.background_hub.cancel_all();
+    }
     reader_task.abort();
     eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
     state.event_logger.log(
@@ -3796,6 +3947,18 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                             &tool_call_xml,
                             &response_text,
                         );
+                        if let Ok(mut guard) = worker_stats.lock() {
+                            *guard = session.runtime_stats();
+                        }
+                        let _ = reply.send(res);
+                    }
+                    WorkerCmd::SpeakDirectForSuppressedTool {
+                        turn_epoch,
+                        user_text,
+                        reply,
+                    } => {
+                        let res =
+                            session.speak_direct_for_suppressed_tool(turn_epoch, &user_text);
                         if let Ok(mut guard) = worker_stats.lock() {
                             *guard = session.runtime_stats();
                         }
@@ -5179,6 +5342,9 @@ mod tests {
                     WorkerCmd::InjectToolResponseAndSpeak { reply, .. } => {
                         let _ = reply.send(Ok(None));
                     }
+                    WorkerCmd::SpeakDirectForSuppressedTool { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
                     WorkerCmd::RecordCancelledToolResponse { reply, .. } => {
                         let _ = reply.send(Ok(()));
                     }
@@ -5406,7 +5572,7 @@ mod tests {
                 assert!(elapsed_ms.unwrap_or(999) < 250);
                 let s = summary.expect("summary");
                 assert!(
-                    s.contains("星期") && s.contains("UTC"),
+                    s.contains("星期") && s.contains("time") && !s.contains("UTC"),
                     "unexpected time summary: {s}"
                 );
             }
@@ -6495,6 +6661,209 @@ mod tests {
         }
         assert!(saw_bg_completed);
         assert_eq!(ran.load(Ordering::Acquire), 1);
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn ws_reconnect_and_supersede_cleanly_reset_session_and_background_hub() {
+        let mut registry = ToolRegistry::with_builtins();
+        registry.register(Arc::new(crate::tool_runtime::AsyncToolExecutor::new(
+            crate::tool_runtime::ToolSpec {
+                name: "mcp_long_job".into(),
+                description: "slow background job".into(),
+                parameters_schema: json!({"type": "object"}),
+                side_effect: ToolSideEffect::ReadOnly,
+                mode: ToolExecMode::Background,
+            },
+            |_args| async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("never finishes".to_string())
+            },
+        )));
+
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        // ws#1 chunk 0 triggers a long-running background task (bg-1).
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            0,
+            "tc-ws1-bg",
+            1,
+            "帮我放后台慢慢查",
+            "mcp_long_job",
+            "<tool_call>\n<function=mcp_long_job>\n</function>\n</tool_call>",
+        )));
+        // ws#2 chunk 0 triggers another background task; its id must restart at bg-1 and survive
+        // ws#1's late disconnect cleanup.
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            0,
+            "tc-ws2-bg",
+            1,
+            "新会话后台任务",
+            "mcp_long_job",
+            "<tool_call>\n<function=mcp_long_job>\n</function>\n</tool_call>",
+        )));
+
+        let bg_hub = Arc::new(BackgroundTaskHub::default());
+        let tool_runtime = P1aToolRuntimeHandle {
+            registry: Arc::new(registry),
+            background_hub: Arc::clone(&bg_hub),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+        )
+        .await;
+
+        let mut ws1 = AsyncTestWsClient::connect(server.addr, "PPPPPPPPPPPPPPPPPPPPPP==").await;
+        assert!(matches!(
+            ws1.recv_server_msg().await,
+            P1aServerMessage::Ready {
+                session_epoch: 1,
+                ..
+            }
+        ));
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        ws1.send_binary(&pcm).await;
+        assert!(matches!(
+            ws1.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        let mut ws1_started_bg1 = false;
+        for _ in 0..8 {
+            if let Some(WsMessage::Text(txt)) = ws1.recv_raw().await
+                && let Ok(P1aServerMessage::BackgroundTaskEvent {
+                    task_id,
+                    status: AsyncTaskStatus::Running,
+                    ..
+                }) = serde_json::from_str::<P1aServerMessage>(&txt)
+            {
+                assert_eq!(task_id, "bg-1");
+                ws1_started_bg1 = true;
+                break;
+            }
+        }
+        assert!(ws1_started_bg1);
+        assert_eq!(bg_hub.running_count(), 1);
+
+        // Supersede ws#1 with ws#2 without closing ws#1 first: ws#2 must cancel ws#1's bg-1,
+        // reset the session, and reset task numbering back to bg-1.
+        let mut ws2 = AsyncTestWsClient::connect(server.addr, "QQQQQQQQQQQQQQQQQQQQQQ==").await;
+        assert!(matches!(
+            ws2.recv_server_msg().await,
+            P1aServerMessage::Ready {
+                session_epoch: 2,
+                ..
+            }
+        ));
+        assert_eq!(port.reset_calls().len(), 2);
+        assert_eq!(bg_hub.running_count(), 0);
+        assert_eq!(bg_hub.pending_announcement_count(), 0);
+
+        // Start a fresh background task on ws#2; ws#1's superseded teardown must NOT cancel it.
+        ws2.send_binary(&pcm).await;
+        assert!(matches!(
+            ws2.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        let mut ws2_started_bg1 = false;
+        for _ in 0..8 {
+            if let Some(WsMessage::Text(txt)) = ws2.recv_raw().await
+                && let Ok(P1aServerMessage::BackgroundTaskEvent {
+                    task_id,
+                    status: AsyncTaskStatus::Running,
+                    ..
+                }) = serde_json::from_str::<P1aServerMessage>(&txt)
+            {
+                assert_eq!(task_id, "bg-1", "task_id must restart at bg-1 after reset");
+                ws2_started_bg1 = true;
+                break;
+            }
+        }
+        assert!(ws2_started_bg1);
+        // Drain ws#1 superseded notice and confirm ws#2's task stays alive.
+        let _ = ws1.recv_raw().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bg_hub.running_count(), 1);
+
+        // Clean client_close on ws#2 must cancel its own background task.
+        ws2.send_close().await;
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws2.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame on ws2");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bg_hub.running_count(), 0);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn misfired_builtin_get_current_time_on_context_question_is_suppressed_with_zero_tool_events()
+     {
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let mut trig = make_tool_trigger_chunk(
+            0,
+            "tc-misfire-1",
+            1,
+            "",
+            "get_current_time",
+            "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>",
+        );
+        trig.needs_post_turn_asr = true;
+        port.push_chunk_outcome(Ok(trig));
+        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
+            turn_id: 1,
+            text: "你现在的上下文有多长怎么感觉你的上下文不是很长的样子".into(),
+            asr_ms: 22.0,
+            interrupted: false,
+            kv_compacted: false,
+        })));
+
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            P1aToolRuntimeHandle::default(),
+        )
+        .await;
+
+        let mut ws = AsyncTestWsClient::connect(server.addr, "RRRRRRRRRRRRRRRRRRRRRR==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        ws.send_binary(&pcm).await;
+        // 1. Trigger telemetry
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        // 2. Post-turn ASR
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::UserTranscript { .. }
+        ));
+        // 3. Immediate direct spoken reply (NO ToolCallEvent at all!)
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry {
+                state, text_delta, ..
+            } => {
+                assert_eq!(state, "SPEAKING");
+                assert!(text_delta.contains("直接回答：你现在的上下文有多长"));
+            }
+            other => {
+                panic!("expected direct spoken Telemetry without ToolCallEvent, got {other:?}")
+            }
+        }
+        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
+        assert!(port.injected_tool_responses().is_empty());
+        assert_eq!(port.suppressed_tool_direct_speaks().len(), 1);
 
         ws.send_close().await;
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));

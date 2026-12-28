@@ -162,16 +162,27 @@ pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAu
         }
     }
 
-    // 2. Soft character cap — only break at a safe non-ASCII-word boundary.
+    // 2. Soft character cap — prefer clean whitespace boundaries near the cap and avoid cutting
+    // right after the first Hanzi of a new Chinese word (e.g. "2026-12-28 星 | 期一").
     let soft_cap = if is_first_clause {
         cfg.first_clause_max_chars
     } else {
         cfg.clause_max_chars
     };
+    let ends_with_ws = accumulated.chars().last().is_some_and(char::is_whitespace);
+    if ends_with_ws && vis >= cfg.min_clause_chars && vis >= soft_cap.saturating_sub(3) {
+        return true;
+    }
     if vis >= soft_cap {
-        let ends_with_ws = accumulated.chars().last().is_some_and(char::is_whitespace);
-        if ends_with_ws || !is_ascii_word_interior(last) {
+        if ends_with_ws {
             return true;
+        }
+        if !is_ascii_word_interior(last) {
+            let starts_new_cjk_word = is_cjk(last) && prev.is_some_and(|p| !is_cjk(p));
+            let mid_weekday_word = trimmed.ends_with('星') || trimmed.ends_with("星期");
+            if (!starts_new_cjk_word && !mid_weekday_word) || vis >= soft_cap.saturating_add(4) {
+                return true;
+            }
         }
         // Hard safety valve so an unpunctuated huge ASCII token cannot buffer indefinitely.
         if vis >= soft_cap.saturating_add(16) {
@@ -532,5 +543,32 @@ mod tests {
         assert_eq!(q.queued_samples(), 0);
         assert!(q.pop_clause_text().is_none());
         assert!(q.is_turn_drained());
+    }
+
+    #[test]
+    fn clause_splitter_prefers_whitespace_near_cap_and_avoids_splitting_cjk_word_start() {
+        let cfg = ClauseAudioConfig::default();
+        for text in [
+            "你好！当前时间是 2026-12-28 星期一 15:26。",
+            "当前是2026年12月28日星期一，时间15:57。",
+            "今天是 2026 年 12 月 28 日，星期一。",
+            "今天是2026年12月28日星期一。",
+        ] {
+            let clauses = split_text_into_clauses(text, cfg);
+            assert!(
+                clauses.iter().any(|c| c.contains("星期一")),
+                "must not split 星期一 across clauses for {text:?}: {clauses:?}"
+            );
+            assert!(
+                clauses.iter().any(|c| c.contains("2026")),
+                "must not split year 2026 across clauses for {text:?}: {clauses:?}"
+            );
+            assert!(
+                !clauses
+                    .iter()
+                    .any(|c| c.ends_with('星') || c.ends_with("星期")),
+                "must not cut mid-weekday in {text:?}: {clauses:?}"
+            );
+        }
     }
 }
