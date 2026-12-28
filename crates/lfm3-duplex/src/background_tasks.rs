@@ -74,7 +74,7 @@ const SESSION_SUMMARY_SYSTEM_PROMPT: &str = "你是全双工中文语音对话�
 不使用 Markdown、项目符号或角色标签，直接输出摘要正文。";
 
 /// Default timeout ceiling (seconds) for an asynchronous background `Session summary` call.
-pub const DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS: u64 = 30;
 
 /// Default cooldown (seconds) after a failed `Session summary` request before retrying.
 pub const DEFAULT_SESSION_SUMMARY_FAILURE_COOLDOWN_SECS: u64 = 30;
@@ -427,11 +427,13 @@ pub async fn call_session_summary_provider(
         .timeout
         .min(Duration::from_secs(DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS));
     let messages = build_session_summary_messages(existing_summary, evicted_entries);
+    // Omit `max_tokens` (matching `call_capability_provider`) so reasoning-capable providers such
+    // as `group/never-stuck` do not exhaust a small token cap inside `reasoning_content` and emit
+    // empty `content`; `truncate_session_summary` strictly enforces `<= 180` chars / `<= 200` tok.
     let body = json!({
         "model": model,
         "messages": messages,
         "stream": false,
-        "max_tokens": SESSION_SUMMARY_MAX_TOKENS,
     });
 
     let fut = tokio::task::spawn_blocking(move || -> Result<String> {
@@ -1550,9 +1552,12 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(65)).await;
 
-        // Spawn local mock OpenAI HTTP server returning an oversized summary (>220 chars).
+        // Spawn local mock OpenAI HTTP server returning an oversized summary (>220 chars)
+        // alongside `reasoning_content`, and verify `max_tokens` is omitted from the request.
+        assert_eq!(DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS, 30);
         let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<Value>();
         let server_task = tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
                 let (read_half, mut write_half) = stream.into_split();
@@ -1567,9 +1572,13 @@ mod tests {
                     if content_len > 0 {
                         let _ = reader.read_exact(&mut body).await;
                     }
+                    if let Ok(parsed_req) = serde_json::from_slice::<Value>(&body) {
+                        let _ = req_tx.send(parsed_req);
+                    }
                     let resp = json!({
                         "choices": [{
                             "message": {
+                                "reasoning_content": "先梳理用户诉求与已确认住宿偏好，再压缩成不超过150字的中文记忆。",
                                 "content": format!("用户下周去东京出差，偏好新宿附近酒店。{}", "补充背景信息。".repeat(30))
                             }
                         }]
@@ -1598,6 +1607,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let captured_req = tokio::time::timeout(Duration::from_secs(3), req_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            captured_req.get("max_tokens").is_none(),
+            "session summary request must omit max_tokens for reasoning backends: {captured_req}"
+        );
+        assert_eq!(captured_req["stream"], json!(false));
+        assert_eq!(captured_req["model"], json!("group/never-stuck"));
         assert_eq!(epoch, 0);
         assert_eq!(up_to_seq, 5);
         let summary = summary_res.expect("mock HTTP summary must succeed");
