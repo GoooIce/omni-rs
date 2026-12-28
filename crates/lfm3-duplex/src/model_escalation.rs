@@ -838,6 +838,7 @@ fn stream_magpie_sse_blocking(
         "model": cfg.model,
         "messages": messages,
         "stream": true,
+        "reasoning_effort": "none",
     });
 
     // Use `first_timeout` as socket read timeout so slow-TTFT models (e.g. 1.29s–3s) receive
@@ -1102,7 +1103,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
-        fn read_full_http_request(stream: &mut std::net::TcpStream) {
+        fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
             let mut req_buf = Vec::new();
             let mut tmp = [0u8; 1024];
             let mut header_end = None;
@@ -1133,13 +1134,18 @@ mod tests {
                     req_buf.extend_from_slice(&tmp[..n]);
                 }
             }
+            String::from_utf8_lossy(&req_buf).into_owned()
         }
 
         let server_thread = std::thread::spawn(move || {
             // Request 1: normal multi-chunk SSE with reasoning_content + content + [DONE].
             {
                 let (mut stream, _) = listener.accept().unwrap();
-                read_full_http_request(&mut stream);
+                let req_raw = read_full_http_request(&mut stream);
+                assert!(
+                    req_raw.contains("\"reasoning_effort\":\"none\""),
+                    "SSE escalation request must disable reasoning for low-TTFT voice playback: {req_raw}"
+                );
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
                 );
@@ -1160,7 +1166,11 @@ mod tests {
             // Request 2: slow multi-chunk SSE cancelled cooperatively right after clause 1.
             {
                 let (mut stream, _) = listener.accept().unwrap();
-                read_full_http_request(&mut stream);
+                let req_raw = read_full_http_request(&mut stream);
+                assert!(
+                    req_raw.contains("\"reasoning_effort\":\"none\""),
+                    "SSE escalation request must disable reasoning for low-TTFT voice playback: {req_raw}"
+                );
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 );

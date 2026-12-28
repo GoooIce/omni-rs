@@ -456,7 +456,7 @@ pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Val
             criteria.insert(
                 ESCALATE_FOREGROUND_CHOICE.to_string(),
                 Value::String(
-                    "Knowledge QA, tech/code/math reasoning, multi-constraint explanations, jokes/stories, emotional comfort, or unbacked live info (e.g. weather)."
+                    "Knowledge QA, tech/code/math reasoning, multi-constraint explanations, jokes/stories, emotional comfort, or unbacked live info/device control (e.g. weather, open app)."
                         .to_string(),
                 ),
             );
@@ -479,7 +479,7 @@ pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Val
         }
 
         let instructions = if req.allow_escalation {
-            "Pick one route: front_direct for simple greeting/recall/ack, escalate_foreground for QA/reasoning/jokes/comfort/unbacked live info, a matching tool, or delegate_background for heavy async research."
+            "Pick one route: front_direct for simple greeting/recall/ack, escalate_foreground for QA/reasoning/jokes/comfort/unbacked live info or app control, a matching tool, or delegate_background for heavy async research."
         } else {
             "Pick one route: front_direct for normal chat/QA/jokes/math, a matching tool, or delegate_background for heavy async research."
         };
@@ -1085,6 +1085,12 @@ mod tests {
             .unwrap();
         assert!(criteria.contains_key(FRONT_DIRECT_CHOICE));
         assert!(criteria.contains_key(ESCALATE_FOREGROUND_CHOICE));
+        assert!(
+            criteria[ESCALATE_FOREGROUND_CHOICE]
+                .as_str()
+                .unwrap()
+                .contains("open app")
+        );
         assert!(criteria.contains_key("get_current_time"));
         assert!(criteria.contains_key("delegate_background"));
         assert!(!criteria.contains_key("none"));
