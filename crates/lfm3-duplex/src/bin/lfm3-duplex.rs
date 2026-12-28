@@ -1,27 +1,25 @@
-//! CLI for inspecting the `lfm3-duplex-v1` contract, running deterministic offline Chinese
-//! full-duplex simulations, and running real compiled Metal/CPU `LFM3-Omni-2B` 160 ms evaluation.
+//! CLI for inspecting the `lfm3-duplex-v1` contract, validating `FrontModelPolicy`,
+//! and running real compiled Metal/CPU `P1aContinuous` full-duplex evaluation & live serving.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Instant,
 };
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use lfm3_duplex::{
-    AUDIO_OUT_SAMPLE_RATE, CODEBOOKS_PER_FRAME, DEFAULT_DUPLEX_SYSTEM_PROMPT, DemoScenario,
-    DemoServerConfig, DuplexContract, DuplexEngineConfig, DuplexLayout, FrontModelPolicy,
-    FrontModelSpec, Lfm3DuplexEngine, LiveMicConditionerConfig, P1aBackend, P1aDuplexEngine,
-    P1aPrecision, P1aRunSpec, P1aServerConfig, load_episodes_jsonl, run_demo_scenario, serve_demo,
-    serve_p1a, summarize_eval_predictions, summarize_p1a_outputs,
-    transcribe_24k_batch_with_stock_lfm3, validate_front_model_spec_with_policy,
+    AUDIO_OUT_SAMPLE_RATE, CODEBOOKS_PER_FRAME, DuplexContract, FrontModelPolicy, FrontModelSpec,
+    LiveMicConditionerConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig, load_episodes_jsonl,
+    serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
+    validate_front_model_spec_with_policy,
 };
 
 #[derive(Parser, Debug)]
 #[command(
     name = "lfm3-duplex",
-    about = "Time-sliced 160 ms full-duplex contract inspector, simulator, and Metal/CPU runner"
+    about = "160 ms P1aContinuous full-duplex contract inspector, policy guard, evaluator, and live server"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,21 +33,6 @@ enum Command {
         /// Optional output path; writes to stdout when omitted.
         #[arg(short, long)]
         output: Option<PathBuf>,
-    },
-    /// Run deterministic offline Chinese duplex simulation scenarios.
-    Simulate {
-        /// Scenario to execute (defaults to all scenarios).
-        #[arg(short, long, value_enum, default_value_t = ScenarioArg::All)]
-        scenario: ScenarioArg,
-        /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
-        #[arg(long)]
-        allow_experimental_loop: bool,
-        /// Maximum allowed loop passes when `--allow-experimental-loop` is set (must be >= 2).
-        #[arg(long, default_value_t = 2)]
-        max_loop_passes: usize,
-        /// Emit structured JSON instead of a human-readable summary.
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect and validate a candidate front-model configuration against `FrontModelPolicy`.
     CheckPolicy {
@@ -69,131 +52,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run real compiled Metal/CPU LFM3-Omni 160 ms full-duplex inference on held-out JSONL episodes.
-    EvalReal(Box<EvalRealArgs>),
     /// Run real compiled Metal/CPU `P1aContinuous` closed-loop full-duplex evaluation on frozen V14c + P1aGatesV2.
     EvalP1a(Box<EvalP1aArgs>),
     /// Launch a local WebSocket + Browser AEC voice console running real-time `P1aContinuous` on frozen V14c.
     ServeP1a(Box<ServeP1aArgs>),
-    /// Launch a local interactive web UI for live 160 ms Chinese full-duplex voice & preset replay.
-    Demo(Box<DemoArgs>),
-}
-
-#[derive(clap::Args, Debug)]
-struct DemoArgs {
-    /// Standalone or merged LFM3-Omni-2B checkpoint directory.
-    #[arg(long)]
-    model: PathBuf,
-    /// Host interface to bind (defaults to localhost `127.0.0.1`).
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
-    /// TCP port to listen on.
-    #[arg(long, default_value_t = 8866)]
-    port: u16,
-    /// Compute backend (`auto`, `metal`, or `cpu`).
-    #[arg(long, value_enum, default_value_t = P1aBackend::Auto)]
-    backend: P1aBackend,
-    /// Floating-point precision (`f16` or `f32`).
-    #[arg(long, value_enum, default_value_t = P1aPrecision::F16)]
-    precision: P1aPrecision,
-    /// Optional dataset directory containing `test.jsonl` & `audio_cache/` for 1-click real-audio presets.
-    /// Defaults to `artifacts/lfm3_duplex/synth_real_v6` when present on disk.
-    #[arg(long)]
-    dataset_dir: Option<PathBuf>,
-    /// Optional override for max spoken text tokens decoded per 160 ms chunk.
-    #[arg(long)]
-    max_text_tokens: Option<usize>,
-    /// Optional layout override (`v6_onset_only`, `v4_compact`, or `v3`).
-    #[arg(long)]
-    layout: Option<String>,
-    /// DepthDecoder sampling temperature (official LFM3-Omni default: 0.4).
-    #[arg(long, default_value_t = 0.4)]
-    audio_temperature: f32,
-    /// DepthDecoder repetition penalty (official LFM3-Omni default: 1.2).
-    #[arg(long, default_value_t = 1.2)]
-    audio_rep_penalty: f32,
-    /// DepthDecoder repetition window in frames (official LFM3-Omni default: 64).
-    #[arg(long, default_value_t = 64)]
-    audio_rep_window: usize,
-    /// Deterministic base seed for DepthDecoder sampling.
-    #[arg(long, default_value_t = 20_261_218)]
-    seed: u64,
-    /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
-    #[arg(long)]
-    allow_experimental_loop: bool,
-    /// Maximum allowed loop passes when `--allow-experimental-loop` is set (must be >= 2).
-    #[arg(long, default_value_t = 2)]
-    max_loop_passes: usize,
-}
-
-#[derive(clap::Args, Debug)]
-struct EvalRealArgs {
-    /// Standalone or merged LFM3-Omni-2B checkpoint directory.
-    #[arg(long)]
-    model: PathBuf,
-    /// Held-out episodes JSONL (e.g. `artifacts/lfm3_duplex/synth_real_v6/test.jsonl`).
-    #[arg(long)]
-    test_jsonl: PathBuf,
-    /// Dataset root for resolving relative `audio_in_wav` paths (defaults to parent of `--test-jsonl`).
-    #[arg(long)]
-    dataset_dir: Option<PathBuf>,
-    /// Output per-episode predictions JSONL (compatible with `eval_zh_duplex.py`).
-    #[arg(long)]
-    output_preds: PathBuf,
-    /// Optional directory to export Rust-synthesized 24 kHz WAV samples.
-    #[arg(long)]
-    samples_dir: Option<PathBuf>,
-    /// Optional path to write the latency & 3-way decision summary JSON.
-    #[arg(long)]
-    summary_json: Option<PathBuf>,
-    /// Optional unmodified stock LFM3-Omni-2B directory for post-run Chinese ASR transcription.
-    #[arg(long)]
-    asr_model: Option<PathBuf>,
-    /// Compute backend (`auto`, `metal`, or `cpu`).
-    #[arg(long, value_enum, default_value_t = P1aBackend::Auto)]
-    backend: P1aBackend,
-    /// Floating-point precision (`f16` or `f32`).
-    #[arg(long, value_enum, default_value_t = P1aPrecision::F16)]
-    precision: P1aPrecision,
-    /// Optional limit on the number of episodes evaluated.
-    #[arg(long)]
-    max_episodes: Option<usize>,
-    /// Optional limit on the number of chunks evaluated per episode (useful for fast parity checks).
-    #[arg(long)]
-    max_chunks: Option<usize>,
-    /// Optional override for max spoken text tokens decoded per 160 ms chunk.
-    #[arg(long)]
-    max_text_tokens: Option<usize>,
-    /// Max 24 kHz WAV samples saved to `--samples-dir` (prioritizes 1 per spoken family first).
-    #[arg(long, default_value_t = 4)]
-    save_sample_limit: usize,
-    /// Optional filename prefix for exported WAV samples.
-    #[arg(long, default_value = "rust_metal_v6")]
-    sample_prefix: String,
-    /// Optional layout override (`v6_onset_only`, `v4_compact`, or `v3`).
-    #[arg(long)]
-    layout: Option<String>,
-    /// DepthDecoder sampling temperature (official LFM3-Omni default: 0.4).
-    #[arg(long, default_value_t = 0.4)]
-    audio_temperature: f32,
-    /// DepthDecoder repetition penalty (official LFM3-Omni default: 1.2).
-    #[arg(long, default_value_t = 1.2)]
-    audio_rep_penalty: f32,
-    /// DepthDecoder repetition window in frames (official LFM3-Omni default: 64).
-    #[arg(long, default_value_t = 64)]
-    audio_rep_window: usize,
-    /// Deterministic base seed for DepthDecoder sampling.
-    #[arg(long, default_value_t = 20_261_218)]
-    seed: u64,
-    /// Capture per-chunk decision logits, text token IDs, and top-1 logits for parity checks.
-    #[arg(long)]
-    capture_parity: bool,
-    /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
-    #[arg(long)]
-    allow_experimental_loop: bool,
-    /// Maximum allowed loop passes when `--allow-experimental-loop` is set (must be >= 2).
-    #[arg(long, default_value_t = 2)]
-    max_loop_passes: usize,
 }
 
 #[derive(clap::Args, Debug)]
@@ -270,16 +132,6 @@ struct ServeP1aArgs {
     log_file: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ScenarioArg {
-    All,
-    Backchannel,
-    BargeIn,
-    SideTalk,
-    AsyncDelegation,
-    Compaction,
-}
-
 fn resolve_front_model_policy(
     allow_experimental_loop: bool,
     max_loop_passes: usize,
@@ -323,65 +175,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{json}");
             }
         }
-        Command::Simulate {
-            scenario,
-            allow_experimental_loop,
-            max_loop_passes,
-            json,
-        } => {
-            let policy = resolve_front_model_policy(allow_experimental_loop, max_loop_passes)?;
-            let selected: Vec<DemoScenario> = match scenario {
-                ScenarioArg::All => DemoScenario::ALL.to_vec(),
-                ScenarioArg::Backchannel => vec![DemoScenario::Backchannel],
-                ScenarioArg::BargeIn => vec![DemoScenario::BargeIn],
-                ScenarioArg::SideTalk => vec![DemoScenario::SideTalk],
-                ScenarioArg::AsyncDelegation => vec![DemoScenario::AsyncDelegation],
-                ScenarioArg::Compaction => vec![DemoScenario::Compaction],
-            };
-            let mut summaries = Vec::with_capacity(selected.len());
-            for item in selected {
-                summaries.push(run_demo_scenario(item)?);
-            }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&summaries)?);
-            } else {
-                println!("FrontModelPolicy: {policy}");
-                for summary in summaries {
-                    println!(
-                        "[{}] {} (chunks={}, spoken={}, silent={}, depth_calls={}, depth_skips={}, actions={}, payloads={}, compactions={}, deferred={})",
-                        summary.scenario.id(),
-                        summary.description,
-                        summary.telemetry.chunks_processed,
-                        summary.telemetry.spoken_chunks,
-                        summary.telemetry.silent_chunks,
-                        summary.telemetry.depth_decoder_calls,
-                        summary.telemetry.depth_decoder_skips,
-                        summary.telemetry.actions_dispatched,
-                        summary.telemetry.external_payloads_drained,
-                        summary.telemetry.compactions_executed,
-                        summary.telemetry.compactions_deferred_for_speech,
-                    );
-                    for entry in &summary.timeline {
-                        println!(
-                            "  #{:02} {:>4}ms | {:<6} | skip_dd={:<5} | actions={} | payloads={:?} | compact={}/pending={} | {}",
-                            entry.chunk_index,
-                            entry.timestamp_ms,
-                            entry.mode,
-                            entry.depth_decoder_skipped,
-                            entry.dispatched_actions,
-                            entry.drained_payload_statuses,
-                            entry.compaction_triggered,
-                            entry.compaction_pending,
-                            if entry.spoken_text.is_empty() {
-                                "<silent>"
-                            } else {
-                                &entry.spoken_text
-                            }
-                        );
-                    }
-                }
-            }
-        }
         Command::CheckPolicy {
             allow_experimental_loop,
             max_loop_passes,
@@ -409,228 +202,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        Command::EvalReal(args) => run_eval_real(*args)?,
         Command::EvalP1a(args) => run_eval_p1a(*args)?,
         Command::ServeP1a(args) => run_serve_p1a(*args)?,
-        Command::Demo(args) => run_demo(*args)?,
     }
-    Ok(())
-}
-
-fn run_demo(args: DemoArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let policy = resolve_front_model_policy(args.allow_experimental_loop, args.max_loop_passes)?;
-    let device = args.backend.resolve_device()?;
-    let precision = args.precision.to_omni_precision();
-    precision.validate_device(&device)?;
-
-    let layout = match args.layout.as_deref() {
-        Some(name) => DuplexLayout::from_name(name)?,
-        None => DuplexLayout::V6OnsetOnly,
-    };
-    let max_text_tokens = args
-        .max_text_tokens
-        .unwrap_or_else(|| layout.default_max_text_tokens());
-
-    let dataset_dir = match args.dataset_dir {
-        Some(dir) => Some(dir),
-        None => {
-            let default_dir = PathBuf::from("artifacts/lfm3_duplex/synth_real_v6");
-            default_dir.is_dir().then_some(default_dir)
-        }
-    };
-
-    let engine_config = DuplexEngineConfig {
-        layout,
-        system_prompt: DEFAULT_DUPLEX_SYSTEM_PROMPT.into(),
-        max_text_tokens_per_chunk: max_text_tokens,
-        max_action_tokens: 28,
-        audio_temperature: args.audio_temperature,
-        audio_repetition_penalty: args.audio_rep_penalty,
-        audio_repetition_window: args.audio_rep_window,
-        seed: args.seed,
-        capture_parity: false,
-        policy,
-    };
-
-    serve_demo(DemoServerConfig {
-        model_dir: args.model,
-        host: args.host,
-        port: args.port,
-        backend_label: args.backend.resolved_label().to_string(),
-        precision,
-        device,
-        engine_config,
-        dataset_dir,
-    })?;
-    Ok(())
-}
-
-fn run_eval_real(args: EvalRealArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let policy = resolve_front_model_policy(args.allow_experimental_loop, args.max_loop_passes)?;
-    let device = args.backend.resolve_device()?;
-    let precision = args.precision.to_omni_precision();
-    precision.validate_device(&device)?;
-
-    let layout = match args.layout.as_deref() {
-        Some(name) => DuplexLayout::from_name(name)?,
-        None => DuplexLayout::V6OnsetOnly,
-    };
-    let max_text_tokens = args
-        .max_text_tokens
-        .unwrap_or_else(|| layout.default_max_text_tokens());
-
-    let cfg = DuplexEngineConfig {
-        layout,
-        system_prompt: DEFAULT_DUPLEX_SYSTEM_PROMPT.into(),
-        max_text_tokens_per_chunk: max_text_tokens,
-        max_action_tokens: 28,
-        audio_temperature: args.audio_temperature,
-        audio_repetition_penalty: args.audio_rep_penalty,
-        audio_repetition_window: args.audio_rep_window,
-        seed: args.seed,
-        capture_parity: args.capture_parity,
-        policy,
-    };
-
-    let load_t0 = Instant::now();
-    eprintln!(
-        "[lfm3-duplex] Loading {} ({precision:?}, device={device:?}, policy={policy})",
-        args.model.display()
-    );
-    let engine = Lfm3DuplexEngine::load(&args.model, precision, &device, cfg)?;
-    eprintln!(
-        "[lfm3-duplex] Loaded in {:.2}s (guard: loop_depth={}, layout={}, max_text_tokens={})",
-        load_t0.elapsed().as_secs_f64(),
-        engine.guard().loop_depth,
-        engine.config().layout.as_str(),
-        engine.config().max_text_tokens_per_chunk,
-    );
-
-    let warm_t0 = Instant::now();
-    engine.warmup()?;
-    eprintln!(
-        "[lfm3-duplex] Warmup complete in {:.2}s",
-        warm_t0.elapsed().as_secs_f64()
-    );
-
-    let dataset_dir = match args.dataset_dir {
-        Some(dir) => dir,
-        None => args
-            .test_jsonl
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
-    };
-    let mut episodes = load_episodes_jsonl(&args.test_jsonl)?;
-    if let Some(limit) = args.max_episodes {
-        episodes.truncate(limit);
-    }
-    if let Some(ref samples_dir) = args.samples_dir {
-        fs::create_dir_all(samples_dir)?;
-    }
-
-    let mut preds = Vec::with_capacity(episodes.len());
-    let mut recordings_for_asr: Vec<(usize, Vec<f32>)> = Vec::new();
-    let mut saved_samples = 0usize;
-    let mut saved_families: HashSet<String> = HashSet::new();
-
-    let eval_layout = engine.config().layout;
-    for (ep_idx, ep) in episodes.iter().enumerate() {
-        let should_save = args.samples_dir.is_some()
-            && ep.family != "side_talk"
-            && ((!saved_families.contains(&ep.family) && saved_samples < args.save_sample_limit)
-                || (saved_families.len() >= 4 && saved_samples < args.save_sample_limit));
-        let wav_path = if should_save {
-            args.samples_dir
-                .as_ref()
-                .map(|dir| dir.join(format!("{}_{}.wav", args.sample_prefix, ep.episode_id)))
-        } else {
-            None
-        };
-
-        let ep_t0 = Instant::now();
-        let (pred, pcm_24k_opt) = engine.run_episode(
-            ep,
-            &dataset_dir,
-            wav_path.as_deref(),
-            ep_idx,
-            args.max_chunks,
-        )?;
-        if pred.decoded_audio_wav.is_some() {
-            saved_samples += 1;
-            saved_families.insert(ep.family.clone());
-        }
-        if let Some(pcm_24k) = pcm_24k_opt {
-            recordings_for_asr.push((ep_idx, pcm_24k));
-        }
-
-        let ep_lats: Vec<f64> = pred.chunks.iter().map(|c| c.latency_ms).collect();
-        eprintln!(
-            "  [{:>2}/{}] {:<28} chunks={:<3} frames={:<3} p50={:>6.2}ms p95={:>6.2}ms wall={:.2}s",
-            ep_idx + 1,
-            episodes.len(),
-            ep.episode_id,
-            pred.chunks.len(),
-            pred.num_decoded_audio_frames,
-            lfm3_duplex::percentile(&ep_lats, 50.0),
-            lfm3_duplex::percentile(&ep_lats, 95.0),
-            ep_t0.elapsed().as_secs_f64(),
-        );
-        preds.push(pred);
-    }
-
-    let summary = summarize_eval_predictions(&preds, precision, eval_layout);
-
-    // Drop the merged duplex model before loading stock LFM3-Omni for frozen ASR scoring so peak
-    // unified GPU memory stays bounded to one checkpoint.
-    drop(engine);
-
-    if let Some(ref stock_model_dir) = args.asr_model {
-        let asr_t0 = Instant::now();
-        eprintln!(
-            "[lfm3-duplex] Transcribing {} spoken episodes via frozen stock {} ({precision:?})...",
-            recordings_for_asr.len(),
-            stock_model_dir.display()
-        );
-        let transcripts = transcribe_24k_batch_with_stock_lfm3(
-            stock_model_dir,
-            precision,
-            &device,
-            &recordings_for_asr,
-            128,
-        )?;
-        for (ep_idx, text) in transcripts {
-            preds[ep_idx].asr_transcript = Some(text);
-        }
-        // Populate empty string for silent-only episodes to match Python's prediction schema.
-        for pred in &mut preds {
-            if pred.asr_transcript.is_none() {
-                pred.asr_transcript = Some(String::new());
-            }
-        }
-        eprintln!(
-            "[lfm3-duplex] Stock ASR finished in {:.2}s",
-            asr_t0.elapsed().as_secs_f64()
-        );
-    }
-
-    // Write sorted JSONL predictions (compatible with `eval_zh_duplex.py`).
-    write_parent_dir(&args.output_preds)?;
-    let mut sorted_preds = preds;
-    sorted_preds.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
-    let mut lines = String::new();
-    for pred in &sorted_preds {
-        lines.push_str(&serde_json::to_string(pred)?);
-        lines.push('\n');
-    }
-    fs::write(&args.output_preds, lines)?;
-
-    let summary_json = serde_json::to_string_pretty(&summary)?;
-    if let Some(ref summary_path) = args.summary_json {
-        write_parent_dir(summary_path)?;
-        fs::write(summary_path, format!("{summary_json}\n"))?;
-    }
-    println!("{summary_json}");
     Ok(())
 }
 
@@ -852,7 +426,29 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lfm3_duplex::SpeakMode;
+    use lfm3_duplex::{P1aBackend, P1aPrecision, SpeakMode};
+
+    #[test]
+    fn retired_legacy_subcommands_are_rejected_while_contract_and_policy_remain() {
+        for retired in ["demo", "eval-real", "simulate"] {
+            assert!(
+                Cli::try_parse_from(["lfm3-duplex", retired]).is_err(),
+                "retired subcommand {retired} must be rejected"
+            );
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["lfm3-duplex", "contract"])
+                .expect("parse contract")
+                .command,
+            Command::Contract { output: None }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["lfm3-duplex", "check-policy", "--json"])
+                .expect("parse check-policy")
+                .command,
+            Command::CheckPolicy { json: true, .. }
+        ));
+    }
 
     #[test]
     fn eval_p1a_and_serve_p1a_cli_defaults_match_p1a_run_spec() {

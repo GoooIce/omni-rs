@@ -1,8 +1,5 @@
 //! Neutral evaluation I/O, latency statistics, IEEE float32 WAV export, and post-run
-//! stock-model ASR helpers shared by `P1aContinuous` and legacy duplex evaluation paths.
-//!
-//! Kept free of any dependency on legacy `v6` engine (`crate::engine`) or legacy HTTP demo
-//! (`crate::demo`) internals so active `P1aContinuous` modules depend only on neutral primitives.
+//! stock-model ASR helpers for `P1aContinuous` closed-loop evaluation (`eval-p1a`).
 
 use std::{
     fs::File,
@@ -21,9 +18,6 @@ use crate::{
     error::{DuplexError, Result},
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_OUT_SAMPLE_RATE, DuplexChunk},
 };
-
-/// Default real-time chunk latency budget in milliseconds (`160.0 ms`).
-pub const REALTIME_BUDGET_MS: f64 = 160.0;
 
 /// 3-way per-chunk decision emitted by a duplex front model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

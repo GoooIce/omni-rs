@@ -61,10 +61,6 @@ pub const P1A_TTS_BC_SYSTEM_PROMPT: &str = "请用自然清晰的中文逐字朗
 /// attention kernels remain strictly below the 32 KiB threadgroup shared-memory limit.
 pub const METAL_MAX_PREFILL_TOKENS: usize = 24;
 
-pub use crate::live_session::{
-    LIVE_PURE_IDLE_MAX_RMS_DB, LiveP1aChunkOutput, LiveP1aSession, LiveP1aStepHooks,
-    LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState, is_live_pure_idle,
-};
 pub use crate::p1a_stepper::P1aTurnTtfa;
 
 /// Splits `0..total_tokens` into contiguous slices each bounded by `METAL_MAX_PREFILL_TOKENS`.

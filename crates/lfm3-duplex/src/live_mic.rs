@@ -819,6 +819,7 @@ impl LiveTurnAudioBuffer {
         std::mem::take(&mut self.captured)
     }
 
+    #[cfg(test)]
     pub fn len_samples(&self) -> usize {
         self.captured.len()
     }

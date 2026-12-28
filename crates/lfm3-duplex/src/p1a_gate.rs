@@ -1144,11 +1144,6 @@ impl P1aListenStateMachine {
         self.prev_silence_run = 0;
     }
 
-    pub fn reset_episode(&mut self) {
-        self.reset_turn();
-        self.bc_cooldown = 0;
-    }
-
     /// Evaluates one 160 ms listening chunk identically to Python `P1aDuplexEngineV2::run_episode`.
     pub fn step(
         &mut self,

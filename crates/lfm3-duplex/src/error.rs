@@ -2,8 +2,8 @@
 
 use thiserror::Error;
 
-/// Unified error type across the duplex protocol, compaction, delegation,
-/// scheduling, and `omni-lfm3` front-model boundaries.
+/// Unified error type across the `lfm3-duplex` 160 ms protocol, `P1aContinuous` runtime,
+/// and `omni-lfm3` front-model guard boundaries.
 #[derive(Debug, Error)]
 pub enum DuplexError {
     /// Contract, control-token, or chunk-schema validation failure.
@@ -13,14 +13,6 @@ pub enum DuplexError {
     /// Front-model invariant violation (for example `loop_depth > 1` or an active `LoopAdapter`).
     #[error("front-model invariant error: {0}")]
     FrontModel(String),
-
-    /// Progressive compaction configuration or chunk-ordering error.
-    #[error("progressive compaction error: {0}")]
-    Compaction(String),
-
-    /// Asynchronous tool execution or backend delegation error.
-    #[error("delegation error: {0}")]
-    Delegation(String),
 
     /// Audio PCM framing, sample-rate, or speech synthesis error.
     #[error("duplex audio error: {0}")]
