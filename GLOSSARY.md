@@ -347,3 +347,15 @@ _Avoid_: 主流插播附和, 回合内附和
 **Static-merged V14c checkpoint**:
 将解耦单轮中文字音适配（语言主干、音频投影与全解冻语音深度解码器）1:1 静态合并进标准原版权重、且丢弃全部训练期辅助头的单文件模型 **Checkpoint**，可在不修改底层推理核心的前提下直接加载运行。
 _Avoid_: 运行时 LoRA 权重, 含 OPF 权重, 双工重训底座
+
+**Foreground tool call**:
+由 **Front model** 发起、绑定当前对话轮次 `turn_epoch` 的短时异步工具调用，用户硬打断换话题时立即作废并补写取消回执。
+_Avoid_: sync tool, fast tool
+
+**Pending announcement**:
+已完成但暂未播报的 **Backend delegation** 结果，在 **Duplex session** 繁忙时排队，待空闲静默窗口自然切入播报。
+_Avoid_: notification, push message
+
+**Side-effect gate**:
+工具执行器按只读与变更分级并在变更操作前要求单次显式确认的安全门禁。
+_Avoid_: permission prompt, safety hook

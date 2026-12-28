@@ -21,6 +21,7 @@ Single source of truth for full-duplex Chinese voice interaction (`lfm3-duplex-v
   - [ADR-0018](adr/0018-lfm3-duplex-annotation-ir-and-studio.md): `lfm3-duplex-annotation-v1` IR and `duplex-studio/` workbench.
   - [ADR-0019](adr/0019-duplex-studio-calling-agent-prelabeling.md): Calling-agent prelabeling workflow.
   - [ADR-0020](adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md): `P1aContinuous` zero-control-token listening stream, post-projector `BargeInGateV2`, `V14c` merged base, and live `serve-p1a` runtime.
+  - [ADR-0021](adr/0021-lfm3-duplex-tokio-mcp-and-dual-mode-tools.md): `tokio` async `serve-p1a` runtime, MCP (`stdio` + Streamable HTTP) tool integration, dual-mode (`Foreground tool call` / `Backend delegation`) lifecycle isolation, and `Side-effect gate`.
 
 ## Hidden Engineering Constraints
 
