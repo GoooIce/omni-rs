@@ -47,6 +47,17 @@ pub struct P1aTurnTtfa {
     pub ttfa_first_audio_ms: Option<f64>,
 }
 
+/// Detailed isolated post-turn Chinese ASR result with per-stage timing breakdown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AsrTranscriptionOutput {
+    pub text: String,
+    pub prepare_audio_ms: f64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub decode_steps: usize,
+    pub audio_ms: u64,
+}
+
 /// Strategy used by `OmniP1aFrontModel` when refreshing `TextCache` from compacted history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -308,6 +319,26 @@ pub trait P1aFrontModel {
         _max_tokens: usize,
     ) -> Result<String> {
         Ok(String::new())
+    }
+
+    /// Runs isolated post-turn ASR and returns per-stage timing breakdown (`prepare_audio_ms`,
+    /// `prefill_ms`, `decode_ms`, `decode_steps`, `audio_ms`).
+    fn transcribe_user_turn_pcm_16k_detailed(
+        &mut self,
+        pcm_16k: &[f32],
+        max_tokens: usize,
+    ) -> Result<AsrTranscriptionOutput> {
+        let text = self.transcribe_user_turn_pcm_16k(pcm_16k, max_tokens)?;
+        let audio_ms = ((pcm_16k.len() as u64) * 1000) / u64::from(AUDIO_IN_SAMPLE_RATE);
+        let decode_steps = text.chars().count().min(max_tokens);
+        Ok(AsrTranscriptionOutput {
+            text,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decode_steps,
+            audio_ms,
+        })
     }
 
     /// Number of clauses started in the active/most-recent speaking turn (`ClauseAudio` telemetry).

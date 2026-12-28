@@ -42,12 +42,14 @@ pub use eval_io::{
 pub use live_mic::{
     DEFAULT_LISTEN_GUARDRAIL_CHUNKS, LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory,
     MAX_HISTORY_USER_TEXT_CHARS, NEAR_WINDOW_MAX_TOKENS, NEAR_WINDOW_MIN_ENTRIES,
-    SESSION_SUMMARY_MAX_CHARS, SESSION_SUMMARY_MAX_TOKENS, SESSION_SUMMARY_TRIGGER_ENTRIES,
-    SESSION_SUMMARY_TRIGGER_TOKENS, SessionSummaryJob, TokenCounter, estimate_entry_tokens_with,
-    estimate_text_tokens, sanitize_history_user_text, truncate_session_summary,
+    PLACEHOLDER_USER_TEXT, SESSION_SUMMARY_MAX_CHARS, SESSION_SUMMARY_MAX_TOKENS,
+    SESSION_SUMMARY_TRIGGER_ENTRIES, SESSION_SUMMARY_TRIGGER_TOKENS, SessionSummaryJob,
+    TokenCounter, estimate_entry_tokens_with, estimate_text_tokens, sanitize_history_user_text,
+    truncate_session_summary,
 };
 pub use live_session::{
-    LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState,
+    IDLE_ASR_MIN_SILENT_CHUNKS, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
+    LiveUserTranscript, P1aLiveState,
 };
 pub use mcp_client::{
     DEFAULT_MCP_RPC_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpClientManager, McpConfig,
@@ -56,8 +58,9 @@ pub use mcp_client::{
     extract_mcp_call_content, load_mcp_config, parse_mcp_config_str, parse_sse_jsonrpc_response,
 };
 pub use p1a_engine::{
-    P1A_QA_SYSTEM_PROMPT, P1A_QA_TOOLS_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput,
-    P1aEvalSummary, summarize_p1a_outputs,
+    ASR_PCM_BUCKET_SECS, DEFAULT_ASR_MAX_TOKENS, INTERRUPTED_ASR_MAX_TOKENS, P1A_QA_SYSTEM_PROMPT,
+    P1A_QA_TOOLS_SYSTEM_PROMPT, P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary,
+    summarize_p1a_outputs,
 };
 pub use p1a_gate::{P1aGateConfigV2, P1aGatesV2};
 pub use p1a_protocol::{
@@ -71,8 +74,8 @@ pub use p1a_server::{
     serve_p1a_async_with_tools, serve_p1a_listener,
 };
 pub use p1a_stepper::{
-    CompactedHistoryPayload, KvCompactionStats, KvRebuildMode, P1aCoreMode, P1aCoreStepper,
-    P1aFrontModel, P1aGateScorer,
+    AsrTranscriptionOutput, CompactedHistoryPayload, KvCompactionStats, KvRebuildMode, P1aCoreMode,
+    P1aCoreStepper, P1aFrontModel, P1aGateScorer,
 };
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,

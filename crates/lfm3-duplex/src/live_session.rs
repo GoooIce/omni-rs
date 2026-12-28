@@ -19,9 +19,13 @@ use crate::{
     live_mic::{
         LiveEchoGuard, LiveEchoGuardConfig, LiveHistoryEntry, LiveIdleLeadAction,
         LiveIdleLeadTracker, LiveMicConditioner, LiveMicConditionerConfig, LiveTextHistory,
-        LiveTurnAudioBuffer, SessionSummaryJob, TokenCounter, estimate_text_tokens,
+        LiveTurnAudioBuffer, PLACEHOLDER_USER_TEXT, SessionSummaryJob, TokenCounter,
+        estimate_text_tokens,
     },
-    p1a_engine::{EngineGateScorer, OmniP1aFrontModel, P1aDuplexEngine},
+    p1a_engine::{
+        DEFAULT_ASR_MAX_TOKENS, EngineGateScorer, INTERRUPTED_ASR_MAX_TOKENS, OmniP1aFrontModel,
+        P1aDuplexEngine,
+    },
     p1a_gate::CausalAcousticStateV2,
     p1a_stepper::{
         BARGE_RING_CAPACITY, BargeInFilterDecision, CompactedHistoryPayload, KvCompactionStats,
@@ -38,6 +42,10 @@ use crate::{
 /// Absolute level threshold (dBFS) below which a listening chunk with no active speech is
 /// treated as pure idle even when WebRTC NS creates large relative SNR spikes (`-82..-66 dBFS`).
 pub const LIVE_PURE_IDLE_MAX_RMS_DB: f32 = -48.0;
+
+/// Minimum consecutive silent `LISTENING` chunks (`2 * 160 ms = 320 ms`) required before
+/// executing the single-slot preemptible idle `post_turn_asr` (Wave 3, ADR-0022).
+pub const IDLE_ASR_MIN_SILENT_CHUNKS: usize = 2;
 
 /// Evaluates whether a live listening chunk should be treated as pure idle for KV pause/reset.
 ///
@@ -134,9 +142,42 @@ pub struct LiveUserTranscript {
     pub text: String,
     pub asr_ms: f64,
     pub interrupted: bool,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub prepare_audio_ms: f64,
+    #[serde(default)]
+    pub prefill_ms: f64,
+    #[serde(default)]
+    pub decode_ms: f64,
+    #[serde(default)]
+    pub decode_steps: usize,
+    #[serde(default)]
+    pub audio_ms: u64,
     pub kv_compacted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_compaction: Option<KvCompactionStats>,
+}
+
+impl LiveUserTranscript {
+    /// Builds a skipped-ASR notification emitted when a newer turn overwrites an unexecuted
+    /// single-slot `PendingIdleAsr` during rapid back-to-back conversation.
+    pub fn skipped(turn_id: u64, interrupted: bool) -> Self {
+        Self {
+            turn_id,
+            text: String::new(),
+            asr_ms: 0.0,
+            interrupted,
+            skipped: true,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decode_steps: 0,
+            audio_ms: 0,
+            kv_compacted: false,
+            kv_compaction: None,
+        }
+    }
 }
 
 /// Output produced by one 160 ms step of `LiveP1aSession`.
@@ -165,7 +206,15 @@ pub struct LiveP1aChunkOutput {
     pub echo_corr: f32,
     pub echo_resid_rms_db: f32,
     pub echo_suppressed: bool,
+    /// True ONLY when immediate ASR is required for tool routing (`TOOL_CALL_TRIGGERED`).
     pub needs_post_turn_asr: bool,
+    /// True when the single-slot preemptible idle ASR holds a completed/interrupted turn.
+    pub has_pending_idle_asr: bool,
+    /// True once `>= IDLE_ASR_MIN_SILENT_CHUNKS` (`>= 320 ms`) of continuous silent `LISTENING`
+    /// have elapsed with a pending idle ASR slot ready to run.
+    pub ready_for_idle_asr: bool,
+    /// Any prior idle ASR turns cleanly marked skipped when overwritten by a newer turn.
+    pub skipped_user_transcripts: Vec<LiveUserTranscript>,
     pub kv_compacted: bool,
     pub kv_compaction: Option<KvCompactionStats>,
     pub tool_trigger: Option<ForegroundToolTrigger>,
@@ -174,7 +223,6 @@ pub struct LiveP1aChunkOutput {
 struct PendingPostTurnAsr {
     turn_id: u64,
     pcm_16k: Vec<f32>,
-    asst_text: String,
     interrupted: bool,
     tool_call_id: Option<String>,
 }
@@ -190,7 +238,11 @@ pub struct LiveP1aStepHooks {
     turn_audio_buf: LiveTurnAudioBuffer,
     pending_user_pcm: VecDeque<Vec<f32>>,
     pending_asr_turn: Option<(u64, Vec<f32>)>,
-    pending_post_turn: Option<PendingPostTurnAsr>,
+    pending_tool_asr: Option<PendingPostTurnAsr>,
+    pending_idle_asr: Option<PendingPostTurnAsr>,
+    skipped_user_transcripts: Vec<LiveUserTranscript>,
+    idle_asr_silent_chunks: usize,
+    last_chunk_voice_active: bool,
     current_turn_id: u64,
     current_turn_asst_text: String,
     active_tool_speak_call_id: Option<String>,
@@ -218,7 +270,11 @@ impl LiveP1aStepHooks {
             turn_audio_buf: LiveTurnAudioBuffer::default(),
             pending_user_pcm: VecDeque::with_capacity(BARGE_RING_CAPACITY + 1),
             pending_asr_turn: None,
-            pending_post_turn: None,
+            pending_tool_asr: None,
+            pending_idle_asr: None,
+            skipped_user_transcripts: Vec::new(),
+            idle_asr_silent_chunks: 0,
+            last_chunk_voice_active: false,
             current_turn_id: 0,
             current_turn_asst_text: String::new(),
             active_tool_speak_call_id: None,
@@ -308,7 +364,49 @@ impl LiveP1aStepHooks {
     }
 
     pub fn has_pending_post_turn_asr(&self) -> bool {
-        self.pending_post_turn.is_some()
+        self.pending_tool_asr.is_some() || self.pending_idle_asr.is_some()
+    }
+
+    pub fn has_pending_tool_asr(&self) -> bool {
+        self.pending_tool_asr.is_some()
+    }
+
+    pub fn has_pending_idle_asr(&self) -> bool {
+        self.pending_idle_asr.is_some()
+    }
+
+    pub fn idle_asr_silent_chunks(&self) -> usize {
+        self.idle_asr_silent_chunks
+    }
+
+    pub fn is_ready_for_idle_asr(&self) -> bool {
+        self.pending_idle_asr.is_some() && self.idle_asr_silent_chunks >= IDLE_ASR_MIN_SILENT_CHUNKS
+    }
+
+    pub fn last_chunk_voice_active(&self) -> bool {
+        self.last_chunk_voice_active
+    }
+
+    fn note_idle_asr_silent_chunk(&mut self) {
+        if self.pending_idle_asr.is_some() {
+            self.idle_asr_silent_chunks = self.idle_asr_silent_chunks.saturating_add(1);
+        }
+    }
+
+    fn reset_idle_asr_silent_chunks(&mut self) {
+        self.idle_asr_silent_chunks = 0;
+    }
+
+    fn set_pending_idle_asr(&mut self, next: PendingPostTurnAsr) {
+        if let Some(old) = self.pending_idle_asr.replace(next) {
+            self.skipped_user_transcripts
+                .push(LiveUserTranscript::skipped(old.turn_id, old.interrupted));
+        }
+        self.idle_asr_silent_chunks = 0;
+    }
+
+    fn take_skipped_user_transcripts(&mut self) -> Vec<LiveUserTranscript> {
+        std::mem::take(&mut self.skipped_user_transcripts)
     }
 
     pub fn turn_audio_ms(&self) -> u64 {
@@ -316,11 +414,14 @@ impl LiveP1aStepHooks {
     }
 
     fn take_pending_post_turn(&mut self) -> Option<PendingPostTurnAsr> {
-        self.pending_post_turn.take()
-    }
-
-    fn push_completed_turn_history(&mut self, user_text: &str, asst_text: &str) {
-        self.live_text_history.push_turn(user_text, asst_text);
+        if let Some(tool) = self.pending_tool_asr.take() {
+            return Some(tool);
+        }
+        let idle = self.pending_idle_asr.take();
+        if idle.is_some() {
+            self.idle_asr_silent_chunks = 0;
+        }
+        idle
     }
 
     fn begin_tool_response_speak(&mut self, call_id: &str) {
@@ -348,7 +449,7 @@ impl LiveP1aStepHooks {
     }
 
     fn attach_pending_tool_call_id(&mut self, call_id: &str) {
-        if let Some(pending) = self.pending_post_turn.as_mut() {
+        if let Some(pending) = self.pending_tool_asr.as_mut() {
             pending.tool_call_id = Some(call_id.to_string());
         }
     }
@@ -362,7 +463,11 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.turn_audio_buf.clear_all();
         self.pending_user_pcm.clear();
         self.pending_asr_turn = None;
-        self.pending_post_turn = None;
+        self.pending_tool_asr = None;
+        self.pending_idle_asr = None;
+        self.skipped_user_transcripts.clear();
+        self.idle_asr_silent_chunks = 0;
+        self.last_chunk_voice_active = false;
         self.current_turn_id = 0;
         self.current_turn_asst_text.clear();
         self.active_tool_speak_call_id = None;
@@ -409,6 +514,10 @@ impl P1aStepHooks for LiveP1aStepHooks {
             bc_pending_chunks_left == 0,
         );
         let voice_active = is_speech || (rms_db > -46.0 && snr_db > 6.0);
+        self.last_chunk_voice_active = voice_active;
+        if voice_active {
+            self.idle_asr_silent_chunks = 0;
+        }
         self.turn_audio_buf
             .push_listening_chunk(pcm_16k, voice_active);
 
@@ -520,14 +629,18 @@ impl P1aStepHooks for LiveP1aStepHooks {
         }
 
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-            self.pending_post_turn = Some(PendingPostTurnAsr {
+            let asst_text = std::mem::take(&mut self.current_turn_asst_text);
+            self.live_text_history
+                .push_turn_with_id(turn_id, PLACEHOLDER_USER_TEXT, &asst_text);
+            self.set_pending_idle_asr(PendingPostTurnAsr {
                 turn_id,
                 pcm_16k,
-                asst_text: std::mem::take(&mut self.current_turn_asst_text),
                 interrupted: false,
                 tool_call_id: None,
             });
-            TurnEndKvAction::DeferCompaction
+            TurnEndKvAction::CompactNow {
+                reprime_audio_encoder: true,
+            }
         } else {
             self.current_turn_asst_text.clear();
             TurnEndKvAction::CompactNow {
@@ -541,11 +654,15 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.idle_tracker.reset_turn();
         self.mic_conditioner.reset_turn_keep_noise_floor();
         self.pending_user_pcm.clear();
+        if let Some(old) = self.pending_idle_asr.take() {
+            self.skipped_user_transcripts
+                .push(LiveUserTranscript::skipped(old.turn_id, old.interrupted));
+        }
+        self.idle_asr_silent_chunks = 0;
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-            self.pending_post_turn = Some(PendingPostTurnAsr {
+            self.pending_tool_asr = Some(PendingPostTurnAsr {
                 turn_id,
                 pcm_16k,
-                asst_text: String::new(),
                 interrupted: false,
                 tool_call_id: None,
             });
@@ -589,10 +706,9 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.kv_needs_listening_restore = false;
         self.current_turn_asst_text.clear();
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-            self.pending_post_turn = Some(PendingPostTurnAsr {
+            self.set_pending_idle_asr(PendingPostTurnAsr {
                 turn_id,
                 pcm_16k,
-                asst_text: String::new(),
                 interrupted: true,
                 tool_call_id: None,
             });
@@ -880,6 +996,9 @@ where
             echo_resid_rms_db: step.echo_resid_rms_db,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: self.stepper.hooks().has_pending_idle_asr(),
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: self.stepper.hooks_mut().take_skipped_user_transcripts(),
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
@@ -929,51 +1048,53 @@ where
         self.stepper.front().sync_device()
     }
 
-    /// Runs deferred post-turn isolated Chinese ASR and (for normal turn completion) compacts
-    /// the main KV-cache with the completed `(user_asr, assistant_text)` pair.
-    /// Called by `p1a_server.rs` right AFTER sending `SPEAK_DONE` / `BARGE_IN` frames so TTFA
-    /// and instant barge-in playback flush incur zero ASR delay.
+    /// Runs deferred post-turn isolated Chinese ASR (either immediate tool-call ASR or the
+    /// single-slot `>= 320 ms` preemptible idle ASR) and backfills `LiveTextHistory` (incrementing
+    /// `history_revision` so Wave 2 `plan_checkpoint_transition` refreshes
+    /// `committed_history_checkpoint` automatically on the next transition without extra KV churn).
     pub fn run_post_turn_asr(&mut self) -> Result<Option<LiveUserTranscript>> {
         let Some(pending) = self.stepper.hooks_mut().take_pending_post_turn() else {
             return Ok(None);
         };
-        let max_tokens = if pending.interrupted { 48 } else { 96 };
+        let max_tokens = if pending.interrupted {
+            INTERRUPTED_ASR_MAX_TOKENS
+        } else {
+            DEFAULT_ASR_MAX_TOKENS
+        };
         let t0 = Instant::now();
-        let text = self
+        let detailed = self
             .stepper
             .front_mut()
-            .transcribe_user_turn_pcm_16k(&pending.pcm_16k, max_tokens)
+            .transcribe_user_turn_pcm_16k_detailed(&pending.pcm_16k, max_tokens)
             .unwrap_or_default();
         self.stepper.front().sync_device()?;
         let asr_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
-        let mut kv_compacted = false;
-        let mut kv_compaction = None;
         if let Some(ref call_id) = pending.tool_call_id {
             self.stepper
                 .hooks_mut()
                 .live_text_history
-                .update_tool_user_text(call_id, &text);
+                .update_tool_user_text(call_id, &detailed.text);
         } else if !pending.interrupted {
             self.stepper
                 .hooks_mut()
-                .push_completed_turn_history(&text, &pending.asst_text);
-            let payload = self.stepper.hooks().compacted_history_payload();
-            self.stepper
-                .front_mut()
-                .rebuild_compacted_cache_payload(&payload, true)?;
-            kv_compaction = self.stepper.front_mut().take_last_kv_compaction();
-            self.runtime_stats.record_kv_compacted();
-            kv_compacted = true;
+                .live_text_history
+                .update_qa_user_text(pending.turn_id, &detailed.text);
         }
 
         Ok(Some(LiveUserTranscript {
             turn_id: pending.turn_id,
-            text,
+            text: detailed.text,
             asr_ms,
             interrupted: pending.interrupted,
-            kv_compacted,
-            kv_compaction,
+            skipped: false,
+            prepare_audio_ms: detailed.prepare_audio_ms,
+            prefill_ms: detailed.prefill_ms,
+            decode_ms: detailed.decode_ms,
+            decode_steps: detailed.decode_steps,
+            audio_ms: detailed.audio_ms,
+            kv_compacted: false,
+            kv_compaction: None,
         }))
     }
 
@@ -1096,6 +1217,9 @@ where
             echo_resid_rms_db: step.echo_resid_rms_db,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: self.stepper.hooks().has_pending_idle_asr(),
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: self.stepper.hooks_mut().take_skipped_user_transcripts(),
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
@@ -1180,6 +1304,9 @@ where
             echo_resid_rms_db: step.echo_resid_rms_db,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: self.stepper.hooks().has_pending_idle_asr(),
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: self.stepper.hooks_mut().take_skipped_user_transcripts(),
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
@@ -1189,8 +1316,8 @@ where
     /// Processes exactly one 160 ms (2,560-sample @ 16 kHz) chunk through the unified
     /// `P1aCoreStepper` and returns live telemetry + optional 24 kHz assistant PCM.
     pub fn step_chunk(&mut self, pcm_16k: &[f32]) -> Result<LiveP1aChunkOutput> {
-        // Safety fallback if a direct caller stepped without calling `run_post_turn_asr()`.
-        if self.stepper.hooks().has_pending_post_turn_asr() {
+        // Safety fallback ONLY for an unconsumed tool-call ASR (never drains preemptible idle ASR).
+        if self.stepper.hooks().has_pending_tool_asr() {
             let _ = self.run_post_turn_asr()?;
         }
 
@@ -1291,7 +1418,37 @@ where
         let ttfa_first_audio_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_first_audio_ms);
         let clause_index = self.stepper.front().clause_index();
         let turn_audio_ms = self.stepper.hooks().turn_audio_ms();
-        let needs_post_turn_asr = self.stepper.hooks().has_pending_post_turn_asr();
+        let is_turn_end_event = matches!(
+            event.as_deref(),
+            Some(
+                "UTTERANCE_EOS"
+                    | "UTTERANCE_MAXLEN_STOP"
+                    | "YIELD_BARGE_IN"
+                    | "TOOL_CALL_TRIGGERED"
+                    | "TOOL_CALL_PARSE_ERROR"
+            )
+        );
+        if self.stepper.hooks().has_pending_idle_asr() {
+            if step.mode_after == P1aCoreMode::Listening
+                && live_state == P1aLiveState::Listening
+                && !step.is_speech
+                && !self.stepper.hooks().last_chunk_voice_active()
+                && !is_turn_end_event
+            {
+                self.stepper.hooks_mut().note_idle_asr_silent_chunk();
+            } else if step.is_speech
+                || self.stepper.hooks().last_chunk_voice_active()
+                || step.mode_after == P1aCoreMode::Speaking
+            {
+                self.stepper.hooks_mut().reset_idle_asr_silent_chunks();
+            }
+        }
+        let needs_post_turn_asr = self.stepper.hooks().has_pending_tool_asr();
+        let has_pending_idle_asr = self.stepper.hooks().has_pending_idle_asr();
+        let ready_for_idle_asr = self.stepper.hooks().is_ready_for_idle_asr()
+            && step.mode_after == P1aCoreMode::Listening
+            && live_state == P1aLiveState::Listening;
+        let skipped_user_transcripts = self.stepper.hooks_mut().take_skipped_user_transcripts();
 
         Ok(LiveP1aChunkOutput {
             chunk_index: step.chunk_index,
@@ -1318,6 +1475,9 @@ where
             echo_resid_rms_db: step.echo_resid_rms_db,
             echo_suppressed: step.echo_suppressed,
             needs_post_turn_asr,
+            has_pending_idle_asr,
+            ready_for_idle_asr,
+            skipped_user_transcripts,
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger,
@@ -1462,10 +1622,14 @@ mod tests {
         }
         let eos = session.step_chunk(&sil).unwrap();
         assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
-        assert!(eos.needs_post_turn_asr);
+        assert!(!eos.needs_post_turn_asr);
+        assert!(eos.has_pending_idle_asr);
+        assert!(eos.kv_compacted);
         let tr = session.run_post_turn_asr().unwrap().unwrap();
         assert_eq!(tr.text, "你好");
-        assert!(tr.kv_compacted);
+        assert!(!tr.skipped);
+        assert!(!tr.kv_compacted);
+        assert_eq!(session.text_history().turns()[0].0, "你好");
 
         // Chunks 9..=14: multi-turn pure idle under WebRTC NS floor must PAUSE KV writes instead
         // of resetting the compacted multi-turn KV-cache.
@@ -1657,26 +1821,33 @@ mod tests {
             }
             let eos = session.step_chunk(&sil).unwrap();
             assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
-            assert!(eos.needs_post_turn_asr);
+            assert!(!eos.needs_post_turn_asr);
+            assert!(eos.has_pending_idle_asr);
+            assert!(eos.kv_compacted);
             let tr = session.run_post_turn_asr().unwrap().unwrap();
             assert!(!tr.interrupted);
-            assert!(tr.kv_compacted);
+            assert!(!tr.skipped);
+            assert!(!tr.kv_compacted);
         }
 
         let rebuilds = &session.stepper().front().compacted_cache_rebuilds;
         assert_eq!(rebuilds.len(), 4);
         // Every normal post-turn compaction must re-prime the 80 ms audio encoder.
         assert!(rebuilds.iter().all(|(_, reprime)| *reprime));
-        // Turn 1: [今天天气 -> 北京今天晴。]
+        // Turn 1: immediately committed with placeholder user_text before idle ASR backfills it.
         assert_eq!(rebuilds[0].0.len(), 1);
-        // Turn 2: identical assistant reply deduplicated -> still 1 turn!
+        assert_eq!(rebuilds[0].0[0].0, PLACEHOLDER_USER_TEXT);
+        // Turn 2: identical assistant reply deduplicated -> still 1 turn (already backfilled with Turn 1 ASR)!
         assert_eq!(rebuilds[1].0.len(), 1);
+        assert_eq!(rebuilds[1].0[0].0, "今天天气");
         assert_eq!(rebuilds[1].0[0].1, "北京今天晴。");
-        // Turn 3: [今天天气, 明天带伞吗]
+        // Turn 3: [今天天气, placeholder -> 明天有小雨。]
         assert_eq!(rebuilds[2].0.len(), 2);
-        // Turn 4 (cap=2): oldest dropped -> [明天带伞吗, 周末呢]
+        assert_eq!(rebuilds[2].0[0].0, "今天天气");
+        // Turn 4 (cap=2): oldest dropped -> [明天带伞吗, placeholder -> 周末回温。]; after Turn 4 ASR
+        // backfills LiveTextHistory, final history holds [明天带伞吗, 周末呢]!
         assert_eq!(
-            rebuilds[3].0,
+            session.text_history().turns(),
             vec![
                 ("明天带伞吗".to_string(), "明天有小雨。".to_string()),
                 ("周末呢".to_string(), "周末回温。".to_string()),
@@ -1767,7 +1938,8 @@ mod tests {
         assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
         assert!(barge.flush_playback);
         assert!(barge.kv_compacted);
-        assert!(barge.needs_post_turn_asr);
+        assert!(!barge.needs_post_turn_asr);
+        assert!(barge.has_pending_idle_asr);
         assert!(session.stepper().front().asr_calls.is_empty());
 
         // Verify compact(turns=0,reprime=false) ran strictly BEFORE listen(5) and listen(6).
@@ -1789,13 +1961,16 @@ mod tests {
             "barge-in must compact KV before replaying interrupting audio: {kv_ops:?}"
         );
 
-        // Run deferred interrupted ASR: bounded to 48 tokens, half-cut assistant reply NOT stored.
+        // Run deferred interrupted ASR: bounded to 32 tokens, half-cut assistant reply NOT stored.
         let tr1 = session.run_post_turn_asr().unwrap().unwrap();
         assert_eq!(tr1.turn_id, 1);
         assert_eq!(tr1.text, "第一个问题");
         assert!(tr1.interrupted);
         assert!(!tr1.kv_compacted);
-        assert_eq!(session.stepper().front().asr_calls[0].1, 48);
+        assert_eq!(
+            session.stepper().front().asr_calls[0].1,
+            INTERRUPTED_ASR_MAX_TOKENS
+        );
         assert!(session.stepper().hooks().text_history().is_empty());
 
         // Chunks 7..=8: user finishes interrupting question -> Turn 2 SPEAK_ONSET + EOS.
@@ -1803,21 +1978,23 @@ mod tests {
         let eos2 = session.step_chunk(&sil).unwrap();
         assert_eq!(eos2.turn_id, 2);
         assert_eq!(eos2.event.as_deref(), Some("UTTERANCE_EOS"));
-        assert!(eos2.needs_post_turn_asr);
+        assert!(!eos2.needs_post_turn_asr);
+        assert!(eos2.has_pending_idle_asr);
+        assert!(eos2.kv_compacted);
 
         let tr2 = session.run_post_turn_asr().unwrap().unwrap();
         assert_eq!(tr2.turn_id, 2);
         assert_eq!(tr2.text, "打断后的新问题");
         assert!(!tr2.interrupted);
-        assert!(tr2.kv_compacted);
+        assert!(!tr2.kv_compacted);
         // Seeded with at least 2 replayed barge-in chunks + chunk 7 + chunk 8 (>= 3 * 2560 samples)
-        // and bounded to 96 tokens for normal turn completion.
+        // and bounded to DEFAULT_ASR_MAX_TOKENS (48) for normal turn completion.
         let (pcm_len, max_toks) = session.stepper().front().asr_calls[1];
         assert!(
             pcm_len >= AUDIO_IN_SAMPLES_PER_CHUNK * 3,
             "turn 2 ASR buffer must include replayed barge-in chunks (got {pcm_len} samples)"
         );
-        assert_eq!(max_toks, 96);
+        assert_eq!(max_toks, DEFAULT_ASR_MAX_TOKENS);
         assert_eq!(session.stepper().hooks().text_history().len(), 1);
         assert_eq!(
             session.stepper().hooks().text_history().turns()[0],
@@ -2485,5 +2662,126 @@ mod tests {
             "stale summary_epoch must be silently discarded after reset"
         );
         assert!(session.text_history().session_summary().is_none());
+    }
+
+    #[test]
+    fn wave3_preemptible_idle_asr_fast_speech_yields_single_slot_overwrites_and_320ms_gap_backfills()
+     {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        // Turn 1: 2 sil + 2 spk + 1 SPEAK_ONSET/EOS (chunks 0..=4)
+        // Fast reply within < 320 ms: only 1 silent chunk (chunk 5), then immediate user speech
+        // (chunks 6..=7) -> Turn 2 SPEAK_ONSET/EOS (chunk 8) -> 2 silent chunks (chunks 9..=10).
+        let mut signals = vec![ScriptedChunkSignal::default(); 12];
+        signals[4] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.92,
+            p_barge: 0.0,
+        };
+        signals[8] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.94,
+            p_barge: 0.0,
+        };
+        let utt1 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第一轮回复。", 2, true)]);
+        let utt2 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第二轮回复。", 2, true)]);
+
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt1, utt2]);
+        front.set_asr_transcripts(["第二轮的真实问题"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            123,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_16k_chunk(0.22, 240.0, 480.0, 0.0);
+
+        // Turn 1 completes: immediately compacts with placeholder, arms single-slot PendingIdleAsr.
+        for c in 0..4usize {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let eos1 = session.step_chunk(&sil).unwrap();
+        assert_eq!(eos1.event.as_deref(), Some("UTTERANCE_EOS"));
+        assert!(!eos1.needs_post_turn_asr);
+        assert!(eos1.has_pending_idle_asr);
+        assert!(!eos1.ready_for_idle_asr);
+        assert!(eos1.kv_compacted);
+        assert!(eos1.skipped_user_transcripts.is_empty());
+        assert_eq!(session.text_history().turns()[0].0, PLACEHOLDER_USER_TEXT);
+
+        // Only 1 silent chunk (160 ms < 320 ms): NOT ready for idle ASR yet.
+        let gap1 = session.step_chunk(&sil).unwrap();
+        assert!(gap1.has_pending_idle_asr);
+        assert!(!gap1.ready_for_idle_asr);
+        assert!(session.stepper().front().asr_calls.is_empty());
+
+        // User immediately starts speaking (chunk 6 & 7): preempts idle ASR with zero blocking!
+        let preempt1 = session.step_chunk(&spk).unwrap();
+        assert!(!preempt1.ready_for_idle_asr);
+        assert_eq!(session.stepper().hooks().idle_asr_silent_chunks(), 0);
+        let preempt2 = session.step_chunk(&spk).unwrap();
+        assert!(!preempt2.ready_for_idle_asr);
+        assert!(
+            session.stepper().front().asr_calls.is_empty(),
+            "fast speech within 320 ms must never trigger blocking ASR"
+        );
+
+        // Turn 2 completes: single-slot overwrites Turn 1 and emits a clean skipped transcript!
+        let eos2 = session.step_chunk(&sil).unwrap();
+        assert_eq!(eos2.event.as_deref(), Some("UTTERANCE_EOS"));
+        assert!(eos2.has_pending_idle_asr);
+        assert!(!eos2.ready_for_idle_asr);
+        assert_eq!(eos2.skipped_user_transcripts.len(), 1);
+        assert_eq!(eos2.skipped_user_transcripts[0].turn_id, 1);
+        assert!(eos2.skipped_user_transcripts[0].skipped);
+
+        // Now user pauses >= 320 ms (2 silent chunks):
+        let idle1 = session.step_chunk(&sil).unwrap();
+        assert!(idle1.has_pending_idle_asr);
+        assert!(!idle1.ready_for_idle_asr);
+
+        let idle2 = session.step_chunk(&sil).unwrap();
+        assert!(idle2.has_pending_idle_asr);
+        assert!(
+            idle2.ready_for_idle_asr,
+            "2 consecutive silent chunks (320 ms) must arm idle ASR execution"
+        );
+
+        let rev_before = session.text_history().history_revision();
+        let tr2 = session
+            .run_post_turn_asr()
+            .unwrap()
+            .expect("idle ASR for Turn 2");
+        assert_eq!(tr2.turn_id, 2);
+        assert_eq!(tr2.text, "第二轮的真实问题");
+        assert!(!tr2.skipped);
+        assert!(tr2.audio_ms > 0);
+        assert!(tr2.decode_steps > 0);
+        assert_eq!(
+            session.stepper().front().asr_calls.len(),
+            1,
+            "single-slot overwrite ensures Turn 1 never queued behind Turn 2"
+        );
+        assert_eq!(
+            session.stepper().front().asr_calls[0].1,
+            DEFAULT_ASR_MAX_TOKENS
+        );
+        assert!(
+            session.text_history().history_revision() > rev_before,
+            "backfilling Turn 2 ASR must bump history_revision for Wave 2 checkpoint refresh"
+        );
+        assert_eq!(session.text_history().turns()[1].0, "第二轮的真实问题");
+        assert!(!session.stepper().hooks().has_pending_idle_asr());
     }
 }

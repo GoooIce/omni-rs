@@ -84,6 +84,7 @@ const MAX_CONCURRENT_CONNS: usize = 32;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_INBOUND_CHANNEL_CAP: usize = 64;
+const IDLE_ASR_WALL_CLOCK_MS: u64 = 320;
 
 /// Configuration for launching the live `P1aContinuous` WebSocket + Browser AEC server.
 #[derive(Clone, Debug)]
@@ -1340,6 +1341,9 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     echo_resid_rms_db: -60.0,
                     echo_suppressed: false,
                     needs_post_turn_asr: false,
+                    has_pending_idle_asr: false,
+                    ready_for_idle_asr: false,
+                    skipped_user_transcripts: Vec::new(),
                     kv_compacted: false,
                     kv_compaction: None,
                     tool_trigger: None,
@@ -1493,6 +1497,9 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 echo_resid_rms_db: -40.0,
                 echo_suppressed: false,
                 needs_post_turn_asr: false,
+                has_pending_idle_asr: false,
+                ready_for_idle_asr: false,
+                skipped_user_transcripts: Vec::new(),
                 kv_compacted: true,
                 kv_compaction: None,
                 tool_trigger: None,
@@ -1564,6 +1571,9 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     echo_resid_rms_db: -40.0,
                     echo_suppressed: false,
                     needs_post_turn_asr: false,
+                    has_pending_idle_asr: false,
+                    ready_for_idle_asr: false,
+                    skipped_user_transcripts: Vec::new(),
                     kv_compacted: true,
                     kv_compaction: None,
                     tool_trigger: None,
@@ -1690,6 +1700,9 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     echo_resid_rms_db: -50.0,
                     echo_suppressed: false,
                     needs_post_turn_asr: false,
+                    has_pending_idle_asr: false,
+                    ready_for_idle_asr: false,
+                    skipped_user_transcripts: Vec::new(),
                     kv_compacted: true,
                     kv_compaction: None,
                     tool_trigger: None,
@@ -2853,6 +2866,7 @@ async fn handle_ws_session_async(
 
     let mut push_open = true;
     let mut idle_since: Option<Instant> = Some(Instant::now());
+    let mut pending_idle_asr_since: Option<Instant> = None;
     let mut proactive_speaking_active = false;
     let announce_notify = state
         .tool_runtime
@@ -2860,7 +2874,8 @@ async fn handle_ws_session_async(
         .announcements()
         .notify_handle();
     let announce_idle_dur = Duration::from_millis(state.tool_runtime.announcement_idle_ms);
-    let disconnect_reason: String;
+    let idle_asr_dur = Duration::from_millis(IDLE_ASR_WALL_CLOCK_MS);
+    let mut disconnect_reason = String::new();
     loop {
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
             send_superseded_and_close_async(&mut writer).await;
@@ -2876,6 +2891,11 @@ async fn handle_ws_session_async(
                 > 0;
         let idle_wait_dur = if has_pending_announcement && !proactive_speaking_active {
             idle_since.map(|since| announce_idle_dur.saturating_sub(since.elapsed()))
+        } else {
+            None
+        };
+        let idle_asr_wait_dur = if !proactive_speaking_active {
+            pending_idle_asr_since.map(|since| idle_asr_dur.saturating_sub(since.elapsed()))
         } else {
             None
         };
@@ -2926,6 +2946,25 @@ async fn handle_ws_session_async(
                         break;
                     }
                 }
+            }
+            // Preemptible >= 320 ms idle ASR wall-clock fallback (handles muted / paused mic after
+            // speak_done; lower priority than `ws_in_rx` so any arriving user speech preempts).
+            _ = async {
+                match idle_asr_wait_dur {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if idle_asr_wait_dur.is_some() => {
+                pending_idle_asr_since = None;
+                if ws_in_rx.is_empty()
+                    && let Ok(Some(tr)) = state.session.run_post_turn_asr().await
+                    && let Err(e) =
+                        emit_user_transcript_and_log(&state, my_epoch, &mut writer, &tr).await
+                {
+                    disconnect_reason = format!("write_idle_user_asr_error: {e}");
+                    break;
+                }
+                continue;
             }
             // Proactive `Pending announcement` idle timer: fires once user has been silent >= 1.0 s
             // even when mic streaming is paused / muted (no PCM frames arriving).
@@ -3103,6 +3142,7 @@ async fn handle_ws_session_async(
                             .summary_coordinator
                             .reset_epoch(my_epoch, u64::MAX);
                         idle_since = Some(Instant::now());
+                        pending_idle_asr_since = None;
                         proactive_speaking_active = false;
                         match state.session.reset(seed, audio_temperature).await {
                             Ok(temp) => {
@@ -3515,57 +3555,68 @@ async fn handle_ws_session_async(
                                 break;
                             }
                         }
-                        let mut post_turn_asr_text: Option<String> = None;
-                        if out.needs_post_turn_asr
-                            && let Ok(Some(tr)) = state.session.run_post_turn_asr().await
-                        {
-                            post_turn_asr_text = Some(tr.text.clone());
-                            eprintln!(
-                                "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} interrupted={} kv_compacted={} text={:?}",
-                                tr.turn_id, tr.asr_ms, tr.interrupted, tr.kv_compacted, tr.text,
-                            );
-                            state.event_logger.log(
+                        let mut write_failed = false;
+                        for skipped_tr in &out.skipped_user_transcripts {
+                            if let Err(e) = emit_user_transcript_and_log(
+                                &state,
                                 my_epoch,
-                                "user_asr",
-                                json!({
-                                    "turn_id": tr.turn_id,
-                                    "asr_ms": tr.asr_ms,
-                                    "interrupted": tr.interrupted,
-                                    "text": tr.text,
-                                }),
-                            );
-                            if tr.kv_compacted {
-                                if let Some(stats) = tr.kv_compaction {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr mode={} prefill_tokens={} rebuild_ms={:.3}",
-                                        tr.turn_id,
-                                        stats.rebuild_mode.as_str(),
-                                        stats.prefill_tokens,
-                                        stats.rebuild_ms,
-                                    );
-                                } else {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr",
-                                        tr.turn_id,
-                                    );
-                                }
-                                let mut payload = json!({
-                                    "turn_id": tr.turn_id,
-                                    "trigger": "post_turn_asr",
-                                });
-                                if let Some(stats) = tr.kv_compaction {
-                                    payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
-                                    payload["prefill_tokens"] = json!(stats.prefill_tokens);
-                                    payload["rebuild_ms"] = json!(stats.rebuild_ms);
-                                }
-                                state.event_logger.log(my_epoch, "kv_compacted", payload);
-                                maybe_spawn_session_summary(&state, my_epoch).await;
-                            }
-                            let tr_msg = P1aServerMessage::from_user_transcript(&tr);
-                            if let Err(e) = write_ws_server_msg_async(&mut writer, &tr_msg).await {
-                                disconnect_reason = format!("write_user_asr_error: {e}");
+                                &mut writer,
+                                skipped_tr,
+                            )
+                            .await
+                            {
+                                disconnect_reason = format!("write_skipped_user_asr_error: {e}");
+                                write_failed = true;
                                 break;
                             }
+                        }
+                        if write_failed {
+                            break;
+                        }
+                        let mut post_turn_asr_text: Option<String> = None;
+                        if out.needs_post_turn_asr && out.tool_trigger.is_some() {
+                            pending_idle_asr_since = None;
+                            if let Ok(Some(tr)) = state.session.run_post_turn_asr().await {
+                                post_turn_asr_text = Some(tr.text.clone());
+                                if let Err(e) =
+                                    emit_user_transcript_and_log(&state, my_epoch, &mut writer, &tr)
+                                        .await
+                                {
+                                    disconnect_reason = format!("write_user_asr_error: {e}");
+                                    break;
+                                }
+                            }
+                        } else if out.ready_for_idle_asr && ws_in_rx.is_empty() {
+                            pending_idle_asr_since = None;
+                            if let Ok(Some(tr)) = state.session.run_post_turn_asr().await {
+                                post_turn_asr_text = Some(tr.text.clone());
+                                if let Err(e) =
+                                    emit_user_transcript_and_log(&state, my_epoch, &mut writer, &tr)
+                                        .await
+                                {
+                                    disconnect_reason = format!("write_idle_user_asr_error: {e}");
+                                    break;
+                                }
+                            }
+                        } else if out.has_pending_idle_asr
+                            || (out.needs_post_turn_asr && out.tool_trigger.is_none())
+                        {
+                            let can_arm_idle_asr = (out.needs_post_turn_asr
+                                && out.tool_trigger.is_none())
+                                || (out.state == P1aLiveState::Listening && !out.is_speech)
+                                || matches!(
+                                    out.event.as_deref(),
+                                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+                                );
+                            if can_arm_idle_asr {
+                                if pending_idle_asr_since.is_none() {
+                                    pending_idle_asr_since = Some(Instant::now());
+                                }
+                            } else {
+                                pending_idle_asr_since = None;
+                            }
+                        } else {
+                            pending_idle_asr_since = None;
                         }
                         if state.meta.tools_enabled {
                             if let Some(mut trigger) = out.tool_trigger {
@@ -3691,6 +3742,73 @@ async fn handle_ws_session_async(
         "disconnected",
         json!({"reason": disconnect_reason}),
     );
+}
+
+async fn emit_user_transcript_and_log<W: AsyncWrite + Unpin>(
+    state: &Arc<P1aServerState>,
+    my_epoch: u64,
+    writer: &mut W,
+    tr: &LiveUserTranscript,
+) -> std::io::Result<()> {
+    eprintln!(
+        "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} (prep={:.1} prefill={:.1} dec={:.1} steps={} audio={}ms) interrupted={} skipped={} kv_compacted={} text={:?}",
+        tr.turn_id,
+        tr.asr_ms,
+        tr.prepare_audio_ms,
+        tr.prefill_ms,
+        tr.decode_ms,
+        tr.decode_steps,
+        tr.audio_ms,
+        tr.interrupted,
+        tr.skipped,
+        tr.kv_compacted,
+        tr.text,
+    );
+    state.event_logger.log(
+        my_epoch,
+        "user_asr",
+        json!({
+            "turn_id": tr.turn_id,
+            "asr_ms": tr.asr_ms,
+            "prepare_audio_ms": tr.prepare_audio_ms,
+            "prefill_ms": tr.prefill_ms,
+            "decode_ms": tr.decode_ms,
+            "decode_steps": tr.decode_steps,
+            "audio_ms": tr.audio_ms,
+            "interrupted": tr.interrupted,
+            "skipped": tr.skipped,
+            "text": tr.text,
+        }),
+    );
+    if tr.kv_compacted {
+        if let Some(stats) = tr.kv_compaction {
+            eprintln!(
+                "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr mode={} prefill_tokens={} rebuild_ms={:.3}",
+                tr.turn_id,
+                stats.rebuild_mode.as_str(),
+                stats.prefill_tokens,
+                stats.rebuild_ms,
+            );
+        } else {
+            eprintln!(
+                "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr",
+                tr.turn_id,
+            );
+        }
+        let mut payload = json!({
+            "turn_id": tr.turn_id,
+            "trigger": "post_turn_asr",
+        });
+        if let Some(stats) = tr.kv_compaction {
+            payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
+            payload["prefill_tokens"] = json!(stats.prefill_tokens);
+            payload["rebuild_ms"] = json!(stats.rebuild_ms);
+        }
+        state.event_logger.log(my_epoch, "kv_compacted", payload);
+        maybe_spawn_session_summary(state, my_epoch).await;
+    }
+    let tr_msg = P1aServerMessage::from_user_transcript(tr);
+    write_ws_server_msg_async(writer, &tr_msg).await
 }
 
 async fn maybe_spawn_session_summary(state: &Arc<P1aServerState>, my_epoch: u64) {
@@ -4973,6 +5091,9 @@ mod tests {
             echo_resid_rms_db: -22.5,
             echo_suppressed: false,
             needs_post_turn_asr: true,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
@@ -4982,6 +5103,12 @@ mod tests {
             text: "请问今天天气".into(),
             asr_ms: 62.5,
             interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 12.0,
+            decode_ms: 50.5,
+            decode_steps: 6,
+            audio_ms: 960,
             kv_compacted: true,
             kv_compaction: None,
         })));
@@ -5069,11 +5196,13 @@ mod tests {
                 text,
                 asr_ms,
                 interrupted,
+                skipped,
             } => {
                 assert_eq!(turn_id, 1);
                 assert_eq!(text, "请问今天天气");
                 assert!((asr_ms - 62.5).abs() < 1e-6);
                 assert!(!interrupted);
+                assert!(!skipped);
             }
             other => panic!("expected UserTranscript, got {other:?}"),
         }
@@ -5622,6 +5751,9 @@ mod tests {
                             echo_resid_rms_db: -25.0,
                             echo_suppressed: false,
                             needs_post_turn_asr: true,
+                            has_pending_idle_asr: false,
+                            ready_for_idle_asr: false,
+                            skipped_user_transcripts: Vec::new(),
                             kv_compacted: false,
                             kv_compaction: None,
                             tool_trigger: None,
@@ -5633,6 +5765,12 @@ mod tests {
                             text: "现在几点了".into(),
                             asr_ms: 40.0,
                             interrupted: false,
+                            skipped: false,
+                            prepare_audio_ms: 0.0,
+                            prefill_ms: 10.0,
+                            decode_ms: 30.0,
+                            decode_steps: 5,
+                            audio_ms: 800,
                             kv_compacted: false,
                             kv_compaction: None,
                         })));
@@ -5783,6 +5921,9 @@ mod tests {
             echo_resid_rms_db: -24.0,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: Some(ForegroundToolTrigger {
@@ -6055,6 +6196,9 @@ mod tests {
             echo_resid_rms_db: -18.0,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
@@ -6433,6 +6577,9 @@ mod tests {
             echo_resid_rms_db: -20.0,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
@@ -6463,6 +6610,9 @@ mod tests {
             echo_resid_rms_db: -18.0,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
@@ -6493,6 +6643,9 @@ mod tests {
             echo_resid_rms_db: -70.0,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
@@ -7131,6 +7284,12 @@ mod tests {
             text: "你现在的上下文有多长怎么感觉你的上下文不是很长的样子".into(),
             asr_ms: 22.0,
             interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 6.0,
+            decode_ms: 16.0,
+            decode_steps: 24,
+            audio_ms: 2400,
             kv_compacted: false,
             kv_compaction: None,
         })));
@@ -7178,5 +7337,229 @@ mod tests {
         ws.send_close().await;
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn wave3_ws_non_tool_turn_never_blocks_mic_and_logs_skipped_and_320ms_idle_asr_breakdown()
+    {
+        let log_path = std::env::temp_dir().join(format!(
+            "lfm3-duplex-wave3-asr-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        // Chunk 0: Turn 1 EOS -> non-blocking (needs_post_turn_asr=false, has_pending_idle_asr=true).
+        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
+            chunk_index: 0,
+            turn_id: 1,
+            state: P1aLiveState::Speaking,
+            event: Some("UTTERANCE_EOS".into()),
+            flush_playback: false,
+            text_delta: "第一轮回复".into(),
+            audio_pcm_24k: None,
+            p_spk: 0.9,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: -25.0,
+            snr_db: 12.0,
+            is_speech: false,
+            latency_ms: 8.0,
+            gate_ms: 0.2,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 1,
+            turn_audio_ms: 160,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -25.0,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            has_pending_idle_asr: true,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
+            kv_compacted: true,
+            kv_compaction: None,
+            tool_trigger: None,
+        }));
+        // Chunk 1: Fast back-to-back Turn 2 EOS overwrites Turn 1 -> emits skipped turn 1 immediately.
+        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
+            chunk_index: 1,
+            turn_id: 2,
+            state: P1aLiveState::Speaking,
+            event: Some("UTTERANCE_EOS".into()),
+            flush_playback: false,
+            text_delta: "第二轮回复".into(),
+            audio_pcm_24k: None,
+            p_spk: 0.9,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: -24.0,
+            snr_db: 14.0,
+            is_speech: false,
+            latency_ms: 9.0,
+            gate_ms: 0.2,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 1,
+            turn_audio_ms: 160,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -24.0,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            has_pending_idle_asr: true,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: vec![LiveUserTranscript::skipped(1, false)],
+            kv_compacted: true,
+            kv_compaction: None,
+            tool_trigger: None,
+        }));
+        // Chunk 2: 2nd silent listening chunk -> ready_for_idle_asr = true!
+        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
+            chunk_index: 2,
+            turn_id: 2,
+            state: P1aLiveState::Listening,
+            event: None,
+            flush_playback: false,
+            text_delta: String::new(),
+            audio_pcm_24k: None,
+            p_spk: 0.02,
+            p_bc: 0.01,
+            p_barge: 0.0,
+            rms_db: -60.0,
+            snr_db: 0.0,
+            is_speech: false,
+            latency_ms: 4.0,
+            gate_ms: 0.1,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 0,
+            turn_audio_ms: 0,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -60.0,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            has_pending_idle_asr: true,
+            ready_for_idle_asr: true,
+            skipped_user_transcripts: Vec::new(),
+            kv_compacted: false,
+            kv_compaction: None,
+            tool_trigger: None,
+        }));
+        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
+            turn_id: 2,
+            text: "你好啊".into(),
+            asr_ms: 120.5,
+            interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 28.4,
+            decode_ms: 92.1,
+            decode_steps: 4,
+            audio_ms: 1120,
+            kv_compacted: false,
+            kv_compaction: None,
+        })));
+
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut meta = test_metadata();
+        meta.tools_enabled = false;
+        let log_for_server = log_path.clone();
+        let port_for_server = Arc::clone(&port) as Arc<dyn P1aSessionPort>;
+        let handle = tokio::spawn(async move {
+            serve_p1a_async_with_tools(
+                listener,
+                meta,
+                port_for_server,
+                P1aToolRuntimeHandle::default(),
+                Some(log_for_server),
+                Some(shutdown_rx),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut ws = AsyncTestWsClient::connect(addr, "WWWWWWWWWWWWWWWWWWWWWW==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        // Chunk 0 -> immediate telemetry, 0 synchronous ASR call!
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { chunk_index: 0, .. }
+        ));
+        assert_eq!(port.asr_call_count(), 0);
+
+        // Chunk 1 -> Turn 2 telemetry + skipped UserTranscript for Turn 1 (still 0 ASR calls!).
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { chunk_index: 1, .. }
+        ));
+        match ws.recv_server_msg().await {
+            P1aServerMessage::UserTranscript {
+                turn_id, skipped, ..
+            } => {
+                assert_eq!(turn_id, 1);
+                assert!(skipped);
+            }
+            other => panic!("expected skipped UserTranscript for turn 1, got {other:?}"),
+        }
+        assert_eq!(port.asr_call_count(), 0);
+
+        // Chunk 2 (ready_for_idle_asr = true) -> telemetry + idle ASR UserTranscript for Turn 2!
+        ws.send_binary(&pcm).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { chunk_index: 2, .. }
+        ));
+        match ws.recv_server_msg().await {
+            P1aServerMessage::UserTranscript {
+                turn_id,
+                text,
+                skipped,
+                ..
+            } => {
+                assert_eq!(turn_id, 2);
+                assert_eq!(text, "你好啊");
+                assert!(!skipped);
+            }
+            other => panic!("expected backfilled UserTranscript for turn 2, got {other:?}"),
+        }
+        assert_eq!(port.asr_call_count(), 1);
+
+        ws.send_close().await;
+        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap();
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        let asr_lines: Vec<Value> = log_text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v.get("event").and_then(Value::as_str) == Some("user_asr"))
+            .collect();
+        assert_eq!(asr_lines.len(), 2);
+        assert_eq!(asr_lines[0]["data"]["turn_id"], 1);
+        assert_eq!(asr_lines[0]["data"]["skipped"], true);
+        let d = &asr_lines[1]["data"];
+        assert_eq!(d["turn_id"], 2);
+        assert_eq!(d["skipped"], false);
+        assert_eq!(d["prepare_audio_ms"], 0.0);
+        assert_eq!(d["prefill_ms"], 28.4);
+        assert_eq!(d["decode_ms"], 92.1);
+        assert_eq!(d["decode_steps"], 4);
+        assert_eq!(d["audio_ms"], 1120);
     }
 }

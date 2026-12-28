@@ -28,6 +28,10 @@ pub const NEAR_WINDOW_MIN_ENTRIES: usize = 2;
 /// Maximum Unicode character length retained for a single entry's `user_text` transcript.
 pub const MAX_HISTORY_USER_TEXT_CHARS: usize = 240;
 
+/// Lightweight placeholder stored immediately on `UTTERANCE_EOS` while idle `post_turn_asr`
+/// waits for a `>= 320 ms` silence window (Wave 3, ADR-0022).
+pub const PLACEHOLDER_USER_TEXT: &str = "（口语输入）";
+
 /// Minimum evicted entries accumulated before triggering an async `Session summary` refresh.
 pub const SESSION_SUMMARY_TRIGGER_ENTRIES: usize = 2;
 
@@ -1146,6 +1150,7 @@ pub struct SessionSummaryJob {
 pub struct LiveTextHistory {
     entries: VecDeque<LiveHistoryEntry>,
     entry_tokens: VecDeque<usize>,
+    entry_turn_ids: VecDeque<Option<u64>>,
     total_tokens: usize,
     max_tokens: usize,
     min_entries: usize,
@@ -1184,6 +1189,7 @@ impl LiveTextHistory {
         Self {
             entries: VecDeque::with_capacity(cap + 1),
             entry_tokens: VecDeque::with_capacity(cap + 1),
+            entry_turn_ids: VecDeque::with_capacity(cap + 1),
             total_tokens: 0,
             max_tokens: NEAR_WINDOW_MAX_TOKENS,
             min_entries: cap.min(NEAR_WINDOW_MIN_ENTRIES),
@@ -1203,6 +1209,7 @@ impl LiveTextHistory {
         Self {
             entries: VecDeque::with_capacity(8),
             entry_tokens: VecDeque::with_capacity(8),
+            entry_turn_ids: VecDeque::with_capacity(8),
             total_tokens: 0,
             max_tokens: max_tokens.max(32),
             min_entries: min_entries.max(1),
@@ -1330,6 +1337,7 @@ impl LiveTextHistory {
         let had_summary = self.session_summary.is_some();
         self.entries.clear();
         self.entry_tokens.clear();
+        self.entry_turn_ids.clear();
         self.total_tokens = 0;
         self.pending_summary_entries.clear();
         self.pending_summary_tokens = 0;
@@ -1393,6 +1401,7 @@ impl LiveTextHistory {
             if let (Some(entry), Some(toks)) =
                 (self.entries.pop_front(), self.entry_tokens.pop_front())
             {
+                let _ = self.entry_turn_ids.pop_front();
                 self.total_tokens = self.total_tokens.saturating_sub(toks);
                 self.next_evict_seq = self.next_evict_seq.saturating_add(1);
                 if self.pending_summary_entries.len() >= MAX_PENDING_SUMMARY_ENTRIES
@@ -1416,9 +1425,14 @@ impl LiveTextHistory {
     }
 
     fn push_entry_bounded(&mut self, entry: LiveHistoryEntry) {
+        self.push_entry_bounded_with_turn_id(entry, None);
+    }
+
+    fn push_entry_bounded_with_turn_id(&mut self, entry: LiveHistoryEntry, turn_id: Option<u64>) {
         let toks = self.count_entry_tokens(&entry);
         self.entries.push_back(entry);
         self.entry_tokens.push_back(toks);
+        self.entry_turn_ids.push_back(turn_id);
         self.total_tokens = self.total_tokens.saturating_add(toks);
         let _ = self.evict_to_budget();
         self.history_revision = self.history_revision.saturating_add(1);
@@ -1441,6 +1455,26 @@ impl LiveTextHistory {
     /// Appends a completed QA turn, skipping empty assistant replies and deduplicating consecutive
     /// identical assistant texts so an accidental fallback can never become a multi-copy attractor.
     pub fn push_turn(&mut self, user_text: &str, assistant_text: &str) -> bool {
+        self.push_turn_inner(None, user_text, assistant_text)
+    }
+
+    /// Appends a completed QA turn tagged with `turn_id` so deferred idle `post_turn_asr` can
+    /// backfill the real transcript later and bump `history_revision`.
+    pub fn push_turn_with_id(
+        &mut self,
+        turn_id: u64,
+        user_text: &str,
+        assistant_text: &str,
+    ) -> bool {
+        self.push_turn_inner(Some(turn_id), user_text, assistant_text)
+    }
+
+    fn push_turn_inner(
+        &mut self,
+        turn_id: Option<u64>,
+        user_text: &str,
+        assistant_text: &str,
+    ) -> bool {
         let a = assistant_text.trim();
         if a.is_empty() {
             return false;
@@ -1453,11 +1487,46 @@ impl LiveTextHistory {
         {
             return false;
         }
-        self.push_entry_bounded(LiveHistoryEntry::Qa {
-            user_text: Self::clean_user_text(user_text),
-            assistant_text: a.to_string(),
-        });
+        self.push_entry_bounded_with_turn_id(
+            LiveHistoryEntry::Qa {
+                user_text: Self::clean_user_text(user_text),
+                assistant_text: a.to_string(),
+            },
+            turn_id,
+        );
         true
+    }
+
+    /// Backfills the user ASR transcript on an existing `Qa` turn identified by `turn_id` and
+    /// increments `history_revision` so Wave 2 `plan_checkpoint_transition` refreshes
+    /// `committed_history_checkpoint` automatically on the next turn transition.
+    pub fn update_qa_user_text(&mut self, turn_id: u64, user_text: &str) -> bool {
+        let trimmed = user_text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let clean = sanitize_history_user_text(trimmed);
+        let mut updated_idx = None;
+        for idx in (0..self.entries.len()).rev() {
+            if self.entry_turn_ids.get(idx).copied().flatten() == Some(turn_id)
+                && let Some(LiveHistoryEntry::Qa {
+                    user_text: slot, ..
+                }) = self.entries.get_mut(idx)
+            {
+                if *slot == clean {
+                    return false;
+                }
+                *slot = clean;
+                updated_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = updated_idx {
+            self.recount_entry_at(idx);
+            self.history_revision = self.history_revision.saturating_add(1);
+            return true;
+        }
+        false
     }
 
     /// Returns `true` if a `ToolInteraction` for `call_id` has already been recorded.

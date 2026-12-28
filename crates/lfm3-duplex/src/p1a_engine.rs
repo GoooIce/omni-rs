@@ -29,6 +29,7 @@ use omni_lfm3::{
     codec::CodecStream,
     media_io::decode_wav,
     model::OmniModel,
+    prepared::PreparedMedia,
     sampling::AudioSampling,
     text::{TextCache, TextCacheSnapshot},
 };
@@ -50,8 +51,8 @@ use crate::{
     p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{
-        BackchannelClipRef, CompactedHistoryPayload, KvCompactionStats, KvRebuildMode,
-        P1aCoreStepper, P1aFrontModel, P1aGateScorer, SpeakStepResult,
+        AsrTranscriptionOutput, BackchannelClipRef, CompactedHistoryPayload, KvCompactionStats,
+        KvRebuildMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer, SpeakStepResult,
     },
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
@@ -78,6 +79,199 @@ pub const P1A_TTS_BC_SYSTEM_PROMPT: &str = "请用自然清晰的中文逐字朗
 /// Maximum number of tokens fed in a single LFM3-Omni prefill call so Apple Metal
 /// attention kernels remain strictly below the 32 KiB threadgroup shared-memory limit.
 pub const METAL_MAX_PREFILL_TOKENS: usize = 24;
+
+/// Default maximum decode tokens for isolated post-turn Chinese ASR (tightened from 96 -> 48).
+pub const DEFAULT_ASR_MAX_TOKENS: usize = 48;
+
+/// Tighter maximum decode tokens for interrupted (barge-in) turns (tightened from 48 -> 32).
+pub const INTERRUPTED_ASR_MAX_TOKENS: usize = 32;
+
+/// Fixed PCM bucket lengths (seconds) used when offline `prepare_audio` runs, locking Metal
+/// AudioEncoder pipeline shapes to 5 discrete lengths to eliminate per-turn JIT compile spikes.
+pub const ASR_PCM_BUCKET_SECS: [usize; 5] = [2, 4, 8, 12, 16];
+
+/// Special / non-text tokens explicitly suppressed during isolated post-turn ASR decoding
+/// (valid EOS tokens in `eos_token_ids` are always preserved).
+const ASR_EXTRA_SUPPRESS_TOKENS: &[&str] = &[
+    "<|pad|>",
+    "<|startoftext|>",
+    "<|im_start|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_start|>",
+    "<|image_end|>",
+    "<|image_split|>",
+    "<|img_thumbnail|>",
+    "<image>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "<|text_start|>",
+    "<|text_end|>",
+    "<|mixed_start|>",
+    "<|mixed_end|>",
+    "<|fim_pre|>",
+    "<|fim_mid|>",
+    "<|fim_suf|>",
+    "<|tool_list_start|>",
+    "<|tool_list_end|>",
+    "<|tool_call_start|>",
+    "<|tool_call_end|>",
+    "<tools>",
+    "</tools>",
+    "<tool_call>",
+    "</tool_call>",
+    "<function=",
+    "</function>",
+    "<parameter=",
+    "</parameter>",
+    "<tool_response>",
+    "</tool_response>",
+    "<additional_tools>",
+    "</additional_tools>",
+    "<|video|>",
+    "<|image|>",
+    "<|audio|>",
+    "<|audio_out|>",
+];
+
+/// Builds the complete non-EOS special token suppression set for isolated post-turn ASR.
+pub(crate) fn build_asr_suppress_ids(
+    base_suppress: &HashSet<u32>,
+    extra_special_ids: impl IntoIterator<Item = u32>,
+    eos_token_ids: &HashSet<u32>,
+) -> HashSet<u32> {
+    let mut out = base_suppress.clone();
+    out.extend(extra_special_ids);
+    for eos in eos_token_ids {
+        out.remove(eos);
+    }
+    out
+}
+
+/// Zero-pads trimmed/normalized ASR PCM to the smallest fixed bucket in [`ASR_PCM_BUCKET_SECS`]
+/// (`2s / 4s / 8s / 12s / 16s`) so Metal's 17-layer AudioEncoder locks onto at most 5 tensor shapes.
+pub(crate) fn pad_asr_pcm_to_bucket(clean: &[f32], sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate.max(1) as usize;
+    let max_len = ASR_PCM_BUCKET_SECS[ASR_PCM_BUCKET_SECS.len() - 1] * sr;
+    let clamped_len = clean.len().min(max_len);
+    let bucket_secs = ASR_PCM_BUCKET_SECS
+        .iter()
+        .copied()
+        .find(|&secs| secs * sr >= clamped_len)
+        .unwrap_or(ASR_PCM_BUCKET_SECS[ASR_PCM_BUCKET_SECS.len() - 1]);
+    let target_len = bucket_secs * sr;
+    let mut padded = Vec::with_capacity(target_len);
+    padded.extend_from_slice(&clean[..clamped_len]);
+    padded.resize(target_len, 0.0);
+    padded
+}
+
+/// Consecutive repetition and empty-token early-stop tracker for isolated post-turn ASR decoding.
+///
+/// Prevents low-SNR or short utterances from burning the full decode budget on token loops or
+/// whitespace/control hallucinations.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AsrEarlyStopTracker {
+    consecutive_same_token: usize,
+    last_token: Option<u32>,
+    consecutive_empty_steps: usize,
+    last_visible_chars: usize,
+}
+
+impl AsrEarlyStopTracker {
+    pub(crate) const MAX_CONSECUTIVE_SAME_TOKEN: usize = 3;
+    pub(crate) const MAX_CONSECUTIVE_EMPTY_STEPS: usize = 4;
+    pub(crate) const MAX_NGRAM_REPEAT_PERIOD: usize = 4;
+
+    /// Records the latest decoded token ID and current decoded text visible-character count.
+    /// Returns `Some(trim_len)` when decoding should stop immediately and truncate `out_ids`
+    /// down to `trim_len` (stripping trailing loop/empty padding).
+    pub(crate) fn observe(&mut self, out_ids: &[u32], visible_chars: usize) -> Option<usize> {
+        let &tid = out_ids.last()?;
+
+        if self.last_token == Some(tid) {
+            self.consecutive_same_token += 1;
+        } else {
+            self.last_token = Some(tid);
+            self.consecutive_same_token = 1;
+        }
+        if self.consecutive_same_token >= Self::MAX_CONSECUTIVE_SAME_TOKEN {
+            return Some(
+                out_ids
+                    .len()
+                    .saturating_sub(self.consecutive_same_token - 1),
+            );
+        }
+
+        if visible_chars > self.last_visible_chars {
+            self.last_visible_chars = visible_chars;
+            self.consecutive_empty_steps = 0;
+        } else {
+            self.consecutive_empty_steps += 1;
+            if self.consecutive_empty_steps >= Self::MAX_CONSECUTIVE_EMPTY_STEPS {
+                return Some(out_ids.len().saturating_sub(self.consecutive_empty_steps));
+            }
+        }
+
+        // Detect 3 consecutive identical n-grams of length 2..=4 (e.g. A B A B A B).
+        let n = out_ids.len();
+        for period in 2..=Self::MAX_NGRAM_REPEAT_PERIOD {
+            if n >= period * 3 {
+                let a = &out_ids[n - period * 3..n - period * 2];
+                let b = &out_ids[n - period * 2..n - period];
+                let c = &out_ids[n - period..n];
+                if a == b && b == c {
+                    return Some(n - period * 2);
+                }
+            }
+        }
+
+        None
+    }
+}
+
+/// Selects the active voice chunk sub-range `[start, end)` from a turn's 160 ms PCM chunks so
+/// reused streaming `AudioEncoderStream` embeddings trim leading/trailing silence with 1-chunk pad.
+pub(crate) fn active_chunk_range_for_pcm(
+    pcm_16k: &[f32],
+    total_embed_chunks: usize,
+) -> Option<(usize, usize)> {
+    if total_embed_chunks == 0 || pcm_16k.len() < 800 {
+        return None;
+    }
+    let pcm_chunks = pcm_16k.len().div_ceil(AUDIO_IN_SAMPLES_PER_CHUNK);
+    let align_chunks = pcm_chunks.min(total_embed_chunks).min(100);
+    if align_chunks == 0 {
+        return None;
+    }
+    let base_offset = total_embed_chunks - align_chunks;
+    let pcm_start_sample = pcm_16k
+        .len()
+        .saturating_sub(align_chunks * AUDIO_IN_SAMPLES_PER_CHUNK);
+    let aligned_pcm = &pcm_16k[pcm_start_sample..];
+
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+    for (idx, chunk) in aligned_pcm.chunks(AUDIO_IN_SAMPLES_PER_CHUNK).enumerate() {
+        let mean_sq = chunk.iter().map(|&s| s * s).sum::<f32>() / (chunk.len().max(1) as f32);
+        let rms = mean_sq.sqrt();
+        // ~ -42 dBFS threshold (0.00794)
+        if rms.is_finite() && rms >= 0.00794 {
+            if first_active.is_none() {
+                first_active = Some(idx);
+            }
+            last_active = Some(idx);
+        }
+    }
+    let (lo, hi) = match (first_active, last_active) {
+        (Some(f), Some(l)) => (f.saturating_sub(1), (l + 2).min(align_chunks)),
+        _ => (0, align_chunks),
+    };
+    if hi <= lo {
+        return None;
+    }
+    Some((base_offset + lo, base_offset + hi))
+}
 
 /// First-token `<tool_call>` logit compensation applied ONLY when tools are enabled and the
 /// most recent compacted history turn is a plain `LiveHistoryEntry::Qa` turn (including after
@@ -159,6 +353,9 @@ pub struct P1aTemplateIds {
     pub placeholder_ids: HashSet<u32>,
     pub text_only_suppress_ids: HashSet<u32>,
     pub text_only_suppress_ids_with_tools: HashSet<u32>,
+    pub asr_suppress_ids: HashSet<u32>,
+    pub asr_prefix_ids: Vec<u32>,
+    pub asr_suffix_ids: Vec<u32>,
     pub tool_call_start_id: u32,
     pub tool_call_end_id: u32,
     pub audio_eos_code: u32,
@@ -326,6 +523,34 @@ impl P1aTemplateIds {
             true,
         );
 
+        let mut asr_extra_ids = vec![bos_id, im_start_id, vision_start_id, vision_end_id];
+        for key in ["pad_token_id", "bos_token_id"] {
+            if let Some(id) = config_json
+                .get("text_config")
+                .and_then(|t| t.get(key))
+                .and_then(Value::as_u64)
+            {
+                asr_extra_ids.push(id as u32);
+            }
+        }
+        for tok in ASR_EXTRA_SUPPRESS_TOKENS {
+            if let Ok(ids) = tokenizer.encode(tok)
+                && ids.len() == 1
+            {
+                asr_extra_ids.push(ids[0]);
+            }
+        }
+        let asr_suppress_ids =
+            build_asr_suppress_ids(&text_only_suppress_ids, asr_extra_ids, &eos_token_ids);
+
+        let mut asr_prefix_ids = vec![bos_id, im_start_id];
+        asr_prefix_ids.extend(tokenizer.encode("system\nPerform ASR in Chinese.")?);
+        asr_prefix_ids.push(im_end_id);
+        asr_prefix_ids.extend(&nl_ids);
+        asr_prefix_ids.extend(&reopen_user_after_nl_ids);
+
+        let asr_suffix_ids = speak_open_ids.clone();
+
         Ok(Self {
             prefill_ids,
             speak_open_ids,
@@ -341,6 +566,9 @@ impl P1aTemplateIds {
             placeholder_ids,
             text_only_suppress_ids,
             text_only_suppress_ids_with_tools,
+            asr_suppress_ids,
+            asr_prefix_ids,
+            asr_suffix_ids,
             tool_call_start_id,
             tool_call_end_id,
             audio_eos_code,
@@ -864,6 +1092,9 @@ pub struct P1aDuplexEngine {
     pub(crate) prefix_revision: u64,
     pub(crate) prefix_checkpoint_no_tools: Option<PrefixCheckpoint>,
     pub(crate) prefix_checkpoint_with_tools: Option<PrefixCheckpoint>,
+    asr_prefix_checkpoint: Option<PrefixCheckpoint>,
+    asr_prefix_emb: Tensor<3>,
+    asr_suffix_emb: Tensor<3>,
     base_prefill_emb: Tensor<3>,
     pub(crate) prefill_emb: Tensor<3>,
     pub(crate) speak_open_emb: Tensor<3>,
@@ -915,6 +1146,8 @@ impl P1aDuplexEngine {
         let close_and_reopen_user_emb = model.text.embed_tokens(&tids.close_and_reopen_user_ids)?;
         let text_end_emb = model.text.embed_tokens(&[tids.text_end_id])?;
         let mixed_start_emb = model.text.embed_tokens(&[tids.mixed_start_id])?;
+        let asr_prefix_emb = model.text.embed_tokens(&tids.asr_prefix_ids)?;
+        let asr_suffix_emb = model.text.embed_tokens(&tids.asr_suffix_ids)?;
 
         let mut engine = Self {
             model,
@@ -931,6 +1164,9 @@ impl P1aDuplexEngine {
             prefix_revision: 1,
             prefix_checkpoint_no_tools: None,
             prefix_checkpoint_with_tools: None,
+            asr_prefix_checkpoint: None,
+            asr_prefix_emb,
+            asr_suffix_emb,
             base_prefill_emb,
             prefill_emb,
             speak_open_emb,
@@ -951,6 +1187,8 @@ impl P1aDuplexEngine {
         let no_tools_prefix_ids = engine.model.tokenizer.encode(&no_tools_prefix_text)?;
         engine.prefix_checkpoint_no_tools =
             engine.build_prefix_checkpoint(&no_tools_prefix_ids, engine.prefix_revision)?;
+        engine.asr_prefix_checkpoint =
+            engine.build_prefix_checkpoint(&engine.tids.asr_prefix_ids, 1)?;
         engine.bc_clips = engine.prepare_sidechain_backchannels()?;
         engine.bc_clips_pcm = engine.predecode_backchannels(&engine.bc_clips)?;
         engine.sync_device()?;
@@ -1876,17 +2114,103 @@ impl P1aDuplexEngine {
         ))
     }
 
+    /// Runs isolated single-turn Chinese ASR directly over pre-encoded audio embeddings
+    /// `[1, T, hidden_size]` (either reused from listening `AudioEncoderStream` with 0 ms encode
+    /// cost, or produced by bucket-padded offline `prepare_audio`). Uses the full non-EOS special
+    /// token suppression set, tightened token cap, and consecutive repeat/empty early-stopping.
+    pub fn transcribe_user_turn_embeds(
+        &self,
+        audio_embeds: &Tensor<3>,
+        audio_ms: u64,
+        prepare_audio_ms: f64,
+        max_tokens: usize,
+    ) -> Result<AsrTranscriptionOutput> {
+        let [_, audio_tokens, _] = audio_embeds.dims();
+        if audio_tokens == 0 || max_tokens == 0 {
+            return Ok(AsrTranscriptionOutput {
+                audio_ms,
+                prepare_audio_ms,
+                ..AsrTranscriptionOutput::default()
+            });
+        }
+
+        let t_prefill0 = Instant::now();
+        let mut asr_cache = self.model.new_text_cache();
+        if let Some(ref ckpt) = self.asr_prefix_checkpoint {
+            asr_cache.restore_from(&ckpt.snapshot)?;
+        } else {
+            let _ = self.prefill_embeddings_chunked(&self.asr_prefix_emb, &mut asr_cache)?;
+        }
+        let audio_cast = audio_embeds.clone().cast(self.precision.dtype());
+        let _ = self.prefill_embeddings_chunked(&audio_cast, &mut asr_cache)?;
+        let Some(mut h_cur) =
+            self.prefill_embeddings_chunked(&self.asr_suffix_emb, &mut asr_cache)?
+        else {
+            return Ok(AsrTranscriptionOutput {
+                audio_ms,
+                prepare_audio_ms,
+                ..AsrTranscriptionOutput::default()
+            });
+        };
+        self.sync_device()?;
+        let prefill_ms = round3(t_prefill0.elapsed().as_secs_f64() * 1000.0);
+
+        let t_dec0 = Instant::now();
+        let cap = max_tokens.min(DEFAULT_ASR_MAX_TOKENS);
+        let mut out_ids: Vec<u32> = Vec::with_capacity(cap);
+        let mut history: VecDeque<u32> = VecDeque::with_capacity(32);
+        let mut early_stop = AsrEarlyStopTracker::default();
+        let mut decode_steps = 0usize;
+
+        for _ in 0..cap {
+            let tid = self.sample_text_token_greedy_rep(
+                &h_cur,
+                &self.tids.asr_suppress_ids,
+                1.05,
+                &history,
+            )?;
+            decode_steps += 1;
+            if self.tids.eos_token_ids.contains(&tid) {
+                break;
+            }
+            out_ids.push(tid);
+            let partial = self.decode_text_ids(&out_ids)?;
+            let visible = count_visible_chars(&partial);
+            if let Some(trim_len) = early_stop.observe(&out_ids, visible) {
+                out_ids.truncate(trim_len);
+                break;
+            }
+            history.push_back(tid);
+            while history.len() > 32 {
+                history.pop_front();
+            }
+            h_cur = self.step_lm_last(self.model.text.embed_tokens(&[tid])?, &mut asr_cache)?;
+        }
+        self.sync_device()?;
+        let decode_ms = round3(t_dec0.elapsed().as_secs_f64() * 1000.0);
+        let text = self.decode_text_ids(&out_ids)?.trim().to_string();
+
+        Ok(AsrTranscriptionOutput {
+            text,
+            prepare_audio_ms,
+            prefill_ms,
+            decode_ms,
+            decode_steps,
+            audio_ms,
+        })
+    }
+
     /// Runs an isolated single-turn Chinese ASR transcription on buffered 16 kHz user PCM
     /// using the already-loaded `OmniModel` weights and a temporary `TextCache` (zero main KV
-    /// pollution). Prefills prompt embeddings in `<= 24`-token slices to stay safely within
-    /// Apple Metal's 32 KiB threadgroup shared-memory limit.
-    pub fn transcribe_user_turn_pcm_16k(
+    /// pollution). Pads trimmed PCM to fixed bucket lengths (`2s / 4s / 8s / 12s / 16s`) to lock
+    /// Metal AudioEncoder shapes, prefills in `<= 24`-token slices, and returns per-stage timing.
+    pub fn transcribe_user_turn_pcm_16k_detailed(
         &self,
         pcm_16k: &[f32],
         max_tokens: usize,
-    ) -> Result<String> {
+    ) -> Result<AsrTranscriptionOutput> {
         if pcm_16k.len() < 800 || max_tokens == 0 {
-            return Ok(String::new());
+            return Ok(AsrTranscriptionOutput::default());
         }
 
         let trimmed_lead = trim_leading_silence(pcm_16k, AUDIO_IN_SAMPLE_RATE, -42.0, 120.0);
@@ -1902,11 +2226,15 @@ impl P1aDuplexEngine {
         } else {
             base
         };
+        let audio_ms = ((windowed.len() as u64) * 1000) / u64::from(AUDIO_IN_SAMPLE_RATE);
 
         let mean_sq = windowed.iter().map(|&s| s * s).sum::<f32>() / (windowed.len().max(1) as f32);
         let rms = mean_sq.sqrt();
         if !rms.is_finite() || rms <= 1e-4 {
-            return Ok(String::new());
+            return Ok(AsrTranscriptionOutput {
+                audio_ms,
+                ..AsrTranscriptionOutput::default()
+            });
         }
         let clean: Vec<f32> = if rms < 0.06 {
             let gain = (0.08 / rms).min(8.0);
@@ -1918,40 +2246,42 @@ impl P1aDuplexEngine {
             windowed.to_vec()
         };
 
-        let audio = self.model.prepare_audio(&clean, AUDIO_IN_SAMPLE_RATE)?;
-        let messages = [
-            json!({"role": "system", "content": "Perform ASR in Chinese."}),
-            json!({"role": "user", "content": [{"type": "audio"}]}),
-        ];
-        let prompt = self.model.prepare_prompt(&messages, None, &[audio])?;
-        let emb = prompt.embeddings.cast(self.precision.dtype());
-
-        let mut asr_cache = self.model.new_text_cache();
-        let Some(mut h_cur) = self.prefill_embeddings_chunked(&emb, &mut asr_cache)? else {
-            return Ok(String::new());
+        let bucketed = pad_asr_pcm_to_bucket(&clean, AUDIO_IN_SAMPLE_RATE);
+        let t_prep0 = Instant::now();
+        let audio = self.model.prepare_audio(&bucketed, AUDIO_IN_SAMPLE_RATE)?;
+        let audio_embeds = match audio {
+            PreparedMedia::Audio(t) => {
+                let [tokens, width] = t.dims();
+                // Keep only the active non-padded token prefix (+2 token margin) so prefill does
+                // not waste tokens on trailing bucket padding while AudioEncoder stays shape-locked.
+                let active_tokens = ((clean.len() as f64 / f64::from(AUDIO_IN_SAMPLE_RATE)) / 0.08)
+                    .ceil() as usize
+                    + 2;
+                let keep = active_tokens.clamp(1, tokens);
+                t.slice([0..keep, 0..width]).reshape([1, keep, width])
+            }
+            _ => {
+                return Ok(AsrTranscriptionOutput {
+                    audio_ms,
+                    ..AsrTranscriptionOutput::default()
+                });
+            }
         };
+        self.sync_device()?;
+        let prepare_audio_ms = round3(t_prep0.elapsed().as_secs_f64() * 1000.0);
 
-        let mut out_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(96));
-        let mut history: VecDeque<u32> = VecDeque::with_capacity(32);
-        for _ in 0..max_tokens {
-            let tid = self.sample_text_token_greedy_rep(
-                &h_cur,
-                &self.tids.text_only_suppress_ids,
-                1.05,
-                &history,
-            )?;
-            if self.tids.eos_token_ids.contains(&tid) {
-                break;
-            }
-            out_ids.push(tid);
-            history.push_back(tid);
-            while history.len() > 32 {
-                history.pop_front();
-            }
-            h_cur = self.step_lm_last(self.model.text.embed_tokens(&[tid])?, &mut asr_cache)?;
-        }
+        self.transcribe_user_turn_embeds(&audio_embeds, audio_ms, prepare_audio_ms, max_tokens)
+    }
 
-        Ok(self.decode_text_ids(&out_ids)?.trim().to_string())
+    /// Runs an isolated single-turn Chinese ASR transcription on buffered 16 kHz user PCM.
+    pub fn transcribe_user_turn_pcm_16k(
+        &self,
+        pcm_16k: &[f32],
+        max_tokens: usize,
+    ) -> Result<String> {
+        Ok(self
+            .transcribe_user_turn_pcm_16k_detailed(pcm_16k, max_tokens)?
+            .text)
     }
 
     /// Opens an isolated side-chain `audio` mode synthesis stream for one short clause
@@ -2498,6 +2828,8 @@ pub struct OmniP1aFrontModel<E: Borrow<P1aDuplexEngine> = Arc<P1aDuplexEngine>> 
     turn_text_ids: Vec<u32>,
     turn_text_emitted_bytes: usize,
     last_proj: Tensor<3>,
+    turn_audio_embeds: VecDeque<Tensor<3>>,
+    stashed_turn_audio_embeds: Option<Vec<Tensor<3>>>,
     h_asst_last: Option<Tensor<3>>,
     dec_state: SpeakingDecodeState,
     clause_state: ClauseSpeakState,
@@ -2538,6 +2870,8 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
             turn_text_ids: Vec::new(),
             turn_text_emitted_bytes: 0,
             last_proj,
+            turn_audio_embeds: VecDeque::with_capacity(100),
+            stashed_turn_audio_embeds: None,
             h_asst_last: None,
             dec_state: SpeakingDecodeState {
                 il_mode: InterleavedMode::Text,
@@ -2742,6 +3076,8 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         self.codec_stream = eng.model.codec.new_stream();
         self.turn_text_ids.clear();
         self.turn_text_emitted_bytes = 0;
+        self.turn_audio_embeds.clear();
+        self.stashed_turn_audio_embeds = None;
         self.h_asst_last = None;
         self.dec_state = SpeakingDecodeState {
             il_mode: InterleavedMode::Text,
@@ -2760,6 +3096,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
 
     fn reset_prefill_cache(&mut self) -> Result<()> {
         self.restore_active_prefix_for_listening(false)?;
+        self.turn_audio_embeds.clear();
         self.last_compacted_ended_with_qa = false;
         Ok(())
     }
@@ -2815,6 +3152,10 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     }
 
     fn step_listening_audio(&mut self, embed: &Tensor<3>) -> Result<Vec<f32>> {
+        if self.turn_audio_embeds.len() >= 100 {
+            self.turn_audio_embeds.pop_front();
+        }
+        self.turn_audio_embeds.push_back(embed.clone());
         let eng = self.engine.borrow();
         let h_last_t = eng.step_lm_last(embed.clone(), &mut self.cache)?;
         P1aDuplexEngine::tensor_to_f32_vec(h_last_t)
@@ -2826,6 +3167,9 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         _clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
         let eng = self.engine.borrow();
+        if !self.turn_audio_embeds.is_empty() {
+            self.stashed_turn_audio_embeds = Some(self.turn_audio_embeds.drain(..).collect());
+        }
         self.codec_stream = eng.model.codec.new_stream();
         self.turn_text_ids.clear();
         self.turn_text_emitted_bytes = 0;
@@ -2970,6 +3314,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         reopen_kv: bool,
     ) -> Result<usize> {
         self.clear_speaking_state();
+        self.turn_audio_embeds.clear();
         let eng = self.engine.borrow();
         if speak_mode == SpeakMode::ClauseAudio {
             let dropped = self.clause_state.flush_barge_in();
@@ -3068,6 +3413,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
 
         if reprime_audio_encoder {
             self.prime_audio_encoder_80ms()?;
+            self.turn_audio_embeds.clear();
         }
         Ok(())
     }
@@ -3225,9 +3571,36 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         pcm_16k: &[f32],
         max_tokens: usize,
     ) -> Result<String> {
-        self.engine
-            .borrow()
-            .transcribe_user_turn_pcm_16k(pcm_16k, max_tokens)
+        Ok(self
+            .transcribe_user_turn_pcm_16k_detailed(pcm_16k, max_tokens)?
+            .text)
+    }
+
+    fn transcribe_user_turn_pcm_16k_detailed(
+        &mut self,
+        pcm_16k: &[f32],
+        max_tokens: usize,
+    ) -> Result<AsrTranscriptionOutput> {
+        let eng = self.engine.borrow();
+        // Fast path: reuse listening-phase streaming `AudioEncoderStream` embeddings (0 ms
+        // 17-layer Conformer re-encoding) unless `LFM3_ASR_FORCE_OFFLINE_AUDIO=1` is set.
+        let force_offline = std::env::var("LFM3_ASR_FORCE_OFFLINE_AUDIO")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !force_offline
+            && let Some(embeds) = self.stashed_turn_audio_embeds.take()
+            && let Some((lo, hi)) = active_chunk_range_for_pcm(pcm_16k, embeds.len())
+        {
+            let slice: Vec<Tensor<3>> = embeds[lo..hi].to_vec();
+            if !slice.is_empty() {
+                let audio_ms = (slice.len() as u64) * u64::from(CHUNK_MS);
+                let cat = Tensor::cat(slice, 1);
+                return eng.transcribe_user_turn_embeds(&cat, audio_ms, 0.0, max_tokens);
+            }
+        } else {
+            self.stashed_turn_audio_embeds = None;
+        }
+        eng.transcribe_user_turn_pcm_16k_detailed(pcm_16k, max_tokens)
     }
 
     fn clause_index(&self) -> usize {
@@ -3957,5 +4330,105 @@ mod tests {
             .try_to_vec()
             .unwrap();
         assert_eq!(inc_logits, barge_logits);
+    }
+
+    #[test]
+    fn wave3_asr_suppress_ids_block_special_tokens_while_preserving_eos() {
+        let mut base = HashSet::new();
+        base.insert(125_015); // <|mixed_start|>
+        base.insert(125_019); // <tool_call>
+
+        let mut eos = HashSet::new();
+        eos.insert(124_900); // <|im_end|>
+        eos.insert(124_895); // <|endoftext|>
+
+        let extra = vec![
+            124_893, // <|pad|>
+            124_894, // <|startoftext|>
+            124_899, // <|im_start|>
+            124_900, // <|im_end|> (must NOT stay suppressed!)
+            125_009, // <|vision_start|>
+            125_010, // <|vision_end|>
+            125_012, // <|audio_start|>
+            125_030, // <|image|>
+            125_031, // <|audio|>
+        ];
+        let suppressed = build_asr_suppress_ids(&base, extra, &eos);
+        for blocked in [
+            124_893, 124_894, 124_899, 125_009, 125_010, 125_012, 125_015, 125_019, 125_030,
+            125_031,
+        ] {
+            assert!(
+                suppressed.contains(&blocked),
+                "expected special token {blocked} to be suppressed in ASR"
+            );
+        }
+        assert!(
+            !suppressed.contains(&124_900),
+            "<|im_end|> EOS must remain allowed in ASR"
+        );
+        assert!(
+            !suppressed.contains(&124_895),
+            "<|endoftext|> EOS must remain allowed in ASR"
+        );
+    }
+
+    #[test]
+    fn wave3_asr_early_stop_tracker_catches_token_repeats_ngram_loops_and_empty_steps() {
+        // 1. Consecutive identical token >= 3 -> stop & trim trailing repeats.
+        let mut t1 = AsrEarlyStopTracker::default();
+        assert_eq!(t1.observe(&[10], 1), None);
+        assert_eq!(t1.observe(&[10, 20], 2), None);
+        assert_eq!(t1.observe(&[10, 20, 20], 3), None);
+        assert_eq!(t1.observe(&[10, 20, 20, 20], 4), Some(2));
+
+        // 2. Repeated 2-gram loop (A B A B A B) -> stop & keep first occurrence.
+        let mut t2 = AsrEarlyStopTracker::default();
+        let seq = [1, 2, 3, 2, 3, 2, 3];
+        let mut stop_at = None;
+        for i in 1..=seq.len() {
+            if let Some(trim) = t2.observe(&seq[..i], i) {
+                stop_at = Some((i, trim));
+                break;
+            }
+        }
+        assert_eq!(stop_at, Some((7, 3)));
+
+        // 3. Consecutive empty / whitespace steps >= 4 -> stop & trim empty tail.
+        let mut t3 = AsrEarlyStopTracker::default();
+        assert_eq!(t3.observe(&[100], 2), None);
+        assert_eq!(t3.observe(&[100, 1], 2), None);
+        assert_eq!(t3.observe(&[100, 1, 2], 2), None);
+        assert_eq!(t3.observe(&[100, 1, 2, 3], 2), None);
+        assert_eq!(t3.observe(&[100, 1, 2, 3, 4], 2), Some(1));
+    }
+
+    #[test]
+    fn wave3_asr_pcm_bucket_padding_and_active_chunk_range_lock_shapes() {
+        let sr = AUDIO_IN_SAMPLE_RATE;
+        for &(in_samples, expected_secs) in &[
+            (sr as usize / 2, 2usize),
+            (sr as usize * 2, 2),
+            (sr as usize * 3 + 123, 4),
+            (sr as usize * 6, 8),
+            (sr as usize * 11, 12),
+            (sr as usize * 15, 16),
+            (sr as usize * 20, 16),
+        ] {
+            let pcm = vec![0.1_f32; in_samples];
+            let bucketed = pad_asr_pcm_to_bucket(&pcm, sr);
+            assert_eq!(
+                bucketed.len(),
+                expected_secs * (sr as usize),
+                "unexpected bucket size for {in_samples} samples"
+            );
+        }
+
+        // Active chunk trimming: 2 silent + 2 voiced + 2 silent chunks -> keeps [1..5) (1-chunk margin).
+        let mut pcm = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK * 6];
+        for s in &mut pcm[AUDIO_IN_SAMPLES_PER_CHUNK * 2..AUDIO_IN_SAMPLES_PER_CHUNK * 4] {
+            *s = 0.2;
+        }
+        assert_eq!(active_chunk_range_for_pcm(&pcm, 10), Some((5, 9)));
     }
 }

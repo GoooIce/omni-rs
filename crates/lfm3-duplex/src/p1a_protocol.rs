@@ -12,6 +12,10 @@ use serde_json::Value;
 
 use crate::live_session::{LiveP1aChunkOutput, LiveUserTranscript};
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Executor side-effect classification enforced by the `Side-effect gate` (ADR-0021).
 ///
 /// `ReadOnly` tools run without user confirmation; `Mutating` tools require single-use spoken
@@ -154,6 +158,8 @@ pub enum P1aServerMessage {
         text: String,
         asr_ms: f64,
         interrupted: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        skipped: bool,
     },
     ResetOk {
         audio_temperature: f32,
@@ -239,6 +245,7 @@ impl P1aServerMessage {
             text: tr.text.clone(),
             asr_ms: tr.asr_ms,
             interrupted: tr.interrupted,
+            skipped: tr.skipped,
         }
     }
 
@@ -400,6 +407,9 @@ mod tests {
             echo_resid_rms_db: -24.0,
             echo_suppressed: false,
             needs_post_turn_asr: false,
+            has_pending_idle_asr: false,
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: Vec::new(),
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
@@ -409,6 +419,12 @@ mod tests {
             text: "今天天气怎么样".into(),
             asr_ms: 85.4,
             interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 14.2,
+            decode_ms: 71.2,
+            decode_steps: 7,
+            audio_ms: 1280,
             kv_compacted: true,
             kv_compaction: None,
         };

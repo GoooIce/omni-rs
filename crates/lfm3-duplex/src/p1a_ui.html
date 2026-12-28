@@ -1166,12 +1166,12 @@
       }
       const entry = userBubbleByTurnId.get(turnId);
       if (!entry) return;
-      const tag = msg.interrupted ? ' · 已打断' : '';
-      const ms = msg.asr_ms != null ? ` · ${Number(msg.asr_ms).toFixed(0)} ms` : '';
+      const tag = msg.skipped ? ' · 已跳过' : (msg.interrupted ? ' · 已打断' : '');
+      const ms = (!msg.skipped && msg.asr_ms != null) ? ` · ${Number(msg.asr_ms).toFixed(0)} ms` : '';
       entry.meta.textContent = `听到的话 · 第 ${turnId} 轮${ms}${tag}`;
       entry.body.classList.remove('pending');
       const txt = (msg.text || '').trim();
-      entry.body.textContent = txt || '（未识别到清晰语音）';
+      entry.body.textContent = msg.skipped ? '连续对话已跳过转写' : (txt || '（未识别到清晰语音）');
       elTranscript.scrollTop = elTranscript.scrollHeight;
     }
 
