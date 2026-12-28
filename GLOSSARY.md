@@ -71,6 +71,7 @@ The chain length or best-first live-row count chosen by the ledger's rule `E(n) 
 
 **Conversation checkpoint**:
 A self-contained snapshot of one conversation slot's KV and linear state together with its KV-aligned token history, stored at a turn boundary and at prefill end. A later request restores the deepest checkpoint that is a strict prefix of its prompt and prefills only the suffix.
+_Avoid_: shallow KV clone, prefix rewind, prefix truncate
 
 **State cache namespace**:
 The hash that scopes persisted conversation checkpoints to the weights that produced them: model file names, sizes and modification times plus the config hash, the optional drafter directory, the state-layout version and the block row count. Entries from another namespace are ignored.
@@ -285,8 +286,8 @@ Asynchronous handoff of heavy reasoning or multi-step work from the front model 
 _Avoid_: blocking fallback, synchronous escalation
 
 **Progressive compaction**:
-Folding duplex chunks older than the active audio-text retention window into text-only conversation and tool summaries while preserving recent full chunks so long sessions stay within real-time latency and memory budgets.
-_Avoid_: hard window drop, raw audio pruning
+Folding raw turn audio into a token-budgeted recent text window immediately at each turn boundary while asynchronously rolling displaced older turns into a bounded **Session summary**, keeping a long **Duplex session** within real-time latency and memory budgets.
+_Avoid_: hard window drop, raw audio retention window, raw audio pruning
 
 **Source recording**:
 An immutable imported audio asset representing one raw capture—dual-track, stereo split-channel, or mono—carrying a shared conversation cluster and speaker identity so slices taken from it never cross train, validation, and test splits.
@@ -359,3 +360,11 @@ _Avoid_: notification, push message
 **Side-effect gate**:
 工具执行器按只读与变更分级并在变更操作前要求单次显式确认的安全门禁。
 _Avoid_: permission prompt, safety hook
+
+**Session summary**:
+由后台模型异步维护的单条有界文本记忆块，汇总在 **Progressive compaction** 中被挤出近期文本窗的旧对话，注入于近窗之前，并在未配置后台模型时平滑省略。
+_Avoid_: long-term prompt, raw transcript dump
+
+**Tool router**:
+在 **Front model** 发出工具意图信号或需要多工具仲裁时调用的轻量决策模型，按概率从完整内置与 MCP 工具目录中选出零个或多个具体工具，避免将完整工具定义塞入前台 **KV cache**。
+_Avoid_: keyword allowlist, prompt tool dump

@@ -22,11 +22,12 @@ Single source of truth for full-duplex Chinese voice interaction (`lfm3-duplex-v
   - [ADR-0019](adr/0019-duplex-studio-calling-agent-prelabeling.md): Calling-agent prelabeling workflow.
   - [ADR-0020](adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md): `P1aContinuous` zero-control-token listening stream, post-projector `BargeInGateV2`, `V14c` merged base, and live `serve-p1a` runtime.
   - [ADR-0021](adr/0021-lfm3-duplex-tokio-mcp-and-dual-mode-tools.md): `tokio` async `serve-p1a` runtime, MCP (`stdio` + Streamable HTTP) tool integration, dual-mode (`Foreground tool call` / `Backend delegation`) lifecycle isolation, and `Side-effect gate`.
+  - [ADR-0022](adr/0022-lfm3-duplex-checkpoints-compaction-asr-and-tool-router.md): two-level `Conversation checkpoint` deep-copy seam (`DecodeCache::deep_clone` / `TextCacheSnapshot`), `RoPE 4096` precomputation, turn-boundary `Progressive compaction` with bounded `Session summary`, preemptible idle `post_turn_asr`, and two-stage `Tool router`.
 
 ## Hidden Engineering Constraints
 
-1. **Zero-edit boundary on `crates/lfm3-omni/`**:
-   Keep `crates/lfm3-omni/` untouched (`git diff crates/lfm3-omni` stays empty). `BargeInGateV2` consumes the existing public 2048-dim post-projector output of `AudioEncoder::encode_stream` (Option B), and fine-tuned weights merge 1:1 into stock `model.safetensors`.
+1. **Narrow state-snapshot seam on `crates/lfm3-omni/` ([ADR-0022](adr/0022-lfm3-duplex-checkpoints-compaction-asr-and-tool-router.md))**:
+   Keep `crates/lfm3-omni/` closed to duplex protocol logic, operator numerical changes, weight loading changes, and half-duplex/offline behavior changes. The only permitted edits inside `crates/lfm3-omni/` (paired with `src/tensor/decode_cache.rs`) are the narrow deep-copy `Conversation checkpoint` API (`TextCacheSnapshot`, `TextCache::snapshot`, `TextCache::restore_from`) and the `Attention` precomputed `RoPE 4096` cap (`min(max_position_embeddings, 4096)`). `BargeInGateV2` continues to consume the existing public 2048-dim post-projector output of `AudioEncoder::encode_stream` (Option B), and fine-tuned weights merge 1:1 into stock `model.safetensors`.
 2. **Apple Metal 32 KiB threadgroup shared-memory cap (`METAL_MAX_PREFILL_TOKENS = 24`)**:
    Every LFM3-Omni prefill in `crates/lfm3-duplex` (live user ASR, clause TTS, compact multi-turn KV rebuild) must slice through the shared `METAL_MAX_PREFILL_TOKENS = 24` constant and chunked prefill helper so Metal attention kernels never exceed 32 KiB shared memory. In Python evaluation (`experiments/lfm3_duplex/rsi/promotion_gate.py`), long episodes (`>135` chunks / `>21.6 s`, or when Rust `--asr-model` hits `"Too much shared memory requested"`) route ASR through `stock_py`.
 3. **`CausalAcousticStateV2` (14-dim) Rust ↔ Python dual mirror**:
