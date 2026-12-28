@@ -599,6 +599,7 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
         echo_suppressed: false,
         needs_post_turn_asr: false,
         kv_compacted: false,
+        tool_trigger: None,
     }));
 
     let cfg_cmd: P1aClientControl =

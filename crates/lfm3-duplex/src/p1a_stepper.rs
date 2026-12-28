@@ -23,6 +23,7 @@ use crate::{
     clause_audio::{ClauseAudioConfig, ClausePlaybackQueue, SpeakMode},
     error::Result,
     eval_io::{ChunkDecisionKind, round3},
+    live_mic::LiveHistoryEntry,
     p1a_gate::{
         ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, CausalAcousticStateV2, P1aBargeStateMachine,
         P1aGateConfigV2, P1aGatesV2, P1aListenAction, P1aListenStateMachine,
@@ -82,6 +83,10 @@ pub struct SpeakStepResult {
     pub close_with_reopen: bool,
     /// Optional TTFA measurement populated only when `measure_ttfa_t0.is_some()`.
     pub ttfa: Option<P1aTurnTtfa>,
+    /// Populated when `tools_enabled == true` and the first generated assistant token hits
+    /// `<tool_call>` (`125019`): contains raw XML decoded with `skip_special_tokens=false`
+    /// while skipping TTS entirely.
+    pub tool_call_xml: Option<String>,
 }
 
 /// Narrow `Front model` inference seam consumed by `P1aCoreStepper`.
@@ -160,6 +165,43 @@ pub trait P1aFrontModel {
         _reprime_audio_encoder: bool,
     ) -> Result<()> {
         self.reset_prefill_cache()
+    }
+
+    /// Rebuilds the main KV-cache from structured `LiveHistoryEntry` items (including G1-paired
+    /// `<tool_call>` / `<tool_response>` turns and Wave 3 background announcements).
+    fn rebuild_compacted_cache_entries(
+        &mut self,
+        entries: &[LiveHistoryEntry],
+        reprime_audio_encoder: bool,
+    ) -> Result<()> {
+        let pairs: Vec<(String, String)> = entries
+            .iter()
+            .filter_map(|e| match e {
+                LiveHistoryEntry::Qa {
+                    user_text,
+                    assistant_text,
+                } => Some((user_text.clone(), assistant_text.clone())),
+                LiveHistoryEntry::ToolInteraction {
+                    user_text,
+                    final_assistant_text: Some(asst),
+                    ..
+                } => Some((user_text.clone(), asst.clone())),
+                _ => None,
+            })
+            .collect();
+        self.rebuild_compacted_cache(&pairs, reprime_audio_encoder)
+    }
+
+    /// Rebuilds compacted `TextCache` ending with `<|im_start|>tool\n<tool_response>...` +
+    /// `<|im_start|>assistant\n<think></think>` and prepares immediate M3 speaking output.
+    fn open_tool_response_speaking_turn(
+        &mut self,
+        entries: &[LiveHistoryEntry],
+        speak_mode: SpeakMode,
+        clause_cfg: ClauseAudioConfig,
+    ) -> Result<()> {
+        self.rebuild_compacted_cache_entries(entries, false)?;
+        self.open_speaking_turn(speak_mode, clause_cfg)
     }
 
     /// Runs isolated post-turn ASR on captured 16 kHz user PCM (used by live deferred ASR).
@@ -387,9 +429,27 @@ pub trait P1aStepHooks {
         TurnEndKvAction::CloseSpeakingTurn
     }
 
+    /// Invoked when a speaking turn immediately routes into an LFM3 XML `<tool_call>` on its
+    /// first generated token (`125019`), skipping TTS and returning to `Listening`.
+    fn on_tool_call_detected(&mut self, _raw_xml: &str) -> TurnEndKvAction {
+        TurnEndKvAction::CloseSpeakingTurn
+    }
+
     /// Compacted `(user, assistant)` text turns supplied when `TurnEndKvAction::CompactNow` runs.
     fn compacted_history_turns(&self) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    /// Compacted structured history entries (QA, G1-paired tool interactions, Wave 3 background
+    /// announcements) supplied when `TurnEndKvAction::CompactNow` runs.
+    fn compacted_history_entries(&self) -> Vec<LiveHistoryEntry> {
+        self.compacted_history_turns()
+            .into_iter()
+            .map(|(user_text, assistant_text)| LiveHistoryEntry::Qa {
+                user_text,
+                assistant_text,
+            })
+            .collect()
     }
 
     /// Optional notification invoked after a speaking turn finishes transitioning back to
@@ -434,6 +494,7 @@ pub struct P1aStepOutput {
     pub kv_compacted: bool,
     pub gate_latency_ms: Option<f64>,
     pub latency_ms: f64,
+    pub tool_call_xml: Option<String>,
 }
 
 /// Unified 160 ms `P1aContinuous` core state machine parameterized over a `P1aFrontModel`
@@ -607,7 +668,8 @@ where
     }
 
     /// Advances the unified `ClauseAudio`/`Interleaved` speaking path by one 160 ms chunk and
-    /// transitions back to `Listening` when `turn_done || hit_max_frames`.
+    /// transitions back to `Listening` when `turn_done || hit_max_frames` or a `<tool_call>`
+    /// XML trigger is detected on the first token.
     #[allow(clippy::too_many_arguments)]
     fn advance_speaking_and_maybe_finish(
         &mut self,
@@ -622,6 +684,7 @@ where
         audio_frame_count: &mut usize,
         ttfa_out: &mut Option<P1aTurnTtfa>,
         kv_compacted: &mut bool,
+        tool_call_xml_out: &mut Option<String>,
     ) -> Result<()> {
         let max_frames = self.gates.config().max_asst_audio_frames_per_turn;
         let step = self.front.step_speaking_chunk(
@@ -631,6 +694,50 @@ where
             self.audio_temperature,
             measure_ttfa_t0,
         )?;
+
+        if let Some(raw_xml) = step.tool_call_xml {
+            let kv_action = self.hooks.on_tool_call_detected(&raw_xml);
+            match kv_action {
+                TurnEndKvAction::CloseSpeakingTurn => {
+                    self.front.close_speaking_turn(step.close_with_reopen)?;
+                }
+                TurnEndKvAction::DeferCompaction => {
+                    self.front.clear_speaking_state();
+                }
+                TurnEndKvAction::CompactNow {
+                    reprime_audio_encoder,
+                } => {
+                    self.front.clear_speaking_state();
+                    let entries = self.hooks.compacted_history_entries();
+                    self.front
+                        .rebuild_compacted_cache_entries(&entries, reprime_audio_encoder)?;
+                    *kv_compacted = true;
+                }
+            }
+            self.mode = P1aCoreMode::Listening;
+            self.speaking_elapsed_chunks = 0;
+            self.barge_sm.reset();
+            self.barge_state.fill(0.0);
+            self.listen_state.fill(0.0);
+            self.listen_sm.reset_turn();
+            self.pending_user_audio.clear();
+            self.pending_user_ac.clear();
+            self.idle_pre_roll.clear();
+            self.ac_state.reset_turn(false);
+            *is_silent = true;
+            *decision_kind = ChunkDecisionKind::Silent;
+            spoken_text.clear();
+            audio_frames.clear();
+            *audio_pcm_24k = None;
+            *audio_frame_count = 0;
+            *tool_call_xml_out = Some(raw_xml);
+            events.push(json!({
+                "chunk": chunk_index,
+                "ms": chunk_index * u64::from(CHUNK_MS),
+                "event": "TOOL_CALL_DETECTED",
+            }));
+            return Ok(());
+        }
 
         if let Some(mut ttfa) = step.ttfa {
             ttfa.chunk = chunk_index;
@@ -671,9 +778,9 @@ where
                     reprime_audio_encoder,
                 } => {
                     self.front.clear_speaking_state();
-                    let history = self.hooks.compacted_history_turns();
+                    let entries = self.hooks.compacted_history_entries();
                     self.front
-                        .rebuild_compacted_cache(&history, reprime_audio_encoder)?;
+                        .rebuild_compacted_cache_entries(&entries, reprime_audio_encoder)?;
                     *kv_compacted = true;
                 }
             }
@@ -697,6 +804,98 @@ where
         }
 
         Ok(())
+    }
+
+    /// Rebuilds compacted `TextCache` with the completed `<tool_response>` and immediately enters
+    /// `Speaking` mode to generate the first 160 ms spoken answer chunk via M3 `clause-audio`.
+    pub fn inject_tool_response_and_speak_step(
+        &mut self,
+        chunk_index: u64,
+        entries: &[LiveHistoryEntry],
+    ) -> Result<P1aStepOutput> {
+        self.front.sync_device()?;
+        let t_chunk0 = Instant::now();
+
+        self.bc_pending_chunks_left = 0;
+        self.bc_pending_frames.clear();
+        self.bc_pending_pcm.clear();
+        self.idle_pre_roll.clear();
+        self.mode = P1aCoreMode::Speaking;
+        self.speaking_elapsed_chunks = 0;
+        self.barge_sm.reset();
+        self.barge_state.fill(0.0);
+        self.pending_user_audio.clear();
+        self.pending_user_ac.clear();
+
+        let t_onset0 = Instant::now();
+        self.front.open_tool_response_speaking_turn(
+            entries,
+            self.speak_mode,
+            self.clause_audio_cfg,
+        )?;
+
+        let mut events = vec![json!({
+            "chunk": chunk_index,
+            "ms": chunk_index * u64::from(CHUNK_MS),
+            "event": "TOOL_RESPONSE_SPEAK_ONSET",
+            "speak_mode": self.speak_mode.as_str(),
+        })];
+        let mut is_silent = true;
+        let mut decision_kind = ChunkDecisionKind::Silent;
+        let mut spoken_text = String::new();
+        let mut audio_frames: Vec<Vec<u32>> = Vec::new();
+        let mut audio_pcm_24k: Option<Vec<f32>> = None;
+        let mut audio_frame_count = 0usize;
+        let mut ttfa_out: Option<P1aTurnTtfa> = None;
+        let mut kv_compacted = true;
+        let mut tool_call_xml_out: Option<String> = None;
+
+        self.advance_speaking_and_maybe_finish(
+            chunk_index,
+            Some(t_onset0),
+            &mut events,
+            &mut is_silent,
+            &mut decision_kind,
+            &mut spoken_text,
+            &mut audio_frames,
+            &mut audio_pcm_24k,
+            &mut audio_frame_count,
+            &mut ttfa_out,
+            &mut kv_compacted,
+            &mut tool_call_xml_out,
+        )?;
+
+        self.hooks.after_step_audio(false, audio_pcm_24k.as_deref());
+        self.front.sync_device()?;
+        let latency_ms = round3(t_chunk0.elapsed().as_secs_f64() * 1000.0);
+
+        Ok(P1aStepOutput {
+            chunk_index,
+            was_listening: false,
+            mode_after: self.mode,
+            is_silent,
+            decision_kind,
+            spoken_text,
+            audio_frames,
+            audio_pcm_24k,
+            audio_frame_count,
+            flush_playback: false,
+            events,
+            ttfa: ttfa_out,
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.0,
+            rms_db: self.ac_state.prev_rms_db,
+            snr_db: self.ac_state.last_snr_db,
+            is_speech: false,
+            echo_corr: 0.0,
+            echo_resid_rms_db: self.ac_state.prev_rms_db,
+            echo_suppressed: false,
+            kv_compacted,
+            gate_latency_ms: None,
+            latency_ms,
+            tool_call_xml: tool_call_xml_out,
+        })
     }
 
     /// Processes exactly one 160 ms (2,560-sample @ 16 kHz) chunk through the complete
@@ -741,6 +940,7 @@ where
         let mut echo_suppressed = false;
         let mut kv_compacted = false;
         let mut gate_latency_ms: Option<f64> = None;
+        let mut tool_call_xml_out: Option<String> = None;
 
         if self.mode == P1aCoreMode::Listening {
             let pre_action = self.hooks.before_listening_lm(
@@ -866,6 +1066,7 @@ where
                             &mut audio_frame_count,
                             &mut ttfa_out,
                             &mut kv_compacted,
+                            &mut tool_call_xml_out,
                         )?;
                     }
                     P1aListenAction::Backchannel => {
@@ -994,9 +1195,9 @@ where
                     reprime_audio_encoder,
                 } = kv_action
                 {
-                    let history = self.hooks.compacted_history_turns();
+                    let entries = self.hooks.compacted_history_entries();
                     self.front
-                        .rebuild_compacted_cache(&history, reprime_audio_encoder)?;
+                        .rebuild_compacted_cache_entries(&entries, reprime_audio_encoder)?;
                     kv_compacted = true;
                 }
 
@@ -1046,6 +1247,7 @@ where
                     &mut audio_frame_count,
                     &mut ttfa_out,
                     &mut kv_compacted,
+                    &mut tool_call_xml_out,
                 )?;
             }
         }
@@ -1081,6 +1283,7 @@ where
             kv_compacted,
             gate_latency_ms,
             latency_ms,
+            tool_call_xml: tool_call_xml_out,
         })
     }
 }
@@ -1107,6 +1310,7 @@ pub struct ScriptedSpeakStep {
     pub turn_done: bool,
     pub hit_im_end: bool,
     pub extra_buffered_clause_samples: usize,
+    pub tool_call_xml: Option<String>,
 }
 
 impl ScriptedSpeakStep {
@@ -1119,6 +1323,20 @@ impl ScriptedSpeakStep {
             turn_done,
             hit_im_end: turn_done,
             extra_buffered_clause_samples: 0,
+            tool_call_xml: None,
+        }
+    }
+
+    pub fn tool_call(raw_xml: impl Into<String>) -> Self {
+        Self {
+            text: String::new(),
+            frames: 0,
+            pcm_amplitude: 0.0,
+            custom_pcm_24k: None,
+            turn_done: true,
+            hit_im_end: true,
+            extra_buffered_clause_samples: 0,
+            tool_call_xml: Some(raw_xml.into()),
         }
     }
 
@@ -1249,6 +1467,8 @@ pub struct InMemoryP1aFrontModel {
     pub speaking_turns_closed: Vec<bool>,
     pub barge_in_aborts: Vec<SpeakMode>,
     pub compacted_cache_rebuilds: Vec<(Vec<(String, String)>, bool)>,
+    pub compacted_cache_entries_rebuilds: Vec<(Vec<LiveHistoryEntry>, bool)>,
+    pub tool_response_speaking_turns: Vec<Vec<LiveHistoryEntry>>,
     pub asr_calls: Vec<(usize, usize)>,
     pub kv_ops: Vec<String>,
 }
@@ -1295,6 +1515,8 @@ impl InMemoryP1aFrontModel {
             speaking_turns_closed: Vec::new(),
             barge_in_aborts: Vec::new(),
             compacted_cache_rebuilds: Vec::new(),
+            compacted_cache_entries_rebuilds: Vec::new(),
+            tool_response_speaking_turns: Vec::new(),
             asr_calls: Vec::new(),
             kv_ops: Vec::new(),
         }
@@ -1393,7 +1615,23 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                 turn_done: true,
                 hit_im_end: true,
                 extra_buffered_clause_samples: 0,
+                tool_call_xml: None,
             });
+
+        if let Some(raw_xml) = step.tool_call_xml {
+            return Ok(SpeakStepResult {
+                text: String::new(),
+                pcm_24k: None,
+                audio_frames: Vec::new(),
+                audio_frame_count: 0,
+                turn_audio_frames: self.active_turn_frames,
+                turn_done: true,
+                hit_max_frames: false,
+                close_with_reopen: step.hit_im_end,
+                ttfa: None,
+                tool_call_xml: Some(raw_xml),
+            });
+        }
 
         let frames_left = max_asst_audio_frames_per_turn.saturating_sub(self.active_turn_frames);
         let emitted_frames = step.frames.min(frames_left);
@@ -1445,6 +1683,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                     hit_max_frames,
                     close_with_reopen: self.active_hit_im_end,
                     ttfa,
+                    tool_call_xml: None,
                 })
             }
             SpeakMode::Interleaved => {
@@ -1462,6 +1701,7 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                     hit_max_frames,
                     close_with_reopen: step.turn_done,
                     ttfa,
+                    tool_call_xml: None,
                 })
             }
         }
@@ -1507,6 +1747,41 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
             history_turns.len()
         ));
         Ok(())
+    }
+
+    fn rebuild_compacted_cache_entries(
+        &mut self,
+        entries: &[LiveHistoryEntry],
+        reprime_audio_encoder: bool,
+    ) -> Result<()> {
+        self.compacted_cache_entries_rebuilds
+            .push((entries.to_vec(), reprime_audio_encoder));
+        let pairs: Vec<(String, String)> = entries
+            .iter()
+            .filter_map(|e| match e {
+                LiveHistoryEntry::Qa {
+                    user_text,
+                    assistant_text,
+                } => Some((user_text.clone(), assistant_text.clone())),
+                LiveHistoryEntry::ToolInteraction {
+                    user_text,
+                    final_assistant_text: Some(asst),
+                    ..
+                } => Some((user_text.clone(), asst.clone())),
+                _ => None,
+            })
+            .collect();
+        self.rebuild_compacted_cache(&pairs, reprime_audio_encoder)
+    }
+
+    fn open_tool_response_speaking_turn(
+        &mut self,
+        entries: &[LiveHistoryEntry],
+        speak_mode: SpeakMode,
+        clause_cfg: ClauseAudioConfig,
+    ) -> Result<()> {
+        self.tool_response_speaking_turns.push(entries.to_vec());
+        self.open_speaking_turn(speak_mode, clause_cfg)
     }
 
     fn transcribe_user_turn_pcm_16k(

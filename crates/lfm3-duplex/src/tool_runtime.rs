@@ -1,0 +1,1543 @@
+//! Pluggable async tool runtime, native LFM3-Omni XML `<tool_call>` parser,
+//! `Side-effect gate`, built-in `get_current_time`, spoken symbol normalization for M3 TTS,
+//! and startup pre-warmed memory filler audio cache (ADR-0021 Wave 2).
+//!
+//! Designed to stay 100% weight-free and zero-external-dependency (`--offline --locked`) while
+//! exposing clean async seams for Wave 3 MCP tools and `Backend delegation`.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
+    ops::RangeInclusive,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    error::{DuplexError, Result},
+    p1a_protocol::{ToolExecMode, ToolSideEffect},
+    protocol::AUDIO_OUT_SAMPLES_PER_CHUNK,
+};
+
+/// Soft upper bound on tools rendered into `<tools>` for the `Front model` (ADR-0021).
+pub const MAX_FRONT_MODEL_TOOLS: usize = 12;
+
+/// Maximum characters injected into `<tool_response>` to protect the 256-token sliding window
+/// and 32K context budget.
+pub const MAX_TOOL_RESPONSE_CHARS: usize = 200;
+
+/// LFM3-Omni native `<tool_call>` opening special token ID.
+pub const LFM3_TOOL_CALL_START_TOKEN_ID: u32 = 125_019;
+
+/// LFM3-Omni native `</tool_call>` closing special token ID.
+pub const LFM3_TOOL_CALL_END_TOKEN_ID: u32 = 125_020;
+
+/// LFM3-Omni native XML tool-calling special token ID range (`<tool_call>` through
+/// `</tool_response>`: `125019..=125026`).
+pub const LFM3_TOOL_XML_SPECIAL_TOKEN_RANGE: RangeInclusive<u32> = 125_019..=125_026;
+
+/// Silent grace period (ms) before emitting a pre-cached filler phrase for a foreground tool.
+pub const FOREGROUND_TOOL_FILLER_GRACE_MS: u64 = 250;
+
+/// Default single-use confirmation timeout (seconds) for `Mutating` tools.
+pub const DEFAULT_CONFIRMATION_TIMEOUT_SECS: u64 = 30;
+
+/// Two short Chinese transition phrases synthesized into memory during `serve-p1a` startup
+/// warmup using the already-loaded `v19_merged_model` in pure `audio` mode (0 repo binaries).
+pub const TOOL_FILLER_PHRASES: [&str; 2] = ["好的，我帮你查一下。", "稍等，我看一下。"];
+
+/// Deterministic G1 cancelled `<tool_response>` written when the user hard-barges in.
+pub const CANCELLED_BARGE_IN_TOOL_RESPONSE: &str =
+    r#"{"status":"cancelled","reason":"user_barge_in"}"#;
+
+/// Deterministic G1 cancelled `<tool_response>` written when the user rejects confirmation.
+pub const CANCELLED_REJECTED_TOOL_RESPONSE: &str =
+    r#"{"status":"cancelled","reason":"user_rejected"}"#;
+
+/// Deterministic G1 cancelled `<tool_response>` written when a pending confirmation times out.
+pub const CANCELLED_TIMEOUT_TOOL_RESPONSE: &str =
+    r#"{"status":"cancelled","reason":"confirmation_timeout"}"#;
+
+/// Declarative tool metadata exposed to the `Front model` and enforced by `SideEffectGate`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters_schema: Value,
+    pub side_effect: ToolSideEffect,
+    pub mode: ToolExecMode,
+}
+
+impl ToolSpec {
+    /// Converts this spec into the OpenAI / LFM3-Omni `ChatTemplate` function tool schema.
+    pub fn to_chat_template_json(&self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters_schema,
+            }
+        })
+    }
+
+    /// Converts this spec into the compact inner JSON object rendered inside `<tools>...</tools>`.
+    pub fn to_inner_tool_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "description": self.description,
+            "parameters": self.parameters_schema,
+        })
+    }
+}
+
+/// Parsed native LFM3-Omni XML `<tool_call>` payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedToolCall {
+    pub name: String,
+    pub arguments: BTreeMap<String, String>,
+    pub raw_xml: String,
+}
+
+impl ParsedToolCall {
+    /// Converts string parameter values into a JSON object (parsing JSON primitives when valid,
+    /// falling back to raw strings) for `ChatTemplate` rendering.
+    pub fn arguments_as_json_value(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in &self.arguments {
+            let val = match serde_json::from_str::<Value>(v) {
+                Ok(
+                    parsed @ (Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Null
+                    | Value::Array(_)
+                    | Value::Object(_)),
+                ) => parsed,
+                _ => Value::String(v.clone()),
+            };
+            map.insert(k.clone(), val);
+        }
+        Value::Object(map)
+    }
+
+    /// Builds a concise single-line summary suitable for `ToolCallEvent.summary`.
+    pub fn concise_summary(&self) -> String {
+        if self.arguments.is_empty() {
+            return format!("{}()", self.name);
+        }
+        let args: Vec<String> = self
+            .arguments
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        trim_tool_response(&format!("{}({})", self.name, args.join(", ")))
+    }
+}
+
+/// Foreground tool invocation emitted by `LiveP1aSession` when the first generated assistant
+/// token hits `<tool_call>` (`125019`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundToolTrigger {
+    pub call_id: String,
+    pub turn_epoch: u64,
+    pub turn_id: u64,
+    pub user_text: String,
+    pub call: ParsedToolCall,
+}
+
+/// Boxed `Send` future alias keeping [`ToolExecutor`] dyn-compatible (`Arc<dyn ToolExecutor>`).
+pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
+
+/// Pluggable async tool execution seam shared by built-in primitives (`get_current_time`)
+/// and Wave 3 MCP / `Backend delegation` executors.
+pub trait ToolExecutor: Send + Sync {
+    fn spec(&self) -> &ToolSpec;
+    fn invoke<'a>(&'a self, arguments: BTreeMap<String, String>) -> ToolFuture<'a>;
+}
+
+/// Convenience adapter wrapping a synchronous closure as an async [`ToolExecutor`].
+pub struct SyncToolExecutor<F>
+where
+    F: Fn(BTreeMap<String, String>) -> Result<String> + Send + Sync,
+{
+    spec: ToolSpec,
+    handler: F,
+}
+
+impl<F> SyncToolExecutor<F>
+where
+    F: Fn(BTreeMap<String, String>) -> Result<String> + Send + Sync,
+{
+    pub fn new(spec: ToolSpec, handler: F) -> Self {
+        Self { spec, handler }
+    }
+}
+
+impl<F> ToolExecutor for SyncToolExecutor<F>
+where
+    F: Fn(BTreeMap<String, String>) -> Result<String> + Send + Sync,
+{
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn invoke<'a>(&'a self, arguments: BTreeMap<String, String>) -> ToolFuture<'a> {
+        let res = (self.handler)(arguments);
+        Box::pin(async move { res })
+    }
+}
+
+/// Convenience adapter wrapping an async closure as a [`ToolExecutor`].
+pub struct AsyncToolExecutor<F, Fut>
+where
+    F: Fn(BTreeMap<String, String>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<String>> + Send + 'static,
+{
+    spec: ToolSpec,
+    handler: F,
+}
+
+impl<F, Fut> AsyncToolExecutor<F, Fut>
+where
+    F: Fn(BTreeMap<String, String>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<String>> + Send + 'static,
+{
+    pub fn new(spec: ToolSpec, handler: F) -> Self {
+        Self { spec, handler }
+    }
+}
+
+impl<F, Fut> ToolExecutor for AsyncToolExecutor<F, Fut>
+where
+    F: Fn(BTreeMap<String, String>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<String>> + Send + 'static,
+{
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn invoke<'a>(&'a self, arguments: BTreeMap<String, String>) -> ToolFuture<'a> {
+        Box::pin((self.handler)(arguments))
+    }
+}
+
+/// Deterministic pluggable async tool registry enforcing the `<= 12` `Front model` tool cap.
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: Vec<Arc<dyn ToolExecutor>>,
+    by_name: HashMap<String, usize>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a registry pre-populated with the Wave 2 built-in primitive (`get_current_time`).
+    pub fn with_builtins() -> Self {
+        let mut reg = Self::new();
+        reg.register(Arc::new(GetCurrentTimeTool::new()));
+        reg
+    }
+
+    /// Registers a tool executor (replacing an existing tool with the same name in place while
+    /// preserving deterministic registration order).
+    pub fn register(&mut self, tool: Arc<dyn ToolExecutor>) {
+        let name = tool.spec().name.clone();
+        if let Some(&idx) = self.by_name.get(&name) {
+            self.tools[idx] = tool;
+        } else {
+            let idx = self.tools.len();
+            self.tools.push(tool);
+            self.by_name.insert(name, idx);
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn ToolExecutor>> {
+        self.by_name
+            .get(name)
+            .map(|&idx| Arc::clone(&self.tools[idx]))
+    }
+
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Returns the number of tools exposed to the `Front model` after the `<= 12` soft cap.
+    pub fn front_model_tool_count(&self) -> usize {
+        self.tools.len().min(MAX_FRONT_MODEL_TOOLS)
+    }
+
+    /// Returns deterministic tool specs exposed to the `Front model`, truncating at
+    /// `MAX_FRONT_MODEL_TOOLS (12)` and emitting a clear warning on overflow.
+    pub fn specs_for_front_model(&self) -> Vec<ToolSpec> {
+        let mut specs = Vec::with_capacity(self.front_model_tool_count());
+        for tool in self.tools.iter().take(MAX_FRONT_MODEL_TOOLS) {
+            specs.push(tool.spec().clone());
+        }
+        if self.tools.len() > MAX_FRONT_MODEL_TOOLS {
+            let dropped: Vec<&str> = self
+                .tools
+                .iter()
+                .skip(MAX_FRONT_MODEL_TOOLS)
+                .map(|t| t.spec().name.as_str())
+                .collect();
+            eprintln!(
+                "[lfm3-duplex/tools] WARN: registered {} tools exceeds Front model soft cap ({}); deterministically truncating {} tool(s): {}",
+                self.tools.len(),
+                MAX_FRONT_MODEL_TOOLS,
+                dropped.len(),
+                dropped.join(", "),
+            );
+        }
+        specs
+    }
+
+    /// Returns OpenAI / LFM3-Omni `ChatTemplate` tool definitions bounded by `<= 12`.
+    pub fn chat_template_tools(&self) -> Vec<Value> {
+        self.specs_for_front_model()
+            .into_iter()
+            .map(|s| s.to_chat_template_json())
+            .collect()
+    }
+
+    /// Renders a `<tools>\n...\n</tools>` block matching LFM3-Omni's native prompt layout,
+    /// enforcing the `<= 12` soft cap. Returns `None` if no tools are registered.
+    pub fn render_tools_block(&self) -> Option<String> {
+        let specs = self.specs_for_front_model();
+        if specs.is_empty() {
+            return None;
+        }
+        let mut out = String::from("<tools>\n");
+        for spec in specs {
+            if let Ok(line) = serde_json::to_string(&spec.to_inner_tool_json()) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        out.push_str("</tools>");
+        Some(out)
+    }
+
+    /// Executes a parsed tool call directly and trims its response to `<= 200` characters.
+    pub async fn execute(&self, call: &ParsedToolCall) -> Result<String> {
+        let tool = self
+            .get(&call.name)
+            .ok_or_else(|| DuplexError::Protocol(format!("unknown tool {:?}", call.name)))?;
+        let raw = tool.invoke(call.arguments.clone()).await?;
+        Ok(trim_tool_response(&raw))
+    }
+}
+
+/// Built-in read-only foreground primitive returning local date, Chinese weekday, 24-hour time,
+/// and UTC timezone offset in `< 1 ms` with zero external crate dependencies.
+pub struct GetCurrentTimeTool {
+    spec: ToolSpec,
+}
+
+impl Default for GetCurrentTimeTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GetCurrentTimeTool {
+    pub const NAME: &'static str = "get_current_time";
+
+    pub fn new() -> Self {
+        Self {
+            spec: ToolSpec {
+                name: Self::NAME.to_string(),
+                description: "获取当前本地日期、星期、24小时制时间与时区偏移。".to_string(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }),
+                side_effect: ToolSideEffect::ReadOnly,
+                mode: ToolExecMode::Foreground,
+            },
+        }
+    }
+
+    /// Formats the current system time in the host's local timezone.
+    pub fn format_now() -> String {
+        let now = SystemTime::now();
+        let unix_secs = unix_seconds(now);
+        let offset_secs = local_utc_offset_seconds(unix_secs);
+        format_local_time_with_offset(unix_secs, offset_secs)
+    }
+}
+
+impl ToolExecutor for GetCurrentTimeTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn invoke<'a>(&'a self, _arguments: BTreeMap<String, String>) -> ToolFuture<'a> {
+        let formatted = Self::format_now();
+        Box::pin(async move { Ok(formatted) })
+    }
+}
+
+fn unix_seconds(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
+}
+
+/// Formats `unix_secs` with `offset_secs` east of UTC into local date, Chinese weekday,
+/// 24-hour time, and ISO timezone offset (`YYYY-MM-DD 星期X HH:MM:SS ±HH:MM`).
+pub fn format_local_time_with_offset(unix_secs: i64, offset_secs: i32) -> String {
+    let local_secs = unix_secs + i64::from(offset_secs);
+    let days = local_secs.div_euclid(86_400);
+    let rem = local_secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    let weekday_idx = (days + 4).rem_euclid(7) as usize;
+    const ZH_WEEKDAYS: [&str; 7] = [
+        "星期日",
+        "星期一",
+        "星期二",
+        "星期三",
+        "星期四",
+        "星期五",
+        "星期六",
+    ];
+    let weekday = ZH_WEEKDAYS[weekday_idx];
+
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs_off = offset_secs.unsigned_abs();
+    let off_h = abs_off / 3_600;
+    let off_m = (abs_off % 3_600) / 60;
+
+    format!(
+        "{year:04}-{month:02}-{day:02} {weekday} {hour:02}:{minute:02}:{second:02} UTC{sign}{off_h:02}:{off_m:02}"
+    )
+}
+
+/// Resolves local UTC offset in seconds purely in safe Rust in `< 0.1 ms` by reading RFC 8536
+/// TZif data from `/etc/localtime` (or `TZ` environment variable), falling back to UTC (`0`).
+pub fn local_utc_offset_seconds(unix_secs: i64) -> i32 {
+    if let Ok(tz) = std::env::var("TZ") {
+        let trimmed = tz.trim();
+        if let Some(off) = parse_fixed_posix_tz(trimmed) {
+            return off;
+        }
+        let path = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        if path.starts_with('/')
+            && let Ok(bytes) = std::fs::read(path)
+            && let Some(off) = parse_tzif_offset(&bytes, unix_secs)
+        {
+            return off;
+        }
+        for base in ["/var/db/timezone/zoneinfo", "/usr/share/zoneinfo"] {
+            let candidate = std::path::Path::new(base).join(path);
+            if let Ok(bytes) = std::fs::read(candidate)
+                && let Some(off) = parse_tzif_offset(&bytes, unix_secs)
+            {
+                return off;
+            }
+        }
+    }
+    if let Ok(bytes) = std::fs::read("/etc/localtime")
+        && let Some(off) = parse_tzif_offset(&bytes, unix_secs)
+    {
+        return off;
+    }
+    0
+}
+
+fn parse_fixed_posix_tz(tz: &str) -> Option<i32> {
+    if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") || tz == "Z" {
+        return Some(0);
+    }
+    // POSIX TZ format: STDoffset (note: POSIX sign is inverted vs ISO; e.g. CST-8 means UTC+08:00).
+    let bytes = tz.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() {
+        return None;
+    }
+    let rest = &tz[i..];
+    if rest.contains(',') {
+        return None;
+    }
+    let (sign, digits) = if let Some(r) = rest.strip_prefix('+') {
+        (-1i32, r)
+    } else if let Some(r) = rest.strip_prefix('-') {
+        (1i32, r)
+    } else {
+        (-1i32, rest)
+    };
+    let mut parts = digits.split(':');
+    let h: i32 = parts.next()?.parse().ok()?;
+    let m: i32 = match parts.next() {
+        Some(ms) => ms.parse().ok()?,
+        None => 0,
+    };
+    let s: i32 = match parts.next() {
+        Some(ss) => ss.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some()
+        || !(0..=24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..60).contains(&s)
+    {
+        return None;
+    }
+    Some(sign * (h * 3_600 + m * 60 + s))
+}
+
+/// Pure safe Rust RFC 8536 TZif (v1/v2/v3) offset extractor.
+fn parse_tzif_offset(data: &[u8], unix_secs: i64) -> Option<i32> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let version = data[4];
+    let read_u32 = |off: usize| -> Option<usize> {
+        let slice: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(slice) as usize)
+    };
+    let isutcnt = read_u32(20)?;
+    let isstdcnt = read_u32(24)?;
+    let leapcnt = read_u32(28)?;
+    let timecnt = read_u32(32)?;
+    let typecnt = read_u32(36)?;
+    let charcnt = read_u32(40)?;
+
+    let v1_body_len = timecnt
+        .checked_mul(4)?
+        .checked_add(timecnt)?
+        .checked_add(typecnt.checked_mul(6)?)?
+        .checked_add(charcnt)?
+        .checked_add(leapcnt.checked_mul(8)?)?
+        .checked_add(isstdcnt)?
+        .checked_add(isutcnt)?;
+
+    if (version == b'2' || version == b'3')
+        && let Some(v2_start) = 44usize.checked_add(v1_body_len)
+        && data.get(v2_start..v2_start + 4) == Some(b"TZif")
+        && let Some(off) = parse_tzif_block(data, v2_start, true, unix_secs)
+    {
+        return Some(off);
+    }
+
+    parse_tzif_block(data, 0, false, unix_secs)
+}
+
+fn parse_tzif_block(
+    data: &[u8],
+    header_start: usize,
+    is_64bit: bool,
+    unix_secs: i64,
+) -> Option<i32> {
+    if data.len() < header_start + 44 || data.get(header_start..header_start + 4) != Some(b"TZif") {
+        return None;
+    }
+    let read_u32 = |off: usize| -> Option<usize> {
+        let slice: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(slice) as usize)
+    };
+    let timecnt = read_u32(header_start + 32)?;
+    let typecnt = read_u32(header_start + 36)?;
+    if typecnt == 0 {
+        return None;
+    }
+    let time_size = if is_64bit { 8 } else { 4 };
+    let times_start = header_start + 44;
+    let types_start = times_start.checked_add(timecnt.checked_mul(time_size)?)?;
+    let ttinfo_start = types_start.checked_add(timecnt)?;
+    let ttinfo_end = ttinfo_start.checked_add(typecnt.checked_mul(6)?)?;
+    if ttinfo_end > data.len() {
+        return None;
+    }
+
+    let read_ttinfo_utoff = |idx: usize| -> Option<i32> {
+        if idx >= typecnt {
+            return None;
+        }
+        let pos = ttinfo_start + idx * 6;
+        let bytes: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+        Some(i32::from_be_bytes(bytes))
+    };
+
+    if timecnt == 0 {
+        return read_ttinfo_utoff(0);
+    }
+
+    let mut chosen_transition: Option<usize> = None;
+    for i in 0..timecnt {
+        let pos = times_start + i * time_size;
+        let t = if is_64bit {
+            let b: [u8; 8] = data.get(pos..pos + 8)?.try_into().ok()?;
+            i64::from_be_bytes(b)
+        } else {
+            let b: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+            i64::from(i32::from_be_bytes(b))
+        };
+        if t <= unix_secs {
+            chosen_transition = Some(i);
+        } else {
+            break;
+        }
+    }
+
+    let type_idx = match chosen_transition {
+        Some(i) => usize::from(*data.get(types_start + i)?),
+        None => 0,
+    };
+    read_ttinfo_utoff(type_idx)
+}
+
+/// Parses an LFM3-Omni native XML `<tool_call>` block decoded with `skip_special_tokens=false`:
+/// ```xml
+/// <tool_call>
+/// <function=NAME>
+/// <parameter=K>
+/// V
+/// </parameter>
+/// </function>
+/// </tool_call>
+/// ```
+/// Tolerates leading/trailing whitespace, zero/multiple parameters, and multi-line / JSON /
+/// punctuation parameter values. Never panics on malformed input.
+pub fn parse_lfm3_tool_call(raw: &str) -> Result<ParsedToolCall> {
+    let trimmed = raw.trim();
+    let open_tc = trimmed
+        .find("<tool_call>")
+        .ok_or_else(|| DuplexError::Protocol("missing <tool_call> opening tag".into()))?;
+    let after_open_tc = open_tc + "<tool_call>".len();
+    let close_tc = trimmed[after_open_tc..]
+        .find("</tool_call>")
+        .map(|rel| after_open_tc + rel)
+        .ok_or_else(|| DuplexError::Protocol("missing </tool_call> closing tag".into()))?;
+    let raw_xml = trimmed[open_tc..close_tc + "</tool_call>".len()].to_string();
+
+    let inner_tc = trimmed[after_open_tc..close_tc].trim();
+    let fn_open = inner_tc.strip_prefix("<function=").ok_or_else(|| {
+        DuplexError::Protocol("missing <function=NAME> tag inside <tool_call>".into())
+    })?;
+    let fn_name_end = fn_open
+        .find('>')
+        .ok_or_else(|| DuplexError::Protocol("unterminated <function=NAME> tag".into()))?;
+    let name = fn_open[..fn_name_end].trim().to_string();
+    if name.is_empty()
+        || name.contains('<')
+        || name.contains('>')
+        || name.chars().any(char::is_whitespace)
+    {
+        return Err(DuplexError::Protocol(format!(
+            "invalid function name {name:?} in <tool_call>"
+        )));
+    }
+
+    let after_fn_tag = &fn_open[fn_name_end + 1..];
+    let fn_close = after_fn_tag
+        .rfind("</function>")
+        .ok_or_else(|| DuplexError::Protocol("missing </function> closing tag".into()))?;
+    let trailing_after_fn = after_fn_tag[fn_close + "</function>".len()..].trim();
+    if !trailing_after_fn.is_empty() {
+        return Err(DuplexError::Protocol(format!(
+            "unexpected trailing content after </function>: {trailing_after_fn:?}"
+        )));
+    }
+
+    let mut params_rest = after_fn_tag[..fn_close].trim();
+    let mut arguments = BTreeMap::new();
+
+    while !params_rest.is_empty() {
+        let p_open = params_rest.strip_prefix("<parameter=").ok_or_else(|| {
+            DuplexError::Protocol(format!(
+                "expected <parameter=KEY> inside <function={name}>, got {params_rest:?}"
+            ))
+        })?;
+        let key_end = p_open
+            .find('>')
+            .ok_or_else(|| DuplexError::Protocol("unterminated <parameter=KEY> tag".into()))?;
+        let key = p_open[..key_end].trim().to_string();
+        if key.is_empty()
+            || key.contains('<')
+            || key.contains('>')
+            || key.chars().any(char::is_whitespace)
+        {
+            return Err(DuplexError::Protocol(format!(
+                "invalid parameter key {key:?} in <function={name}>"
+            )));
+        }
+        let after_key = &p_open[key_end + 1..];
+        let val_end = after_key.find("</parameter>").ok_or_else(|| {
+            DuplexError::Protocol(format!("missing </parameter> for key {key:?}"))
+        })?;
+        let raw_val = &after_key[..val_end];
+        let val = strip_single_edge_newline(raw_val).to_string();
+        arguments.insert(key, val);
+        params_rest = after_key[val_end + "</parameter>".len()..].trim();
+    }
+
+    Ok(ParsedToolCall {
+        name,
+        arguments,
+        raw_xml,
+    })
+}
+
+fn strip_single_edge_newline(s: &str) -> &str {
+    let s = s
+        .strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s);
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+/// Truncates a tool result string to at most `MAX_TOOL_RESPONSE_CHARS` (200) Unicode scalar
+/// characters before injecting into `<tool_response>` so the 256-token sliding window stays safe.
+pub fn trim_tool_response(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= MAX_TOOL_RESPONSE_CHARS {
+        return trimmed.to_string();
+    }
+    let keep = MAX_TOOL_RESPONSE_CHARS.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Deterministic spoken symbol normalizer applied ONLY to M3 `clause-audio` TTS input
+/// (never mutates UI `text_delta` or `LiveTextHistory`):
+/// - Temperature ranges: `12-20°C` / `12~20℃` -> `12到20摄氏度`, `-5~10°C` -> `零下5到10摄氏度`
+/// - Single temperatures: `-5°C` / `-5℃` -> `零下5摄氏度`, `23.5°C` -> `23.5摄氏度`
+/// - Percentages: `85%` -> `百分之85`, `-12.5%` -> `负百分之12.5`
+/// - ISO dates: `2026-12-28` -> `2026年12月28日`
+/// - 24-hour times: `14:30` -> `14点30分`, `14:30:05` -> `14点30分05秒`
+pub fn normalize_for_spoken_tts(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let prev_byte = if i > 0 { Some(bytes[i - 1]) } else { None };
+        let prev_is_ident = prev_byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.');
+
+        // 1. ISO date: YYYY-MM-DD (only when not preceded by ASCII alphanumeric/dot).
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_iso_date(&text[i..]) {
+            out.push_str(&formatted);
+            i += consumed;
+            continue;
+        }
+
+        // 2. 24-hour time: HH:MM or HH:MM:SS (guard against host:port and paths).
+        if !prev_is_ident
+            && prev_byte != Some(b':')
+            && let Some((consumed, formatted)) = try_parse_24h_time(&text[i..])
+        {
+            out.push_str(&formatted);
+            i += consumed;
+            continue;
+        }
+
+        // 3. Temperature range or single temperature (handles optional leading '-').
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_temperature(&text[i..]) {
+            out.push_str(&formatted);
+            i += consumed;
+            continue;
+        }
+
+        // 4. Percentage: optional '-' + number + '%'/'％'.
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_percentage(&text[i..]) {
+            out.push_str(&formatted);
+            i += consumed;
+            continue;
+        }
+
+        // Default: copy next UTF-8 char unchanged.
+        let ch = text[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn scan_unsigned_number(s: &str) -> Option<(usize, &str)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    Some((i, &s[..i]))
+}
+
+fn scan_signed_number(s: &str) -> Option<(usize, bool, &str)> {
+    if let Some(rest) = s.strip_prefix('-') {
+        let (n, num) = scan_unsigned_number(rest)?;
+        Some((1 + n, true, num))
+    } else {
+        let (n, num) = scan_unsigned_number(s)?;
+        Some((n, false, num))
+    }
+}
+
+fn scan_temp_unit(s: &str) -> Option<(usize, &'static str)> {
+    if let Some(rest) = s.strip_prefix("°C").or_else(|| s.strip_prefix("°c")) {
+        let consumed = s.len() - rest.len();
+        return Some((consumed, "摄氏度"));
+    }
+    if let Some(rest) = s.strip_prefix('℃') {
+        let consumed = s.len() - rest.len();
+        return Some((consumed, "摄氏度"));
+    }
+    if let Some(rest) = s.strip_prefix("°F").or_else(|| s.strip_prefix("°f")) {
+        let consumed = s.len() - rest.len();
+        return Some((consumed, "华氏度"));
+    }
+    if let Some(rest) = s.strip_prefix('℉') {
+        let consumed = s.len() - rest.len();
+        return Some((consumed, "华氏度"));
+    }
+    None
+}
+
+fn format_spoken_temp_num(neg: bool, num: &str) -> String {
+    if neg {
+        format!("零下{num}")
+    } else {
+        num.to_string()
+    }
+}
+
+fn try_parse_temperature(s: &str) -> Option<(usize, String)> {
+    let (n1, neg1, num1) = scan_signed_number(s)?;
+    let rest1 = &s[n1..];
+
+    // Check temperature range separator: '-', '~', '～', '—', '–'
+    let sep_len = if rest1.starts_with('-') || rest1.starts_with('~') {
+        1
+    } else if rest1.starts_with('～') || rest1.starts_with('—') || rest1.starts_with('–') {
+        rest1.chars().next()?.len_utf8()
+    } else {
+        0
+    };
+
+    if sep_len > 0 {
+        let rest_after_sep = &rest1[sep_len..];
+        if let Some((n2, neg2, num2)) = scan_signed_number(rest_after_sep) {
+            let rest2 = &rest_after_sep[n2..];
+            if let Some((u_len, unit)) = scan_temp_unit(rest2) {
+                let consumed = n1 + sep_len + n2 + u_len;
+                let spoken = format!(
+                    "{}到{}{}",
+                    format_spoken_temp_num(neg1, num1),
+                    format_spoken_temp_num(neg2, num2),
+                    unit
+                );
+                return Some((consumed, spoken));
+            }
+        }
+    }
+
+    if let Some((u_len, unit)) = scan_temp_unit(rest1) {
+        let consumed = n1 + u_len;
+        let spoken = format!("{}{}", format_spoken_temp_num(neg1, num1), unit);
+        return Some((consumed, spoken));
+    }
+
+    None
+}
+
+fn try_parse_percentage(s: &str) -> Option<(usize, String)> {
+    let (n, neg, num) = scan_signed_number(s)?;
+    let rest = &s[n..];
+    let pct_len = if rest.starts_with('%') {
+        1
+    } else if rest.starts_with('％') {
+        '％'.len_utf8()
+    } else {
+        return None;
+    };
+    let spoken = if neg {
+        format!("负百分之{num}")
+    } else {
+        format!("百分之{num}")
+    };
+    Some((n + pct_len, spoken))
+}
+
+fn try_parse_iso_date(s: &str) -> Option<(usize, String)> {
+    let b = s.as_bytes();
+    if b.len() < 8 {
+        return None;
+    }
+    if !(b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-')
+    {
+        return None;
+    }
+    let year = &s[0..4];
+    let mut idx = 5;
+    let m_start = idx;
+    while idx < b.len() && b[idx].is_ascii_digit() && idx - m_start < 2 {
+        idx += 1;
+    }
+    if idx == m_start || idx >= b.len() || b[idx] != b'-' {
+        return None;
+    }
+    let month_str = &s[m_start..idx];
+    let month: u32 = month_str.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    idx += 1;
+    let d_start = idx;
+    while idx < b.len() && b[idx].is_ascii_digit() && idx - d_start < 2 {
+        idx += 1;
+    }
+    if idx == d_start {
+        return None;
+    }
+    // Reject if immediately followed by another digit or hyphen (e.g. phone/ID/range).
+    if idx < b.len() && (b[idx].is_ascii_digit() || b[idx] == b'-') {
+        return None;
+    }
+    let day_str = &s[d_start..idx];
+    let day: u32 = day_str.parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((idx, format!("{year}年{month}月{day}日")))
+}
+
+fn try_parse_24h_time(s: &str) -> Option<(usize, String)> {
+    let b = s.as_bytes();
+    let mut idx = 0;
+    while idx < b.len() && b[idx].is_ascii_digit() && idx < 2 {
+        idx += 1;
+    }
+    if idx == 0 || idx >= b.len() || b[idx] != b':' {
+        return None;
+    }
+    let hour_str = &s[..idx];
+    let hour: u32 = hour_str.parse().ok()?;
+    if hour > 23 {
+        return None;
+    }
+    idx += 1;
+    if idx + 2 > b.len() || !b[idx].is_ascii_digit() || !b[idx + 1].is_ascii_digit() {
+        return None;
+    }
+    let min_str = &s[idx..idx + 2];
+    let min: u32 = min_str.parse().ok()?;
+    if min > 59 {
+        return None;
+    }
+    idx += 2;
+
+    // Optional `:SS` seconds component.
+    let mut sec_str_opt: Option<&str> = None;
+    if idx < b.len() && b[idx] == b':' {
+        if idx + 3 <= b.len() && b[idx + 1].is_ascii_digit() && b[idx + 2].is_ascii_digit() {
+            let ss = &s[idx + 1..idx + 3];
+            let sec: u32 = ss.parse().ok()?;
+            if sec <= 59 {
+                sec_str_opt = Some(ss);
+                idx += 3;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    // Reject if followed by digit/colon/dot (e.g. port number `12:345` or version/IP).
+    if idx < b.len() && (b[idx].is_ascii_digit() || b[idx] == b':' || b[idx] == b'.') {
+        return None;
+    }
+
+    let formatted = if let Some(sec_str) = sec_str_opt {
+        format!("{hour}点{min_str}分{sec_str}秒")
+    } else {
+        format!("{hour}点{min_str}分")
+    };
+    Some((idx, formatted))
+}
+
+/// Pending single-use confirmation slot tracked by [`SideEffectGate`] for a `Mutating` tool.
+#[derive(Clone, Debug)]
+pub struct PendingToolConfirmation {
+    pub call_id: String,
+    pub turn_epoch: u64,
+    pub user_text: String,
+    pub tool_spec: ToolSpec,
+    pub call: ParsedToolCall,
+    pub summary: String,
+    pub created_at: Instant,
+    pub timeout: Duration,
+}
+
+/// Hard gate decision returned by [`SideEffectGate::evaluate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateDecision {
+    AllowImmediate,
+    RequireConfirmation {
+        call_id: String,
+        tool_name: String,
+        summary: String,
+    },
+}
+
+/// Resolution returned when a `ConfirmTool` command arrives at [`SideEffectGate`].
+#[derive(Clone, Debug)]
+pub enum ConfirmResolution {
+    /// Approved once; the single-use confirmation slot has been permanently destroyed.
+    Approved(PendingToolConfirmation),
+    /// Rejected by user; returns deterministic cancelled `<tool_response>`.
+    Rejected {
+        pending: PendingToolConfirmation,
+        cancelled_response: String,
+    },
+    /// Confirmation slot expired before approval; returns deterministic cancelled `<tool_response>`.
+    TimedOut {
+        pending: PendingToolConfirmation,
+        cancelled_response: String,
+    },
+    /// Attempted replay of an already-consumed `call_id` (rejected to prevent double execution).
+    AlreadyConsumed { call_id: String },
+    /// Unknown `call_id` (not registered in this `SideEffectGate`).
+    NotFound { call_id: String },
+}
+
+/// Hard executor-side `Side-effect gate` enforcing single-use confirmation for `Mutating` tools
+/// and zero-friction pass-through for `ReadOnly` tools (ADR-0021).
+#[derive(Debug)]
+pub struct SideEffectGate {
+    pending: HashMap<String, PendingToolConfirmation>,
+    consumed: HashSet<String>,
+    confirmation_timeout: Duration,
+}
+
+impl Default for SideEffectGate {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS))
+    }
+}
+
+impl SideEffectGate {
+    pub fn new(confirmation_timeout: Duration) -> Self {
+        Self {
+            pending: HashMap::new(),
+            consumed: HashSet::new(),
+            confirmation_timeout,
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn has_pending(&self, call_id: &str) -> bool {
+        self.pending.contains_key(call_id)
+    }
+
+    /// Evaluates whether `spec` may run immediately (`ReadOnly`) or must block in a single-use
+    /// confirmation slot (`Mutating`).
+    pub fn evaluate(
+        &mut self,
+        call_id: String,
+        turn_epoch: u64,
+        user_text: String,
+        spec: &ToolSpec,
+        call: ParsedToolCall,
+        now: Instant,
+    ) -> GateDecision {
+        match spec.side_effect {
+            ToolSideEffect::ReadOnly => GateDecision::AllowImmediate,
+            ToolSideEffect::Mutating => {
+                let summary = call.concise_summary();
+                let tool_name = spec.name.clone();
+                self.pending.insert(
+                    call_id.clone(),
+                    PendingToolConfirmation {
+                        call_id: call_id.clone(),
+                        turn_epoch,
+                        user_text,
+                        tool_spec: spec.clone(),
+                        call,
+                        summary: summary.clone(),
+                        created_at: now,
+                        timeout: self.confirmation_timeout,
+                    },
+                );
+                GateDecision::RequireConfirmation {
+                    call_id,
+                    tool_name,
+                    summary,
+                }
+            }
+        }
+    }
+
+    /// Consumes a pending confirmation slot at most once. Any replay with the same `call_id`
+    /// returns `ConfirmResolution::AlreadyConsumed`.
+    pub fn resolve_confirmation(
+        &mut self,
+        call_id: &str,
+        approved: bool,
+        now: Instant,
+    ) -> ConfirmResolution {
+        let Some(entry) = self.pending.remove(call_id) else {
+            if self.consumed.contains(call_id) {
+                return ConfirmResolution::AlreadyConsumed {
+                    call_id: call_id.to_string(),
+                };
+            }
+            return ConfirmResolution::NotFound {
+                call_id: call_id.to_string(),
+            };
+        };
+        self.consumed.insert(entry.call_id.clone());
+
+        if now.saturating_duration_since(entry.created_at) >= entry.timeout {
+            return ConfirmResolution::TimedOut {
+                pending: entry,
+                cancelled_response: CANCELLED_TIMEOUT_TOOL_RESPONSE.to_string(),
+            };
+        }
+
+        if approved {
+            ConfirmResolution::Approved(entry)
+        } else {
+            ConfirmResolution::Rejected {
+                pending: entry,
+                cancelled_response: CANCELLED_REJECTED_TOOL_RESPONSE.to_string(),
+            }
+        }
+    }
+
+    /// Cancels all pending confirmations tied to an earlier `turn_epoch < new_turn_epoch`.
+    pub fn cancel_for_turn_epoch_before(
+        &mut self,
+        new_turn_epoch: u64,
+    ) -> Vec<(PendingToolConfirmation, String)> {
+        let stale_ids: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.turn_epoch < new_turn_epoch)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::with_capacity(stale_ids.len());
+        for id in stale_ids {
+            if let Some(entry) = self.pending.remove(&id) {
+                self.consumed.insert(entry.call_id.clone());
+                out.push((entry, CANCELLED_BARGE_IN_TOOL_RESPONSE.to_string()));
+            }
+        }
+        out
+    }
+
+    /// Expires all pending confirmations whose timeout has elapsed.
+    pub fn expire_timed_out(&mut self, now: Instant) -> Vec<(PendingToolConfirmation, String)> {
+        let expired_ids: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.created_at) >= p.timeout)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::with_capacity(expired_ids.len());
+        for id in expired_ids {
+            if let Some(entry) = self.pending.remove(&id) {
+                self.consumed.insert(entry.call_id.clone());
+                out.push((entry, CANCELLED_TIMEOUT_TOOL_RESPONSE.to_string()));
+            }
+        }
+        out
+    }
+
+    /// Cancels and clears all pending confirmation slots (e.g., on `Reset` or disconnect).
+    pub fn cancel_all(
+        &mut self,
+        cancelled_response: &str,
+    ) -> Vec<(PendingToolConfirmation, String)> {
+        let drained: Vec<PendingToolConfirmation> = self.pending.drain().map(|(_, v)| v).collect();
+        let mut out = Vec::with_capacity(drained.len());
+        for entry in drained {
+            self.consumed.insert(entry.call_id.clone());
+            out.push((entry, cancelled_response.to_string()));
+        }
+        out
+    }
+}
+
+/// Memory-resident 24 kHz mono `i16` PCM filler clip cache populated once during `serve-p1a`
+/// startup warmup (`Vec<Vec<i16>>`, 0 repository binary files, 0 ms live GPU usage).
+#[derive(Clone, Debug, Default)]
+pub struct FillerAudioCache {
+    clips: Vec<Vec<i16>>,
+    cursor: Arc<AtomicUsize>,
+}
+
+impl FillerAudioCache {
+    pub fn from_i16_clips(clips: Vec<Vec<i16>>) -> Self {
+        let non_empty: Vec<Vec<i16>> = clips.into_iter().filter(|c| !c.is_empty()).collect();
+        Self {
+            clips: non_empty,
+            cursor: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    /// Selects the next pre-cached filler clip in round-robin order and slices it into
+    /// 160 ms (3,840-sample @ 24 kHz) `i16` PCM chunks for smooth browser playback.
+    pub fn next_clip_i16_chunks(&self) -> Vec<Vec<i16>> {
+        if self.clips.is_empty() {
+            return Vec::new();
+        }
+        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.clips.len();
+        self.clips[idx]
+            .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_vec())
+            .collect()
+    }
+}
+
+/// Helper to build the exact effective `text_only_suppress_ids` set for `P1aDuplexEngine`,
+/// guaranteeing that when `tools_enabled == false` (offline `eval-p1a`), `<tool_call>` and
+/// `</tool_call>` remain suppressed identically to Wave 1, while `tools_enabled == true`
+/// releases the native LFM3 XML special token range (`125019..=125026`).
+pub fn build_effective_text_only_suppress_ids(
+    base_suppress_ids: &HashSet<u32>,
+    tool_xml_token_ids: &HashSet<u32>,
+    tools_enabled: bool,
+) -> HashSet<u32> {
+    if !tools_enabled {
+        return base_suppress_ids.clone();
+    }
+    base_suppress_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            !LFM3_TOOL_XML_SPECIAL_TOKEN_RANGE.contains(id) && !tool_xml_token_ids.contains(id)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lfm3_xml_parser_handles_zero_single_multi_multiline_and_malformed_inputs() {
+        // 0 parameters (e.g. get_current_time) with surrounding whitespace.
+        let zero_param =
+            "  \n<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>\n ";
+        let parsed = parse_lfm3_tool_call(zero_param).expect("parse zero-param tool call");
+        assert_eq!(parsed.name, "get_current_time");
+        assert!(parsed.arguments.is_empty());
+        assert_eq!(
+            parsed.raw_xml,
+            "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>"
+        );
+
+        // Single parameter.
+        let single_param = "<tool_call>\n<function=weather>\n<parameter=city>\n成都\n</parameter>\n</function>\n</tool_call>";
+        let parsed = parse_lfm3_tool_call(single_param).expect("parse single-param tool call");
+        assert_eq!(parsed.name, "weather");
+        assert_eq!(
+            parsed.arguments.get("city").map(String::as_str),
+            Some("成都")
+        );
+
+        // Multi-parameter with multiline + JSON + punctuation value.
+        let multi_param = r#"<tool_call>
+<function=send_note>
+<parameter=title>
+周报: 2026-12-28 (v2)
+</parameter>
+<parameter=payload>
+{"tags": ["a", "b"], "score": 98.5}
+第二行：包含，标点！和 12~20°C
+</parameter>
+</function>
+</tool_call>"#;
+        let parsed = parse_lfm3_tool_call(multi_param).expect("parse multi-param tool call");
+        assert_eq!(parsed.name, "send_note");
+        assert_eq!(
+            parsed.arguments.get("title").map(String::as_str),
+            Some("周报: 2026-12-28 (v2)")
+        );
+        assert_eq!(
+            parsed.arguments.get("payload").map(String::as_str),
+            Some("{\"tags\": [\"a\", \"b\"], \"score\": 98.5}\n第二行：包含，标点！和 12~20°C")
+        );
+
+        // Malformed inputs degrade gracefully to Err (never panic).
+        for malformed in [
+            "",
+            "<tool_call><function=foo></function>",
+            "<tool_call><function=></function></tool_call>",
+            "<tool_call><function=foo><parameter=k>unclosed</function></tool_call>",
+            "<tool_call><function=foo><parameter=>v</parameter></function></tool_call>",
+            "<tool_call><function=foo>stray text</function></tool_call>",
+            "<tool_call><function=foo></function>junk</tool_call>",
+            "<tool_call>no function</tool_call>",
+        ] {
+            assert!(
+                parse_lfm3_tool_call(malformed).is_err(),
+                "expected malformed XML to fail cleanly: {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_registry_enforces_12_tool_soft_cap_deterministically() {
+        let mut reg = ToolRegistry::with_builtins();
+        for i in 1..=15 {
+            let name = format!("mcp_tool_{i:02}");
+            let spec = ToolSpec {
+                name: name.clone(),
+                description: format!("Tool {i}"),
+                parameters_schema: json!({"type": "object", "properties": {}}),
+                side_effect: ToolSideEffect::ReadOnly,
+                mode: ToolExecMode::Foreground,
+            };
+            reg.register(Arc::new(SyncToolExecutor::new(spec, move |_| {
+                Ok(format!("ok:{name}"))
+            })));
+        }
+        assert_eq!(reg.len(), 16);
+        assert_eq!(reg.front_model_tool_count(), MAX_FRONT_MODEL_TOOLS);
+
+        let specs = reg.specs_for_front_model();
+        assert_eq!(specs.len(), 12);
+        assert_eq!(specs[0].name, "get_current_time");
+        assert_eq!(specs[1].name, "mcp_tool_01");
+        assert_eq!(specs[11].name, "mcp_tool_11");
+
+        let block = reg.render_tools_block().expect("tools block");
+        assert!(block.starts_with("<tools>\n"));
+        assert!(block.ends_with("\n</tools>"));
+        assert!(block.contains("mcp_tool_11"));
+        assert!(!block.contains("mcp_tool_12"));
+        assert!(!block.contains("mcp_tool_15"));
+    }
+
+    #[test]
+    fn tool_response_trimming_enforces_200_char_cap_for_utf8_and_cjk() {
+        let short = "  今天北京晴，12到20摄氏度。  ";
+        assert_eq!(trim_tool_response(short), "今天北京晴，12到20摄氏度。");
+
+        let exact_200: String = "中".repeat(MAX_TOOL_RESPONSE_CHARS);
+        assert_eq!(trim_tool_response(&exact_200).chars().count(), 200);
+        assert_eq!(trim_tool_response(&exact_200), exact_200);
+
+        let long_250: String = "天".repeat(250);
+        let trimmed = trim_tool_response(&long_250);
+        assert_eq!(trimmed.chars().count(), MAX_TOOL_RESPONSE_CHARS);
+        assert!(trimmed.ends_with('…'));
+    }
+
+    #[test]
+    fn spoken_symbol_normalization_covers_temperatures_negatives_percents_dates_and_times() {
+        assert_eq!(normalize_for_spoken_tts("今天12-20°C"), "今天12到20摄氏度");
+        assert_eq!(normalize_for_spoken_tts("气温12~20℃"), "气温12到20摄氏度");
+        assert_eq!(normalize_for_spoken_tts("最低-5°C"), "最低零下5摄氏度");
+        assert_eq!(normalize_for_spoken_tts("-10~-2℃"), "零下10到零下2摄氏度");
+        assert_eq!(normalize_for_spoken_tts("湿度85%"), "湿度百分之85");
+        assert_eq!(normalize_for_spoken_tts("降幅-12.5%"), "降幅负百分之12.5");
+        assert_eq!(
+            normalize_for_spoken_tts("日期是2026-12-28，时间14:30"),
+            "日期是2026年12月28日，时间14点30分"
+        );
+        assert_eq!(
+            normalize_for_spoken_tts("精确时间14:30:05"),
+            "精确时间14点30分05秒"
+        );
+        // Must not mangle host:port or plain text.
+        assert_eq!(
+            normalize_for_spoken_tts("访问 127.0.0.1:8765 查看状态"),
+            "访问 127.0.0.1:8765 查看状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_get_current_time_formats_local_date_weekday_24h_time_and_offset_sub_ms() {
+        // Deterministic civil-from-days + Chinese weekday + offset check.
+        // 2026-12-28 03:59:15 UTC == 2026-12-28 11:59:15 +08:00 (Monday / 星期一)
+        let formatted = format_local_time_with_offset(1_798_430_355, 8 * 3_600);
+        assert_eq!(formatted, "2026-12-28 星期一 11:59:15 UTC+08:00");
+
+        let reg = ToolRegistry::with_builtins();
+        let tool = reg.get(GetCurrentTimeTool::NAME).expect("builtin tool");
+        assert_eq!(tool.spec().side_effect, ToolSideEffect::ReadOnly);
+        assert_eq!(tool.spec().mode, ToolExecMode::Foreground);
+
+        // Warm one call then verify steady-state latency and structure.
+        let _ = tool.invoke(BTreeMap::new()).await.unwrap();
+        let t0 = Instant::now();
+        let out = tool.invoke(BTreeMap::new()).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "get_current_time took too long: {elapsed:?}"
+        );
+        assert!(out.contains("星期"), "missing weekday in {out:?}");
+        assert!(out.contains("UTC"), "missing timezone offset in {out:?}");
+        assert!(out.contains(':'), "missing 24h time in {out:?}");
+    }
+
+    #[test]
+    fn side_effect_gate_enforces_readonly_passthrough_and_single_use_mutating_confirmation() {
+        let mut gate = SideEffectGate::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+
+        let ro_spec = ToolSpec {
+            name: "get_current_time".into(),
+            description: "time".into(),
+            parameters_schema: json!({"type": "object"}),
+            side_effect: ToolSideEffect::ReadOnly,
+            mode: ToolExecMode::Foreground,
+        };
+        let ro_call = ParsedToolCall {
+            name: "get_current_time".into(),
+            arguments: BTreeMap::new(),
+            raw_xml: "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>".into(),
+        };
+        assert_eq!(
+            gate.evaluate("tc-ro".into(), 1, "几点了".into(), &ro_spec, ro_call, t0),
+            GateDecision::AllowImmediate
+        );
+        assert_eq!(gate.pending_len(), 0);
+
+        let mut_spec = ToolSpec {
+            name: "delete_event".into(),
+            description: "delete".into(),
+            parameters_schema: json!({"type": "object"}),
+            side_effect: ToolSideEffect::Mutating,
+            mode: ToolExecMode::Foreground,
+        };
+        let mut args = BTreeMap::new();
+        args.insert("id".into(), "42".into());
+        let mut_call = ParsedToolCall {
+            name: "delete_event".into(),
+            arguments: args,
+            raw_xml: "<tool_call>\n<function=delete_event>\n<parameter=id>\n42\n</parameter>\n</function>\n</tool_call>".into(),
+        };
+
+        // 1. Mutating blocked -> rejected.
+        let decision = gate.evaluate(
+            "tc-m1".into(),
+            2,
+            "删掉日程42".into(),
+            &mut_spec,
+            mut_call.clone(),
+            t0,
+        );
+        assert!(matches!(decision, GateDecision::RequireConfirmation { .. }));
+        assert!(matches!(
+            gate.resolve_confirmation("tc-m1", false, t0 + Duration::from_secs(1)),
+            ConfirmResolution::Rejected { ref cancelled_response, .. }
+                if cancelled_response == CANCELLED_REJECTED_TOOL_RESPONSE
+        ));
+        assert!(matches!(
+            gate.resolve_confirmation("tc-m1", true, t0 + Duration::from_secs(2)),
+            ConfirmResolution::AlreadyConsumed { .. }
+        ));
+
+        // 2. Mutating blocked -> approved once -> replay rejected.
+        let _ = gate.evaluate(
+            "tc-m2".into(),
+            3,
+            "删掉日程42".into(),
+            &mut_spec,
+            mut_call.clone(),
+            t0,
+        );
+        assert!(matches!(
+            gate.resolve_confirmation("tc-m2", true, t0 + Duration::from_secs(1)),
+            ConfirmResolution::Approved(ref p) if p.call_id == "tc-m2"
+        ));
+        assert!(matches!(
+            gate.resolve_confirmation("tc-m2", true, t0 + Duration::from_secs(2)),
+            ConfirmResolution::AlreadyConsumed { .. }
+        ));
+
+        // 3. Timeout rejection.
+        let _ = gate.evaluate("tc-m3".into(), 4, "删掉".into(), &mut_spec, mut_call, t0);
+        assert!(matches!(
+            gate.resolve_confirmation("tc-m3", true, t0 + Duration::from_secs(15)),
+            ConfirmResolution::TimedOut { ref cancelled_response, .. }
+                if cancelled_response == CANCELLED_TIMEOUT_TOOL_RESPONSE
+        ));
+    }
+
+    #[test]
+    fn effective_text_only_suppress_ids_keeps_tool_tokens_suppressed_when_tools_disabled() {
+        let base: HashSet<u32> = [100, 101, 125_019, 125_020, 125_021, 125_023].into();
+        let tool_ids: HashSet<u32> = [125_019, 125_020, 125_021, 125_023].into();
+
+        // Offline eval-p1a (`tools_enabled = false`) MUST remain bit-identical.
+        let off = build_effective_text_only_suppress_ids(&base, &tool_ids, false);
+        assert_eq!(off, base);
+        assert!(off.contains(&LFM3_TOOL_CALL_START_TOKEN_ID));
+        assert!(off.contains(&LFM3_TOOL_CALL_END_TOKEN_ID));
+
+        // Tools enabled releases 125019..=125026 while preserving non-tool control suppressions.
+        let on = build_effective_text_only_suppress_ids(&base, &tool_ids, true);
+        assert!(on.contains(&100));
+        assert!(on.contains(&101));
+        assert!(!on.contains(&125_019));
+        assert!(!on.contains(&125_020));
+        assert!(!on.contains(&125_021));
+        assert!(!on.contains(&125_023));
+    }
+}

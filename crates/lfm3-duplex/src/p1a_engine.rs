@@ -13,7 +13,7 @@
 //!     of the last `barge_replay_chunks` (2 chunks = 320 ms) of user audio into the next listening turn.
 
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     collections::{HashSet, VecDeque},
     path::Path,
     sync::{Arc, atomic::AtomicBool},
@@ -22,8 +22,14 @@ use std::{
 
 use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{
-    Precision, audio::AudioFeatureStream, audio_encoder::AudioEncoderStream, chat::Tokenizer,
-    codec::CodecStream, media_io::decode_wav, model::OmniModel, sampling::AudioSampling,
+    Precision,
+    audio::AudioFeatureStream,
+    audio_encoder::AudioEncoderStream,
+    chat::{ChatTemplate, RenderOptions, Tokenizer},
+    codec::CodecStream,
+    media_io::decode_wav,
+    model::OmniModel,
+    sampling::AudioSampling,
     text::TextCache,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +46,7 @@ use crate::{
         ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats, percentile,
         summarize_latencies, write_wav_ieee_f32,
     },
+    live_mic::LiveHistoryEntry,
     p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{
@@ -50,6 +57,10 @@ use crate::{
         AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS,
     },
     runtime::{FrontModelGuard, FrontModelPolicy, validate_front_model_with_policy},
+    tool_runtime::{
+        LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, TOOL_FILLER_PHRASES,
+        build_effective_text_only_suppress_ids, normalize_for_spoken_tts, parse_lfm3_tool_call,
+    },
 };
 
 /// System prompt for V14c No-Think Chinese conversational QA.
@@ -126,6 +137,9 @@ pub struct P1aTemplateIds {
     pub eos_token_ids: HashSet<u32>,
     pub placeholder_ids: HashSet<u32>,
     pub text_only_suppress_ids: HashSet<u32>,
+    pub text_only_suppress_ids_with_tools: HashSet<u32>,
+    pub tool_call_start_id: u32,
+    pub tool_call_end_id: u32,
     pub audio_eos_code: u32,
     pub num_codebooks: usize,
     pub maskgit_schedule: Vec<usize>,
@@ -247,13 +261,46 @@ impl P1aTemplateIds {
         text_only_suppress_ids.insert(text_end_id);
         text_only_suppress_ids.insert(think_start_id);
         text_only_suppress_ids.insert(think_end_id);
+        let mut tool_xml_token_ids = HashSet::new();
         for extra_tok in ["<tool_call>", "</tool_call>"] {
             if let Ok(ids) = tokenizer.encode(extra_tok)
                 && ids.len() == 1
             {
                 text_only_suppress_ids.insert(ids[0]);
+                tool_xml_token_ids.insert(ids[0]);
             }
         }
+        for xml_tok in [
+            "<function=",
+            "</function>",
+            "<parameter=",
+            "</parameter>",
+            "<tool_response>",
+            "</tool_response>",
+        ] {
+            if let Ok(ids) = tokenizer.encode(xml_tok)
+                && ids.len() == 1
+            {
+                tool_xml_token_ids.insert(ids[0]);
+            }
+        }
+        let tool_call_start_id = tokenizer
+            .encode("<tool_call>")
+            .ok()
+            .filter(|ids| ids.len() == 1)
+            .map(|ids| ids[0])
+            .unwrap_or(LFM3_TOOL_CALL_START_TOKEN_ID);
+        let tool_call_end_id = tokenizer
+            .encode("</tool_call>")
+            .ok()
+            .filter(|ids| ids.len() == 1)
+            .map(|ids| ids[0])
+            .unwrap_or(LFM3_TOOL_CALL_END_TOKEN_ID);
+        let text_only_suppress_ids_with_tools = build_effective_text_only_suppress_ids(
+            &text_only_suppress_ids,
+            &tool_xml_token_ids,
+            true,
+        );
 
         Ok(Self {
             bos_id,
@@ -271,6 +318,9 @@ impl P1aTemplateIds {
             eos_token_ids,
             placeholder_ids,
             text_only_suppress_ids,
+            text_only_suppress_ids_with_tools,
+            tool_call_start_id,
+            tool_call_end_id,
             audio_eos_code,
             num_codebooks,
             maskgit_schedule,
@@ -401,7 +451,141 @@ pub(crate) struct ClauseSpeakState {
     pub(crate) hit_im_end: bool,
 }
 
-type ClauseStepOutput = (String, Vec<f32>, usize, bool, Option<P1aTurnTtfa>);
+type ClauseStepOutput = (
+    String,
+    Vec<f32>,
+    usize,
+    bool,
+    Option<P1aTurnTtfa>,
+    Option<String>,
+);
+
+enum ClauseGenOutcome {
+    Clause(String),
+    ToolCallXml(String),
+}
+
+const MAX_TOOL_CALL_XML_TOKENS: usize = 192;
+
+/// Renders system prompt + structured `LiveHistoryEntry` turns (including G1-paired
+/// `<tool_call>` / `<tool_response>` turns and optional `<tools>` definitions) using
+/// `omni_lfm3::chat::ChatTemplate` (zero edits in `crates/lfm3-omni`).
+///
+/// - When `open_assistant_generation == true`: ends with `<|im_start|>assistant\n<think></think>`
+///   ready for immediate second-round speaking after `<tool_response>`.
+/// - When `open_assistant_generation == false`: appends `\n<|im_start|>user\n<|vision_start|>`
+///   ready for continuous listening audio chunks.
+pub(crate) fn render_history_with_chat_template(
+    chat_template: &ChatTemplate,
+    sys_prompt: &str,
+    entries: &[LiveHistoryEntry],
+    tools: Option<&[Value]>,
+    open_assistant_generation: bool,
+) -> Result<String> {
+    let mut messages: Vec<Value> = Vec::with_capacity(1 + entries.len() * 3);
+    messages.push(json!({
+        "role": "system",
+        "content": sys_prompt,
+    }));
+
+    for entry in entries {
+        match entry {
+            LiveHistoryEntry::Qa {
+                user_text,
+                assistant_text,
+            } => {
+                messages.push(json!({
+                    "role": "user",
+                    "content": user_text,
+                }));
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": assistant_text,
+                }));
+            }
+            LiveHistoryEntry::ToolInteraction {
+                call_id,
+                user_text,
+                tool_call_xml,
+                tool_response_text,
+                final_assistant_text,
+            } => {
+                messages.push(json!({
+                    "role": "user",
+                    "content": user_text,
+                }));
+                if let Ok(parsed) = parse_lfm3_tool_call(tool_call_xml) {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": parsed.name,
+                                "arguments": parsed.arguments_as_json_value(),
+                            }
+                        }]
+                    }));
+                } else {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": tool_call_xml,
+                    }));
+                }
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": tool_response_text,
+                }));
+                if let Some(final_text) = final_assistant_text
+                    && !final_text.trim().is_empty()
+                {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": final_text,
+                    }));
+                }
+            }
+            LiveHistoryEntry::BackgroundAnnouncement {
+                task_id,
+                summary,
+                spoken_text,
+                ..
+            } => {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": task_id,
+                    "content": format!("[background_task:{task_id}] {summary}"),
+                }));
+                if !spoken_text.trim().is_empty() {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": spoken_text,
+                    }));
+                }
+            }
+        }
+    }
+
+    let rendered = chat_template.render(
+        &messages,
+        tools.filter(|t| !t.is_empty()),
+        RenderOptions {
+            add_generation_prompt: open_assistant_generation,
+            preserve_thinking: false,
+            enable_thinking: false,
+        },
+    )?;
+
+    if open_assistant_generation {
+        Ok(rendered)
+    } else if rendered.ends_with('\n') {
+        Ok(format!("{rendered}<|im_start|>user\n<|vision_start|>"))
+    } else {
+        Ok(format!("{rendered}\n<|im_start|>user\n<|vision_start|>"))
+    }
+}
 
 impl ClauseSpeakState {
     pub(crate) fn reset(&mut self) {
@@ -423,6 +607,7 @@ impl ClauseSpeakState {
 /// Native Rust/Metal `P1aContinuous` v2 full-duplex engine on frozen `V14c`/`V19`.
 pub struct P1aDuplexEngine {
     pub(crate) model: OmniModel,
+    pub(crate) chat_template: ChatTemplate,
     guard: FrontModelGuard,
     pub(crate) gates: P1aGatesV2,
     pub(crate) tids: P1aTemplateIds,
@@ -430,6 +615,9 @@ pub struct P1aDuplexEngine {
     pub(crate) precision: Precision,
     pub(crate) speak_mode: SpeakMode,
     clause_audio_cfg: ClauseAudioConfig,
+    pub(crate) tools_enabled: bool,
+    pub(crate) tool_defs: Vec<Value>,
+    base_prefill_emb: Tensor<3>,
     pub(crate) prefill_emb: Tensor<3>,
     pub(crate) speak_open_emb: Tensor<3>,
     reopen_after_im_end_emb: Tensor<3>,
@@ -455,6 +643,7 @@ impl P1aDuplexEngine {
         let config_json: Value = serde_json::from_slice(&config_bytes)?;
 
         let model = OmniModel::load(model_dir, precision, device)?;
+        let chat_template = ChatTemplate::load(model_dir)?;
         let guard = validate_front_model_with_policy(&model, policy)?;
         let gates = P1aGatesV2::load(gates_path)?;
         if gates.config.enc_hidden_dim != model.text.hidden_size() {
@@ -468,6 +657,7 @@ impl P1aDuplexEngine {
         let tids = P1aTemplateIds::resolve(&model.tokenizer, &config_json, P1A_QA_SYSTEM_PROMPT)?;
 
         let prefill_emb = model.text.embed_tokens(&tids.prefill_ids)?;
+        let base_prefill_emb = prefill_emb.clone();
         let speak_open_emb = model.text.embed_tokens(&tids.speak_open_ids)?;
         let reopen_after_im_end_emb = model.text.embed_tokens(&tids.reopen_after_im_end_ids)?;
         let close_and_reopen_user_emb = model.text.embed_tokens(&tids.close_and_reopen_user_ids)?;
@@ -476,6 +666,7 @@ impl P1aDuplexEngine {
 
         let mut engine = Self {
             model,
+            chat_template,
             guard,
             gates,
             tids,
@@ -483,6 +674,9 @@ impl P1aDuplexEngine {
             precision,
             speak_mode: SpeakMode::Interleaved,
             clause_audio_cfg: ClauseAudioConfig::default(),
+            tools_enabled: false,
+            tool_defs: Vec::new(),
+            base_prefill_emb,
             prefill_emb,
             speak_open_emb,
             reopen_after_im_end_emb,
@@ -569,6 +763,162 @@ impl P1aDuplexEngine {
 
     pub fn set_clause_audio_config(&mut self, cfg: ClauseAudioConfig) {
         self.clause_audio_cfg = cfg;
+    }
+
+    /// Returns `true` when native LFM3 XML `<tool_call>` support is enabled on this engine.
+    /// Offline `eval-p1a` always leaves this `false` so inference stays bit-identical to Wave 1.
+    pub fn tools_enabled(&self) -> bool {
+        self.tools_enabled
+    }
+
+    /// Number of tool schemas currently injected into `<tools>` for the `Front model`.
+    pub fn tool_count(&self) -> usize {
+        if self.tools_enabled {
+            self.tool_defs.len()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn active_tool_defs(&self) -> Option<&[Value]> {
+        if self.tools_enabled && !self.tool_defs.is_empty() {
+            Some(&self.tool_defs)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn effective_text_only_suppress_ids(&self) -> &HashSet<u32> {
+        if self.tools_enabled {
+            &self.tids.text_only_suppress_ids_with_tools
+        } else {
+            &self.tids.text_only_suppress_ids
+        }
+    }
+
+    /// Configures native LFM3 XML tool calling on this engine via `omni_lfm3::chat::ChatTemplate`.
+    /// Passing an empty `tool_defs` disables tools and restores the exact Wave 1 base prefill.
+    pub fn configure_tools(&mut self, tool_defs: Vec<Value>) -> Result<()> {
+        if tool_defs.is_empty() {
+            self.tools_enabled = false;
+            self.tool_defs.clear();
+            self.prefill_emb = self.base_prefill_emb.clone();
+            return Ok(());
+        }
+        let rendered = render_history_with_chat_template(
+            &self.chat_template,
+            P1A_QA_SYSTEM_PROMPT,
+            &[],
+            Some(&tool_defs),
+            false,
+        )?;
+        let ids = self.model.tokenizer.encode(&rendered)?;
+        self.prefill_emb = self.model.text.embed_tokens(&ids)?;
+        self.tool_defs = tool_defs;
+        self.tools_enabled = true;
+        Ok(())
+    }
+
+    /// Synthesizes one short Chinese phrase in isolated pure `audio` mode using the already-loaded
+    /// `OmniModel` weights into 24 kHz mono `i16` PCM (0 repo binaries, 0 ms live GPU cost).
+    pub fn synthesize_audio_only_pcm_i16(&self, phrase: &str, seed: u64) -> Result<Vec<i16>> {
+        let mut tts = self.open_clause_tts(phrase)?;
+        let hidden_size = self.model.text.hidden_size();
+        let audio_rep_win = self.gates.config.audio_repetition_window;
+        let audio_sampling = AudioSampling {
+            temperature: Some(self.gates.config.audio_temperature),
+            top_k: None,
+            repetition_penalty: self.gates.config.audio_repetition_penalty,
+        };
+        let mut rng = SplitMix64::new(seed);
+        let mut frames: Vec<Vec<u32>> = Vec::new();
+        let max_frames = self.clause_audio_cfg.max_frames_per_clause.min(64);
+        for _ in 0..max_frames {
+            let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
+            rng.shuffle(&mut order);
+            let hist_slice: Vec<Vec<u32>> = tts.audio_history.iter().cloned().collect();
+            let codes = self.model.depth.sample_frame_with_history(
+                tts.h_last.clone().reshape([1, hidden_size]),
+                &order,
+                &self.tids.maskgit_schedule,
+                &hist_slice,
+                audio_sampling,
+                || rng.next_f64(),
+            )?;
+            if codes.contains(&self.tids.audio_eos_code) {
+                break;
+            }
+            let clamped: Vec<u32> = codes
+                .iter()
+                .map(|&c| c.min(self.tids.audio_eos_code - 1))
+                .collect();
+            tts.audio_history.push_back(clamped.clone());
+            while tts.audio_history.len() > audio_rep_win {
+                tts.audio_history.pop_front();
+            }
+            tts.h_last =
+                self.step_lm_last(self.model.speech_frame_embedding(&clamped)?, &mut tts.cache)?;
+            frames.push(clamped);
+        }
+
+        let mut pcm = if !frames.is_empty() {
+            self.model
+                .codec
+                .decode_stream(&frames, &mut tts.codec_stream, false)?
+        } else {
+            Vec::new()
+        };
+        pcm.extend(
+            self.model
+                .codec
+                .decode_stream(&[], &mut tts.codec_stream, true)?,
+        );
+        if !pcm.is_empty() {
+            pcm = trim_leading_silence(
+                &pcm,
+                AUDIO_OUT_SAMPLE_RATE,
+                self.clause_audio_cfg.silence_thresh_db,
+                self.clause_audio_cfg.edge_pad_ms,
+            );
+            pcm = trim_trailing_silence(
+                &pcm,
+                AUDIO_OUT_SAMPLE_RATE,
+                self.clause_audio_cfg.silence_thresh_db,
+                self.clause_audio_cfg.edge_pad_ms,
+            );
+            apply_cosine_fade_in(
+                &mut pcm,
+                AUDIO_OUT_SAMPLE_RATE,
+                self.clause_audio_cfg.fade_ms,
+            );
+            apply_cosine_fade_out(
+                &mut pcm,
+                AUDIO_OUT_SAMPLE_RATE,
+                self.clause_audio_cfg.fade_ms,
+            );
+        }
+        self.sync_device()?;
+
+        Ok(pcm
+            .into_iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+            .collect())
+    }
+
+    /// Synthesizes the 2 short `female-chengshu` transition filler phrases into memory (`Vec<Vec<i16>>`)
+    /// during `serve-p1a` startup warmup so slow foreground tools (`> 250 ms`) incur 0 ms live GPU usage.
+    pub fn prewarm_tool_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
+        let mut clips = Vec::with_capacity(TOOL_FILLER_PHRASES.len());
+        for (idx, phrase) in TOOL_FILLER_PHRASES.iter().enumerate() {
+            let clip = self.synthesize_audio_only_pcm_i16(
+                phrase,
+                seed.wrapping_add((idx as u64 + 1).wrapping_mul(7_919)),
+            )?;
+            if !clip.is_empty() {
+                clips.push(clip);
+            }
+        }
+        Ok(clips)
     }
 
     /// Validates and applies a unified [`P1aRunSpec`] (sampling, repetition penalties,
@@ -882,10 +1232,7 @@ impl P1aDuplexEngine {
             });
 
         let mut cache = self.model.new_text_cache();
-        let _ = self
-            .model
-            .text
-            .forward_embeddings(self.prefill_emb.clone(), &mut cache)?;
+        let _ = self.prefill_embeddings_chunked(&self.prefill_emb, &mut cache)?;
         let _ = self.step_lm_last(cur_proj, &mut cache)?;
         let mut h = self.step_lm_last(self.speak_open_emb.clone(), &mut cache)?;
         let _ = self.sample_text_token_greedy_rep(
@@ -1110,26 +1457,58 @@ impl P1aDuplexEngine {
 
     /// Generates the next bilingual-safe short text clause directly on the main conversation KV-cache
     /// WITHOUT injecting `<|mixed_start|>` (pure text mode, zero audio pollution in main KV-cache).
+    ///
+    /// Zero-latency first-token `125019` routing: when `tools_enabled == true` and the very first
+    /// token of the speaking turn is `<tool_call>` (`125019`), skips TTS completely, greedily
+    /// finishes the XML block up to `</tool_call>` / `<|im_end|>`, decodes with
+    /// `skip_special_tokens = false`, and returns `ClauseGenOutcome::ToolCallXml`.
     fn generate_next_clause_text(
         &self,
         cache: &mut TextCache,
         h_last: &mut Tensor<3>,
         cst: &mut ClauseSpeakState,
-    ) -> Result<String> {
+    ) -> Result<ClauseGenOutcome> {
         let text_rep_win = self.gates.config.text_repetition_window;
         let max_turn_toks = self.clause_audio_cfg.max_turn_text_tokens;
         let is_first = cst.clauses_started == 0;
+        let suppress = self.effective_text_only_suppress_ids();
         let mut clause_ids: Vec<u32> = Vec::new();
 
         while cst.turn_text_tokens < max_turn_toks {
+            let is_turn_first_token = cst.turn_text_tokens == 0 && cst.clauses_started == 0;
             let tid = self.sample_text_token_greedy_rep(
                 h_last,
-                &self.tids.text_only_suppress_ids,
+                suppress,
                 self.gates.config.text_repetition_penalty,
                 &cst.text_history,
             )?;
             *h_last = self.step_lm_last(self.model.text.embed_tokens(&[tid])?, cache)?;
             cst.turn_text_tokens += 1;
+
+            if self.tools_enabled && is_turn_first_token && tid == self.tids.tool_call_start_id {
+                let mut xml_ids = vec![tid];
+                let empty_hist = VecDeque::new();
+                for _ in 0..MAX_TOOL_CALL_XML_TOKENS {
+                    let next_tid =
+                        self.sample_text_token_greedy_rep(h_last, suppress, 1.0, &empty_hist)?;
+                    *h_last =
+                        self.step_lm_last(self.model.text.embed_tokens(&[next_tid])?, cache)?;
+                    cst.turn_text_tokens += 1;
+                    if self.tids.eos_token_ids.contains(&next_tid) {
+                        cst.hit_im_end = true;
+                        cst.queue.text_turn_done = true;
+                        break;
+                    }
+                    xml_ids.push(next_tid);
+                    if next_tid == self.tids.tool_call_end_id {
+                        cst.queue.text_turn_done = true;
+                        break;
+                    }
+                }
+                cst.queue.text_turn_done = true;
+                let raw_xml = self.model.tokenizer.decode(&xml_ids, false)?;
+                return Ok(ClauseGenOutcome::ToolCallXml(raw_xml));
+            }
 
             if self.tids.eos_token_ids.contains(&tid) {
                 cst.hit_im_end = true;
@@ -1145,14 +1524,16 @@ impl P1aDuplexEngine {
 
             let decoded = self.decode_text_ids(&clause_ids)?;
             if should_cut_clause(&decoded, is_first, self.clause_audio_cfg) {
-                return Ok(decoded.trim().to_string());
+                return Ok(ClauseGenOutcome::Clause(decoded.trim().to_string()));
             }
         }
 
         if cst.turn_text_tokens >= max_turn_toks {
             cst.queue.text_turn_done = true;
         }
-        Ok(self.decode_text_ids(&clause_ids)?.trim().to_string())
+        Ok(ClauseGenOutcome::Clause(
+            self.decode_text_ids(&clause_ids)?.trim().to_string(),
+        ))
     }
 
     /// Runs an isolated single-turn Chinese ASR transcription on buffered 16 kHz user PCM
@@ -1293,7 +1674,12 @@ impl P1aDuplexEngine {
                     cst.queue.text_turn_done = true;
                     break;
                 }
-                let clause = self.generate_next_clause_text(main_cache, h_asst_last, cst)?;
+                let clause = match self.generate_next_clause_text(main_cache, h_asst_last, cst)? {
+                    ClauseGenOutcome::ToolCallXml(raw_xml) => {
+                        return Ok((String::new(), Vec::new(), 0, true, None, Some(raw_xml)));
+                    }
+                    ClauseGenOutcome::Clause(c) => c,
+                };
                 if clause.is_empty() {
                     if cst.queue.text_turn_done {
                         break;
@@ -1318,7 +1704,12 @@ impl P1aDuplexEngine {
                 }
                 cst.clauses_started += 1;
                 emitted_texts.push(clause.clone());
-                let tts = self.open_clause_tts(&clause)?;
+                let tts_text: Cow<'_, str> = if self.tools_enabled {
+                    Cow::Owned(normalize_for_spoken_tts(&clause))
+                } else {
+                    Cow::Borrowed(clause.as_str())
+                };
+                let tts = self.open_clause_tts(&tts_text)?;
                 cst.active_tts = Some(tts);
                 cst.queue.active_clause_open = true;
             }
@@ -1467,6 +1858,7 @@ impl P1aDuplexEngine {
             frames_this_chunk,
             turn_done,
             ttfa,
+            None,
         ))
     }
 
@@ -2001,15 +2393,16 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             SpeakMode::ClauseAudio => {
                 let max_frames_left = max_asst_audio_frames_per_turn
                     .saturating_sub(self.clause_state.turn_audio_frames);
-                let (txt, pcm_out, fr_cnt, td, ttfa_opt) = eng.advance_clause_audio_chunk(
-                    &mut self.cache,
-                    h_ref,
-                    &mut self.clause_state,
-                    &mut self.rng,
-                    max_frames_left,
-                    audio_temperature,
-                    measure_ttfa_t0,
-                )?;
+                let (txt, pcm_out, fr_cnt, td, ttfa_opt, tool_call_xml) = eng
+                    .advance_clause_audio_chunk(
+                        &mut self.cache,
+                        h_ref,
+                        &mut self.clause_state,
+                        &mut self.rng,
+                        max_frames_left,
+                        audio_temperature,
+                        measure_ttfa_t0,
+                    )?;
                 let hit_max_frames = self.clause_state.turn_audio_frames
                     >= max_asst_audio_frames_per_turn
                     && self.clause_state.queue.queued_samples() == 0;
@@ -2023,6 +2416,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
                     hit_max_frames,
                     close_with_reopen: self.clause_state.hit_im_end,
                     ttfa: ttfa_opt,
+                    tool_call_xml,
                 })
             }
             SpeakMode::Interleaved => {
@@ -2075,6 +2469,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
                     hit_max_frames,
                     close_with_reopen: td,
                     ttfa: ttfa_opt,
+                    tool_call_xml: None,
                 })
             }
         }
@@ -2165,6 +2560,83 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         if reprime_audio_encoder {
             self.prime_audio_encoder_80ms()?;
         }
+        Ok(())
+    }
+
+    fn rebuild_compacted_cache_entries(
+        &mut self,
+        entries: &[LiveHistoryEntry],
+        reprime_audio_encoder: bool,
+    ) -> Result<()> {
+        let eng = self.engine.borrow();
+        let all_qa = entries
+            .iter()
+            .all(|e| matches!(e, LiveHistoryEntry::Qa { .. }));
+        if !eng.tools_enabled && all_qa {
+            let pairs: Vec<(String, String)> = entries
+                .iter()
+                .filter_map(|e| match e {
+                    LiveHistoryEntry::Qa {
+                        user_text,
+                        assistant_text,
+                    } => Some((user_text.clone(), assistant_text.clone())),
+                    _ => None,
+                })
+                .collect();
+            return self.rebuild_compacted_cache(&pairs, reprime_audio_encoder);
+        }
+
+        let rendered = render_history_with_chat_template(
+            &eng.chat_template,
+            P1A_QA_SYSTEM_PROMPT,
+            entries,
+            eng.active_tool_defs(),
+            false,
+        )?;
+        let ids = eng.model.tokenizer.encode(&rendered)?;
+        self.cache = eng.model.new_text_cache();
+        let _ = eng.prefill_token_ids_chunked(&ids, &mut self.cache)?;
+
+        if reprime_audio_encoder {
+            self.prime_audio_encoder_80ms()?;
+        }
+        Ok(())
+    }
+
+    fn open_tool_response_speaking_turn(
+        &mut self,
+        entries: &[LiveHistoryEntry],
+        _speak_mode: SpeakMode,
+        _clause_cfg: ClauseAudioConfig,
+    ) -> Result<()> {
+        let eng = self.engine.borrow();
+        let rendered = render_history_with_chat_template(
+            &eng.chat_template,
+            P1A_QA_SYSTEM_PROMPT,
+            entries,
+            eng.active_tool_defs(),
+            true,
+        )?;
+        let ids = eng.model.tokenizer.encode(&rendered)?;
+        self.cache = eng.model.new_text_cache();
+        let h_open = eng
+            .prefill_token_ids_chunked(&ids, &mut self.cache)?
+            .ok_or_else(|| DuplexError::Protocol("empty tool-response prompt ids".into()))?;
+
+        self.codec_stream = eng.model.codec.new_stream();
+        self.turn_text_ids.clear();
+        self.turn_text_emitted_bytes = 0;
+        self.dec_state = SpeakingDecodeState {
+            il_mode: InterleavedMode::Text,
+            il_speaking: false,
+            il_text_done: false,
+            il_slots_left: eng.tids.interleaved_n_text,
+            il_turn_frames: 0,
+            text_history: VecDeque::new(),
+            audio_history: VecDeque::new(),
+        };
+        self.clause_state.reset();
+        self.h_asst_last = Some(h_open);
         Ok(())
     }
 
@@ -2323,5 +2795,68 @@ mod tests {
         assert_eq!(order_a, order_b);
         order_a.sort_unstable();
         assert_eq!(order_a, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn chat_template_history_rendering_isolates_no_tools_and_formats_tool_response_cleanly() {
+        // Minimal LFM3-compatible Jinja template mirroring checkpoint tool & message rendering.
+        let jinja = concat!(
+            "{{ bos_token }}",
+            "{% for m in messages %}",
+            "<|im_start|>{{ m.role }}\n",
+            "{% if m.role == 'system' %}",
+            "{{ m.content }}",
+            "{% if tools %}\n<tools>\n{% for t in tools %}{{ t.function|tojson }}\n{% endfor %}</tools>{% endif %}",
+            "{% elif m.role == 'assistant' %}",
+            "<think></think>",
+            "{% if m.tool_calls %}",
+            "{% for tc in m.tool_calls %}",
+            "<tool_call>\n<function={{ tc.function.name }}>\n",
+            "{% for k, v in tc.function.arguments|items %}<parameter={{ k }}>\n{{ v }}\n</parameter>\n{% endfor %}",
+            "</function>\n</tool_call>",
+            "{% endfor %}",
+            "{% else %}{{ m.content }}{% endif %}",
+            "{% elif m.role == 'tool' %}",
+            "<tool_response>\n{{ m.content }}\n</tool_response>",
+            "{% else %}{{ m.content }}{% endif %}",
+            "<|im_end|>\n",
+            "{% endfor %}",
+            "{% if add_generation_prompt %}<|im_start|>assistant\n<think></think>{% endif %}"
+        );
+        let tpl = ChatTemplate::from_source(jinja, "<|startoftext|>");
+
+        // 1. Offline / tools_enabled=false: zero <tools> injection.
+        let offline =
+            render_history_with_chat_template(&tpl, P1A_QA_SYSTEM_PROMPT, &[], None, false)
+                .expect("render offline");
+        assert!(!offline.contains("<tools>"));
+        assert!(offline.ends_with("<|im_start|>user\n<|vision_start|>"));
+
+        // 2. Tools enabled + tool interaction -> open assistant generation after <tool_response>.
+        let reg = crate::tool_runtime::ToolRegistry::with_builtins();
+        let tool_defs = reg.chat_template_tools();
+        let entries = vec![LiveHistoryEntry::ToolInteraction {
+            call_id: "tc-1".into(),
+            user_text: "现在几点了".into(),
+            tool_call_xml: "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>"
+                .into(),
+            tool_response_text: "2026-12-28 星期一 12:00:00 UTC+08:00".into(),
+            final_assistant_text: None,
+        }];
+        let rendered = render_history_with_chat_template(
+            &tpl,
+            P1A_QA_SYSTEM_PROMPT,
+            &entries,
+            Some(&tool_defs),
+            true,
+        )
+        .expect("render with tool response");
+        assert!(rendered.contains("<tools>\n"));
+        assert!(rendered.contains("get_current_time"));
+        assert!(rendered.contains("<tool_call>\n<function=get_current_time>"));
+        assert!(
+            rendered.contains("<|im_start|>tool\n<tool_response>\n2026-12-28 星期一 12:00:00 UTC+08:00\n</tool_response><|im_end|>")
+        );
+        assert!(rendered.ends_with("<|im_start|>assistant\n<think></think>"));
     }
 }

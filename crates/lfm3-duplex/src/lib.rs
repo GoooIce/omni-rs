@@ -19,6 +19,7 @@ mod p1a_server;
 pub mod p1a_stepper;
 pub mod protocol;
 mod runtime;
+pub mod tool_runtime;
 
 pub use clause_audio::{ClauseAudioConfig, SpeakMode};
 pub use error::{DuplexError, Result};
@@ -26,7 +27,7 @@ pub use eval_io::{
     ChunkDecisionKind, EpisodePrediction, EpisodeRecord, load_episodes_jsonl, percentile,
     transcribe_24k_batch_with_stock_lfm3,
 };
-pub use live_mic::LiveMicConditionerConfig;
+pub use live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory};
 pub use live_session::{
     LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState,
 };
@@ -39,7 +40,8 @@ pub use p1a_protocol::{
 pub use p1a_run_spec::{P1aBackend, P1aPrecision, P1aRunSpec};
 pub use p1a_server::{
     InMemoryP1aSessionPort, P1aServerConfig, P1aServerMetadata, P1aServerPush, P1aSessionFuture,
-    P1aSessionPort, WorkerP1aSessionPort, serve_p1a, serve_p1a_async, serve_p1a_listener,
+    P1aSessionPort, P1aToolRuntimeHandle, WorkerP1aSessionPort, serve_p1a, serve_p1a_async,
+    serve_p1a_async_with_tools, serve_p1a_listener,
 };
 pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
 pub use protocol::{
@@ -52,4 +54,14 @@ pub use runtime::{
     validate_front_model_spec, validate_front_model_spec_with_policy,
     validate_front_model_with_policy, validate_front_text_model,
     validate_front_text_model_with_policy,
+};
+pub use tool_runtime::{
+    AsyncToolExecutor, CANCELLED_BARGE_IN_TOOL_RESPONSE, CANCELLED_REJECTED_TOOL_RESPONSE,
+    CANCELLED_TIMEOUT_TOOL_RESPONSE, ConfirmResolution, FOREGROUND_TOOL_FILLER_GRACE_MS,
+    FillerAudioCache, ForegroundToolTrigger, GateDecision, GetCurrentTimeTool,
+    LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, LFM3_TOOL_XML_SPECIAL_TOKEN_RANGE,
+    MAX_FRONT_MODEL_TOOLS, MAX_TOOL_RESPONSE_CHARS, ParsedToolCall, PendingToolConfirmation,
+    SideEffectGate, SyncToolExecutor, TOOL_FILLER_PHRASES, ToolExecutor, ToolFuture, ToolRegistry,
+    ToolSpec, build_effective_text_only_suppress_ids, format_local_time_with_offset,
+    normalize_for_spoken_tts, parse_lfm3_tool_call, trim_tool_response,
 };

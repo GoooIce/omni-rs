@@ -127,6 +127,9 @@ struct ServeP1aArgs {
     /// Disable live-mic 80 Hz HPF + conservative speech-only AGC conditioning on `serve-p1a`.
     #[arg(long)]
     no_live_mic_conditioner: bool,
+    /// Disable native XML `<tool_call>` built-in tools on `serve-p1a`.
+    #[arg(long)]
+    no_tools: bool,
     /// Optional JSONL file path to append structured timestamped lifecycle events.
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -418,6 +421,7 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
             enabled: !args.no_live_mic_conditioner,
             ..LiveMicConditionerConfig::default()
         },
+        tools_enabled: !args.no_tools,
         log_file: args.log_file,
     })?;
     Ok(())
@@ -480,6 +484,7 @@ mod tests {
         assert_eq!(serve_args.host, "127.0.0.1");
         assert_eq!(serve_args.port, 8765);
         assert!(!serve_args.no_live_mic_conditioner);
+        assert!(!serve_args.no_tools);
         assert_eq!(
             serve_args.model,
             PathBuf::from("artifacts/lfm3_duplex/stage3_rust_metal_v14c/v14c_merged_model")
@@ -545,6 +550,7 @@ mod tests {
             "--port",
             "9000",
             "--no-live-mic-conditioner",
+            "--no-tools",
         ];
         serve_argv.extend_from_slice(&shared_flags);
         let Command::ServeP1a(serve_args) = Cli::try_parse_from(serve_argv).unwrap().command else {
@@ -565,6 +571,7 @@ mod tests {
         assert!(eval_args.run_spec.allow_experimental_loop);
         assert_eq!(eval_args.run_spec.max_loop_passes, 4);
         assert!(serve_args.no_live_mic_conditioner);
+        assert!(serve_args.no_tools);
         eval_args.run_spec.validate().unwrap();
     }
 }

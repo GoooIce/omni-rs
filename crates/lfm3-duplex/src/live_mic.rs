@@ -6,6 +6,8 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
+use serde::{Deserialize, Serialize};
+
 use crate::protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE};
 
 /// Default number of consecutive pure-idle listening chunks before rolling lead reset (~2.88 s).
@@ -838,61 +840,264 @@ impl Default for LiveTurnAudioBuffer {
     }
 }
 
+/// Structured multi-turn entry stored in [`LiveTextHistory`].
+///
+/// Enforces **G1 prompt integrity**: every persisted `ToolInteraction` carries a non-empty
+/// `<tool_call>` XML block paired with a non-empty real or cancelled `<tool_response>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveHistoryEntry {
+    /// Standard `(user, assistant)` QA turn.
+    Qa {
+        user_text: String,
+        assistant_text: String,
+    },
+    /// Foreground tool-calling turn with mandatory G1 `<tool_call>` / `<tool_response>` pairing.
+    ToolInteraction {
+        call_id: String,
+        user_text: String,
+        tool_call_xml: String,
+        tool_response_text: String,
+        final_assistant_text: Option<String>,
+    },
+    /// Reserved for Wave 3 proactive background delegation announcements.
+    BackgroundAnnouncement {
+        task_id: String,
+        tool_name: Option<String>,
+        summary: String,
+        spoken_text: String,
+    },
+}
+
+impl LiveHistoryEntry {
+    fn last_assistant_text(&self) -> Option<&str> {
+        match self {
+            Self::Qa { assistant_text, .. } => Some(assistant_text.as_str()),
+            Self::ToolInteraction {
+                final_assistant_text,
+                ..
+            } => final_assistant_text.as_deref(),
+            Self::BackgroundAnnouncement { spoken_text, .. } => {
+                (!spoken_text.is_empty()).then_some(spoken_text.as_str())
+            }
+        }
+    }
+}
+
 /// Bounded multi-turn compacted text history for `LiveP1aSession` (`serve-p1a`).
 ///
-/// Stores completed `(user_asr, assistant_reply)` turns as compact text so rebuilding `TextCache`
-/// between turns eliminates raw `<|audio|>` KV bloat while preventing identical-reply attractors.
+/// Stores completed QA turns, G1-complete tool interactions, and Wave 3 background
+/// announcements as compact text so rebuilding `TextCache` between turns eliminates raw
+/// `<|audio|>` KV bloat while preventing identical-reply attractors.
 #[derive(Clone, Debug)]
 pub struct LiveTextHistory {
-    turns: VecDeque<(String, String)>,
+    entries: VecDeque<LiveHistoryEntry>,
     max_turns: usize,
 }
 
 impl LiveTextHistory {
     pub fn new(max_turns: usize) -> Self {
         Self {
-            turns: VecDeque::with_capacity(max_turns.max(1) + 1),
+            entries: VecDeque::with_capacity(max_turns.max(1) + 1),
             max_turns: max_turns.max(1),
         }
     }
 
     pub fn clear(&mut self) {
-        self.turns.clear();
+        self.entries.clear();
     }
 
-    pub fn turns(&self) -> &VecDeque<(String, String)> {
-        &self.turns
+    /// Returns the full structured history entries in chronological order.
+    pub fn entries(&self) -> &VecDeque<LiveHistoryEntry> {
+        &self.entries
+    }
+
+    /// Backward-compatible projection of QA / completed tool turns as `(user, assistant)` pairs.
+    pub fn turns(&self) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .filter_map(|e| match e {
+                LiveHistoryEntry::Qa {
+                    user_text,
+                    assistant_text,
+                } => Some((user_text.clone(), assistant_text.clone())),
+                LiveHistoryEntry::ToolInteraction {
+                    user_text,
+                    final_assistant_text: Some(asst),
+                    ..
+                } => Some((user_text.clone(), asst.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {
-        self.turns.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.turns.is_empty()
+        self.entries.is_empty()
     }
 
-    /// Appends a completed turn, skipping empty assistant replies and deduplicating consecutive
+    fn clean_user_text(user_text: &str) -> String {
+        let u = user_text.trim();
+        if u.is_empty() {
+            "（语音提问）".to_string()
+        } else {
+            u.to_string()
+        }
+    }
+
+    fn push_entry_bounded(&mut self, entry: LiveHistoryEntry) {
+        if self.entries.len() == self.max_turns {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    /// Appends a completed QA turn, skipping empty assistant replies and deduplicating consecutive
     /// identical assistant texts so an accidental fallback can never become a multi-copy attractor.
     pub fn push_turn(&mut self, user_text: &str, assistant_text: &str) -> bool {
         let a = assistant_text.trim();
         if a.is_empty() {
             return false;
         }
-        if self.turns.back().is_some_and(|(_, prev_a)| prev_a == a) {
+        if self
+            .entries
+            .back()
+            .and_then(LiveHistoryEntry::last_assistant_text)
+            .is_some_and(|prev_a| prev_a == a)
+        {
             return false;
         }
-        let u = user_text.trim();
-        let u_clean = if u.is_empty() {
-            "（语音提问）".to_string()
-        } else {
-            u.to_string()
-        };
-        if self.turns.len() == self.max_turns {
-            self.turns.pop_front();
-        }
-        self.turns.push_back((u_clean, a.to_string()));
+        self.push_entry_bounded(LiveHistoryEntry::Qa {
+            user_text: Self::clean_user_text(user_text),
+            assistant_text: a.to_string(),
+        });
         true
+    }
+
+    /// Returns `true` if a `ToolInteraction` for `call_id` has already been recorded.
+    pub fn has_tool_call(&self, call_id: &str) -> bool {
+        self.entries.iter().any(|e| {
+            matches!(
+                e,
+                LiveHistoryEntry::ToolInteraction { call_id: id, .. } if id == call_id
+            )
+        })
+    }
+
+    /// Records a G1-complete tool interaction (`<tool_call>` paired with real or cancelled
+    /// `<tool_response>`). Idempotent on `call_id`: if `call_id` already exists (e.g., already
+    /// cancelled on barge-in), returns `false` without overwriting the recorded `<tool_response>`.
+    pub fn push_tool_interaction(
+        &mut self,
+        call_id: &str,
+        user_text: &str,
+        tool_call_xml: &str,
+        tool_response_text: &str,
+        final_assistant_text: Option<&str>,
+    ) -> bool {
+        let xml = tool_call_xml.trim();
+        let resp = tool_response_text.trim();
+        if call_id.trim().is_empty() || xml.is_empty() || resp.is_empty() {
+            return false;
+        }
+        if self.has_tool_call(call_id) {
+            return false;
+        }
+        let final_asst = final_assistant_text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.push_entry_bounded(LiveHistoryEntry::ToolInteraction {
+            call_id: call_id.to_string(),
+            user_text: Self::clean_user_text(user_text),
+            tool_call_xml: xml.to_string(),
+            tool_response_text: resp.to_string(),
+            final_assistant_text: final_asst,
+        });
+        true
+    }
+
+    /// Attaches or updates the spoken second-round assistant reply on an existing `ToolInteraction`.
+    pub fn update_tool_final_assistant_text(
+        &mut self,
+        call_id: &str,
+        final_assistant_text: &str,
+    ) -> bool {
+        let trimmed = final_assistant_text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        for entry in self.entries.iter_mut().rev() {
+            if let LiveHistoryEntry::ToolInteraction {
+                call_id: id,
+                final_assistant_text: slot,
+                ..
+            } = entry
+                && id == call_id
+            {
+                *slot = Some(trimmed.to_string());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Updates the user ASR transcript on an existing `ToolInteraction` once deferred ASR completes.
+    pub fn update_tool_user_text(&mut self, call_id: &str, user_text: &str) -> bool {
+        let trimmed = user_text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        for entry in self.entries.iter_mut().rev() {
+            if let LiveHistoryEntry::ToolInteraction {
+                call_id: id,
+                user_text: slot,
+                ..
+            } = entry
+                && id == call_id
+            {
+                *slot = trimmed.to_string();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reserved Wave 3 entry point for recording proactive background delegation announcements.
+    pub fn push_background_announcement(
+        &mut self,
+        task_id: &str,
+        tool_name: Option<&str>,
+        summary: &str,
+        spoken_text: &str,
+    ) -> bool {
+        let sum = summary.trim();
+        let spk = spoken_text.trim();
+        if task_id.trim().is_empty() || sum.is_empty() {
+            return false;
+        }
+        self.push_entry_bounded(LiveHistoryEntry::BackgroundAnnouncement {
+            task_id: task_id.to_string(),
+            tool_name: tool_name.map(ToString::to_string),
+            summary: sum.to_string(),
+            spoken_text: spk.to_string(),
+        });
+        true
+    }
+
+    /// Verifies G1 prompt integrity across all stored entries: every `<tool_call>` has a
+    /// non-empty paired `<tool_response>`.
+    pub fn validate_g1_integrity(&self) -> bool {
+        self.entries.iter().all(|e| match e {
+            LiveHistoryEntry::ToolInteraction {
+                tool_call_xml,
+                tool_response_text,
+                ..
+            } => !tool_call_xml.trim().is_empty() && !tool_response_text.trim().is_empty(),
+            _ => true,
+        })
     }
 }
 
@@ -1244,5 +1449,51 @@ mod tests {
         assert_eq!(hist.len(), 3);
         assert_eq!(hist.turns()[0].0, "讲个笑话");
         assert_eq!(hist.turns()[2].0, "推荐书籍");
+    }
+
+    #[test]
+    fn live_text_history_enforces_g1_tool_pairing_and_supports_background_variant() {
+        let mut hist = LiveTextHistory::new(5);
+        // Empty tool_response is rejected to enforce G1 integrity.
+        assert!(!hist.push_tool_interaction(
+            "tc-empty",
+            "几点了",
+            "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>",
+            "   ",
+            None,
+        ));
+        assert!(hist.is_empty());
+
+        // Valid paired tool interaction accepted; duplicate call_id is idempotent (no overwrite).
+        assert!(hist.push_tool_interaction(
+            "tc-1",
+            "现在几点了",
+            "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>",
+            "2026-12-28 星期一 12:00:00 UTC+08:00",
+            None,
+        ));
+        assert!(!hist.push_tool_interaction(
+            "tc-1",
+            "现在几点了",
+            "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>",
+            r#"{"status":"cancelled","reason":"user_barge_in"}"#,
+            None,
+        ));
+        assert!(hist.update_tool_final_assistant_text("tc-1", "现在是中午12点整。"));
+
+        // Wave 3 background announcement variant.
+        assert!(hist.push_background_announcement(
+            "bg-1",
+            Some("delegate_background"),
+            "已汇总三条结论",
+            "刚刚后台任务已经完成了。",
+        ));
+
+        assert_eq!(hist.len(), 2);
+        assert!(hist.validate_g1_integrity());
+        assert_eq!(
+            hist.turns(),
+            vec![("现在几点了".to_string(), "现在是中午12点整。".to_string())]
+        );
     }
 }

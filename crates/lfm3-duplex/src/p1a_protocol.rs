@@ -303,6 +303,8 @@ pub struct P1aHealthResponse {
     pub echo_suppressed_total: u64,
     pub barge_in_total: u64,
     pub log_file: Option<String>,
+    pub tools_enabled: bool,
+    pub tool_count: usize,
 }
 
 #[cfg(test)]
@@ -393,6 +395,7 @@ mod tests {
             echo_suppressed: false,
             needs_post_turn_asr: false,
             kv_compacted: false,
+            tool_trigger: None,
         };
         let tr = LiveUserTranscript {
             turn_id: 2,

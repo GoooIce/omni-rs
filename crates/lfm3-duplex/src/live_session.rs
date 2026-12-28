@@ -16,8 +16,9 @@ use crate::{
     error::Result,
     eval_io::round3,
     live_mic::{
-        LiveEchoGuard, LiveEchoGuardConfig, LiveIdleLeadAction, LiveIdleLeadTracker,
-        LiveMicConditioner, LiveMicConditionerConfig, LiveTextHistory, LiveTurnAudioBuffer,
+        LiveEchoGuard, LiveEchoGuardConfig, LiveHistoryEntry, LiveIdleLeadAction,
+        LiveIdleLeadTracker, LiveMicConditioner, LiveMicConditionerConfig, LiveTextHistory,
+        LiveTurnAudioBuffer,
     },
     p1a_engine::{EngineGateScorer, OmniP1aFrontModel, P1aDuplexEngine},
     p1a_gate::CausalAcousticStateV2,
@@ -26,6 +27,10 @@ use crate::{
         P1aCoreStepper, P1aFrontModel, P1aGateScorer, P1aStepHooks, TurnEndKvAction,
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
+    tool_runtime::{
+        CANCELLED_BARGE_IN_TOOL_RESPONSE, ForegroundToolTrigger, parse_lfm3_tool_call,
+        trim_tool_response,
+    },
 };
 
 /// Absolute level threshold (dBFS) below which a listening chunk with no active speech is
@@ -158,6 +163,7 @@ pub struct LiveP1aChunkOutput {
     pub echo_suppressed: bool,
     pub needs_post_turn_asr: bool,
     pub kv_compacted: bool,
+    pub tool_trigger: Option<ForegroundToolTrigger>,
 }
 
 struct PendingPostTurnAsr {
@@ -165,6 +171,7 @@ struct PendingPostTurnAsr {
     pcm_16k: Vec<f32>,
     asst_text: String,
     interrupted: bool,
+    tool_call_id: Option<String>,
 }
 
 /// Live online hook adapter mounted on `P1aCoreStepper` by `LiveP1aSession`.
@@ -181,6 +188,7 @@ pub struct LiveP1aStepHooks {
     pending_post_turn: Option<PendingPostTurnAsr>,
     current_turn_id: u64,
     current_turn_asst_text: String,
+    active_tool_speak_call_id: Option<String>,
     live_text_history: LiveTextHistory,
     completed_turns: usize,
     turn_audio_samples_emitted: usize,
@@ -204,6 +212,7 @@ impl LiveP1aStepHooks {
             pending_post_turn: None,
             current_turn_id: 0,
             current_turn_asst_text: String::new(),
+            active_tool_speak_call_id: None,
             live_text_history: LiveTextHistory::default(),
             completed_turns: 0,
             turn_audio_samples_emitted: 0,
@@ -261,6 +270,20 @@ impl LiveP1aStepHooks {
     fn push_completed_turn_history(&mut self, user_text: &str, asst_text: &str) {
         self.live_text_history.push_turn(user_text, asst_text);
     }
+
+    fn begin_tool_response_speak(&mut self, call_id: &str) {
+        self.active_tool_speak_call_id = Some(call_id.to_string());
+        self.current_turn_asst_text.clear();
+        self.turn_audio_samples_emitted = 0;
+        self.echo_guard.reset_barge_streak();
+        self.pending_user_pcm.clear();
+    }
+
+    fn attach_pending_tool_call_id(&mut self, call_id: &str) {
+        if let Some(pending) = self.pending_post_turn.as_mut() {
+            pending.tool_call_id = Some(call_id.to_string());
+        }
+    }
 }
 
 impl P1aStepHooks for LiveP1aStepHooks {
@@ -274,6 +297,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.pending_post_turn = None;
         self.current_turn_id = 0;
         self.current_turn_asst_text.clear();
+        self.active_tool_speak_call_id = None;
         self.live_text_history.clear();
         self.completed_turns = 0;
         self.turn_audio_samples_emitted = 0;
@@ -377,12 +401,22 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.mic_conditioner.reset_turn_keep_noise_floor();
         self.pending_user_pcm.clear();
 
+        if let Some(call_id) = self.active_tool_speak_call_id.take() {
+            let spoken = std::mem::take(&mut self.current_turn_asst_text);
+            self.live_text_history
+                .update_tool_final_assistant_text(&call_id, &spoken);
+            return TurnEndKvAction::CompactNow {
+                reprime_audio_encoder: true,
+            };
+        }
+
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
             self.pending_post_turn = Some(PendingPostTurnAsr {
                 turn_id,
                 pcm_16k,
                 asst_text: std::mem::take(&mut self.current_turn_asst_text),
                 interrupted: false,
+                tool_call_id: None,
             });
             TurnEndKvAction::DeferCompaction
         } else {
@@ -393,7 +427,27 @@ impl P1aStepHooks for LiveP1aStepHooks {
         }
     }
 
+    fn on_tool_call_detected(&mut self, _raw_xml: &str) -> TurnEndKvAction {
+        self.current_turn_asst_text.clear();
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+        self.pending_user_pcm.clear();
+        if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
+            self.pending_post_turn = Some(PendingPostTurnAsr {
+                turn_id,
+                pcm_16k,
+                asst_text: String::new(),
+                interrupted: false,
+                tool_call_id: None,
+            });
+        }
+        TurnEndKvAction::CompactNow {
+            reprime_audio_encoder: false,
+        }
+    }
+
     fn on_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
+        self.active_tool_speak_call_id = None;
         self.current_turn_asst_text.clear();
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
             self.pending_post_turn = Some(PendingPostTurnAsr {
@@ -401,6 +455,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 pcm_16k,
                 asst_text: String::new(),
                 interrupted: true,
+                tool_call_id: None,
             });
         }
         let pcm_skip = self.pending_user_pcm.len().saturating_sub(replay_chunks);
@@ -422,7 +477,11 @@ impl P1aStepHooks for LiveP1aStepHooks {
     }
 
     fn compacted_history_turns(&self) -> Vec<(String, String)> {
-        self.live_text_history.turns().iter().cloned().collect()
+        self.live_text_history.turns()
+    }
+
+    fn compacted_history_entries(&self) -> Vec<LiveHistoryEntry> {
+        self.live_text_history.entries().iter().cloned().collect()
     }
 
     fn after_step_audio(&mut self, flush_playback: bool, audio_pcm_24k: Option<&[f32]>) {
@@ -457,6 +516,8 @@ where
     runtime_stats: LiveSessionRuntimeStats,
     seed: u64,
     chunk_index: u64,
+    turn_epoch: u64,
+    next_tool_call_seq: u64,
 }
 
 impl LiveP1aSession {
@@ -512,7 +573,22 @@ where
             runtime_stats: LiveSessionRuntimeStats::default(),
             seed,
             chunk_index: 0,
+            turn_epoch: 0,
+            next_tool_call_seq: 0,
         })
+    }
+
+    pub fn turn_epoch(&self) -> u64 {
+        self.turn_epoch
+    }
+
+    pub fn bump_turn_epoch(&mut self) -> u64 {
+        self.turn_epoch += 1;
+        self.turn_epoch
+    }
+
+    pub fn text_history(&self) -> &LiveTextHistory {
+        self.stepper.hooks().text_history()
     }
 
     pub fn stepper(&self) -> &P1aCoreStepper<M, G, LiveP1aStepHooks> {
@@ -550,6 +626,8 @@ where
         }
         let temp = audio_temperature.unwrap_or_else(|| self.stepper.audio_temperature());
         self.chunk_index = 0;
+        self.turn_epoch = 0;
+        self.next_tool_call_seq = 0;
         self.runtime_stats.reset();
         self.stepper.reset(self.seed, temp)?;
         self.stepper.front().sync_device()
@@ -574,14 +652,19 @@ where
         let asr_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
         let mut kv_compacted = false;
-        if !pending.interrupted {
+        if let Some(ref call_id) = pending.tool_call_id {
+            self.stepper
+                .hooks_mut()
+                .live_text_history
+                .update_tool_user_text(call_id, &text);
+        } else if !pending.interrupted {
             self.stepper
                 .hooks_mut()
                 .push_completed_turn_history(&text, &pending.asst_text);
-            let history = self.stepper.hooks().compacted_history_turns();
+            let entries = self.stepper.hooks().compacted_history_entries();
             self.stepper
                 .front_mut()
-                .rebuild_compacted_cache(&history, true)?;
+                .rebuild_compacted_cache_entries(&entries, true)?;
             self.runtime_stats.record_kv_compacted();
             kv_compacted = true;
         }
@@ -592,6 +675,125 @@ where
             asr_ms,
             interrupted: pending.interrupted,
             kv_compacted,
+        }))
+    }
+
+    /// Idempotently records a G1 cancelled `<tool_response>` in `LiveTextHistory` (e.g., when
+    /// a foreground tool is aborted on hard barge-in, rejected, or timed out).
+    pub fn record_cancelled_tool_response(
+        &mut self,
+        call_id: &str,
+        user_text: &str,
+        tool_call_xml: &str,
+        cancelled_response: &str,
+    ) -> bool {
+        let trimmed = trim_tool_response(cancelled_response);
+        self.stepper
+            .hooks_mut()
+            .live_text_history
+            .push_tool_interaction(call_id, user_text, tool_call_xml, &trimmed, None)
+    }
+
+    /// Second-round spoken entry point after a foreground tool completes:
+    /// - Validates `turn_epoch` fence against `self.turn_epoch`.
+    /// - When stale (user already hard-barged in / switched topics): NEVER speaks; idempotently
+    ///   records the G1 cancelled `<tool_response>` (`user_barge_in`) and returns `Ok(None)`.
+    /// - When valid: trims response to `<= 200` chars, records the paired `ToolInteraction` in
+    ///   `LiveTextHistory`, rebuilds compacted `TextCache` ending with `<tool_response>` +
+    ///   `<|im_start|>assistant\n<think></think>`, and immediately streams the first M3
+    ///   `clause-audio` chunk (with spoken symbol normalization applied strictly to TTS input).
+    pub fn inject_tool_response_and_speak(
+        &mut self,
+        call_id: &str,
+        turn_epoch: u64,
+        user_text: &str,
+        tool_call_xml: &str,
+        response_text: &str,
+    ) -> Result<Option<LiveP1aChunkOutput>> {
+        if turn_epoch != self.turn_epoch {
+            let _ = self.record_cancelled_tool_response(
+                call_id,
+                user_text,
+                tool_call_xml,
+                CANCELLED_BARGE_IN_TOOL_RESPONSE,
+            );
+            return Ok(None);
+        }
+
+        let trimmed = trim_tool_response(response_text);
+        let _ = self
+            .stepper
+            .hooks_mut()
+            .live_text_history
+            .push_tool_interaction(call_id, user_text, tool_call_xml, &trimmed, None);
+        self.stepper.hooks_mut().begin_tool_response_speak(call_id);
+        let entries = self.stepper.hooks().compacted_history_entries();
+
+        let c_idx = self.chunk_index;
+        self.chunk_index += 1;
+        let step = self
+            .stepper
+            .inject_tool_response_and_speak_step(c_idx, &entries)?;
+
+        let event: Option<String> = step
+            .events
+            .last()
+            .and_then(|e| e.get("event"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let live_state = if step.mode_after == P1aCoreMode::Speaking
+            || matches!(
+                event.as_deref(),
+                Some("TOOL_RESPONSE_SPEAK_ONSET" | "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+            ) {
+            P1aLiveState::Speaking
+        } else {
+            P1aLiveState::Listening
+        };
+        let health_state = match step.mode_after {
+            P1aCoreMode::Listening => P1aLiveState::Listening,
+            P1aCoreMode::Speaking => P1aLiveState::Speaking,
+        };
+        self.runtime_stats.record_chunk_outcome(
+            health_state,
+            event.as_deref(),
+            false,
+            step.kv_compacted,
+        );
+
+        let turn_id = self.stepper.hooks().current_turn_id();
+        let clause_index = self.stepper.front().clause_index();
+        let turn_audio_ms = self.stepper.hooks().turn_audio_ms();
+        let ttfa_mixed_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_mixed_start_ms);
+        let ttfa_first_audio_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_first_audio_ms);
+
+        Ok(Some(LiveP1aChunkOutput {
+            chunk_index: step.chunk_index,
+            turn_id,
+            state: live_state,
+            event,
+            flush_playback: false,
+            text_delta: step.spoken_text,
+            audio_pcm_24k: step.audio_pcm_24k,
+            p_spk: 0.0,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: step.rms_db,
+            snr_db: step.snr_db,
+            is_speech: false,
+            latency_ms: step.latency_ms,
+            gate_ms: 0.0,
+            ttfa_mixed_ms,
+            ttfa_first_audio_ms,
+            audio_temperature: self.stepper.audio_temperature(),
+            clause_index,
+            turn_audio_ms,
+            echo_corr: 0.0,
+            echo_resid_rms_db: step.echo_resid_rms_db,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            kv_compacted: step.kv_compacted,
+            tool_trigger: None,
         }))
     }
 
@@ -607,14 +809,59 @@ where
         self.chunk_index += 1;
         let step = self.stepper.step_chunk(c_idx, pcm_16k, false)?;
 
-        let event: Option<String> = step
+        let has_speak_onset = step
+            .events
+            .iter()
+            .any(|e| e.get("event").and_then(Value::as_str) == Some("SPEAK_ONSET"));
+        let has_barge_in = step.flush_playback
+            || step
+                .events
+                .iter()
+                .any(|e| e.get("event").and_then(Value::as_str) == Some("YIELD_BARGE_IN"));
+        if has_speak_onset || has_barge_in {
+            self.turn_epoch += 1;
+        }
+
+        let mut event: Option<String> = step
             .events
             .last()
             .and_then(|e| e.get("event"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        let live_state = if step.flush_playback || event.as_deref() == Some("YIELD_BARGE_IN") {
+        let mut tool_trigger: Option<ForegroundToolTrigger> = None;
+        let turn_id = self.stepper.hooks().current_turn_id();
+        if let Some(raw_xml) = step.tool_call_xml {
+            match parse_lfm3_tool_call(&raw_xml) {
+                Ok(call) => {
+                    self.next_tool_call_seq += 1;
+                    let call_id = format!("tc-{}-{}", self.turn_epoch, self.next_tool_call_seq);
+                    self.stepper
+                        .hooks_mut()
+                        .attach_pending_tool_call_id(&call_id);
+                    event = Some("TOOL_CALL_TRIGGERED".to_string());
+                    tool_trigger = Some(ForegroundToolTrigger {
+                        call_id,
+                        turn_epoch: self.turn_epoch,
+                        turn_id,
+                        user_text: String::new(),
+                        call,
+                    });
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[lfm3-duplex/live] WARN: failed to parse <tool_call> XML: {err} | raw={raw_xml:?}"
+                    );
+                    event = Some("TOOL_CALL_PARSE_ERROR".to_string());
+                }
+            }
+        }
+
+        let live_state = if tool_trigger.is_some()
+            || event.as_deref() == Some("TOOL_CALL_PARSE_ERROR")
+        {
+            P1aLiveState::Listening
+        } else if step.flush_playback || event.as_deref() == Some("YIELD_BARGE_IN") {
             P1aLiveState::BargeIn
         } else if event.as_deref() == Some("BACKCHANNEL")
             || (step.was_listening && step.mode_after == P1aCoreMode::Listening && !step.is_silent)
@@ -648,7 +895,6 @@ where
         let gate_ms = step.gate_latency_ms.map(round3).unwrap_or(0.0);
         let ttfa_mixed_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_mixed_start_ms);
         let ttfa_first_audio_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_first_audio_ms);
-        let turn_id = self.stepper.hooks().current_turn_id();
         let clause_index = self.stepper.front().clause_index();
         let turn_audio_ms = self.stepper.hooks().turn_audio_ms();
         let needs_post_turn_asr = self.stepper.hooks().has_pending_post_turn_asr();
@@ -679,6 +925,7 @@ where
             echo_suppressed: step.echo_suppressed,
             needs_post_turn_asr,
             kv_compacted: step.kv_compacted,
+            tool_trigger,
         })
     }
 }
@@ -1209,5 +1456,93 @@ mod tests {
 
         stats.reset();
         assert_eq!(stats, LiveSessionRuntimeStats::default());
+    }
+
+    #[test]
+    fn live_session_tool_call_trigger_returns_to_listening_and_enforces_turn_epoch_fence() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+
+        let signals = vec![
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.1,
+                p_barge: 0.0,
+            },
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.1,
+                p_barge: 0.0,
+            },
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.95,
+                p_barge: 0.0,
+            },
+        ];
+        let tool_xml = "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>";
+        let utt_tool = ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(tool_xml)]);
+        let utt_spoken =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("现在是中午12点。", 2, true)]);
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt_tool, utt_spoken]);
+        front.set_asr_transcripts(["现在几点了"]);
+
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+
+        let spk = voiced_16k_chunk(0.2, 240.0, 620.0, 0.0);
+        let sil = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+        let _ = session.step_chunk(&spk).unwrap();
+        let _ = session.step_chunk(&spk).unwrap();
+        let out = session.step_chunk(&sil).unwrap();
+        assert_eq!(out.state, P1aLiveState::Listening);
+        assert_eq!(out.event.as_deref(), Some("TOOL_CALL_TRIGGERED"));
+        assert!(out.audio_pcm_24k.is_none(), "tool trigger must skip TTS");
+        let trigger = out.tool_trigger.expect("expected ForegroundToolTrigger");
+        assert_eq!(trigger.call.name, "get_current_time");
+        assert_eq!(trigger.turn_epoch, session.turn_epoch());
+
+        // 1. Stale turn_epoch is rejected silently and writes G1 cancelled response.
+        let stale = session
+            .inject_tool_response_and_speak(
+                "tc-stale",
+                trigger.turn_epoch + 99,
+                "旧问题",
+                tool_xml,
+                "stale result",
+            )
+            .unwrap();
+        assert!(stale.is_none(), "stale turn_epoch must NOT speak");
+        assert!(session.text_history().has_tool_call("tc-stale"));
+        assert!(session.text_history().validate_g1_integrity());
+
+        // 2. Matching turn_epoch injects <tool_response>, rebuilds cache, and speaks immediately.
+        let spoken = session
+            .inject_tool_response_and_speak(
+                &trigger.call_id,
+                trigger.turn_epoch,
+                "现在几点了",
+                tool_xml,
+                "2026-12-28 星期一 12:00:00 UTC+08:00",
+            )
+            .unwrap()
+            .expect("matching turn_epoch must speak");
+        assert_eq!(spoken.text_delta, "现在是中午12点。");
+        assert!(spoken.audio_pcm_24k.is_some());
+        assert_eq!(
+            session.stepper().front().tool_response_speaking_turns.len(),
+            1
+        );
+        assert!(session.text_history().validate_g1_integrity());
     }
 }
