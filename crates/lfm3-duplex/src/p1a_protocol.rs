@@ -417,6 +417,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         };
         let tr = LiveUserTranscript {
             turn_id: 2,

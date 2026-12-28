@@ -31,8 +31,8 @@ pub use background_tasks::{
     DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS, DELEGATE_BACKGROUND_TOOL_NAME, DelegateBackgroundTool,
     MAX_BACKEND_HISTORY_TURNS, MAX_CONCURRENT_BACKGROUND_TASKS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
     PendingAnnouncement, PendingAnnouncementQueue, SessionSummaryCoordinator,
-    build_backend_chat_messages, build_session_summary_messages, call_capability_provider,
-    call_session_summary_provider,
+    build_backend_chat_messages, build_conversation_chat_messages, build_session_summary_messages,
+    call_capability_provider, call_session_summary_provider,
 };
 pub use clause_audio::{ClauseAudioConfig, SpeakMode};
 pub use error::{DuplexError, Result};
@@ -49,8 +49,8 @@ pub use live_mic::{
     truncate_session_summary,
 };
 pub use live_session::{
-    IDLE_ASR_MIN_SILENT_CHUNKS, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
-    LiveUserTranscript, P1aLiveState,
+    ConversationContextSnapshot, IDLE_ASR_MIN_SILENT_CHUNKS, LiveP1aChunkOutput, LiveP1aSession,
+    LiveSessionRuntimeStats, LiveUserTranscript, P1aLiveState,
 };
 pub use mcp_client::{
     DEFAULT_MCP_RPC_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpClientManager, McpConfig,
@@ -75,8 +75,8 @@ pub use p1a_server::{
     serve_p1a_async_with_tools, serve_p1a_listener,
 };
 pub use p1a_stepper::{
-    AsrTranscriptionOutput, CompactedHistoryPayload, KvCompactionStats, KvRebuildMode, P1aCoreMode,
-    P1aCoreStepper, P1aFrontModel, P1aGateScorer,
+    AsrTranscriptionOutput, CompactedHistoryPayload, ExternalSpeakCancellation, KvCompactionStats,
+    KvRebuildMode, P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer,
 };
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
@@ -100,11 +100,11 @@ pub use tool_router::{
 pub use tool_runtime::{
     AsyncToolExecutor, CANCELLED_BARGE_IN_TOOL_RESPONSE, CANCELLED_REJECTED_TOOL_RESPONSE,
     CANCELLED_TIMEOUT_TOOL_RESPONSE, ConfirmResolution, FOREGROUND_TOOL_FILLER_GRACE_MS,
-    FillerAudioCache, ForegroundToolTrigger, GateDecision, GetCurrentTimeTool,
+    FillerAudioCache, FillerKind, ForegroundToolTrigger, GateDecision, GetCurrentTimeTool,
     LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, LFM3_TOOL_XML_SPECIAL_TOKEN_RANGE,
     MAX_FRONT_MODEL_TOOLS, MAX_TOOL_RESPONSE_CHARS, ParsedToolCall, PendingToolConfirmation,
-    SideEffectGate, SyncToolExecutor, TOOL_FILLER_PHRASES, ToolExecutor, ToolFuture, ToolRegistry,
-    ToolSpec, build_effective_text_only_suppress_ids, builtin_tool_matches_user_intent,
-    format_local_time_concise, format_local_time_with_offset, normalize_for_spoken_tts,
-    parse_lfm3_tool_call, trim_tool_response,
+    SideEffectGate, SyncToolExecutor, THINKING_FILLER_PHRASES, TOOL_FILLER_PHRASES, ToolExecutor,
+    ToolFuture, ToolRegistry, ToolSpec, build_effective_text_only_suppress_ids,
+    builtin_tool_matches_user_intent, format_local_time_concise, format_local_time_with_offset,
+    normalize_for_spoken_tts, parse_lfm3_tool_call, trim_tool_response,
 };

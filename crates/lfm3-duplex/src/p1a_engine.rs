@@ -61,8 +61,8 @@ use crate::{
     runtime::{FrontModelGuard, FrontModelPolicy, validate_front_model_with_policy},
     tool_runtime::{
         LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, ParsedToolCall,
-        TOOL_FILLER_PHRASES, ToolSpec, build_effective_text_only_suppress_ids,
-        normalize_for_spoken_tts, parse_lfm3_tool_call,
+        THINKING_FILLER_PHRASES, TOOL_FILLER_PHRASES, ToolSpec,
+        build_effective_text_only_suppress_ids, normalize_for_spoken_tts, parse_lfm3_tool_call,
     },
 };
 
@@ -1485,6 +1485,23 @@ impl P1aDuplexEngine {
         Ok(clips)
     }
 
+    /// Synthesizes the 4 short `female-chengshu` natural thinking filler phrases into memory
+    /// (`Vec<Vec<i16>>`) during `serve-p1a` startup warmup for unified pre-routing and foreground
+    /// `Model escalation` waits (`0 ms` live GPU usage, round-robin rotation without consecutive repeats).
+    pub fn prewarm_thinking_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
+        let mut clips = Vec::with_capacity(THINKING_FILLER_PHRASES.len());
+        for (idx, phrase) in THINKING_FILLER_PHRASES.iter().enumerate() {
+            let clip = self.synthesize_audio_only_pcm_i16(
+                phrase,
+                seed.wrapping_add((idx as u64 + 17).wrapping_mul(104_729)),
+            )?;
+            if !clip.is_empty() {
+                clips.push(clip);
+            }
+        }
+        Ok(clips)
+    }
+
     /// Validates and applies a unified [`P1aRunSpec`] (sampling, repetition penalties,
     /// speak mode, and clause segmentation limits) onto this loaded engine.
     pub fn apply_run_spec(&mut self, spec: &P1aRunSpec) -> Result<()> {
@@ -2632,6 +2649,213 @@ impl P1aDuplexEngine {
         ))
     }
 
+    /// Advances an external streaming clause speaking turn (e.g. foreground `Model escalation`)
+    /// by one 160 ms real-time output chunk (3,840 samples @ 24 kHz).
+    ///
+    /// Strictly bypasses 2B text generation and main `TextCache` — pops pending external Chinese
+    /// clauses lazily and synthesizes each via isolated pure `audio` `open_clause_tts` (same
+    /// `female-chengshu` voice, 24 kHz PCM, `-42 dBFS` edge-silence trim, 15 ms cosine fades).
+    ///
+    /// - Emits a clause's raw display text ONLY once that clause actually begins speech synthesis
+    ///   (queued unstarted clauses are never emitted or recorded in `spoken_prefix`).
+    /// - When the queue runs dry while `!cst.queue.text_turn_done` (upstream SSE underrun wait),
+    ///   pads the 160 ms chunk with silence (`0.0_f32`) and keeps `turn_done = false` so the
+    ///   session stays in `SPEAKING` with `BargeInGateV2` continuously active.
+    pub(crate) fn advance_external_clause_audio_chunk(
+        &self,
+        cst: &mut ClauseSpeakState,
+        clause_cfg: ClauseAudioConfig,
+        rng: &mut SplitMix64,
+        audio_temperature: f32,
+        measure_ttfa_t0: Option<Instant>,
+    ) -> Result<ClauseStepOutput> {
+        let hidden_size = self.model.text.hidden_size();
+        let audio_rep_win = self.gates.config.audio_repetition_window;
+        let audio_sampling = AudioSampling {
+            temperature: Some(audio_temperature),
+            top_k: None,
+            repetition_penalty: self.gates.config.audio_repetition_penalty,
+        };
+
+        let mut emitted_texts: Vec<String> = Vec::new();
+        let mut frames_this_chunk = 0usize;
+        let mut ttfa_clause0_text_ms: Option<f64> = None;
+        let mut ttfa_first_audio_ms: Option<f64> = None;
+
+        while cst.queue.queued_samples() < AUDIO_OUT_SAMPLES_PER_CHUNK
+            && !cst.queue.is_turn_drained()
+        {
+            if cst.active_tts.is_none() {
+                let Some(clause) = cst.queue.pop_clause_text() else {
+                    // Either stream_eof is already true (draining) or waiting on upstream SSE.
+                    break;
+                };
+                if should_skip_clause_tts(&clause) {
+                    if cst.clauses_started > 0 {
+                        emitted_texts.push(clause);
+                    }
+                    continue;
+                }
+                if let Some(t0) = measure_ttfa_t0
+                    && ttfa_clause0_text_ms.is_none()
+                {
+                    self.sync_device()?;
+                    ttfa_clause0_text_ms =
+                        Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+                }
+                cst.clauses_started += 1;
+                emitted_texts.push(clause.clone());
+                let tts_text = normalize_for_spoken_tts(&clause);
+                let tts = self.open_clause_tts(&tts_text)?;
+                cst.active_tts = Some(tts);
+                cst.queue.active_clause_open = true;
+            }
+
+            if let Some(tts) = cst.active_tts.as_mut() {
+                let mut step_frames: Vec<Vec<u32>> = Vec::with_capacity(AUDIO_OUT_FRAMES_PER_CHUNK);
+                let mut clause_finished = false;
+
+                for _ in 0..AUDIO_OUT_FRAMES_PER_CHUNK {
+                    if tts.frames_emitted >= clause_cfg.max_frames_per_clause {
+                        clause_finished = true;
+                        break;
+                    }
+                    let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
+                    rng.shuffle(&mut order);
+                    let hist_slice: Vec<Vec<u32>> = tts.audio_history.iter().cloned().collect();
+                    let codes = self.model.depth.sample_frame_with_history(
+                        tts.h_last.clone().reshape([1, hidden_size]),
+                        &order,
+                        &self.tids.maskgit_schedule,
+                        &hist_slice,
+                        audio_sampling,
+                        || rng.next_f64(),
+                    )?;
+                    if codes.contains(&self.tids.audio_eos_code) {
+                        clause_finished = true;
+                        break;
+                    }
+                    if let Some(t0) = measure_ttfa_t0
+                        && ttfa_first_audio_ms.is_none()
+                    {
+                        self.sync_device()?;
+                        ttfa_first_audio_ms =
+                            Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+                    }
+                    let clamped: Vec<u32> = codes
+                        .iter()
+                        .map(|&c| c.min(self.tids.audio_eos_code - 1))
+                        .collect();
+                    tts.audio_history.push_back(clamped.clone());
+                    while tts.audio_history.len() > audio_rep_win {
+                        tts.audio_history.pop_front();
+                    }
+                    tts.h_last = self.step_lm_last(
+                        self.model.speech_frame_embedding(&clamped)?,
+                        &mut tts.cache,
+                    )?;
+                    step_frames.push(clamped);
+                    tts.frames_emitted += 1;
+                    frames_this_chunk += 1;
+                    cst.turn_audio_frames += 1;
+                }
+
+                let mut pcm_piece = if !step_frames.is_empty() {
+                    self.model
+                        .codec
+                        .decode_stream(&step_frames, &mut tts.codec_stream, false)?
+                } else {
+                    Vec::new()
+                };
+
+                if clause_finished {
+                    pcm_piece.extend(self.model.codec.decode_stream(
+                        &[],
+                        &mut tts.codec_stream,
+                        true,
+                    )?);
+                    if !pcm_piece.is_empty() {
+                        if !tts.started_pcm {
+                            pcm_piece = trim_leading_silence(
+                                &pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                clause_cfg.silence_thresh_db,
+                                clause_cfg.edge_pad_ms,
+                            );
+                            apply_cosine_fade_in(
+                                &mut pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                clause_cfg.fade_ms,
+                            );
+                            tts.started_pcm = true;
+                        }
+                        pcm_piece = trim_trailing_silence(
+                            &pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            clause_cfg.silence_thresh_db,
+                            clause_cfg.edge_pad_ms,
+                        );
+                        apply_cosine_fade_out(
+                            &mut pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            clause_cfg.fade_ms,
+                        );
+                        cst.queue.push_pcm(&pcm_piece);
+                    }
+                    let finished_text = tts.clause_text.clone();
+                    cst.active_tts = None;
+                    cst.queue.active_clause_open = false;
+                    if !cst.queue.text_turn_done || cst.queue.has_pending_clauses() {
+                        let pause = inter_clause_pause_samples(
+                            &finished_text,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            clause_cfg,
+                        );
+                        cst.queue.push_silence(pause);
+                    }
+                } else if !pcm_piece.is_empty() {
+                    if !tts.started_pcm {
+                        pcm_piece = trim_leading_silence(
+                            &pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            clause_cfg.silence_thresh_db,
+                            clause_cfg.edge_pad_ms,
+                        );
+                        apply_cosine_fade_in(
+                            &mut pcm_piece,
+                            AUDIO_OUT_SAMPLE_RATE,
+                            clause_cfg.fade_ms,
+                        );
+                        tts.started_pcm = true;
+                    }
+                    cst.queue.push_pcm(&pcm_piece);
+                }
+            }
+        }
+
+        let mut pcm_out = cst.queue.pop_chunk(AUDIO_OUT_SAMPLES_PER_CHUNK);
+        let turn_done = cst.queue.is_turn_drained();
+        // Underrun wait safety: while upstream SSE has not reached EOF, emit a full 160 ms
+        // silence-padded chunk so playback stays synchronized and BargeInGateV2 stays active.
+        if !turn_done && pcm_out.len() < AUDIO_OUT_SAMPLES_PER_CHUNK {
+            pcm_out.resize(AUDIO_OUT_SAMPLES_PER_CHUNK, 0.0_f32);
+        }
+        let ttfa = measure_ttfa_t0.map(|_| P1aTurnTtfa {
+            chunk: 0,
+            auto_mixed_start: true,
+            ttfa_mixed_start_ms: ttfa_clause0_text_ms,
+            ttfa_first_audio_ms,
+        });
+        Ok((
+            emitted_texts.join(""),
+            pcm_out,
+            frames_this_chunk,
+            turn_done,
+            ttfa,
+            None,
+        ))
+    }
+
     /// Runs true 160 ms step-by-step `P1aContinuous` closed-loop inference on one episode
     /// through the unified `P1aCoreStepper` + `OmniP1aFrontModel` seam (`OfflineP1aHooks`
     /// default — all live-mic hooks disabled).
@@ -2933,6 +3157,7 @@ pub struct OmniP1aFrontModel<E: Borrow<P1aDuplexEngine> = Arc<P1aDuplexEngine>> 
     h_asst_last: Option<Tensor<3>>,
     dec_state: SpeakingDecodeState,
     clause_state: ClauseSpeakState,
+    external_speaking: bool,
     last_compacted_ended_with_qa: bool,
     rng: SplitMix64,
 }
@@ -2983,6 +3208,7 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
                 audio_history: VecDeque::new(),
             },
             clause_state: ClauseSpeakState::default(),
+            external_speaking: false,
             last_compacted_ended_with_qa: false,
             rng: SplitMix64::new(seed),
         }
@@ -3209,6 +3435,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             audio_history: VecDeque::new(),
         };
         self.clause_state.reset();
+        self.external_speaking = false;
         self.last_compacted_ended_with_qa = false;
         self.last_kv_compaction = None;
         Ok(())
@@ -3303,6 +3530,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             audio_history: VecDeque::new(),
         };
         self.clause_state.reset();
+        self.external_speaking = false;
         self.clause_state.post_qa_tool_boost =
             eng.tools_enabled && eng.legacy_post_qa_tool_boost && self.last_compacted_ended_with_qa;
         let h_open = eng.step_lm_last(eng.speak_open_emb.clone(), &mut self.cache)?;
@@ -3423,6 +3651,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     fn clear_speaking_state(&mut self) {
         let eng = self.engine.borrow();
         self.h_asst_last = None;
+        self.external_speaking = false;
         self.codec_stream = eng.model.codec.new_stream();
         self.turn_text_ids.clear();
         self.turn_text_emitted_bytes = 0;
@@ -3769,6 +3998,82 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
 
     fn clause_index(&self) -> usize {
         self.clause_state.clauses_started
+    }
+
+    fn open_external_clause_speaking_turn(&mut self, _clause_cfg: ClauseAudioConfig) -> Result<()> {
+        let eng = self.engine.borrow();
+        self.codec_stream = eng.model.codec.new_stream();
+        self.turn_text_ids.clear();
+        self.turn_text_emitted_bytes = 0;
+        self.h_asst_last = None;
+        self.clause_state.reset();
+        self.external_speaking = true;
+        Ok(())
+    }
+
+    fn push_external_clause_text(&mut self, clause_text: &str) -> Result<bool> {
+        if !self.external_speaking || self.clause_state.queue.text_turn_done {
+            return Ok(false);
+        }
+        let trimmed = clause_text.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        self.clause_state
+            .queue
+            .push_clause_text(trimmed.to_string());
+        Ok(true)
+    }
+
+    fn finish_external_clause_stream(&mut self) -> Result<bool> {
+        if !self.external_speaking {
+            return Ok(false);
+        }
+        self.clause_state.queue.text_turn_done = true;
+        Ok(true)
+    }
+
+    fn step_external_clause_chunk(
+        &mut self,
+        clause_cfg: ClauseAudioConfig,
+        audio_temperature: f32,
+        measure_ttfa_t0: Option<Instant>,
+    ) -> Result<SpeakStepResult> {
+        if !self.external_speaking {
+            return Err(DuplexError::Protocol(
+                "step_external_clause_chunk called without active external speaking turn".into(),
+            ));
+        }
+        let eng = self.engine.borrow();
+        let (txt, pcm_out, fr_cnt, td, ttfa_opt, _) = eng.advance_external_clause_audio_chunk(
+            &mut self.clause_state,
+            clause_cfg,
+            &mut self.rng,
+            audio_temperature,
+            measure_ttfa_t0,
+        )?;
+        if td {
+            self.external_speaking = false;
+        }
+        Ok(SpeakStepResult {
+            text: txt,
+            pcm_24k: (!pcm_out.is_empty()).then_some(pcm_out),
+            audio_frames: Vec::new(),
+            audio_frame_count: fr_cnt,
+            turn_audio_frames: self.clause_state.turn_audio_frames,
+            turn_done: td,
+            hit_max_frames: false,
+            close_with_reopen: false,
+            ttfa: ttfa_opt,
+            tool_call_xml: None,
+        })
+    }
+
+    fn abort_external_clause_speaking_turn(&mut self) -> Result<usize> {
+        let dropped = self.clause_state.flush_barge_in();
+        self.clear_speaking_state();
+        self.turn_audio_embeds.clear();
+        Ok(dropped)
     }
 
     fn backchannel_clip_count(&self) -> usize {

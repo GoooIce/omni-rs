@@ -52,6 +52,25 @@ pub const DEFAULT_CONFIRMATION_TIMEOUT_SECS: u64 = 30;
 /// Two short Chinese transition phrases synthesized into memory during `serve-p1a` startup
 /// warmup using the already-loaded `v19_merged_model` in pure `audio` mode (0 repo binaries).
 pub const TOOL_FILLER_PHRASES: [&str; 2] = ["好的，我帮你查一下。", "稍等，我看一下。"];
+/// Short natural Chinese thinking fillers pre-warmed in pure `audio` mode for unified
+/// pre-routing / foreground `Model escalation` waits (`0 ms` live GPU usage, round-robin
+/// rotation with zero consecutive repeats).
+pub const THINKING_FILLER_PHRASES: [&str; 4] = [
+    "我想一下。",
+    "嗯，稍等一下。",
+    "让我想想。",
+    "稍等，我想一下。",
+];
+
+/// Category of pre-cached memory-resident filler clip selected from [`FillerAudioCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FillerKind {
+    /// Slow foreground tool lookup transition phrases (`TOOL_FILLER_PHRASES`).
+    #[default]
+    Tool,
+    /// Pre-routing / foreground `Model escalation` thinking phrases (`THINKING_FILLER_PHRASES`).
+    Thinking,
+}
 
 /// Deterministic G1 cancelled `<tool_response>` written when the user hard-barges in.
 pub const CANCELLED_BARGE_IN_TOOL_RESPONSE: &str =
@@ -1415,40 +1434,98 @@ impl SideEffectGate {
 
 /// Memory-resident 24 kHz mono `i16` PCM filler clip cache populated once during `serve-p1a`
 /// startup warmup (`Vec<Vec<i16>>`, 0 repository binary files, 0 ms live GPU usage).
+///
+/// Maintains separate round-robin pools for slow foreground tool transitions (`FillerKind::Tool`)
+/// and foreground `Model escalation` / routing thinking pauses (`FillerKind::Thinking`) so clips
+/// rotate cleanly without consecutive repeats whenever a pool has `>= 2` entries.
 #[derive(Clone, Debug, Default)]
 pub struct FillerAudioCache {
-    clips: Vec<Vec<i16>>,
-    cursor: Arc<AtomicUsize>,
+    tool_clips: Vec<Vec<i16>>,
+    tool_cursor: Arc<AtomicUsize>,
+    thinking_clips: Vec<Vec<i16>>,
+    thinking_cursor: Arc<AtomicUsize>,
 }
 
 impl FillerAudioCache {
     pub fn from_i16_clips(clips: Vec<Vec<i16>>) -> Self {
-        let non_empty: Vec<Vec<i16>> = clips.into_iter().filter(|c| !c.is_empty()).collect();
+        Self::from_tool_and_thinking_clips(clips, Vec::new())
+    }
+
+    pub fn from_thinking_i16_clips(clips: Vec<Vec<i16>>) -> Self {
+        Self::from_tool_and_thinking_clips(Vec::new(), clips)
+    }
+
+    pub fn from_tool_and_thinking_clips(
+        tool_clips: Vec<Vec<i16>>,
+        thinking_clips: Vec<Vec<i16>>,
+    ) -> Self {
+        let non_empty_tool: Vec<Vec<i16>> =
+            tool_clips.into_iter().filter(|c| !c.is_empty()).collect();
+        let non_empty_thinking: Vec<Vec<i16>> = thinking_clips
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .collect();
         Self {
-            clips: non_empty,
-            cursor: Arc::new(AtomicUsize::new(0)),
+            tool_clips: non_empty_tool,
+            tool_cursor: Arc::new(AtomicUsize::new(0)),
+            thinking_clips: non_empty_thinking,
+            thinking_cursor: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clips.is_empty()
+        self.tool_clips.is_empty() && self.thinking_clips.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.clips.len()
+        self.tool_clips.len()
     }
 
-    /// Selects the next pre-cached filler clip in round-robin order and slices it into
+    pub fn tool_len(&self) -> usize {
+        self.tool_clips.len()
+    }
+
+    pub fn thinking_len(&self) -> usize {
+        self.thinking_clips.len()
+    }
+
+    /// Selects the next pre-cached tool filler clip in round-robin order and slices it into
     /// 160 ms (3,840-sample @ 24 kHz) `i16` PCM chunks for smooth browser playback.
     pub fn next_clip_i16_chunks(&self) -> Vec<Vec<i16>> {
-        if self.clips.is_empty() {
+        self.next_clip_i16_chunks_for(FillerKind::Tool)
+    }
+
+    /// Selects the next pre-cached filler clip for `kind` in strict round-robin order (never
+    /// repeating consecutively when the selected pool has `>= 2` clips) and slices it into 160 ms
+    /// (3,840-sample @ 24 kHz) `i16` PCM chunks. Falls back to the other pool if `kind` is empty.
+    pub fn next_clip_i16_chunks_for(&self, kind: FillerKind) -> Vec<Vec<i16>> {
+        let (clips, cursor) = match kind {
+            FillerKind::Tool if !self.tool_clips.is_empty() => {
+                (&self.tool_clips, &self.tool_cursor)
+            }
+            FillerKind::Thinking if !self.thinking_clips.is_empty() => {
+                (&self.thinking_clips, &self.thinking_cursor)
+            }
+            FillerKind::Tool => (&self.thinking_clips, &self.thinking_cursor),
+            FillerKind::Thinking => (&self.tool_clips, &self.tool_cursor),
+        };
+        if clips.is_empty() {
             return Vec::new();
         }
-        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.clips.len();
-        self.clips[idx]
+        let idx = cursor.fetch_add(1, Ordering::Relaxed) % clips.len();
+        clips[idx]
             .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
             .filter(|c| !c.is_empty())
             .map(|c| c.to_vec())
+            .collect()
+    }
+
+    /// Selects the next pre-cached filler clip for `kind` as normalized `[-1.0, 1.0]` `f32`
+    /// 160 ms chunks ready for `LiveEchoGuard` reference tracking and `P1aCoreStepper` playback.
+    pub fn next_clip_f32_chunks_for(&self, kind: FillerKind) -> Vec<Vec<f32>> {
+        self.next_clip_i16_chunks_for(kind)
+            .into_iter()
+            .map(|chunk| chunk.into_iter().map(|s| (s as f32) / 32_768.0).collect())
             .collect()
     }
 }
@@ -1853,5 +1930,60 @@ mod tests {
         assert!(!on.contains(&125_020));
         assert!(!on.contains(&125_021));
         assert!(!on.contains(&125_023));
+    }
+
+    #[test]
+    fn filler_audio_cache_rotates_thinking_and_tool_fillers_without_consecutive_repeats() {
+        assert!(
+            THINKING_FILLER_PHRASES.len() >= 3 && THINKING_FILLER_PHRASES.len() <= 4,
+            "expected 3..=4 natural thinking filler phrases, got {}",
+            THINKING_FILLER_PHRASES.len()
+        );
+        let tool_clips = vec![vec![100i16; 320], vec![200i16; 320]];
+        let thinking_clips = vec![
+            vec![1_000i16; 320],
+            vec![2_000i16; 320],
+            vec![3_000i16; 320],
+            vec![4_000i16; 320],
+        ];
+        let cache = FillerAudioCache::from_tool_and_thinking_clips(tool_clips, thinking_clips);
+        assert_eq!(cache.tool_len(), 2);
+        assert_eq!(cache.thinking_len(), 4);
+        assert!(!cache.is_empty());
+
+        // 8 consecutive thinking picks cycle [1000, 2000, 3000, 4000, 1000, ...] with zero adjacent repeats.
+        let mut prev_thinking: Option<i16> = None;
+        let mut seen_thinking = Vec::new();
+        for _ in 0..8 {
+            let chunks = cache.next_clip_i16_chunks_for(FillerKind::Thinking);
+            assert_eq!(chunks.len(), 1);
+            let marker = chunks[0][0];
+            if let Some(prev) = prev_thinking {
+                assert_ne!(
+                    marker, prev,
+                    "thinking filler must never repeat consecutively"
+                );
+            }
+            prev_thinking = Some(marker);
+            seen_thinking.push(marker);
+        }
+        assert_eq!(
+            seen_thinking,
+            vec![1_000, 2_000, 3_000, 4_000, 1_000, 2_000, 3_000, 4_000]
+        );
+
+        // Tool pool stays completely independent of thinking cursor.
+        let t0 = cache.next_clip_i16_chunks()[0][0];
+        let t1 = cache.next_clip_i16_chunks_for(FillerKind::Tool)[0][0];
+        assert_eq!((t0, t1), (100, 200));
+
+        // f32 helper normalizes cleanly into [-1, 1].
+        let f32_chunks = cache.next_clip_f32_chunks_for(FillerKind::Thinking);
+        assert_eq!(f32_chunks.len(), 1);
+        assert!((f32_chunks[0][0] - (1_000.0 / 32_768.0)).abs() < 1e-6);
+
+        // Fallback when only thinking pool is populated.
+        let thinking_only = FillerAudioCache::from_thinking_i16_clips(vec![vec![5_000i16; 160]]);
+        assert_eq!(thinking_only.next_clip_i16_chunks()[0][0], 5_000);
     }
 }

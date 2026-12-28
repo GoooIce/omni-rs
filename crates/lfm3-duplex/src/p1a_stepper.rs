@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::{
     background_tasks::{PROACTIVE_ANNOUNCEMENT_IDLE_MS, PendingAnnouncement},
     clause_audio::{ClauseAudioConfig, ClausePlaybackQueue, SpeakMode},
-    error::Result,
+    error::{DuplexError, Result},
     eval_io::{ChunkDecisionKind, round3},
     live_mic::LiveHistoryEntry,
     p1a_gate::{
@@ -353,6 +353,52 @@ pub trait P1aFrontModel {
         Ok(None)
     }
 
+    /// Opens an external streaming `ClauseAudio` pure `audio` TTS turn (e.g. foreground
+    /// `Model escalation`) without touching main KV-cache or running 2B text generation.
+    fn open_external_clause_speaking_turn(&mut self, _clause_cfg: ClauseAudioConfig) -> Result<()> {
+        Ok(())
+    }
+
+    /// Appends one external Chinese clause to the active external `ClauseAudio` TTS queue.
+    /// Returns `Ok(false)` when no external speaking turn is open or stream EOF was already set.
+    fn push_external_clause_text(&mut self, _clause_text: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Marks upstream external SSE stream EOF so the turn completes with `UTTERANCE_EOS` once
+    /// all queued clauses finish playing.
+    fn finish_external_clause_stream(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Advances the active external streaming `ClauseAudio` TTS turn by one 160 ms chunk.
+    /// Emits 160 ms silence frames during upstream underrun while keeping `turn_done = false`.
+    fn step_external_clause_chunk(
+        &mut self,
+        _clause_cfg: ClauseAudioConfig,
+        _audio_temperature: f32,
+        _measure_ttfa_t0: Option<Instant>,
+    ) -> Result<SpeakStepResult> {
+        Ok(SpeakStepResult {
+            text: String::new(),
+            pcm_24k: None,
+            audio_frames: Vec::new(),
+            audio_frame_count: 0,
+            turn_audio_frames: 0,
+            turn_done: true,
+            hit_max_frames: false,
+            close_with_reopen: false,
+            ttfa: None,
+            tool_call_xml: None,
+        })
+    }
+
+    /// Immediately aborts an active external streaming `ClauseAudio` turn, discarding any
+    /// unplayed PCM and queued clauses (zero main KV mutation) and returning flushed sample count.
+    fn abort_external_clause_speaking_turn(&mut self) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Number of clauses started in the active/most-recent speaking turn (`ClauseAudio` telemetry).
     fn clause_index(&self) -> usize {
         0
@@ -595,6 +641,39 @@ pub trait P1aStepHooks {
     /// Invoked right before opening a proactive speaking turn for a dequeued `PendingAnnouncement`.
     fn on_background_announcement_speak_onset(&mut self, _announcement: &PendingAnnouncement) {}
 
+    /// Invoked when an external streaming `ClauseAudio` turn (e.g. `model_escalation`) begins.
+    fn on_external_speak_onset(&mut self, _turn_epoch: u64, _user_text: &str, _source: &str) {}
+
+    /// Invoked when `YIELD_BARGE_IN` interrupts an active external streaming speak turn.
+    /// Commits `(user_text, spoken_prefix)` iff `spoken_prefix` is non-empty, seeds the barge-in
+    /// replay buffer, and returns `(kv_action, spoken_prefix)`.
+    fn on_external_speak_barge_in(
+        &mut self,
+        _turn_epoch: u64,
+        _source: &str,
+        replay_chunks: usize,
+    ) -> (TurnEndKvAction, String) {
+        (self.on_barge_in_yield(replay_chunks), String::new())
+    }
+
+    /// Invoked when an active external streaming speak turn is explicitly cancelled by the server
+    /// (e.g. upstream SSE error/timeout). Commits any non-empty `spoken_prefix` and returns it.
+    fn on_external_speak_cancelled(&mut self, _turn_epoch: u64) -> String {
+        String::new()
+    }
+
+    /// Invoked when a pre-cached filler clip enters echo-guarded / barge-in-controlled playback.
+    fn on_filler_speak_onset(&mut self) {}
+
+    /// Invoked when a pre-cached filler clip finishes naturally without barge-in.
+    fn on_filler_speak_finished(&mut self) {}
+
+    /// Invoked when `YIELD_BARGE_IN` interrupts a playing filler clip (replays user barge-in audio
+    /// and restores committed checkpoint WITHOUT mutating `LiveTextHistory`).
+    fn on_filler_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
+        self.on_barge_in_yield(replay_chunks)
+    }
+
     /// Compacted `(user, assistant)` text turns supplied when `TurnEndKvAction::CompactNow` runs.
     fn compacted_history_turns(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -638,6 +717,30 @@ pub struct OfflineP1aHooks;
 
 impl P1aStepHooks for OfflineP1aHooks {}
 
+/// Explicit cancellation signal emitted when `YIELD_BARGE_IN` interrupts an active external
+/// streaming speak turn (e.g. foreground `Model escalation`) so the server can immediately abort
+/// the upstream SSE HTTP stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSpeakCancellation {
+    pub turn_epoch: u64,
+    pub source: String,
+    pub spoken_prefix: String,
+}
+
+#[derive(Clone, Debug)]
+enum ActiveSpeakKind {
+    Model,
+    ExternalStream {
+        turn_epoch: u64,
+        source: String,
+    },
+    Filler {
+        #[allow(dead_code)]
+        turn_epoch: u64,
+        pending_chunks: VecDeque<Vec<f32>>,
+    },
+}
+
 /// Structured output emitted for every 160 ms chunk stepped through `P1aCoreStepper`.
 #[derive(Clone, Debug)]
 pub struct P1aStepOutput {
@@ -667,6 +770,7 @@ pub struct P1aStepOutput {
     pub gate_latency_ms: Option<f64>,
     pub latency_ms: f64,
     pub tool_call_xml: Option<String>,
+    pub cancelled_external_speak: Option<ExternalSpeakCancellation>,
 }
 
 /// Unified 160 ms `P1aContinuous` core state machine parameterized over a `P1aFrontModel`
@@ -689,6 +793,7 @@ where
     listen_sm: P1aListenStateMachine,
     barge_sm: P1aBargeStateMachine,
     mode: P1aCoreMode,
+    speak_kind: ActiveSpeakKind,
     pending_user_audio: VecDeque<M::AudioEmbed>,
     pending_user_ac: VecDeque<[f32; ACOUSTIC_FEAT_DIM_V2]>,
     idle_pre_roll: VecDeque<(M::AudioEmbed, [f32; ACOUSTIC_FEAT_DIM_V2])>,
@@ -759,6 +864,7 @@ where
             listen_sm: P1aListenStateMachine::default(),
             barge_sm: P1aBargeStateMachine::default(),
             mode: P1aCoreMode::Listening,
+            speak_kind: ActiveSpeakKind::Model,
             pending_user_audio: VecDeque::with_capacity(BARGE_RING_CAPACITY + 1),
             pending_user_ac: VecDeque::with_capacity(BARGE_RING_CAPACITY + 1),
             idle_pre_roll: VecDeque::with_capacity(3),
@@ -786,6 +892,7 @@ where
         self.listen_sm = P1aListenStateMachine::default();
         self.barge_sm = P1aBargeStateMachine::default();
         self.mode = P1aCoreMode::Listening;
+        self.speak_kind = ActiveSpeakKind::Model;
         self.pending_user_audio.clear();
         self.pending_user_ac.clear();
         self.idle_pre_roll.clear();
@@ -846,6 +953,309 @@ where
         self.continuous_idle_ms
     }
 
+    pub fn is_external_speaking(&self) -> bool {
+        self.mode == P1aCoreMode::Speaking
+            && matches!(self.speak_kind, ActiveSpeakKind::ExternalStream { .. })
+    }
+
+    pub fn is_filler_speaking(&self) -> bool {
+        self.mode == P1aCoreMode::Speaking
+            && matches!(self.speak_kind, ActiveSpeakKind::Filler { .. })
+    }
+
+    pub fn active_external_speak_epoch(&self) -> Option<u64> {
+        if self.mode == P1aCoreMode::Speaking
+            && let ActiveSpeakKind::ExternalStream { turn_epoch, .. } = self.speak_kind
+        {
+            Some(turn_epoch)
+        } else {
+            None
+        }
+    }
+
+    /// Starts an external streaming `ClauseAudio` speaking turn (e.g. foreground `Model escalation`)
+    /// fenced by `turn_epoch`, seamlessly preempting any active filler playback.
+    ///
+    /// Returns `Ok(None)` if a non-filler speaking turn is already active.
+    pub fn begin_external_speak_step(
+        &mut self,
+        chunk_index: u64,
+        turn_epoch: u64,
+        user_text: &str,
+        source: &str,
+        initial_clause: Option<&str>,
+    ) -> Result<Option<P1aStepOutput>> {
+        if self.mode == P1aCoreMode::Speaking
+            && !matches!(self.speak_kind, ActiveSpeakKind::Filler { .. })
+        {
+            return Ok(None);
+        }
+        self.front.sync_device()?;
+        let t_chunk0 = Instant::now();
+
+        self.continuous_idle_ms = 0;
+        self.bc_pending_chunks_left = 0;
+        self.bc_pending_frames.clear();
+        self.bc_pending_pcm.clear();
+        self.idle_pre_roll.clear();
+        self.mode = P1aCoreMode::Speaking;
+        self.speak_kind = ActiveSpeakKind::ExternalStream {
+            turn_epoch,
+            source: source.to_string(),
+        };
+        self.speaking_elapsed_chunks = 0;
+        self.barge_sm.reset();
+        self.barge_state.fill(0.0);
+        self.pending_user_audio.clear();
+        self.pending_user_ac.clear();
+
+        self.hooks
+            .on_external_speak_onset(turn_epoch, user_text, source);
+        let t_onset0 = Instant::now();
+        self.front
+            .open_external_clause_speaking_turn(self.clause_audio_cfg)?;
+        if let Some(clause) = initial_clause.map(str::trim).filter(|c| !c.is_empty()) {
+            let _ = self.front.push_external_clause_text(clause)?;
+        }
+
+        let mut events = vec![json!({
+            "chunk": chunk_index,
+            "ms": chunk_index * u64::from(CHUNK_MS),
+            "event": "EXTERNAL_SPEAK_ONSET",
+            "turn_epoch": turn_epoch,
+            "source": source,
+            "speak_mode": SpeakMode::ClauseAudio.as_str(),
+        })];
+        let mut is_silent = true;
+        let mut decision_kind = ChunkDecisionKind::Silent;
+        let mut spoken_text = String::new();
+        let mut audio_frames: Vec<Vec<u32>> = Vec::new();
+        let mut audio_pcm_24k: Option<Vec<f32>> = None;
+        let mut audio_frame_count = 0usize;
+        let mut ttfa_out: Option<P1aTurnTtfa> = None;
+        let mut kv_compacted = false;
+        let mut kv_compaction: Option<KvCompactionStats> = None;
+        let mut tool_call_xml_out: Option<String> = None;
+
+        self.advance_speaking_and_maybe_finish(
+            chunk_index,
+            Some(t_onset0),
+            &mut events,
+            &mut is_silent,
+            &mut decision_kind,
+            &mut spoken_text,
+            &mut audio_frames,
+            &mut audio_pcm_24k,
+            &mut audio_frame_count,
+            &mut ttfa_out,
+            &mut kv_compacted,
+            &mut kv_compaction,
+            &mut tool_call_xml_out,
+        )?;
+
+        self.hooks.after_step_audio(false, audio_pcm_24k.as_deref());
+        self.front.sync_device()?;
+        let latency_ms = round3(t_chunk0.elapsed().as_secs_f64() * 1000.0);
+
+        Ok(Some(P1aStepOutput {
+            chunk_index,
+            was_listening: true,
+            mode_after: self.mode,
+            is_silent,
+            decision_kind,
+            spoken_text,
+            audio_frames,
+            audio_pcm_24k,
+            audio_frame_count,
+            flush_playback: false,
+            events,
+            ttfa: ttfa_out,
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.0,
+            rms_db: self.ac_state.prev_rms_db,
+            snr_db: self.ac_state.last_snr_db,
+            is_speech: false,
+            echo_corr: 0.0,
+            echo_resid_rms_db: self.ac_state.prev_rms_db,
+            echo_suppressed: false,
+            kv_compacted,
+            kv_compaction,
+            gate_latency_ms: None,
+            latency_ms,
+            tool_call_xml: None,
+            cancelled_external_speak: None,
+        }))
+    }
+
+    /// Appends one external Chinese clause iff an external speaking turn is active for `turn_epoch`.
+    pub fn push_external_clause(&mut self, turn_epoch: u64, clause_text: &str) -> Result<bool> {
+        if self.active_external_speak_epoch() != Some(turn_epoch) {
+            return Ok(false);
+        }
+        self.front.push_external_clause_text(clause_text)
+    }
+
+    /// Marks upstream EOF iff an external speaking turn is active for `turn_epoch`.
+    pub fn finish_external_stream(&mut self, turn_epoch: u64) -> Result<bool> {
+        if self.active_external_speak_epoch() != Some(turn_epoch) {
+            return Ok(false);
+        }
+        self.front.finish_external_clause_stream()
+    }
+
+    /// Explicitly cancels an active external speaking turn (e.g. upstream SSE timeout/error),
+    /// flushing buffered audio, committing any already-spoken prefix, and restoring listening KV
+    /// via two-level `Conversation checkpoint`.
+    pub fn cancel_external_speak(
+        &mut self,
+        turn_epoch: u64,
+    ) -> Result<Option<ExternalSpeakCancellation>> {
+        let source = match &self.speak_kind {
+            ActiveSpeakKind::ExternalStream {
+                turn_epoch: ep,
+                source,
+            } if self.mode == P1aCoreMode::Speaking && *ep == turn_epoch => source.clone(),
+            _ => return Ok(None),
+        };
+        let _ = self.front.abort_external_clause_speaking_turn()?;
+        let spoken_prefix = self.hooks.on_external_speak_cancelled(turn_epoch);
+        let payload = self.hooks.compacted_history_payload();
+        self.front.rebuild_compacted_cache_payload(&payload, true)?;
+
+        self.mode = P1aCoreMode::Listening;
+        self.speak_kind = ActiveSpeakKind::Model;
+        self.speaking_elapsed_chunks = 0;
+        self.barge_sm.reset();
+        self.barge_state.fill(0.0);
+        self.listen_state.fill(0.0);
+        self.listen_sm.reset_turn();
+        self.pending_user_audio.clear();
+        self.pending_user_ac.clear();
+        self.idle_pre_roll.clear();
+        self.ac_state.reset_turn(false);
+        self.hooks.on_turn_ended(true);
+        self.hooks.after_step_audio(true, None);
+        self.front.sync_device()?;
+
+        Ok(Some(ExternalSpeakCancellation {
+            turn_epoch,
+            source,
+            spoken_prefix,
+        }))
+    }
+
+    /// Starts echo-guarded and barge-in-controlled playback of a pre-cached filler clip when in
+    /// `Listening` mode (never clobbers an active speaking turn). Emits chunk 0 immediately and
+    /// feeds it into `LiveEchoGuard` via `after_step_audio`.
+    pub fn start_filler_playback_step(
+        &mut self,
+        chunk_index: u64,
+        turn_epoch: u64,
+        chunks_f32: Vec<Vec<f32>>,
+    ) -> Result<Option<P1aStepOutput>> {
+        if self.mode != P1aCoreMode::Listening {
+            return Ok(None);
+        }
+        let mut queue: VecDeque<Vec<f32>> =
+            chunks_f32.into_iter().filter(|c| !c.is_empty()).collect();
+        let Some(first_chunk) = queue.pop_front() else {
+            return Ok(None);
+        };
+
+        self.continuous_idle_ms = 0;
+        self.bc_pending_chunks_left = 0;
+        self.bc_pending_frames.clear();
+        self.bc_pending_pcm.clear();
+        self.idle_pre_roll.clear();
+        self.mode = P1aCoreMode::Speaking;
+        self.speak_kind = ActiveSpeakKind::Filler {
+            turn_epoch,
+            pending_chunks: queue,
+        };
+        self.speaking_elapsed_chunks = 1;
+        self.barge_sm.reset();
+        self.barge_state.fill(0.0);
+        self.pending_user_audio.clear();
+        self.pending_user_ac.clear();
+        self.hooks.on_filler_speak_onset();
+        self.hooks.after_step_audio(false, Some(&first_chunk));
+
+        let events = vec![json!({
+            "chunk": chunk_index,
+            "ms": chunk_index * u64::from(CHUNK_MS),
+            "event": "FILLER_ONSET",
+            "turn_epoch": turn_epoch,
+        })];
+
+        Ok(Some(P1aStepOutput {
+            chunk_index,
+            was_listening: true,
+            mode_after: self.mode,
+            is_silent: false,
+            decision_kind: ChunkDecisionKind::SpeechCont,
+            spoken_text: String::new(),
+            audio_frames: Vec::new(),
+            audio_pcm_24k: Some(first_chunk),
+            audio_frame_count: 0,
+            flush_playback: false,
+            events,
+            ttfa: None,
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.0,
+            rms_db: self.ac_state.prev_rms_db,
+            snr_db: self.ac_state.last_snr_db,
+            is_speech: false,
+            echo_corr: 0.0,
+            echo_resid_rms_db: self.ac_state.prev_rms_db,
+            echo_suppressed: false,
+            kv_compacted: false,
+            kv_compaction: None,
+            gate_latency_ms: None,
+            latency_ms: 0.0,
+            tool_call_xml: None,
+            cancelled_external_speak: None,
+        }))
+    }
+
+    /// Registers a filler clip whose first 160 ms chunk was already dispatched to the client while
+    /// the GPU worker thread was busy (e.g. during `run_post_turn_asr`), entering `Speaking`
+    /// (`ActiveSpeakKind::Filler`) and populating `LiveEchoGuard` before the next `step_chunk`.
+    pub fn register_already_emitted_filler(
+        &mut self,
+        turn_epoch: u64,
+        emitted_first_chunk_f32: &[f32],
+        remaining_chunks_f32: Vec<Vec<f32>>,
+    ) -> bool {
+        if self.mode != P1aCoreMode::Listening || emitted_first_chunk_f32.is_empty() {
+            return false;
+        }
+        let queue: VecDeque<Vec<f32>> = remaining_chunks_f32
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .collect();
+        self.continuous_idle_ms = 0;
+        self.bc_pending_chunks_left = 0;
+        self.bc_pending_frames.clear();
+        self.bc_pending_pcm.clear();
+        self.idle_pre_roll.clear();
+        self.mode = P1aCoreMode::Speaking;
+        self.speak_kind = ActiveSpeakKind::Filler {
+            turn_epoch,
+            pending_chunks: queue,
+        };
+        self.speaking_elapsed_chunks = 1;
+        self.barge_sm.reset();
+        self.barge_state.fill(0.0);
+        self.pending_user_audio.clear();
+        self.pending_user_ac.clear();
+        self.hooks.on_filler_speak_onset();
+        self.hooks
+            .after_step_audio(false, Some(emitted_first_chunk_f32));
+        true
+    }
+
     /// Returns `true` iff the session is in `Listening` mode with no active speech, no pending
     /// backchannel chunks, and continuous idle silence `>= 1000 ms` (either chunk-accumulated or
     /// wall-clock `external_idle_ms` when mic streaming is paused).
@@ -873,6 +1283,7 @@ where
         self.bc_pending_pcm.clear();
         self.idle_pre_roll.clear();
         self.mode = P1aCoreMode::Speaking;
+        self.speak_kind = ActiveSpeakKind::Model;
         self.speaking_elapsed_chunks = 0;
         self.barge_sm.reset();
         self.barge_state.fill(0.0);
@@ -956,6 +1367,7 @@ where
             gate_latency_ms: None,
             latency_ms,
             tool_call_xml: tool_call_xml_out,
+            cancelled_external_speak: None,
         })
     }
 
@@ -979,14 +1391,23 @@ where
         kv_compaction: &mut Option<KvCompactionStats>,
         tool_call_xml_out: &mut Option<String>,
     ) -> Result<()> {
-        let max_frames = self.gates.config().max_asst_audio_frames_per_turn;
-        let step = self.front.step_speaking_chunk(
-            self.speak_mode,
-            self.clause_audio_cfg,
-            max_frames,
-            self.audio_temperature,
-            measure_ttfa_t0,
-        )?;
+        let is_external = matches!(self.speak_kind, ActiveSpeakKind::ExternalStream { .. });
+        let step = if is_external {
+            self.front.step_external_clause_chunk(
+                self.clause_audio_cfg,
+                self.audio_temperature,
+                measure_ttfa_t0,
+            )?
+        } else {
+            let max_frames = self.gates.config().max_asst_audio_frames_per_turn;
+            self.front.step_speaking_chunk(
+                self.speak_mode,
+                self.clause_audio_cfg,
+                max_frames,
+                self.audio_temperature,
+                measure_ttfa_t0,
+            )?
+        };
 
         if let Some(raw_xml) = step.tool_call_xml {
             let kv_action = self.hooks.on_tool_call_detected(&raw_xml);
@@ -1011,6 +1432,7 @@ where
                 }
             }
             self.mode = P1aCoreMode::Listening;
+            self.speak_kind = ActiveSpeakKind::Model;
             self.speaking_elapsed_chunks = 0;
             self.barge_sm.reset();
             self.barge_state.fill(0.0);
@@ -1084,6 +1506,7 @@ where
                 }
             }
             self.mode = P1aCoreMode::Listening;
+            self.speak_kind = ActiveSpeakKind::Model;
             self.speaking_elapsed_chunks = 0;
             self.barge_sm.reset();
             self.barge_state.fill(0.0);
@@ -1121,6 +1544,7 @@ where
         self.bc_pending_pcm.clear();
         self.idle_pre_roll.clear();
         self.mode = P1aCoreMode::Speaking;
+        self.speak_kind = ActiveSpeakKind::Model;
         self.speaking_elapsed_chunks = 0;
         self.barge_sm.reset();
         self.barge_state.fill(0.0);
@@ -1198,6 +1622,7 @@ where
             gate_latency_ms: None,
             latency_ms,
             tool_call_xml: tool_call_xml_out,
+            cancelled_external_speak: None,
         })
     }
 
@@ -1218,6 +1643,7 @@ where
         self.bc_pending_pcm.clear();
         self.idle_pre_roll.clear();
         self.mode = P1aCoreMode::Speaking;
+        self.speak_kind = ActiveSpeakKind::Model;
         self.speaking_elapsed_chunks = 0;
         self.barge_sm.reset();
         self.barge_state.fill(0.0);
@@ -1296,6 +1722,7 @@ where
             gate_latency_ms: None,
             latency_ms,
             tool_call_xml: tool_call_xml_out,
+            cancelled_external_speak: None,
         })
     }
 
@@ -1343,6 +1770,7 @@ where
         let mut kv_compaction: Option<KvCompactionStats> = None;
         let mut gate_latency_ms: Option<f64> = None;
         let mut tool_call_xml_out: Option<String> = None;
+        let mut cancelled_external_speak: Option<ExternalSpeakCancellation> = None;
 
         if self.mode == P1aCoreMode::Listening {
             if !is_speech && self.bc_pending_chunks_left == 0 {
@@ -1680,11 +2108,38 @@ where
                     .pending_user_audio
                     .len()
                     .min(self.gates.config().barge_replay_chunks);
-                let kv_action = self.hooks.on_barge_in_yield(replay_n);
-                let reopen_kv = matches!(kv_action, TurnEndKvAction::CloseSpeakingTurn);
-                let flushed_samples = self
-                    .front
-                    .abort_speaking_turn_for_barge_in(self.speak_mode, reopen_kv)?;
+                let prev_kind = std::mem::replace(&mut self.speak_kind, ActiveSpeakKind::Model);
+                let (kv_action, flushed_samples, ext_cancel, filler_interrupted) = match prev_kind {
+                    ActiveSpeakKind::Model => {
+                        let kv_action = self.hooks.on_barge_in_yield(replay_n);
+                        let reopen_kv = matches!(kv_action, TurnEndKvAction::CloseSpeakingTurn);
+                        let flushed = self
+                            .front
+                            .abort_speaking_turn_for_barge_in(self.speak_mode, reopen_kv)?;
+                        (kv_action, flushed, None, false)
+                    }
+                    ActiveSpeakKind::ExternalStream { turn_epoch, source } => {
+                        let flushed = self.front.abort_external_clause_speaking_turn()?;
+                        let (kv_action, spoken_prefix) = self
+                            .hooks
+                            .on_external_speak_barge_in(turn_epoch, &source, replay_n);
+                        (
+                            kv_action,
+                            flushed,
+                            Some(ExternalSpeakCancellation {
+                                turn_epoch,
+                                source,
+                                spoken_prefix,
+                            }),
+                            false,
+                        )
+                    }
+                    ActiveSpeakKind::Filler { pending_chunks, .. } => {
+                        let flushed: usize = pending_chunks.iter().map(Vec::len).sum();
+                        let kv_action = self.hooks.on_filler_barge_in_yield(replay_n);
+                        (kv_action, flushed, None, true)
+                    }
+                };
                 if let TurnEndKvAction::CompactNow {
                     reprime_audio_encoder,
                 } = kv_action
@@ -1721,14 +2176,53 @@ where
                 self.pending_user_ac.clear();
                 self.idle_pre_roll.clear();
                 self.hooks.on_turn_ended(true);
-                events.push(json!({
+                let mut ev = json!({
                     "chunk": chunk_index,
                     "ms": chunk_index * u64::from(CHUNK_MS),
                     "event": "YIELD_BARGE_IN",
                     "p_barge": (f64::from(p_barge) * 10000.0).round() / 10000.0,
                     "replayed_chunks": replay_n,
                     "flushed_samples": flushed_samples,
-                }));
+                });
+                if let Some(ref cancel) = ext_cancel {
+                    ev["external_speak_cancelled"] = json!(true);
+                    ev["external_turn_epoch"] = json!(cancel.turn_epoch);
+                    ev["external_source"] = json!(cancel.source);
+                }
+                if filler_interrupted {
+                    ev["filler_interrupted"] = json!(true);
+                }
+                cancelled_external_speak = ext_cancel;
+                events.push(ev);
+            } else if matches!(self.speak_kind, ActiveSpeakKind::Filler { .. }) {
+                let next_chunk = match &mut self.speak_kind {
+                    ActiveSpeakKind::Filler { pending_chunks, .. } => pending_chunks.pop_front(),
+                    _ => None,
+                };
+                if let Some(chunk_pcm) = next_chunk {
+                    is_silent = false;
+                    decision_kind = ChunkDecisionKind::SpeechCont;
+                    audio_pcm_24k = Some(chunk_pcm);
+                    self.speaking_elapsed_chunks += 1;
+                } else {
+                    self.mode = P1aCoreMode::Listening;
+                    self.speak_kind = ActiveSpeakKind::Model;
+                    self.speaking_elapsed_chunks = 0;
+                    self.barge_sm.reset();
+                    self.barge_state.fill(0.0);
+                    self.listen_state.fill(0.0);
+                    self.listen_sm.reset_turn();
+                    self.pending_user_audio.clear();
+                    self.pending_user_ac.clear();
+                    self.idle_pre_roll.clear();
+                    self.ac_state.reset_turn(false);
+                    self.hooks.on_filler_speak_finished();
+                    events.push(json!({
+                        "chunk": chunk_index,
+                        "ms": chunk_index * u64::from(CHUNK_MS),
+                        "event": "FILLER_END",
+                    }));
+                }
             } else {
                 self.advance_speaking_and_maybe_finish(
                     chunk_index,
@@ -1781,6 +2275,7 @@ where
             gate_latency_ms,
             latency_ms,
             tool_call_xml: tool_call_xml_out,
+            cancelled_external_speak,
         })
     }
 }
@@ -1953,6 +2448,11 @@ pub struct InMemoryP1aFrontModel {
     active_hit_im_end: bool,
     clauses_started: usize,
     clause_queue: ClausePlaybackQueue,
+    external_speaking: bool,
+    external_chunks_per_clause: usize,
+    external_active_chunks_left: usize,
+    pub external_clauses_synthesized: Vec<String>,
+    pub external_aborts: usize,
     bc_clips: Vec<InMemoryBackchannelClip>,
     next_seq: usize,
     pub session_reset_count: usize,
@@ -2004,6 +2504,11 @@ impl InMemoryP1aFrontModel {
             active_hit_im_end: false,
             clauses_started: 0,
             clause_queue: ClausePlaybackQueue::new(),
+            external_speaking: false,
+            external_chunks_per_clause: 2,
+            external_active_chunks_left: 0,
+            external_clauses_synthesized: Vec::new(),
+            external_aborts: 0,
             bc_clips,
             next_seq: 0,
             session_reset_count: 0,
@@ -2035,6 +2540,10 @@ impl InMemoryP1aFrontModel {
     ) {
         self.asr_transcripts = transcripts.into_iter().map(Into::into).collect();
     }
+
+    pub fn set_external_chunks_per_clause(&mut self, chunks: usize) {
+        self.external_chunks_per_clause = chunks.max(1);
+    }
 }
 
 impl P1aFrontModel for InMemoryP1aFrontModel {
@@ -2048,6 +2557,8 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         self.active_hit_im_end = false;
         self.clauses_started = 0;
         self.clause_queue = ClausePlaybackQueue::new();
+        self.external_speaking = false;
+        self.external_active_chunks_left = 0;
         self.next_seq = 0;
         Ok(())
     }
@@ -2360,6 +2871,118 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
     ) -> Result<String> {
         self.asr_calls.push((pcm_16k.len(), max_tokens));
         Ok(self.asr_transcripts.pop_front().unwrap_or_default())
+    }
+
+    fn open_external_clause_speaking_turn(&mut self, _clause_cfg: ClauseAudioConfig) -> Result<()> {
+        self.external_speaking = true;
+        self.external_active_chunks_left = 0;
+        self.active_turn_frames = 0;
+        self.clauses_started = 0;
+        self.clause_queue = ClausePlaybackQueue::new();
+        Ok(())
+    }
+
+    fn push_external_clause_text(&mut self, clause_text: &str) -> Result<bool> {
+        if !self.external_speaking || self.clause_queue.text_turn_done {
+            return Ok(false);
+        }
+        let trimmed = clause_text.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        self.clause_queue.push_clause_text(trimmed.to_string());
+        Ok(true)
+    }
+
+    fn finish_external_clause_stream(&mut self) -> Result<bool> {
+        if !self.external_speaking {
+            return Ok(false);
+        }
+        self.clause_queue.text_turn_done = true;
+        Ok(true)
+    }
+
+    fn step_external_clause_chunk(
+        &mut self,
+        _clause_cfg: ClauseAudioConfig,
+        _audio_temperature: f32,
+        measure_ttfa_t0: Option<Instant>,
+    ) -> Result<SpeakStepResult> {
+        if !self.external_speaking {
+            return Err(DuplexError::Protocol(
+                "in-memory step_external_clause_chunk without open external turn".into(),
+            ));
+        }
+        let mut emitted_text = String::new();
+        let mut emitted_frames = 0usize;
+        let pcm_out: Vec<f32>;
+
+        if self.external_active_chunks_left == 0 {
+            if let Some(clause) = self.clause_queue.pop_clause_text() {
+                self.clauses_started += 1;
+                self.external_clauses_synthesized.push(clause.clone());
+                emitted_text = clause;
+                let total_chunks = self.external_chunks_per_clause.max(1);
+                self.external_active_chunks_left = total_chunks - 1;
+                self.clause_queue.active_clause_open = self.external_active_chunks_left > 0;
+                emitted_frames = AUDIO_OUT_FRAMES_PER_CHUNK;
+                self.active_turn_frames += emitted_frames;
+                let amp = 0.22_f32 + ((self.clauses_started % 4) as f32) * 0.02;
+                pcm_out = vec![amp; AUDIO_OUT_SAMPLES_PER_CHUNK];
+            } else if self.clause_queue.text_turn_done {
+                self.clause_queue.active_clause_open = false;
+                pcm_out = Vec::new();
+            } else {
+                // Underrun wait: keep SPEAKING alive with 160 ms silence chunk.
+                self.clause_queue.active_clause_open = false;
+                pcm_out = vec![0.0_f32; AUDIO_OUT_SAMPLES_PER_CHUNK];
+            }
+        } else {
+            self.external_active_chunks_left -= 1;
+            self.clause_queue.active_clause_open = self.external_active_chunks_left > 0;
+            emitted_frames = AUDIO_OUT_FRAMES_PER_CHUNK;
+            self.active_turn_frames += emitted_frames;
+            let amp = 0.18_f32 + ((self.clauses_started % 4) as f32) * 0.02;
+            pcm_out = vec![amp; AUDIO_OUT_SAMPLES_PER_CHUNK];
+        }
+
+        let turn_done = self.clause_queue.text_turn_done
+            && self.external_active_chunks_left == 0
+            && !self.clause_queue.has_pending_clauses()
+            && self.clause_queue.queued_samples() == 0;
+        if turn_done {
+            self.external_speaking = false;
+        }
+        let ttfa = measure_ttfa_t0.map(|t0| {
+            let elapsed = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            P1aTurnTtfa {
+                chunk: 0,
+                auto_mixed_start: true,
+                ttfa_mixed_start_ms: Some(elapsed),
+                ttfa_first_audio_ms: (emitted_frames > 0).then_some(elapsed),
+            }
+        });
+        Ok(SpeakStepResult {
+            text: emitted_text,
+            pcm_24k: (!pcm_out.is_empty()).then_some(pcm_out),
+            audio_frames: Vec::new(),
+            audio_frame_count: emitted_frames,
+            turn_audio_frames: self.active_turn_frames,
+            turn_done,
+            hit_max_frames: false,
+            close_with_reopen: false,
+            ttfa,
+            tool_call_xml: None,
+        })
+    }
+
+    fn abort_external_clause_speaking_turn(&mut self) -> Result<usize> {
+        self.external_aborts += 1;
+        self.external_speaking = false;
+        let active_rem = self.external_active_chunks_left * AUDIO_OUT_SAMPLES_PER_CHUNK;
+        self.external_active_chunks_left = 0;
+        let flushed = self.clause_queue.clear_on_barge_in();
+        Ok(flushed + active_rem)
     }
 
     fn clause_index(&self) -> usize {

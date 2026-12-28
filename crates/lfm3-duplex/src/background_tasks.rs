@@ -202,23 +202,36 @@ impl PendingAnnouncementQueue {
     }
 }
 
-/// Builds the pure-text OpenAI `/chat/completions` `messages` payload for `delegate_background`.
-/// Strictly includes at most the latest `MAX_BACKEND_HISTORY_TURNS (5)` text entries plus the
-/// current turn user transcript and delegation goal (zero raw audio / binary data).
-pub fn build_backend_chat_messages(
+/// Shared pure-text OpenAI `/chat/completions` `messages` builder combining:
+/// 1. `system_prompt` (`role: "system"`);
+/// 2. optional non-empty rolling `Session summary` placed immediately BEFORE near-window history
+///    (completely omitted when `None` or whitespace-only);
+/// 3. up to the latest `max_history_turns` entries from near-window `LiveTextHistory`;
+/// 4. final current-turn `user_message` (`role: "user"`).
+///
+/// Reused by both asynchronous `Backend delegation` and Wave 2 foreground `Model escalation`
+/// (zero raw audio / binary data).
+pub fn build_conversation_chat_messages(
+    system_prompt: &str,
+    session_summary: Option<&str>,
     history_entries: &[LiveHistoryEntry],
-    user_text: &str,
-    goal: &str,
+    max_history_turns: usize,
+    user_message: &str,
 ) -> Vec<Value> {
-    let mut messages = Vec::with_capacity(2 + MAX_BACKEND_HISTORY_TURNS * 2);
+    let mut messages = Vec::with_capacity(3 + max_history_turns * 2);
     messages.push(json!({
         "role": "system",
-        "content": BACKEND_DELEGATION_SYSTEM_PROMPT,
+        "content": system_prompt,
     }));
 
-    let skip = history_entries
-        .len()
-        .saturating_sub(MAX_BACKEND_HISTORY_TURNS);
+    if let Some(summary) = session_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        messages.push(json!({
+            "role": "system",
+            "content": format!("[会话上下文摘要]\n{summary}"),
+        }));
+    }
+
+    let skip = history_entries.len().saturating_sub(max_history_turns);
     for entry in history_entries.iter().skip(skip) {
         match entry {
             LiveHistoryEntry::Qa {
@@ -267,6 +280,23 @@ pub fn build_backend_chat_messages(
         }
     }
 
+    messages.push(json!({
+        "role": "user",
+        "content": user_message,
+    }));
+    messages
+}
+
+/// Builds the pure-text OpenAI `/chat/completions` `messages` payload for `delegate_background`.
+/// Strictly includes the optional rolling `Session summary` (before near-window turns, omitted when
+/// empty), at most the latest `MAX_BACKEND_HISTORY_TURNS (5)` text entries, and the current turn
+/// user transcript / delegation goal (zero raw audio / binary data).
+pub fn build_backend_chat_messages(
+    session_summary: Option<&str>,
+    history_entries: &[LiveHistoryEntry],
+    user_text: &str,
+    goal: &str,
+) -> Vec<Value> {
     let u_clean = user_text.trim();
     let g_clean = goal.trim();
     let final_user = match (u_clean.is_empty(), g_clean.is_empty()) {
@@ -277,11 +307,13 @@ pub fn build_backend_chat_messages(
         (true, false) => g_clean.to_string(),
         (true, true) => "请协助处理用户的最新请求。".to_string(),
     };
-    messages.push(json!({
-        "role": "user",
-        "content": final_user,
-    }));
-    messages
+    build_conversation_chat_messages(
+        BACKEND_DELEGATION_SYSTEM_PROMPT,
+        session_summary,
+        history_entries,
+        MAX_BACKEND_HISTORY_TURNS,
+        &final_user,
+    )
 }
 
 fn extract_openai_message_content(resp_json: &Value) -> Result<String> {
@@ -683,6 +715,7 @@ impl SessionSummaryCoordinator {
 /// inside `tokio::task::spawn_blocking`, trimming the response to `<= 200` Unicode characters.
 pub async fn call_capability_provider(
     config: &BackendDelegationConfig,
+    session_summary: Option<&str>,
     history_entries: &[LiveHistoryEntry],
     user_text: &str,
     goal: &str,
@@ -691,7 +724,7 @@ pub async fn call_capability_provider(
     let model = config.model.clone();
     let api_key = config.effective_api_key();
     let timeout = config.timeout;
-    let messages = build_backend_chat_messages(history_entries, user_text, goal);
+    let messages = build_backend_chat_messages(session_summary, history_entries, user_text, goal);
     let body = json!({
         "model": model,
         "messages": messages,
@@ -803,6 +836,7 @@ impl BackgroundTaskHub {
         &self,
         goal: String,
         user_text: String,
+        session_summary: Option<String>,
         history_entries: Vec<LiveHistoryEntry>,
         push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
     ) -> std::result::Result<(String, String), String> {
@@ -816,7 +850,16 @@ impl BackgroundTaskHub {
             DELEGATE_BACKGROUND_TOOL_NAME.to_string(),
             goal_summary,
             push_tx,
-            async move { call_capability_provider(&cfg, &history_entries, &user_text, &goal).await },
+            async move {
+                call_capability_provider(
+                    &cfg,
+                    session_summary.as_deref(),
+                    &history_entries,
+                    &user_text,
+                    &goal,
+                )
+                .await
+            },
         )
     }
 
@@ -1143,7 +1186,7 @@ mod tests {
     };
 
     #[test]
-    fn backend_chat_messages_keep_only_last_5_text_turns_with_zero_audio() {
+    fn backend_chat_messages_keep_only_last_5_text_turns_with_zero_audio_and_omit_empty_summary() {
         let mut entries = Vec::new();
         for i in 1..=8 {
             entries.push(LiveHistoryEntry::Qa {
@@ -1151,20 +1194,81 @@ mod tests {
                 assistant_text: format!("助手第{i}轮"),
             });
         }
-        let msgs =
-            build_backend_chat_messages(&entries, "请帮我查资料", "对比 Rust 和 Go 的异步模型");
-        let serialized = serde_json::to_string(&msgs).unwrap();
-        // Only turns 4..=8 kept (5 turns), turns 1..=3 excluded.
-        assert!(!serialized.contains("用户第1轮"));
-        assert!(!serialized.contains("用户第3轮"));
-        assert!(serialized.contains("用户第4轮"));
-        assert!(serialized.contains("用户第8轮"));
-        assert!(serialized.contains("对比 Rust 和 Go 的异步模型"));
-        // Zero audio fields anywhere in payload.
-        assert!(!serialized.contains("audio"));
-        assert!(!serialized.contains("pcm"));
-        // 1 system + 5*2 history + 1 final user = 12 messages.
-        assert_eq!(msgs.len(), 12);
+        for empty_summary in [None, Some(""), Some("   \n\t ")] {
+            let msgs = build_backend_chat_messages(
+                empty_summary,
+                &entries,
+                "请帮我查资料",
+                "对比 Rust 和 Go 的异步模型",
+            );
+            let serialized = serde_json::to_string(&msgs).unwrap();
+            // Only turns 4..=8 kept (5 turns), turns 1..=3 excluded.
+            assert!(!serialized.contains("用户第1轮"));
+            assert!(!serialized.contains("用户第3轮"));
+            assert!(serialized.contains("用户第4轮"));
+            assert!(serialized.contains("用户第8轮"));
+            assert!(serialized.contains("对比 Rust 和 Go 的异步模型"));
+            assert!(!serialized.contains("会话上下文摘要"));
+            // Zero audio fields anywhere in payload.
+            assert!(!serialized.contains("audio"));
+            assert!(!serialized.contains("pcm"));
+            // 1 system + 5*2 history + 1 final user = 12 messages (no summary slot when empty).
+            assert_eq!(msgs.len(), 12);
+        }
+    }
+
+    #[test]
+    fn backend_chat_messages_and_shared_builder_place_non_empty_session_summary_before_near_window()
+    {
+        let entries = vec![
+            LiveHistoryEntry::Qa {
+                user_text: "我们之前定下用 Rust".into(),
+                assistant_text: "好的，已记住采用 Rust。".into(),
+            },
+            LiveHistoryEntry::Qa {
+                user_text: "还要支持 macOS Metal".into(),
+                assistant_text: "明白，优先适配 Apple Silicon Metal。".into(),
+            },
+        ];
+        let summary = "用户在构建全双工语音助手，偏好 Rust 与本地 Metal 推理。";
+
+        let backend_msgs = build_backend_chat_messages(
+            Some(summary),
+            &entries,
+            "帮我对比并发模型",
+            "对比 Rust tokio 与 Go goroutine",
+        );
+        // 1 main system + 1 summary system + 2*2 near-window + 1 current user = 7 messages.
+        assert_eq!(backend_msgs.len(), 7);
+        assert_eq!(backend_msgs[0]["role"], "system");
+        assert_eq!(backend_msgs[1]["role"], "system");
+        let summary_content = backend_msgs[1]["content"].as_str().unwrap();
+        assert!(summary_content.contains("会话上下文摘要"));
+        assert!(summary_content.contains(summary));
+        // Near-window history strictly follows Session summary.
+        assert_eq!(backend_msgs[2]["role"], "user");
+        assert_eq!(backend_msgs[2]["content"], "我们之前定下用 Rust");
+        assert_eq!(backend_msgs[6]["role"], "user");
+        assert!(
+            backend_msgs[6]["content"]
+                .as_str()
+                .unwrap()
+                .contains("对比 Rust tokio 与 Go goroutine")
+        );
+
+        // Shared conversation builder directly serves foreground Model escalation with custom prompt.
+        let esc_msgs = build_conversation_chat_messages(
+            "你是简洁中文语音助手。",
+            Some(summary),
+            &entries,
+            4,
+            "为什么短期记忆不能直接用 KV 截断？",
+        );
+        assert_eq!(esc_msgs.len(), 7);
+        assert_eq!(esc_msgs[0]["content"], "你是简洁中文语音助手。");
+        assert!(esc_msgs[1]["content"].as_str().unwrap().contains(summary));
+        assert_eq!(esc_msgs[2]["content"], "我们之前定下用 Rust");
+        assert_eq!(esc_msgs[6]["content"], "为什么短期记忆不能直接用 KV 截断？");
     }
 
     #[tokio::test]
@@ -1252,6 +1356,7 @@ mod tests {
             .submit_delegation(
                 "总结本周计划".into(),
                 "帮我总结一下".into(),
+                Some("早期讨论过 Q4 路线图。".into()),
                 history.clone(),
                 push_tx.clone(),
             )
@@ -1308,19 +1413,32 @@ mod tests {
             assert!(!wire.contains("问2"));
             assert!(wire.contains("问3"));
             assert!(wire.contains("问7"));
+            assert!(wire.contains("早期讨论过 Q4 路线图"));
             assert!(!wire.contains("audio"));
         }
 
         // 2. Concurrency cap = 2 rejects 3rd task politely, and cancel_task(None) aborts most recent.
         let (id2, _) = hub
-            .submit_delegation("SLOW_TASK_A".into(), String::new(), vec![], push_tx.clone())
+            .submit_delegation(
+                "SLOW_TASK_A".into(),
+                String::new(),
+                None,
+                vec![],
+                push_tx.clone(),
+            )
             .expect("submit slow task 2");
         let (id3, _) = hub
-            .submit_delegation("SLOW_TASK_B".into(), String::new(), vec![], push_tx.clone())
+            .submit_delegation(
+                "SLOW_TASK_B".into(),
+                String::new(),
+                None,
+                vec![],
+                push_tx.clone(),
+            )
             .expect("submit slow task 3");
         assert_eq!(hub.running_count(), 2);
         let cap_err = hub
-            .submit_delegation("THIRD".into(), String::new(), vec![], push_tx.clone())
+            .submit_delegation("THIRD".into(), String::new(), None, vec![], push_tx.clone())
             .unwrap_err();
         assert!(cap_err.contains("2 个后台任务"));
 
@@ -1355,6 +1473,7 @@ mod tests {
             .submit_delegation(
                 "TIMEOUT_TASK".into(),
                 String::new(),
+                None,
                 vec![],
                 push_tx.clone(),
             )
@@ -1427,7 +1546,7 @@ mod tests {
         });
         let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel();
         let (id, _) = hub
-            .submit_delegation("离线容错测试".into(), String::new(), vec![], push_tx)
+            .submit_delegation("离线容错测试".into(), String::new(), None, vec![], push_tx)
             .expect("submit task");
         let _ = push_rx.recv().await; // Running
         let ev = tokio::time::timeout(Duration::from_secs(3), push_rx.recv())

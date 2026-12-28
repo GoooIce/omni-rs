@@ -604,6 +604,7 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
         kv_compacted: false,
         kv_compaction: None,
         tool_trigger: None,
+        cancelled_external_speak: None,
     }));
 
     let cfg_cmd: P1aClientControl =

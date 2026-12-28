@@ -58,8 +58,8 @@ use crate::{
     },
     live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory, SessionSummaryJob},
     live_session::{
-        LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats, LiveUserTranscript,
-        P1aLiveState,
+        ConversationContextSnapshot, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
+        LiveUserTranscript, P1aLiveState,
     },
     mcp_client::McpClientManager,
     p1a_engine::P1aDuplexEngine,
@@ -68,6 +68,7 @@ use crate::{
         ToolSideEffect,
     },
     p1a_run_spec::P1aRunSpec,
+    p1a_stepper::ExternalSpeakCancellation,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     tool_router::{
         REQUEST_TOOL_TRIGGER_NAME, SystemOneToolRouter, ToolCatalogEntry, ToolRouteRequest,
@@ -682,6 +683,84 @@ pub trait P1aSessionPort: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// Returns the pure-text conversation context snapshot (optional rolling `Session summary` +
+    /// up to `max_turns` near-window `LiveHistoryEntry` items) shared by `Backend delegation` and
+    /// foreground `Model escalation`.
+    fn recent_conversation_context<'a>(
+        &'a self,
+        max_turns: usize,
+    ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
+        Box::pin(async move {
+            let recent_entries = self.recent_text_history(max_turns).await?;
+            Ok(ConversationContextSnapshot {
+                session_summary: None,
+                recent_entries,
+            })
+        })
+    }
+
+    /// Opens an external streaming `ClauseAudio` pure `audio` TTS turn fenced by `turn_epoch`
+    /// (used by Wave 2 foreground `Model escalation` without 2B text generation or KV pollution).
+    fn begin_external_speak<'a>(
+        &'a self,
+        _turn_epoch: u64,
+        _user_text: String,
+        _source: String,
+        _initial_clause: Option<String>,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Appends one external Chinese clause to the active external speaking turn iff `turn_epoch`
+    /// matches the live session; stale epochs return `Ok(false)`.
+    fn push_external_clause<'a>(
+        &'a self,
+        _turn_epoch: u64,
+        _clause_text: String,
+    ) -> P1aSessionFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Marks upstream external SSE stream EOF iff `turn_epoch` matches the active turn.
+    fn finish_external_stream<'a>(
+        &'a self,
+        _turn_epoch: u64,
+    ) -> P1aSessionFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Explicitly cancels an active external speaking turn for `turn_epoch`, flushing buffered
+    /// audio and committing any already-spoken prefix to `LiveTextHistory`.
+    fn cancel_external_speak<'a>(
+        &'a self,
+        _turn_epoch: u64,
+    ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Starts echo-guarded and barge-in-controlled playback of a pre-cached filler clip iff
+    /// `turn_epoch` matches and the session is `Listening`. Returns the first 160 ms `i16` chunk
+    /// to push immediately over WebSocket.
+    fn play_filler_clip<'a>(
+        &'a self,
+        _turn_epoch: u64,
+        chunks_i16: Vec<Vec<i16>>,
+    ) -> P1aSessionFuture<'a, Result<Option<Vec<i16>>>> {
+        let first = chunks_i16.into_iter().find(|c| !c.is_empty());
+        Box::pin(async move { Ok(first) })
+    }
+
+    /// Non-blocking FIFO enqueue registering a filler clip whose first chunk was already sent
+    /// while the GPU worker thread was busy (e.g. during `run_post_turn_asr`), so `LiveEchoGuard`
+    /// and `ActiveSpeakKind::Filler` activate before any subsequent `step_chunk`.
+    fn register_external_filler_playback(
+        &self,
+        _turn_epoch: u64,
+        _emitted_first_chunk_i16: Vec<i16>,
+        _remaining_chunks_i16: Vec<Vec<i16>>,
+    ) {
+    }
+
     /// Checks whether the session is idle (`Listening && !is_speech && bc_pending == 0 &&
     /// idle >= 1.0 s`) and, if a `PendingAnnouncement` is queued, speaks its first chunk.
     fn poll_pending_announcement<'a>(
@@ -769,6 +848,40 @@ enum WorkerCmd {
     RecentTextHistory {
         max_turns: usize,
         reply: oneshot::Sender<Result<Vec<LiveHistoryEntry>>>,
+    },
+    RecentConversationContext {
+        max_turns: usize,
+        reply: oneshot::Sender<Result<ConversationContextSnapshot>>,
+    },
+    BeginExternalSpeak {
+        turn_epoch: u64,
+        user_text: String,
+        source: String,
+        initial_clause: Option<String>,
+        reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
+    },
+    PushExternalClause {
+        turn_epoch: u64,
+        clause_text: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    FinishExternalStream {
+        turn_epoch: u64,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    CancelExternalSpeak {
+        turn_epoch: u64,
+        reply: oneshot::Sender<Result<Option<ExternalSpeakCancellation>>>,
+    },
+    PlayFillerClip {
+        turn_epoch: u64,
+        chunks_i16: Vec<Vec<i16>>,
+        reply: oneshot::Sender<Result<Option<Vec<i16>>>>,
+    },
+    RegisterExternalFillerPlayback {
+        turn_epoch: u64,
+        emitted_first_chunk_i16: Vec<i16>,
+        remaining_chunks_i16: Vec<Vec<i16>>,
     },
     PollPendingAnnouncement {
         external_idle_ms: u64,
@@ -1035,6 +1148,107 @@ impl P1aSessionPort for WorkerP1aSessionPort {
         })
     }
 
+    fn recent_conversation_context<'a>(
+        &'a self,
+        max_turns: usize,
+    ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::RecentConversationContext { max_turns, reply })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn begin_external_speak<'a>(
+        &'a self,
+        turn_epoch: u64,
+        user_text: String,
+        source: String,
+        initial_clause: Option<String>,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::BeginExternalSpeak {
+                turn_epoch,
+                user_text,
+                source,
+                initial_clause,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn push_external_clause<'a>(
+        &'a self,
+        turn_epoch: u64,
+        clause_text: String,
+    ) -> P1aSessionFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::PushExternalClause {
+                turn_epoch,
+                clause_text,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn finish_external_stream<'a>(&'a self, turn_epoch: u64) -> P1aSessionFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::FinishExternalStream { turn_epoch, reply })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn cancel_external_speak<'a>(
+        &'a self,
+        turn_epoch: u64,
+    ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::CancelExternalSpeak { turn_epoch, reply })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn play_filler_clip<'a>(
+        &'a self,
+        turn_epoch: u64,
+        chunks_i16: Vec<Vec<i16>>,
+    ) -> P1aSessionFuture<'a, Result<Option<Vec<i16>>>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::PlayFillerClip {
+                turn_epoch,
+                chunks_i16,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
+
+    fn register_external_filler_playback(
+        &self,
+        turn_epoch: u64,
+        emitted_first_chunk_i16: Vec<i16>,
+        remaining_chunks_i16: Vec<Vec<i16>>,
+    ) {
+        let _ = self.send_cmd(WorkerCmd::RegisterExternalFillerPlayback {
+            turn_epoch,
+            emitted_first_chunk_i16,
+            remaining_chunks_i16,
+        });
+    }
+
     fn poll_pending_announcement<'a>(
         &'a self,
         external_idle_ms: u64,
@@ -1129,6 +1343,8 @@ struct InMemorySessionInner {
     injected_tool_responses: Vec<(String, u64, String)>,
     suppressed_tool_direct_speaks: Vec<(u64, String)>,
     cancelled_tool_responses: Vec<(String, u64, String)>,
+    played_fillers: Vec<(u64, usize)>,
+    active_external_speak: Option<(u64, String, String, Vec<String>, bool)>,
     active_push: Option<(u64, tokio_mpsc::UnboundedSender<P1aServerPush>)>,
 }
 
@@ -1215,6 +1431,13 @@ impl InMemoryP1aSessionPort {
         self.inner
             .lock()
             .map(|g| g.cancelled_tool_responses.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn played_fillers(&self) -> Vec<(u64, usize)> {
+        self.inner
+            .lock()
+            .map(|g| g.played_fillers.clone())
             .unwrap_or_default()
     }
 
@@ -1388,6 +1611,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     kv_compacted: false,
                     kv_compaction: None,
                     tool_trigger: None,
+                    cancelled_external_speak: None,
                 })
             };
             if let Ok(ref out) = outcome {
@@ -1544,6 +1768,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                 kv_compacted: true,
                 kv_compaction: None,
                 tool_trigger: None,
+                cancelled_external_speak: None,
             }))
         })();
         Box::pin(async move { res })
@@ -1618,6 +1843,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     kv_compacted: true,
                     kv_compaction: None,
                     tool_trigger: None,
+                    cancelled_external_speak: None,
                 })
             };
             if let Some(ref out) = spoken
@@ -1692,6 +1918,213 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
         Box::pin(async move { res })
     }
 
+    fn recent_conversation_context<'a>(
+        &'a self,
+        max_turns: usize,
+    ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
+        let res = (|| {
+            let g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            Ok(ConversationContextSnapshot {
+                session_summary: g.text_history.session_summary().map(ToString::to_string),
+                recent_entries: g.text_history.recent_entries(max_turns),
+            })
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn begin_external_speak<'a>(
+        &'a self,
+        turn_epoch: u64,
+        user_text: String,
+        source: String,
+        initial_clause: Option<String>,
+    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            if turn_epoch != g.turn_epoch {
+                return Ok(None);
+            }
+            let mut clauses = Vec::new();
+            let text_delta = initial_clause
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    clauses.push(s.to_string());
+                    s.to_string()
+                })
+                .unwrap_or_default();
+            g.active_external_speak = Some((turn_epoch, user_text, source, clauses, false));
+            let chunk_index = g.next_chunk_index;
+            g.next_chunk_index += 1;
+            let pcm = if text_delta.is_empty() {
+                vec![0.0_f32; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK]
+            } else {
+                vec![0.15_f32; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK]
+            };
+            let out = LiveP1aChunkOutput {
+                chunk_index,
+                turn_id: turn_epoch,
+                state: P1aLiveState::Speaking,
+                event: Some("EXTERNAL_SPEAK_ONSET".into()),
+                flush_playback: false,
+                text_delta,
+                audio_pcm_24k: Some(pcm),
+                p_spk: 0.0,
+                p_bc: 0.0,
+                p_barge: 0.0,
+                rms_db: -40.0,
+                snr_db: 0.0,
+                is_speech: false,
+                latency_ms: 4.0,
+                gate_ms: 0.0,
+                ttfa_mixed_ms: Some(4.0),
+                ttfa_first_audio_ms: Some(6.0),
+                audio_temperature: g.audio_temperature,
+                clause_index: 1,
+                turn_audio_ms: 160,
+                echo_corr: 0.0,
+                echo_resid_rms_db: -40.0,
+                echo_suppressed: false,
+                needs_post_turn_asr: false,
+                has_pending_idle_asr: false,
+                ready_for_idle_asr: false,
+                skipped_user_transcripts: Vec::new(),
+                kv_compacted: false,
+                kv_compaction: None,
+                tool_trigger: None,
+                cancelled_external_speak: None,
+            };
+            g.runtime_stats.record_chunk_outcome(
+                P1aLiveState::Speaking,
+                out.event.as_deref(),
+                false,
+                false,
+            );
+            Ok(Some(out))
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn push_external_clause<'a>(
+        &'a self,
+        turn_epoch: u64,
+        clause_text: String,
+    ) -> P1aSessionFuture<'a, Result<bool>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            if turn_epoch != g.turn_epoch {
+                return Ok(false);
+            }
+            let Some((ep, _, _, clauses, eof)) = g.active_external_speak.as_mut() else {
+                return Ok(false);
+            };
+            if *ep != turn_epoch || *eof || clause_text.trim().is_empty() {
+                return Ok(false);
+            }
+            clauses.push(clause_text.trim().to_string());
+            Ok(true)
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn finish_external_stream<'a>(&'a self, turn_epoch: u64) -> P1aSessionFuture<'a, Result<bool>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            if turn_epoch != g.turn_epoch {
+                return Ok(false);
+            }
+            let Some((ep, _, _, _, eof)) = g.active_external_speak.as_mut() else {
+                return Ok(false);
+            };
+            if *ep != turn_epoch {
+                return Ok(false);
+            }
+            *eof = true;
+            Ok(true)
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn cancel_external_speak<'a>(
+        &'a self,
+        turn_epoch: u64,
+    ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            let matches = g
+                .active_external_speak
+                .as_ref()
+                .is_some_and(|(ep, _, _, _, _)| *ep == turn_epoch);
+            if !matches {
+                return Ok(None);
+            }
+            let (ep, user_text, source, clauses, _) = g.active_external_speak.take().unwrap();
+            let spoken_prefix = clauses.join("");
+            if !spoken_prefix.trim().is_empty() {
+                g.text_history.push_turn(&user_text, &spoken_prefix);
+            }
+            Ok(Some(ExternalSpeakCancellation {
+                turn_epoch: ep,
+                source,
+                spoken_prefix,
+            }))
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn play_filler_clip<'a>(
+        &'a self,
+        turn_epoch: u64,
+        chunks_i16: Vec<Vec<i16>>,
+    ) -> P1aSessionFuture<'a, Result<Option<Vec<i16>>>> {
+        let res = (|| {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
+            if turn_epoch != g.turn_epoch {
+                return Ok(None);
+            }
+            let first = chunks_i16.into_iter().find(|c| !c.is_empty());
+            if let Some(ref c) = first {
+                g.played_fillers.push((turn_epoch, c.len()));
+            }
+            Ok(first)
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn register_external_filler_playback(
+        &self,
+        turn_epoch: u64,
+        emitted_first_chunk_i16: Vec<i16>,
+        _remaining_chunks_i16: Vec<Vec<i16>>,
+    ) {
+        if let Ok(mut g) = self.inner.lock()
+            && turn_epoch == g.turn_epoch
+            && !emitted_first_chunk_i16.is_empty()
+        {
+            g.played_fillers
+                .push((turn_epoch, emitted_first_chunk_i16.len()));
+        }
+    }
+
     fn poll_pending_announcement<'a>(
         &'a self,
         external_idle_ms: u64,
@@ -1747,6 +2180,7 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
                     kv_compacted: true,
                     kv_compaction: None,
                     tool_trigger: None,
+                    cancelled_external_speak: None,
                 })
             };
             if let Some(ref out) = spoken {
@@ -1828,6 +2262,7 @@ struct ReadyMetadata {
     tools_enabled: bool,
     tool_count: usize,
     filler_clips: Vec<Vec<i16>>,
+    thinking_filler_clips: Vec<Vec<i16>>,
 }
 
 /// Static server metadata advertised by `GET /api/health` and the WebSocket `ready` frame.
@@ -2351,15 +2786,16 @@ impl ForegroundToolCoordinator {
                     .or_else(|| call.arguments.get("task"))
                     .cloned()
                     .unwrap_or_else(|| user_text.clone());
-                let history = self
+                let ctx = self
                     .session
-                    .recent_text_history(MAX_BACKEND_HISTORY_TURNS)
+                    .recent_conversation_context(MAX_BACKEND_HISTORY_TURNS)
                     .await
                     .unwrap_or_default();
                 self.tool_runtime.background_hub.submit_delegation(
                     goal,
                     user_text.clone(),
-                    history,
+                    ctx.session_summary,
+                    ctx.recent_entries,
                     push_tx.clone(),
                 )
             } else {
@@ -2539,11 +2975,13 @@ impl ForegroundToolCoordinator {
                     _ = &mut filler_sleep, if !filler_sent => {
                         filler_sent = true;
                         if coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch {
-                            for chunk_i16 in coord.tool_runtime.filler_cache.next_clip_i16_chunks() {
-                                if coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch {
-                                    break;
-                                }
-                                let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(chunk_i16));
+                            let chunks_i16 = coord.tool_runtime.filler_cache.next_clip_i16_chunks();
+                            if !chunks_i16.is_empty()
+                                && let Ok(Some(first_chunk_i16)) =
+                                    coord.session.play_filler_clip(turn_epoch, chunks_i16).await
+                                && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
+                            {
+                                let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
                             }
                         }
                     }
@@ -3637,8 +4075,12 @@ async fn handle_ws_session_async(
                                     res = &mut asr_fut => break res,
                                     _ = &mut filler_timer, if !routing_filler_sent => {
                                         routing_filler_sent = true;
-                                        for chunk_i16 in state.tool_runtime.filler_cache.next_clip_i16_chunks() {
-                                            let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(chunk_i16));
+                                        let mut chunks_i16 = state.tool_runtime.filler_cache.next_clip_i16_chunks();
+                                        if !chunks_i16.is_empty() {
+                                            let first = chunks_i16.remove(0);
+                                            let turn_ep = out.tool_trigger.as_ref().map(|t| t.turn_epoch).unwrap_or(0);
+                                            let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first.clone()));
+                                            state.session.register_external_filler_playback(turn_ep, first, chunks_i16);
                                         }
                                     }
                                 }
@@ -3736,8 +4178,14 @@ async fn handle_ws_session_async(
                                             dec = &mut route_fut => break dec,
                                             _ = &mut route_timer, if !routing_filler_sent => {
                                                 routing_filler_sent = true;
-                                                for chunk_i16 in state.tool_runtime.filler_cache.next_clip_i16_chunks() {
-                                                    let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(chunk_i16));
+                                                let chunks_i16 = state.tool_runtime.filler_cache.next_clip_i16_chunks();
+                                                if !chunks_i16.is_empty()
+                                                    && let Ok(Some(first_chunk_i16)) = state
+                                                        .session
+                                                        .play_filler_clip(trigger.turn_epoch, chunks_i16)
+                                                        .await
+                                                {
+                                                    let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
                                                 }
                                             }
                                         }
@@ -3934,6 +4382,18 @@ async fn handle_ws_session_async(
                                     Some("YIELD_BARGE_IN" | "SPEAK_ONSET")
                                 )
                             {
+                                if let Some(ref cancel) = out.cancelled_external_speak {
+                                    state.event_logger.log(
+                                        my_epoch,
+                                        "external_speak_cancelled",
+                                        json!({
+                                            "turn_epoch": cancel.turn_epoch,
+                                            "source": cancel.source,
+                                            "spoken_prefix": cancel.spoken_prefix,
+                                            "reason": "user_barge_in",
+                                        }),
+                                    );
+                                }
                                 tool_coordinator.cancel_active_for_barge_in(&push_tx).await;
                             }
                         }
@@ -4476,7 +4936,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 match engine.prewarm_tool_filler_clips(effective_spec.seed) {
                     Ok(clips) => {
                         eprintln!(
-                            "[lfm3-duplex serve-p1a] Pre-warmed {} memory filler clip(s) in pure audio mode",
+                            "[lfm3-duplex serve-p1a] Pre-warmed {} memory tool filler clip(s) in pure audio mode",
                             clips.len()
                         );
                         clips
@@ -4488,6 +4948,21 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 }
             } else {
                 Vec::new()
+            };
+            let thinking_filler_clips = match engine
+                .prewarm_thinking_filler_clips(effective_spec.seed)
+            {
+                Ok(clips) => {
+                    eprintln!(
+                        "[lfm3-duplex serve-p1a] Pre-warmed {} memory thinking filler clip(s) in pure audio mode",
+                        clips.len()
+                    );
+                    clips
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
             };
             eprintln!(
                 "[lfm3-duplex serve-p1a] Metal/Codec warmup complete in {:.2}s",
@@ -4504,6 +4979,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 tools_enabled: engine.tools_enabled(),
                 tool_count: engine.tool_count(),
                 filler_clips,
+                thinking_filler_clips,
             };
 
             let mut session = match LiveP1aSession::new(
@@ -4620,6 +5096,66 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                         let entries = session.recent_text_history(max_turns);
                         let _ = reply.send(Ok(entries));
                     }
+                    WorkerCmd::RecentConversationContext { max_turns, reply } => {
+                        let ctx = session.recent_conversation_context(max_turns);
+                        let _ = reply.send(Ok(ctx));
+                    }
+                    WorkerCmd::BeginExternalSpeak {
+                        turn_epoch,
+                        user_text,
+                        source,
+                        initial_clause,
+                        reply,
+                    } => {
+                        let res = session.begin_external_speak(
+                            turn_epoch,
+                            &user_text,
+                            &source,
+                            initial_clause.as_deref(),
+                        );
+                        if let Ok(mut guard) = worker_stats.lock() {
+                            *guard = session.runtime_stats();
+                        }
+                        let _ = reply.send(res);
+                    }
+                    WorkerCmd::PushExternalClause {
+                        turn_epoch,
+                        clause_text,
+                        reply,
+                    } => {
+                        let res = session.push_external_clause(turn_epoch, &clause_text);
+                        let _ = reply.send(res);
+                    }
+                    WorkerCmd::FinishExternalStream { turn_epoch, reply } => {
+                        let res = session.finish_external_stream(turn_epoch);
+                        let _ = reply.send(res);
+                    }
+                    WorkerCmd::CancelExternalSpeak { turn_epoch, reply } => {
+                        let res = session.cancel_external_speak(turn_epoch);
+                        if let Ok(mut guard) = worker_stats.lock() {
+                            *guard = session.runtime_stats();
+                        }
+                        let _ = reply.send(res);
+                    }
+                    WorkerCmd::PlayFillerClip {
+                        turn_epoch,
+                        chunks_i16,
+                        reply,
+                    } => {
+                        let res = session.play_filler_clip(turn_epoch, chunks_i16);
+                        let _ = reply.send(res);
+                    }
+                    WorkerCmd::RegisterExternalFillerPlayback {
+                        turn_epoch,
+                        emitted_first_chunk_i16,
+                        remaining_chunks_i16,
+                    } => {
+                        let _ = session.register_external_filler_playback(
+                            turn_epoch,
+                            &emitted_first_chunk_i16,
+                            remaining_chunks_i16,
+                        );
+                    }
                     WorkerCmd::PollPendingAnnouncement {
                         external_idle_ms,
                         reply,
@@ -4695,7 +5231,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let tool_runtime = P1aToolRuntimeHandle {
         registry: tool_registry,
         tool_router,
-        filler_cache: Arc::new(FillerAudioCache::from_i16_clips(ready.filler_clips)),
+        filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips(
+            ready.filler_clips,
+            ready.thinking_filler_clips,
+        )),
         filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
         confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
         background_hub,
@@ -5349,6 +5888,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
         port.push_asr_outcome(Ok(Some(LiveUserTranscript {
             turn_id: 1,
@@ -6009,6 +6549,7 @@ mod tests {
                             kv_compacted: false,
                             kv_compaction: None,
                             tool_trigger: None,
+                            cancelled_external_speak: None,
                         }));
                     }
                     WorkerCmd::RunPostTurnAsr { reply } => {
@@ -6043,6 +6584,25 @@ mod tests {
                     WorkerCmd::RecentTextHistory { reply, .. } => {
                         let _ = reply.send(Ok(Vec::new()));
                     }
+                    WorkerCmd::RecentConversationContext { reply, .. } => {
+                        let _ = reply.send(Ok(ConversationContextSnapshot::default()));
+                    }
+                    WorkerCmd::BeginExternalSpeak { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    WorkerCmd::PushExternalClause { reply, .. } => {
+                        let _ = reply.send(Ok(false));
+                    }
+                    WorkerCmd::FinishExternalStream { reply, .. } => {
+                        let _ = reply.send(Ok(false));
+                    }
+                    WorkerCmd::CancelExternalSpeak { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    WorkerCmd::PlayFillerClip { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    WorkerCmd::RegisterExternalFillerPlayback { .. } => {}
                     WorkerCmd::PollPendingAnnouncement { reply, .. } => {
                         let _ = reply.send(Ok(None));
                     }
@@ -6188,6 +6748,7 @@ mod tests {
                 user_text: user_text.to_string(),
                 call,
             }),
+            cancelled_external_speak: None,
         }
     }
 
@@ -6457,6 +7018,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
 
         let mut registry = ToolRegistry::with_builtins();
@@ -6838,6 +7400,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
         // Chunk 2: hard barge-in bumping turn_epoch while bg-1 is STILL running (must NOT cancel bg-1!).
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -6871,6 +7434,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
         // Chunk 3: user goes silent (Listening, is_speech=false), then STOPS sending PCM (mic paused!).
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -6904,6 +7468,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
 
         let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig {
@@ -7638,6 +8203,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
         // Chunk 1: Fast back-to-back Turn 2 EOS overwrites Turn 1 -> emits skipped turn 1 immediately.
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -7671,6 +8237,7 @@ mod tests {
             kv_compacted: true,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
         // Chunk 2: 2nd silent listening chunk -> ready_for_idle_asr = true!
         port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
@@ -7704,6 +8271,7 @@ mod tests {
             kv_compacted: false,
             kv_compaction: None,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }));
         port.push_asr_outcome(Ok(Some(LiveUserTranscript {
             turn_id: 2,
@@ -8050,5 +8618,78 @@ mod tests {
         ws2.send_close().await;
         assert_eq!(ws2.recv_raw().await, Some(WsMessage::Close));
         server_pa.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_port_exposes_external_speak_filler_and_session_summary_context() {
+        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        port.seed_qa_history("第一轮问候", "你好，有什么可以帮你？");
+        // Apply a Session summary and verify `recent_conversation_context` carries it.
+        assert!(
+            port.apply_session_summary(0, 1, "用户正在设计 Rust 全双工语音系统。".into())
+                .await
+                .unwrap()
+        );
+        let ctx = port.recent_conversation_context(5).await.unwrap();
+        assert_eq!(
+            ctx.session_summary.as_deref(),
+            Some("用户正在设计 Rust 全双工语音系统。")
+        );
+        assert_eq!(ctx.recent_entries.len(), 1);
+
+        // External speak lifecycle on P1aSessionPort with turn_epoch fencing.
+        let epoch = port.bump_turn_epoch().await.unwrap();
+        assert_eq!(epoch, 1);
+        let onset = port
+            .begin_external_speak(
+                epoch,
+                "解释分布式共识".into(),
+                "model_escalation".into(),
+                Some("分布式共识的核心是容错。".into()),
+            )
+            .await
+            .unwrap()
+            .expect("onset");
+        assert_eq!(onset.event.as_deref(), Some("EXTERNAL_SPEAK_ONSET"));
+        assert_eq!(onset.text_delta, "分布式共识的核心是容错。");
+
+        // Stale epoch push is rejected; active epoch push succeeds.
+        assert!(
+            !port
+                .push_external_clause(epoch - 1, "过期分句".into())
+                .await
+                .unwrap()
+        );
+        assert!(
+            port.push_external_clause(epoch, "常见算法包括 Raft。".into())
+                .await
+                .unwrap()
+        );
+        let cancelled = port
+            .cancel_external_speak(epoch)
+            .await
+            .unwrap()
+            .expect("cancelled");
+        assert_eq!(cancelled.turn_epoch, epoch);
+        assert_eq!(cancelled.source, "model_escalation");
+        assert_eq!(
+            cancelled.spoken_prefix,
+            "分布式共识的核心是容错。常见算法包括 Raft。"
+        );
+
+        // Pre-cached filler playback enforces turn_epoch fence.
+        assert!(
+            port.play_filler_clip(epoch - 1, vec![vec![555i16; 320]])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let first = port
+            .play_filler_clip(epoch, vec![vec![555i16; 320]])
+            .await
+            .unwrap()
+            .expect("filler chunk 0");
+        assert_eq!(first.len(), 320);
+        assert_eq!(port.played_fillers(), vec![(epoch, 320)]);
     }
 }

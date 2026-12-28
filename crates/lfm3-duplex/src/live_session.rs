@@ -28,9 +28,9 @@ use crate::{
     },
     p1a_gate::CausalAcousticStateV2,
     p1a_stepper::{
-        BARGE_RING_CAPACITY, BargeInFilterDecision, CompactedHistoryPayload, KvCompactionStats,
-        ListeningPreAction, P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer,
-        P1aStepHooks, TurnEndKvAction,
+        BARGE_RING_CAPACITY, BargeInFilterDecision, CompactedHistoryPayload,
+        ExternalSpeakCancellation, KvCompactionStats, ListeningPreAction, P1aCoreMode,
+        P1aCoreStepper, P1aFrontModel, P1aGateScorer, P1aStepHooks, TurnEndKvAction,
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
     tool_runtime::{
@@ -180,6 +180,14 @@ impl LiveUserTranscript {
     }
 }
 
+/// Pure-text conversation context snapshot (optional rolling `Session summary` + near-window
+/// `LiveTextHistory` entries) shared by `Backend delegation` and foreground `Model escalation`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConversationContextSnapshot {
+    pub session_summary: Option<String>,
+    pub recent_entries: Vec<LiveHistoryEntry>,
+}
+
 /// Output produced by one 160 ms step of `LiveP1aSession`.
 #[derive(Clone, Debug)]
 pub struct LiveP1aChunkOutput {
@@ -218,6 +226,9 @@ pub struct LiveP1aChunkOutput {
     pub kv_compacted: bool,
     pub kv_compaction: Option<KvCompactionStats>,
     pub tool_trigger: Option<ForegroundToolTrigger>,
+    /// Populated when `YIELD_BARGE_IN` interrupts an active external streaming speak turn so
+    /// the server can immediately abort the upstream SSE HTTP stream.
+    pub cancelled_external_speak: Option<ExternalSpeakCancellation>,
 }
 
 struct PendingPostTurnAsr {
@@ -248,6 +259,7 @@ pub struct LiveP1aStepHooks {
     active_tool_speak_call_id: Option<String>,
     active_direct_user_text: Option<String>,
     active_announcement_task_id: Option<String>,
+    active_external_speak: Option<(u64, String, String)>,
     pending_announcements: PendingAnnouncementQueue,
     live_text_history: LiveTextHistory,
     completed_turns: usize,
@@ -280,6 +292,7 @@ impl LiveP1aStepHooks {
             active_tool_speak_call_id: None,
             active_direct_user_text: None,
             active_announcement_task_id: None,
+            active_external_speak: None,
             pending_announcements: PendingAnnouncementQueue::new(),
             live_text_history: LiveTextHistory::default(),
             completed_turns: 0,
@@ -427,6 +440,7 @@ impl LiveP1aStepHooks {
     fn begin_tool_response_speak(&mut self, call_id: &str) {
         self.active_tool_speak_call_id = Some(call_id.to_string());
         self.active_direct_user_text = None;
+        self.active_external_speak = None;
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
@@ -437,6 +451,7 @@ impl LiveP1aStepHooks {
     fn begin_direct_text_speak(&mut self, user_text: &str) {
         self.active_tool_speak_call_id = None;
         self.active_direct_user_text = Some(user_text.to_string());
+        self.active_external_speak = None;
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
         self.echo_guard.reset_barge_streak();
@@ -473,6 +488,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.active_tool_speak_call_id = None;
         self.active_direct_user_text = None;
         self.active_announcement_task_id = None;
+        self.active_external_speak = None;
         self.pending_announcements.clear();
         self.live_text_history.clear();
         self.completed_turns = 0;
@@ -557,6 +573,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
 
     fn on_speak_onset(&mut self) {
         self.current_turn_id += 1;
+        self.active_external_speak = None;
         let turn_pcm = self.turn_audio_buf.take_turn_pcm();
         self.pending_asr_turn = Some((self.current_turn_id, turn_pcm));
         self.current_turn_asst_text.clear();
@@ -628,6 +645,16 @@ impl P1aStepHooks for LiveP1aStepHooks {
             };
         }
 
+        if let Some((_turn_epoch, user_text, _source)) = self.active_external_speak.take() {
+            let spoken = std::mem::take(&mut self.current_turn_asst_text);
+            if !spoken.trim().is_empty() {
+                self.live_text_history.push_turn(&user_text, &spoken);
+            }
+            return TurnEndKvAction::CompactNow {
+                reprime_audio_encoder: true,
+            };
+        }
+
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
             let asst_text = std::mem::take(&mut self.current_turn_asst_text);
             self.live_text_history
@@ -691,6 +718,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         );
         self.active_announcement_task_id = Some(announcement.task_id.clone());
         self.active_tool_speak_call_id = None;
+        self.active_external_speak = None;
         self.idle_tracker.reset_turn();
         self.current_turn_asst_text.clear();
         self.turn_audio_samples_emitted = 0;
@@ -699,10 +727,106 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.kv_needs_listening_restore = false;
     }
 
+    fn on_external_speak_onset(&mut self, turn_epoch: u64, user_text: &str, source: &str) {
+        self.active_tool_speak_call_id = None;
+        self.active_direct_user_text = None;
+        self.active_announcement_task_id = None;
+        self.active_external_speak = Some((turn_epoch, user_text.to_string(), source.to_string()));
+        self.current_turn_asst_text.clear();
+        self.turn_audio_samples_emitted = 0;
+        self.echo_guard.reset_barge_streak();
+        self.pending_user_pcm.clear();
+        self.idle_tracker.reset_turn();
+        self.kv_needs_listening_restore = false;
+    }
+
+    fn on_external_speak_barge_in(
+        &mut self,
+        _turn_epoch: u64,
+        _source: &str,
+        replay_chunks: usize,
+    ) -> (TurnEndKvAction, String) {
+        self.active_tool_speak_call_id = None;
+        self.active_direct_user_text = None;
+        self.active_announcement_task_id = None;
+        self.kv_needs_listening_restore = false;
+        let spoken_prefix = std::mem::take(&mut self.current_turn_asst_text);
+        if let Some((_ep, user_text, _src)) = self.active_external_speak.take()
+            && !spoken_prefix.trim().is_empty()
+        {
+            self.live_text_history.push_turn(&user_text, &spoken_prefix);
+        }
+        let pcm_skip = self.pending_user_pcm.len().saturating_sub(replay_chunks);
+        self.turn_audio_buf.seed_from_chunks(
+            self.pending_user_pcm
+                .iter()
+                .skip(pcm_skip)
+                .map(Vec::as_slice),
+        );
+        self.pending_user_pcm.clear();
+        self.completed_turns += 1;
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+        (
+            TurnEndKvAction::CompactNow {
+                reprime_audio_encoder: false,
+            },
+            spoken_prefix,
+        )
+    }
+
+    fn on_external_speak_cancelled(&mut self, _turn_epoch: u64) -> String {
+        self.active_tool_speak_call_id = None;
+        self.active_direct_user_text = None;
+        self.active_announcement_task_id = None;
+        self.kv_needs_listening_restore = false;
+        let spoken_prefix = std::mem::take(&mut self.current_turn_asst_text);
+        if let Some((_ep, user_text, _src)) = self.active_external_speak.take()
+            && !spoken_prefix.trim().is_empty()
+        {
+            self.live_text_history.push_turn(&user_text, &spoken_prefix);
+            self.completed_turns += 1;
+        }
+        self.pending_user_pcm.clear();
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+        spoken_prefix
+    }
+
+    fn on_filler_speak_onset(&mut self) {
+        self.echo_guard.reset_barge_streak();
+        self.pending_user_pcm.clear();
+        self.idle_tracker.reset_turn();
+    }
+
+    fn on_filler_speak_finished(&mut self) {
+        self.pending_user_pcm.clear();
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+    }
+
+    fn on_filler_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
+        self.kv_needs_listening_restore = false;
+        let pcm_skip = self.pending_user_pcm.len().saturating_sub(replay_chunks);
+        self.turn_audio_buf.seed_from_chunks(
+            self.pending_user_pcm
+                .iter()
+                .skip(pcm_skip)
+                .map(Vec::as_slice),
+        );
+        self.pending_user_pcm.clear();
+        self.idle_tracker.reset_turn();
+        self.mic_conditioner.reset_turn_keep_noise_floor();
+        TurnEndKvAction::CompactNow {
+            reprime_audio_encoder: false,
+        }
+    }
+
     fn on_barge_in_yield(&mut self, replay_chunks: usize) -> TurnEndKvAction {
         self.active_tool_speak_call_id = None;
         self.active_direct_user_text = None;
         self.active_announcement_task_id = None;
+        self.active_external_speak = None;
         self.kv_needs_listening_restore = false;
         self.current_turn_asst_text.clear();
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
@@ -906,6 +1030,201 @@ where
             .recent_entries(max_turns)
     }
 
+    /// Returns the pure-text conversation context snapshot (`Session summary` + up to `max_turns`
+    /// recent `LiveHistoryEntry` items) shared by `Backend delegation` and `Model escalation`.
+    pub fn recent_conversation_context(&self, max_turns: usize) -> ConversationContextSnapshot {
+        let hist = self.stepper.hooks().text_history();
+        ConversationContextSnapshot {
+            session_summary: hist.session_summary().map(ToString::to_string),
+            recent_entries: hist.recent_entries(max_turns),
+        }
+    }
+
+    /// Opens an external streaming `ClauseAudio` pure `audio` TTS speaking turn (e.g. foreground
+    /// `Model escalation`) fenced by `turn_epoch`. Returns `Ok(None)` if `turn_epoch` is stale or
+    /// another non-filler speaking turn is active.
+    pub fn begin_external_speak(
+        &mut self,
+        turn_epoch: u64,
+        user_text: &str,
+        source: &str,
+        initial_clause: Option<&str>,
+    ) -> Result<Option<LiveP1aChunkOutput>> {
+        if turn_epoch != self.turn_epoch {
+            return Ok(None);
+        }
+        let c_idx = self.chunk_index;
+        let Some(step) = self.stepper.begin_external_speak_step(
+            c_idx,
+            turn_epoch,
+            user_text,
+            source,
+            initial_clause,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.chunk_index += 1;
+
+        let event: Option<String> = step
+            .events
+            .last()
+            .and_then(|e| e.get("event"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let live_state = if step.mode_after == P1aCoreMode::Speaking
+            || matches!(
+                event.as_deref(),
+                Some("EXTERNAL_SPEAK_ONSET" | "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+            ) {
+            P1aLiveState::Speaking
+        } else {
+            P1aLiveState::Listening
+        };
+        let health_state = match step.mode_after {
+            P1aCoreMode::Listening => P1aLiveState::Listening,
+            P1aCoreMode::Speaking => P1aLiveState::Speaking,
+        };
+        self.runtime_stats.record_chunk_outcome(
+            health_state,
+            event.as_deref(),
+            false,
+            step.kv_compacted,
+        );
+
+        let turn_id = self.stepper.hooks().current_turn_id();
+        let clause_index = self.stepper.front().clause_index();
+        let turn_audio_ms = self.stepper.hooks().turn_audio_ms();
+        let ttfa_mixed_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_mixed_start_ms);
+        let ttfa_first_audio_ms = step.ttfa.as_ref().and_then(|t| t.ttfa_first_audio_ms);
+
+        Ok(Some(LiveP1aChunkOutput {
+            chunk_index: step.chunk_index,
+            turn_id,
+            state: live_state,
+            event,
+            flush_playback: false,
+            text_delta: step.spoken_text,
+            audio_pcm_24k: step.audio_pcm_24k,
+            p_spk: 0.0,
+            p_bc: 0.0,
+            p_barge: 0.0,
+            rms_db: step.rms_db,
+            snr_db: step.snr_db,
+            is_speech: false,
+            latency_ms: step.latency_ms,
+            gate_ms: 0.0,
+            ttfa_mixed_ms,
+            ttfa_first_audio_ms,
+            audio_temperature: self.stepper.audio_temperature(),
+            clause_index,
+            turn_audio_ms,
+            echo_corr: 0.0,
+            echo_resid_rms_db: step.echo_resid_rms_db,
+            echo_suppressed: false,
+            needs_post_turn_asr: false,
+            has_pending_idle_asr: self.stepper.hooks().has_pending_idle_asr(),
+            ready_for_idle_asr: false,
+            skipped_user_transcripts: self.stepper.hooks_mut().take_skipped_user_transcripts(),
+            kv_compacted: step.kv_compacted,
+            kv_compaction: step.kv_compaction,
+            tool_trigger: None,
+            cancelled_external_speak: None,
+        }))
+    }
+
+    /// Appends one external Chinese clause to the active external speaking turn iff `turn_epoch`
+    /// matches `self.turn_epoch` and the active external speak epoch. Stale epochs are dropped.
+    pub fn push_external_clause(&mut self, turn_epoch: u64, clause_text: &str) -> Result<bool> {
+        if turn_epoch != self.turn_epoch {
+            return Ok(false);
+        }
+        self.stepper.push_external_clause(turn_epoch, clause_text)
+    }
+
+    /// Marks upstream external SSE stream EOF iff `turn_epoch` matches the active turn.
+    pub fn finish_external_stream(&mut self, turn_epoch: u64) -> Result<bool> {
+        if turn_epoch != self.turn_epoch {
+            return Ok(false);
+        }
+        self.stepper.finish_external_stream(turn_epoch)
+    }
+
+    /// Cancels an active external speaking turn for `turn_epoch`, flushing unplayed clauses,
+    /// committing any already-spoken prefix to `LiveTextHistory`, and restoring listening KV.
+    pub fn cancel_external_speak(
+        &mut self,
+        turn_epoch: u64,
+    ) -> Result<Option<ExternalSpeakCancellation>> {
+        let cancelled = self.stepper.cancel_external_speak(turn_epoch)?;
+        if cancelled.is_some() {
+            self.runtime_stats.record_chunk_outcome(
+                P1aLiveState::Listening,
+                Some("EXTERNAL_SPEAK_CANCELLED"),
+                false,
+                true,
+            );
+        }
+        Ok(cancelled)
+    }
+
+    /// Starts echo-guarded and barge-in-controlled playback of a pre-cached filler clip iff
+    /// `turn_epoch == self.turn_epoch` and the session is currently `Listening`.
+    /// Returns the first 160 ms `i16` chunk to push immediately (already registered in
+    /// `LiveEchoGuard`); remaining chunks stream smoothly via subsequent `step_chunk` calls.
+    pub fn play_filler_clip(
+        &mut self,
+        turn_epoch: u64,
+        chunks_i16: Vec<Vec<i16>>,
+    ) -> Result<Option<Vec<i16>>> {
+        if turn_epoch != self.turn_epoch {
+            return Ok(None);
+        }
+        let non_empty_i16: Vec<Vec<i16>> =
+            chunks_i16.into_iter().filter(|c| !c.is_empty()).collect();
+        let Some((first_i16, _)) = non_empty_i16.split_first() else {
+            return Ok(None);
+        };
+        let first_out = first_i16.clone();
+        let chunks_f32: Vec<Vec<f32>> = non_empty_i16
+            .into_iter()
+            .map(|c| c.into_iter().map(|s| (s as f32) / 32_768.0).collect())
+            .collect();
+        let c_idx = self.chunk_index;
+        let Some(_step) = self
+            .stepper
+            .start_filler_playback_step(c_idx, turn_epoch, chunks_f32)?
+        else {
+            return Ok(None);
+        };
+        self.chunk_index += 1;
+        Ok(Some(first_out))
+    }
+
+    /// Registers an already-emitted filler chunk 0 + remaining chunks into `LiveEchoGuard` and
+    /// `ActiveSpeakKind::Filler` (used when the grace timer fired while GPU worker was busy).
+    pub fn register_external_filler_playback(
+        &mut self,
+        turn_epoch: u64,
+        emitted_first_chunk_i16: &[i16],
+        remaining_chunks_i16: Vec<Vec<i16>>,
+    ) -> bool {
+        if turn_epoch != self.turn_epoch || emitted_first_chunk_i16.is_empty() {
+            return false;
+        }
+        let first_f32: Vec<f32> = emitted_first_chunk_i16
+            .iter()
+            .map(|&s| (s as f32) / 32_768.0)
+            .collect();
+        let rem_f32: Vec<Vec<f32>> = remaining_chunks_i16
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .map(|c| c.into_iter().map(|s| (s as f32) / 32_768.0).collect())
+            .collect();
+        self.stepper
+            .register_already_emitted_filler(turn_epoch, &first_f32, rem_f32)
+    }
+
     pub fn attach_pending_announcements(&mut self, queue: PendingAnnouncementQueue) {
         self.stepper.hooks_mut().set_pending_announcements(queue);
     }
@@ -1002,6 +1321,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }))
     }
 
@@ -1223,6 +1543,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }))
     }
 
@@ -1310,6 +1631,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger: None,
+            cancelled_external_speak: None,
         }))
     }
 
@@ -1387,8 +1709,10 @@ where
         }
 
         let live_state = if tool_trigger.is_some()
-            || event.as_deref() == Some("TOOL_CALL_PARSE_ERROR")
-        {
+            || matches!(
+                event.as_deref(),
+                Some("TOOL_CALL_PARSE_ERROR" | "FILLER_END")
+            ) {
             P1aLiveState::Listening
         } else if step.flush_playback || event.as_deref() == Some("YIELD_BARGE_IN") {
             P1aLiveState::BargeIn
@@ -1494,6 +1818,7 @@ where
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
             tool_trigger,
+            cancelled_external_speak: step.cancelled_external_speak,
         })
     }
 }
@@ -2796,5 +3121,424 @@ mod tests {
         );
         assert_eq!(session.text_history().turns()[1].0, "第二轮的真实问题");
         assert!(!session.stepper().hooks().has_pending_idle_asr());
+    }
+
+    #[test]
+    fn external_streaming_clauses_handle_underrun_silence_wait_and_commit_full_spoken_text_on_eof()
+    {
+        let gate_cfg = P1aGateConfigV2 {
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![ScriptedChunkSignal::default(); 12];
+        let mut front = InMemoryP1aFrontModel::new(signals, []);
+        front.set_external_chunks_per_clause(2);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(gate_cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+        let sil = silence_chunk();
+        let epoch = session.turn_epoch();
+
+        // Start external streaming speak turn with clause 1 (2 chunks = 320 ms).
+        let onset = session
+            .begin_external_speak(
+                epoch,
+                "解释量子纠缠原理",
+                "model_escalation",
+                Some("量子纠缠是量子力学中的核心现象，"),
+            )
+            .unwrap()
+            .expect("onset output");
+        assert_eq!(onset.state, P1aLiveState::Speaking);
+        assert_eq!(onset.event.as_deref(), Some("EXTERNAL_SPEAK_ONSET"));
+        assert_eq!(onset.text_delta, "量子纠缠是量子力学中的核心现象，");
+        let pcm0 = onset.audio_pcm_24k.as_ref().expect("clause 1 chunk 0 pcm");
+        assert_eq!(pcm0.len(), AUDIO_OUT_SAMPLES_PER_CHUNK);
+        assert!(pcm0.iter().any(|&s| s.abs() > 1e-3));
+        assert!(session.stepper().is_external_speaking());
+
+        // Chunk 1: continuation of clause 1.
+        let c1 = session.step_chunk(&sil).unwrap();
+        assert_eq!(c1.state, P1aLiveState::Speaking);
+        assert!(c1.text_delta.is_empty());
+        assert!(
+            c1.audio_pcm_24k
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|&s| s.abs() > 1e-3)
+        );
+        assert!(session.stepper().is_external_speaking());
+
+        // Underrun wait (upstream SSE hasn't sent clause 2 yet and !stream_eof):
+        // must output 160 ms silence frames while keeping SPEAKING state alive.
+        for _ in 0..2 {
+            let wait = session.step_chunk(&sil).unwrap();
+            assert_eq!(wait.state, P1aLiveState::Speaking);
+            assert!(wait.text_delta.is_empty());
+            assert!(wait.event.is_none());
+            let pcm_w = wait
+                .audio_pcm_24k
+                .as_ref()
+                .expect("160 ms underrun silence");
+            assert_eq!(pcm_w.len(), AUDIO_OUT_SAMPLES_PER_CHUNK);
+            assert!(pcm_w.iter().all(|&s| s == 0.0));
+            assert!(session.stepper().is_external_speaking());
+        }
+
+        // Clause 2 arrives dynamically from upstream SSE + stream EOF signaled.
+        assert!(
+            session
+                .push_external_clause(epoch, "两个纠缠粒子即使相隔很远也会瞬间关联。")
+                .unwrap()
+        );
+        assert!(session.finish_external_stream(epoch).unwrap());
+
+        // Chunk 4: clause 2 onset (chunk 1 of 2).
+        let c2_a = session.step_chunk(&sil).unwrap();
+        assert_eq!(c2_a.state, P1aLiveState::Speaking);
+        assert_eq!(c2_a.text_delta, "两个纠缠粒子即使相隔很远也会瞬间关联。");
+        assert!(
+            c2_a.audio_pcm_24k
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|&s| s.abs() > 1e-3)
+        );
+
+        // Chunk 5: clause 2 final chunk + UTTERANCE_EOS -> returns to Listening & compacts KV.
+        let c2_b = session.step_chunk(&sil).unwrap();
+        assert_eq!(c2_b.event.as_deref(), Some("UTTERANCE_EOS"));
+        assert!(c2_b.kv_compacted);
+        assert_eq!(session.stepper().mode(), P1aCoreMode::Listening);
+        assert!(!session.stepper().is_external_speaking());
+
+        // Exact full spoken text written to LiveTextHistory.
+        assert_eq!(
+            session.text_history().turns(),
+            vec![(
+                "解释量子纠缠原理".to_string(),
+                "量子纠缠是量子力学中的核心现象，两个纠缠粒子即使相隔很远也会瞬间关联。"
+                    .to_string(),
+            )]
+        );
+        assert_eq!(
+            session.stepper().front().external_clauses_synthesized,
+            vec![
+                "量子纠缠是量子力学中的核心现象，".to_string(),
+                "两个纠缠粒子即使相隔很远也会瞬间关联。".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn external_streaming_barge_in_mid_clause1_flushes_drops_clauses_2_3_signals_cancel_and_writes_only_spoken_prefix()
+     {
+        let gate_cfg = P1aGateConfigV2 {
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            tau_barge: 0.5,
+            barge_min_snr_db: 0.0,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            // Chunk 1 (during clause 1 playback): user barges in!
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.95,
+            },
+            ScriptedChunkSignal::default(),
+        ];
+        let mut front = InMemoryP1aFrontModel::new(signals, []);
+        front.set_external_chunks_per_clause(2);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(gate_cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            43,
+            0.4,
+        )
+        .unwrap();
+        // Disable echo guard so a synthetic tone directly triggers verified barge-in.
+        session.set_live_echo_guard_config(LiveEchoGuardConfig {
+            enabled: false,
+            ..LiveEchoGuardConfig::default()
+        });
+        let epoch = session.turn_epoch();
+
+        // Queue 3 clauses; only clause 1 begins speaking on onset (chunk 1 of 2).
+        let onset = session
+            .begin_external_speak(
+                epoch,
+                "请详细介绍 Rust 异步运行时",
+                "model_escalation",
+                Some("第一句先讲事件循环，"),
+            )
+            .unwrap()
+            .expect("onset");
+        assert_eq!(onset.text_delta, "第一句先讲事件循环，");
+        assert!(
+            session
+                .push_external_clause(epoch, "第二句再讲任务调度，")
+                .unwrap()
+        );
+        assert!(
+            session
+                .push_external_clause(epoch, "第三句最后讲零成本抽象。")
+                .unwrap()
+        );
+        assert_eq!(
+            session.stepper().front().external_clauses_synthesized,
+            vec!["第一句先讲事件循环，".to_string()]
+        );
+
+        // User interrupts mid-clause 1!
+        let user_speech: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 370.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let barge = session.step_chunk(&user_speech).unwrap();
+        assert!(barge.flush_playback);
+        assert_eq!(barge.state, P1aLiveState::BargeIn);
+        assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+        assert!(barge.kv_compacted);
+        assert_eq!(session.stepper().mode(), P1aCoreMode::Listening);
+        assert!(!session.stepper().is_external_speaking());
+        assert_eq!(session.turn_epoch(), epoch + 1);
+
+        // Explicit cancellation signal emitted to server so Wave 2 aborts upstream SSE HTTP stream.
+        let cancel = barge
+            .cancelled_external_speak
+            .expect("expected ExternalSpeakCancellation on barge-in");
+        assert_eq!(cancel.turn_epoch, epoch);
+        assert_eq!(cancel.source, "model_escalation");
+        assert_eq!(cancel.spoken_prefix, "第一句先讲事件循环，");
+
+        // Clauses 2 and 3 were NEVER synthesized and were discarded!
+        assert_eq!(
+            session.stepper().front().external_clauses_synthesized,
+            vec!["第一句先讲事件循环，".to_string()]
+        );
+        assert_eq!(session.stepper().front().external_aborts, 1);
+
+        // LiveTextHistory records ONLY clause 1 spoken_prefix (zero trace of clauses 2 & 3).
+        let turns = session.text_history().turns();
+        assert_eq!(
+            turns,
+            vec![(
+                "请详细介绍 Rust 异步运行时".to_string(),
+                "第一句先讲事件循环，".to_string(),
+            )]
+        );
+        assert!(!turns[0].1.contains("第二句"));
+        assert!(!turns[0].1.contains("第三句"));
+
+        // Stale turn_epoch late clauses and finish calls are safely dropped.
+        assert!(
+            !session
+                .push_external_clause(epoch, "迟到的第四句。")
+                .unwrap()
+        );
+        assert!(!session.finish_external_stream(epoch).unwrap());
+        assert!(
+            session
+                .begin_external_speak(epoch, "过期问题", "model_escalation", Some("过期句子。"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stale_turn_epoch_external_clauses_dropped_and_explicit_cancel_commits_spoken_prefix() {
+        let front = InMemoryP1aFrontModel::new(vec![ScriptedChunkSignal::default(); 6], []);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::default(),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            44,
+            0.4,
+        )
+        .unwrap();
+
+        let epoch = session.bump_turn_epoch();
+        let _ = session
+            .begin_external_speak(
+                epoch,
+                "介绍一下零知识证明",
+                "model_escalation",
+                Some("零知识证明可以验证真伪而不泄露秘密。"),
+            )
+            .unwrap()
+            .expect("onset");
+
+        // Wrong / stale epoch push is dropped without affecting active stream.
+        assert!(!session.push_external_clause(epoch - 1, "旧轮分句").unwrap());
+        assert!(!session.push_external_clause(epoch + 1, "未来分句").unwrap());
+        assert!(!session.finish_external_stream(epoch - 1).unwrap());
+        assert!(session.cancel_external_speak(epoch - 1).unwrap().is_none());
+
+        // Explicit cancel (e.g. upstream SSE error/timeout) flushes & commits spoken_prefix.
+        let cancelled = session
+            .cancel_external_speak(epoch)
+            .unwrap()
+            .expect("active external speak cancelled");
+        assert_eq!(cancelled.turn_epoch, epoch);
+        assert_eq!(cancelled.source, "model_escalation");
+        assert_eq!(
+            cancelled.spoken_prefix,
+            "零知识证明可以验证真伪而不泄露秘密。"
+        );
+        assert_eq!(session.stepper().mode(), P1aCoreMode::Listening);
+        assert_eq!(
+            session.text_history().turns(),
+            vec![(
+                "介绍一下零知识证明".to_string(),
+                "零知识证明可以验证真伪而不泄露秘密。".to_string(),
+            )]
+        );
+        // Conversation context snapshot carries both Session summary and recent entries.
+        let ctx_before = session.recent_conversation_context(5);
+        assert!(ctx_before.session_summary.is_none());
+        assert_eq!(ctx_before.recent_entries.len(), 1);
+    }
+
+    #[test]
+    fn filler_playback_populates_echo_guard_suppresses_echo_avoids_turn_buf_pollution_and_yields_on_real_barge_in()
+     {
+        let gate_cfg = P1aGateConfigV2 {
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            tau_barge: 0.5,
+            barge_min_snr_db: 0.0,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            // Chunk 0 (during filler): speaker echo arrives with high p_barge -> MUST be suppressed!
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.96,
+            },
+            // Chunk 1 (during filler): real user speech arrives with high p_barge -> MUST yield!
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.96,
+            },
+            // Chunk 2+: quiet listening
+            ScriptedChunkSignal::default(),
+        ];
+        let front = InMemoryP1aFrontModel::new(signals, []);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(gate_cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            45,
+            0.4,
+        )
+        .unwrap();
+        // Disable mic conditioner AGC distortion so echo correlation test is exact and deterministic.
+        session.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        session.set_live_echo_guard_config(LiveEchoGuardConfig {
+            enabled: true,
+            borderline_confirm_chunks: 1,
+            ..LiveEchoGuardConfig::default()
+        });
+
+        // Build a 3-chunk 24 kHz tonal filler clip (distinct 440 Hz tone).
+        let make_filler_24k_i16 = |phase_offset: usize| -> Vec<i16> {
+            (0..AUDIO_OUT_SAMPLES_PER_CHUNK)
+                .map(|i| {
+                    let t = ((phase_offset + i) as f32) / (AUDIO_OUT_SAMPLE_RATE as f32);
+                    let v = 0.35 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                    (v * 32_767.0).round() as i16
+                })
+                .collect()
+        };
+        let filler_chunks = vec![
+            make_filler_24k_i16(0),
+            make_filler_24k_i16(AUDIO_OUT_SAMPLES_PER_CHUNK),
+            make_filler_24k_i16(AUDIO_OUT_SAMPLES_PER_CHUNK * 2),
+        ];
+
+        let epoch = session.turn_epoch();
+        let first_emitted = session
+            .play_filler_clip(epoch, filler_chunks)
+            .unwrap()
+            .expect("filler chunk 0 emitted");
+        assert_eq!(first_emitted.len(), AUDIO_OUT_SAMPLES_PER_CHUNK);
+        assert!(session.stepper().is_filler_speaking());
+        assert_eq!(session.stepper().hooks().turn_audio_buf().len_samples(), 0);
+
+        // 1. Acoustic echo of filler chunk 0 @ 16 kHz (attenuated 0.45x exact 440 Hz match):
+        //    LiveEchoGuard MUST suppress false barge-in, keep turn_epoch intact, and NOT pollute LiveTurnAudioBuffer!
+        let echo_16k: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                0.15 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+            })
+            .collect();
+        let out_echo = session.step_chunk(&echo_16k).unwrap();
+        assert!(
+            out_echo.echo_suppressed,
+            "filler echo must be suppressed by LiveEchoGuard (corr={}, resid={})",
+            out_echo.echo_corr, out_echo.echo_resid_rms_db
+        );
+        assert!(!out_echo.flush_playback);
+        assert_eq!(out_echo.state, P1aLiveState::Speaking);
+        assert!(session.stepper().is_filler_speaking());
+        assert_eq!(session.turn_epoch(), epoch);
+        assert!(
+            out_echo.audio_pcm_24k.is_some(),
+            "filler chunk 1 should continue streaming after echo suppression"
+        );
+        assert_eq!(
+            session.stepper().hooks().turn_audio_buf().len_samples(),
+            0,
+            "filler echo must NEVER pollute LiveTurnAudioBuffer"
+        );
+
+        // 2. Real user speech (uncorrelated multi-tone chirp at high energy):
+        //    MUST trigger YIELD_BARGE_IN, flush_playback=true, bump turn_epoch, and seed user audio!
+        let real_user_16k: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                let freq = 210.0 + 700.0 * t;
+                0.35 * (2.0 * std::f32::consts::PI * freq * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 1130.0 * t).sin()
+            })
+            .collect();
+        let out_barge = session.step_chunk(&real_user_16k).unwrap();
+        assert!(out_barge.flush_playback);
+        assert_eq!(out_barge.state, P1aLiveState::BargeIn);
+        assert_eq!(out_barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+        assert!(!session.stepper().is_filler_speaking());
+        assert_eq!(session.stepper().mode(), P1aCoreMode::Listening);
+        assert_eq!(
+            session.turn_epoch(),
+            epoch + 1,
+            "real barge-in during filler must bump turn_epoch to invalidate in-flight tool/escalation"
+        );
+        assert!(
+            session.text_history().turns().is_empty(),
+            "filler clip must never pollute LiveTextHistory"
+        );
+        assert!(
+            session.stepper().hooks().turn_audio_buf().len_samples() > 0,
+            "real interrupting user speech must be preserved in LiveTurnAudioBuffer"
+        );
     }
 }

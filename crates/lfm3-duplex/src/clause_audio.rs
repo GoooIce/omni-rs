@@ -362,7 +362,6 @@ pub struct ClausePlaybackQueue {
     pending_clauses: VecDeque<String>,
     pub text_turn_done: bool,
     pub active_clause_open: bool,
-    #[cfg(test)]
     pub emitted_clauses: usize,
     pub flushed_samples_total: usize,
 }
@@ -372,18 +371,20 @@ impl ClausePlaybackQueue {
         Self::default()
     }
 
-    #[cfg(test)]
     pub fn push_clause_text(&mut self, clause: String) {
         if !clause.is_empty() {
             self.pending_clauses.push_back(clause);
         }
     }
 
-    #[cfg(test)]
     pub fn pop_clause_text(&mut self) -> Option<String> {
         let c = self.pending_clauses.pop_front()?;
         self.emitted_clauses += 1;
         Some(c)
+    }
+
+    pub fn has_pending_clauses(&self) -> bool {
+        !self.pending_clauses.is_empty()
     }
 
     pub fn push_pcm(&mut self, samples: &[f32]) {
