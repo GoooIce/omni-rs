@@ -34,13 +34,15 @@ use crate::{
         CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME, MAX_BACKEND_HISTORY_TURNS,
     },
     eval_io::round3,
+    execution_harness::ExecutionHarness,
     live_session::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveUserTranscript, P1aLiveState,
         PreSpeakRouteTrigger,
     },
     model_escalation::{
         ConversationContext, EscalationRequest, EscalationStreamEvent,
-        MAX_ESCALATION_HISTORY_TURNS, UserUtteranceSignals, classify_conversation_context,
+        MAX_ESCALATION_HISTORY_TURNS, UserUtteranceSignals,
+        classify_conversation_context_with_harness,
     },
     p1a_event_log::{EventLogger, FlywheelAudioRecorder},
     p1a_protocol::{
@@ -51,7 +53,7 @@ use crate::{
     tool_router::{
         REQUEST_TOOL_TRIGGER_NAME, ToolCatalogEntry, ToolRouteDecision, ToolRouteRequest,
         ToolRoutingMode, UnifiedRouteTarget, format_lfm3_tool_call_xml,
-        format_recent_history_snippets, is_empty_or_punctuation_only, l2_norm_f32,
+        format_recent_history_snippets_with_harness, is_empty_or_punctuation_only, l2_norm_f32,
         tool_spec_requires_arguments,
     },
     tool_runtime::{
@@ -136,6 +138,7 @@ pub(crate) struct TurnOrchestrator {
     event_logger: Arc<EventLogger>,
     route_feature_dumper: Arc<EventLogger>,
     flywheel_audio: Arc<FlywheelAudioRecorder>,
+    harness: Arc<ExecutionHarness>,
     push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
 }
 
@@ -150,6 +153,33 @@ impl TurnOrchestrator {
         event_logger: Arc<EventLogger>,
         route_feature_dumper: Arc<EventLogger>,
         flywheel_audio: Arc<FlywheelAudioRecorder>,
+        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
+    ) -> Arc<Self> {
+        Self::new_with_harness(
+            ws_epoch,
+            active_ws_epoch,
+            tools_enabled,
+            session,
+            tool_runtime,
+            event_logger,
+            route_feature_dumper,
+            flywheel_audio,
+            ExecutionHarness::shared_default(),
+            push_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_harness(
+        ws_epoch: u64,
+        active_ws_epoch: Arc<AtomicU64>,
+        tools_enabled: bool,
+        session: Arc<dyn P1aSessionPort>,
+        tool_runtime: P1aToolRuntimeHandle,
+        event_logger: Arc<EventLogger>,
+        route_feature_dumper: Arc<EventLogger>,
+        flywheel_audio: Arc<FlywheelAudioRecorder>,
+        harness: Arc<ExecutionHarness>,
         push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
     ) -> Arc<Self> {
         let confirmation_timeout = tool_runtime.confirmation_timeout;
@@ -176,8 +206,14 @@ impl TurnOrchestrator {
             event_logger,
             route_feature_dumper,
             flywheel_audio,
+            harness,
             push_tx,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
     }
 
     /// Returns the connection's current authoritative `turn_epoch`.
@@ -396,7 +432,7 @@ impl TurnOrchestrator {
                                 turn_ep,
                                 "tool",
                                 selected.phrase_index,
-                                selected.phrase_text,
+                                &selected.phrase_text,
                                 "tool",
                             );
                         }
@@ -766,7 +802,10 @@ impl TurnOrchestrator {
         {
             snippets.push(format!("Summary:{summary}"));
         }
-        snippets.extend(format_recent_history_snippets(&ctx.recent_entries));
+        snippets.extend(format_recent_history_snippets_with_harness(
+            &ctx.recent_entries,
+            &self.harness,
+        ));
         snippets
     }
 
@@ -949,12 +988,15 @@ impl TurnOrchestrator {
                 UnifiedRouteTarget::EscalateForeground => "escalate_foreground".to_string(),
                 UnifiedRouteTarget::Tool(name) => format!("tool:{name}"),
             };
-            let context = classify_conversation_context(&UserUtteranceSignals {
-                text: &user_text,
-                audio_ms: effective_audio_ms,
-                mean_rms_db,
-                just_barged_in,
-            });
+            let context = classify_conversation_context_with_harness(
+                &UserUtteranceSignals {
+                    text: &user_text,
+                    audio_ms: effective_audio_ms,
+                    mean_rms_db,
+                    just_barged_in,
+                },
+                &self.harness,
+            );
             self.event_logger.log_unified_route_decision(
                 &self.route_feature_dumper,
                 self.ws_epoch,
@@ -1065,7 +1107,7 @@ impl TurnOrchestrator {
                                 trigger.turn_epoch,
                                 "tool",
                                 selected.phrase_index,
-                                selected.phrase_text,
+                                &selected.phrase_text,
                                 "tool",
                             );
                         }
@@ -1760,7 +1802,7 @@ impl TurnOrchestrator {
                                 turn_epoch,
                                 "tool",
                                 selected.phrase_index,
-                                selected.phrase_text,
+                                &selected.phrase_text,
                                 "tool",
                             );
                         }
@@ -2000,7 +2042,7 @@ impl TurnOrchestrator {
                                 turn_epoch,
                                 "thinking",
                                 selected.phrase_index,
-                                selected.phrase_text,
+                                &selected.phrase_text,
                                 context.as_str(),
                             );
                             orch.event_logger.log(
@@ -3367,5 +3409,141 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&flywheel_dir);
+    }
+
+    #[tokio::test]
+    async fn turn_orchestrator_with_custom_harness_applies_context_lexicon_and_filler_phrases() {
+        let custom_harness = Arc::new(
+            ExecutionHarness::from_json_str(
+                r#"{
+                    "model_escalation": {
+                        "context_classifier": {
+                            "analytical_zh_cues": ["超导量子"]
+                        }
+                    },
+                    "fillers": {
+                        "thinking_phrases": ["软垫一", "软垫二", "定制思考一", "定制思考二"]
+                    }
+                }"#,
+            )
+            .expect("custom harness"),
+        );
+
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        signals.push(ScriptedChunkSignal::default());
+        let mut front = InMemoryP1aFrontModel::new(signals, Vec::new());
+        front.set_external_chunks_per_clause(1);
+        front.set_asr_transcripts(["讲一下超导量子"]);
+        let port = spawn_real_orch_port(front, true);
+        let (push_tx, _push_rx) = tokio_mpsc::unbounded_channel();
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            |_| ToolRouteDecision {
+                selected_tool: None,
+                escalate_foreground: true,
+                raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
+                confidence: 0.94,
+                probabilities: BTreeMap::new(),
+                latency_ms: 5.0,
+                fallback_reason: None,
+            },
+        ));
+        struct CustomHarnessEscProvider {
+            cfg: ModelEscalationConfig,
+        }
+        impl EscalationStreamProvider for CustomHarnessEscProvider {
+            fn config(&self) -> &ModelEscalationConfig {
+                &self.cfg
+            }
+            fn start_stream(
+                &self,
+                _request: EscalationRequest,
+                _cancel_flag: Arc<AtomicBool>,
+            ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
+                let (tx, rx) = tokio_mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    let _ = tx.send(EscalationStreamEvent::Clause("超导量子是前沿方向。".into()));
+                    let _ = tx.send(EscalationStreamEvent::Done {
+                        total_chars: 10,
+                        truncated_at_limit: false,
+                    });
+                });
+                rx
+            }
+        }
+        let esc = Arc::new(CustomHarnessEscProvider {
+            cfg: ModelEscalationConfig {
+                model: "auto/deepseek-flash".into(),
+                filler_enabled: true,
+                filler_grace_ms: 15,
+                first_clause_timeout_ms: 2_000,
+                total_timeout_ms: 5_000,
+                ..ModelEscalationConfig::default()
+            },
+        });
+        let tool_runtime = P1aToolRuntimeHandle {
+            registry: Arc::new(ToolRegistry::with_builtins()),
+            tool_router: router,
+            escalation_provider: esc,
+            filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips_with_harness(
+                vec![vec![111i16; 3840]],
+                vec![
+                    vec![201i16; 3840],
+                    vec![202i16; 3840],
+                    vec![203i16; 3840],
+                    vec![204i16; 3840],
+                ],
+                &custom_harness,
+            )),
+            ..P1aToolRuntimeHandle::default()
+        };
+
+        let log_path =
+            std::env::temp_dir().join(format!("lfm3_orch_harness_{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&log_path);
+        let event_logger = Arc::new(
+            EventLogger::open_with_harness(Some(log_path.clone()), Arc::clone(&custom_harness))
+                .unwrap(),
+        );
+        let route_dumper = Arc::new(EventLogger::open(None).unwrap());
+        let flywheel_audio = Arc::new(FlywheelAudioRecorder::disabled());
+
+        let orch = TurnOrchestrator::new_with_harness(
+            1,
+            Arc::new(AtomicU64::new(1)),
+            true,
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+            Arc::clone(&event_logger),
+            Arc::clone(&route_dumper),
+            Arc::clone(&flywheel_audio),
+            Arc::clone(&custom_harness),
+            push_tx,
+        );
+        assert_eq!(orch.harness().fingerprint(), custom_harness.fingerprint());
+
+        let _ = feed_turn_onset(&orch, true).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
+        orch.shutdown();
+
+        let raw = std::fs::read_to_string(&log_path).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect();
+        let route_ev = events
+            .iter()
+            .find(|e| e["event"] == "unified_route_trace")
+            .expect("unified_route_trace");
+        assert_eq!(route_ev["data"]["context_state"], "analytical");
+        let filler_ev = events
+            .iter()
+            .find(|e| e["event"] == "filler_emit")
+            .expect("filler_emit");
+        assert_eq!(filler_ev["data"]["phrase_text"], "定制思考一");
+        let _ = std::fs::remove_file(&log_path);
     }
 }

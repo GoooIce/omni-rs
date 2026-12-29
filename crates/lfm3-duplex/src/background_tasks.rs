@@ -29,6 +29,7 @@ use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
 use crate::{
     error::{DuplexError, Result},
+    execution_harness::ExecutionHarness,
     live_mic::{
         LiveHistoryEntry, SESSION_SUMMARY_MAX_CHARS, SESSION_SUMMARY_MAX_TOKENS, SessionSummaryJob,
         truncate_session_summary,
@@ -67,11 +68,11 @@ pub const CANCEL_BACKGROUND_TASK_TOOL_NAME: &str = "cancel_background_task";
 
 const MAX_PENDING_ANNOUNCEMENTS: usize = 16;
 
-const BACKEND_DELEGATION_SYSTEM_PROMPT: &str = "你是全双工语音助手的后台研究与推理能力提供者。\
+pub(crate) const BACKEND_DELEGATION_SYSTEM_PROMPT: &str = "你是全双工语音助手的后台研究与推理能力提供者。\
 请基于提供的纯文本对话历史和委派目标，直接给出准确、自然、适合中文语音播报的简明结论。\
 严格控制在 200 字以内，不要使用 Markdown 标题、代码块或多余客套。";
 
-const SESSION_SUMMARY_SYSTEM_PROMPT: &str = "你是全双工中文语音对话的上下文摘要压缩器。\
+pub(crate) const SESSION_SUMMARY_SYSTEM_PROMPT: &str = "你是全双工中文语音对话的上下文摘要压缩器。\
 请将已有会话摘要与新移出近窗的早期对话合并为一条紧凑、客观的中文背景记忆。\
 保留用户身份/偏好/核心诉求/已确认结论，去掉寒暄与冗余细节，严格控制在 150 字以内，\
 不使用 Markdown、项目符号或角色标签，直接输出摘要正文。";
@@ -278,11 +279,29 @@ pub fn build_conversation_chat_messages(
 /// Strictly includes the optional rolling `Session summary` (before near-window turns, omitted when
 /// empty), at most the latest `MAX_BACKEND_HISTORY_TURNS (5)` text entries, and the current turn
 /// user transcript / delegation goal (zero raw audio / binary data).
+#[cfg(test)]
 pub fn build_backend_chat_messages(
     session_summary: Option<&str>,
     history_entries: &[LiveHistoryEntry],
     user_text: &str,
     goal: &str,
+) -> Vec<Value> {
+    build_backend_chat_messages_with_harness(
+        session_summary,
+        history_entries,
+        user_text,
+        goal,
+        &ExecutionHarness::shared_default(),
+    )
+}
+
+/// Harness-backed variant of [`build_backend_chat_messages`].
+pub fn build_backend_chat_messages_with_harness(
+    session_summary: Option<&str>,
+    history_entries: &[LiveHistoryEntry],
+    user_text: &str,
+    goal: &str,
+    harness: &ExecutionHarness,
 ) -> Vec<Value> {
     let u_clean = user_text.trim();
     let g_clean = goal.trim();
@@ -294,11 +313,12 @@ pub fn build_backend_chat_messages(
         (true, false) => g_clean.to_string(),
         (true, true) => "请协助处理用户的最新请求。".to_string(),
     };
+    let be = harness.backend();
     build_conversation_chat_messages(
-        BACKEND_DELEGATION_SYSTEM_PROMPT,
+        &be.delegation_system_prompt,
         session_summary,
         history_entries,
-        MAX_BACKEND_HISTORY_TURNS,
+        be.max_history_turns,
         &final_user,
     )
 }
@@ -337,9 +357,23 @@ fn extract_openai_message_content(resp_json: &Value) -> Result<String> {
 
 /// Builds the pure-text OpenAI `/chat/completions` `messages` payload for rolling
 /// `Session summary` compression of evicted near-window turns.
+#[cfg(test)]
 pub fn build_session_summary_messages(
     existing_summary: Option<&str>,
     evicted_entries: &[LiveHistoryEntry],
+) -> Vec<Value> {
+    build_session_summary_messages_with_harness(
+        existing_summary,
+        evicted_entries,
+        &ExecutionHarness::shared_default(),
+    )
+}
+
+/// Harness-backed variant of [`build_session_summary_messages`].
+pub fn build_session_summary_messages_with_harness(
+    existing_summary: Option<&str>,
+    evicted_entries: &[LiveHistoryEntry],
+    harness: &ExecutionHarness,
 ) -> Vec<Value> {
     let mut lines = Vec::new();
     if let Some(prev) = existing_summary.map(str::trim).filter(|s| !s.is_empty()) {
@@ -386,7 +420,7 @@ pub fn build_session_summary_messages(
     vec![
         json!({
             "role": "system",
-            "content": SESSION_SUMMARY_SYSTEM_PROMPT,
+            "content": harness.backend().session_summary_system_prompt,
         }),
         json!({
             "role": "user",
@@ -424,10 +458,11 @@ fn extract_openai_message_raw(resp_json: &Value) -> Result<String> {
 /// Calls the configured OpenAI-compatible `Capability provider` asynchronously inside
 /// `tokio::task::spawn_blocking` to merge evicted near-window turns into a bounded
 /// `Session summary` (`<= 180` chars / `<= 200` tokens). Never blocks the GPU or audio thread.
-pub async fn call_session_summary_provider(
+pub async fn call_session_summary_provider_with_harness(
     config: &BackendDelegationConfig,
     existing_summary: Option<&str>,
     evicted_entries: &[LiveHistoryEntry],
+    harness: &ExecutionHarness,
 ) -> Result<String> {
     if config.base_url.trim().is_empty() || config.model.trim().is_empty() {
         return Err(DuplexError::Protocol(
@@ -445,7 +480,8 @@ pub async fn call_session_summary_provider(
     let timeout = config
         .timeout
         .min(Duration::from_secs(DEFAULT_SESSION_SUMMARY_TIMEOUT_SECS));
-    let messages = build_session_summary_messages(existing_summary, evicted_entries);
+    let messages =
+        build_session_summary_messages_with_harness(existing_summary, evicted_entries, harness);
     // Omit `max_tokens` (matching `call_capability_provider`) so reasoning-capable providers such
     // as `group/never-stuck` do not exhaust a small token cap inside `reasoning_content` and emit
     // empty `content`; `truncate_session_summary` strictly enforces `<= 180` chars / `<= 200` tok.
@@ -497,6 +533,7 @@ struct SummaryCoordinatorInner {
 ///   previous summary and enter a short cooldown without ever disrupting live audio.
 pub struct SessionSummaryCoordinator {
     config: Option<BackendDelegationConfig>,
+    harness: Arc<ExecutionHarness>,
     failure_cooldown: Duration,
     inner: Arc<Mutex<SummaryCoordinatorInner>>,
 }
@@ -515,10 +552,19 @@ impl SessionSummaryCoordinator {
 
     /// Creates a coordinator backed by `config` (treated as disabled when `base_url` or `model` is empty).
     pub fn new(config: Option<BackendDelegationConfig>) -> Self {
+        Self::with_harness(config, ExecutionHarness::shared_default())
+    }
+
+    /// Creates a coordinator backed by `config` and an explicit immutable [`ExecutionHarness`].
+    pub fn with_harness(
+        config: Option<BackendDelegationConfig>,
+        harness: Arc<ExecutionHarness>,
+    ) -> Self {
         let effective =
             config.filter(|c| !c.base_url.trim().is_empty() && !c.model.trim().is_empty());
         Self {
             config: effective,
+            harness,
             failure_cooldown: Duration::from_secs(DEFAULT_SESSION_SUMMARY_FAILURE_COOLDOWN_SECS),
             inner: Arc::new(Mutex::new(SummaryCoordinatorInner {
                 in_flight: false,
@@ -528,6 +574,11 @@ impl SessionSummaryCoordinator {
                 cooldown_until: None,
             })),
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
     }
 
     #[cfg(test)]
@@ -651,17 +702,22 @@ impl SessionSummaryCoordinator {
         let Some(cfg) = self.config.clone() else {
             return false;
         };
+        let harness = Arc::clone(&self.harness);
         self.maybe_spawn_with(
             ws_epoch,
             summary_epoch,
             job,
-            move |job| async move {
-                call_session_summary_provider(
-                    &cfg,
-                    job.existing_summary.as_deref(),
-                    &job.evicted_entries,
-                )
-                .await
+            move |job| {
+                let harness = Arc::clone(&harness);
+                async move {
+                    call_session_summary_provider_with_harness(
+                        &cfg,
+                        job.existing_summary.as_deref(),
+                        &job.evicted_entries,
+                        &harness,
+                    )
+                    .await
+                }
             },
             on_complete,
         )
@@ -670,18 +726,25 @@ impl SessionSummaryCoordinator {
 
 /// Invokes the configured OpenAI-compatible `Capability provider` asynchronously using `ureq 2.12`
 /// inside `tokio::task::spawn_blocking`, trimming the response to `<= 200` Unicode characters.
-pub async fn call_capability_provider(
+pub async fn call_capability_provider_with_harness(
     config: &BackendDelegationConfig,
     session_summary: Option<&str>,
     history_entries: &[LiveHistoryEntry],
     user_text: &str,
     goal: &str,
+    harness: &ExecutionHarness,
 ) -> Result<String> {
     let url = config.chat_completions_url();
     let model = config.model.clone();
     let api_key = config.effective_api_key();
     let timeout = config.timeout;
-    let messages = build_backend_chat_messages(session_summary, history_entries, user_text, goal);
+    let messages = build_backend_chat_messages_with_harness(
+        session_summary,
+        history_entries,
+        user_text,
+        goal,
+        harness,
+    );
     let body = json!({
         "model": model,
         "messages": messages,
@@ -712,6 +775,7 @@ struct RunningBackgroundTask {
 /// LLM delegations and slow MCP tools configured with `mode: "background"`.
 pub struct BackgroundTaskHub {
     config: BackendDelegationConfig,
+    harness: Arc<ExecutionHarness>,
     next_seq: AtomicU64,
     running: Arc<Mutex<Vec<RunningBackgroundTask>>>,
     announcements: PendingAnnouncementQueue,
@@ -725,15 +789,21 @@ impl Default for BackgroundTaskHub {
 
 impl BackgroundTaskHub {
     pub fn new(config: BackendDelegationConfig) -> Self {
-        Self::with_queue(config, PendingAnnouncementQueue::new())
+        Self::with_harness(config, ExecutionHarness::shared_default())
     }
 
-    pub fn with_queue(
+    pub fn with_harness(config: BackendDelegationConfig, harness: Arc<ExecutionHarness>) -> Self {
+        Self::with_queue_and_harness(config, PendingAnnouncementQueue::new(), harness)
+    }
+
+    pub fn with_queue_and_harness(
         config: BackendDelegationConfig,
         announcements: PendingAnnouncementQueue,
+        harness: Arc<ExecutionHarness>,
     ) -> Self {
         Self {
             config,
+            harness,
             next_seq: AtomicU64::new(0),
             running: Arc::new(Mutex::new(Vec::new())),
             announcements,
@@ -742,6 +812,11 @@ impl BackgroundTaskHub {
 
     pub fn config(&self) -> &BackendDelegationConfig {
         &self.config
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
     }
 
     pub fn announcements(&self) -> &PendingAnnouncementQueue {
@@ -768,6 +843,7 @@ impl BackgroundTaskHub {
         push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
     ) -> std::result::Result<(String, String), String> {
         let cfg = self.config.clone();
+        let harness = Arc::clone(&self.harness);
         let goal_summary = trim_tool_response(if goal.trim().is_empty() {
             &user_text
         } else {
@@ -778,12 +854,13 @@ impl BackgroundTaskHub {
             goal_summary,
             push_tx,
             async move {
-                call_capability_provider(
+                call_capability_provider_with_harness(
                     &cfg,
                     session_summary.as_deref(),
                     &history_entries,
                     &user_text,
                     &goal,
+                    &harness,
                 )
                 .await
             },

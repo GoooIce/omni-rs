@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 
 use crate::{
     error::{DuplexError, Result},
+    execution_harness::ExecutionHarness,
     live_session::{LiveP1aChunkOutput, LiveUserTranscript},
     p1a_stepper::KvCompactionStats,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_OUT_SAMPLE_RATE},
     tool_router::{ToolRouteDecision, ToolRoutingMode},
-    tool_runtime::normalize_for_spoken_tts,
 };
 
 /// Default FIFO ring-buffer storage quota (MB) for asynchronous flywheel audio capture.
@@ -335,10 +335,18 @@ pub(crate) fn build_kv_compacted_payload(
 pub(crate) struct EventLogger {
     path: Option<PathBuf>,
     writer: Mutex<Option<BufWriter<File>>>,
+    harness: Arc<ExecutionHarness>,
 }
 
 impl EventLogger {
     pub(crate) fn open(path: Option<PathBuf>) -> Result<Self> {
+        Self::open_with_harness(path, ExecutionHarness::shared_default())
+    }
+
+    pub(crate) fn open_with_harness(
+        path: Option<PathBuf>,
+        harness: Arc<ExecutionHarness>,
+    ) -> Result<Self> {
         let writer = if let Some(ref p) = path {
             if let Some(parent) = p.parent()
                 && !parent.as_os_str().is_empty()
@@ -364,7 +372,13 @@ impl EventLogger {
         Ok(Self {
             path,
             writer: Mutex::new(writer),
+            harness,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
     }
 
     pub(crate) fn path_string(&self) -> Option<String> {
@@ -642,7 +656,7 @@ impl EventLogger {
             && out.event.as_deref() != Some("BACKCHANNEL")
             && crate::clause_audio::count_visible_chars(&out.text_delta) > 0
         {
-            let normalized = normalize_for_spoken_tts(&out.text_delta);
+            let normalized = self.harness.normalize_for_spoken_tts(&out.text_delta);
             eprintln!(
                 "[serve-p1a ws#{ws_epoch}] CLAUSE_EMIT ch=#{} ep={} src={} clause=#{} chars={} audio_ms={} text={:?}",
                 out.chunk_index,

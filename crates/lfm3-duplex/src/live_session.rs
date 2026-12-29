@@ -1133,6 +1133,10 @@ impl LiveP1aSession {
     pub fn engine(&self) -> &P1aDuplexEngine {
         self.stepper.front().engine()
     }
+
+    pub fn harness(&self) -> &Arc<crate::execution_harness::ExecutionHarness> {
+        self.engine().harness()
+    }
 }
 
 impl<M, G> LiveP1aSession<M, G>

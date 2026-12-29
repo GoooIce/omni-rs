@@ -9,6 +9,7 @@ mod background_tasks;
 mod clause_audio;
 mod error;
 mod eval_io;
+mod execution_harness;
 mod http_codec;
 mod live_mic;
 mod live_session;
@@ -38,12 +39,21 @@ pub use clause_audio::{
     DEFAULT_ESCALATION_CLAUSE_MAX_CHARS, DEFAULT_ESCALATION_FIRST_CLAUSE_MAX_CHARS,
     DEFAULT_FILLER_CROSSFADE_MS, DEFAULT_FIRST_CLAUSE_MAX_CHARS, DEFAULT_SENTENCE_PAUSE_MS,
     MAX_INTER_CLAUSE_PAUSE_MS, SpeakMode, crossfade_pcm_transition,
-    ends_with_prohibited_zh_boundary, find_clause_split_byte, should_cut_clause,
+    ends_with_prohibited_zh_boundary, ends_with_prohibited_zh_boundary_with_harness,
+    find_clause_split_byte, find_clause_split_byte_with_harness,
+    inter_clause_pause_samples_with_harness, should_cut_clause, should_cut_clause_for_harness,
+    should_cut_clause_with_harness,
 };
 pub use error::{DuplexError, Result};
 pub use eval_io::{
     ChunkDecisionKind, EpisodePrediction, EpisodeRecord, load_episodes_jsonl, percentile,
     transcribe_24k_batch_with_stock_lfm3,
+};
+pub use execution_harness::{
+    BackchannelPolicy, BackendPolicy, ClauseAudioPolicy, ContextClassifierPolicy,
+    ContextDirectives, DialoguePolicy, EXECUTION_HARNESS_SCHEMA_VERSION, ExecutionHarness,
+    ExecutionHarnessError, ExecutionHarnessSnapshot, FillerPolicy, ModelEscalationPolicy,
+    ToolRouterPolicy,
 };
 pub use live_mic::{LiveHistoryEntry, LiveMicConditionerConfig};
 pub use live_session::{
@@ -53,13 +63,15 @@ pub use live_session::{
 pub use model_escalation::{
     ConversationContext, MODEL_ESCALATION_SYSTEM_PROMPT, POST_BARGE_IN_CONTINUATION_DIRECTIVE,
     SpokenClauseSplitter, UserUtteranceSignals, build_escalation_chat_messages,
-    build_escalation_chat_messages_with_context, build_escalation_system_prompt,
-    classify_conversation_context,
+    build_escalation_chat_messages_with_context, build_escalation_chat_messages_with_harness,
+    build_escalation_system_prompt, build_escalation_system_prompt_with_harness,
+    classify_conversation_context, classify_conversation_context_with_harness,
+    sanitize_spoken_escalation_text_with_harness,
 };
 pub use p1a_engine::{
     BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES, P1aDuplexEngine,
     P1aEpisodeOutput, P1aEvalSummary, backchannel_gain_linear, postprocess_backchannel_pcm,
-    summarize_p1a_outputs,
+    postprocess_backchannel_pcm_with_harness, summarize_p1a_outputs,
 };
 pub use p1a_gate::{
     DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS,
@@ -87,6 +99,6 @@ pub use runtime::{
 };
 pub use tool_runtime::{
     FillerAudioCache, FillerKind, PronunciationTable, THINKING_FILLER_PHRASES,
-    ThinkingFillerBucket, normalize_for_spoken_tts, normalize_for_spoken_tts_with_table,
-    trim_filler_tail_pcm,
+    ThinkingFillerBucket, normalize_for_spoken_tts, normalize_for_spoken_tts_with_harness,
+    normalize_for_spoken_tts_with_table, trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness,
 };

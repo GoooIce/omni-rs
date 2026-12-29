@@ -38,9 +38,9 @@ use serde_json::{Value, json};
 
 use crate::{
     clause_audio::{
-        ClauseAudioConfig, ClausePlaybackQueue, ClauseRmsSmoother,
-        P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode, apply_cosine_fade_in,
-        apply_cosine_fade_out, count_visible_chars, inter_clause_pause_samples, should_cut_clause,
+        ClauseAudioConfig, ClausePlaybackQueue, ClauseRmsSmoother, DEFAULT_CLAUSE_MAX_CHARS,
+        DEFAULT_FIRST_CLAUSE_MAX_CHARS, SpeakMode, apply_cosine_fade_in, apply_cosine_fade_out,
+        count_visible_chars, inter_clause_pause_samples, should_cut_clause_with_harness,
         trim_leading_silence, trim_streaming_clause_tail, trim_trailing_silence,
     },
     error::{DuplexError, Result},
@@ -48,6 +48,7 @@ use crate::{
         ChunkPrediction, EpisodePrediction, EpisodeRecord, LatencyStats, percentile, round3,
         summarize_latencies, write_wav_ieee_f32,
     },
+    execution_harness::ExecutionHarness,
     live_mic::LiveHistoryEntry,
     p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
@@ -62,10 +63,9 @@ use crate::{
     },
     runtime::{FrontModelGuard, FrontModelPolicy, validate_front_model_with_policy},
     tool_runtime::{
-        LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, ParsedToolCall,
-        THINKING_FILLER_PHRASES, TOOL_FILLER_PHRASES, ToolSpec,
-        build_effective_text_only_suppress_ids, normalize_for_spoken_tts, parse_lfm3_tool_call,
-        trim_filler_tail_pcm,
+        LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, ParsedToolCall, ToolSpec,
+        build_effective_text_only_suppress_ids, parse_lfm3_tool_call,
+        trim_filler_tail_pcm_with_harness,
     },
 };
 
@@ -132,6 +132,73 @@ pub fn postprocess_backchannel_pcm(
         .filter(|c| !c.is_empty())
         .map(|c| c.to_vec())
         .collect()
+}
+
+/// Harness-backed variant of [`postprocess_backchannel_pcm`] reading silence threshold,
+/// edge pad, max duration, fade-in/fade-out, and attenuation gain from `harness.backchannel()`.
+pub fn postprocess_backchannel_pcm_with_harness(
+    raw_pcm: &[f32],
+    sample_rate: u32,
+    harness: &ExecutionHarness,
+) -> Vec<Vec<f32>> {
+    if raw_pcm.is_empty() {
+        return Vec::new();
+    }
+    let bc = harness.backchannel();
+    let lead = trim_leading_silence(raw_pcm, sample_rate, bc.silence_thresh_db, bc.edge_pad_ms);
+    let mut trimmed =
+        trim_trailing_silence(&lead, sample_rate, bc.silence_thresh_db, bc.edge_pad_ms);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let max_samples = ((sample_rate as usize) * bc.max_duration_ms) / 1000;
+    if trimmed.len() > max_samples && max_samples > 0 {
+        trimmed.truncate(max_samples);
+    }
+    apply_cosine_fade_in(&mut trimmed, sample_rate, bc.fade_in_ms);
+    apply_cosine_fade_out(&mut trimmed, sample_rate, bc.fade_out_ms);
+
+    let gain = bc.gain_linear();
+    for s in &mut trimmed {
+        *s = (*s * gain).clamp(-1.0, 1.0);
+    }
+
+    trimmed
+        .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_vec())
+        .collect()
+}
+
+/// Pure spoken-TTS normalization path for local 2B `SpeakMode::ClauseAudio` clauses
+/// (production call site #2).
+///
+/// - When `tools_enabled` is `true`, runs full spoken symbol normalization with
+///   `harness.pronunciation_table()` (zero extra allocation when the table is empty).
+/// - When `tools_enabled` is `false` and the pronunciation table is empty, borrows `clause`
+///   directly for zero-drift Wave 1 parity and zero allocation; when a custom pronunciation table
+///   is configured, applies it without altering non-tool symbol behavior.
+pub(crate) fn normalize_local_clause_for_tts<'a>(
+    clause: &'a str,
+    tools_enabled: bool,
+    harness: &ExecutionHarness,
+) -> Cow<'a, str> {
+    if tools_enabled {
+        Cow::Owned(harness.normalize_for_spoken_tts(clause))
+    } else if !harness.pronunciation_table().is_empty() {
+        Cow::Owned(harness.pronunciation_table().apply(clause))
+    } else {
+        Cow::Borrowed(clause)
+    }
+}
+
+/// Pure spoken-TTS normalization path for external streaming `ClauseAudio` clauses
+/// (foreground `Model escalation` / external TTS stream, production call site #3).
+pub(crate) fn normalize_external_clause_for_tts(
+    clause: &str,
+    harness: &ExecutionHarness,
+) -> String {
+    harness.normalize_for_spoken_tts(clause)
 }
 /// Maximum number of tokens fed in a single LFM3-Omni prefill call so Apple Metal
 /// attention kernels remain strictly below the 32 KiB threadgroup shared-memory limit.
@@ -442,7 +509,27 @@ fn req_u32(cfg: &Value, key: &str) -> Result<u32> {
 }
 
 impl P1aTemplateIds {
-    pub fn resolve(tokenizer: &Tokenizer, config_json: &Value, sys_prompt: &str) -> Result<Self> {
+    pub fn resolve_with_harness(
+        tokenizer: &Tokenizer,
+        config_json: &Value,
+        harness: &ExecutionHarness,
+    ) -> Result<Self> {
+        Self::resolve_with_prompts(
+            tokenizer,
+            config_json,
+            &harness.dialogue().qa_system_prompt,
+            &harness.dialogue().asr_system_prompt,
+            &harness.clause_audio().tts_system_prompt,
+        )
+    }
+
+    fn resolve_with_prompts(
+        tokenizer: &Tokenizer,
+        config_json: &Value,
+        sys_prompt: &str,
+        asr_system_prompt: &str,
+        tts_system_prompt: &str,
+    ) -> Result<Self> {
         let bos_id = single_tok(tokenizer, "<|startoftext|>")?;
         let im_start_id = single_tok(tokenizer, "<|im_start|>")?;
         let im_end_id = single_tok(tokenizer, "<|im_end|>")?;
@@ -602,7 +689,7 @@ impl P1aTemplateIds {
             build_asr_suppress_ids(&text_only_suppress_ids, asr_extra_ids, &eos_token_ids);
 
         let mut asr_prefix_ids = vec![bos_id, im_start_id];
-        asr_prefix_ids.extend(tokenizer.encode("system\nPerform ASR in Chinese.")?);
+        asr_prefix_ids.extend(tokenizer.encode(&format!("system\n{asr_system_prompt}"))?);
         asr_prefix_ids.push(im_end_id);
         asr_prefix_ids.extend(&nl_ids);
         asr_prefix_ids.extend(&reopen_user_after_nl_ids);
@@ -611,7 +698,7 @@ impl P1aTemplateIds {
 
         let mut audio_tts_system_prefix_ids = vec![bos_id, im_start_id];
         audio_tts_system_prefix_ids
-            .extend(tokenizer.encode(&format!("system\n{P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT}"))?);
+            .extend(tokenizer.encode(&format!("system\n{tts_system_prompt}"))?);
         audio_tts_system_prefix_ids.push(im_end_id);
         audio_tts_system_prefix_ids.extend(&nl_ids);
 
@@ -671,11 +758,14 @@ impl P1aTemplateIds {
         Ok(ids)
     }
 
-    /// Builds exact official `audio` mode TTS prompt ending with `<|audio_start|>` for side-chain `M3` clause synthesis.
-    pub fn build_audio_tts_prompt_ids(
+    /// Builds exact official `audio` mode TTS prompt ending with `<|audio_start|>` for side-chain
+    /// `M3` clause synthesis using an explicit `tts_system_prompt` from
+    /// [`ExecutionHarness::clause_audio`].
+    pub fn build_audio_tts_prompt_ids_with_prompt(
         tokenizer: &Tokenizer,
         audio_start_id: u32,
         text: &str,
+        tts_system_prompt: &str,
     ) -> Result<Vec<u32>> {
         let bos_id = single_tok(tokenizer, "<|startoftext|>")?;
         let im_start_id = single_tok(tokenizer, "<|im_start|>")?;
@@ -685,7 +775,7 @@ impl P1aTemplateIds {
         let nl_ids = tokenizer.encode("\n")?;
 
         let mut ids = vec![bos_id, im_start_id];
-        ids.extend(tokenizer.encode(&format!("system\n{P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT}"))?);
+        ids.extend(tokenizer.encode(&format!("system\n{tts_system_prompt}"))?);
         ids.push(im_end_id);
         ids.extend(&nl_ids);
         ids.push(im_start_id);
@@ -1161,6 +1251,7 @@ pub struct P1aDuplexEngine {
     pub(crate) tids: P1aTemplateIds,
     pub(crate) device: Device,
     pub(crate) precision: Precision,
+    harness: Arc<ExecutionHarness>,
     pub(crate) speak_mode: SpeakMode,
     clause_audio_cfg: ClauseAudioConfig,
     pub(crate) tools_enabled: bool,
@@ -1198,6 +1289,25 @@ impl P1aDuplexEngine {
         device: &Device,
         policy: FrontModelPolicy,
     ) -> Result<Self> {
+        Self::load_with_harness(
+            model_dir,
+            gates_path,
+            precision,
+            device,
+            policy,
+            ExecutionHarness::shared_default(),
+        )
+    }
+
+    /// Loads `P1aDuplexEngine` bound to an explicit immutable [`ExecutionHarness`].
+    pub fn load_with_harness(
+        model_dir: &Path,
+        gates_path: &Path,
+        precision: Precision,
+        device: &Device,
+        policy: FrontModelPolicy,
+        harness: Arc<ExecutionHarness>,
+    ) -> Result<Self> {
         let config_bytes = std::fs::read(model_dir.join("config.json"))
             .map_err(|e| DuplexError::Protocol(format!("read config.json: {e}")))?;
         let config_json: Value = serde_json::from_slice(&config_bytes)?;
@@ -1214,7 +1324,7 @@ impl P1aDuplexEngine {
                 gates.config.enc_hidden_dim
             )));
         }
-        let tids = P1aTemplateIds::resolve(&model.tokenizer, &config_json, P1A_QA_SYSTEM_PROMPT)?;
+        let tids = P1aTemplateIds::resolve_with_harness(&model.tokenizer, &config_json, &harness)?;
 
         let prefill_emb = model.text.embed_tokens(&tids.prefill_ids)?;
         let base_prefill_emb = prefill_emb.clone();
@@ -1228,6 +1338,7 @@ impl P1aDuplexEngine {
         let mixed_start_emb = model.text.embed_tokens(&[tids.mixed_start_id])?;
         let asr_prefix_emb = model.text.embed_tokens(&tids.asr_prefix_ids)?;
         let asr_suffix_emb = model.text.embed_tokens(&tids.asr_suffix_ids)?;
+        let clause_audio_cfg = harness.clause_audio_config();
 
         let mut engine = Self {
             model,
@@ -1237,8 +1348,9 @@ impl P1aDuplexEngine {
             tids,
             device: device.clone(),
             precision,
+            harness,
             speak_mode: SpeakMode::Interleaved,
-            clause_audio_cfg: ClauseAudioConfig::default(),
+            clause_audio_cfg,
             tools_enabled: false,
             legacy_post_qa_tool_boost: false,
             tool_defs: Vec::new(),
@@ -1265,7 +1377,7 @@ impl P1aDuplexEngine {
         };
         let no_tools_prefix_text = render_system_prefix_with_chat_template(
             &engine.chat_template,
-            P1A_QA_SYSTEM_PROMPT,
+            &engine.harness.dialogue().qa_system_prompt,
             None,
         )?;
         let no_tools_prefix_ids = engine.model.tokenizer.encode(&no_tools_prefix_text)?;
@@ -1311,6 +1423,10 @@ impl P1aDuplexEngine {
 
     pub fn guard(&self) -> &FrontModelGuard {
         &self.guard
+    }
+
+    pub fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
     }
 
     pub fn gates(&self) -> &P1aGatesV2 {
@@ -1386,11 +1502,11 @@ impl P1aDuplexEngine {
         }
     }
 
-    pub(crate) fn effective_system_prompt(&self) -> &'static str {
+    pub(crate) fn effective_system_prompt(&self) -> &str {
         if self.tools_enabled {
-            P1A_QA_TOOLS_SYSTEM_PROMPT
+            &self.harness.dialogue().qa_tools_system_prompt
         } else {
-            P1A_QA_SYSTEM_PROMPT
+            &self.harness.dialogue().qa_system_prompt
         }
     }
 
@@ -1418,7 +1534,7 @@ impl P1aDuplexEngine {
         }
         let prefix_rendered = render_system_prefix_with_chat_template(
             &self.chat_template,
-            P1A_QA_TOOLS_SYSTEM_PROMPT,
+            &self.harness.dialogue().qa_tools_system_prompt,
             Some(&tool_defs),
         )?;
         let prefix_ids = self.model.tokenizer.encode(&prefix_rendered)?;
@@ -1546,18 +1662,21 @@ impl P1aDuplexEngine {
     fn synthesize_filler_pcm_i16(&self, phrase: &str, seed: u64) -> Result<Vec<i16>> {
         let max_frames = self.clause_audio_cfg.max_frames_per_clause.min(64);
         let (_, raw_pcm) = self.synthesize_audio_only_raw(phrase, seed, max_frames)?;
-        let trimmed = trim_filler_tail_pcm(&raw_pcm, AUDIO_OUT_SAMPLE_RATE);
+        let trimmed =
+            trim_filler_tail_pcm_with_harness(&raw_pcm, AUDIO_OUT_SAMPLE_RATE, &self.harness);
         Ok(trimmed
             .into_iter()
             .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
             .collect())
     }
 
-    /// Synthesizes the 2 short `female-chengshu` transition filler phrases into memory (`Vec<Vec<i16>>`)
-    /// during `serve-p1a` startup warmup so slow foreground tools (`> 250 ms`) incur 0 ms live GPU usage.
+    /// Synthesizes the short `female-chengshu` transition filler phrases from `ExecutionHarness`
+    /// into memory (`Vec<Vec<i16>>`) during `serve-p1a` startup warmup so slow foreground tools
+    /// (`> 250 ms`) incur 0 ms live GPU usage.
     pub fn prewarm_tool_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
-        let mut clips = Vec::with_capacity(TOOL_FILLER_PHRASES.len());
-        for (idx, phrase) in TOOL_FILLER_PHRASES.iter().enumerate() {
+        let phrases = &self.harness.fillers().tool_phrases;
+        let mut clips = Vec::with_capacity(phrases.len());
+        for (idx, phrase) in phrases.iter().enumerate() {
             let clip = self.synthesize_filler_pcm_i16(
                 phrase,
                 seed.wrapping_add((idx as u64 + 1).wrapping_mul(7_919)),
@@ -1569,12 +1688,14 @@ impl P1aDuplexEngine {
         Ok(clips)
     }
 
-    /// Synthesizes the 4 short `female-chengshu` natural thinking filler phrases into memory
-    /// (`Vec<Vec<i16>>`) during `serve-p1a` startup warmup for unified pre-routing and foreground
-    /// `Model escalation` waits (`0 ms` live GPU usage, round-robin rotation without consecutive repeats).
+    /// Synthesizes the short `female-chengshu` natural thinking filler phrases from `ExecutionHarness`
+    /// into memory (`Vec<Vec<i16>>`) during `serve-p1a` startup warmup for unified pre-routing and
+    /// foreground `Model escalation` waits (`0 ms` live GPU usage, round-robin rotation without
+    /// consecutive repeats).
     pub fn prewarm_thinking_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
-        let mut clips = Vec::with_capacity(THINKING_FILLER_PHRASES.len());
-        for (idx, phrase) in THINKING_FILLER_PHRASES.iter().enumerate() {
+        let phrases = &self.harness.fillers().thinking_phrases;
+        let mut clips = Vec::with_capacity(phrases.len());
+        for (idx, phrase) in phrases.iter().enumerate() {
             let clip = self.synthesize_filler_pcm_i16(
                 phrase,
                 seed.wrapping_add((idx as u64 + 17).wrapping_mul(104_729)),
@@ -1595,7 +1716,15 @@ impl P1aDuplexEngine {
         self.set_audio_repetition_window(spec.audio_rep_window);
         self.set_text_repetition_penalty(spec.text_rep_penalty);
         self.set_speak_mode(spec.speak_mode);
-        self.set_clause_audio_config(spec.clause_audio_config());
+        let mut clause_cfg = self.harness.clause_audio_config();
+        let spec_clause_cfg = spec.clause_audio_config();
+        if spec_clause_cfg.first_clause_max_chars != DEFAULT_FIRST_CLAUSE_MAX_CHARS {
+            clause_cfg.first_clause_max_chars = spec_clause_cfg.first_clause_max_chars;
+        }
+        if spec_clause_cfg.clause_max_chars != DEFAULT_CLAUSE_MAX_CHARS {
+            clause_cfg.clause_max_chars = spec_clause_cfg.clause_max_chars;
+        }
+        self.set_clause_audio_config(clause_cfg);
         if let Some(bc_cd) = spec.bc_cooldown_chunks {
             self.set_bc_cooldown_chunks(bc_cd);
         }
@@ -1852,10 +1981,11 @@ impl P1aDuplexEngine {
     ) -> Result<(Vec<(String, Vec<Vec<u32>>)>, Vec<(String, Vec<Vec<f32>>)>)> {
         let n_frames = (self.gates.config.bc_emit_chunks * AUDIO_OUT_FRAMES_PER_CHUNK).max(2);
         let max_gen_frames = 12usize; // ~960 ms ceiling before silence trimming & 380 ms cap
-        let mut frame_clips = Vec::with_capacity(BACKCHANNEL_PHRASES.len());
-        let mut pcm_clips = Vec::with_capacity(BACKCHANNEL_PHRASES.len());
+        let phrases = &self.harness.backchannel().phrases;
+        let mut frame_clips = Vec::with_capacity(phrases.len());
+        let mut pcm_clips = Vec::with_capacity(phrases.len());
 
-        for (idx, text) in BACKCHANNEL_PHRASES.iter().enumerate() {
+        for (idx, text) in phrases.iter().enumerate() {
             let seed = 20_261_225_u64.wrapping_add((idx as u64 + 1).wrapping_mul(31_337));
             let (valid, raw_pcm) = self.synthesize_audio_only_raw(text, seed, max_gen_frames)?;
             let frames = if valid.len() >= n_frames {
@@ -1871,18 +2001,16 @@ impl P1aDuplexEngine {
                 vec![vec![0u32; self.tids.num_codebooks]; n_frames]
             };
 
-            let mut chunks = postprocess_backchannel_pcm(
+            let mut chunks = postprocess_backchannel_pcm_with_harness(
                 &raw_pcm,
                 AUDIO_OUT_SAMPLE_RATE,
-                self.clause_audio_cfg.silence_thresh_db,
-                self.clause_audio_cfg.edge_pad_ms,
-                self.clause_audio_cfg.fade_ms,
+                &self.harness,
             );
             if chunks.is_empty() {
                 chunks.push(vec![0.0_f32; AUDIO_OUT_SAMPLES_PER_CHUNK]);
             }
-            frame_clips.push(((*text).to_string(), frames));
-            pcm_clips.push(((*text).to_string(), chunks));
+            frame_clips.push((text.clone(), frames));
+            pcm_clips.push((text.clone(), chunks));
         }
         Ok((frame_clips, pcm_clips))
     }
@@ -2236,7 +2364,12 @@ impl P1aDuplexEngine {
             clause_ids.push(tid);
 
             let decoded = self.decode_text_ids(&clause_ids)?;
-            if should_cut_clause(&decoded, is_first, self.clause_audio_cfg) {
+            if should_cut_clause_with_harness(
+                &decoded,
+                is_first,
+                self.clause_audio_cfg,
+                &self.harness,
+            ) {
                 return Ok(ClauseGenOutcome::Clause(decoded.trim().to_string()));
             }
         }
@@ -2430,10 +2563,11 @@ impl P1aDuplexEngine {
             )?
         } else {
             tts_cache = self.model.new_text_cache();
-            P1aTemplateIds::build_audio_tts_prompt_ids(
+            P1aTemplateIds::build_audio_tts_prompt_ids_with_prompt(
                 &self.model.tokenizer,
                 self.tids.audio_start_id,
                 clause_text,
+                &self.harness.clause_audio().tts_system_prompt,
             )?
         };
         let h_last = self
@@ -2529,11 +2663,8 @@ impl P1aDuplexEngine {
                 }
                 cst.clauses_started += 1;
                 emitted_texts.push(clause.clone());
-                let tts_text: Cow<'_, str> = if self.tools_enabled {
-                    Cow::Owned(normalize_for_spoken_tts(&clause))
-                } else {
-                    Cow::Borrowed(clause.as_str())
-                };
+                let tts_text =
+                    normalize_local_clause_for_tts(&clause, self.tools_enabled, &self.harness);
                 let mut tts = self.open_clause_tts(&tts_text)?;
                 tts.clause_index = cst.clauses_started;
                 tts.raw_text = clause;
@@ -2793,7 +2924,7 @@ impl P1aDuplexEngine {
                 }
                 cst.clauses_started += 1;
                 emitted_texts.push(clause.clone());
-                let tts_text = normalize_for_spoken_tts(&clause);
+                let tts_text = normalize_external_clause_for_tts(&clause, &self.harness);
                 let mut tts = self.open_clause_tts(&tts_text)?;
                 tts.clause_index = cst.clauses_started;
                 tts.raw_text = clause;

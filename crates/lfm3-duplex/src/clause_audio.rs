@@ -5,7 +5,10 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{DuplexError, Result};
+use crate::{
+    error::{DuplexError, Result},
+    execution_harness::ExecutionHarness,
+};
 
 /// Official LFM3-Omni single-speaker Chinese female `audio` mode TTS prompt.
 pub const P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT: &str =
@@ -201,17 +204,15 @@ fn is_sentence_end_punct(c: char) -> bool {
 /// Returns `true` if `trimmed` ends with a Chinese function word, preposition, conjunction,
 /// or incomplete weekday prefix where cutting would break prosody.
 pub fn ends_with_prohibited_zh_boundary(trimmed: &str) -> bool {
-    const PROHIBITED_TWO_CHAR: [&str; 5] = ["如果", "因为", "但是", "所以", "星期"];
-    if PROHIBITED_TWO_CHAR
-        .iter()
-        .any(|suffix| trimmed.ends_with(suffix))
-    {
-        return true;
-    }
-    matches!(
-        trimmed.chars().last(),
-        Some('的' | '地' | '得' | '在' | '把' | '被' | '和' | '与' | '或' | '星')
-    )
+    ends_with_prohibited_zh_boundary_with_harness(trimmed, &ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`ends_with_prohibited_zh_boundary`].
+pub fn ends_with_prohibited_zh_boundary_with_harness(
+    trimmed: &str,
+    harness: &ExecutionHarness,
+) -> bool {
+    harness.ends_with_prohibited_zh_boundary(trimmed)
 }
 
 #[inline]
@@ -336,14 +337,18 @@ pub fn count_visible_chars(text: &str) -> usize {
         .count()
 }
 
-fn is_safe_soft_cap_prefix(trimmed: &str, next_char: Option<char>) -> bool {
+fn is_safe_soft_cap_prefix(
+    trimmed: &str,
+    next_char: Option<char>,
+    harness: &ExecutionHarness,
+) -> bool {
     let mut chars = trimmed.chars().rev();
     let Some(last) = chars.next() else {
         return false;
     };
     let prev = chars.next();
 
-    if ends_with_prohibited_zh_boundary(trimmed) {
+    if harness.ends_with_prohibited_zh_boundary(trimmed) {
         return false;
     }
     if let Some(next) = next_char {
@@ -384,6 +389,22 @@ pub fn find_clause_split_byte(
     text: &str,
     is_first_clause: bool,
     policy: ClauseSplitPolicy,
+) -> Option<usize> {
+    find_clause_split_byte_with_harness(
+        text,
+        is_first_clause,
+        policy,
+        &ExecutionHarness::shared_default(),
+    )
+}
+
+/// Harness-backed variant of [`find_clause_split_byte`], applying `harness`'s Chinese
+/// prohibited boundary suffixes while evaluating `policy`.
+pub fn find_clause_split_byte_with_harness(
+    text: &str,
+    is_first_clause: bool,
+    policy: ClauseSplitPolicy,
+    harness: &ExecutionHarness,
 ) -> Option<usize> {
     if text.contains('\u{FFFD}') {
         return None;
@@ -459,7 +480,7 @@ pub fn find_clause_split_byte(
             if ch == ' ' && visible >= soft_max / 2 {
                 let prefix = text[..byte_idx].trim_end();
                 if !prefix.is_empty()
-                    && !ends_with_prohibited_zh_boundary(prefix)
+                    && !harness.ends_with_prohibited_zh_boundary(prefix)
                     && !prefix
                         .chars()
                         .last()
@@ -471,7 +492,7 @@ pub fn find_clause_split_byte(
 
             if visible >= soft_max.saturating_sub(4) && is_cjk(ch) {
                 let prefix = text[..end_idx].trim_end();
-                if is_safe_soft_cap_prefix(prefix, next_char) {
+                if is_safe_soft_cap_prefix(prefix, next_char, harness) {
                     last_safe_cjk_break = Some(end_idx);
                 }
             }
@@ -486,7 +507,7 @@ pub fn find_clause_split_byte(
             }
             if !inside_unclosed_markup {
                 let prefix = text[..end_idx].trim_end();
-                if is_safe_soft_cap_prefix(prefix, next_char) {
+                if is_safe_soft_cap_prefix(prefix, next_char, harness) {
                     return Some(end_idx);
                 }
                 if visible >= soft_max.saturating_add(6)
@@ -509,6 +530,22 @@ pub fn find_clause_split_byte(
 /// without splitting Chinese function words/conjunctions, English words, numbers+units,
 /// versions, file paths, or `host:port`.
 pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAudioConfig) -> bool {
+    should_cut_clause_with_harness(
+        accumulated,
+        is_first_clause,
+        cfg,
+        &ExecutionHarness::shared_default(),
+    )
+}
+
+/// Harness-backed variant of [`should_cut_clause`], evaluating Chinese prohibited boundary
+/// suffixes from `harness` alongside `cfg`.
+pub fn should_cut_clause_with_harness(
+    accumulated: &str,
+    is_first_clause: bool,
+    cfg: ClauseAudioConfig,
+    harness: &ExecutionHarness,
+) -> bool {
     if accumulated.contains('\u{FFFD}') {
         return false;
     }
@@ -516,7 +553,11 @@ pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAu
     if trimmed.is_empty() {
         return false;
     }
-    let policy = ClauseSplitPolicy::from_clause_audio_config(cfg);
+    let mut policy = ClauseSplitPolicy::from_clause_audio_config(cfg);
+    policy.min_first_clause_chars = harness
+        .clause_audio()
+        .min_first_clause_chars
+        .min(policy.first_clause_max_chars);
     let vis = count_visible_chars(trimmed);
     let mut chars = trimmed.chars().rev();
     let Some(last) = chars.next() else {
@@ -570,21 +611,24 @@ pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAu
     if ends_with_ws
         && vis >= policy.min_first_clause_chars
         && vis >= soft_cap.saturating_sub(3)
-        && !ends_with_prohibited_zh_boundary(trimmed)
+        && !harness.ends_with_prohibited_zh_boundary(trimmed)
         && !last.is_ascii_digit()
     {
         return true;
     }
     if vis >= soft_cap {
-        if ends_with_ws && !ends_with_prohibited_zh_boundary(trimmed) && !last.is_ascii_digit() {
+        if ends_with_ws
+            && !harness.ends_with_prohibited_zh_boundary(trimmed)
+            && !last.is_ascii_digit()
+        {
             return true;
         }
-        if is_safe_soft_cap_prefix(trimmed, None) {
+        if is_safe_soft_cap_prefix(trimmed, None, harness) {
             return true;
         }
         // Gentle overflow valve if a prohibited word or CJK word start sits right at soft_cap.
         if !is_ascii_word_interior(last)
-            && !ends_with_prohibited_zh_boundary(trimmed)
+            && !harness.ends_with_prohibited_zh_boundary(trimmed)
             && vis >= soft_cap.saturating_add(4)
         {
             return true;
@@ -595,6 +639,30 @@ pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAu
         }
     }
     false
+}
+
+/// Pure-function convenience wrapper driving [`should_cut_clause_with_harness`] directly from
+/// a single `&ExecutionHarness` reference.
+pub fn should_cut_clause_for_harness(
+    accumulated: &str,
+    is_first_clause: bool,
+    harness: &ExecutionHarness,
+) -> bool {
+    should_cut_clause_with_harness(
+        accumulated,
+        is_first_clause,
+        harness.clause_audio_config(),
+        harness,
+    )
+}
+
+/// Harness-backed variant of [`inter_clause_pause_samples`].
+pub fn inter_clause_pause_samples_with_harness(
+    clause_text: &str,
+    sample_rate: u32,
+    harness: &ExecutionHarness,
+) -> usize {
+    inter_clause_pause_samples(clause_text, sample_rate, harness.clause_audio_config())
 }
 
 /// Splits a complete string into bilingual-safe clauses using the exact streaming boundary rule,

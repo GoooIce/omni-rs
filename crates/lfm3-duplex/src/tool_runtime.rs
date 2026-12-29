@@ -25,6 +25,7 @@ use crate::{
         apply_cosine_fade_in, apply_cosine_fade_out, trim_leading_silence, trim_trailing_silence,
     },
     error::{DuplexError, Result},
+    execution_harness::ExecutionHarness,
     p1a_protocol::{ToolExecMode, ToolSideEffect},
     protocol::AUDIO_OUT_SAMPLES_PER_CHUNK,
 };
@@ -95,13 +96,33 @@ pub enum ThinkingFillerBucket {
 /// `35 ms` raised-cosine fade-out so the handoff into the first real reply clause has no
 /// abrupt silence cliff.
 pub fn trim_filler_tail_pcm(pcm: &[f32], sample_rate: u32) -> Vec<f32> {
+    trim_filler_tail_pcm_with_harness(pcm, sample_rate, &ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`trim_filler_tail_pcm`].
+pub fn trim_filler_tail_pcm_with_harness(
+    pcm: &[f32],
+    sample_rate: u32,
+    harness: &ExecutionHarness,
+) -> Vec<f32> {
     if pcm.is_empty() {
         return Vec::new();
     }
-    let lead = trim_leading_silence(pcm, sample_rate, -42.0, 15.0);
-    let mut trimmed = trim_trailing_silence(&lead, sample_rate, -38.0, 10.0);
-    apply_cosine_fade_in(&mut trimmed, sample_rate, 15.0);
-    apply_cosine_fade_out(&mut trimmed, sample_rate, 35.0);
+    let fl = harness.fillers();
+    let lead = trim_leading_silence(
+        pcm,
+        sample_rate,
+        fl.trim_leading_thresh_db,
+        fl.trim_leading_pad_ms,
+    );
+    let mut trimmed = trim_trailing_silence(
+        &lead,
+        sample_rate,
+        fl.trim_trailing_thresh_db,
+        fl.trim_trailing_pad_ms,
+    );
+    apply_cosine_fade_in(&mut trimmed, sample_rate, fl.fade_in_ms);
+    apply_cosine_fade_out(&mut trimmed, sample_rate, fl.fade_out_ms);
     trimmed
 }
 
@@ -1099,6 +1120,12 @@ pub fn normalize_for_spoken_tts(text: &str) -> String {
     normalize_for_spoken_tts_with_table(text, None)
 }
 
+/// Harness-backed spoken normalizer applying `harness.pronunciation_table()` (zero extra
+/// allocation when the table is empty) before built-in deterministic normalization.
+pub fn normalize_for_spoken_tts_with_harness(text: &str, harness: &ExecutionHarness) -> String {
+    harness.normalize_for_spoken_tts(text)
+}
+
 /// Same as [`normalize_for_spoken_tts`], optionally applying a custom [`PronunciationTable`]
 /// before built-in deterministic normalization (`None` or empty table incurs zero overhead).
 pub fn normalize_for_spoken_tts_with_table(
@@ -1808,14 +1835,22 @@ impl SideEffectGate {
 /// Maintains separate round-robin pools for slow foreground tool transitions (`FillerKind::Tool`)
 /// and foreground `Model escalation` / routing thinking pauses (`FillerKind::Thinking`) so clips
 /// rotate cleanly without consecutive repeats whenever a pool has `>= 2` entries.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FillerAudioCache {
     tool_clips: Vec<Vec<i16>>,
+    tool_phrases: Vec<String>,
     tool_cursor: Arc<AtomicUsize>,
     thinking_clips: Vec<Vec<i16>>,
+    thinking_phrases: Vec<String>,
     thinking_cursor: Arc<AtomicUsize>,
     soft_thinking_cursor: Arc<AtomicUsize>,
     analytical_thinking_cursor: Arc<AtomicUsize>,
+}
+
+impl Default for FillerAudioCache {
+    fn default() -> Self {
+        Self::from_tool_and_thinking_clips(Vec::new(), Vec::new())
+    }
 }
 
 /// Pre-cached filler selection carrying its pool index and phrase text for L1 `filler_emit` telemetry.
@@ -1823,7 +1858,7 @@ pub struct FillerAudioCache {
 pub(crate) struct SelectedFillerClip {
     pub(crate) chunks_i16: Vec<Vec<i16>>,
     pub(crate) phrase_index: usize,
-    pub(crate) phrase_text: &'static str,
+    pub(crate) phrase_text: String,
 }
 
 impl FillerAudioCache {
@@ -1841,16 +1876,31 @@ impl FillerAudioCache {
         tool_clips: Vec<Vec<i16>>,
         thinking_clips: Vec<Vec<i16>>,
     ) -> Self {
+        Self::from_tool_and_thinking_clips_with_harness(
+            tool_clips,
+            thinking_clips,
+            &ExecutionHarness::shared_default(),
+        )
+    }
+
+    pub fn from_tool_and_thinking_clips_with_harness(
+        tool_clips: Vec<Vec<i16>>,
+        thinking_clips: Vec<Vec<i16>>,
+        harness: &ExecutionHarness,
+    ) -> Self {
         let non_empty_tool: Vec<Vec<i16>> =
             tool_clips.into_iter().filter(|c| !c.is_empty()).collect();
         let non_empty_thinking: Vec<Vec<i16>> = thinking_clips
             .into_iter()
             .filter(|c| !c.is_empty())
             .collect();
+        let fl = harness.fillers();
         Self {
             tool_clips: non_empty_tool,
+            tool_phrases: fl.tool_phrases.clone(),
             tool_cursor: Arc::new(AtomicUsize::new(0)),
             thinking_clips: non_empty_thinking,
+            thinking_phrases: fl.thinking_phrases.clone(),
             thinking_cursor: Arc::new(AtomicUsize::new(0)),
             soft_thinking_cursor: Arc::new(AtomicUsize::new(0)),
             analytical_thinking_cursor: Arc::new(AtomicUsize::new(0)),
@@ -1881,21 +1931,21 @@ impl FillerAudioCache {
     /// Selects the next pre-cached filler clip for `kind` with phrase metadata (`phrase_index`,
     /// `phrase_text`) for L1 `filler_emit` telemetry.
     pub(crate) fn next_clip_with_meta(&self, kind: FillerKind) -> Option<SelectedFillerClip> {
-        let (clips, cursor, phrases): (&[Vec<i16>], &AtomicUsize, &[&'static str]) = match kind {
+        let (clips, cursor, phrases): (&[Vec<i16>], &AtomicUsize, &[String]) = match kind {
             FillerKind::Tool if !self.tool_clips.is_empty() => {
-                (&self.tool_clips, &self.tool_cursor, &TOOL_FILLER_PHRASES)
+                (&self.tool_clips, &self.tool_cursor, &self.tool_phrases)
             }
             FillerKind::Thinking if !self.thinking_clips.is_empty() => (
                 &self.thinking_clips,
                 &self.thinking_cursor,
-                &THINKING_FILLER_PHRASES,
+                &self.thinking_phrases,
             ),
             FillerKind::Tool => (
                 &self.thinking_clips,
                 &self.thinking_cursor,
-                &THINKING_FILLER_PHRASES,
+                &self.thinking_phrases,
             ),
-            FillerKind::Thinking => (&self.tool_clips, &self.tool_cursor, &TOOL_FILLER_PHRASES),
+            FillerKind::Thinking => (&self.tool_clips, &self.tool_cursor, &self.tool_phrases),
         };
         if clips.is_empty() {
             return None;
@@ -1909,7 +1959,7 @@ impl FillerAudioCache {
         if chunks_i16.is_empty() {
             return None;
         }
-        let phrase_text = phrases.get(idx).copied().unwrap_or("");
+        let phrase_text = phrases.get(idx).cloned().unwrap_or_default();
         Some(SelectedFillerClip {
             chunks_i16,
             phrase_index: idx,
@@ -1963,10 +2013,11 @@ impl FillerAudioCache {
         if chunks_i16.is_empty() {
             return None;
         }
-        let phrase_text = THINKING_FILLER_PHRASES
+        let phrase_text = self
+            .thinking_phrases
             .get(phrase_index)
-            .copied()
-            .unwrap_or("");
+            .cloned()
+            .unwrap_or_default();
         Some(SelectedFillerClip {
             chunks_i16,
             phrase_index,

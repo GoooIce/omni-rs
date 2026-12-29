@@ -31,13 +31,14 @@ use tokio::{
 
 use crate::{
     background_tasks::{DEFAULT_BACKEND_BASE_URL, build_conversation_chat_messages},
-    clause_audio::{ClauseSplitPolicy, count_visible_chars, find_clause_split_byte},
+    clause_audio::{count_visible_chars, find_clause_split_byte_with_harness},
+    execution_harness::ExecutionHarness,
     live_mic::LiveHistoryEntry,
     outbound_http::{
         JsonPostRequest, OutboundHttpClient, OutboundHttpError, normalize_chat_completions_url,
         resolve_bearer_api_key,
     },
-    tool_runtime::{ThinkingFillerBucket, normalize_for_spoken_tts},
+    tool_runtime::ThinkingFillerBucket,
 };
 
 /// Default low-TTFT foreground `Model escalation` model (ADR-0023: measured 1.29 s first clause).
@@ -140,89 +141,70 @@ pub struct UserUtteranceSignals<'a> {
     pub just_barged_in: bool,
 }
 
-fn contains_urgent_followup_cue(text: &str) -> bool {
-    const CUES: [&str; 13] = [
-        "等等",
-        "不对",
-        "不是",
-        "先说",
-        "直接说",
-        "快点",
-        "简单说",
-        "然后呢",
-        "还有吗",
-        "具体呢",
-        "什么意思",
-        "换一个",
-        "重说",
-    ];
-    CUES.iter().any(|c| text.contains(c))
+fn contains_urgent_followup_cue(text: &str, harness: &ExecutionHarness) -> bool {
+    harness
+        .model_escalation()
+        .context_classifier
+        .urgent_followup_cues
+        .iter()
+        .any(|c| text.contains(c.as_str()))
 }
 
-fn contains_analytical_cue(text: &str) -> bool {
-    const ZH_CUES: [&str; 25] = [
-        "代码",
-        "函数",
-        "算法",
-        "架构",
-        "原理",
-        "区别",
-        "对比",
-        "分析",
-        "排查",
-        "报错",
-        "异常",
-        "怎么实现",
-        "步骤",
-        "方案",
-        "优化",
-        "性能",
-        "并发",
-        "异步",
-        "内存",
-        "线程",
-        "网络",
-        "协议",
-        "解释",
-        "介绍",
-        "推理",
-    ];
-    if ZH_CUES.iter().any(|c| text.contains(c)) {
+fn contains_analytical_cue(text: &str, harness: &ExecutionHarness) -> bool {
+    let cc = &harness.model_escalation().context_classifier;
+    if cc
+        .analytical_zh_cues
+        .iter()
+        .any(|c| text.contains(c.as_str()))
+    {
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    const EN_CUES: [&str; 20] = [
-        "rust", "python", "sql", "api", "docker", "git", "metal", "gpu", "cpu", "http", "tcp",
-        "json", "linux", "async", "tokio", "bug", "error", "kernel", "cache", "wasm",
-    ];
-    EN_CUES.iter().any(|c| lower.contains(c))
+    harness
+        .analytical_en_cues_lower()
+        .iter()
+        .any(|c| lower.contains(c.as_str()))
 }
 
 /// Deterministic, zero-LLM-overhead 4-state conversation context classifier.
 pub fn classify_conversation_context(signals: &UserUtteranceSignals<'_>) -> ConversationContext {
+    classify_conversation_context_with_harness(signals, &ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`classify_conversation_context`].
+pub fn classify_conversation_context_with_harness(
+    signals: &UserUtteranceSignals<'_>,
+    harness: &ExecutionHarness,
+) -> ConversationContext {
+    let cc = &harness.model_escalation().context_classifier;
     let text = signals.text.trim();
     let vis = count_visible_chars(text);
     let audio_sec = (signals.audio_ms as f32) / 1000.0;
-    let cps = if audio_sec >= 0.25 {
+    let cps = if audio_sec >= cc.min_audio_sec_for_cps {
         (vis as f32) / audio_sec
     } else {
         0.0
     };
     let rms_db = signals.mean_rms_db;
-    let is_analytical = vis >= 22 || contains_analytical_cue(text);
+    let is_analytical =
+        vis >= cc.analytical_min_visible_chars || contains_analytical_cue(text, harness);
 
     // 1. UrgentFollowUp: just barged in, short urgent follow-up cue, or rapid high-energy non-analytical burst.
     if signals.just_barged_in {
         return ConversationContext::UrgentFollowUp;
     }
-    if vis > 0 && vis <= 16 && contains_urgent_followup_cue(text) {
+    if vis > 0
+        && vis <= cc.urgent_cue_max_visible_chars
+        && contains_urgent_followup_cue(text, harness)
+    {
         return ConversationContext::UrgentFollowUp;
     }
     if !is_analytical
-        && (5..=14).contains(&vis)
-        && signals.audio_ms >= 300
-        && cps >= 6.5
-        && rms_db.is_some_and(|db| db.is_finite() && db >= -22.0)
+        && vis >= cc.urgent_burst_min_visible_chars
+        && vis <= cc.urgent_burst_max_visible_chars
+        && signals.audio_ms >= cc.urgent_burst_min_audio_ms
+        && cps >= cc.urgent_burst_min_cps
+        && rms_db.is_some_and(|db| db.is_finite() && db >= cc.urgent_burst_min_rms_db)
     {
         return ConversationContext::UrgentFollowUp;
     }
@@ -231,7 +213,11 @@ pub fn classify_conversation_context(signals: &UserUtteranceSignals<'_>) -> Conv
     if !is_analytical
         && let Some(db) = rms_db
         && db.is_finite()
-        && ((db <= -34.0 && signals.audio_ms >= 800 && cps > 0.0 && cps <= 2.8) || db <= -38.0)
+        && ((db <= cc.low_energy_slow_max_rms_db
+            && signals.audio_ms >= cc.low_energy_slow_min_audio_ms
+            && cps > 0.0
+            && cps <= cc.low_energy_slow_max_cps)
+            || db <= cc.low_energy_very_soft_max_rms_db)
     {
         return ConversationContext::LowEnergy;
     }
@@ -251,13 +237,27 @@ pub fn build_escalation_system_prompt(
     context: ConversationContext,
     just_barged_in: bool,
 ) -> String {
-    let mut prompt = String::with_capacity(MODEL_ESCALATION_SYSTEM_PROMPT.len() + 192);
-    prompt.push_str(MODEL_ESCALATION_SYSTEM_PROMPT);
+    build_escalation_system_prompt_with_harness(
+        context,
+        just_barged_in,
+        &ExecutionHarness::shared_default(),
+    )
+}
+
+/// Harness-backed variant of [`build_escalation_system_prompt`].
+pub fn build_escalation_system_prompt_with_harness(
+    context: ConversationContext,
+    just_barged_in: bool,
+    harness: &ExecutionHarness,
+) -> String {
+    let me = harness.model_escalation();
+    let mut prompt = String::with_capacity(me.system_prompt.len() + 192);
+    prompt.push_str(&me.system_prompt);
     prompt.push('\n');
-    prompt.push_str(context.system_prompt_directive());
+    prompt.push_str(me.context_directives.for_context(context));
     if just_barged_in {
         prompt.push('\n');
-        prompt.push_str(POST_BARGE_IN_CONTINUATION_DIRECTIVE);
+        prompt.push_str(&me.post_barge_in_directive);
     }
     prompt
 }
@@ -390,12 +390,32 @@ pub fn build_escalation_chat_messages_with_context(
     context: ConversationContext,
     just_barged_in: bool,
 ) -> Vec<Value> {
-    let system_prompt = build_escalation_system_prompt(context, just_barged_in);
+    build_escalation_chat_messages_with_harness(
+        session_summary,
+        history_entries,
+        user_text,
+        context,
+        just_barged_in,
+        &ExecutionHarness::shared_default(),
+    )
+}
+
+/// Harness-backed variant of [`build_escalation_chat_messages_with_context`].
+pub fn build_escalation_chat_messages_with_harness(
+    session_summary: Option<&str>,
+    history_entries: &[LiveHistoryEntry],
+    user_text: &str,
+    context: ConversationContext,
+    just_barged_in: bool,
+    harness: &ExecutionHarness,
+) -> Vec<Value> {
+    let system_prompt =
+        build_escalation_system_prompt_with_harness(context, just_barged_in, harness);
     build_conversation_chat_messages(
         &system_prompt,
         session_summary,
         history_entries,
-        MAX_ESCALATION_HISTORY_TURNS,
+        harness.model_escalation().max_history_turns,
         user_text.trim(),
     )
 }
@@ -458,8 +478,19 @@ pub fn parse_sse_data_line(raw_line: &str) -> SseLineAction {
 }
 
 /// Strips Markdown formatting, fenced/inline code markers, list numbering, URL links, and common
-/// LaTeX commands from text and applies [`normalize_for_spoken_tts`] for natural Chinese speech.
+/// LaTeX commands from text and applies [`ExecutionHarness::normalize_for_spoken_tts`] for natural
+/// Chinese speech.
+#[cfg(test)]
 pub fn sanitize_spoken_escalation_text(raw: &str) -> String {
+    sanitize_spoken_escalation_text_with_harness(raw, &ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`sanitize_spoken_escalation_text`], wiring the harness's
+/// [`crate::PronunciationTable`] directly into foreground `Model escalation` spoken output.
+pub fn sanitize_spoken_escalation_text_with_harness(
+    raw: &str,
+    harness: &ExecutionHarness,
+) -> String {
     let mut s = raw.replace("\r\n", "\n").replace('\r', "\n");
 
     // 1. Strip fenced code block markers (` ```lang ` -> newline) without losing explanatory prose.
@@ -548,7 +579,7 @@ pub fn sanitize_spoken_escalation_text(raw: &str) -> String {
 
     // Collapse duplicate punctuation like `，，` or `。，`.
     let collapsed = collapse_redundant_punct(out.trim());
-    normalize_for_spoken_tts(&collapsed)
+    harness.normalize_for_spoken_tts(&collapsed)
 }
 
 fn strip_fenced_code_markers(input: &str) -> String {
@@ -726,6 +757,7 @@ fn collapse_redundant_punct(s: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct SpokenClauseSplitter {
     max_chars: usize,
+    harness: Arc<ExecutionHarness>,
     raw_buf: String,
     in_code_fence: bool,
     emitted_chars: usize,
@@ -735,8 +767,13 @@ pub struct SpokenClauseSplitter {
 
 impl SpokenClauseSplitter {
     pub fn new(max_chars: usize) -> Self {
+        Self::with_harness(max_chars, ExecutionHarness::shared_default())
+    }
+
+    pub fn with_harness(max_chars: usize, harness: Arc<ExecutionHarness>) -> Self {
         Self {
             max_chars: max_chars.max(16),
+            harness,
             raw_buf: String::new(),
             in_code_fence: false,
             emitted_chars: 0,
@@ -801,7 +838,7 @@ impl SpokenClauseSplitter {
             };
 
             let piece: String = self.raw_buf.drain(..split_byte).collect();
-            let clean = sanitize_spoken_escalation_text(&piece);
+            let clean = sanitize_spoken_escalation_text_with_harness(&piece, &self.harness);
             if clean.is_empty() {
                 if flush_all {
                     break;
@@ -836,10 +873,11 @@ impl SpokenClauseSplitter {
     }
 
     fn find_streaming_split_byte(&self) -> Option<usize> {
-        find_clause_split_byte(
+        find_clause_split_byte_with_harness(
             &self.raw_buf,
             self.emitted_clauses == 0,
-            ClauseSplitPolicy::escalation_default(),
+            self.harness.escalation_clause_split_policy(),
+            &self.harness,
         )
     }
 
@@ -921,11 +959,21 @@ fn truncate_at_natural_boundary(text: &str, max_chars: usize) -> String {
 /// `tokio::task::spawn_blocking`.
 pub struct MagpieSseEscalationProvider {
     config: ModelEscalationConfig,
+    harness: Arc<ExecutionHarness>,
 }
 
 impl MagpieSseEscalationProvider {
     pub fn new(config: ModelEscalationConfig) -> Self {
-        Self { config }
+        Self::with_harness(config, ExecutionHarness::shared_default())
+    }
+
+    pub fn with_harness(config: ModelEscalationConfig, harness: Arc<ExecutionHarness>) -> Self {
+        Self { config, harness }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
     }
 }
 
@@ -941,6 +989,7 @@ impl EscalationStreamProvider for MagpieSseEscalationProvider {
     ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
         let (tx, rx) = tokio_mpsc::unbounded_channel();
         let cfg = self.config.clone();
+        let harness = Arc::clone(&self.harness);
         if !cfg.is_enabled() {
             let _ = tx.send(EscalationStreamEvent::Error(
                 "model_escalation_disabled".into(),
@@ -949,7 +998,7 @@ impl EscalationStreamProvider for MagpieSseEscalationProvider {
         }
 
         tokio::spawn(async move {
-            stream_magpie_sse(&cfg, &request, cancel_flag, tx).await;
+            stream_magpie_sse(&cfg, &harness, &request, cancel_flag, tx).await;
         });
         rx
     }
@@ -957,6 +1006,7 @@ impl EscalationStreamProvider for MagpieSseEscalationProvider {
 
 async fn stream_magpie_sse(
     cfg: &ModelEscalationConfig,
+    harness: &Arc<ExecutionHarness>,
     request: &EscalationRequest,
     cancel_flag: Arc<AtomicBool>,
     tx: tokio_mpsc::UnboundedSender<EscalationStreamEvent>,
@@ -976,12 +1026,13 @@ async fn stream_magpie_sse(
 
     let url = cfg.chat_completions_url();
     let api_key = cfg.effective_api_key();
-    let messages = build_escalation_chat_messages_with_context(
+    let messages = build_escalation_chat_messages_with_harness(
         request.session_summary.as_deref(),
         &request.recent_entries,
         &request.user_text,
         request.context,
         request.just_barged_in,
+        harness,
     );
     let body = json!({
         "model": cfg.model,
@@ -998,7 +1049,7 @@ async fn stream_magpie_sse(
     );
 
     let max_chars = request.max_chars.min(cfg.max_chars).max(16);
-    let mut splitter = SpokenClauseSplitter::new(max_chars);
+    let mut splitter = SpokenClauseSplitter::with_harness(max_chars, Arc::clone(harness));
     let mut emitted_any = false;
     let mut cancel_poll = tokio::time::interval(Duration::from_millis(25));
     cancel_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);

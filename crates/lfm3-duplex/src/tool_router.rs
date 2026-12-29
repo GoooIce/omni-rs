@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
     pin::Pin,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,6 +26,7 @@ use crate::{
     background_tasks::{CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME},
     error::{DuplexError, Result},
     eval_io::round3,
+    execution_harness::ExecutionHarness,
     live_mic::LiveHistoryEntry,
     outbound_http::{JsonPostRequest, OutboundHttpClient},
     tool_runtime::{GetCurrentTimeTool, ToolSpec},
@@ -52,10 +54,10 @@ pub const FRONT_DIRECT_CHOICE: &str = "front_direct";
 /// Unified pre-speak choice selecting foreground streaming `Model escalation`.
 pub const ESCALATE_FOREGROUND_CHOICE: &str = "escalate_foreground";
 
-const MAX_CRITERION_CHARS: usize = 84;
-const MAX_USER_UTTERANCE_CHARS: usize = 160;
-const MAX_HISTORY_SNIPPETS: usize = 2;
-const MAX_HISTORY_SNIPPET_CHARS: usize = 48;
+pub(crate) const MAX_CRITERION_CHARS: usize = 84;
+pub(crate) const MAX_USER_UTTERANCE_CHARS: usize = 160;
+pub(crate) const MAX_HISTORY_SNIPPETS: usize = 2;
+pub(crate) const MAX_HISTORY_SNIPPET_CHARS: usize = 48;
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -279,11 +281,16 @@ pub trait ToolRouter: Send + Sync {
 /// Returns the ultra-compact single-trigger function schema mounted in 2B KV-cache under
 /// `ToolRoutingMode::TwoStage` (shrinking fixed tool prefix from ~341–962 tok to ~80–110 tok).
 pub fn request_tool_chat_template_def() -> Value {
+    request_tool_chat_template_def_with_harness(&ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`request_tool_chat_template_def`].
+pub fn request_tool_chat_template_def_with_harness(harness: &ExecutionHarness) -> Value {
     json!({
         "type": "function",
         "function": {
             "name": REQUEST_TOOL_TRIGGER_NAME,
-            "description": "当用户询问当前时间、日期、星期、节假日、还有几天过年，或要求放后台深度调研对比分析、取消后台任务、调用外部工具时调用；日常闲聊、问候、算术、笑话或问助手能力/上下文长度时不要调用。",
+            "description": harness.tool_router().request_tool_trigger_description,
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -298,14 +305,22 @@ pub fn request_tool_chat_template_def() -> Value {
 /// 256-token sliding-attention window (amortized by Wave 2 `prefix_checkpoint`); full tool
 /// catalog arbitration and rerouting are handled by `SystemOneToolRouter`.
 pub fn compact_post_arbitrate_tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
+    compact_post_arbitrate_tool_defs_with_harness(specs, &ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`compact_post_arbitrate_tool_defs`].
+pub fn compact_post_arbitrate_tool_defs_with_harness(
+    specs: &[ToolSpec],
+    harness: &ExecutionHarness,
+) -> Vec<Value> {
+    let tr = harness.tool_router();
     let mut defs = Vec::with_capacity(specs.len());
     for spec in specs {
-        let compact_desc: String = match spec.name.as_str() {
-            GetCurrentTimeTool::NAME => "查询当前时间、日期、星期或节假日。".to_string(),
-            DELEGATE_BACKGROUND_TOOL_NAME => "将耗时研究、对比分析放到后台异步执行。".to_string(),
-            CANCEL_BACKGROUND_TASK_TOOL_NAME => "取消运行中的后台任务。".to_string(),
-            _ => truncate_chars(&spec.description, 48),
-        };
+        let compact_desc: String = tr
+            .post_arbitrate_tool_descriptions
+            .get(&spec.name)
+            .cloned()
+            .unwrap_or_else(|| truncate_chars(&spec.description, tr.max_history_snippet_chars));
         let compact_params = match spec.name.as_str() {
             GetCurrentTimeTool::NAME | CANCEL_BACKGROUND_TASK_TOOL_NAME => json!({
                 "type": "object",
@@ -360,9 +375,21 @@ pub fn format_lfm3_tool_call_xml(tool_name: &str, arguments: &BTreeMap<String, S
 }
 
 /// Extracts compact recent-turn text snippets (`<= 2` turns) for `ToolRouteRequest.recent_history`.
+#[cfg(test)]
 pub fn format_recent_history_snippets(entries: &[LiveHistoryEntry]) -> Vec<String> {
+    format_recent_history_snippets_with_harness(entries, &ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`format_recent_history_snippets`].
+pub fn format_recent_history_snippets_with_harness(
+    entries: &[LiveHistoryEntry],
+    harness: &ExecutionHarness,
+) -> Vec<String> {
+    let tr = harness.tool_router();
+    let max_snippets = tr.max_history_snippets;
+    let max_chars = tr.max_history_snippet_chars;
     let mut out = Vec::new();
-    for entry in entries.iter().rev().take(MAX_HISTORY_SNIPPETS).rev() {
+    for entry in entries.iter().rev().take(max_snippets).rev() {
         match entry {
             LiveHistoryEntry::Qa {
                 user_text,
@@ -370,8 +397,8 @@ pub fn format_recent_history_snippets(entries: &[LiveHistoryEntry]) -> Vec<Strin
             } => {
                 out.push(format!(
                     "U:{} A:{}",
-                    truncate_chars(user_text, MAX_HISTORY_SNIPPET_CHARS / 2),
-                    truncate_chars(assistant_text, MAX_HISTORY_SNIPPET_CHARS / 2),
+                    truncate_chars(user_text, max_chars / 2),
+                    truncate_chars(assistant_text, max_chars / 2),
                 ));
             }
             LiveHistoryEntry::ToolInteraction {
@@ -382,15 +409,12 @@ pub fn format_recent_history_snippets(entries: &[LiveHistoryEntry]) -> Vec<Strin
                 let asst = final_assistant_text.as_deref().unwrap_or("");
                 out.push(format!(
                     "U:{} A:{}",
-                    truncate_chars(user_text, MAX_HISTORY_SNIPPET_CHARS / 2),
-                    truncate_chars(asst, MAX_HISTORY_SNIPPET_CHARS / 2),
+                    truncate_chars(user_text, max_chars / 2),
+                    truncate_chars(asst, max_chars / 2),
                 ));
             }
             LiveHistoryEntry::BackgroundAnnouncement { summary, .. } => {
-                out.push(format!(
-                    "BG:{}",
-                    truncate_chars(summary, MAX_HISTORY_SNIPPET_CHARS)
-                ));
+                out.push(format!("BG:{}", truncate_chars(summary, max_chars)));
             }
         }
     }
@@ -405,40 +429,55 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
-fn concise_criterion_for_tool(entry: &ToolCatalogEntry, unified_mode: bool) -> String {
+fn concise_criterion_for_tool(
+    entry: &ToolCatalogEntry,
+    unified_mode: bool,
+    harness: &ExecutionHarness,
+) -> String {
+    let tr = harness.tool_router();
+    if let Some(custom) = tr.custom_tool_criteria.get(&entry.name) {
+        return truncate_chars(custom, tr.max_criterion_chars);
+    }
     match entry.name.as_str() {
-        GetCurrentTimeTool::NAME => {
-            "Query current time, date, weekday, holidays, or days until a festival.".to_string()
-        }
+        GetCurrentTimeTool::NAME => tr.get_current_time_criterion.clone(),
         DELEGATE_BACKGROUND_TOOL_NAME => {
             if unified_mode {
-                "User explicitly asks to run in background, or heavy multi-step research/long comparison."
-                    .to_string()
+                tr.delegate_background_unified_criterion.clone()
             } else {
-                "Run deep research, detailed comparison, or complex async task in background."
-                    .to_string()
+                tr.delegate_background_legacy_criterion.clone()
             }
         }
-        CANCEL_BACKGROUND_TASK_TOOL_NAME => "Cancel a running background task.".to_string(),
-        _ => truncate_chars(&entry.description, MAX_CRITERION_CHARS),
+        CANCEL_BACKGROUND_TASK_TOOL_NAME => tr.cancel_background_task_criterion.clone(),
+        _ => truncate_chars(&entry.description, tr.max_criterion_chars),
     }
 }
 
 /// Builds a compact `POST /v1/systemone` request JSON guaranteed to fit well inside the
 /// 512-token physical batch ceiling of `nemotron-3.5-decision-8b` (typically ~230–380 tokens).
+#[cfg(test)]
 pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Value {
+    build_system_one_request_body_with_harness(model, req, &ExecutionHarness::shared_default())
+}
+
+/// Harness-backed variant of [`build_system_one_request_body`].
+pub fn build_system_one_request_body_with_harness(
+    model: &str,
+    req: &ToolRouteRequest,
+    harness: &ExecutionHarness,
+) -> Value {
+    let tr = harness.tool_router();
     let mut state = Map::new();
     state.insert(
         "user".to_string(),
-        Value::String(truncate_chars(&req.user_text, MAX_USER_UTTERANCE_CHARS)),
+        Value::String(truncate_chars(&req.user_text, tr.max_user_utterance_chars)),
     );
     let hist: Vec<Value> = req
         .recent_history
         .iter()
         .rev()
-        .take(MAX_HISTORY_SNIPPETS)
+        .take(tr.max_history_snippets)
         .rev()
-        .map(|s| Value::String(truncate_chars(s, MAX_HISTORY_SNIPPET_CHARS)))
+        .map(|s| Value::String(truncate_chars(s, tr.max_history_snippet_chars)))
         .collect();
     if !hist.is_empty() {
         state.insert("history".to_string(), Value::Array(hist));
@@ -448,18 +487,12 @@ pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Val
     if req.unified_mode {
         criteria.insert(
             FRONT_DIRECT_CHOICE.to_string(),
-            Value::String(
-                "Greetings, small talk, simple memory recall (my name), mic check, or short acknowledgements (ok/continue)."
-                    .to_string(),
-            ),
+            Value::String(tr.front_direct_criterion.clone()),
         );
         if req.allow_escalation {
             criteria.insert(
                 ESCALATE_FOREGROUND_CHOICE.to_string(),
-                Value::String(
-                    "Knowledge QA, tech/code/math reasoning, multi-constraint explanations, jokes/stories, emotional comfort, or unbacked live info/device control (e.g. weather, open app)."
-                        .to_string(),
-                ),
+                Value::String(tr.escalate_foreground_criterion.clone()),
             );
         }
         for entry in &req.catalog {
@@ -475,14 +508,14 @@ pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Val
             }
             criteria.insert(
                 entry.name.clone(),
-                Value::String(concise_criterion_for_tool(entry, true)),
+                Value::String(concise_criterion_for_tool(entry, true, harness)),
             );
         }
 
         let instructions = if req.allow_escalation {
-            "Pick one route: front_direct for simple greeting/recall/ack, escalate_foreground for QA/reasoning/jokes/comfort/unbacked live info or app control, a matching tool, or delegate_background for heavy async research."
+            tr.unified_instructions_with_escalation.as_str()
         } else {
-            "Pick one route: front_direct for normal chat/QA/jokes/math, a matching tool, or delegate_background for heavy async research."
+            tr.unified_instructions_without_escalation.as_str()
         };
         return json!({
             "model": model,
@@ -510,16 +543,10 @@ pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Val
         }
         criteria.insert(
             entry.name.clone(),
-            Value::String(concise_criterion_for_tool(entry, false)),
+            Value::String(concise_criterion_for_tool(entry, false, harness)),
         );
     }
-    criteria.insert(
-        "none".to_string(),
-        Value::String(
-            "Direct answer without tools (chat, greeting, math, jokes, general QA, assistant info/context length)."
-                .to_string(),
-        ),
-    );
+    criteria.insert("none".to_string(), Value::String(tr.none_criterion.clone()));
 
     json!({
         "model": model,
@@ -527,7 +554,7 @@ pub fn build_system_one_request_body(model: &str, req: &ToolRouteRequest) -> Val
         "questions": {
             "tool_choice": {
                 "type": "choice",
-                "instructions": "Pick the best tool for the user's request, or none for normal chat/QA/jokes/math/capability questions.",
+                "instructions": tr.legacy_instructions,
                 "criteria": Value::Object(criteria),
             }
         }
@@ -646,11 +673,21 @@ pub fn parse_system_one_choice_response(
 /// `tokio::task::spawn_blocking` with strict fail-open semantics.
 pub struct SystemOneToolRouter {
     config: ToolRouterConfig,
+    harness: Arc<ExecutionHarness>,
 }
 
 impl SystemOneToolRouter {
     pub fn new(config: ToolRouterConfig) -> Self {
-        Self { config }
+        Self::with_harness(config, ExecutionHarness::shared_default())
+    }
+
+    pub fn with_harness(config: ToolRouterConfig, harness: Arc<ExecutionHarness>) -> Self {
+        Self { config, harness }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
     }
 }
 
@@ -665,6 +702,7 @@ impl ToolRouter for SystemOneToolRouter {
 
     fn route<'a>(&'a self, req: ToolRouteRequest) -> ToolRouteFuture<'a> {
         let cfg = self.config.clone();
+        let harness = Arc::clone(&self.harness);
         Box::pin(async move {
             if !cfg.is_enabled() {
                 return ToolRouteDecision {
@@ -709,7 +747,7 @@ impl ToolRouter for SystemOneToolRouter {
             if req.unified_mode && req.allow_escalation {
                 allowed_tools.insert(ESCALATE_FOREGROUND_CHOICE.to_string());
             }
-            let body = build_system_one_request_body(&model, &req);
+            let body = build_system_one_request_body_with_harness(&model, &req, &harness);
 
             let response = OutboundHttpClient::shared()
                 .post_json(JsonPostRequest::new(endpoint, body, timeout))
