@@ -468,24 +468,25 @@ class TestParetoAndPromotionGateAcousticIntegration(unittest.TestCase):
                 "cand_nat_win_rate": 0.60,
             },
         }
-        # Anti-Goodhart: full / backbone-only MUST require human blind signoff
+        # Anti-Goodhart: full / backbone-only MUST enter PENDING_HUMAN_SIGNOFF (never auto-PROMOTED)
         for weight_mode in ("full", "backbone-only"):
             v_w = evaluate_pareto_promotion(
                 ch_b, ca_b, ch_c, ca_c, mode=weight_mode, acoustic_gate_report=passing_report
             )
-            self.assertEqual(v_w["decision"], "PROMOTED")
+            self.assertEqual(v_w["decision"], "PENDING_HUMAN_SIGNOFF")
             self.assertTrue(v_w["acoustic_gate_passed"])
             self.assertTrue(v_w["requires_human_blind_signoff"], f"mode={weight_mode} must require signoff")
             self.assertIsNotNone(v_w["human_signoff_reason"])
 
-        # Engineering / gates-only can close automatically without human blind signoff
-        v_g = evaluate_pareto_promotion(
-            ch_b, ca_b, ch_c, ca_c, mode="gates-only", acoustic_gate_report=passing_report
-        )
-        self.assertEqual(v_g["decision"], "PROMOTED")
-        self.assertTrue(v_g["acoustic_gate_passed"])
-        self.assertFalse(v_g["requires_human_blind_signoff"])
-        self.assertIsNone(v_g["human_signoff_reason"])
+        # Engineering / gates-only and harness-only can close automatically without human blind signoff
+        for auto_mode in ("gates-only", "harness-only"):
+            v_g = evaluate_pareto_promotion(
+                ch_b, ca_b, ch_c, ca_c, mode=auto_mode, acoustic_gate_report=passing_report
+            )
+            self.assertEqual(v_g["decision"], "PROMOTED")
+            self.assertTrue(v_g["acoustic_gate_passed"])
+            self.assertFalse(v_g["requires_human_blind_signoff"])
+            self.assertIsNone(v_g["human_signoff_reason"])
 
     def test_promotion_gate_directory_entry_end_to_end(self) -> None:
         clean = _synth_clean_multiclause(sr=24000)

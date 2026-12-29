@@ -32,23 +32,20 @@ PREFERRED_CHAT_MODELS: Tuple[str, ...] = (
     "auto/kimi-k3.1-pro-highspeed",
 )
 
-LOW_TIER_CHAT_MODELS: Tuple[str, ...] = (
-    "auto/hy4-flash-free",
-)
+RSI_DIR = Path(__file__).resolve().parent
+if str(RSI_DIR) not in sys.path:
+    sys.path.insert(0, str(RSI_DIR))
 
-
-def classify_chat_model_tier(model_id: Optional[str]) -> str:
-    """Classify a judge/chat backend ID into `standard`, `free_low_tier`, `heuristic`, or `unavailable`."""
-    if not model_id:
-        return "unavailable"
-    mid = str(model_id).strip().lower()
-    if not mid or mid in ("none", "unavailable"):
-        return "unavailable"
-    if mid == "heuristic":
-        return "heuristic"
-    if mid in LOW_TIER_CHAT_MODELS or "free" in mid or mid.endswith("-lite") or mid.endswith("-nano"):
-        return "free_low_tier"
-    return "standard"
+try:
+    from .pareto_decision import (
+        LOW_TIER_JUDGE_MODELS as LOW_TIER_CHAT_MODELS,
+        classify_judge_backend_tier as classify_chat_model_tier,
+    )
+except ImportError:
+    from pareto_decision import (
+        LOW_TIER_JUDGE_MODELS as LOW_TIER_CHAT_MODELS,
+        classify_judge_backend_tier as classify_chat_model_tier,
+    )
 
 READONLY_TTS_CACHE_DIRS: Tuple[Path, ...] = (
     REPO_ROOT / "artifacts" / "lfm3_duplex" / "minimax_v10_scale" / "tts_cache",

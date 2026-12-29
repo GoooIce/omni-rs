@@ -36,11 +36,17 @@ from p1a_run_spec import (
 )
 from p1a_ws_client import ServeP1aServer
 from pareto_decision import (
+    AUTO_PROMOTABLE_MODES,
     BARGE_IN_SCORER_VERSION,
+    DECISION_PENDING_HUMAN_SIGNOFF,
+    DECISION_PROMOTED,
+    DECISION_ROLLED_BACK,
     PAIRED_LOCKED_EVAL_SEEDS,
     ParetoThresholds,
+    WEIGHT_CHANGE_MODES,
     aggregate_paired_canary_seed_runs,
     aggregate_paired_e01_seed_runs,
+    check_acoustic_gate,
     check_hard_guardrails,
     check_historical_regression,
     check_zero_regression,
@@ -48,7 +54,7 @@ from pareto_decision import (
     derive_canary_eval_seeds,
     evaluate_judge_comparability,
     evaluate_pareto_promotion,
-    summarize_judge_health_records,
+    summarize_judge_health,
 )
 from rsi_ledger import resolve_champion_inference_defaults, resolve_champion_run_spec
 
@@ -388,31 +394,97 @@ class TestPureMemoryParetoDecision(unittest.TestCase):
         ch_b = _base_blind()
         ch_c = _base_canary()
 
-        # 1. Blind composite improves >= +0.010 with flat canary -> PROMOTED
+        # 1. Blind composite improves >= +0.010 with flat canary:
+        #    full / backbone-only (weight-changing) -> PENDING_HUMAN_SIGNOFF (never auto-PROMOTED!)
         ca_b_gain = json.loads(json.dumps(ch_b))
         ca_b_gain["e01_e10"]["bc_span_hits"] = 4
         ca_b_gain["e01_e10"]["align_cer_mean"] = 0.2400
         ca_b_gain["aux"]["all10_align_cer"] = 0.2000
-        v_blind = evaluate_pareto_promotion(ch_b, ca_b_gain, ch_c, dict(ch_c), mode="full")
-        self.assertEqual(v_blind["decision"], "PROMOTED")
-        self.assertGreaterEqual(v_blind["scores"]["delta_blind_composite"], 0.010)
+        for weight_mode in WEIGHT_CHANGE_MODES:
+            v_blind = evaluate_pareto_promotion(ch_b, ca_b_gain, ch_c, dict(ch_c), mode=weight_mode)
+            self.assertEqual(v_blind["decision"], DECISION_PENDING_HUMAN_SIGNOFF)
+            self.assertTrue(v_blind["requires_human_blind_signoff"])
+            self.assertGreaterEqual(v_blind["scores"]["delta_blind_composite"], 0.010)
+
+        #    Non-weight modes (gates-only / harness-only) auto-promote to PROMOTED
+        for auto_mode in AUTO_PROMOTABLE_MODES:
+            v_auto = evaluate_pareto_promotion(ch_b, ca_b_gain, ch_c, dict(ch_c), mode=auto_mode)
+            self.assertEqual(v_auto["decision"], DECISION_PROMOTED)
+            self.assertFalse(v_auto["requires_human_blind_signoff"])
 
         # 2. Blind gain blocked if canary crashes > 0.010
         ca_c_crash = dict(ch_c, composite_canary=ch_c["composite_canary"] - 0.015)
         v_crash = evaluate_pareto_promotion(ch_b, ca_b_gain, ch_c, ca_c_crash, mode="full")
-        self.assertEqual(v_crash["decision"], "ROLLED_BACK")
+        self.assertEqual(v_crash["decision"], DECISION_ROLLED_BACK)
         self.assertFalse(v_crash["strict_improvement_passed"])
 
         # 3. Gates-only promotes on timing gain >= +0.015 without early_onset regression
         ca_c_timing = dict(ch_c, timing_score=0.9200, early_onset_count=1, composite_canary=ch_c["composite_canary"] - 0.015)
         v_g_ok = evaluate_pareto_promotion(ch_b, json.loads(json.dumps(ch_b)), ch_c, ca_c_timing, mode="gates-only")
-        self.assertEqual(v_g_ok["decision"], "PROMOTED")
+        self.assertEqual(v_g_ok["decision"], DECISION_PROMOTED)
+        self.assertFalse(v_g_ok["requires_human_blind_signoff"])
 
         # 4. Gates-only rejects timing gain if early_onset_count regressed
         ca_c_early_bad = dict(ca_c_timing, early_onset_count=3)
         v_g_bad = evaluate_pareto_promotion(ch_b, json.loads(json.dumps(ch_b)), ch_c, ca_c_early_bad, mode="gates-only")
-        self.assertEqual(v_g_bad["decision"], "ROLLED_BACK")
+        self.assertEqual(v_g_bad["decision"], DECISION_ROLLED_BACK)
         self.assertFalse(v_g_bad["strict_improvement_passed"])
+
+    def test_single_source_thx02_and_judge_health_contracts(self) -> None:
+        import multi_axis_judge
+        import pareto_decision
+        import promotion_gate
+        import magpie_client
+
+        # 1. Single-source judge health & tier classification (no duplicate copies)
+        self.assertIs(multi_axis_judge.summarize_judge_health, pareto_decision.summarize_judge_health)
+        self.assertIs(promotion_gate.summarize_judge_health, pareto_decision.summarize_judge_health)
+        self.assertIs(magpie_client.classify_chat_model_tier, pareto_decision.classify_judge_backend_tier)
+        self.assertFalse(hasattr(pareto_decision, "summarize_judge_health_records"))
+
+        # Verify summarize_judge_health pure in-memory behavior on mixed records
+        health_ok = summarize_judge_health([
+            {"family": "multi_constraint_qa", "axis2": {"judge_backend": "auto/deepseek-v4.1-flash"}},
+            {"family": "hard_noise_idle", "axis2": {"judge_backend": "heuristic"}},
+        ])
+        self.assertTrue(health_ok["semantic_score_comparable"])
+        self.assertEqual(health_ok["dominant_judge_backend"], "auto/deepseek-v4.1-flash")
+
+        # 2. ParetoThresholds MUST NOT duplicate THX-02 thresholds
+        t = ParetoThresholds()
+        for legacy_attr in ("max_acoustic_cont_drop", "max_acoustic_nat_drop", "min_acoustic_win_rate"):
+            self.assertFalse(hasattr(t, legacy_attr), f"Duplicate THX-02 threshold {legacy_attr} must be removed")
+
+        # 3. check_acoustic_gate consumes authoritative THX-02 passed/comparable verbatim (no secondary recompute)
+        custom_pass_verdict = {
+            "dsp_guardrails": {"passed": True, "failures": []},
+            "thx02_verdict": {
+                "status": "ok",
+                "comparable": True,
+                "passed": True,
+                # Even if custom THX-02 thresholds allowed delta_cont=-0.25, pareto MUST trust authoritative verdict
+                "delta_cont": -0.25,
+                "cand_cont_win_rate": 0.35,
+            },
+        }
+        res_pass = check_acoustic_gate(custom_pass_verdict)
+        self.assertTrue(res_pass["passed"])
+        self.assertTrue(res_pass["thx02_comparable"])
+
+        custom_fail_verdict = {
+            "dsp_guardrails": {"passed": True, "failures": []},
+            "thx02_verdict": {
+                "status": "ok",
+                "comparable": True,
+                "passed": False,
+                "delta_cont": 0.0,
+                "cand_cont_win_rate": 0.50,
+                "reasons": ["thx02_custom_strict_threshold_failed"],
+            },
+        }
+        res_fail = check_acoustic_gate(custom_fail_verdict)
+        self.assertFalse(res_fail["passed"])
+        self.assertTrue(any("thx02_custom_strict_threshold_failed" in f for f in res_fail["failures"]))
 
     def test_judge_drift_warning_and_non_comparable_guard(self) -> None:
         ch_b = _base_blind()
@@ -435,13 +507,13 @@ class TestPureMemoryParetoDecision(unittest.TestCase):
         self.assertFalse(verdict["semantic_score_comparable"])
         self.assertTrue(any("JUDGE_DRIFT_WARNING" in w for w in verdict["judge_drift_warnings"]))
 
-        # Objective blind gain still promotes with explicit drift warning surfaced
+        # Objective blind gain still passes automated gates (enters PENDING_HUMAN_SIGNOFF for full) with drift warning
         ca_b_obj = json.loads(json.dumps(ch_b))
         ca_b_obj["e01_e10"]["bc_span_hits"] = 4
         ca_b_obj["e01_e10"]["align_cer_mean"] = 0.2400
         ca_b_obj["aux"]["all10_align_cer"] = 0.2000
         verdict_obj = evaluate_pareto_promotion(ch_b, ca_b_obj, ch_c, ca_c_drifted, mode="full")
-        self.assertEqual(verdict_obj["decision"], "PROMOTED")
+        self.assertEqual(verdict_obj["decision"], DECISION_PENDING_HUMAN_SIGNOFF)
         self.assertFalse(verdict_obj["semantic_score_comparable"])
         self.assertTrue(any("JUDGE_DRIFT_WARNING" in w for w in verdict_obj["reasons"]))
 
@@ -466,9 +538,9 @@ class TestPureMemoryParetoDecision(unittest.TestCase):
         ch_c = _base_canary()
         ca_c = dict(ch_c, composite_canary=0.8200)
 
-        # Without historical baselines, single-step check would promote
+        # Without historical baselines, single-step check would pass automated gates (PENDING_HUMAN_SIGNOFF for full)
         v_no_hist = evaluate_pareto_promotion(champ_b, cand_b, ch_c, ca_c)
-        self.assertEqual(v_no_hist["decision"], "PROMOTED")
+        self.assertEqual(v_no_hist["decision"], DECISION_PENDING_HUMAN_SIGNOFF)
         self.assertTrue(v_no_hist["historical_regression_passed"])
 
         # With historical baseline anchor, cumulative drift is intercepted!

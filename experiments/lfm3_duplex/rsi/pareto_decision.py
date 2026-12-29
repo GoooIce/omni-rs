@@ -25,11 +25,25 @@ PAIRED_EVAL_SEED_STRIDE: int = 10007
 VOICED_HEURISTIC_FALLBACK_MAX_RATE: float = 0.10
 LOW_TIER_JUDGE_MODELS: Tuple[str, ...] = ("auto/hy4-flash-free",)
 WEIGHT_CHANGE_MODES: Tuple[str, ...] = ("full", "backbone-only")
+AUTO_PROMOTABLE_MODES: Tuple[str, ...] = ("gates-only", "harness-only")
+
+DECISION_PROMOTED: str = "PROMOTED"
+DECISION_PENDING_HUMAN_SIGNOFF: str = "PENDING_HUMAN_SIGNOFF"
+DECISION_ROLLED_BACK: str = "ROLLED_BACK"
+VALID_PARETO_DECISIONS: Tuple[str, ...] = (
+    DECISION_PROMOTED,
+    DECISION_PENDING_HUMAN_SIGNOFF,
+    DECISION_ROLLED_BACK,
+)
 
 
 @dataclass(frozen=True)
 class ParetoThresholds:
-    """Immutable threshold contract for hard guardrails, zero-regression, and Pareto promotion."""
+    """Immutable threshold contract for hard guardrails, zero-regression, and Pareto promotion.
+
+    Note: `THX-02` multimodal audio thresholds are single-sourced in
+    `thx02_audio_gate.Thx02GateThresholds` and are NOT duplicated here.
+    """
 
     # Hard guardrails (absolute ceilings/floors)
     max_idle_wait_false_speak_rate: float = 0.01
@@ -50,11 +64,6 @@ class ParetoThresholds:
     max_cross_suite_drop: float = 0.010
     min_gates_only_timing_gain: float = 0.015
     max_gates_only_canary_jitter: float = 0.020
-
-    # Acoustic gate thresholds (DSP + THX-02 debiased pairwise judge)
-    max_acoustic_cont_drop: float = 0.20
-    max_acoustic_nat_drop: float = 0.20
-    min_acoustic_win_rate: float = 0.40
 
 
 DEFAULT_PARETO_THRESHOLDS = ParetoThresholds()
@@ -97,12 +106,18 @@ def classify_judge_backend_tier(model_id: Optional[str]) -> str:
     return "standard"
 
 
-def summarize_judge_health_records(
+def summarize_judge_health(
     records: Sequence[Mapping[str, Any]],
     *,
     heuristic_fallback_threshold: float = VOICED_HEURISTIC_FALLBACK_MAX_RATE,
 ) -> Dict[str, Any]:
-    """Pure in-memory judge backend distribution and drift summary (zero I/O)."""
+    """Single authoritative pure in-memory semantic judge backend distribution and drift audit.
+
+    Accepts either `multi_axis_judge` records (`axis2` + `family`) or `promotion_gate`
+    canary records (`semantic` + `rsi_family`). Non-voiced silence/pure-side-talk episodes
+    are excluded from fallback-rate accounting because they legitimately use deterministic
+    silence checks.
+    """
     voiced_backends: List[str] = []
     for rec in records:
         fam = str(rec.get("rsi_family") or rec.get("family") or "")
@@ -444,7 +459,7 @@ def summarize_canary_episode_list(
     cer_mean = round(float(sum(cer_scores) / len(cer_scores)), 4) if cer_scores else 0.35
     clarity_sc = max(0.0, 1.0 - cer_mean)
     composite = round(0.35 * t_mean + 0.40 * s_mean + 0.25 * clarity_sc, 4)
-    judge_health = summarize_judge_health_records(per_ep)
+    judge_health = summarize_judge_health(per_ep)
     overall = {
         "n_episodes": len(per_ep),
         "timing_score": t_mean,
@@ -539,7 +554,7 @@ def aggregate_paired_canary_seed_runs(
 
     # Aggregate judge backend health across ALL seed runs so single-seed drift is never hidden by median selection
     all_seed_records = [rec for run in seed_runs for rec in run["per_episode"]]
-    agg_judge_health = summarize_judge_health_records(all_seed_records)
+    agg_judge_health = summarize_judge_health(all_seed_records)
     overall.update(agg_judge_health)
 
     per_seed_summaries: List[Dict[str, Any]] = []
@@ -848,10 +863,13 @@ def _validate_paired_eval_metadata(
 
 def check_acoustic_gate(
     acoustic_gate_report: Optional[Mapping[str, Any]],
-    *,
-    thresholds: ParetoThresholds = DEFAULT_PARETO_THRESHOLDS,
 ) -> Dict[str, Any]:
-    """Evaluate optional DSP hard guardrails + debiased `THX-02` verdict (pure in-memory)."""
+    """Consume authoritative DSP hard guardrails + debiased `THX-02` verdict (pure in-memory).
+
+    Single-source contract: this function NEVER recomputes `THX-02` or DSP thresholds;
+    it strictly consumes the authoritative `passed` / `comparable` / `status` / `reasons`
+    emitted by `dsp_prosody_audit` and `thx02_audio_gate`.
+    """
     if acoustic_gate_report is None:
         return {
             "evaluated": False,
@@ -882,8 +900,8 @@ def check_acoustic_gate(
     thx_passed = True
     thx_comparable = True
     if isinstance(thx, Mapping):
-        status = str(thx.get("status", "ok")).strip().lower()
-        comparable = bool(thx.get("comparable", status == "ok")) and (status == "ok")
+        status = str(thx.get("status", "unavailable")).strip().lower()
+        comparable = bool(thx.get("comparable", False)) and (status == "ok")
         thx_comparable = comparable
         if not comparable:
             thx_passed = False
@@ -892,47 +910,46 @@ def check_acoustic_gate(
                 failures.extend(f"acoustic_thx02: {r}" for r in thx_reasons)
             else:
                 failures.append(f"acoustic_thx02: judge non-comparable (status={status!r})")
-        else:
-            local_errs: List[str] = []
-            delta_cont = thx.get("delta_cont")
-            if delta_cont is None and "cand_cont_mean" in thx and "champ_cont_mean" in thx:
-                delta_cont = float(thx["cand_cont_mean"]) - float(thx["champ_cont_mean"])
-            if delta_cont is not None and float(delta_cont) < -thresholds.max_acoustic_cont_drop - _FLOAT_EPS:
-                local_errs.append(
-                    f"delta_cont={float(delta_cont):+.4f} < -{thresholds.max_acoustic_cont_drop:.2f}"
-                )
+        elif not bool(thx.get("passed", False)):
+            thx_passed = False
+            thx_reasons = [str(x) for x in (thx.get("reasons") or []) if str(x).strip()]
+            if thx_reasons:
+                failures.extend(f"acoustic_thx02: {r}" for r in thx_reasons)
+            else:
+                failures.append("acoustic_thx02: authoritative THX-02 verdict passed=False")
 
-            cont_win = thx.get("cand_cont_win_rate")
-            if cont_win is not None and float(cont_win) < thresholds.min_acoustic_win_rate - _FLOAT_EPS:
-                local_errs.append(
-                    f"cand_cont_win_rate={float(cont_win):.4f} < {thresholds.min_acoustic_win_rate:.2f}"
-                )
-
-            delta_nat = thx.get("delta_nat")
-            if delta_nat is None and "cand_nat_mean" in thx and "champ_nat_mean" in thx:
-                delta_nat = float(thx["cand_nat_mean"]) - float(thx["champ_nat_mean"])
-            if delta_nat is not None and float(delta_nat) < -thresholds.max_acoustic_nat_drop - _FLOAT_EPS:
-                local_errs.append(
-                    f"delta_nat={float(delta_nat):+.4f} < -{thresholds.max_acoustic_nat_drop:.2f}"
-                )
-
-            nat_win = thx.get("cand_nat_win_rate")
-            if nat_win is not None and float(nat_win) < thresholds.min_acoustic_win_rate - _FLOAT_EPS:
-                local_errs.append(
-                    f"cand_nat_win_rate={float(nat_win):.4f} < {thresholds.min_acoustic_win_rate:.2f}"
-                )
-
-            if not bool(thx.get("passed", True)) and not local_errs:
-                thx_reasons = [str(x) for x in (thx.get("reasons") or []) if str(x).strip()]
-                local_errs.extend(thx_reasons or ["THX-02 verdict passed=False"])
-
-            if local_errs:
-                thx_passed = False
-                failures.extend(f"acoustic_thx02: {e}" for e in local_errs)
+    if not isinstance(dsp, Mapping) and not isinstance(thx, Mapping):
+        top_comparable = bool(acoustic_gate_report.get("comparable", False))
+        top_passed = bool(acoustic_gate_report.get("passed", False)) and top_comparable
+        thx_comparable = top_comparable
+        thx_passed = top_passed
+        dsp_passed = top_passed
+        if not top_passed:
+            top_errs = [str(x) for x in (acoustic_gate_report.get("failures") or []) if str(x).strip()]
+            if top_errs:
+                failures.extend(top_errs)
+            else:
+                failures.append("acoustic_gate: unavailable or non-comparable acoustic gate report")
+    else:
+        if acoustic_gate_report.get("comparable") is False and thx_comparable:
+            thx_comparable = False
+            thx_passed = False
+            top_errs = [str(x) for x in (acoustic_gate_report.get("failures") or []) if str(x).strip()]
+            if top_errs:
+                failures.extend(e for e in top_errs if e not in failures)
+            else:
+                failures.append("acoustic_gate: report marked comparable=False")
+        if acoustic_gate_report.get("passed") is False and dsp_passed and thx_passed:
+            thx_passed = False
+            top_errs = [str(x) for x in (acoustic_gate_report.get("failures") or []) if str(x).strip()]
+            if top_errs:
+                failures.extend(e for e in top_errs if e not in failures)
+            else:
+                failures.append("acoustic_gate: report marked passed=False")
 
     return {
         "evaluated": True,
-        "passed": dsp_passed and thx_passed,
+        "passed": dsp_passed and thx_passed and thx_comparable,
         "dsp_passed": dsp_passed,
         "thx02_passed": thx_passed,
         "thx02_comparable": thx_comparable,
@@ -951,7 +968,17 @@ def evaluate_pareto_promotion(
     thresholds: ParetoThresholds = DEFAULT_PARETO_THRESHOLDS,
     acoustic_gate_report: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Zero-Regression Pareto promotion gate (pure in-memory function, deterministic & zero I/O)."""
+    """Zero-Regression Pareto promotion gate (pure in-memory function, deterministic & zero I/O).
+
+    Three-state decision contract (anti-Goodhart):
+      - `PROMOTED`: only for non-weight engineering modes (`gates-only`, `harness-only`)
+        when all automated gates pass.
+      - `PENDING_HUMAN_SIGNOFF`: for weight-changing modes (`full`, `backbone-only`, or
+        any mode outside `AUTO_PROMOTABLE_MODES`) when all automated gates pass; callers
+        MUST NOT overwrite `champion.json` or delete old champion weights before human signoff.
+      - `ROLLED_BACK`: whenever any hard guardrail, zero-regression, historical baseline,
+        acoustic DSP/`THX-02`, comparability, or strict Pareto gain check fails.
+    """
     c_e01 = champ_blind["e01_e10"]
     c_aux = champ_blind["aux"]
     n_e01 = cand_blind["e01_e10"]
@@ -962,7 +989,7 @@ def evaluate_pareto_promotion(
     hard_failures = check_hard_guardrails(n_e01, n_aux, c_e01, thresholds=thresholds)
     reg_failures = check_zero_regression(c_e01, c_aux, n_e01, n_aux, thresholds=thresholds)
     hist_failures = check_historical_regression(cand_blind, historical_baselines, thresholds=thresholds)
-    acoustic_res = check_acoustic_gate(acoustic_gate_report, thresholds=thresholds)
+    acoustic_res = check_acoustic_gate(acoustic_gate_report)
     acoustic_failures = acoustic_res["failures"]
 
     champ_blind_comp = compute_blind_composite(c_e01, c_aux)
@@ -1022,14 +1049,22 @@ def evaluate_pareto_promotion(
     hard_ok = len(hard_failures) == 0
     hist_ok = len(hist_failures) == 0
     reg_ok = (len(reg_failures) == 0) and hist_ok
-    acoustic_ok = bool(acoustic_res["passed"])
-    promoted = hard_ok and reg_ok and acoustic_ok and strict_improved
+    acoustic_ok = bool(acoustic_res["passed"]) and bool(acoustic_res["thx02_comparable"])
+    auto_gates_passed = hard_ok and reg_ok and acoustic_ok and strict_improved
 
-    # Anti-Goodhart rule: DSP + THX-02 may auto-reject bad candidates and auto-close
-    # L0/L1/gates-only engineering loops, but L2 backbone/acoustic weight swaps MUST
-    # require explicit human A/B blind signoff before replacing the champion.
-    is_weight_change_mode = str(mode) in WEIGHT_CHANGE_MODES
-    requires_human_blind_signoff = bool(promoted and is_weight_change_mode)
+    # Anti-Goodhart iron law (ADR-0009 & ADR-0020): DSP + THX-02 may auto-reject bad
+    # candidates and auto-close non-weight engineering loops (`gates-only`, `harness-only`),
+    # but backbone/acoustic weight swaps (`full`, `backbone-only`) MUST enter
+    # `PENDING_HUMAN_SIGNOFF` and NEVER auto-promote via LLM/multimodal judges.
+    is_weight_change_mode = (str(mode) in WEIGHT_CHANGE_MODES) or (str(mode) not in AUTO_PROMOTABLE_MODES)
+    if not auto_gates_passed:
+        decision = DECISION_ROLLED_BACK
+    elif is_weight_change_mode:
+        decision = DECISION_PENDING_HUMAN_SIGNOFF
+    else:
+        decision = DECISION_PROMOTED
+
+    requires_human_blind_signoff = decision == DECISION_PENDING_HUMAN_SIGNOFF
     human_signoff_reason: Optional[str] = (
         f"Anti-Goodhart guardrail: mode='{mode}' modifies acoustic/backbone weights; "
         "automated DSP + THX-02 gate passed, but final champion swap requires "
@@ -1041,11 +1076,19 @@ def evaluate_pareto_promotion(
     reasons: List[str] = []
     if judge_drift_warnings:
         reasons.extend(judge_drift_warnings)
-    if promoted:
+    if decision == DECISION_PROMOTED:
         reasons.append(
             f"PROMOTED ({mode}): All hard guardrails & zero-regression checks passed; "
             f"canary_timing {champ_can_timing:.4f}->{cand_can_timing:.4f} ({delta_canary_timing:+.4f}, "
             f"early_onset {champ_early}->{cand_early}), "
+            f"canary_composite {champ_can_comp:.4f}->{cand_can_comp:.4f} ({delta_canary:+.4f}), "
+            f"blind_composite {champ_blind_comp:.4f}->{cand_blind_comp:.4f} ({delta_blind:+.4f})."
+        )
+    elif decision == DECISION_PENDING_HUMAN_SIGNOFF:
+        reasons.append(
+            f"PENDING_HUMAN_SIGNOFF ({mode}): All automated hard guardrails, zero-regression, "
+            f"and acoustic checks passed; canary_timing {champ_can_timing:.4f}->{cand_can_timing:.4f} "
+            f"({delta_canary_timing:+.4f}, early_onset {champ_early}->{cand_early}), "
             f"canary_composite {champ_can_comp:.4f}->{cand_can_comp:.4f} ({delta_canary:+.4f}), "
             f"blind_composite {champ_blind_comp:.4f}->{cand_blind_comp:.4f} ({delta_blind:+.4f})."
         )
@@ -1073,7 +1116,7 @@ def evaluate_pareto_promotion(
                 )
 
     return {
-        "decision": "PROMOTED" if promoted else "ROLLED_BACK",
+        "decision": decision,
         "mode": mode,
         "hard_guardrails_passed": hard_ok,
         "zero_regression_passed": reg_ok,

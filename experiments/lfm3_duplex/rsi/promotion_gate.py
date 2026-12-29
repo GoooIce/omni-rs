@@ -58,14 +58,18 @@ from multi_axis_judge import (
     detect_repetition_loop,
     judge_semantic_axis2,
     score_static_dynamic_barge_in_timing,
-    summarize_judge_health,
 )
 from p1a_run_spec import P1aRunSpec, resolve_run_spec
 from pareto_decision import (
+    AUTO_PROMOTABLE_MODES,
+    DECISION_PENDING_HUMAN_SIGNOFF,
+    DECISION_PROMOTED,
+    DECISION_ROLLED_BACK,
     DEFAULT_PARETO_THRESHOLDS,
     PAIRED_EVAL_SEED_STRIDE,
     PAIRED_LOCKED_EVAL_SEEDS,
     ParetoThresholds,
+    WEIGHT_CHANGE_MODES,
     aggregate_paired_aux_seed_runs,
     aggregate_paired_canary_seed_runs,
     aggregate_paired_e01_seed_runs,
@@ -80,6 +84,7 @@ from pareto_decision import (
     evaluate_pareto_promotion,
     median_float as _median_float,
     summarize_canary_episode_list as _summarize_canary_episode_list,
+    summarize_judge_health,
 )
 from rsi_ledger import BARGE_IN_SCORER_VERSION, DEFAULT_TEXT_REPETITION_PENALTY, MODEL_DIR, RELEASE_BINARY
 from rust_eval_runner import (

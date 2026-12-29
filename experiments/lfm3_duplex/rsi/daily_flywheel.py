@@ -31,10 +31,20 @@ if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
 
 try:
-    from .dsp_prosody_audit import AcousticAuditMetrics, audit_wav_prosody
+    from .dsp_prosody_audit import (
+        DEFAULT_DSP_GUARDRAIL_THRESHOLDS,
+        AcousticAuditMetrics,
+        DspGuardrailThresholds,
+        audit_wav_prosody,
+    )
     from .rsi_ledger import LeakageError, assert_zero_leakage, normalize_text
 except ImportError:
-    from dsp_prosody_audit import AcousticAuditMetrics, audit_wav_prosody
+    from dsp_prosody_audit import (
+        DEFAULT_DSP_GUARDRAIL_THRESHOLDS,
+        AcousticAuditMetrics,
+        DspGuardrailThresholds,
+        audit_wav_prosody,
+    )
     from rsi_ledger import LeakageError, assert_zero_leakage, normalize_text
 
 # Sample-rate & duration thresholds aligned with 24 kHz Rust playback
@@ -42,8 +52,9 @@ AUDIO_OUT_SAMPLE_RATE = 24000
 DEFAULT_NEG_BARGE_IN_MIN_AUDIO_MS = 2500
 DEFAULT_NEG_BARGE_IN_MIN_FLUSH_SAMPLES = 12000  # >= 500 ms remaining @ 24 kHz
 DEFAULT_COOP_TAIL_MAX_FLUSH_SAMPLES = 4800      # <= 200 ms remaining @ 24 kHz
-DEFAULT_PAIN_SEG_RMS_STD_DB = 1.40
-DEFAULT_PAIN_PAUSE_CV = 0.60
+# Single-sourced directly from `dsp_prosody_audit.DEFAULT_DSP_GUARDRAIL_THRESHOLDS`
+DEFAULT_PAIN_SEG_RMS_STD_DB = DEFAULT_DSP_GUARDRAIL_THRESHOLDS.max_seg_rms_std_db
+DEFAULT_PAIN_PAUSE_CV = DEFAULT_DSP_GUARDRAIL_THRESHOLDS.max_pause_cv
 
 # Pattern tables (kept explicit and inspectable)
 _COOP_PATTERNS: Tuple[str, ...] = (
@@ -678,10 +689,21 @@ def scan_daily_audio_pain_points(
     turns: Sequence[AssembledTurn],
     *,
     audio_dir: Optional[Path] = None,
-    seg_rms_std_thresh_db: float = DEFAULT_PAIN_SEG_RMS_STD_DB,
-    pause_cv_thresh: float = DEFAULT_PAIN_PAUSE_CV,
+    thresholds: DspGuardrailThresholds = DEFAULT_DSP_GUARDRAIL_THRESHOLDS,
+    seg_rms_std_thresh_db: Optional[float] = None,
+    pause_cv_thresh: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Run `dsp_prosody_audit` across assistant WAVs to flag prosody & Zh/En pain points."""
+    eff_rms_thresh = (
+        float(seg_rms_std_thresh_db)
+        if seg_rms_std_thresh_db is not None
+        else float(thresholds.max_seg_rms_std_db)
+    )
+    eff_pause_cv_thresh = (
+        float(pause_cv_thresh)
+        if pause_cv_thresh is not None
+        else float(thresholds.max_pause_cv)
+    )
     seen_paths: Set[str] = set()
     targets: List[Tuple[Path, Optional[AssembledTurn]]] = []
 
@@ -707,11 +729,11 @@ def scan_daily_audio_pain_points(
             tags.append("clipping")
         if metrics.tail_cutoff:
             tags.append("tail_cutoff")
-        if metrics.zero_gap_count > 0:
+        if metrics.zero_gap_count > thresholds.max_zero_gap_abs_no_champ:
             tags.append("zero_gap_splice")
-        if metrics.seg_rms_std_db > seg_rms_std_thresh_db:
+        if metrics.seg_rms_std_db > eff_rms_thresh:
             tags.append("high_seg_rms_std")
-        if metrics.pause_cv > pause_cv_thresh:
+        if metrics.pause_cv > eff_pause_cv_thresh:
             tags.append("severe_pause_cv")
         mixed_tokens = _detect_mixed_zh_en_tokens(asst_text or "")
         if mixed_tokens:

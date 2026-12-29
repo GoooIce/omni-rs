@@ -227,7 +227,8 @@ class TestParetoPromotionGate(unittest.TestCase):
         ca_c = dict(ch_c, semantic_score=0.78, composite_canary=0.7900)
 
         v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
-        self.assertEqual(v["decision"], "PROMOTED")
+        self.assertEqual(v["decision"], "PENDING_HUMAN_SIGNOFF")
+        self.assertTrue(v["requires_human_blind_signoff"])
         self.assertTrue(v["hard_guardrails_passed"])
         self.assertTrue(v["zero_regression_passed"])
         self.assertTrue(v["strict_improvement_passed"])
@@ -270,7 +271,7 @@ class TestParetoPromotionGate(unittest.TestCase):
         ch_c = dict(self._base_canary(), eval_seed=20266270)
         ca_c_ok = dict(self._base_canary(), composite_canary=0.76, eval_seed=20266270)
         v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c_ok)
-        self.assertEqual(v["decision"], "PROMOTED")
+        self.assertEqual(v["decision"], "PENDING_HUMAN_SIGNOFF")
         self.assertEqual(v["paired_eval_seeds"]["champ_canary"], 20266270)
         self.assertEqual(v["paired_eval_seeds"]["cand_canary"], 20266270)
 
@@ -1203,7 +1204,7 @@ class TestMagpieJudgeDriftDetection(unittest.TestCase):
         # Silence episodes using heuristic must NOT pollute voiced fallback rate.
         records.extend([self._make_ep(10 + i, "heuristic", family="hard_noise_idle", score=1.0) for i in range(5)])
 
-        health = summarize_judge_health(records, emit_warning=False)
+        health = summarize_judge_health(records)
         self.assertEqual(health["dominant_judge_backend"], "auto/deepseek-v4.1-flash")
         self.assertEqual(health["judge_backend_counts"], {"auto/deepseek-v4.1-flash": 10})
         self.assertEqual(health["voiced_heuristic_fallback_count"], 0)
@@ -1217,7 +1218,7 @@ class TestMagpieJudgeDriftDetection(unittest.TestCase):
         records = [self._make_ep(i, "auto/deepseek-v4.1-flash") for i in range(8)]
         records.extend([self._make_ep(8 + i, "heuristic", score=0.0) for i in range(2)])
 
-        health = summarize_judge_health(records, emit_warning=False)
+        health = summarize_judge_health(records)
         self.assertEqual(health["voiced_heuristic_fallback_count"], 2)
         self.assertAlmostEqual(health["voiced_heuristic_fallback_rate"], 0.2, places=4)
         self.assertFalse(health["semantic_score_comparable"])
@@ -1262,7 +1263,7 @@ class TestMagpieJudgeDriftDetection(unittest.TestCase):
 
         # Summarize health on free-tier judge records
         drift_records = [self._make_ep(i, "auto/hy4-flash-free", score=0.15) for i in range(10)]
-        health = summarize_judge_health(drift_records, emit_warning=False)
+        health = summarize_judge_health(drift_records)
         self.assertEqual(health["dominant_judge_backend"], "auto/hy4-flash-free")
         self.assertFalse(health["semantic_score_comparable"])
         self.assertTrue(any("free/low-tier" in w for w in health["judge_drift_warnings"]))

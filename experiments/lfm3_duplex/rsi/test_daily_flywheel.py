@@ -17,11 +17,14 @@ if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
 
 from daily_flywheel import (
+    DEFAULT_PAIN_PAUSE_CV,
+    DEFAULT_PAIN_SEG_RMS_STD_DB,
     assemble_flywheel_turns,
     classify_turn_feedback,
     consume_daily_flywheel,
     main as flywheel_cli_main,
 )
+from dsp_prosody_audit import DEFAULT_DSP_GUARDRAIL_THRESHOLDS
 from test_acoustic_gate import _synth_clean_multiclause, _synth_voiced_segment, _write_wav
 
 
@@ -328,6 +331,18 @@ class TestDailyFlywheelConsumer(unittest.TestCase):
             self.assertEqual(summary["turns_assembled"], 3)
             self.assertEqual(summary["difficulty_gate_exported"], 3)
             self.assertEqual(summary["feedback_counts"]["negative_barge_in"], 1)
+
+    def test_prosody_pain_thresholds_single_sourced_from_dsp_guardrails(self) -> None:
+        self.assertAlmostEqual(
+            DEFAULT_PAIN_SEG_RMS_STD_DB,
+            DEFAULT_DSP_GUARDRAIL_THRESHOLDS.max_seg_rms_std_db,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            DEFAULT_PAIN_PAUSE_CV,
+            DEFAULT_DSP_GUARDRAIL_THRESHOLDS.max_pause_cv,
+            places=6,
+        )
 
 
 if __name__ == "__main__":

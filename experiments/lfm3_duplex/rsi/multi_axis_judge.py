@@ -32,93 +32,16 @@ for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
         sys.path.insert(0, _p)
 
 from eval_zh_duplex import zh_cer
-from magpie_client import MagpieChatClient, classify_chat_model_tier, decode_audio_to_f32
+from magpie_client import MagpieChatClient, decode_audio_to_f32
+from pareto_decision import (
+    VOICED_HEURISTIC_FALLBACK_MAX_RATE,
+    classify_judge_backend_tier,
+    summarize_judge_health,
+)
 from rsi_ledger import MODEL_DIR
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 ASCII_RE = re.compile(r"[A-Za-z]")
-VOICED_HEURISTIC_FALLBACK_MAX_RATE = 0.10
-
-
-def summarize_judge_health(
-    records: Sequence[Dict[str, Any]],
-    *,
-    heuristic_fallback_threshold: float = VOICED_HEURISTIC_FALLBACK_MAX_RATE,
-    emit_warning: bool = True,
-) -> Dict[str, Any]:
-    """Summarize semantic judge backend distribution and flag heuristic/tier drift explicitly.
-
-    Accepts either `multi_axis_judge` records (`axis2` + `family`) or `promotion_gate`
-    canary records (`semantic` + `rsi_family`). Non-voiced silence/pure-side-talk episodes
-    are excluded from fallback-rate accounting because they legitimately use deterministic
-    silence checks.
-    """
-    voiced_backends: List[str] = []
-    for rec in records:
-        fam = str(rec.get("rsi_family") or rec.get("family") or "")
-        intent = str(rec.get("user_intent", ""))
-        if fam == "hard_noise_idle" or (fam == "side_talk_readdress" and "纯旁白" in intent):
-            continue
-        sem = rec.get("semantic") if isinstance(rec.get("semantic"), dict) else rec.get("axis2")
-        if not isinstance(sem, dict):
-            continue
-        backend = str(sem.get("judge_backend") or "unknown").strip() or "unknown"
-        voiced_backends.append(backend)
-
-    counts: Dict[str, int] = {}
-    for b in voiced_backends:
-        counts[b] = counts.get(b, 0) + 1
-
-    n_voiced = len(voiced_backends)
-    dominant = (
-        sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
-        if counts
-        else "none"
-    )
-    heur_count = counts.get("heuristic", 0)
-    heur_rate = round(heur_count / float(n_voiced), 4) if n_voiced > 0 else 0.0
-
-    warnings: List[str] = []
-    if n_voiced > 0 and heur_rate > heuristic_fallback_threshold:
-        warnings.append(
-            f"JUDGE_DRIFT_WARNING: voiced_heuristic_fallback_rate={heur_rate:.4f} "
-            f"({heur_count}/{n_voiced}) exceeds {heuristic_fallback_threshold:.2f}; "
-            "heuristic fallback polluted semantic_score."
-        )
-
-    low_tier_used = sorted(
-        b for b in counts if classify_chat_model_tier(b) == "free_low_tier"
-    )
-    if low_tier_used:
-        warnings.append(
-            f"JUDGE_DRIFT_WARNING: semantic judge drifted to free/low-tier backend(s) "
-            f"{low_tier_used}; semantic_score is not comparable with standard-tier runs."
-        )
-
-    dom_tier = classify_chat_model_tier(dominant) if n_voiced > 0 else "standard"
-    if n_voiced > 0 and dom_tier == "heuristic" and not any("heuristic" in w for w in warnings):
-        warnings.append(
-            "JUDGE_DRIFT_WARNING: dominant_judge_backend is 'heuristic'; semantic_score is non-comparable."
-        )
-
-    comparable = (
-        (heur_rate <= heuristic_fallback_threshold)
-        and (not low_tier_used)
-        and (dom_tier == "standard" if n_voiced > 0 else True)
-    )
-
-    if emit_warning and warnings:
-        for w in warnings:
-            print(f"[Judge] {w}", flush=True)
-
-    return {
-        "judge_backend_counts": counts,
-        "dominant_judge_backend": dominant,
-        "voiced_heuristic_fallback_count": heur_count,
-        "voiced_heuristic_fallback_rate": heur_rate,
-        "judge_drift_warnings": warnings,
-        "semantic_score_comparable": comparable,
-    }
 
 
 def detect_repetition_loop(text: str) -> bool:
@@ -681,7 +604,9 @@ def judge_simulation_suite(
     axis2_mean = _mean(sem_scores) or 0.0
     axis3_mean = _mean([r["axis3"]["axis3_score"] for r in voiced_eps]) or 0.0
     axis4_score = round(max(0.0, 1.0 - ((sum(u_cers) / float(len(u_cers))) if u_cers else 0.08)), 4)
-    judge_health = summarize_judge_health(per_episode, emit_warning=True)
+    judge_health = summarize_judge_health(per_episode)
+    for w in judge_health["judge_drift_warnings"]:
+        print(f"[Judge] {w}", flush=True)
 
     summary = {
         "n_episodes": len(per_episode),
