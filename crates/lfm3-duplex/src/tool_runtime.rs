@@ -182,6 +182,7 @@ pub trait ToolExecutor: Send + Sync {
 }
 
 /// Convenience adapter wrapping a synchronous closure as an async [`ToolExecutor`].
+#[cfg(test)]
 pub struct SyncToolExecutor<F>
 where
     F: Fn(BTreeMap<String, String>) -> Result<String> + Send + Sync,
@@ -190,6 +191,7 @@ where
     handler: F,
 }
 
+#[cfg(test)]
 impl<F> SyncToolExecutor<F>
 where
     F: Fn(BTreeMap<String, String>) -> Result<String> + Send + Sync,
@@ -199,6 +201,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<F> ToolExecutor for SyncToolExecutor<F>
 where
     F: Fn(BTreeMap<String, String>) -> Result<String> + Send + Sync,
@@ -214,6 +217,7 @@ where
 }
 
 /// Convenience adapter wrapping an async closure as a [`ToolExecutor`].
+#[cfg(test)]
 pub struct AsyncToolExecutor<F, Fut>
 where
     F: Fn(BTreeMap<String, String>) -> Fut + Send + Sync,
@@ -223,6 +227,7 @@ where
     handler: F,
 }
 
+#[cfg(test)]
 impl<F, Fut> AsyncToolExecutor<F, Fut>
 where
     F: Fn(BTreeMap<String, String>) -> Fut + Send + Sync,
@@ -233,6 +238,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<F, Fut> ToolExecutor for AsyncToolExecutor<F, Fut>
 where
     F: Fn(BTreeMap<String, String>) -> Fut + Send + Sync,
@@ -296,10 +302,6 @@ impl ToolRegistry {
         self.tools.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
-    }
-
     /// Returns the number of tools exposed to the `Front model` after the `<= 12` soft cap.
     pub fn front_model_tool_count(&self) -> usize {
         self.tools.len().min(MAX_FRONT_MODEL_TOOLS)
@@ -340,6 +342,7 @@ impl ToolRegistry {
 
     /// Renders a `<tools>\n...\n</tools>` block matching LFM3-Omni's native prompt layout,
     /// enforcing the `<= 12` soft cap. Returns `None` if no tools are registered.
+    #[cfg(test)]
     pub fn render_tools_block(&self) -> Option<String> {
         let specs = self.specs_for_front_model();
         if specs.is_empty() {
@@ -354,15 +357,6 @@ impl ToolRegistry {
         }
         out.push_str("</tools>");
         Some(out)
-    }
-
-    /// Executes a parsed tool call directly and trims its response to `<= 200` characters.
-    pub async fn execute(&self, call: &ParsedToolCall) -> Result<String> {
-        let tool = self
-            .get(&call.name)
-            .ok_or_else(|| DuplexError::Protocol(format!("unknown tool {:?}", call.name)))?;
-        let raw = tool.invoke(call.arguments.clone()).await?;
-        Ok(trim_tool_response(&raw))
     }
 }
 
@@ -650,6 +644,7 @@ pub fn format_local_time_concise(unix_secs: i64, offset_secs: i32) -> String {
 
 /// Formats `unix_secs` with `offset_secs` east of UTC into local date, Chinese weekday,
 /// 24-hour time, and ISO timezone offset (`YYYY-MM-DD 星期X HH:MM:SS ±HH:MM`).
+#[cfg(test)]
 pub fn format_local_time_with_offset(unix_secs: i64, offset_secs: i32) -> String {
     let (year, month, day, weekday, hour, minute, second) =
         civil_from_local_secs(unix_secs, offset_secs);
@@ -1234,7 +1229,6 @@ pub struct PendingToolConfirmation {
     pub user_text: String,
     pub tool_spec: ToolSpec,
     pub call: ParsedToolCall,
-    pub summary: String,
     pub created_at: Instant,
     pub timeout: Duration,
 }
@@ -1295,12 +1289,9 @@ impl SideEffectGate {
         }
     }
 
+    #[cfg(test)]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
-    }
-
-    pub fn has_pending(&self, call_id: &str) -> bool {
-        self.pending.contains_key(call_id)
     }
 
     /// Evaluates whether `spec` may run immediately (`ReadOnly`) or must block in a single-use
@@ -1327,7 +1318,6 @@ impl SideEffectGate {
                         user_text,
                         tool_spec: spec.clone(),
                         call,
-                        summary: summary.clone(),
                         created_at: now,
                         timeout: self.confirmation_timeout,
                     },
@@ -1447,10 +1437,12 @@ pub struct FillerAudioCache {
 }
 
 impl FillerAudioCache {
+    #[cfg(test)]
     pub fn from_i16_clips(clips: Vec<Vec<i16>>) -> Self {
         Self::from_tool_and_thinking_clips(clips, Vec::new())
     }
 
+    #[cfg(test)]
     pub fn from_thinking_i16_clips(clips: Vec<Vec<i16>>) -> Self {
         Self::from_tool_and_thinking_clips(Vec::new(), clips)
     }
@@ -1473,18 +1465,17 @@ impl FillerAudioCache {
         }
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.tool_clips.is_empty() && self.thinking_clips.is_empty()
     }
 
-    pub fn len(&self) -> usize {
-        self.tool_clips.len()
-    }
-
+    #[cfg(test)]
     pub fn tool_len(&self) -> usize {
         self.tool_clips.len()
     }
 
+    #[cfg(test)]
     pub fn thinking_len(&self) -> usize {
         self.thinking_clips.len()
     }
@@ -1522,6 +1513,7 @@ impl FillerAudioCache {
 
     /// Selects the next pre-cached filler clip for `kind` as normalized `[-1.0, 1.0]` `f32`
     /// 160 ms chunks ready for `LiveEchoGuard` reference tracking and `P1aCoreStepper` playback.
+    #[cfg(test)]
     pub fn next_clip_f32_chunks_for(&self, kind: FillerKind) -> Vec<Vec<f32>> {
         self.next_clip_i16_chunks_for(kind)
             .into_iter()

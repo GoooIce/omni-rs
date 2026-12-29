@@ -530,6 +530,7 @@ impl SessionSummaryCoordinator {
         }
     }
 
+    #[cfg(test)]
     pub fn with_failure_cooldown(mut self, cooldown: Duration) -> Self {
         self.failure_cooldown = cooldown;
         self
@@ -749,13 +750,6 @@ impl BackgroundTaskHub {
 
     pub fn running_count(&self) -> usize {
         self.running.lock().map(|g| g.len()).unwrap_or(0)
-    }
-
-    pub fn running_task_ids(&self) -> Vec<String> {
-        self.running
-            .lock()
-            .map(|g| g.iter().map(|t| t.task_id.clone()).collect())
-            .unwrap_or_default()
     }
 
     pub fn pending_announcement_count(&self) -> usize {

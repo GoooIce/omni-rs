@@ -655,6 +655,7 @@ impl McpStdioClient {
     }
 
     /// Returns `true` when the underlying child process has exited and been reaped.
+    #[cfg(test)]
     pub async fn child_has_exited(&self) -> bool {
         let mut guard = self.state.lock().await;
         if guard.closed {
@@ -901,20 +902,9 @@ impl McpTransportClient {
 /// [`ToolExecutor`] wrapper forwarding invocations to a connected MCP server (`stdio` or
 /// Streamable HTTP) and enforcing `<= 200` char host-side trimming.
 pub struct McpToolExecutor {
-    server_name: String,
     remote_name: String,
     spec: ToolSpec,
     client: Arc<McpTransportClient>,
-}
-
-impl McpToolExecutor {
-    pub fn server_name(&self) -> &str {
-        &self.server_name
-    }
-
-    pub fn remote_name(&self) -> &str {
-        &self.remote_name
-    }
 }
 
 impl ToolExecutor for McpToolExecutor {
@@ -995,7 +985,6 @@ impl McpClientManager {
                     mode,
                 };
                 manager.tools.push(Arc::new(McpToolExecutor {
-                    server_name: server_name.clone(),
                     remote_name: tool.name,
                     spec,
                     client: Arc::clone(&client),
@@ -1018,12 +1007,9 @@ impl McpClientManager {
         self.servers.len()
     }
 
+    #[cfg(test)]
     pub fn discovered_tool_count(&self) -> usize {
         self.tools.len()
-    }
-
-    pub fn tools(&self) -> &[Arc<McpToolExecutor>] {
-        &self.tools
     }
 
     /// Registers all discovered MCP tools into `registry`, returning the number of tools
@@ -1051,6 +1037,7 @@ impl McpClientManager {
     }
 
     /// Returns `true` when every managed `stdio` server child process has exited cleanly.
+    #[cfg(test)]
     pub async fn all_stdio_children_exited(&self) -> bool {
         for (_, client) in &self.servers {
             if let McpTransportClient::Stdio(stdio) = client.as_ref()

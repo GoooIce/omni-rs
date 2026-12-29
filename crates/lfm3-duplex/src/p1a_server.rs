@@ -20,17 +20,18 @@
 use std::{
     future::Future,
     io::Write,
-    net::TcpListener,
     path::PathBuf,
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::{net::TcpListener, sync::atomic::AtomicBool};
 
 use burn::tensor::Device;
 use serde_json::{Value, json};
@@ -1430,6 +1431,7 @@ async fn handle_client_async(stream: TokioTcpStream, state: Arc<P1aServerState>)
 
 /// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop on a bound `tokio::net::TcpListener`
 /// over any async [`P1aSessionPort`] implementation (production GPU worker or in-memory test adapter).
+#[cfg(test)]
 pub async fn serve_p1a_async(
     listener: TokioTcpListener,
     meta: P1aServerMetadata,
@@ -1534,6 +1536,7 @@ fn build_p1a_tokio_runtime() -> Result<tokio::runtime::Runtime> {
 
 /// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop on a standard `std::net::TcpListener`
 /// over any [`P1aSessionPort`] implementation (production GPU worker or in-memory test adapter).
+#[cfg(test)]
 pub fn serve_p1a_listener(
     listener: TcpListener,
     meta: P1aServerMetadata,

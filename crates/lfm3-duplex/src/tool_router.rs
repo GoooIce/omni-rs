@@ -652,10 +652,6 @@ impl SystemOneToolRouter {
     pub fn new(config: ToolRouterConfig) -> Self {
         Self { config }
     }
-
-    pub fn config(&self) -> &ToolRouterConfig {
-        &self.config
-    }
 }
 
 impl ToolRouter for SystemOneToolRouter {
@@ -753,6 +749,7 @@ impl ToolRouter for SystemOneToolRouter {
 }
 
 /// Deterministic zero-network [`ToolRouter`] for weight-free unit & WebSocket loopback tests.
+#[cfg(test)]
 pub struct StaticToolRouter<F>
 where
     F: Fn(&ToolRouteRequest) -> ToolRouteDecision + Send + Sync,
@@ -762,6 +759,7 @@ where
     handler: F,
 }
 
+#[cfg(test)]
 impl<F> StaticToolRouter<F>
 where
     F: Fn(&ToolRouteRequest) -> ToolRouteDecision + Send + Sync,
@@ -773,16 +771,9 @@ where
             handler,
         }
     }
-
-    pub fn disabled(mode: ToolRoutingMode, handler: F) -> Self {
-        Self {
-            enabled: false,
-            mode,
-            handler,
-        }
-    }
 }
 
+#[cfg(test)]
 impl<F> ToolRouter for StaticToolRouter<F>
 where
     F: Fn(&ToolRouteRequest) -> ToolRouteDecision + Send + Sync,

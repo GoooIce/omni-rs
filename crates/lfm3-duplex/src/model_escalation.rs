@@ -536,10 +536,6 @@ impl SpokenClauseSplitter {
         self.emitted_chars
     }
 
-    pub fn emitted_clauses(&self) -> usize {
-        self.emitted_clauses
-    }
-
     pub fn reached_limit(&self) -> bool {
         self.reached_limit
     }
