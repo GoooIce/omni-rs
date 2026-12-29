@@ -19,9 +19,8 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{File, OpenOptions},
     future::Future,
-    io::{BufWriter, Write},
+    io::Write,
     net::TcpListener,
     path::PathBuf,
     pin::Pin,
@@ -31,13 +30,13 @@ use std::{
         mpsc as std_mpsc,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use burn::tensor::Device;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader},
+    io::{AsyncWrite, BufReader as TokioBufReader},
     net::{
         TcpListener as TokioTcpListener, TcpStream as TokioTcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -45,7 +44,13 @@ use tokio::{
     sync::{mpsc as tokio_mpsc, oneshot, watch},
 };
 
-pub use crate::http_codec::{pcm_f32_to_le_i16_bytes, pcm_le_i16_bytes_to_f32};
+use crate::http_codec::pcm_le_i16_bytes_to_f32;
+#[cfg(test)]
+use crate::p1a_event_log::format_utc_iso8601;
+#[cfg(test)]
+use crate::p1a_transport::{
+    read_ws_message_async, write_ws_binary_async, write_ws_text_async, ws_accept_key,
+};
 use crate::{
     background_tasks::{
         BackendDelegationConfig, BackgroundTaskHub, CANCEL_BACKGROUND_TASK_TOOL_NAME,
@@ -54,9 +59,6 @@ use crate::{
     },
     error::{DuplexError, Result},
     eval_io::round3,
-    http_codec::{
-        base64_encode, read_http_head_async, write_http_response_async, write_json_response_async,
-    },
     live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory, SessionSummaryJob},
     live_session::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
@@ -68,12 +70,19 @@ use crate::{
         MAX_ESCALATION_HISTORY_TURNS, MagpieSseEscalationProvider, ModelEscalationConfig,
     },
     p1a_engine::P1aDuplexEngine,
+    p1a_event_log::EventLogger,
     p1a_protocol::{
         AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
         ToolSideEffect,
     },
     p1a_run_spec::P1aRunSpec,
     p1a_stepper::ExternalSpeakCancellation,
+    p1a_transport::{
+        WsMessage, send_superseded_and_close_async, serve_http_or_validate_ws_upgrade,
+        spawn_ws_reader_task, write_chunk_audio_async, write_server_push_async,
+        write_service_unavailable_async, write_ws_close_async, write_ws_handshake_async,
+        write_ws_pong_async, write_ws_server_msg_async, write_ws_with_timeout,
+    },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     tool_router::{
         REQUEST_TOOL_TRIGGER_NAME, SystemOneToolRouter, ToolCatalogEntry, ToolRouteRequest,
@@ -90,14 +99,7 @@ use crate::{
     },
 };
 
-const P1A_UI_HTML: &str = include_str!("p1a_ui.html");
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
-const MAX_WS_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const WS_INBOUND_CHANNEL_CAP: usize = 64;
 const IDLE_ASR_WALL_CLOCK_MS: u64 = 320;
 
 /// Configuration for launching the live `P1aContinuous` WebSocket + Browser AEC server.
@@ -153,391 +155,6 @@ impl Default for P1aToolRuntimeHandle {
     }
 }
 
-/// Formats a `SystemTime` as a UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
-/// using Howard Hinnant's civil-from-days conversion (zero external dependencies).
-pub fn format_utc_iso8601(time: SystemTime) -> String {
-    let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let total_secs = dur.as_secs();
-    let millis = dur.subsec_millis();
-    let days = (total_secs / 86_400) as i64;
-    let rem = total_secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
-
-struct EventLogger {
-    path: Option<PathBuf>,
-    writer: Mutex<Option<BufWriter<File>>>,
-}
-
-impl EventLogger {
-    fn open(path: Option<PathBuf>) -> Result<Self> {
-        let writer = if let Some(ref p) = path {
-            if let Some(parent) = p.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    DuplexError::Protocol(format!(
-                        "create log-file parent dir {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .map_err(|e| {
-                    DuplexError::Protocol(format!("open log-file {}: {e}", p.display()))
-                })?;
-            Some(BufWriter::new(file))
-        } else {
-            None
-        };
-        Ok(Self {
-            path,
-            writer: Mutex::new(writer),
-        })
-    }
-
-    fn path_string(&self) -> Option<String> {
-        self.path.as_ref().map(|p| p.display().to_string())
-    }
-
-    fn log(&self, ws_epoch: u64, event: &str, data: Value) {
-        let Ok(mut guard) = self.writer.lock() else {
-            return;
-        };
-        let Some(writer) = guard.as_mut() else {
-            return;
-        };
-        let record = json!({
-            "ts": format_utc_iso8601(SystemTime::now()),
-            "ws_epoch": ws_epoch,
-            "event": event,
-            "data": data,
-        });
-        if let Ok(line) = serde_json::to_string(&record) {
-            let _ = writeln!(writer, "{line}");
-            let _ = writer.flush();
-        }
-    }
-
-    fn log_raw(&self, record: Value) {
-        let Ok(mut guard) = self.writer.lock() else {
-            return;
-        };
-        let Some(writer) = guard.as_mut() else {
-            return;
-        };
-        if let Ok(line) = serde_json::to_string(&record) {
-            let _ = writeln!(writer, "{line}");
-            let _ = writer.flush();
-        }
-    }
-}
-
-/// Pure-Rust SHA-1 (RFC 3174) used exclusively for the RFC 6455 `Sec-WebSocket-Accept` handshake.
-pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 80];
-    let (blocks, _) = msg.as_chunks::<64>();
-    for chunk in blocks {
-        let (words, _) = chunk.as_chunks::<4>();
-        for (i, word) in words.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
-    out
-}
-
-/// Computes the RFC 6455 `Sec-WebSocket-Accept` header value from a client `Sec-WebSocket-Key`.
-pub fn ws_accept_key(client_key: &str) -> String {
-    let mut combined = String::with_capacity(client_key.len() + WS_GUID.len());
-    combined.push_str(client_key.trim());
-    combined.push_str(WS_GUID);
-    let digest = sha1_digest(combined.as_bytes());
-    base64_encode(&digest)
-}
-
-/// Decoded RFC 6455 WebSocket message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WsMessage {
-    Text(String),
-    Binary(Vec<u8>),
-    Ping(Vec<u8>),
-    Pong(Vec<u8>),
-    Close,
-}
-
-async fn read_single_ws_frame_async<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
-    let mut hdr = [0u8; 2];
-    match reader.read_exact(&mut hdr).await {
-        Ok(_) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    }
-
-    let fin = (hdr[0] & 0x80) != 0;
-    let opcode = hdr[0] & 0x0F;
-    let masked = (hdr[1] & 0x80) != 0;
-    let len7 = hdr[1] & 0x7F;
-    let payload_len: usize = match len7 {
-        0..=125 => usize::from(len7),
-        126 => {
-            let mut ext = [0u8; 2];
-            reader.read_exact(&mut ext).await?;
-            usize::from(u16::from_be_bytes(ext))
-        }
-        127 => {
-            let mut ext = [0u8; 8];
-            reader.read_exact(&mut ext).await?;
-            let raw = u64::from_be_bytes(ext);
-            usize::try_from(raw).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "ws frame length overflow")
-            })?
-        }
-        _ => unreachable!(),
-    };
-    if payload_len > MAX_WS_PAYLOAD_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("ws payload {payload_len} exceeds cap {MAX_WS_PAYLOAD_BYTES}"),
-        ));
-    }
-
-    let mask_key = if masked {
-        let mut mk = [0u8; 4];
-        reader.read_exact(&mut mk).await?;
-        Some(mk)
-    } else {
-        None
-    };
-
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
-    }
-    if let Some(mk) = mask_key {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mk[i & 3];
-        }
-    }
-    Ok(Some((fin, opcode, payload)))
-}
-
-/// Asynchronous counterpart to [`read_ws_message`] operating over `tokio::io::AsyncRead`.
-pub async fn read_ws_message_async<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> std::io::Result<Option<WsMessage>> {
-    let mut frag_opcode: Option<u8> = None;
-    let mut frag_buf: Vec<u8> = Vec::new();
-
-    loop {
-        let Some((fin, opcode, payload)) = read_single_ws_frame_async(reader).await? else {
-            return Ok(None);
-        };
-        match opcode {
-            0x8 => return Ok(Some(WsMessage::Close)),
-            0x9 => return Ok(Some(WsMessage::Ping(payload))),
-            0xA => return Ok(Some(WsMessage::Pong(payload))),
-            0x1 | 0x2 => {
-                if fin {
-                    return match opcode {
-                        0x1 => {
-                            let s = String::from_utf8(payload).map_err(|e| {
-                                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                            })?;
-                            Ok(Some(WsMessage::Text(s)))
-                        }
-                        _ => Ok(Some(WsMessage::Binary(payload))),
-                    };
-                }
-                frag_opcode = Some(opcode);
-                frag_buf = payload;
-            }
-            0x0 => {
-                let Some(orig_op) = frag_opcode else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "unexpected continuation frame",
-                    ));
-                };
-                if frag_buf.len() + payload.len() > MAX_WS_PAYLOAD_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "fragmented ws message exceeds cap",
-                    ));
-                }
-                frag_buf.extend_from_slice(&payload);
-                if fin {
-                    return match orig_op {
-                        0x1 => {
-                            let s = String::from_utf8(frag_buf).map_err(|e| {
-                                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                            })?;
-                            Ok(Some(WsMessage::Text(s)))
-                        }
-                        _ => Ok(Some(WsMessage::Binary(frag_buf))),
-                    };
-                }
-            }
-            other => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unsupported ws opcode 0x{other:x}"),
-                ));
-            }
-        }
-    }
-}
-
-/// Asynchronous counterpart to [`write_ws_frame`] operating over `tokio::io::AsyncWrite`.
-pub async fn write_ws_frame_async<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    opcode: u8,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    let mut header = [0u8; 10];
-    header[0] = 0x80 | (opcode & 0x0F);
-    let len = payload.len();
-    let hdr_len = if len <= 125 {
-        header[1] = len as u8;
-        2
-    } else if len <= u16::MAX as usize {
-        header[1] = 126;
-        header[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-        4
-    } else {
-        header[1] = 127;
-        header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
-        10
-    };
-    writer.write_all(&header[..hdr_len]).await?;
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
-    }
-    writer.flush().await
-}
-
-pub async fn write_ws_text_async<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    text: &str,
-) -> std::io::Result<()> {
-    write_ws_frame_async(writer, 0x1, text.as_bytes()).await
-}
-
-pub async fn write_ws_binary_async<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    data: &[u8],
-) -> std::io::Result<()> {
-    write_ws_frame_async(writer, 0x2, data).await
-}
-
-pub async fn write_ws_pong_async<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    write_ws_frame_async(writer, 0xA, payload).await
-}
-
-pub async fn write_ws_close_async<W: AsyncWrite + Unpin>(writer: &mut W) -> std::io::Result<()> {
-    write_ws_frame_async(writer, 0x8, &1000u16.to_be_bytes()).await
-}
-
-async fn write_ws_with_timeout<F>(fut: F) -> std::io::Result<()>
-where
-    F: Future<Output = std::io::Result<()>>,
-{
-    tokio::time::timeout(WS_WRITE_TIMEOUT, fut)
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ws write timed out"))?
-}
-
-async fn write_ws_server_msg_async<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    msg: &P1aServerMessage,
-) -> std::io::Result<()> {
-    let text = msg
-        .to_json_string()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_ws_with_timeout(write_ws_text_async(writer, &text)).await
-}
-
 /// Asynchronous server-initiated WebSocket push event (tool status, background task updates,
 /// or proactive announcement audio) delivered via `tokio::select!` even while the client is idle.
 #[derive(Clone, Debug, PartialEq)]
@@ -551,37 +168,6 @@ pub enum P1aServerPush {
     /// Pre-cached 24 kHz mono `i16` PCM audio (e.g. startup-warmed filler clip) encoded
     /// directly as a binary i16 LE frame with zero GPU overhead.
     AudioPcm24kI16(Vec<i16>),
-}
-
-fn pcm_i16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(samples.len() * 2);
-    for &s in samples {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    out
-}
-
-async fn write_server_push_async<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    push: &P1aServerPush,
-) -> std::io::Result<()> {
-    match push {
-        P1aServerPush::Message(msg) => write_ws_server_msg_async(writer, msg).await,
-        P1aServerPush::AudioPcm24k(pcm_24k) => {
-            if pcm_24k.is_empty() {
-                return Ok(());
-            }
-            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-            write_ws_with_timeout(write_ws_binary_async(writer, &raw)).await
-        }
-        P1aServerPush::AudioPcm24kI16(pcm_i16) => {
-            if pcm_i16.is_empty() {
-                return Ok(());
-            }
-            let raw = pcm_i16_to_le_bytes(pcm_i16);
-            write_ws_with_timeout(write_ws_binary_async(writer, &raw)).await
-        }
-    }
 }
 
 /// Boxed `Send` future alias keeping [`P1aSessionPort`] dyn-compatible (`Arc<dyn P1aSessionPort>`).
@@ -2938,18 +2524,13 @@ impl ForegroundToolCoordinator {
                 return;
             }
             if spoken_out.kv_compacted {
-                let mut payload = json!({
-                    "chunk_index": spoken_out.chunk_index,
-                    "turn_id": spoken_out.turn_id,
-                    "trigger": "tool_response_speak",
-                });
-                if let Some(stats) = spoken_out.kv_compaction {
-                    payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
-                    payload["prefill_tokens"] = json!(stats.prefill_tokens);
-                    payload["rebuild_ms"] = json!(stats.rebuild_ms);
-                }
-                self.event_logger
-                    .log(self.ws_epoch, "kv_compacted", payload);
+                self.event_logger.log_kv_compacted(
+                    self.ws_epoch,
+                    Some(spoken_out.chunk_index),
+                    spoken_out.turn_id,
+                    "tool_response_speak",
+                    spoken_out.kv_compaction,
+                );
             }
             let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::from_chunk_output(
                 &spoken_out,
@@ -3112,19 +2693,13 @@ impl ForegroundToolCoordinator {
                         }),
                     );
                     if spoken_out.kv_compacted {
-                        let mut payload = json!({
-                            "chunk_index": spoken_out.chunk_index,
-                            "turn_id": spoken_out.turn_id,
-                            "trigger": "tool_response_speak",
-                        });
-                        if let Some(stats) = spoken_out.kv_compaction {
-                            payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
-                            payload["prefill_tokens"] = json!(stats.prefill_tokens);
-                            payload["rebuild_ms"] = json!(stats.rebuild_ms);
-                        }
-                        coord
-                            .event_logger
-                            .log(coord.ws_epoch, "kv_compacted", payload);
+                        coord.event_logger.log_kv_compacted(
+                            coord.ws_epoch,
+                            Some(spoken_out.chunk_index),
+                            spoken_out.turn_id,
+                            "tool_response_speak",
+                            spoken_out.kv_compaction,
+                        );
                     }
                 }
                 Ok(None) => {
@@ -3660,30 +3235,15 @@ impl Drop for PushChannelGuard {
     }
 }
 
-async fn send_superseded_and_close_async<W: AsyncWrite + Unpin>(writer: &mut W) {
-    let notice = P1aServerMessage::superseded(
-        "A newer WebSocket session took ownership of the live P1a engine.",
-    );
-    let _ = write_ws_server_msg_async(writer, &notice).await;
-    let _ = write_ws_with_timeout(write_ws_close_async(writer)).await;
-}
-
 async fn handle_ws_session_async(
-    mut reader: TokioBufReader<OwnedReadHalf>,
+    reader: TokioBufReader<OwnedReadHalf>,
     mut writer: OwnedWriteHalf,
     state: Arc<P1aServerState>,
     client_key: &str,
 ) {
-    let accept = ws_accept_key(client_key);
-    let handshake = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    );
-    if write_ws_with_timeout(async {
-        writer.write_all(handshake.as_bytes()).await?;
-        writer.flush().await
-    })
-    .await
-    .is_err()
+    if write_ws_handshake_async(&mut writer, client_key)
+        .await
+        .is_err()
     {
         return;
     }
@@ -3777,19 +3337,7 @@ async fn handle_ws_session_async(
         }),
     );
 
-    // Dedicated cancellation-safe WS frame reader task feeding `ws_in_rx` so `tokio::select!`
-    // never drops a partially read RFC 6455 frame when a push event or supersede fires.
-    let (ws_in_tx, mut ws_in_rx) =
-        tokio_mpsc::channel::<std::io::Result<Option<WsMessage>>>(WS_INBOUND_CHANNEL_CAP);
-    let reader_task = tokio::spawn(async move {
-        loop {
-            let res = read_ws_message_async(&mut reader).await;
-            let stop = matches!(res, Ok(None) | Ok(Some(WsMessage::Close)) | Err(_));
-            if ws_in_tx.send(res).await.is_err() || stop {
-                break;
-            }
-        }
-    });
+    let (mut ws_in_rx, reader_task) = spawn_ws_reader_task(reader);
 
     let mut push_open = true;
     let mut idle_since: Option<Instant> = Some(Instant::now());
@@ -3917,34 +3465,24 @@ async fn handle_ws_session_async(
                             }),
                         );
                         if out.kv_compacted {
-                            let mut payload = json!({
-                                "chunk_index": out.chunk_index,
-                                "turn_id": out.turn_id,
-                                "trigger": "background_announcement_speak",
-                            });
-                            if let Some(stats) = out.kv_compaction {
-                                payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
-                                payload["prefill_tokens"] = json!(stats.prefill_tokens);
-                                payload["rebuild_ms"] = json!(stats.rebuild_ms);
-                            }
-                            state.event_logger.log(my_epoch, "kv_compacted", payload);
+                            state.event_logger.log_kv_compacted(
+                                my_epoch,
+                                Some(out.chunk_index),
+                                out.turn_id,
+                                "background_announcement_speak",
+                                out.kv_compaction,
+                            );
                         }
                         let telemetry = P1aServerMessage::from_chunk_output(&out);
                         if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
                             disconnect_reason = format!("write_announcement_telemetry_error: {e}");
                             break;
                         }
-                        if let Some(ref pcm_24k) = out.audio_pcm_24k
-                            && !pcm_24k.is_empty()
+                        if let Err(e) =
+                            write_chunk_audio_async(&mut writer, out.audio_pcm_24k.as_deref()).await
                         {
-                            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-                            if let Err(e) =
-                                write_ws_with_timeout(write_ws_binary_async(&mut writer, &raw))
-                                    .await
-                            {
-                                disconnect_reason = format!("write_announcement_audio_error: {e}");
-                                break;
-                            }
+                            disconnect_reason = format!("write_announcement_audio_error: {e}");
+                            break;
                         }
                         let still_speaking = out.state == P1aLiveState::Speaking
                             && !matches!(
@@ -3990,17 +3528,11 @@ async fn handle_ws_session_async(
                             disconnect_reason = format!("write_proactive_cont_error: {e}");
                             break;
                         }
-                        if let Some(ref pcm_24k) = out.audio_pcm_24k
-                            && !pcm_24k.is_empty()
+                        if let Err(e) =
+                            write_chunk_audio_async(&mut writer, out.audio_pcm_24k.as_deref()).await
                         {
-                            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-                            if let Err(e) =
-                                write_ws_with_timeout(write_ws_binary_async(&mut writer, &raw))
-                                    .await
-                            {
-                                disconnect_reason = format!("write_proactive_audio_error: {e}");
-                                break;
-                            }
+                            disconnect_reason = format!("write_proactive_audio_error: {e}");
+                            break;
                         }
                         if out.state != P1aLiveState::Speaking
                             || matches!(
@@ -4259,229 +3791,20 @@ async fn handle_ws_session_async(
                                 proactive_speaking_active = false;
                             }
                         }
-                        let audio_samples = out.audio_pcm_24k.as_ref().map_or(0, Vec::len);
-                        let chunk_audio_ms =
-                            ((audio_samples as u64) * 1000) / u64::from(AUDIO_OUT_SAMPLE_RATE);
-                        if let Some(ref ev_name) = out.event {
-                            match ev_name.as_str() {
-                                "SPEAK_ONSET" => {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] SPEAK_ONSET ch=#{} p_spk={:.3} rms={:.1}dB snr={:+.1}dB ttfa={:.1}ms",
-                                        out.chunk_index,
-                                        out.p_spk,
-                                        out.rms_db,
-                                        out.snr_db,
-                                        out.ttfa_first_audio_ms.unwrap_or(0.0),
-                                    );
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "speak_onset",
-                                        json!({
-                                            "chunk_index": out.chunk_index,
-                                            "turn_id": out.turn_id,
-                                            "p_spk": out.p_spk,
-                                            "rms_db": out.rms_db,
-                                            "snr_db": out.snr_db,
-                                            "ttfa_first_audio_ms": out.ttfa_first_audio_ms,
-                                        }),
-                                    );
-                                }
-                                "YIELD_BARGE_IN" => {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] BARGE_IN ch=#{} clause=#{} p_barge={:.3} rms={:.1}dB snr={:+.1}dB resid={:.1}dB corr={:.2} flush={}",
-                                        out.chunk_index,
-                                        out.clause_index,
-                                        out.p_barge,
-                                        out.rms_db,
-                                        out.snr_db,
-                                        out.echo_resid_rms_db,
-                                        out.echo_corr,
-                                        out.flush_playback,
-                                    );
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "barge_in",
-                                        json!({
-                                            "chunk_index": out.chunk_index,
-                                            "turn_id": out.turn_id,
-                                            "clause_index": out.clause_index,
-                                            "p_barge": out.p_barge,
-                                            "rms_db": out.rms_db,
-                                            "snr_db": out.snr_db,
-                                            "echo_resid_rms_db": out.echo_resid_rms_db,
-                                            "echo_corr": out.echo_corr,
-                                            "flush_playback": out.flush_playback,
-                                        }),
-                                    );
-                                }
-                                "UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP" => {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] SPEAK_DONE ch=#{} event={} clauses={} total_audio_ms={}",
-                                        out.chunk_index,
-                                        ev_name,
-                                        out.clause_index,
-                                        out.turn_audio_ms,
-                                    );
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "speak_done",
-                                        json!({
-                                            "chunk_index": out.chunk_index,
-                                            "turn_id": out.turn_id,
-                                            "reason": ev_name,
-                                            "clauses": out.clause_index,
-                                            "total_audio_ms": out.turn_audio_ms,
-                                        }),
-                                    );
-                                }
-                                "BACKCHANNEL" => {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] BACKCHANNEL ch=#{} p_bc={:.3} text={:?}",
-                                        out.chunk_index, out.p_bc, out.text_delta,
-                                    );
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "backchannel",
-                                        json!({
-                                            "chunk_index": out.chunk_index,
-                                            "p_bc": out.p_bc,
-                                            "text": out.text_delta,
-                                        }),
-                                    );
-                                }
-                                "IDLE_LEAD_RESET" => {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] IDLE_LEAD_RESET ch=#{} rms={:.1}dB",
-                                        out.chunk_index, out.rms_db,
-                                    );
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "idle_lead_reset",
-                                        json!({
-                                            "chunk_index": out.chunk_index,
-                                            "rms_db": out.rms_db,
-                                        }),
-                                    );
-                                }
-                                "LISTEN_GUARDRAIL_RESET" => {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] LISTEN_GUARDRAIL_RESET ch=#{} rms={:.1}dB",
-                                        out.chunk_index, out.rms_db,
-                                    );
-                                    let mut payload = json!({
-                                        "chunk_index": out.chunk_index,
-                                        "rms_db": out.rms_db,
-                                    });
-                                    if let Some(stats) = out.kv_compaction {
-                                        payload["rebuild_mode"] =
-                                            json!(stats.rebuild_mode.as_str());
-                                        payload["prefill_tokens"] = json!(stats.prefill_tokens);
-                                        payload["rebuild_ms"] = json!(stats.rebuild_ms);
-                                    }
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "listen_guardrail_reset",
-                                        payload,
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
+                        state.event_logger.log_chunk_observability(my_epoch, &out);
                         if out.kv_compacted {
-                            if let Some(stats) = out.kv_compaction {
-                                eprintln!(
-                                    "[serve-p1a ws#{my_epoch}] KV_COMPACTED ch=#{} turn=#{} event={:?} mode={} prefill_tokens={} rebuild_ms={:.3}",
-                                    out.chunk_index,
-                                    out.turn_id,
-                                    out.event,
-                                    stats.rebuild_mode.as_str(),
-                                    stats.prefill_tokens,
-                                    stats.rebuild_ms,
-                                );
-                            } else {
-                                eprintln!(
-                                    "[serve-p1a ws#{my_epoch}] KV_COMPACTED ch=#{} turn=#{} event={:?}",
-                                    out.chunk_index, out.turn_id, out.event,
-                                );
-                            }
-                            let mut payload = json!({
-                                "chunk_index": out.chunk_index,
-                                "turn_id": out.turn_id,
-                                "trigger": out.event.as_deref().unwrap_or("step_chunk"),
-                            });
-                            if let Some(stats) = out.kv_compaction {
-                                payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
-                                payload["prefill_tokens"] = json!(stats.prefill_tokens);
-                                payload["rebuild_ms"] = json!(stats.rebuild_ms);
-                            }
-                            state.event_logger.log(my_epoch, "kv_compacted", payload);
                             maybe_spawn_session_summary(&state, my_epoch).await;
-                        }
-                        if !out.text_delta.is_empty()
-                            && out.event.as_deref() != Some("BACKCHANNEL")
-                            && crate::clause_audio::count_visible_chars(&out.text_delta) > 0
-                        {
-                            eprintln!(
-                                "[serve-p1a ws#{my_epoch}] CLAUSE_EMIT ch=#{} clause=#{} chars={} audio_ms={} text={:?}",
-                                out.chunk_index,
-                                out.clause_index,
-                                out.text_delta.chars().count(),
-                                chunk_audio_ms,
-                                out.text_delta,
-                            );
-                            state.event_logger.log(
-                                my_epoch,
-                                "clause_emit",
-                                json!({
-                                    "chunk_index": out.chunk_index,
-                                    "turn_id": out.turn_id,
-                                    "clause_index": out.clause_index,
-                                    "chars": out.text_delta.chars().count(),
-                                    "audio_ms": chunk_audio_ms,
-                                    "text": out.text_delta,
-                                }),
-                            );
-                        }
-                        if out.echo_suppressed {
-                            eprintln!(
-                                "[serve-p1a ws#{my_epoch}] ECHO_SUPPRESSED ch=#{} clause=#{} p_barge={:.3} rms={:.1}dB resid={:.1}dB corr={:.2}",
-                                out.chunk_index,
-                                out.clause_index,
-                                out.p_barge,
-                                out.rms_db,
-                                out.echo_resid_rms_db,
-                                out.echo_corr,
-                            );
-                            state.event_logger.log(
-                                my_epoch,
-                                "echo_suppressed",
-                                json!({
-                                    "chunk_index": out.chunk_index,
-                                    "turn_id": out.turn_id,
-                                    "clause_index": out.clause_index,
-                                    "p_barge": out.p_barge,
-                                    "rms_db": out.rms_db,
-                                    "echo_resid_rms_db": out.echo_resid_rms_db,
-                                    "echo_corr": out.echo_corr,
-                                }),
-                            );
                         }
                         let telemetry = P1aServerMessage::from_chunk_output(&out);
                         if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
                             disconnect_reason = format!("write_telemetry_error: {e}");
                             break;
                         }
-                        if let Some(ref pcm_24k) = out.audio_pcm_24k
-                            && !pcm_24k.is_empty()
+                        if let Err(e) =
+                            write_chunk_audio_async(&mut writer, out.audio_pcm_24k.as_deref()).await
                         {
-                            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-                            if let Err(e) =
-                                write_ws_with_timeout(write_ws_binary_async(&mut writer, &raw))
-                                    .await
-                            {
-                                disconnect_reason = format!("write_audio_error: {e}");
-                                break;
-                            }
+                            disconnect_reason = format!("write_audio_error: {e}");
+                            break;
                         }
                         let mut write_failed = false;
                         for skipped_tr in &out.skipped_user_transcripts {
@@ -4517,50 +3840,18 @@ async fn handle_ws_session_async(
                             let h_t_l2_norm = round3(l2_norm_f32(&pre.onset_h_t));
 
                             if is_empty_or_punctuation_only(&user_text) {
-                                eprintln!(
-                                    "[serve-p1a ws#{my_epoch}] UNIFIED_ROUTE turn=#{} ch=#{} asr_ms={:.1} empty_asr={:?} -> resume_listening (h_dim={} l2={:.3})",
+                                state.event_logger.log_unified_route_empty_asr(
+                                    &state.route_feature_dumper,
+                                    my_epoch,
                                     pre.turn_id,
+                                    pre.turn_epoch,
                                     pre.chunk_index,
+                                    &user_text,
                                     asr_ms,
-                                    user_text,
                                     h_t_dim,
                                     h_t_l2_norm,
+                                    &pre.onset_h_t,
                                 );
-                                state.event_logger.log(
-                                    my_epoch,
-                                    "unified_route_trace",
-                                    json!({
-                                        "turn_id": pre.turn_id,
-                                        "turn_epoch": pre.turn_epoch,
-                                        "chunk_index": pre.chunk_index,
-                                        "user_text": user_text,
-                                        "asr_ms": asr_ms,
-                                        "raw_choice": "empty_asr_resume_listening",
-                                        "resolved_route": "resume_listening",
-                                        "confidence": 1.0,
-                                        "probabilities": {},
-                                        "router_latency_ms": 0.0,
-                                        "h_t_dim": h_t_dim,
-                                        "h_t_l2_norm": h_t_l2_norm,
-                                    }),
-                                );
-                                state.route_feature_dumper.log_raw(json!({
-                                    "ts": format_utc_iso8601(SystemTime::now()),
-                                    "ws_epoch": my_epoch,
-                                    "turn_id": pre.turn_id,
-                                    "turn_epoch": pre.turn_epoch,
-                                    "chunk_index": pre.chunk_index,
-                                    "user_text": user_text,
-                                    "asr_ms": asr_ms,
-                                    "raw_choice": "empty_asr_resume_listening",
-                                    "resolved_route": "resume_listening",
-                                    "confidence": 1.0,
-                                    "probabilities": {},
-                                    "router_latency_ms": 0.0,
-                                    "h_t_dim": h_t_dim,
-                                    "h_t_l2_norm": h_t_l2_norm,
-                                    "h_t": pre.onset_h_t,
-                                }));
                             } else {
                                 if let Some(ref tr) = asr_tr
                                     && let Err(e) = emit_user_transcript_and_log(
@@ -4631,61 +3922,20 @@ async fn handle_ws_session_async(
                                     }
                                     UnifiedRouteTarget::Tool(name) => format!("tool:{name}"),
                                 };
-                                eprintln!(
-                                    "[serve-p1a ws#{my_epoch}] UNIFIED_ROUTE turn=#{} ch=#{} asr_ms={:.1} choice={} -> {} conf={:.3} router_ms={:.1} fallback={:?} h_dim={} l2={:.3} user={:?}",
+                                state.event_logger.log_unified_route_decision(
+                                    &state.route_feature_dumper,
+                                    my_epoch,
                                     pre.turn_id,
+                                    pre.turn_epoch,
                                     pre.chunk_index,
+                                    &user_text,
                                     asr_ms,
-                                    decision.raw_choice,
-                                    resolved_route,
-                                    decision.confidence,
-                                    decision.latency_ms,
-                                    decision.fallback_reason,
+                                    &decision,
+                                    &resolved_route,
                                     h_t_dim,
                                     h_t_l2_norm,
-                                    user_text,
+                                    &pre.onset_h_t,
                                 );
-                                state.event_logger.log(
-                                    my_epoch,
-                                    "unified_route_trace",
-                                    json!({
-                                        "turn_id": pre.turn_id,
-                                        "turn_epoch": pre.turn_epoch,
-                                        "chunk_index": pre.chunk_index,
-                                        "user_text": user_text,
-                                        "asr_ms": asr_ms,
-                                        "raw_choice": decision.raw_choice,
-                                        "resolved_route": resolved_route,
-                                        "selected_tool": decision.selected_tool,
-                                        "escalate_foreground": decision.escalate_foreground,
-                                        "confidence": decision.confidence,
-                                        "probabilities": decision.probabilities,
-                                        "router_latency_ms": decision.latency_ms,
-                                        "fallback_reason": decision.fallback_reason,
-                                        "h_t_dim": h_t_dim,
-                                        "h_t_l2_norm": h_t_l2_norm,
-                                    }),
-                                );
-                                state.route_feature_dumper.log_raw(json!({
-                                    "ts": format_utc_iso8601(SystemTime::now()),
-                                    "ws_epoch": my_epoch,
-                                    "turn_id": pre.turn_id,
-                                    "turn_epoch": pre.turn_epoch,
-                                    "chunk_index": pre.chunk_index,
-                                    "user_text": user_text,
-                                    "asr_ms": asr_ms,
-                                    "raw_choice": decision.raw_choice,
-                                    "resolved_route": resolved_route,
-                                    "selected_tool": decision.selected_tool,
-                                    "escalate_foreground": decision.escalate_foreground,
-                                    "confidence": decision.confidence,
-                                    "probabilities": decision.probabilities,
-                                    "router_latency_ms": decision.latency_ms,
-                                    "fallback_reason": decision.fallback_reason,
-                                    "h_t_dim": h_t_dim,
-                                    "h_t_l2_norm": h_t_l2_norm,
-                                    "h_t": pre.onset_h_t,
-                                }));
 
                                 match target {
                                     UnifiedRouteTarget::EscalateForeground
@@ -4897,32 +4147,13 @@ async fn handle_ws_session_async(
                                             }
                                         }
                                     };
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] TOOL_ROUTER mode={} candidate={} -> selected={:?} raw={} conf={:.3} ms={:.1} fallback={:?} user={:?}",
-                                        routing_mode.as_str(),
-                                        trigger.call.name,
-                                        decision.selected_tool,
-                                        decision.raw_choice,
-                                        decision.confidence,
-                                        decision.latency_ms,
-                                        decision.fallback_reason,
-                                        trigger.user_text,
-                                    );
-                                    state.event_logger.log(
+                                    state.event_logger.log_tool_router_decision(
                                         my_epoch,
-                                        "tool_router_decision",
-                                        json!({
-                                            "call_id": trigger.call_id,
-                                            "routing_mode": routing_mode.as_str(),
-                                            "candidate_tool": trigger.call.name,
-                                            "selected_tool": decision.selected_tool,
-                                            "raw_choice": decision.raw_choice,
-                                            "confidence": decision.confidence,
-                                            "probabilities": decision.probabilities,
-                                            "latency_ms": decision.latency_ms,
-                                            "fallback_reason": decision.fallback_reason,
-                                            "user_text": trigger.user_text,
-                                        }),
+                                        &trigger.call_id,
+                                        routing_mode,
+                                        &trigger.call.name,
+                                        &trigger.user_text,
+                                        &decision,
                                     );
                                     if let Some(selected_name) = decision.selected_tool {
                                         if selected_name != trigger.call.name
@@ -5118,26 +4349,17 @@ async fn emit_direct_speak_and_log<W: AsyncWrite + Unpin>(
         .await
     {
         if direct_out.kv_compacted {
-            let mut payload = json!({
-                "chunk_index": direct_out.chunk_index,
-                "turn_id": direct_out.turn_id,
-                "trigger": trigger_label,
-            });
-            if let Some(stats) = direct_out.kv_compaction {
-                payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
-                payload["prefill_tokens"] = json!(stats.prefill_tokens);
-                payload["rebuild_ms"] = json!(stats.rebuild_ms);
-            }
-            state.event_logger.log(my_epoch, "kv_compacted", payload);
+            state.event_logger.log_kv_compacted(
+                my_epoch,
+                Some(direct_out.chunk_index),
+                direct_out.turn_id,
+                trigger_label,
+                direct_out.kv_compaction,
+            );
         }
         let tel = P1aServerMessage::from_chunk_output(&direct_out);
         write_ws_server_msg_async(writer, &tel).await?;
-        if let Some(ref pcm_24k) = direct_out.audio_pcm_24k
-            && !pcm_24k.is_empty()
-        {
-            let raw = pcm_f32_to_le_i16_bytes(pcm_24k);
-            write_ws_with_timeout(write_ws_binary_async(writer, &raw)).await?;
-        }
+        write_chunk_audio_async(writer, direct_out.audio_pcm_24k.as_deref()).await?;
     }
     Ok(())
 }
@@ -5148,61 +4370,8 @@ async fn emit_user_transcript_and_log<W: AsyncWrite + Unpin>(
     writer: &mut W,
     tr: &LiveUserTranscript,
 ) -> std::io::Result<()> {
-    eprintln!(
-        "[serve-p1a ws#{my_epoch}] USER_ASR turn=#{} ms={:.1} (prep={:.1} prefill={:.1} dec={:.1} steps={} audio={}ms) interrupted={} skipped={} kv_compacted={} text={:?}",
-        tr.turn_id,
-        tr.asr_ms,
-        tr.prepare_audio_ms,
-        tr.prefill_ms,
-        tr.decode_ms,
-        tr.decode_steps,
-        tr.audio_ms,
-        tr.interrupted,
-        tr.skipped,
-        tr.kv_compacted,
-        tr.text,
-    );
-    state.event_logger.log(
-        my_epoch,
-        "user_asr",
-        json!({
-            "turn_id": tr.turn_id,
-            "asr_ms": tr.asr_ms,
-            "prepare_audio_ms": tr.prepare_audio_ms,
-            "prefill_ms": tr.prefill_ms,
-            "decode_ms": tr.decode_ms,
-            "decode_steps": tr.decode_steps,
-            "audio_ms": tr.audio_ms,
-            "interrupted": tr.interrupted,
-            "skipped": tr.skipped,
-            "text": tr.text,
-        }),
-    );
+    state.event_logger.log_user_asr(my_epoch, tr);
     if tr.kv_compacted {
-        if let Some(stats) = tr.kv_compaction {
-            eprintln!(
-                "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr mode={} prefill_tokens={} rebuild_ms={:.3}",
-                tr.turn_id,
-                stats.rebuild_mode.as_str(),
-                stats.prefill_tokens,
-                stats.rebuild_ms,
-            );
-        } else {
-            eprintln!(
-                "[serve-p1a ws#{my_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr",
-                tr.turn_id,
-            );
-        }
-        let mut payload = json!({
-            "turn_id": tr.turn_id,
-            "trigger": "post_turn_asr",
-        });
-        if let Some(stats) = tr.kv_compaction {
-            payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
-            payload["prefill_tokens"] = json!(stats.prefill_tokens);
-            payload["rebuild_ms"] = json!(stats.rebuild_ms);
-        }
-        state.event_logger.log(my_epoch, "kv_compacted", payload);
         maybe_spawn_session_summary(state, my_epoch).await;
     }
     let tr_msg = P1aServerMessage::from_user_transcript(tr);
@@ -5270,112 +4439,12 @@ async fn handle_client_async(stream: TokioTcpStream, state: Arc<P1aServerState>)
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
 
-    let req = match tokio::time::timeout(
-        HTTP_TIMEOUT,
-        read_http_head_async(&mut reader, MAX_HTTP_HEADER_BYTES),
-    )
+    if let Some(ws_key) = serve_http_or_validate_ws_upgrade(&mut reader, &mut write_half, || {
+        build_health_payload(&state)
+    })
     .await
     {
-        Ok(Ok(Some(req))) => req,
-        Ok(Ok(None)) | Err(_) => return,
-        Ok(Err(err)) => {
-            let _ = tokio::time::timeout(
-                HTTP_TIMEOUT,
-                write_json_response_async(
-                    &mut write_half,
-                    400,
-                    "Bad Request",
-                    &json!({ "ok": false, "error": err.to_string() }),
-                ),
-            )
-            .await;
-            return;
-        }
-    };
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            let _ = tokio::time::timeout(
-                HTTP_TIMEOUT,
-                write_http_response_async(
-                    &mut write_half,
-                    200,
-                    "OK",
-                    "text/html; charset=utf-8",
-                    "no-cache",
-                    P1A_UI_HTML.as_bytes(),
-                ),
-            )
-            .await;
-        }
-        ("GET", "/api/health") => {
-            let payload = build_health_payload(&state);
-            let _ = tokio::time::timeout(
-                HTTP_TIMEOUT,
-                write_json_response_async(&mut write_half, 200, "OK", &payload),
-            )
-            .await;
-        }
-        ("GET", "/ws") => {
-            let is_ws = req
-                .headers
-                .get("upgrade")
-                .map(|v| v.eq_ignore_ascii_case("websocket"))
-                .unwrap_or(false);
-            let Some(ws_key) = req.headers.get("sec-websocket-key").cloned() else {
-                let _ = tokio::time::timeout(
-                    HTTP_TIMEOUT,
-                    write_json_response_async(
-                        &mut write_half,
-                        400,
-                        "Bad Request",
-                        &json!({ "ok": false, "error": "missing Sec-WebSocket-Key header" }),
-                    ),
-                )
-                .await;
-                return;
-            };
-            if !is_ws {
-                let _ = tokio::time::timeout(
-                    HTTP_TIMEOUT,
-                    write_json_response_async(
-                        &mut write_half,
-                        426,
-                        "Upgrade Required",
-                        &json!({ "ok": false, "error": "expected Upgrade: websocket" }),
-                    ),
-                )
-                .await;
-                return;
-            }
-            handle_ws_session_async(reader, write_half, state, &ws_key).await;
-        }
-        ("OPTIONS", _) => {
-            let _ = tokio::time::timeout(
-                HTTP_TIMEOUT,
-                write_http_response_async(
-                    &mut write_half,
-                    204,
-                    "No Content",
-                    "text/plain",
-                    "no-store",
-                    b"",
-                ),
-            )
-            .await;
-        }
-        _ => {
-            let _ = tokio::time::timeout(
-                HTTP_TIMEOUT,
-                write_json_response_async(
-                    &mut write_half,
-                    404,
-                    "Not Found",
-                    &json!({ "ok": false, "error": format!("route not found: {} {}", req.method, req.path) }),
-                ),
-            )
-            .await;
-        }
+        handle_ws_session_async(reader, write_half, state, &ws_key).await;
     }
 }
 
@@ -5460,16 +4529,7 @@ pub async fn serve_p1a_async_with_tools(
         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNS {
             active_conns.fetch_sub(1, Ordering::AcqRel);
-            let _ = tokio::time::timeout(
-                HTTP_TIMEOUT,
-                write_json_response_async(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    &json!({ "ok": false, "error": "too many concurrent connections" }),
-                ),
-            )
-            .await;
+            write_service_unavailable_async(&mut stream).await;
             continue;
         }
         let conn_guard = ActiveConnGuard {
@@ -6007,13 +5067,16 @@ mod tests {
     use super::*;
     use crate::{
         clause_audio::SpeakMode,
+        http_codec::{pcm_f32_to_le_i16_bytes, read_http_head_async, write_json_response_async},
         p1a_run_spec::{P1aBackend, P1aPrecision},
     };
     use std::{
         collections::BTreeSet,
         io::{BufReader, Cursor, Read},
         net::TcpStream,
+        time::{SystemTime, UNIX_EPOCH},
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn read_ws_message_sync<R: Read>(reader: &mut R) -> std::io::Result<Option<WsMessage>> {
         let mut frag_opcode: Option<u8> = None;
