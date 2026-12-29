@@ -121,6 +121,21 @@ pub struct BackchannelClipRef<'a> {
     pub frames: &'a [Vec<u32>],
 }
 
+/// Complete acoustic and timing statistics recorded once a `ClauseAudio` clause finishes
+/// synthesis, powering accurate `clause_emit` telemetry without conflating single-chunk output
+/// with full-clause speaking duration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompletedClauseStats {
+    pub clause_index: usize,
+    pub text: String,
+    pub normalized_text: String,
+    pub clause_frames: usize,
+    pub clause_total_audio_ms: u64,
+    pub hit_max_frames: bool,
+    pub tts_gen_ms: f64,
+    pub pause_after_ms: usize,
+}
+
 /// Unified per-160 ms speaking advancement result returned by `P1aFrontModel::step_speaking_chunk`
 /// across both `SpeakMode::ClauseAudio` and `SpeakMode::Interleaved`.
 #[derive(Clone, Debug, Default)]
@@ -147,6 +162,11 @@ pub struct SpeakStepResult {
     /// `<tool_call>` (`125019`): contains raw XML decoded with `skip_special_tokens=false`
     /// while skipping TTS entirely.
     pub tool_call_xml: Option<String>,
+    /// Exact full-clause acoustic & timing stats for any `ClauseAudio` clauses completed in this step.
+    pub completed_clauses: Vec<CompletedClauseStats>,
+    /// True when this step was produced by `ClauseAudio` / `ExternalStream` (where `clause_emit`
+    /// reports completed-clause totals rather than partial chunk text).
+    pub is_clause_audio_chunk: bool,
 }
 
 /// Narrow `Front model` inference seam consumed by `P1aCoreStepper`.
@@ -318,16 +338,8 @@ pub trait P1aFrontModel {
         _measure_ttfa_t0: Option<Instant>,
     ) -> Result<SpeakStepResult> {
         Ok(SpeakStepResult {
-            text: String::new(),
-            pcm_24k: None,
-            audio_frames: Vec::new(),
-            audio_frame_count: 0,
-            turn_audio_frames: 0,
             turn_done: true,
-            hit_max_frames: false,
-            close_with_reopen: false,
-            ttfa: None,
-            tool_call_xml: None,
+            ..SpeakStepResult::default()
         })
     }
 
@@ -523,8 +535,11 @@ pub enum BargeInTarget<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BargeInYieldOutcome {
     pub kv_action: TurnEndKvAction,
-    /// Non-empty spoken prefix committed when interrupting an external streaming turn.
+    /// Non-empty spoken prefix captured before clearing state on barge-in.
     pub spoken_prefix: String,
+    /// Canonical interrupted source label (`"model"`, `"external_stream"`, `"filler"`,
+    /// or `"background_announcement"`).
+    pub interrupted_source: &'static str,
 }
 
 /// Extension hook seam allowing live `serve-p1a` (`#121`) to attach real-time mic conditioning,
@@ -609,12 +624,18 @@ pub trait P1aStepHooks {
     /// audio chunks, covering normal model turns, external streaming turns, and filler clips.
     fn on_barge_in_yield(
         &mut self,
-        _target: BargeInTarget<'_>,
+        target: BargeInTarget<'_>,
         _replay_chunks: usize,
     ) -> BargeInYieldOutcome {
+        let interrupted_source = match target {
+            BargeInTarget::Model => "model",
+            BargeInTarget::ExternalStream { .. } => "external_stream",
+            BargeInTarget::Filler => "filler",
+        };
         BargeInYieldOutcome {
             kv_action: TurnEndKvAction::CloseSpeakingTurn,
             spoken_prefix: String::new(),
+            interrupted_source,
         }
     }
 
@@ -716,6 +737,8 @@ struct StepAccum {
     kv_compacted: bool,
     kv_compaction: Option<KvCompactionStats>,
     tool_call_xml: Option<String>,
+    completed_clauses: Vec<CompletedClauseStats>,
+    is_clause_audio_chunk: bool,
 }
 
 impl Default for StepAccum {
@@ -732,6 +755,8 @@ impl Default for StepAccum {
             kv_compacted: false,
             kv_compaction: None,
             tool_call_xml: None,
+            completed_clauses: Vec::new(),
+            is_clause_audio_chunk: false,
         }
     }
 }
@@ -769,6 +794,17 @@ pub struct P1aStepOutput {
     /// Populated with onset `h_t` hidden state vector when `pre_speak_intercept` intercepts
     /// `SPEAK_ONSET` (`PRE_SPEAK_ROUTE_ONSET`) before opening a 2B speaking turn.
     pub pre_speak_onset_h_t: Option<Vec<f32>>,
+    /// Exact completed-clause acoustic & timing stats for `ClauseAudio` clauses finished in this step.
+    pub completed_clauses: Vec<CompletedClauseStats>,
+    /// True when this step was produced by `ClauseAudio` / `ExternalStream`.
+    pub is_clause_audio_chunk: bool,
+    /// Number of queued 24 kHz PCM samples flushed on `YIELD_BARGE_IN`.
+    pub barge_in_flushed_samples: usize,
+    /// Canonical source interrupted by `YIELD_BARGE_IN` (`"model"`, `"external_stream"`,
+    /// `"filler"`, or `"background_announcement"`).
+    pub barge_in_interrupted_source: Option<&'static str>,
+    /// Assistant spoken prefix captured before clearing state on `YIELD_BARGE_IN`.
+    pub barge_in_spoken_prefix: Option<String>,
 }
 
 /// Unified 160 ms `P1aContinuous` core state machine parameterized over a `P1aFrontModel`
@@ -1251,6 +1287,11 @@ where
             },
             cancelled_external_speak: None,
             pre_speak_onset_h_t: None,
+            completed_clauses: acc.completed_clauses,
+            is_clause_audio_chunk: acc.is_clause_audio_chunk,
+            barge_in_flushed_samples: 0,
+            barge_in_interrupted_source: None,
+            barge_in_spoken_prefix: None,
         })
     }
 
@@ -1421,6 +1462,11 @@ where
             tool_call_xml: None,
             cancelled_external_speak: None,
             pre_speak_onset_h_t: None,
+            completed_clauses: Vec::new(),
+            is_clause_audio_chunk: false,
+            barge_in_flushed_samples: 0,
+            barge_in_interrupted_source: None,
+            barge_in_spoken_prefix: None,
         }))
     }
 
@@ -1563,6 +1609,8 @@ where
         acc.audio_pcm_24k = step.pcm_24k.filter(|p| !p.is_empty());
         acc.audio_frames = step.audio_frames;
         acc.audio_frame_count = step.audio_frame_count;
+        acc.completed_clauses = step.completed_clauses;
+        acc.is_clause_audio_chunk = step.is_clause_audio_chunk;
         self.speaking_elapsed_chunks += 1;
 
         if step.turn_done || step.hit_max_frames {
@@ -1649,6 +1697,9 @@ where
         let mut gate_latency_ms: Option<f64> = None;
         let mut cancelled_external_speak: Option<ExternalSpeakCancellation> = None;
         let mut pre_speak_onset_h_t: Option<Vec<f32>> = None;
+        let mut barge_in_flushed_samples: usize = 0;
+        let mut barge_in_interrupted_source: Option<&'static str> = None;
+        let mut barge_in_spoken_prefix: Option<String> = None;
 
         if self.mode == P1aCoreMode::Listening {
             if !is_speech && self.bc_pending_chunks_left == 0 {
@@ -1948,7 +1999,14 @@ where
                     .len()
                     .min(self.gates.config().barge_replay_chunks);
                 let prev_kind = std::mem::replace(&mut self.speak_kind, ActiveSpeakKind::Model);
-                let (kv_action, flushed_samples, ext_cancel, filler_interrupted) = match prev_kind {
+                let (
+                    kv_action,
+                    flushed_samples,
+                    ext_cancel,
+                    filler_interrupted,
+                    interrupted_source,
+                    spoken_prefix,
+                ) = match prev_kind {
                     ActiveSpeakKind::Model => {
                         let outcome = self.hooks.on_barge_in_yield(BargeInTarget::Model, replay_n);
                         let reopen_kv =
@@ -1956,7 +2014,14 @@ where
                         let flushed = self
                             .front
                             .abort_speaking_turn_for_barge_in(self.speak_mode, reopen_kv)?;
-                        (outcome.kv_action, flushed, None, false)
+                        (
+                            outcome.kv_action,
+                            flushed,
+                            None,
+                            false,
+                            outcome.interrupted_source,
+                            outcome.spoken_prefix,
+                        )
                     }
                     ActiveSpeakKind::ExternalStream { turn_epoch, source } => {
                         let flushed = self.front.abort_external_clause_speaking_turn()?;
@@ -1967,6 +2032,7 @@ where
                             },
                             replay_n,
                         );
+                        let prefix_copy = outcome.spoken_prefix.clone();
                         (
                             outcome.kv_action,
                             flushed,
@@ -1976,6 +2042,8 @@ where
                                 spoken_prefix: outcome.spoken_prefix,
                             }),
                             false,
+                            outcome.interrupted_source,
+                            prefix_copy,
                         )
                     }
                     ActiveSpeakKind::Filler { pending_chunks, .. } => {
@@ -1983,9 +2051,19 @@ where
                         let outcome = self
                             .hooks
                             .on_barge_in_yield(BargeInTarget::Filler, replay_n);
-                        (outcome.kv_action, flushed, None, true)
+                        (
+                            outcome.kv_action,
+                            flushed,
+                            None,
+                            true,
+                            outcome.interrupted_source,
+                            outcome.spoken_prefix,
+                        )
                     }
                 };
+                barge_in_flushed_samples = flushed_samples;
+                barge_in_interrupted_source = Some(interrupted_source);
+                barge_in_spoken_prefix = (!spoken_prefix.is_empty()).then_some(spoken_prefix);
                 if let TurnEndKvAction::CompactNow {
                     reprime_audio_encoder,
                 } = kv_action
@@ -2098,6 +2176,11 @@ where
             tool_call_xml: acc.tool_call_xml,
             cancelled_external_speak,
             pre_speak_onset_h_t,
+            completed_clauses: acc.completed_clauses,
+            is_clause_audio_chunk: acc.is_clause_audio_chunk,
+            barge_in_flushed_samples,
+            barge_in_interrupted_source,
+            barge_in_spoken_prefix,
         })
     }
 }
@@ -2466,16 +2549,11 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
 
         if let Some(raw_xml) = step.tool_call_xml {
             return Ok(SpeakStepResult {
-                text: String::new(),
-                pcm_24k: None,
-                audio_frames: Vec::new(),
-                audio_frame_count: 0,
                 turn_audio_frames: self.active_turn_frames,
                 turn_done: true,
-                hit_max_frames: false,
                 close_with_reopen: step.hit_im_end,
-                ttfa: None,
                 tool_call_xml: Some(raw_xml),
+                ..SpeakStepResult::default()
             });
         }
 
@@ -2530,6 +2608,8 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                     close_with_reopen: self.active_hit_im_end,
                     ttfa,
                     tool_call_xml: None,
+                    completed_clauses: Vec::new(),
+                    is_clause_audio_chunk: false,
                 })
             }
             SpeakMode::Interleaved => {
@@ -2548,6 +2628,8 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                     close_with_reopen: step.turn_done,
                     ttfa,
                     tool_call_xml: None,
+                    completed_clauses: Vec::new(),
+                    is_clause_audio_chunk: false,
                 })
             }
         }
@@ -2784,6 +2866,8 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
             close_with_reopen: false,
             ttfa,
             tool_call_xml: None,
+            completed_clauses: Vec::new(),
+            is_clause_audio_chunk: false,
         })
     }
 

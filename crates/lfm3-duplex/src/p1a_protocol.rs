@@ -396,11 +396,13 @@ mod tests {
         let chunk = LiveP1aChunkOutput {
             chunk_index: 7,
             turn_id: 2,
+            turn_epoch: 1,
             state: P1aLiveState::Speaking,
             event: Some("SPEAK_ONSET".into()),
             flush_playback: false,
             text_delta: "你好".into(),
             audio_pcm_24k: Some(vec![0.1; 3840]),
+            audio_frame_count: 2,
             p_spk: 0.91234,
             p_bc: 0.04567,
             p_barge: 0.01234,
@@ -427,6 +429,11 @@ mod tests {
             pre_speak_trigger: None,
             cancelled_external_speak: None,
             response_source: Some("front_2b".into()),
+            completed_clauses: Vec::new(),
+            is_clause_audio_chunk: false,
+            barge_in_flushed_samples: 0,
+            barge_in_interrupted_source: None,
+            barge_in_spoken_prefix: None,
         };
         let tr = LiveUserTranscript {
             turn_id: 2,
@@ -441,6 +448,7 @@ mod tests {
             audio_ms: 1280,
             kv_compacted: true,
             kv_compaction: None,
+            captured_pcm_16k: None,
         };
 
         let samples: Vec<(&str, P1aServerMessage)> = vec![

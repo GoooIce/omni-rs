@@ -29,9 +29,9 @@ use crate::{
     p1a_gate::CausalAcousticStateV2,
     p1a_stepper::{
         BARGE_RING_CAPACITY, BargeInFilterDecision, BargeInTarget, BargeInYieldOutcome,
-        CompactedHistoryPayload, ExternalSpeakCancellation, KvCompactionStats, ListeningPreAction,
-        P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer, P1aStepHooks, P1aStepOutput,
-        SpeakStartContext, TurnEndKvAction,
+        CompactedHistoryPayload, CompletedClauseStats, ExternalSpeakCancellation,
+        KvCompactionStats, ListeningPreAction, P1aCoreMode, P1aCoreStepper, P1aFrontModel,
+        P1aGateScorer, P1aStepHooks, P1aStepOutput, SpeakStartContext, TurnEndKvAction,
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
     tool_runtime::{
@@ -158,6 +158,9 @@ pub struct LiveUserTranscript {
     pub kv_compacted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_compaction: Option<KvCompactionStats>,
+    /// Pre-ASR 16 kHz user PCM snapshot carried out-of-band for optional L1 flywheel WAV capture.
+    #[serde(skip)]
+    pub captured_pcm_16k: Option<Vec<f32>>,
 }
 
 impl LiveUserTranscript {
@@ -177,6 +180,7 @@ impl LiveUserTranscript {
             audio_ms: 0,
             kv_compacted: false,
             kv_compaction: None,
+            captured_pcm_16k: None,
         }
     }
 }
@@ -207,11 +211,13 @@ pub struct PreSpeakRouteTrigger {
 pub struct LiveP1aChunkOutput {
     pub chunk_index: u64,
     pub turn_id: u64,
+    pub turn_epoch: u64,
     pub state: P1aLiveState,
     pub event: Option<String>,
     pub flush_playback: bool,
     pub text_delta: String,
     pub audio_pcm_24k: Option<Vec<f32>>,
+    pub audio_frame_count: usize,
     pub p_spk: f32,
     pub p_bc: f32,
     pub p_barge: f32,
@@ -247,14 +253,44 @@ pub struct LiveP1aChunkOutput {
     /// the server can immediately abort the upstream SSE HTTP stream.
     pub cancelled_external_speak: Option<ExternalSpeakCancellation>,
     /// Optional assistant reply origin label (`"front_2b"`, `"model_escalation"`, `"tool"`,
-    /// or `"background_announcement"`) for UI source badges and telemetry.
+    /// `"background_announcement"`, or `"filler"`) for UI source badges and telemetry.
     pub response_source: Option<String>,
+    /// Exact completed-clause acoustic & timing stats for `ClauseAudio` clauses finished in this step.
+    pub completed_clauses: Vec<CompletedClauseStats>,
+    /// True when this step was produced by `ClauseAudio` / `ExternalStream`.
+    pub is_clause_audio_chunk: bool,
+    /// Queued 24 kHz PCM samples flushed on `YIELD_BARGE_IN`.
+    pub barge_in_flushed_samples: usize,
+    /// Canonical source interrupted by `YIELD_BARGE_IN` (`"model"`, `"external_stream"`,
+    /// `"filler"`, or `"background_announcement"`).
+    pub barge_in_interrupted_source: Option<&'static str>,
+    /// Safely truncated assistant spoken prefix captured before clearing state on `YIELD_BARGE_IN`.
+    pub barge_in_spoken_prefix: Option<String>,
+}
+
+const MAX_INTERRUPTED_SPOKEN_PREFIX_CHARS: usize = 120;
+
+/// Safely trims and bounds an interrupted assistant prefix before logging or context write-back.
+pub(crate) fn truncate_interrupted_spoken_prefix(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let cleaned: String = trimmed.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let take = max_chars.saturating_sub(1);
+    let mut out: String = cleaned.chars().take(take).collect();
+    out.push('…');
+    out
 }
 
 struct PendingPostTurnAsr {
     turn_id: u64,
     pcm_16k: Vec<f32>,
     interrupted: bool,
+    interrupted_spoken_prefix: Option<String>,
     tool_call_id: Option<String>,
     is_pre_speak_route: bool,
 }
@@ -468,7 +504,15 @@ impl LiveP1aStepHooks {
     fn commit_post_turn_asr_result(&mut self, pending: &PendingPostTurnAsr, text: &str) {
         if let Some(ref call_id) = pending.tool_call_id {
             self.live_text_history.update_tool_user_text(call_id, text);
-        } else if !pending.interrupted && !pending.is_pre_speak_route {
+        } else if pending.interrupted {
+            if let Some(ref prefix) = pending.interrupted_spoken_prefix
+                && !prefix.trim().is_empty()
+                && !text.trim().is_empty()
+            {
+                self.live_text_history
+                    .push_turn_with_id(pending.turn_id, text, prefix);
+            }
+        } else if !pending.is_pre_speak_route {
             self.live_text_history
                 .update_qa_user_text(pending.turn_id, text);
         }
@@ -574,6 +618,7 @@ impl LiveP1aStepHooks {
                         | "BACKGROUND_ANNOUNCEMENT_ONSET"
                         | "UTTERANCE_EOS"
                         | "UTTERANCE_MAXLEN_STOP"
+                        | "YIELD_BARGE_IN"
                 )
             )
         {
@@ -697,6 +742,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.pending_user_pcm.clear();
         if matches!(ctx, SpeakStartContext::Filler) {
             self.idle_tracker.reset_turn();
+            self.current_response_source = Some("filler".to_string());
             return;
         }
 
@@ -814,6 +860,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
             turn_id: self.current_turn_id,
             pcm_16k: turn_pcm,
             interrupted: false,
+            interrupted_spoken_prefix: None,
             tool_call_id: None,
             is_pre_speak_route: true,
         });
@@ -858,6 +905,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                         turn_id,
                         pcm_16k,
                         interrupted: false,
+                        interrupted_spoken_prefix: None,
                         tool_call_id: None,
                         is_pre_speak_route: false,
                     });
@@ -885,6 +933,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 turn_id,
                 pcm_16k,
                 interrupted: false,
+                interrupted_spoken_prefix: None,
                 tool_call_id: None,
                 is_pre_speak_route: false,
             });
@@ -932,33 +981,65 @@ impl P1aStepHooks for LiveP1aStepHooks {
         target: BargeInTarget<'_>,
         replay_chunks: usize,
     ) -> BargeInYieldOutcome {
-        let spoken_prefix = match target {
-            BargeInTarget::Filler => String::new(),
+        let (spoken_prefix, interrupted_source) = match target {
+            BargeInTarget::Filler => {
+                self.current_response_source = Some("filler".to_string());
+                (String::new(), "filler")
+            }
             BargeInTarget::ExternalStream { .. } => {
-                let prefix = std::mem::take(&mut self.current_turn_asst_text);
+                let raw = std::mem::take(&mut self.current_turn_asst_text);
+                let prefix =
+                    truncate_interrupted_spoken_prefix(&raw, MAX_INTERRUPTED_SPOKEN_PREFIX_CHARS);
                 if let ActiveLiveSpeakOrigin::ExternalStream { user_text } =
                     std::mem::replace(&mut self.active_speak_origin, ActiveLiveSpeakOrigin::None)
-                    && !prefix.trim().is_empty()
+                    && !prefix.is_empty()
                 {
                     self.live_text_history.push_turn(&user_text, &prefix);
                 }
                 self.completed_turns += 1;
-                prefix
+                (prefix, "external_stream")
             }
             BargeInTarget::Model => {
-                self.active_speak_origin = ActiveLiveSpeakOrigin::None;
-                self.current_turn_asst_text.clear();
-                if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-                    self.set_pending_idle_asr(PendingPostTurnAsr {
-                        turn_id,
-                        pcm_16k,
-                        interrupted: true,
-                        tool_call_id: None,
-                        is_pre_speak_route: false,
-                    });
-                }
+                let raw = std::mem::take(&mut self.current_turn_asst_text);
+                let prefix =
+                    truncate_interrupted_spoken_prefix(&raw, MAX_INTERRUPTED_SPOKEN_PREFIX_CHARS);
+                let origin =
+                    std::mem::replace(&mut self.active_speak_origin, ActiveLiveSpeakOrigin::None);
+                let source = match origin {
+                    ActiveLiveSpeakOrigin::BackgroundAnnouncement { task_id } => {
+                        if !prefix.is_empty() {
+                            self.live_text_history
+                                .update_background_announcement_spoken_text(&task_id, &prefix);
+                        }
+                        "background_announcement"
+                    }
+                    ActiveLiveSpeakOrigin::ToolResponse { call_id } => {
+                        if !prefix.is_empty() {
+                            self.live_text_history
+                                .update_tool_final_assistant_text(&call_id, &prefix);
+                        }
+                        "model"
+                    }
+                    ActiveLiveSpeakOrigin::ModelTurn => {
+                        if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
+                            self.set_pending_idle_asr(PendingPostTurnAsr {
+                                turn_id,
+                                pcm_16k,
+                                interrupted: true,
+                                interrupted_spoken_prefix: (!prefix.is_empty())
+                                    .then(|| prefix.clone()),
+                                tool_call_id: None,
+                                is_pre_speak_route: false,
+                            });
+                        }
+                        "model"
+                    }
+                    ActiveLiveSpeakOrigin::DirectUserText { .. }
+                    | ActiveLiveSpeakOrigin::ExternalStream { .. }
+                    | ActiveLiveSpeakOrigin::None => "model",
+                };
                 self.completed_turns += 1;
-                String::new()
+                (prefix, source)
             }
         };
         // Rebuild clean compacted KV-cache BEFORE replaying barge-in audio, dropping the half-cut
@@ -967,6 +1048,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
         BargeInYieldOutcome {
             kv_action,
             spoken_prefix,
+            interrupted_source,
         }
     }
 
@@ -1297,11 +1379,13 @@ where
         LiveP1aChunkOutput {
             chunk_index: step.chunk_index,
             turn_id: hook_snap.turn_id,
+            turn_epoch: self.turn_epoch,
             state: live_state,
             event,
             flush_playback: step.flush_playback,
             text_delta: step.spoken_text,
             audio_pcm_24k: step.audio_pcm_24k,
+            audio_frame_count: step.audio_frame_count,
             p_spk: step.p_spk,
             p_bc: step.p_bc,
             p_barge: step.p_barge,
@@ -1328,6 +1412,11 @@ where
             pre_speak_trigger,
             cancelled_external_speak: step.cancelled_external_speak,
             response_source: hook_snap.response_source,
+            completed_clauses: step.completed_clauses,
+            is_clause_audio_chunk: step.is_clause_audio_chunk,
+            barge_in_flushed_samples: step.barge_in_flushed_samples,
+            barge_in_interrupted_source: step.barge_in_interrupted_source,
+            barge_in_spoken_prefix: step.barge_in_spoken_prefix,
         }
     }
 
@@ -1573,6 +1662,7 @@ where
             audio_ms: detailed.audio_ms,
             kv_compacted: false,
             kv_compaction: None,
+            captured_pcm_16k: (!pending.pcm_16k.is_empty()).then_some(pending.pcm_16k),
         }))
     }
 
@@ -2148,6 +2238,11 @@ mod tests {
         assert!(barge.kv_compacted);
         assert!(!barge.needs_post_turn_asr);
         assert!(barge.has_pending_idle_asr);
+        assert_eq!(barge.barge_in_interrupted_source, Some("model"));
+        assert_eq!(
+            barge.barge_in_spoken_prefix.as_deref(),
+            Some("半截被打断的回复，还在继续说，")
+        );
         assert!(session.stepper().front().asr_calls.is_empty());
 
         // Verify compact(turns=0,reprime=false) ran strictly BEFORE listen(5) and listen(6).
@@ -2169,7 +2264,8 @@ mod tests {
             "barge-in must compact KV before replaying interrupting audio: {kv_ops:?}"
         );
 
-        // Run deferred interrupted ASR: bounded to 32 tokens, half-cut assistant reply NOT stored.
+        // Run deferred interrupted ASR: bounded to 32 tokens, safely truncated spoken_prefix
+        // written back to conversation history once user ASR resolves.
         let tr1 = session.run_post_turn_asr().unwrap().unwrap();
         assert_eq!(tr1.turn_id, 1);
         assert_eq!(tr1.text, "第一个问题");
@@ -2179,7 +2275,13 @@ mod tests {
             session.stepper().front().asr_calls[0].1,
             INTERRUPTED_ASR_MAX_TOKENS
         );
-        assert!(session.stepper().hooks().text_history().is_empty());
+        assert_eq!(
+            session.stepper().hooks().text_history().entries(),
+            &[LiveHistoryEntry::Qa {
+                user_text: "第一个问题".to_string(),
+                assistant_text: "半截被打断的回复，还在继续说，".to_string(),
+            }]
+        );
 
         // Chunks 7..=8: user finishes interrupting question -> Turn 2 SPEAK_ONSET + EOS.
         let _ = session.step_chunk(&spk).unwrap();
@@ -2203,10 +2305,16 @@ mod tests {
             "turn 2 ASR buffer must include replayed barge-in chunks (got {pcm_len} samples)"
         );
         assert_eq!(max_toks, DEFAULT_ASR_MAX_TOKENS);
-        assert_eq!(session.stepper().hooks().text_history().len(), 1);
+        assert_eq!(session.stepper().hooks().text_history().len(), 2);
         assert_eq!(
-            session.stepper().hooks().text_history().turns()[0],
-            ("打断后的新问题".to_string(), "好的换个问题。".to_string())
+            session.stepper().hooks().text_history().turns(),
+            vec![
+                (
+                    "第一个问题".to_string(),
+                    "半截被打断的回复，还在继续说，".to_string()
+                ),
+                ("打断后的新问题".to_string(), "好的换个问题。".to_string()),
+            ]
         );
     }
 
@@ -3600,7 +3708,87 @@ mod tests {
             session.runtime_stats().session_state,
             P1aLiveState::Listening
         );
-        // Interrupted direct fallback does not commit a half-cut Qa turn to history.
+        // Interrupted direct fallback does not commit a half-cut Qa turn to history,
+        // while still exposing its spoken_prefix and interrupted_source for L1 observability.
         assert_eq!(session.text_history().entries().len(), 1);
+        assert_eq!(direct_barge.barge_in_interrupted_source, Some("model"));
+        assert_eq!(
+            direct_barge.barge_in_spoken_prefix.as_deref(),
+            Some("直接回答的第一句，")
+        );
+    }
+
+    #[test]
+    fn model_turn_barge_in_truncates_long_spoken_prefix_safely_and_records_flushed_samples() {
+        // 1. Safe UTF-8 truncation helper never splits multibyte Hanzi and appends ellipsis.
+        let long_zh = "这是一段非常长而且会被用户中途打断的回复内容".repeat(10);
+        let truncated = truncate_interrupted_spoken_prefix(&long_zh, 30);
+        assert_eq!(truncated.chars().count(), 30);
+        assert!(truncated.ends_with('…'));
+
+        // 2. ModelTurn barge-in records non-zero flushed_samples + spoken_prefix + interrupted_source.
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            barge_min_snr_db: 0.0,
+            tau_barge: 0.5,
+            barge_replay_chunks: 1,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.95,
+                p_barge: 0.0,
+            }, // SPEAK_ONSET with 1920 extra buffered samples
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.0,
+                p_barge: 0.98,
+            }, // YIELD_BARGE_IN!
+        ];
+        let mut step0 = ScriptedSpeakStep::chunk("这是被用户打断前已经说出的前半句，", 2, false);
+        step0.extra_buffered_clause_samples = 1_920;
+        let utt = ScriptedUtterance::from_steps([
+            step0,
+            ScriptedSpeakStep::chunk("后半句不会播到。", 2, true),
+        ]);
+        let front = InMemoryP1aFrontModel::new(signals, [utt]);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            13,
+            0.4,
+        )
+        .unwrap();
+        session.set_live_echo_guard_config(LiveEchoGuardConfig {
+            enabled: false,
+            ..LiveEchoGuardConfig::default()
+        });
+
+        let spk = voiced_16k_chunk(0.26, 300.0, 600.0, 0.2);
+        let sil = silence_chunk();
+        let _ = session.step_chunk(&spk).unwrap();
+        let _ = session.step_chunk(&spk).unwrap();
+        let onset = session.step_chunk(&sil).unwrap();
+        assert_eq!(onset.event.as_deref(), Some("SPEAK_ONSET"));
+        assert_eq!(onset.turn_epoch, 1);
+
+        let barge = session.step_chunk(&spk).unwrap();
+        assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+        assert_eq!(barge.turn_epoch, 2);
+        assert_eq!(barge.barge_in_flushed_samples, 1_920);
+        assert_eq!(barge.barge_in_interrupted_source, Some("model"));
+        assert_eq!(
+            barge.barge_in_spoken_prefix.as_deref(),
+            Some("这是被用户打断前已经说出的前半句，")
+        );
+        assert!(barge.turn_audio_ms >= 160);
     }
 }

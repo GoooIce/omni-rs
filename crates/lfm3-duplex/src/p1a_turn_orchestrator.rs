@@ -42,7 +42,7 @@ use crate::{
         ConversationContext, EscalationRequest, EscalationStreamEvent,
         MAX_ESCALATION_HISTORY_TURNS, UserUtteranceSignals, classify_conversation_context,
     },
-    p1a_event_log::EventLogger,
+    p1a_event_log::{EventLogger, FlywheelAudioRecorder},
     p1a_protocol::{
         AsyncTaskStatus, P1aClientControl, P1aServerMessage, ToolExecMode, ToolSideEffect,
     },
@@ -55,13 +55,15 @@ use crate::{
         tool_spec_requires_arguments,
     },
     tool_runtime::{
-        CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, ForegroundToolTrigger, GateDecision,
-        ParsedToolCall, SideEffectGate, ToolExecutor, builtin_tool_matches_user_intent,
-        trim_tool_response,
+        CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, FillerKind, ForegroundToolTrigger,
+        GateDecision, ParsedToolCall, SideEffectGate, ToolExecutor,
+        builtin_tool_matches_user_intent, trim_tool_response,
     },
 };
 
 const IDLE_ASR_WALL_CLOCK_MS: u64 = 320;
+/// Maximum 24 kHz assistant samples buffered per turn for optional flywheel WAV capture (60 s).
+const MAX_FLYWHEEL_ASST_TURN_SAMPLES: usize = 24_000 * 60;
 
 /// Next wait deadlines exposed to the WebSocket `tokio::select!` forwarder.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +81,8 @@ struct TurnClockState {
     user_speech_chunks: u64,
     user_speech_rms_db_sum: f64,
     last_turn_barged_in: bool,
+    last_turn_id: u64,
+    asst_turn_pcm_24k: Vec<f32>,
 }
 
 struct ActiveForegroundTool {
@@ -101,6 +105,7 @@ struct ActiveForegroundEscalation {
 enum RoutedTurnAction {
     ResumeListening,
     EscalateForeground {
+        turn_id: u64,
         turn_epoch: u64,
         user_text: String,
         context: ConversationContext,
@@ -130,6 +135,7 @@ pub(crate) struct TurnOrchestrator {
     tool_runtime: P1aToolRuntimeHandle,
     event_logger: Arc<EventLogger>,
     route_feature_dumper: Arc<EventLogger>,
+    flywheel_audio: Arc<FlywheelAudioRecorder>,
     push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
 }
 
@@ -143,6 +149,7 @@ impl TurnOrchestrator {
         tool_runtime: P1aToolRuntimeHandle,
         event_logger: Arc<EventLogger>,
         route_feature_dumper: Arc<EventLogger>,
+        flywheel_audio: Arc<FlywheelAudioRecorder>,
         push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
     ) -> Arc<Self> {
         let confirmation_timeout = tool_runtime.confirmation_timeout;
@@ -161,11 +168,14 @@ impl TurnOrchestrator {
                 user_speech_chunks: 0,
                 user_speech_rms_db_sum: 0.0,
                 last_turn_barged_in: false,
+                last_turn_id: 0,
+                asst_turn_pcm_24k: Vec::new(),
             }),
             session,
             tool_runtime,
             event_logger,
             route_feature_dumper,
+            flywheel_audio,
             push_tx,
         })
     }
@@ -253,6 +263,8 @@ impl TurnOrchestrator {
                     c.user_speech_chunks = 0;
                     c.user_speech_rms_db_sum = 0.0;
                     c.last_turn_barged_in = false;
+                    c.last_turn_id = 0;
+                    c.asst_turn_pcm_24k.clear();
                 }
                 match self.session.reset(seed, audio_temperature).await {
                     Ok(temp) => vec![P1aServerPush::Message(P1aServerMessage::reset_ok(temp))],
@@ -267,6 +279,7 @@ impl TurnOrchestrator {
                 };
                 match self.session.set_audio_temperature(temp).await {
                     Ok(applied) => {
+                        self.event_logger.log_config_updated(self.ws_epoch, applied);
                         vec![P1aServerPush::Message(P1aServerMessage::config_ok(applied))]
                     }
                     Err(err) => vec![P1aServerPush::Message(P1aServerMessage::error(
@@ -317,8 +330,7 @@ impl TurnOrchestrator {
 
         self.update_idle_clock_after_step(&out);
         self.observe_user_turn_acoustics(&out);
-        self.event_logger
-            .log_chunk_observability(self.ws_epoch, &out);
+        self.record_and_log_chunk(&out);
         if out.kv_compacted {
             self.maybe_spawn_session_summary().await;
         }
@@ -356,12 +368,27 @@ impl TurnOrchestrator {
                     res = &mut asr_fut => break res,
                     _ = &mut filler_timer, if !routing_filler_sent => {
                         routing_filler_sent = true;
-                        let mut chunks_i16 = self.tool_runtime.filler_cache.next_clip_i16_chunks();
-                        if !chunks_i16.is_empty() {
-                            let first = chunks_i16.remove(0);
+                        if let Some(mut selected) =
+                            self.tool_runtime.filler_cache.next_clip_with_meta(FillerKind::Tool)
+                        {
+                            let first = selected.chunks_i16.remove(0);
                             let turn_ep = out.tool_trigger.as_ref().map(|t| t.turn_epoch).unwrap_or(0);
+                            let turn_id = out.tool_trigger.as_ref().map(|t| t.turn_id).unwrap_or(out.turn_id);
                             let _ = self.push_tx.send(P1aServerPush::AudioPcm24kI16(first.clone()));
-                            self.session.register_external_filler_playback(turn_ep, first, chunks_i16);
+                            self.session.register_external_filler_playback(
+                                turn_ep,
+                                first,
+                                selected.chunks_i16,
+                            );
+                            self.event_logger.log_filler_emit(
+                                self.ws_epoch,
+                                turn_id,
+                                turn_ep,
+                                "tool",
+                                selected.phrase_index,
+                                selected.phrase_text,
+                                "tool",
+                            );
                         }
                     }
                 }
@@ -471,24 +498,18 @@ impl TurnOrchestrator {
         let mut outgoing = Vec::new();
         match self.session.poll_pending_announcement(elapsed_ms).await {
             Ok(Some(out)) => {
+                self.record_and_log_chunk(&out);
                 self.event_logger.log(
                     self.ws_epoch,
                     "background_announcement_speak",
                     json!({
                         "chunk_index": out.chunk_index,
+                        "turn_id": out.turn_id,
+                        "turn_epoch": out.turn_epoch,
                         "event": out.event,
                         "text_delta": out.text_delta,
                     }),
                 );
-                if out.kv_compacted {
-                    self.event_logger.log_kv_compacted(
-                        self.ws_epoch,
-                        Some(out.chunk_index),
-                        out.turn_id,
-                        "background_announcement_speak",
-                        out.kv_compaction,
-                    );
-                }
                 push_chunk_output(&mut outgoing, &out);
                 let still_speaking = out.state == P1aLiveState::Speaking
                     && !matches!(
@@ -528,6 +549,7 @@ impl TurnOrchestrator {
         let mut outgoing = Vec::new();
         match self.session.step_chunk(silent_pcm).await {
             Ok(out) => {
+                self.record_and_log_chunk(&out);
                 push_chunk_output(&mut outgoing, &out);
                 let finished = out.state != P1aLiveState::Speaking
                     || matches!(
@@ -755,6 +777,9 @@ impl TurnOrchestrator {
         let Ok(mut c) = self.clock.lock() else {
             return;
         };
+        if out.turn_id > 0 {
+            c.last_turn_id = out.turn_id;
+        }
         let is_barge_in = out.flush_playback
             || out.state == P1aLiveState::BargeIn
             || out.cancelled_external_speak.is_some()
@@ -767,6 +792,54 @@ impl TurnOrchestrator {
             c.user_speech_chunks = c.user_speech_chunks.saturating_add(1);
             c.user_speech_rms_db_sum += f64::from(out.rms_db);
         }
+    }
+
+    fn record_and_log_chunk(&self, out: &LiveP1aChunkOutput) {
+        let mut asst_audio_file: Option<String> = None;
+        if self.flywheel_audio.is_enabled()
+            && let Ok(mut c) = self.clock.lock()
+        {
+            let ev = out.event.as_deref();
+            if matches!(
+                ev,
+                Some(
+                    "SPEAK_ONSET"
+                        | "EXTERNAL_SPEAK_ONSET"
+                        | "TOOL_RESPONSE_SPEAK_ONSET"
+                        | "BACKGROUND_ANNOUNCEMENT_ONSET"
+                )
+            ) {
+                c.asst_turn_pcm_24k.clear();
+            }
+            if ev != Some("BACKCHANNEL")
+                && let Some(ref pcm) = out.audio_pcm_24k
+                && !pcm.is_empty()
+                && c.asst_turn_pcm_24k.len() < MAX_FLYWHEEL_ASST_TURN_SAMPLES
+            {
+                let remain = MAX_FLYWHEEL_ASST_TURN_SAMPLES - c.asst_turn_pcm_24k.len();
+                let take = remain.min(pcm.len());
+                c.asst_turn_pcm_24k.extend_from_slice(&pcm[..take]);
+            }
+            if matches!(
+                ev,
+                Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP" | "YIELD_BARGE_IN")
+            ) {
+                let captured = std::mem::take(&mut c.asst_turn_pcm_24k);
+                if !captured.is_empty() {
+                    asst_audio_file = self.flywheel_audio.try_enqueue_asst_wav(
+                        self.ws_epoch,
+                        out.turn_id,
+                        out.turn_epoch,
+                        captured,
+                    );
+                }
+            }
+        }
+        self.event_logger.log_chunk_observability_with_audio(
+            self.ws_epoch,
+            out,
+            asst_audio_file.as_deref(),
+        );
     }
 
     fn take_turn_acoustic_snapshot(&self, fallback_rms_db: f32) -> (u64, Option<f32>, bool) {
@@ -866,6 +939,12 @@ impl TurnOrchestrator {
                 UnifiedRouteTarget::EscalateForeground => "escalate_foreground".to_string(),
                 UnifiedRouteTarget::Tool(name) => format!("tool:{name}"),
             };
+            let context = classify_conversation_context(&UserUtteranceSignals {
+                text: &user_text,
+                audio_ms: effective_audio_ms,
+                mean_rms_db,
+                just_barged_in,
+            });
             self.event_logger.log_unified_route_decision(
                 &self.route_feature_dumper,
                 self.ws_epoch,
@@ -876,6 +955,7 @@ impl TurnOrchestrator {
                 asr_ms,
                 &decision,
                 &resolved_route,
+                context.as_str(),
                 h_t_dim,
                 h_t_l2_norm,
                 &pre.onset_h_t,
@@ -885,13 +965,8 @@ impl TurnOrchestrator {
                 UnifiedRouteTarget::EscalateForeground
                     if self.tool_runtime.escalation_provider.is_enabled() =>
                 {
-                    let context = classify_conversation_context(&UserUtteranceSignals {
-                        text: &user_text,
-                        audio_ms: effective_audio_ms,
-                        mean_rms_db,
-                        just_barged_in,
-                    });
                     RoutedTurnAction::EscalateForeground {
+                        turn_id: pre.turn_id,
                         turn_epoch: pre.turn_epoch,
                         user_text,
                         context,
@@ -966,14 +1041,23 @@ impl TurnOrchestrator {
                     dec = &mut route_fut => break dec,
                     _ = &mut route_timer, if !routing_filler_sent => {
                         routing_filler_sent = true;
-                        let chunks_i16 = self.tool_runtime.filler_cache.next_clip_i16_chunks();
-                        if !chunks_i16.is_empty()
+                        if let Some(selected) =
+                            self.tool_runtime.filler_cache.next_clip_with_meta(FillerKind::Tool)
                             && let Ok(Some(first_chunk_i16)) = self
                                 .session
-                                .play_filler_clip(trigger.turn_epoch, chunks_i16)
+                                .play_filler_clip(trigger.turn_epoch, selected.chunks_i16)
                                 .await
                         {
                             let _ = self.push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
+                            self.event_logger.log_filler_emit(
+                                self.ws_epoch,
+                                trigger.turn_id,
+                                trigger.turn_epoch,
+                                "tool",
+                                selected.phrase_index,
+                                selected.phrase_text,
+                                "tool",
+                            );
                         }
                     }
                 }
@@ -1052,12 +1136,13 @@ impl TurnOrchestrator {
         match action {
             RoutedTurnAction::ResumeListening => {}
             RoutedTurnAction::EscalateForeground {
+                turn_id,
                 turn_epoch,
                 user_text,
                 context,
                 just_barged_in,
             } => {
-                self.start_escalation(turn_epoch, user_text, context, just_barged_in);
+                self.start_escalation(turn_id, turn_epoch, user_text, context, just_barged_in);
             }
             RoutedTurnAction::ExecuteTool { trigger } => {
                 self.execute_tool_trigger(trigger).await;
@@ -1072,15 +1157,8 @@ impl TurnOrchestrator {
                     .speak_direct_for_suppressed_tool(turn_epoch, user_text)
                     .await
                 {
-                    if direct_out.kv_compacted {
-                        self.event_logger.log_kv_compacted(
-                            self.ws_epoch,
-                            Some(direct_out.chunk_index),
-                            direct_out.turn_id,
-                            trigger_label,
-                            direct_out.kv_compaction,
-                        );
-                    }
+                    let _ = trigger_label;
+                    self.record_and_log_chunk(&direct_out);
                     push_chunk_output(outgoing, &direct_out);
                 }
             }
@@ -1657,15 +1735,24 @@ impl TurnOrchestrator {
                     res = &mut exec_fut => break res,
                     _ = &mut filler_sleep, if !filler_sent => {
                         filler_sent = true;
-                        if orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch {
-                            let chunks_i16 = orch.tool_runtime.filler_cache.next_clip_i16_chunks();
-                            if !chunks_i16.is_empty()
-                                && let Ok(Some(first_chunk_i16)) =
-                                    orch.session.play_filler_clip(turn_epoch, chunks_i16).await
-                                && orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
-                            {
-                                let _ = orch.push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
-                            }
+                        if orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
+                            && let Some(selected) =
+                                orch.tool_runtime.filler_cache.next_clip_with_meta(FillerKind::Tool)
+                            && let Ok(Some(first_chunk_i16)) =
+                                orch.session.play_filler_clip(turn_epoch, selected.chunks_i16).await
+                            && orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
+                        {
+                            let _ = orch.push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
+                            let tid = orch.clock.lock().map(|c| c.last_turn_id).unwrap_or(0);
+                            orch.event_logger.log_filler_emit(
+                                orch.ws_epoch,
+                                tid,
+                                turn_epoch,
+                                "tool",
+                                selected.phrase_index,
+                                selected.phrase_text,
+                                "tool",
+                            );
                         }
                     }
                 }
@@ -1734,6 +1821,7 @@ impl TurnOrchestrator {
                             awaiting_confirmation: false,
                         },
                     ));
+                    orch.record_and_log_chunk(&spoken_out);
                     let _ = orch.push_tx.send(P1aServerPush::Message(
                         P1aServerMessage::from_chunk_output(&spoken_out),
                     ));
@@ -1748,20 +1836,12 @@ impl TurnOrchestrator {
                         json!({
                             "call_id": call_id_task,
                             "tool_name": spec_task.name,
+                            "turn_id": spoken_out.turn_id,
                             "turn_epoch": turn_epoch,
                             "elapsed_ms": elapsed_ms,
                             "filler_sent": filler_sent,
                         }),
                     );
-                    if spoken_out.kv_compacted {
-                        orch.event_logger.log_kv_compacted(
-                            orch.ws_epoch,
-                            Some(spoken_out.chunk_index),
-                            spoken_out.turn_id,
-                            "tool_response_speak",
-                            spoken_out.kv_compaction,
-                        );
-                    }
                 }
                 Ok(None) => {
                     // Session rejected stale turn_epoch silently; G1 cancelled response already recorded.
@@ -1808,6 +1888,7 @@ impl TurnOrchestrator {
 
     fn start_escalation(
         self: &Arc<Self>,
+        turn_id: u64,
         turn_epoch: u64,
         user_text: String,
         context: ConversationContext,
@@ -1893,29 +1974,38 @@ impl TurnOrchestrator {
                         filler_sent = true;
                         if !cancel_task.load(Ordering::Acquire)
                             && orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
-                        {
-                            let chunks_i16 = orch
+                            && let Some(selected) = orch
                                 .tool_runtime
                                 .filler_cache
-                                .next_thinking_clip_i16_chunks_for_bucket(context.filler_bucket());
-                            if !chunks_i16.is_empty()
-                                && let Ok(Some(first_chunk_i16)) =
-                                    orch.session.play_filler_clip(turn_epoch, chunks_i16).await
-                                && !cancel_task.load(Ordering::Acquire)
-                                && orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
-                            {
-                                let _ = orch.push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
-                                orch.event_logger.log(
-                                    orch.ws_epoch,
-                                    "escalation_thinking_filler",
-                                    json!({
-                                        "turn_epoch": turn_epoch,
-                                        "context": context.as_str(),
-                                        "just_barged_in": just_barged_in,
-                                        "elapsed_ms": started_at.elapsed().as_millis() as u64,
-                                    }),
-                                );
-                            }
+                                .next_thinking_clip_with_meta_for_bucket(context.filler_bucket())
+                            && let Ok(Some(first_chunk_i16)) =
+                                orch.session.play_filler_clip(turn_epoch, selected.chunks_i16).await
+                            && !cancel_task.load(Ordering::Acquire)
+                            && orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
+                        {
+                            let _ = orch.push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
+                            orch.event_logger.log_filler_emit(
+                                orch.ws_epoch,
+                                turn_id,
+                                turn_epoch,
+                                "thinking",
+                                selected.phrase_index,
+                                selected.phrase_text,
+                                context.as_str(),
+                            );
+                            orch.event_logger.log(
+                                orch.ws_epoch,
+                                "escalation_thinking_filler",
+                                json!({
+                                    "turn_id": turn_id,
+                                    "turn_epoch": turn_epoch,
+                                    "context_state": context.as_str(),
+                                    "just_barged_in": just_barged_in,
+                                    "phrase_index": selected.phrase_index,
+                                    "phrase_text": selected.phrase_text,
+                                    "elapsed_ms": started_at.elapsed().as_millis() as u64,
+                                }),
+                            );
                         }
                     }
                     _ = &mut first_timeout => {
@@ -1945,7 +2035,9 @@ impl TurnOrchestrator {
                     orch.ws_epoch,
                     "escalation_fallback_local",
                     json!({
+                        "turn_id": turn_id,
                         "turn_epoch": turn_epoch,
+                        "context_state": context.as_str(),
                         "model": cfg.model,
                         "reason": reason,
                         "elapsed_ms": elapsed_ms,
@@ -1959,6 +2051,7 @@ impl TurnOrchestrator {
                     .await
                     && orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
                 {
+                    orch.record_and_log_chunk(&direct_out);
                     let _ = orch.push_tx.send(P1aServerPush::Message(
                         P1aServerMessage::from_chunk_output(&direct_out),
                     ));
@@ -2008,7 +2101,9 @@ impl TurnOrchestrator {
                         orch.ws_epoch,
                         "escalation_speak_onset",
                         json!({
+                            "turn_id": turn_id,
                             "turn_epoch": turn_epoch,
+                            "context_state": context.as_str(),
                             "model": cfg.model,
                             "first_clause_ms": first_clause_ms,
                             "filler_sent": filler_sent,
@@ -2016,6 +2111,7 @@ impl TurnOrchestrator {
                             "user_text": user_text,
                         }),
                     );
+                    orch.record_and_log_chunk(&onset_out);
                     let _ = orch.push_tx.send(P1aServerPush::Message(
                         P1aServerMessage::from_chunk_output(&onset_out),
                     ));
@@ -2070,7 +2166,9 @@ impl TurnOrchestrator {
                                     orch.ws_epoch,
                                     "escalation_stream_error_after_onset",
                                     json!({
+                                        "turn_id": turn_id,
                                         "turn_epoch": turn_epoch,
+                                        "context_state": context.as_str(),
                                         "error": err,
                                         "pushed_clauses": pushed_clauses,
                                     }),
@@ -2086,7 +2184,9 @@ impl TurnOrchestrator {
                             orch.ws_epoch,
                             "escalation_total_timeout",
                             json!({
+                                "turn_id": turn_id,
                                 "turn_epoch": turn_epoch,
+                                "context_state": context.as_str(),
                                 "elapsed_ms": started_at.elapsed().as_millis() as u64,
                                 "pushed_clauses": pushed_clauses,
                             }),
@@ -2101,7 +2201,9 @@ impl TurnOrchestrator {
                 orch.ws_epoch,
                 "escalation_stream_done",
                 json!({
+                    "turn_id": turn_id,
                     "turn_epoch": turn_epoch,
+                    "context_state": context.as_str(),
                     "model": cfg.model,
                     "elapsed_ms": started_at.elapsed().as_millis() as u64,
                     "clauses": pushed_clauses,
@@ -2167,7 +2269,25 @@ impl TurnOrchestrator {
         outgoing: &mut Vec<P1aServerPush>,
         tr: &LiveUserTranscript,
     ) {
-        self.event_logger.log_user_asr(self.ws_epoch, tr);
+        let turn_epoch = self.current_turn_epoch.load(Ordering::Acquire);
+        let audio_file = if !tr.skipped
+            && let Some(ref pcm_16k) = tr.captured_pcm_16k
+        {
+            self.flywheel_audio.try_enqueue_user_wav(
+                self.ws_epoch,
+                tr.turn_id,
+                turn_epoch,
+                pcm_16k.clone(),
+            )
+        } else {
+            None
+        };
+        self.event_logger.log_user_asr_with_audio(
+            self.ws_epoch,
+            turn_epoch,
+            tr,
+            audio_file.as_deref(),
+        );
         if tr.kv_compacted {
             self.maybe_spawn_session_summary().await;
         }
@@ -2585,6 +2705,7 @@ mod tests {
             tool_runtime,
             Arc::new(EventLogger::open(None).unwrap()),
             Arc::new(EventLogger::open(None).unwrap()),
+            Arc::new(FlywheelAudioRecorder::disabled()),
             push_tx,
         );
 
@@ -2839,6 +2960,7 @@ mod tests {
             tool_runtime,
             Arc::new(EventLogger::open(None).unwrap()),
             Arc::new(EventLogger::open(None).unwrap()),
+            Arc::new(FlywheelAudioRecorder::disabled()),
             push_tx,
         );
 
@@ -3008,6 +3130,7 @@ mod tests {
             tool_runtime,
             Arc::new(EventLogger::open(None).unwrap()),
             Arc::new(EventLogger::open(None).unwrap()),
+            Arc::new(FlywheelAudioRecorder::disabled()),
             push_tx,
         );
 
@@ -3037,5 +3160,202 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].context, ConversationContext::UrgentFollowUp);
         orch.shutdown();
+    }
+
+    #[tokio::test]
+    async fn l1_flywheel_captures_cross_turn_keys_filler_config_escalation_and_bidirectional_wavs()
+    {
+        use crate::p1a_event_log::resolve_flywheel_paths;
+
+        let flywheel_dir = std::env::temp_dir().join(format!(
+            "lfm3_duplex_orch_flywheel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&flywheel_dir);
+        let (log_file, route_file, audio_dir) =
+            resolve_flywheel_paths(Some(&flywheel_dir), None, None, false);
+
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        // 1 extra silent chunk after escalation onset to drain EOS & flush asst WAV.
+        signals.push(ScriptedChunkSignal::default());
+
+        let mut front = InMemoryP1aFrontModel::new(signals, Vec::new());
+        front.set_external_chunks_per_clause(1);
+        front.set_asr_transcripts(["解释一下 Rust 异步并发原理"]);
+        let port = spawn_real_orch_port(front, true);
+
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            |_| ToolRouteDecision {
+                selected_tool: None,
+                escalate_foreground: true,
+                raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
+                confidence: 0.97,
+                probabilities: BTreeMap::new(),
+                latency_ms: 3.0,
+                fallback_reason: None,
+            },
+        ));
+
+        struct DelayedEscalationProvider {
+            cfg: ModelEscalationConfig,
+        }
+        impl EscalationStreamProvider for DelayedEscalationProvider {
+            fn config(&self) -> &ModelEscalationConfig {
+                &self.cfg
+            }
+            fn start_stream(
+                &self,
+                _request: EscalationRequest,
+                _cancel_flag: Arc<AtomicBool>,
+            ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
+                let (tx, rx) = tokio_mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    let _ = tx.send(EscalationStreamEvent::Clause(
+                        "核心是无栈协程加事件轮询。".into(),
+                    ));
+                    let _ = tx.send(EscalationStreamEvent::Clause("这样零额外线程开销。".into()));
+                    let _ = tx.send(EscalationStreamEvent::Done {
+                        total_chars: 22,
+                        truncated_at_limit: false,
+                    });
+                });
+                rx
+            }
+        }
+
+        let provider = Arc::new(DelayedEscalationProvider {
+            cfg: ModelEscalationConfig {
+                model: "auto/deepseek-flash".into(),
+                filler_enabled: true,
+                filler_grace_ms: 15,
+                first_clause_timeout_ms: 2_000,
+                total_timeout_ms: 5_000,
+                ..ModelEscalationConfig::default()
+            },
+        });
+        let tool_runtime = P1aToolRuntimeHandle {
+            tool_router: router,
+            escalation_provider: provider,
+            filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips(
+                vec![vec![111i16; 320]],
+                vec![
+                    vec![1_000i16; 320],
+                    vec![2_000i16; 320],
+                    vec![3_000i16; 320],
+                    vec![4_000i16; 320],
+                ],
+            )),
+            ..P1aToolRuntimeHandle::default()
+        };
+
+        let event_logger = Arc::new(EventLogger::open(log_file.clone()).unwrap());
+        let route_dumper = Arc::new(EventLogger::open(route_file.clone()).unwrap());
+        let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(audio_dir.clone(), 16).unwrap());
+        let (push_tx, _push_rx) = tokio_mpsc::unbounded_channel();
+        let orch = TurnOrchestrator::new(
+            1,
+            Arc::new(AtomicU64::new(1)),
+            true,
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+            Arc::clone(&event_logger),
+            Arc::clone(&route_dumper),
+            Arc::clone(&flywheel_audio),
+            push_tx,
+        );
+
+        // 1. Runtime WS Config update logs `config_updated`.
+        let _ = orch
+            .handle_control(P1aClientControl::Config {
+                audio_temperature: Some(0.5),
+            })
+            .await;
+
+        // 2. Analytical escalation turn fires thinking filler -> escalation onset -> EOS.
+        let _ = feed_turn_onset(&orch, true).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
+
+        orch.shutdown();
+        flywheel_audio.finish_and_join();
+
+        let raw = std::fs::read_to_string(log_file.unwrap()).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect();
+
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "config_updated" && e["data"]["audio_temperature"] == 0.5),
+            "expected config_updated event: {events:?}"
+        );
+        let route_ev = events
+            .iter()
+            .find(|e| e["event"] == "unified_route_trace")
+            .expect("unified_route_trace");
+        assert_eq!(route_ev["data"]["context_state"], "analytical");
+
+        let filler_ev = events
+            .iter()
+            .find(|e| e["event"] == "filler_emit")
+            .expect("filler_emit");
+        assert_eq!(filler_ev["data"]["turn_id"], 1);
+        assert_eq!(filler_ev["data"]["turn_epoch"], 1);
+        assert_eq!(filler_ev["data"]["filler_kind"], "thinking");
+        assert_eq!(filler_ev["data"]["context_state"], "analytical");
+
+        for ev_name in [
+            "escalation_thinking_filler",
+            "escalation_speak_onset",
+            "escalation_stream_done",
+        ] {
+            let ev = events
+                .iter()
+                .find(|e| e["event"] == ev_name)
+                .unwrap_or_else(|| panic!("missing {ev_name}"));
+            assert_eq!(
+                ev["data"]["turn_id"], 1,
+                "{ev_name} missing turn_id: {ev:?}"
+            );
+            assert_eq!(ev["data"]["turn_epoch"], 1);
+        }
+
+        let user_asr = events
+            .iter()
+            .find(|e| e["event"] == "user_asr")
+            .expect("user_asr");
+        let user_wav_rel = user_asr["data"]["audio_file"]
+            .as_str()
+            .expect("user_asr audio_file");
+        assert_eq!(user_wav_rel, "audio/ws1_turn1_ep1_user.wav");
+
+        let speak_done = events
+            .iter()
+            .find(|e| e["event"] == "speak_done")
+            .expect("speak_done");
+        assert_eq!(speak_done["data"]["turn_epoch"], 1);
+        assert_eq!(speak_done["data"]["response_source"], "model_escalation");
+        let asst_wav_rel = speak_done["data"]["audio_file"]
+            .as_str()
+            .expect("speak_done audio_file");
+        assert_eq!(asst_wav_rel, "audio/ws1_turn1_ep1_asst.wav");
+
+        // Verify both bidirectional WAV files exist and have valid RIFF headers.
+        let user_wav = std::fs::read(flywheel_dir.join(user_wav_rel)).unwrap();
+        let asst_wav = std::fs::read(flywheel_dir.join(asst_wav_rel)).unwrap();
+        assert_eq!(&user_wav[0..4], b"RIFF");
+        assert_eq!(&asst_wav[0..4], b"RIFF");
+        assert!(
+            std::fs::read_to_string(route_file.unwrap())
+                .unwrap()
+                .contains("\"context_state\":\"analytical\"")
+        );
+
+        let _ = std::fs::remove_dir_all(&flywheel_dir);
     }
 }

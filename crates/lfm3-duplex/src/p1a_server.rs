@@ -68,7 +68,9 @@ use crate::{
         EscalationStreamProvider, MagpieSseEscalationProvider, ModelEscalationConfig,
     },
     p1a_engine::P1aDuplexEngine,
-    p1a_event_log::EventLogger,
+    p1a_event_log::{
+        DEFAULT_FLYWHEEL_AUDIO_MAX_MB, EventLogger, FlywheelAudioRecorder, resolve_flywheel_paths,
+    },
     p1a_gate::P1aGateConfigV2,
     p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage},
     p1a_run_spec::P1aRunSpec,
@@ -108,6 +110,9 @@ pub struct P1aServerConfig {
     pub backend_delegation: BackendDelegationConfig,
     pub log_file: Option<PathBuf>,
     pub dump_route_features: Option<PathBuf>,
+    pub flywheel_dir: Option<PathBuf>,
+    pub no_flywheel_audio: bool,
+    pub flywheel_audio_max_mb: u64,
 }
 
 /// Pluggable async tool runtime configuration injected into `serve_p1a_async_with_tools`.
@@ -124,6 +129,8 @@ pub struct P1aToolRuntimeHandle {
     pub mcp_server_count: usize,
     pub announcement_idle_ms: u64,
     pub dump_route_features: Option<PathBuf>,
+    pub flywheel_audio_dir: Option<PathBuf>,
+    pub flywheel_audio_max_mb: u64,
 }
 
 impl Default for P1aToolRuntimeHandle {
@@ -142,6 +149,8 @@ impl Default for P1aToolRuntimeHandle {
             mcp_server_count: 0,
             announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
             dump_route_features: None,
+            flywheel_audio_dir: None,
+            flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
         }
     }
 }
@@ -1026,6 +1035,7 @@ struct P1aServerState {
     active_connections: Arc<AtomicUsize>,
     event_logger: Arc<EventLogger>,
     route_feature_dumper: Arc<EventLogger>,
+    flywheel_audio: Arc<FlywheelAudioRecorder>,
     session: Arc<dyn P1aSessionPort>,
     tool_runtime: P1aToolRuntimeHandle,
 }
@@ -1209,6 +1219,7 @@ async fn handle_ws_session_async(
         state.tool_runtime.clone(),
         Arc::clone(&state.event_logger),
         Arc::clone(&state.route_feature_dumper),
+        Arc::clone(&state.flywheel_audio),
         push_tx,
     );
 
@@ -1464,6 +1475,10 @@ pub async fn serve_p1a_async_with_tools(
     let event_logger = Arc::new(EventLogger::open(log_file)?);
     let route_feature_dumper =
         Arc::new(EventLogger::open(tool_runtime.dump_route_features.clone())?);
+    let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(
+        tool_runtime.flywheel_audio_dir.clone(),
+        tool_runtime.flywheel_audio_max_mb,
+    )?);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let (epoch_tx, _epoch_rx) = watch::channel(0u64);
     let state = Arc::new(P1aServerState {
@@ -1473,6 +1488,7 @@ pub async fn serve_p1a_async_with_tools(
         active_connections: Arc::clone(&active_conns),
         event_logger,
         route_feature_dumper,
+        flywheel_audio,
         session,
         tool_runtime,
     });
@@ -1813,6 +1829,13 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     );
     let escalation_provider: Arc<dyn EscalationStreamProvider> =
         Arc::new(MagpieSseEscalationProvider::new(escalation_cfg));
+    let (effective_log_file, effective_route_features, effective_flywheel_audio_dir) =
+        resolve_flywheel_paths(
+            config.flywheel_dir.as_deref(),
+            config.log_file,
+            config.dump_route_features,
+            config.no_flywheel_audio,
+        );
     let tool_runtime = P1aToolRuntimeHandle {
         registry: tool_registry,
         tool_router,
@@ -1827,16 +1850,18 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         summary_coordinator,
         mcp_server_count,
         announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-        dump_route_features: config.dump_route_features,
+        dump_route_features: effective_route_features,
+        flywheel_audio_dir: effective_flywheel_audio_dir,
+        flywheel_audio_max_mb: config.flywheel_audio_max_mb.max(1),
     };
     let session: Arc<dyn P1aSessionPort> =
         Arc::new(WorkerP1aSessionPort::from_channel(cmd_tx, runtime_stats));
 
     let bind_addr = format!("{}:{}", config.host, config.port);
-    let log_file_for_msg = config.log_file.as_ref().map(|p| p.display().to_string());
+    let log_file_for_msg = effective_log_file.as_ref().map(|p| p.display().to_string());
     let host = config.host;
     let port = config.port;
-    let log_file = config.log_file;
+    let log_file = effective_log_file;
     rt.block_on(async move {
         let listener = TokioTcpListener::bind(&bind_addr)
             .await
@@ -2218,6 +2243,7 @@ mod tests {
             active_connections: Arc::new(AtomicUsize::new(2)),
             event_logger: logger,
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
+            flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
             session,
             tool_runtime: P1aToolRuntimeHandle::default(),
         };
@@ -2280,6 +2306,7 @@ mod tests {
             active_connections: Arc::new(AtomicUsize::new(1)),
             event_logger: Arc::new(EventLogger::open(None).unwrap()),
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
+            flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
             session: spawn_idle_test_port(0.45),
             tool_runtime: P1aToolRuntimeHandle::default(),
         };
@@ -2405,6 +2432,9 @@ mod tests {
             backend_delegation: BackendDelegationConfig::default(),
             log_file: None,
             dump_route_features: None,
+            flywheel_dir: None,
+            no_flywheel_audio: false,
+            flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
         };
         let err = serve_p1a(cfg).unwrap_err();
         assert!(

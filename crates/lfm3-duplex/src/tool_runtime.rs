@@ -1818,6 +1818,14 @@ pub struct FillerAudioCache {
     analytical_thinking_cursor: Arc<AtomicUsize>,
 }
 
+/// Pre-cached filler selection carrying its pool index and phrase text for L1 `filler_emit` telemetry.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedFillerClip {
+    pub(crate) chunks_i16: Vec<Vec<i16>>,
+    pub(crate) phrase_index: usize,
+    pub(crate) phrase_text: &'static str,
+}
+
 impl FillerAudioCache {
     #[cfg(test)]
     pub fn from_i16_clips(clips: Vec<Vec<i16>>) -> Self {
@@ -1870,29 +1878,100 @@ impl FillerAudioCache {
         self.next_clip_i16_chunks_for(FillerKind::Tool)
     }
 
+    /// Selects the next pre-cached filler clip for `kind` with phrase metadata (`phrase_index`,
+    /// `phrase_text`) for L1 `filler_emit` telemetry.
+    pub(crate) fn next_clip_with_meta(&self, kind: FillerKind) -> Option<SelectedFillerClip> {
+        let (clips, cursor, phrases): (&[Vec<i16>], &AtomicUsize, &[&'static str]) = match kind {
+            FillerKind::Tool if !self.tool_clips.is_empty() => {
+                (&self.tool_clips, &self.tool_cursor, &TOOL_FILLER_PHRASES)
+            }
+            FillerKind::Thinking if !self.thinking_clips.is_empty() => (
+                &self.thinking_clips,
+                &self.thinking_cursor,
+                &THINKING_FILLER_PHRASES,
+            ),
+            FillerKind::Tool => (
+                &self.thinking_clips,
+                &self.thinking_cursor,
+                &THINKING_FILLER_PHRASES,
+            ),
+            FillerKind::Thinking => (&self.tool_clips, &self.tool_cursor, &TOOL_FILLER_PHRASES),
+        };
+        if clips.is_empty() {
+            return None;
+        }
+        let idx = cursor.fetch_add(1, Ordering::Relaxed) % clips.len();
+        let chunks_i16: Vec<Vec<i16>> = clips[idx]
+            .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_vec())
+            .collect();
+        if chunks_i16.is_empty() {
+            return None;
+        }
+        let phrase_text = phrases.get(idx).copied().unwrap_or("");
+        Some(SelectedFillerClip {
+            chunks_i16,
+            phrase_index: idx,
+            phrase_text,
+        })
+    }
+
     /// Selects the next pre-cached filler clip for `kind` in strict round-robin order (never
     /// repeating consecutively when the selected pool has `>= 2` clips) and slices it into 160 ms
     /// (3,840-sample @ 24 kHz) `i16` PCM chunks. Falls back to the other pool if `kind` is empty.
     pub fn next_clip_i16_chunks_for(&self, kind: FillerKind) -> Vec<Vec<i16>> {
-        let (clips, cursor) = match kind {
-            FillerKind::Tool if !self.tool_clips.is_empty() => {
-                (&self.tool_clips, &self.tool_cursor)
-            }
-            FillerKind::Thinking if !self.thinking_clips.is_empty() => {
-                (&self.thinking_clips, &self.thinking_cursor)
-            }
-            FillerKind::Tool => (&self.thinking_clips, &self.thinking_cursor),
-            FillerKind::Thinking => (&self.tool_clips, &self.tool_cursor),
-        };
-        if clips.is_empty() {
-            return Vec::new();
+        self.next_clip_with_meta(kind)
+            .map(|s| s.chunks_i16)
+            .unwrap_or_default()
+    }
+
+    /// Context-bucketed thinking filler selection carrying exact `phrase_index` and `phrase_text`
+    /// for L1 `filler_emit` telemetry.
+    pub(crate) fn next_thinking_clip_with_meta_for_bucket(
+        &self,
+        bucket: ThinkingFillerBucket,
+    ) -> Option<SelectedFillerClip> {
+        if bucket == ThinkingFillerBucket::Skip {
+            return None;
         }
-        let idx = cursor.fetch_add(1, Ordering::Relaxed) % clips.len();
-        clips[idx]
+        if self.thinking_clips.len() < 4 {
+            return self.next_clip_with_meta(FillerKind::Thinking);
+        }
+        let mid = self.thinking_clips.len() / 2;
+        let (offset, slice, cursor) = match bucket {
+            ThinkingFillerBucket::Soft => {
+                (0, &self.thinking_clips[..mid], &self.soft_thinking_cursor)
+            }
+            ThinkingFillerBucket::Analytical => (
+                mid,
+                &self.thinking_clips[mid..],
+                &self.analytical_thinking_cursor,
+            ),
+            ThinkingFillerBucket::Skip => unreachable!(),
+        };
+        if slice.is_empty() {
+            return None;
+        }
+        let rel_idx = cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+        let phrase_index = offset + rel_idx;
+        let chunks_i16: Vec<Vec<i16>> = slice[rel_idx]
             .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
             .filter(|c| !c.is_empty())
             .map(|c| c.to_vec())
-            .collect()
+            .collect();
+        if chunks_i16.is_empty() {
+            return None;
+        }
+        let phrase_text = THINKING_FILLER_PHRASES
+            .get(phrase_index)
+            .copied()
+            .unwrap_or("");
+        Some(SelectedFillerClip {
+            chunks_i16,
+            phrase_index,
+            phrase_text,
+        })
     }
 
     /// Selects a thinking filler clip according to the lightweight conversation-context bucket:
@@ -1905,30 +1984,9 @@ impl FillerAudioCache {
         &self,
         bucket: ThinkingFillerBucket,
     ) -> Vec<Vec<i16>> {
-        if bucket == ThinkingFillerBucket::Skip {
-            return Vec::new();
-        }
-        if self.thinking_clips.len() < 4 {
-            return self.next_clip_i16_chunks_for(FillerKind::Thinking);
-        }
-        let mid = self.thinking_clips.len() / 2;
-        let (slice, cursor) = match bucket {
-            ThinkingFillerBucket::Soft => (&self.thinking_clips[..mid], &self.soft_thinking_cursor),
-            ThinkingFillerBucket::Analytical => (
-                &self.thinking_clips[mid..],
-                &self.analytical_thinking_cursor,
-            ),
-            ThinkingFillerBucket::Skip => unreachable!(),
-        };
-        if slice.is_empty() {
-            return Vec::new();
-        }
-        let idx = cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
-        slice[idx]
-            .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
-            .filter(|c| !c.is_empty())
-            .map(|c| c.to_vec())
-            .collect()
+        self.next_thinking_clip_with_meta_for_bucket(bucket)
+            .map(|s| s.chunks_i16)
+            .unwrap_or_default()
     }
 
     /// Selects the next pre-cached filler clip for `kind` as normalized `[-1.0, 1.0]` `f32`

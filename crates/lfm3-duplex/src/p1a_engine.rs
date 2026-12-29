@@ -52,8 +52,9 @@ use crate::{
     p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{
-        AsrTranscriptionOutput, BackchannelClipRef, CompactedHistoryPayload, KvCompactionStats,
-        KvRebuildMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer, SpeakStepResult,
+        AsrTranscriptionOutput, BackchannelClipRef, CompactedHistoryPayload, CompletedClauseStats,
+        KvCompactionStats, KvRebuildMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer,
+        SpeakStepResult,
     },
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
@@ -754,7 +755,11 @@ pub(crate) struct ActiveClauseTts {
     codec_stream: CodecStream,
     audio_history: VecDeque<Vec<u32>>,
     frames_emitted: usize,
+    clause_index: usize,
+    raw_text: String,
     clause_text: String,
+    total_pcm_samples: usize,
+    tts_gen_ms: f64,
     started_pcm: bool,
 }
 
@@ -779,6 +784,7 @@ type ClauseStepOutput = (
     bool,
     Option<P1aTurnTtfa>,
     Option<String>,
+    Vec<CompletedClauseStats>,
 );
 
 enum ClauseGenOutcome {
@@ -2410,6 +2416,7 @@ impl P1aDuplexEngine {
     /// so only the clause suffix (`user\n{clause}` + `assistant\n<think></think><|audio_start|>`) is
     /// prefilled, safely falling back to a full cold prefill if the snapshot cannot be restored.
     fn open_clause_tts(&self, clause_text: &str) -> Result<ActiveClauseTts> {
+        let open_t0 = Instant::now();
         let mut tts_cache = self.model.new_text_cache();
         let restored = self
             .tts_system_snapshot
@@ -2432,13 +2439,18 @@ impl P1aDuplexEngine {
         let h_last = self
             .prefill_token_ids_chunked(&prefill_ids, &mut tts_cache)?
             .ok_or_else(|| DuplexError::Protocol("empty audio TTS prompt ids".into()))?;
+        let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
         Ok(ActiveClauseTts {
             cache: tts_cache,
             h_last,
             codec_stream: self.model.codec.new_stream(),
             audio_history: VecDeque::new(),
             frames_emitted: 0,
+            clause_index: 0,
+            raw_text: clause_text.to_string(),
             clause_text: clause_text.to_string(),
+            total_pcm_samples: 0,
+            tts_gen_ms: open_ms,
             started_pcm: false,
         })
     }
@@ -2466,6 +2478,7 @@ impl P1aDuplexEngine {
         };
 
         let mut emitted_texts: Vec<String> = Vec::new();
+        let mut completed_clauses: Vec<CompletedClauseStats> = Vec::new();
         let mut frames_this_chunk = 0usize;
         let mut ttfa_clause0_text_ms: Option<f64> = None;
         let mut ttfa_first_audio_ms: Option<f64> = None;
@@ -2480,7 +2493,15 @@ impl P1aDuplexEngine {
                 }
                 let clause = match self.generate_next_clause_text(main_cache, h_asst_last, cst)? {
                     ClauseGenOutcome::ToolCallXml(raw_xml) => {
-                        return Ok((String::new(), Vec::new(), 0, true, None, Some(raw_xml)));
+                        return Ok((
+                            String::new(),
+                            Vec::new(),
+                            0,
+                            true,
+                            None,
+                            Some(raw_xml),
+                            Vec::new(),
+                        ));
                     }
                     ClauseGenOutcome::Clause(c) => c,
                 };
@@ -2513,15 +2534,19 @@ impl P1aDuplexEngine {
                 } else {
                     Cow::Borrowed(clause.as_str())
                 };
-                let tts = self.open_clause_tts(&tts_text)?;
+                let mut tts = self.open_clause_tts(&tts_text)?;
+                tts.clause_index = cst.clauses_started;
+                tts.raw_text = clause;
                 cst.active_tts = Some(tts);
                 cst.queue.active_clause_open = true;
             }
 
             if let Some(tts) = cst.active_tts.as_mut() {
+                let synth_t0 = Instant::now();
                 let mut step_frames: Vec<Vec<u32>> = Vec::with_capacity(AUDIO_OUT_FRAMES_PER_CHUNK);
                 let mut clause_finished = false;
                 let mut turn_cap_hit = false;
+                let mut hit_clause_max = false;
 
                 for _ in 0..AUDIO_OUT_FRAMES_PER_CHUNK {
                     if frames_this_chunk >= max_frames_left {
@@ -2530,6 +2555,7 @@ impl P1aDuplexEngine {
                         break;
                     }
                     if tts.frames_emitted >= self.clause_audio_cfg.max_frames_per_clause {
+                        hit_clause_max = true;
                         clause_finished = true;
                         break;
                     }
@@ -2587,6 +2613,7 @@ impl P1aDuplexEngine {
                         &mut tts.codec_stream,
                         true,
                     )?);
+                    tts.tts_gen_ms += synth_t0.elapsed().as_secs_f64() * 1000.0;
                     if !pcm_piece.is_empty() {
                         if !tts.started_pcm {
                             pcm_piece = trim_leading_silence(
@@ -2619,14 +2646,22 @@ impl P1aDuplexEngine {
                             AUDIO_OUT_SAMPLE_RATE,
                             self.clause_audio_cfg.fade_ms,
                         );
+                        tts.total_pcm_samples += pcm_piece.len();
                         cst.queue.push_pcm(&pcm_piece);
                     }
                     cst.rms_smoother.finish_clause();
                     let finished_text = tts.clause_text.clone();
+                    let finished_raw = tts.raw_text.clone();
+                    let finished_clause_idx = tts.clause_index;
+                    let finished_frames = tts.frames_emitted;
+                    let finished_total_ms =
+                        ((tts.total_pcm_samples as u64) * 1000) / u64::from(AUDIO_OUT_SAMPLE_RATE);
+                    let finished_gen_ms = (tts.tts_gen_ms * 10.0).round() / 10.0;
                     cst.active_tts = None;
                     cst.queue.active_clause_open = false;
-                    if turn_cap_hit {
+                    let pause_after_ms = if turn_cap_hit {
                         cst.queue.text_turn_done = true;
+                        0
                     } else if !cst.queue.text_turn_done {
                         let pause = inter_clause_pause_samples(
                             &finished_text,
@@ -2634,29 +2669,46 @@ impl P1aDuplexEngine {
                             self.clause_audio_cfg,
                         );
                         cst.queue.push_comfort_pause(pause, AUDIO_OUT_SAMPLE_RATE);
-                    }
-                } else if !pcm_piece.is_empty() {
-                    if !tts.started_pcm {
-                        pcm_piece = trim_leading_silence(
-                            &pcm_piece,
-                            AUDIO_OUT_SAMPLE_RATE,
-                            self.clause_audio_cfg.silence_thresh_db,
-                            self.clause_audio_cfg.edge_pad_ms,
-                        );
-                        let _ = cst
-                            .rms_smoother
-                            .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
-                        apply_cosine_fade_in(
-                            &mut pcm_piece,
-                            AUDIO_OUT_SAMPLE_RATE,
-                            self.clause_audio_cfg.fade_ms,
-                        );
-                        tts.started_pcm = true;
+                        (pause * 1000) / (AUDIO_OUT_SAMPLE_RATE as usize)
                     } else {
-                        cst.rms_smoother
-                            .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
+                        0
+                    };
+                    completed_clauses.push(CompletedClauseStats {
+                        clause_index: finished_clause_idx,
+                        text: finished_raw,
+                        normalized_text: finished_text,
+                        clause_frames: finished_frames,
+                        clause_total_audio_ms: finished_total_ms,
+                        hit_max_frames: hit_clause_max || turn_cap_hit,
+                        tts_gen_ms: finished_gen_ms,
+                        pause_after_ms,
+                    });
+                } else {
+                    tts.tts_gen_ms += synth_t0.elapsed().as_secs_f64() * 1000.0;
+                    if !pcm_piece.is_empty() {
+                        if !tts.started_pcm {
+                            pcm_piece = trim_leading_silence(
+                                &pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                self.clause_audio_cfg.silence_thresh_db,
+                                self.clause_audio_cfg.edge_pad_ms,
+                            );
+                            let _ = cst
+                                .rms_smoother
+                                .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
+                            apply_cosine_fade_in(
+                                &mut pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                self.clause_audio_cfg.fade_ms,
+                            );
+                            tts.started_pcm = true;
+                        } else {
+                            cst.rms_smoother
+                                .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
+                        }
+                        tts.total_pcm_samples += pcm_piece.len();
+                        cst.queue.push_pcm(&pcm_piece);
                     }
-                    cst.queue.push_pcm(&pcm_piece);
                 }
             }
         }
@@ -2676,6 +2728,7 @@ impl P1aDuplexEngine {
             turn_done,
             ttfa,
             None,
+            completed_clauses,
         ))
     }
 
@@ -2708,6 +2761,7 @@ impl P1aDuplexEngine {
         };
 
         let mut emitted_texts: Vec<String> = Vec::new();
+        let mut completed_clauses: Vec<CompletedClauseStats> = Vec::new();
         let mut frames_this_chunk = 0usize;
         let mut ttfa_clause0_text_ms: Option<f64> = None;
         let mut ttfa_first_audio_ms: Option<f64> = None;
@@ -2736,17 +2790,22 @@ impl P1aDuplexEngine {
                 cst.clauses_started += 1;
                 emitted_texts.push(clause.clone());
                 let tts_text = normalize_for_spoken_tts(&clause);
-                let tts = self.open_clause_tts(&tts_text)?;
+                let mut tts = self.open_clause_tts(&tts_text)?;
+                tts.clause_index = cst.clauses_started;
+                tts.raw_text = clause;
                 cst.active_tts = Some(tts);
                 cst.queue.active_clause_open = true;
             }
 
             if let Some(tts) = cst.active_tts.as_mut() {
+                let synth_t0 = Instant::now();
                 let mut step_frames: Vec<Vec<u32>> = Vec::with_capacity(AUDIO_OUT_FRAMES_PER_CHUNK);
                 let mut clause_finished = false;
+                let mut hit_clause_max = false;
 
                 for _ in 0..AUDIO_OUT_FRAMES_PER_CHUNK {
                     if tts.frames_emitted >= clause_cfg.max_frames_per_clause {
+                        hit_clause_max = true;
                         clause_finished = true;
                         break;
                     }
@@ -2804,6 +2863,7 @@ impl P1aDuplexEngine {
                         &mut tts.codec_stream,
                         true,
                     )?);
+                    tts.tts_gen_ms += synth_t0.elapsed().as_secs_f64() * 1000.0;
                     if !pcm_piece.is_empty() {
                         if !tts.started_pcm {
                             pcm_piece = trim_leading_silence(
@@ -2836,42 +2896,67 @@ impl P1aDuplexEngine {
                             AUDIO_OUT_SAMPLE_RATE,
                             clause_cfg.fade_ms,
                         );
+                        tts.total_pcm_samples += pcm_piece.len();
                         cst.queue.push_pcm(&pcm_piece);
                     }
                     cst.rms_smoother.finish_clause();
                     let finished_text = tts.clause_text.clone();
+                    let finished_raw = tts.raw_text.clone();
+                    let finished_clause_idx = tts.clause_index;
+                    let finished_frames = tts.frames_emitted;
+                    let finished_total_ms =
+                        ((tts.total_pcm_samples as u64) * 1000) / u64::from(AUDIO_OUT_SAMPLE_RATE);
+                    let finished_gen_ms = (tts.tts_gen_ms * 10.0).round() / 10.0;
                     cst.active_tts = None;
                     cst.queue.active_clause_open = false;
-                    if !cst.queue.text_turn_done || cst.queue.has_pending_clauses() {
-                        let pause = inter_clause_pause_samples(
-                            &finished_text,
-                            AUDIO_OUT_SAMPLE_RATE,
-                            clause_cfg,
-                        );
-                        cst.queue.push_comfort_pause(pause, AUDIO_OUT_SAMPLE_RATE);
+                    let pause_after_ms =
+                        if !cst.queue.text_turn_done || cst.queue.has_pending_clauses() {
+                            let pause = inter_clause_pause_samples(
+                                &finished_text,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                clause_cfg,
+                            );
+                            cst.queue.push_comfort_pause(pause, AUDIO_OUT_SAMPLE_RATE);
+                            (pause * 1000) / (AUDIO_OUT_SAMPLE_RATE as usize)
+                        } else {
+                            0
+                        };
+                    completed_clauses.push(CompletedClauseStats {
+                        clause_index: finished_clause_idx,
+                        text: finished_raw,
+                        normalized_text: finished_text,
+                        clause_frames: finished_frames,
+                        clause_total_audio_ms: finished_total_ms,
+                        hit_max_frames: hit_clause_max,
+                        tts_gen_ms: finished_gen_ms,
+                        pause_after_ms,
+                    });
+                } else {
+                    tts.tts_gen_ms += synth_t0.elapsed().as_secs_f64() * 1000.0;
+                    if !pcm_piece.is_empty() {
+                        if !tts.started_pcm {
+                            pcm_piece = trim_leading_silence(
+                                &pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                clause_cfg.silence_thresh_db,
+                                clause_cfg.edge_pad_ms,
+                            );
+                            let _ = cst
+                                .rms_smoother
+                                .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
+                            apply_cosine_fade_in(
+                                &mut pcm_piece,
+                                AUDIO_OUT_SAMPLE_RATE,
+                                clause_cfg.fade_ms,
+                            );
+                            tts.started_pcm = true;
+                        } else {
+                            cst.rms_smoother
+                                .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
+                        }
+                        tts.total_pcm_samples += pcm_piece.len();
+                        cst.queue.push_pcm(&pcm_piece);
                     }
-                } else if !pcm_piece.is_empty() {
-                    if !tts.started_pcm {
-                        pcm_piece = trim_leading_silence(
-                            &pcm_piece,
-                            AUDIO_OUT_SAMPLE_RATE,
-                            clause_cfg.silence_thresh_db,
-                            clause_cfg.edge_pad_ms,
-                        );
-                        let _ = cst
-                            .rms_smoother
-                            .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
-                        apply_cosine_fade_in(
-                            &mut pcm_piece,
-                            AUDIO_OUT_SAMPLE_RATE,
-                            clause_cfg.fade_ms,
-                        );
-                        tts.started_pcm = true;
-                    } else {
-                        cst.rms_smoother
-                            .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
-                    }
-                    cst.queue.push_pcm(&pcm_piece);
                 }
             }
         }
@@ -2896,6 +2981,7 @@ impl P1aDuplexEngine {
             turn_done,
             ttfa,
             None,
+            completed_clauses,
         ))
     }
 
@@ -3597,7 +3683,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             SpeakMode::ClauseAudio => {
                 let max_frames_left = max_asst_audio_frames_per_turn
                     .saturating_sub(self.clause_state.turn_audio_frames);
-                let (txt, pcm_out, fr_cnt, td, ttfa_opt, tool_call_xml) = eng
+                let (txt, pcm_out, fr_cnt, td, ttfa_opt, tool_call_xml, completed_clauses) = eng
                     .advance_clause_audio_chunk(
                         &mut self.cache,
                         h_ref,
@@ -3621,6 +3707,8 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
                     close_with_reopen: self.clause_state.hit_im_end,
                     ttfa: ttfa_opt,
                     tool_call_xml,
+                    completed_clauses,
+                    is_clause_audio_chunk: true,
                 })
             }
             SpeakMode::Interleaved => {
@@ -3674,6 +3762,8 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
                     close_with_reopen: td,
                     ttfa: ttfa_opt,
                     tool_call_xml: None,
+                    completed_clauses: Vec::new(),
+                    is_clause_audio_chunk: false,
                 })
             }
         }
@@ -4031,13 +4121,14 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             ));
         }
         let eng = self.engine.borrow();
-        let (txt, pcm_out, fr_cnt, td, ttfa_opt, _) = eng.advance_external_clause_audio_chunk(
-            &mut self.clause_state,
-            clause_cfg,
-            &mut self.rng,
-            audio_temperature,
-            measure_ttfa_t0,
-        )?;
+        let (txt, pcm_out, fr_cnt, td, ttfa_opt, _, completed_clauses) = eng
+            .advance_external_clause_audio_chunk(
+                &mut self.clause_state,
+                clause_cfg,
+                &mut self.rng,
+                audio_temperature,
+                measure_ttfa_t0,
+            )?;
         if td {
             self.external_speaking = false;
         }
@@ -4052,6 +4143,8 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             close_with_reopen: false,
             ttfa: ttfa_opt,
             tool_call_xml: None,
+            completed_clauses,
+            is_clause_audio_chunk: true,
         })
     }
 

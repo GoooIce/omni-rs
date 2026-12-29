@@ -153,6 +153,16 @@ struct ServeP1aArgs {
     /// for offline distillation of a local `<0.1 ms` `DifficultyGate` (disabled by default).
     #[arg(long)]
     dump_route_features: Option<PathBuf>,
+    /// Optional L1 daily telemetry flywheel directory (`events.jsonl`, `route_features.jsonl`,
+    /// and asynchronous ring-buffered `audio/*.wav` capture; disabled by default).
+    #[arg(long)]
+    flywheel_dir: Option<PathBuf>,
+    /// Disable asynchronous WAV audio capture when `--flywheel-dir` is enabled.
+    #[arg(long)]
+    no_flywheel_audio: bool,
+    /// FIFO ring-buffer storage quota (MB) for asynchronous flywheel audio capture (default: 512).
+    #[arg(long, default_value_t = 512)]
+    flywheel_audio_max_mb: u64,
 }
 
 fn resolve_front_model_policy(
@@ -452,6 +462,9 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         },
         log_file: args.log_file,
         dump_route_features: args.dump_route_features,
+        flywheel_dir: args.flywheel_dir,
+        no_flywheel_audio: args.no_flywheel_audio,
+        flywheel_audio_max_mb: args.flywheel_audio_max_mb,
     })?;
     Ok(())
 }
@@ -515,6 +528,9 @@ mod tests {
         assert!(!serve_args.no_live_mic_conditioner);
         assert!(!serve_args.no_tools);
         assert!(serve_args.mcp_config.is_none());
+        assert!(serve_args.flywheel_dir.is_none());
+        assert!(!serve_args.no_flywheel_audio);
+        assert_eq!(serve_args.flywheel_audio_max_mb, 512);
         assert_eq!(serve_args.backend_base_url, DEFAULT_BACKEND_BASE_URL);
         assert_eq!(serve_args.backend_model, DEFAULT_BACKEND_MODEL);
         assert_eq!(
