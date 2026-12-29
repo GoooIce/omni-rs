@@ -7,6 +7,7 @@ __all__ = [
     "pareto_decision",
     "dsp_prosody_audit",
     "thx02_audio_gate",
+    "daily_flywheel",
     "rust_eval_runner",
     "rsi_ledger",
     "magpie_client",
