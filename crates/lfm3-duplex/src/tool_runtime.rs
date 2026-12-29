@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    clause_audio::{
+        apply_cosine_fade_in, apply_cosine_fade_out, trim_leading_silence, trim_trailing_silence,
+    },
     error::{DuplexError, Result},
     p1a_protocol::{ToolExecMode, ToolSideEffect},
     protocol::AUDIO_OUT_SAMPLES_PER_CHUNK,
@@ -55,11 +58,15 @@ pub const TOOL_FILLER_PHRASES: [&str; 2] = ["好的，我帮你查一下。", "�
 /// Short natural Chinese thinking fillers pre-warmed in pure `audio` mode for unified
 /// pre-routing / foreground `Model escalation` waits (`0 ms` live GPU usage, round-robin
 /// rotation with zero consecutive repeats).
+///
+/// Layout supports lightweight context bucketing without extra startup synthesis:
+/// - `[0..2]` (`Soft` bucket): relaxed everyday / low-energy utterances
+/// - `[2..4]` (`Analytical` bucket): analytical / technical reasoning utterances
 pub const THINKING_FILLER_PHRASES: [&str; 4] = [
-    "我想一下。",
-    "嗯，稍等一下。",
-    "让我想想。",
-    "稍等，我想一下。",
+    "嗯，让我想想。",
+    "稍等一下。",
+    "嗯，我理一下。",
+    "好，我想一下。",
 ];
 
 /// Category of pre-cached memory-resident filler clip selected from [`FillerAudioCache`].
@@ -70,6 +77,32 @@ pub enum FillerKind {
     Tool,
     /// Pre-routing / foreground `Model escalation` thinking phrases (`THINKING_FILLER_PHRASES`).
     Thinking,
+}
+
+/// Lightweight conversation-context bucket controlling whether and which thinking filler plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThinkingFillerBucket {
+    /// Urgent follow-up / post-barge-in: skip thinking filler and wait silently for clause 1.
+    Skip,
+    /// Analytical / technical reasoning: prefer crisp analytical thinking fillers.
+    Analytical,
+    /// Everyday casual or low-energy speech: prefer soft conversational thinking fillers.
+    #[default]
+    Soft,
+}
+
+/// Tightly trims filler leading/trailing silence (`10 ms` tail pad) and applies a smooth
+/// `35 ms` raised-cosine fade-out so the handoff into the first real reply clause has no
+/// abrupt silence cliff.
+pub fn trim_filler_tail_pcm(pcm: &[f32], sample_rate: u32) -> Vec<f32> {
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    let lead = trim_leading_silence(pcm, sample_rate, -42.0, 15.0);
+    let mut trimmed = trim_trailing_silence(&lead, sample_rate, -38.0, 10.0);
+    apply_cosine_fade_in(&mut trimmed, sample_rate, 15.0);
+    apply_cosine_fade_out(&mut trimmed, sample_rate, 35.0);
+    trimmed
 }
 
 /// Deterministic G1 cancelled `<tool_response>` written when the user hard-barges in.
@@ -952,6 +985,106 @@ pub fn trim_tool_response(raw: &str) -> String {
     out
 }
 
+/// Optional deterministic personal pronunciation replacement table (`key -> spoken`).
+///
+/// Empty by default (zero runtime overhead on the hot path); entries are matched longest-key-first
+/// and ASCII keys respect word boundaries so ordinary English words are never partially corrupted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PronunciationTable {
+    entries: Vec<(String, String)>,
+}
+
+impl PronunciationTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Builds a table from `(source, spoken)` pairs, ignoring empty keys and sorting longest-first.
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in pairs {
+            let key = k.into().trim().to_string();
+            let val = v.into().trim().to_string();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val);
+            }
+        }
+        let mut entries: Vec<(String, String)> = map.into_iter().collect();
+        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        Self { entries }
+    }
+
+    /// Parses simple `key=value` lines (ignoring blank lines and `#` comments).
+    pub fn from_key_value_lines(raw: &str) -> Self {
+        let pairs = raw.lines().filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let (k, v) = trimmed.split_once('=')?;
+            Some((k.trim().to_string(), v.trim().to_string()))
+        });
+        Self::from_pairs(pairs)
+    }
+
+    /// Parses a JSON string object (`{"key": "spoken"}`) into a [`PronunciationTable`].
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let map: BTreeMap<String, String> = serde_json::from_str(raw)?;
+        Ok(Self::from_pairs(map))
+    }
+
+    /// Applies deterministic longest-first replacements, honoring ASCII token boundaries for ASCII keys.
+    pub fn apply(&self, text: &str) -> String {
+        if self.entries.is_empty() || text.is_empty() {
+            return text.to_string();
+        }
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len() + 16);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let rest = &text[i..];
+            let mut matched = None;
+            for (k, v) in &self.entries {
+                if rest.starts_with(k.as_str()) {
+                    let key_is_ascii = k.is_ascii();
+                    if key_is_ascii {
+                        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                        let end = i + k.len();
+                        let next_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                        if !prev_ok || !next_ok {
+                            continue;
+                        }
+                    }
+                    matched = Some((k.len(), v.as_str()));
+                    break;
+                }
+            }
+            if let Some((consumed, replacement)) = matched {
+                out.push_str(replacement);
+                i += consumed;
+            } else {
+                let ch = rest.chars().next().expect("valid utf8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+}
+
 /// Deterministic spoken symbol normalizer applied ONLY to M3 `clause-audio` TTS input
 /// (never mutates UI `text_delta` or `LiveTextHistory`):
 /// - Temperature ranges: `12-20°C` / `12~20℃` -> `12到20摄氏度`, `-5~10°C` -> `零下5到10摄氏度`
@@ -959,17 +1092,39 @@ pub fn trim_tool_response(raw: &str) -> String {
 /// - Percentages: `85%` -> `百分之85`, `-12.5%` -> `负百分之12.5`
 /// - ISO dates: `2026-12-28` -> `2026年12月28日`
 /// - 24-hour times: `14:30` -> `14点30分`, `14:30:05` -> `14点30分05秒`
+/// - Currency, version numbers (`v1.2.3`), numeric units (`ms`/`kHz`/`dB`/`GB`/`km/h`/etc.),
+///   common tech/mixed-language terms (`C++`/`C#`/`CI/CD`/`UI/UX`/`Q&A`/`vs.`/`>=`/`->`),
+///   and CJK slash pairs (`开启/关闭` -> `开启或关闭`).
 pub fn normalize_for_spoken_tts(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
+    normalize_for_spoken_tts_with_table(text, None)
+}
+
+/// Same as [`normalize_for_spoken_tts`], optionally applying a custom [`PronunciationTable`]
+/// before built-in deterministic normalization (`None` or empty table incurs zero overhead).
+pub fn normalize_for_spoken_tts_with_table(
+    text: &str,
+    table: Option<&PronunciationTable>,
+) -> String {
+    let owned_pre;
+    let src = match table {
+        Some(t) if !t.is_empty() => {
+            owned_pre = t.apply(text);
+            owned_pre.as_str()
+        }
+        _ => text,
+    };
+
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 24);
     let mut i = 0usize;
 
     while i < bytes.len() {
         let prev_byte = if i > 0 { Some(bytes[i - 1]) } else { None };
         let prev_is_ident = prev_byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.');
+        let rest = &src[i..];
 
         // 1. ISO date: YYYY-MM-DD (only when not preceded by ASCII alphanumeric/dot).
-        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_iso_date(&text[i..]) {
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_iso_date(rest) {
             out.push_str(&formatted);
             i += consumed;
             continue;
@@ -978,7 +1133,7 @@ pub fn normalize_for_spoken_tts(text: &str) -> String {
         // 2. 24-hour time: HH:MM or HH:MM:SS (guard against host:port and paths).
         if !prev_is_ident
             && prev_byte != Some(b':')
-            && let Some((consumed, formatted)) = try_parse_24h_time(&text[i..])
+            && let Some((consumed, formatted)) = try_parse_24h_time(rest)
         {
             out.push_str(&formatted);
             i += consumed;
@@ -986,21 +1141,49 @@ pub fn normalize_for_spoken_tts(text: &str) -> String {
         }
 
         // 3. Temperature range or single temperature (handles optional leading '-').
-        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_temperature(&text[i..]) {
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_temperature(rest) {
             out.push_str(&formatted);
             i += consumed;
             continue;
         }
 
         // 4. Percentage: optional '-' + number + '%'/'％'.
-        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_percentage(&text[i..]) {
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_percentage(rest) {
             out.push_str(&formatted);
             i += consumed;
             continue;
         }
 
+        // 5. Currency symbols before numbers (`¥100` / `￥100` / `$50` / `€30`).
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_currency(rest) {
+            out.push_str(&formatted);
+            i += consumed;
+            continue;
+        }
+
+        // 6. Semantic version prefix (`v1.2.3` -> `版本1点2点3`).
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_version_tag(rest) {
+            out.push_str(&formatted);
+            i += consumed;
+            continue;
+        }
+
+        // 7. Number + common technical/physical unit (`160ms` -> `160毫秒`, `24kHz` -> `24千赫兹`, etc.).
+        if !prev_is_ident && let Some((consumed, formatted)) = try_parse_number_with_unit(rest) {
+            out.push_str(&formatted);
+            i += consumed;
+            continue;
+        }
+
+        // 8. Unambiguous mixed-language / technical abbreviations and comparison/math symbols.
+        if let Some((consumed, formatted)) = try_parse_spoken_term_or_symbol(src, i) {
+            out.push_str(formatted);
+            i += consumed;
+            continue;
+        }
+
         // Default: copy next UTF-8 char unchanged.
-        let ch = text[i..].chars().next().expect("valid utf8 boundary");
+        let ch = rest.chars().next().expect("valid utf8 boundary");
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1221,6 +1404,203 @@ fn try_parse_24h_time(s: &str) -> Option<(usize, String)> {
     Some((idx, formatted))
 }
 
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+    )
+}
+
+fn try_parse_currency(s: &str) -> Option<(usize, String)> {
+    let (sym_len, unit) = if let Some(rest) = s.strip_prefix('￥').or_else(|| s.strip_prefix('¥'))
+    {
+        (s.len() - rest.len(), "元")
+    } else if let Some(rest) = s.strip_prefix('$') {
+        (s.len() - rest.len(), "美元")
+    } else {
+        let rest = s.strip_prefix('€')?;
+        (s.len() - rest.len(), "欧元")
+    };
+    let (n, num) = scan_unsigned_number(&s[sym_len..])?;
+    let end = sym_len + n;
+    if end < s.len() && s.as_bytes()[end].is_ascii_alphabetic() {
+        return None;
+    }
+    Some((end, format!("{num}{unit}")))
+}
+
+fn try_parse_version_tag(s: &str) -> Option<(usize, String)> {
+    let b = s.as_bytes();
+    if b.len() < 4 || !matches!(b[0], b'v' | b'V') || !b[1].is_ascii_digit() {
+        return None;
+    }
+    let mut idx = 1usize;
+    let mut dot_count = 0usize;
+    while idx < b.len() {
+        if b[idx].is_ascii_digit() {
+            idx += 1;
+        } else if b[idx] == b'.' && idx + 1 < b.len() && b[idx + 1].is_ascii_digit() {
+            dot_count += 1;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if dot_count == 0 {
+        return None;
+    }
+    if idx < b.len() && (b[idx].is_ascii_alphanumeric() || b[idx] == b'.') {
+        return None;
+    }
+    let ver = s[1..idx].replace('.', "点");
+    Some((idx, format!("版本{ver}")))
+}
+
+fn try_parse_number_with_unit(s: &str) -> Option<(usize, String)> {
+    let (n, neg, num) = scan_signed_number(s)?;
+    let after_num = &s[n..];
+    let space_len = if after_num.starts_with(' ') { 1 } else { 0 };
+    let unit_str = &after_num[space_len..];
+
+    const UNITS: [(&str, &str); 18] = [
+        ("km/h", "公里每小时"),
+        ("Mbps", "兆比特每秒"),
+        ("dBFS", "分贝"),
+        ("dbfs", "分贝"),
+        ("kHz", "千赫兹"),
+        ("khz", "千赫兹"),
+        ("MHz", "兆赫兹"),
+        ("mhz", "兆赫兹"),
+        ("GHz", "吉赫兹"),
+        ("ghz", "吉赫兹"),
+        ("fps", "帧每秒"),
+        ("FPS", "帧每秒"),
+        ("ms", "毫秒"),
+        ("Hz", "赫兹"),
+        ("hz", "赫兹"),
+        ("dB", "分贝"),
+        ("km", "公里"),
+        ("cm", "厘米"),
+    ];
+    const EXTRA_UNITS: [(&str, &str); 6] = [
+        ("mm", "毫米"),
+        ("kg", "公斤"),
+        ("GB", "吉字节"),
+        ("MB", "兆字节"),
+        ("KB", "千字节"),
+        ("TB", "太字节"),
+    ];
+
+    for (raw_unit, spoken_unit) in UNITS.iter().chain(EXTRA_UNITS.iter()) {
+        if let Some(tail) = unit_str.strip_prefix(raw_unit) {
+            // Require strict boundary after ASCII unit so e.g. `10msx` or `5mm/bar` is untouched.
+            if tail
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                continue;
+            }
+            let consumed = n + space_len + raw_unit.len();
+            let spoken = if neg {
+                format!("负{num}{spoken_unit}")
+            } else {
+                format!("{num}{spoken_unit}")
+            };
+            return Some((consumed, spoken));
+        }
+    }
+    None
+}
+
+fn try_parse_spoken_term_or_symbol(full: &str, idx: usize) -> Option<(usize, &'static str)> {
+    let rest = &full[idx..];
+    let prev_char = full[..idx].chars().next_back();
+    let prev_is_ascii_ident = prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+
+    // 1. Multi-char math / comparison / arrow symbols.
+    const MULTI_SYMBOLS: [(&str, &str); 11] = [
+        (">=", "大于等于"),
+        ("<=", "小于等于"),
+        ("!=", "不等于"),
+        ("->", "到"),
+        ("=>", "到"),
+        ("≥", "大于等于"),
+        ("≤", "小于等于"),
+        ("≠", "不等于"),
+        ("≈", "约等于"),
+        ("±", "正负"),
+        ("→", "到"),
+    ];
+    for &(sym, spoken) in &MULTI_SYMBOLS {
+        if rest.starts_with(sym) {
+            return Some((sym.len(), spoken));
+        }
+    }
+    if rest.starts_with('×') {
+        return Some(('×'.len_utf8(), "乘以"));
+    }
+    if rest.starts_with('÷') {
+        return Some(('÷'.len_utf8(), "除以"));
+    }
+
+    // 2. CJK-bounded slash (`开启/关闭` -> `开启或关闭`), preserving paths/URLs (`/health`).
+    if let Some(after_slash) = rest.strip_prefix('/') {
+        let next_char = after_slash.chars().next();
+        if prev_char.is_some_and(is_cjk_char) && next_char.is_some_and(is_cjk_char) {
+            return Some((1, "或"));
+        }
+        return None;
+    }
+
+    // 3. Space- or CJK-bounded ampersand (`研发&测试` / `A & B` -> `和`).
+    if let Some(after_amp) = rest.strip_prefix('&') {
+        let next_char = after_amp.chars().next();
+        let left_ok = prev_char.is_some_and(|c| c.is_whitespace() || is_cjk_char(c));
+        let right_ok = next_char.is_some_and(|c| c.is_whitespace() || is_cjk_char(c));
+        if left_ok && right_ok {
+            return Some((1, "和"));
+        }
+        return None;
+    }
+
+    // 4. Whole-token technical abbreviations & mixed-language idioms.
+    if prev_is_ascii_ident {
+        return None;
+    }
+    const TERMS: [(&str, &str); 16] = [
+        ("CI/CD", "持续集成和部署"),
+        ("UI/UX", "界面和体验"),
+        ("C++", "C加加"),
+        ("C#", "C夏普"),
+        ("Q&A", "问答"),
+        ("R&D", "研发"),
+        ("I/O", "输入输出"),
+        ("24/7", "全天候"),
+        ("i18n", "国际化"),
+        ("l10n", "本地化"),
+        ("e.g.", "比如"),
+        ("i.e.", "也就是"),
+        ("etc.", "等等"),
+        ("vs.", "对比"),
+        ("VS", "对比"),
+        ("vs", "对比"),
+    ];
+    for &(term, spoken) in &TERMS {
+        if let Some(tail) = rest.strip_prefix(term) {
+            let next_bad = tail
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !next_bad {
+                return Some((term.len(), spoken));
+            }
+        }
+    }
+    None
+}
+
 /// Pending single-use confirmation slot tracked by [`SideEffectGate`] for a `Mutating` tool.
 #[derive(Clone, Debug)]
 pub struct PendingToolConfirmation {
@@ -1434,6 +1814,8 @@ pub struct FillerAudioCache {
     tool_cursor: Arc<AtomicUsize>,
     thinking_clips: Vec<Vec<i16>>,
     thinking_cursor: Arc<AtomicUsize>,
+    soft_thinking_cursor: Arc<AtomicUsize>,
+    analytical_thinking_cursor: Arc<AtomicUsize>,
 }
 
 impl FillerAudioCache {
@@ -1462,6 +1844,8 @@ impl FillerAudioCache {
             tool_cursor: Arc::new(AtomicUsize::new(0)),
             thinking_clips: non_empty_thinking,
             thinking_cursor: Arc::new(AtomicUsize::new(0)),
+            soft_thinking_cursor: Arc::new(AtomicUsize::new(0)),
+            analytical_thinking_cursor: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1505,6 +1889,42 @@ impl FillerAudioCache {
         }
         let idx = cursor.fetch_add(1, Ordering::Relaxed) % clips.len();
         clips[idx]
+            .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_vec())
+            .collect()
+    }
+
+    /// Selects a thinking filler clip according to the lightweight conversation-context bucket:
+    /// - [`ThinkingFillerBucket::Skip`]: returns empty `Vec` (urgent follow-up / post-barge-in);
+    /// - [`ThinkingFillerBucket::Soft`]: rotates over `[0..mid]` (casual / low-energy fillers);
+    /// - [`ThinkingFillerBucket::Analytical`]: rotates over `[mid..]` (reasoning fillers).
+    ///
+    /// Guarantees zero consecutive repeats whenever the bucket contains `>= 2` clips.
+    pub fn next_thinking_clip_i16_chunks_for_bucket(
+        &self,
+        bucket: ThinkingFillerBucket,
+    ) -> Vec<Vec<i16>> {
+        if bucket == ThinkingFillerBucket::Skip {
+            return Vec::new();
+        }
+        if self.thinking_clips.len() < 4 {
+            return self.next_clip_i16_chunks_for(FillerKind::Thinking);
+        }
+        let mid = self.thinking_clips.len() / 2;
+        let (slice, cursor) = match bucket {
+            ThinkingFillerBucket::Soft => (&self.thinking_clips[..mid], &self.soft_thinking_cursor),
+            ThinkingFillerBucket::Analytical => (
+                &self.thinking_clips[mid..],
+                &self.analytical_thinking_cursor,
+            ),
+            ThinkingFillerBucket::Skip => unreachable!(),
+        };
+        if slice.is_empty() {
+            return Vec::new();
+        }
+        let idx = cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+        slice[idx]
             .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
             .filter(|c| !c.is_empty())
             .map(|c| c.to_vec())
@@ -1977,5 +2397,94 @@ mod tests {
         // Fallback when only thinking pool is populated.
         let thinking_only = FillerAudioCache::from_thinking_i16_clips(vec![vec![5_000i16; 160]]);
         assert_eq!(thinking_only.next_clip_i16_chunks()[0][0], 5_000);
+
+        // Context-bucketed selection: Skip returns empty; Soft & Analytical rotate independently
+        // without consecutive repeats.
+        assert!(
+            cache
+                .next_thinking_clip_i16_chunks_for_bucket(ThinkingFillerBucket::Skip)
+                .is_empty(),
+            "Skip bucket (UrgentFollowUp) must emit zero thinking filler chunks"
+        );
+        let soft_seq: Vec<i16> = (0..4)
+            .map(|_| {
+                cache.next_thinking_clip_i16_chunks_for_bucket(ThinkingFillerBucket::Soft)[0][0]
+            })
+            .collect();
+        let ana_seq: Vec<i16> = (0..4)
+            .map(|_| {
+                cache.next_thinking_clip_i16_chunks_for_bucket(ThinkingFillerBucket::Analytical)[0]
+                    [0]
+            })
+            .collect();
+        assert_eq!(soft_seq, vec![1_000, 2_000, 1_000, 2_000]);
+        assert_eq!(ana_seq, vec![3_000, 4_000, 3_000, 4_000]);
+    }
+
+    #[test]
+    fn spoken_tts_normalization_expands_units_tech_terms_symbols_and_custom_pronunciation_table() {
+        assert_eq!(
+            normalize_for_spoken_tts("延迟160ms，采样率24kHz，增益-7.5dB，内存16GB"),
+            "延迟160毫秒，采样率24千赫兹，增益负7.5分贝，内存16吉字节"
+        );
+        assert_eq!(
+            normalize_for_spoken_tts("车速120km/h，画面60fps，价格￥199或$29.5"),
+            "车速120公里每小时，画面60帧每秒，价格199元或29.5美元"
+        );
+        assert_eq!(
+            normalize_for_spoken_tts("升级到v1.2.3后支持C++和C#以及CI/CD与UI/UX"),
+            "升级到版本1点2点3后支持C加加和C夏普以及持续集成和部署与界面和体验"
+        );
+        assert_eq!(
+            normalize_for_spoken_tts("Rust vs Go：阈值>=0.85，误差±0.02，支持开启/关闭和研发&测试"),
+            "Rust 对比 Go：阈值大于等于0.85，误差正负0.02，支持开启或关闭和研发和测试"
+        );
+        // Must preserve ordinary Chinese, English words, paths, and host:port untouched.
+        assert_eq!(
+            normalize_for_spoken_tts("访问 127.0.0.1:8765 的 /health 接口查看状态"),
+            "访问 127.0.0.1:8765 的 /health 接口查看状态"
+        );
+
+        // Optional personal PronunciationTable: empty is zero-overhead passthrough.
+        let empty = PronunciationTable::new();
+        assert!(empty.is_empty());
+        assert_eq!(
+            normalize_for_spoken_tts_with_table("这是 good 项目", Some(&empty)),
+            "这是 good 项目"
+        );
+
+        // Key=value and JSON loaders + longest-first + ASCII word boundary safety.
+        let kv = PronunciationTable::from_key_value_lines(
+            "# personal dictionary\nLFM3=液体模型三代\ngo=构语言\n",
+        );
+        assert_eq!(kv.len(), 2);
+        assert_eq!(
+            normalize_for_spoken_tts_with_table("LFM3 在 good 场景里用 go 跑 160ms", Some(&kv)),
+            "液体模型三代 在 good 场景里用 构语言 跑 160毫秒"
+        );
+
+        let from_json =
+            PronunciationTable::from_json_str(r#"{"omni-rs":"全模态引擎","omni":"全模态"}"#)
+                .unwrap();
+        assert_eq!(
+            normalize_for_spoken_tts_with_table("omni-rs 比 omni 更快", Some(&from_json)),
+            "全模态引擎 比 全模态 更快"
+        );
+    }
+
+    #[test]
+    fn trim_filler_tail_pcm_removes_trailing_silence_cliff_and_fades_edges() {
+        let sr = 24_000_u32;
+        let mut raw = vec![0.0_f32; 4_800]; // 200 ms leading silence
+        raw.extend(std::iter::repeat_n(0.25_f32, 7_200)); // 300 ms voice
+        raw.extend(std::iter::repeat_n(0.0_f32, 9_600)); // 400 ms dead-air tail
+        let trimmed = trim_filler_tail_pcm(&raw, sr);
+        assert!(
+            trimmed.len() < 9_600,
+            "trailing silence cliff must be tightly trimmed, got {} samples",
+            trimmed.len()
+        );
+        assert!(trimmed[0].abs() < 1e-4);
+        assert!(trimmed[trimmed.len() - 1].abs() < 1e-4);
     }
 }

@@ -63,6 +63,7 @@ use crate::{
         LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, ParsedToolCall,
         THINKING_FILLER_PHRASES, TOOL_FILLER_PHRASES, ToolSpec,
         build_effective_text_only_suppress_ids, normalize_for_spoken_tts, parse_lfm3_tool_call,
+        trim_filler_tail_pcm,
     },
 };
 
@@ -75,8 +76,61 @@ pub const P1A_QA_SYSTEM_PROMPT: &str =
 /// built-in intent guard prevent misfires on everyday chat.
 pub const P1A_QA_TOOLS_SYSTEM_PROMPT: &str =
     "你是一个乐于助人的中文语音助手，请用简洁自然的口语化中文直接回答用户的问题。";
-/// System prompt for startup side-chain backchannel synthesis on frozen V14c.
-pub const P1A_TTS_BC_SYSTEM_PROMPT: &str = "请用自然清晰的中文逐字朗读以下内容。";
+/// Natural ultra-short Chinese side-chain backchannel variants synthesized in pure `audio` mode.
+pub const BACKCHANNEL_PHRASES: [&str; 5] = ["嗯", "嗯嗯", "对", "明白", "哦这样"];
+/// Gain attenuation (`-7.5 dB`, ~`0.422x`) applied to 24 kHz side-chain `BACKCHANNEL` PCM so
+/// interjections naturally sit beneath the user's voice without fighting for the floor.
+pub const BACKCHANNEL_GAIN_DB: f32 = -7.5;
+/// Target upper duration bound (`ms`) for any single pre-synthesized `BACKCHANNEL` clip (`180–380 ms`).
+pub const BACKCHANNEL_MAX_DURATION_MS: usize = 380;
+
+/// Linear amplitude multiplier corresponding to [`BACKCHANNEL_GAIN_DB`] (`10^(-7.5/20)` ≈ `0.4217`).
+#[inline]
+pub fn backchannel_gain_linear() -> f32 {
+    10.0_f32.powf(BACKCHANNEL_GAIN_DB / 20.0)
+}
+
+/// Pure-Rust post-processing for 24 kHz side-chain `BACKCHANNEL` PCM:
+/// 1. Trims excess leading/trailing silence at `silence_thresh_db` (`-42 dBFS`) with compact edge pads;
+/// 2. Enforces the `BACKCHANNEL_MAX_DURATION_MS` (`380 ms`) upper duration cap (cleanly truncating
+///    runaway samples while preserving the natural speech onset);
+/// 3. Applies gentle raised-cosine fade-in (`12 ms`) and fade-out (`20 ms`);
+/// 4. Applies `-7.5 dB` (`~0.422x`) gain attenuation so backchannels stay beneath the user's voice;
+/// 5. Slices into `AUDIO_OUT_SAMPLES_PER_CHUNK` (`160 ms`) 24 kHz chunks.
+pub fn postprocess_backchannel_pcm(
+    raw_pcm: &[f32],
+    sample_rate: u32,
+    silence_thresh_db: f32,
+    edge_pad_ms: f32,
+    fade_ms: f32,
+) -> Vec<Vec<f32>> {
+    if raw_pcm.is_empty() {
+        return Vec::new();
+    }
+    let compact_pad_ms = edge_pad_ms.min(15.0);
+    let lead = trim_leading_silence(raw_pcm, sample_rate, silence_thresh_db, compact_pad_ms);
+    let mut trimmed = trim_trailing_silence(&lead, sample_rate, silence_thresh_db, compact_pad_ms);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let max_samples = ((sample_rate as usize) * BACKCHANNEL_MAX_DURATION_MS) / 1000;
+    if trimmed.len() > max_samples && max_samples > 0 {
+        trimmed.truncate(max_samples);
+    }
+    apply_cosine_fade_in(&mut trimmed, sample_rate, fade_ms.min(15.0));
+    apply_cosine_fade_out(&mut trimmed, sample_rate, fade_ms.max(20.0));
+
+    let gain = backchannel_gain_linear();
+    for s in &mut trimmed {
+        *s = (*s * gain).clamp(-1.0, 1.0);
+    }
+
+    trimmed
+        .chunks(AUDIO_OUT_SAMPLES_PER_CHUNK)
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_vec())
+        .collect()
+}
 /// Maximum number of tokens fed in a single LFM3-Omni prefill call so Apple Metal
 /// attention kernels remain strictly below the 32 KiB threadgroup shared-memory limit.
 pub const METAL_MAX_PREFILL_TOKENS: usize = 24;
@@ -578,29 +632,6 @@ impl P1aTemplateIds {
             interleaved_n_text,
             interleaved_n_audio,
         })
-    }
-
-    pub fn build_tts_prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
-        let bos_id = single_tok(tokenizer, "<|startoftext|>")?;
-        let im_start_id = single_tok(tokenizer, "<|im_start|>")?;
-        let im_end_id = single_tok(tokenizer, "<|im_end|>")?;
-        let think_start_id = single_tok(tokenizer, "<think>")?;
-        let think_end_id = single_tok(tokenizer, "</think>")?;
-        let nl_ids = tokenizer.encode("\n")?;
-
-        let mut ids = vec![bos_id, im_start_id];
-        ids.extend(tokenizer.encode(&format!("system\n{P1A_TTS_BC_SYSTEM_PROMPT}"))?);
-        ids.push(im_end_id);
-        ids.extend(&nl_ids);
-        ids.push(im_start_id);
-        ids.extend(tokenizer.encode(&format!("user\n{text}"))?);
-        ids.push(im_end_id);
-        ids.extend(&nl_ids);
-        ids.push(im_start_id);
-        ids.extend(tokenizer.encode("assistant\n")?);
-        ids.push(think_start_id);
-        ids.push(think_end_id);
-        Ok(ids)
     }
 
     /// Builds exact official `audio` mode TTS prompt ending with `<|audio_start|>` for side-chain `M3` clause synthesis.
@@ -1196,8 +1227,9 @@ impl P1aDuplexEngine {
             engine.build_prefix_checkpoint(&no_tools_prefix_ids, engine.prefix_revision)?;
         engine.asr_prefix_checkpoint =
             engine.build_prefix_checkpoint(&engine.tids.asr_prefix_ids, 1)?;
-        engine.bc_clips = engine.prepare_sidechain_backchannels()?;
-        engine.bc_clips_pcm = engine.predecode_backchannels(&engine.bc_clips)?;
+        let (bc_clips, bc_clips_pcm) = engine.prepare_sidechain_backchannels()?;
+        engine.bc_clips = bc_clips;
+        engine.bc_clips_pcm = bc_clips_pcm;
         engine.sync_device()?;
         Ok(engine)
     }
@@ -1229,29 +1261,6 @@ impl P1aDuplexEngine {
         }
     }
 
-    fn predecode_backchannels(
-        &self,
-        clips: &[(String, Vec<Vec<u32>>)],
-    ) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
-        let mut out = Vec::with_capacity(clips.len());
-        for (text, frames) in clips {
-            let mut cs = self.model.codec.new_stream();
-            let mut pcm = self.model.codec.decode_stream(frames, &mut cs, false)?;
-            pcm.extend(self.model.codec.decode_stream(&[], &mut cs, true)?);
-            let mut chunks = Vec::new();
-            for slice in pcm.chunks(AUDIO_OUT_SAMPLES_PER_CHUNK) {
-                if !slice.is_empty() {
-                    chunks.push(slice.to_vec());
-                }
-            }
-            if chunks.is_empty() {
-                chunks.push(vec![0.0_f32; AUDIO_OUT_SAMPLES_PER_CHUNK]);
-            }
-            out.push((text.clone(), chunks));
-        }
-        Ok(out)
-    }
-
     pub fn guard(&self) -> &FrontModelGuard {
         &self.guard
     }
@@ -1262,6 +1271,10 @@ impl P1aDuplexEngine {
 
     pub fn gate_config(&self) -> &P1aGateConfigV2 {
         &self.gates.config
+    }
+
+    pub fn set_bc_cooldown_chunks(&mut self, chunks: usize) {
+        self.gates.config.bc_cooldown_chunks = chunks;
     }
 
     pub fn set_audio_temperature(&mut self, temp: f32) {
@@ -1383,9 +1396,15 @@ impl P1aDuplexEngine {
         Ok(())
     }
 
-    /// Synthesizes one short Chinese phrase in isolated pure `audio` mode using the already-loaded
-    /// `OmniModel` weights into 24 kHz mono `i16` PCM (0 repo binaries, 0 ms live GPU cost).
-    pub fn synthesize_audio_only_pcm_i16(&self, phrase: &str, seed: u64) -> Result<Vec<i16>> {
+    /// Shared isolated pure `audio` mode synthesis helper returning both codec frames and raw
+    /// 24 kHz mono `f32` PCM (zero main KV pollution, consistent voice timbre across clauses,
+    /// fillers, and side-chain backchannels).
+    fn synthesize_audio_only_raw(
+        &self,
+        phrase: &str,
+        seed: u64,
+        max_frames: usize,
+    ) -> Result<(Vec<Vec<u32>>, Vec<f32>)> {
         let mut tts = self.open_clause_tts(phrase)?;
         let hidden_size = self.model.text.hidden_size();
         let audio_rep_win = self.gates.config.audio_repetition_window;
@@ -1396,7 +1415,6 @@ impl P1aDuplexEngine {
         };
         let mut rng = SplitMix64::new(seed);
         let mut frames: Vec<Vec<u32>> = Vec::new();
-        let max_frames = self.clause_audio_cfg.max_frames_per_clause.min(64);
         for _ in 0..max_frames {
             let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
             rng.shuffle(&mut order);
@@ -1437,6 +1455,15 @@ impl P1aDuplexEngine {
                 .codec
                 .decode_stream(&[], &mut tts.codec_stream, true)?,
         );
+        self.sync_device()?;
+        Ok((frames, pcm))
+    }
+
+    /// Synthesizes one short Chinese phrase in isolated pure `audio` mode using the already-loaded
+    /// `OmniModel` weights into 24 kHz mono `i16` PCM (0 repo binaries, 0 ms live GPU cost).
+    pub fn synthesize_audio_only_pcm_i16(&self, phrase: &str, seed: u64) -> Result<Vec<i16>> {
+        let max_frames = self.clause_audio_cfg.max_frames_per_clause.min(64);
+        let (_, mut pcm) = self.synthesize_audio_only_raw(phrase, seed, max_frames)?;
         if !pcm.is_empty() {
             pcm = trim_leading_silence(
                 &pcm,
@@ -1461,9 +1488,18 @@ impl P1aDuplexEngine {
                 self.clause_audio_cfg.fade_ms,
             );
         }
-        self.sync_device()?;
 
         Ok(pcm
+            .into_iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+            .collect())
+    }
+
+    fn synthesize_filler_pcm_i16(&self, phrase: &str, seed: u64) -> Result<Vec<i16>> {
+        let max_frames = self.clause_audio_cfg.max_frames_per_clause.min(64);
+        let (_, raw_pcm) = self.synthesize_audio_only_raw(phrase, seed, max_frames)?;
+        let trimmed = trim_filler_tail_pcm(&raw_pcm, AUDIO_OUT_SAMPLE_RATE);
+        Ok(trimmed
             .into_iter()
             .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
             .collect())
@@ -1474,7 +1510,7 @@ impl P1aDuplexEngine {
     pub fn prewarm_tool_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
         let mut clips = Vec::with_capacity(TOOL_FILLER_PHRASES.len());
         for (idx, phrase) in TOOL_FILLER_PHRASES.iter().enumerate() {
-            let clip = self.synthesize_audio_only_pcm_i16(
+            let clip = self.synthesize_filler_pcm_i16(
                 phrase,
                 seed.wrapping_add((idx as u64 + 1).wrapping_mul(7_919)),
             )?;
@@ -1491,7 +1527,7 @@ impl P1aDuplexEngine {
     pub fn prewarm_thinking_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
         let mut clips = Vec::with_capacity(THINKING_FILLER_PHRASES.len());
         for (idx, phrase) in THINKING_FILLER_PHRASES.iter().enumerate() {
-            let clip = self.synthesize_audio_only_pcm_i16(
+            let clip = self.synthesize_filler_pcm_i16(
                 phrase,
                 seed.wrapping_add((idx as u64 + 17).wrapping_mul(104_729)),
             )?;
@@ -1503,7 +1539,7 @@ impl P1aDuplexEngine {
     }
 
     /// Validates and applies a unified [`P1aRunSpec`] (sampling, repetition penalties,
-    /// speak mode, and clause segmentation limits) onto this loaded engine.
+    /// speak mode, clause segmentation limits, and optional `bc_cooldown_chunks`) onto this engine.
     pub fn apply_run_spec(&mut self, spec: &P1aRunSpec) -> Result<()> {
         spec.validate()?;
         self.set_audio_temperature(spec.audio_temperature);
@@ -1512,6 +1548,9 @@ impl P1aDuplexEngine {
         self.set_text_repetition_penalty(spec.text_rep_penalty);
         self.set_speak_mode(spec.speak_mode);
         self.set_clause_audio_config(spec.clause_audio_config());
+        if let Some(bc_cd) = spec.bc_cooldown_chunks {
+            self.set_bc_cooldown_chunks(bc_cd);
+        }
         // Completely bypass legacy +4.0 post-QA logit boost whenever ToolRouter is active.
         self.legacy_post_qa_tool_boost = !spec.tool_router_config().is_enabled();
         Ok(())
@@ -1755,103 +1794,22 @@ impl P1aDuplexEngine {
         Ok(best_idx as u32)
     }
 
-    /// Synthesizes crisp 160 ms side-chain backchannel frames ONCE at startup via frozen `V14c`.
-    fn prepare_sidechain_backchannels(&self) -> Result<Vec<(String, Vec<Vec<u32>>)>> {
+    /// Synthesizes crisp natural side-chain backchannel variants ONCE at startup via isolated
+    /// pure `audio` mode (matching `FillerAudioCache`, zero legacy interleaved accent drift,
+    /// zero main KV pollution), applies `-42 dBFS` silence trimming + `380 ms` duration cap +
+    /// gentle cosine fades + `-7.5 dB` gain attenuation.
+    #[allow(clippy::type_complexity)]
+    fn prepare_sidechain_backchannels(
+        &self,
+    ) -> Result<(Vec<(String, Vec<Vec<u32>>)>, Vec<(String, Vec<Vec<f32>>)>)> {
         let n_frames = (self.gates.config.bc_emit_chunks * AUDIO_OUT_FRAMES_PER_CHUNK).max(2);
-        let hidden_size = self.model.text.hidden_size();
-        let audio_sampling = AudioSampling {
-            temperature: Some(self.gates.config.audio_temperature),
-            top_k: None,
-            repetition_penalty: self.gates.config.audio_repetition_penalty,
-        };
-        let mut clips = Vec::new();
-        for text in ["嗯", "对"] {
-            let prompt_ids = P1aTemplateIds::build_tts_prompt_ids(&self.model.tokenizer, text)?;
-            let mut cache = self.model.new_text_cache();
-            let mut h_last =
-                self.step_lm_last(self.model.text.embed_tokens(&prompt_ids)?, &mut cache)?;
-            let mut rng = SplitMix64::new(20_261_225);
-            let mut il_mode = InterleavedMode::Text;
-            let mut il_speaking = false;
-            let mut il_text_done = false;
-            let mut il_slots_left = self.tids.interleaved_n_text;
-            let mut valid: Vec<Vec<u32>> = Vec::new();
-            let empty_hist = VecDeque::new();
-            let mut audio_hist: Vec<Vec<u32>> = Vec::new();
+        let max_gen_frames = 12usize; // ~960 ms ceiling before silence trimming & 380 ms cap
+        let mut frame_clips = Vec::with_capacity(BACKCHANNEL_PHRASES.len());
+        let mut pcm_clips = Vec::with_capacity(BACKCHANNEL_PHRASES.len());
 
-            for _ in 0..48 {
-                let in_audio = il_mode == InterleavedMode::Audio
-                    || (il_mode == InterleavedMode::Interleaved && il_speaking);
-                if in_audio {
-                    let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
-                    rng.shuffle(&mut order);
-                    let codes = self.model.depth.sample_frame_with_history(
-                        h_last.clone().reshape([1, hidden_size]),
-                        &order,
-                        &self.tids.maskgit_schedule,
-                        &audio_hist,
-                        audio_sampling,
-                        || rng.next_f64(),
-                    )?;
-                    if codes.contains(&self.tids.audio_eos_code) {
-                        break;
-                    }
-                    let clamped: Vec<u32> = codes
-                        .iter()
-                        .map(|&c| c.min(self.tids.audio_eos_code - 1))
-                        .collect();
-                    valid.push(clamped.clone());
-                    audio_hist.push(clamped.clone());
-                    h_last = self
-                        .step_lm_last(self.model.speech_frame_embedding(&clamped)?, &mut cache)?;
-                    if valid.len() >= n_frames + 3 {
-                        break;
-                    }
-                    if il_mode == InterleavedMode::Interleaved && !il_text_done {
-                        il_slots_left -= 1;
-                        if il_slots_left == 0 {
-                            il_speaking = false;
-                            il_slots_left = self.tids.interleaved_n_text;
-                        }
-                    }
-                } else {
-                    let tid = self.sample_text_token_greedy_rep(
-                        &h_last,
-                        &self.tids.placeholder_ids,
-                        1.0,
-                        &empty_hist,
-                    )?;
-                    h_last =
-                        self.step_lm_last(self.model.text.embed_tokens(&[tid])?, &mut cache)?;
-                    if tid == self.tids.text_end_id {
-                        if il_mode == InterleavedMode::Interleaved {
-                            il_text_done = true;
-                            il_speaking = true;
-                        } else {
-                            break;
-                        }
-                    } else if self.tids.eos_token_ids.contains(&tid) {
-                        break;
-                    } else if il_mode == InterleavedMode::Interleaved {
-                        if !il_text_done {
-                            il_slots_left -= 1;
-                            if il_slots_left == 0 {
-                                il_speaking = true;
-                                il_slots_left = self.tids.interleaved_n_audio;
-                            }
-                        }
-                    } else if tid == self.tids.mixed_start_id {
-                        il_mode = InterleavedMode::Interleaved;
-                        il_speaking = false;
-                        il_text_done = false;
-                        il_slots_left = self.tids.interleaved_n_text;
-                    } else if tid == self.tids.audio_start_id {
-                        il_mode = InterleavedMode::Audio;
-                        il_speaking = true;
-                    }
-                }
-            }
-
+        for (idx, text) in BACKCHANNEL_PHRASES.iter().enumerate() {
+            let seed = 20_261_225_u64.wrapping_add((idx as u64 + 1).wrapping_mul(31_337));
+            let (valid, raw_pcm) = self.synthesize_audio_only_raw(text, seed, max_gen_frames)?;
             let frames = if valid.len() >= n_frames {
                 let start = if valid.len() >= n_frames + 2 { 1 } else { 0 };
                 valid[start..start + n_frames].to_vec()
@@ -1864,9 +1822,21 @@ impl P1aDuplexEngine {
             } else {
                 vec![vec![0u32; self.tids.num_codebooks]; n_frames]
             };
-            clips.push((text.to_string(), frames));
+
+            let mut chunks = postprocess_backchannel_pcm(
+                &raw_pcm,
+                AUDIO_OUT_SAMPLE_RATE,
+                self.clause_audio_cfg.silence_thresh_db,
+                self.clause_audio_cfg.edge_pad_ms,
+                self.clause_audio_cfg.fade_ms,
+            );
+            if chunks.is_empty() {
+                chunks.push(vec![0.0_f32; AUDIO_OUT_SAMPLES_PER_CHUNK]);
+            }
+            frame_clips.push(((*text).to_string(), frames));
+            pcm_clips.push(((*text).to_string(), chunks));
         }
-        Ok(clips)
+        Ok((frame_clips, pcm_clips))
     }
 
     /// Warms up Metal shaders across AudioEncoder, TextModel, DepthDecoder, and LiquidCodec.
@@ -4831,5 +4801,48 @@ mod tests {
             *s = 0.2;
         }
         assert_eq!(active_chunk_range_for_pcm(&pcm, 10), Some((5, 9)));
+    }
+
+    #[test]
+    fn backchannel_postprocess_enforces_five_variants_minus_7_5db_and_380ms_cap() {
+        assert_eq!(BACKCHANNEL_PHRASES.len(), 5);
+        assert_eq!(BACKCHANNEL_PHRASES, ["嗯", "嗯嗯", "对", "明白", "哦这样"]);
+
+        let gain = backchannel_gain_linear();
+        assert!(
+            (gain - 0.421_696_5).abs() < 1e-4,
+            "expected -7.5 dB linear gain ~0.4217, got {gain}"
+        );
+
+        let sr = AUDIO_OUT_SAMPLE_RATE;
+        // Build a synthetic 700 ms active tone padded with 150 ms silence on both sides (exceeds 380 ms cap).
+        let pad = (sr as usize * 150) / 1000;
+        let tone_len = (sr as usize * 700) / 1000;
+        let mut raw = vec![0.0_f32; pad];
+        for i in 0..tone_len {
+            let t = (i as f32) / (sr as f32);
+            raw.push(0.5 * (2.0 * std::f32::consts::PI * 240.0 * t).sin());
+        }
+        raw.extend(std::iter::repeat_n(0.0_f32, pad));
+
+        let chunks = postprocess_backchannel_pcm(&raw, sr, -42.0, 25.0, 15.0);
+        assert!(!chunks.is_empty());
+        let flat: Vec<f32> = chunks.iter().flatten().copied().collect();
+        let max_samples = (sr as usize * BACKCHANNEL_MAX_DURATION_MS) / 1000;
+        assert!(
+            flat.len() <= max_samples,
+            "backchannel duration must be capped <= 380 ms ({max_samples} samples), got {}",
+            flat.len()
+        );
+        // Peak amplitude must be attenuated by -7.5 dB from 0.5 -> ~0.2108.
+        let peak = flat.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            (peak - (0.5 * gain)).abs() < 0.015,
+            "expected peak ~{:.4} (-7.5 dB), got {peak:.4}",
+            0.5 * gain
+        );
+        // Cosine fades eliminate edge clicks.
+        assert!(flat[0].abs() < 1e-4);
+        assert!(flat[flat.len() - 1].abs() < 1e-4);
     }
 }

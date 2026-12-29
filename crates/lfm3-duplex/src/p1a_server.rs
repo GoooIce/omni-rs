@@ -1663,6 +1663,9 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 let _ = ready_tx.send(Err(err));
                 return;
             }
+            let live_bc_cooldown = worker_run_spec
+                .effective_bc_cooldown_chunks(true, engine.gate_config().bc_cooldown_chunks);
+            engine.set_bc_cooldown_chunks(live_bc_cooldown);
             if worker_tools_enabled
                 && !worker_tool_defs.is_empty()
                 && let Err(err) = engine.configure_tools(worker_tool_defs)
@@ -2227,8 +2230,14 @@ mod tests {
         assert_eq!(health["audio_rep_penalty"], json!(1.2f32));
         assert_eq!(health["audio_rep_window"], 64);
         assert_eq!(health["text_rep_penalty"], json!(1.1f32));
-        assert_eq!(health["first_clause_max_chars"], 16);
-        assert_eq!(health["clause_max_chars"], 24);
+        assert_eq!(
+            health["first_clause_max_chars"],
+            crate::clause_audio::DEFAULT_FIRST_CLAUSE_MAX_CHARS
+        );
+        assert_eq!(
+            health["clause_max_chars"],
+            crate::clause_audio::DEFAULT_CLAUSE_MAX_CHARS
+        );
         assert_eq!(health["log_file"], log_path.display().to_string());
 
         let _ = std::fs::remove_file(&log_path);
@@ -6046,5 +6055,47 @@ mod tests {
         }
         assert!(saw_close, "expected WS Close frame");
         server.stop().await;
+    }
+
+    #[test]
+    fn p1a_ui_html_implements_45ms_half_cosine_barge_fadeout_and_filler_crossfade() {
+        let html = include_str!("p1a_ui.html");
+        let flush_idx = html
+            .find("flushImmediate()")
+            .expect("flushImmediate method must exist in p1a_ui.html");
+        let flush_block = &html[flush_idx..(flush_idx + 1_600).min(html.len())];
+
+        assert!(
+            flush_block.contains("fadeSec = 0.045"),
+            "flushImmediate must use 45 ms fadeSec: {flush_block}"
+        );
+        assert!(
+            flush_block.contains("stopDelaySec = 0.052"),
+            "flushImmediate must stop sources at +52 ms"
+        );
+        assert!(
+            flush_block.contains("disconnectDelayMs = 75"),
+            "flushImmediate must disconnect oldGain at +75 ms"
+        );
+        assert!(
+            flush_block.contains("Math.cos(Math.PI * t)")
+                && flush_block.contains("setValueCurveAtTime"),
+            "flushImmediate must apply half-cosine setValueCurveAtTime"
+        );
+        assert!(
+            flush_block.contains("linearRampToValueAtTime"),
+            "flushImmediate must preserve safe linear ramp fallback"
+        );
+        assert!(
+            flush_block.contains("const freshGain = this.ctx.createGain()")
+                && flush_block.contains("this.masterGain = freshGain"),
+            "flushImmediate must swap freshGain immediately for zero-latency handover"
+        );
+
+        assert!(
+            html.contains("prepareFillerToReplyTransition()")
+                && html.contains("crossfadeSec = 0.040"),
+            "p1a_ui.html must implement 40 ms soft crossfade from filler to first reply clause"
+        );
     }
 }

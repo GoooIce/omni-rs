@@ -38,13 +38,16 @@ use crate::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveUserTranscript, P1aLiveState,
         PreSpeakRouteTrigger,
     },
-    model_escalation::{EscalationRequest, EscalationStreamEvent, MAX_ESCALATION_HISTORY_TURNS},
+    model_escalation::{
+        ConversationContext, EscalationRequest, EscalationStreamEvent,
+        MAX_ESCALATION_HISTORY_TURNS, UserUtteranceSignals, classify_conversation_context,
+    },
     p1a_event_log::EventLogger,
     p1a_protocol::{
         AsyncTaskStatus, P1aClientControl, P1aServerMessage, ToolExecMode, ToolSideEffect,
     },
     p1a_server::{P1aServerPush, P1aSessionPort, P1aToolRuntimeHandle},
-    protocol::AUDIO_IN_SAMPLES_PER_CHUNK,
+    protocol::{AUDIO_IN_SAMPLES_PER_CHUNK, CHUNK_MS},
     tool_router::{
         REQUEST_TOOL_TRIGGER_NAME, ToolCatalogEntry, ToolRouteDecision, ToolRouteRequest,
         ToolRoutingMode, UnifiedRouteTarget, format_lfm3_tool_call_xml,
@@ -52,9 +55,9 @@ use crate::{
         tool_spec_requires_arguments,
     },
     tool_runtime::{
-        CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, FillerKind, ForegroundToolTrigger,
-        GateDecision, ParsedToolCall, SideEffectGate, ToolExecutor,
-        builtin_tool_matches_user_intent, trim_tool_response,
+        CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, ForegroundToolTrigger, GateDecision,
+        ParsedToolCall, SideEffectGate, ToolExecutor, builtin_tool_matches_user_intent,
+        trim_tool_response,
     },
 };
 
@@ -73,6 +76,9 @@ struct TurnClockState {
     idle_since: Option<Instant>,
     pending_idle_asr_since: Option<Instant>,
     proactive_speaking_active: bool,
+    user_speech_chunks: u64,
+    user_speech_rms_db_sum: f64,
+    last_turn_barged_in: bool,
 }
 
 struct ActiveForegroundTool {
@@ -97,6 +103,8 @@ enum RoutedTurnAction {
     EscalateForeground {
         turn_epoch: u64,
         user_text: String,
+        context: ConversationContext,
+        just_barged_in: bool,
     },
     ExecuteTool {
         trigger: ForegroundToolTrigger,
@@ -150,6 +158,9 @@ impl TurnOrchestrator {
                 idle_since: Some(Instant::now()),
                 pending_idle_asr_since: None,
                 proactive_speaking_active: false,
+                user_speech_chunks: 0,
+                user_speech_rms_db_sum: 0.0,
+                last_turn_barged_in: false,
             }),
             session,
             tool_runtime,
@@ -239,6 +250,9 @@ impl TurnOrchestrator {
                     c.idle_since = Some(Instant::now());
                     c.pending_idle_asr_since = None;
                     c.proactive_speaking_active = false;
+                    c.user_speech_chunks = 0;
+                    c.user_speech_rms_db_sum = 0.0;
+                    c.last_turn_barged_in = false;
                 }
                 match self.session.reset(seed, audio_temperature).await {
                     Ok(temp) => vec![P1aServerPush::Message(P1aServerMessage::reset_ok(temp))],
@@ -302,6 +316,7 @@ impl TurnOrchestrator {
         };
 
         self.update_idle_clock_after_step(&out);
+        self.observe_user_turn_acoustics(&out);
         self.event_logger
             .log_chunk_observability(self.ws_epoch, &out);
         if out.kv_compacted {
@@ -318,7 +333,8 @@ impl TurnOrchestrator {
         // Branch 1: UnifiedPreSpeak pre-speak interception.
         if let Some(pre) = out.pre_speak_trigger {
             self.clear_pending_idle_asr();
-            self.handle_pre_speak_trigger(pre, &mut outgoing).await;
+            self.handle_pre_speak_trigger(pre, out.rms_db, &mut outgoing)
+                .await;
             return outgoing;
         }
 
@@ -735,16 +751,63 @@ impl TurnOrchestrator {
         }
     }
 
+    fn observe_user_turn_acoustics(&self, out: &LiveP1aChunkOutput) {
+        let Ok(mut c) = self.clock.lock() else {
+            return;
+        };
+        let is_barge_in = out.flush_playback
+            || out.state == P1aLiveState::BargeIn
+            || out.cancelled_external_speak.is_some()
+            || matches!(out.event.as_deref(), Some("YIELD_BARGE_IN"));
+        if is_barge_in {
+            c.last_turn_barged_in = true;
+            c.user_speech_chunks = 0;
+            c.user_speech_rms_db_sum = 0.0;
+        } else if out.state == P1aLiveState::Listening && out.is_speech && out.rms_db.is_finite() {
+            c.user_speech_chunks = c.user_speech_chunks.saturating_add(1);
+            c.user_speech_rms_db_sum += f64::from(out.rms_db);
+        }
+    }
+
+    fn take_turn_acoustic_snapshot(&self, fallback_rms_db: f32) -> (u64, Option<f32>, bool) {
+        let Ok(mut c) = self.clock.lock() else {
+            return (
+                0,
+                fallback_rms_db.is_finite().then_some(fallback_rms_db),
+                false,
+            );
+        };
+        let est_audio_ms = c.user_speech_chunks.saturating_mul(u64::from(CHUNK_MS));
+        let mean_rms_db = if c.user_speech_chunks > 0 {
+            Some((c.user_speech_rms_db_sum / (c.user_speech_chunks as f64)) as f32)
+        } else {
+            fallback_rms_db.is_finite().then_some(fallback_rms_db)
+        };
+        let just_barged_in = c.last_turn_barged_in;
+        c.user_speech_chunks = 0;
+        c.user_speech_rms_db_sum = 0.0;
+        c.last_turn_barged_in = false;
+        (est_audio_ms, mean_rms_db, just_barged_in)
+    }
+
     async fn handle_pre_speak_trigger(
         self: &Arc<Self>,
         pre: PreSpeakRouteTrigger,
+        fallback_rms_db: f32,
         outgoing: &mut Vec<P1aServerPush>,
     ) {
         self.sync_turn_epoch_for_new_turn(pre.turn_epoch, true);
         let asr_tr = self.session.run_post_turn_asr().await.ok().flatten();
-        let (user_text, asr_ms) = match asr_tr.as_ref() {
-            Some(tr) => (tr.text.clone(), tr.asr_ms),
-            None => (String::new(), 0.0),
+        let (user_text, asr_ms, asr_audio_ms) = match asr_tr.as_ref() {
+            Some(tr) => (tr.text.clone(), tr.asr_ms, tr.audio_ms),
+            None => (String::new(), 0.0, 0),
+        };
+        let (est_audio_ms, mean_rms_db, just_barged_in) =
+            self.take_turn_acoustic_snapshot(fallback_rms_db);
+        let effective_audio_ms = if asr_audio_ms > 0 {
+            asr_audio_ms
+        } else {
+            est_audio_ms
         };
         let h_t_dim = pre.onset_h_t.len();
         let h_t_l2_norm = round3(l2_norm_f32(&pre.onset_h_t));
@@ -822,9 +885,17 @@ impl TurnOrchestrator {
                 UnifiedRouteTarget::EscalateForeground
                     if self.tool_runtime.escalation_provider.is_enabled() =>
                 {
+                    let context = classify_conversation_context(&UserUtteranceSignals {
+                        text: &user_text,
+                        audio_ms: effective_audio_ms,
+                        mean_rms_db,
+                        just_barged_in,
+                    });
                     RoutedTurnAction::EscalateForeground {
                         turn_epoch: pre.turn_epoch,
                         user_text,
+                        context,
+                        just_barged_in,
                     }
                 }
                 UnifiedRouteTarget::Tool(selected_name)
@@ -983,8 +1054,10 @@ impl TurnOrchestrator {
             RoutedTurnAction::EscalateForeground {
                 turn_epoch,
                 user_text,
+                context,
+                just_barged_in,
             } => {
-                self.start_escalation(turn_epoch, user_text);
+                self.start_escalation(turn_epoch, user_text, context, just_barged_in);
             }
             RoutedTurnAction::ExecuteTool { trigger } => {
                 self.execute_tool_trigger(trigger).await;
@@ -1733,7 +1806,13 @@ impl TurnOrchestrator {
     // Foreground Model escalation streaming (ADR-0023)
     // -------------------------------------------------------------------------
 
-    fn start_escalation(self: &Arc<Self>, turn_epoch: u64, user_text: String) {
+    fn start_escalation(
+        self: &Arc<Self>,
+        turn_epoch: u64,
+        user_text: String,
+        context: ConversationContext,
+        just_barged_in: bool,
+    ) {
         self.sync_turn_epoch_for_new_turn(turn_epoch, true);
 
         let orch = Arc::clone(self);
@@ -1761,6 +1840,8 @@ impl TurnOrchestrator {
                 session_summary: ctx.session_summary,
                 recent_entries: ctx.recent_entries,
                 max_chars: cfg.max_chars,
+                context,
+                just_barged_in,
             };
             let mut rx = orch
                 .tool_runtime
@@ -1779,11 +1860,13 @@ impl TurnOrchestrator {
             let total_timeout = tokio::time::sleep(total_timeout_dur);
             tokio::pin!(total_timeout);
 
+            let allow_thinking_filler = cfg.filler_enabled && context.should_play_thinking_filler();
             let mut filler_sent = false;
             let mut first_clause_opt: Option<String> = None;
             let mut fallback_reason: Option<String> = None;
 
-            // Phase 1: wait for 1st clause with 250 ms thinking filler & 6 s first-clause timeout.
+            // Phase 1: wait for 1st clause with 250 ms context-bucketed thinking filler
+            // (skipped automatically for UrgentFollowUp) & 6 s first-clause timeout.
             loop {
                 tokio::select! {
                     biased;
@@ -1806,7 +1889,7 @@ impl TurnOrchestrator {
                             }
                         }
                     }
-                    _ = &mut filler_sleep, if cfg.filler_enabled && !filler_sent => {
+                    _ = &mut filler_sleep, if allow_thinking_filler && !filler_sent => {
                         filler_sent = true;
                         if !cancel_task.load(Ordering::Acquire)
                             && orch.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
@@ -1814,7 +1897,7 @@ impl TurnOrchestrator {
                             let chunks_i16 = orch
                                 .tool_runtime
                                 .filler_cache
-                                .next_clip_i16_chunks_for(FillerKind::Thinking);
+                                .next_thinking_clip_i16_chunks_for_bucket(context.filler_bucket());
                             if !chunks_i16.is_empty()
                                 && let Ok(Some(first_chunk_i16)) =
                                     orch.session.play_filler_clip(turn_epoch, chunks_i16).await
@@ -1827,6 +1910,8 @@ impl TurnOrchestrator {
                                     "escalation_thinking_filler",
                                     json!({
                                         "turn_epoch": turn_epoch,
+                                        "context": context.as_str(),
+                                        "just_barged_in": just_barged_in,
                                         "elapsed_ms": started_at.elapsed().as_millis() as u64,
                                     }),
                                 );
@@ -2835,6 +2920,122 @@ mod tests {
             );
         }
 
+        orch.shutdown();
+    }
+
+    #[tokio::test]
+    async fn urgent_followup_context_skips_thinking_filler_and_forwards_context_to_escalation() {
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        let mut front = InMemoryP1aFrontModel::new(signals, Vec::new());
+        front.set_external_chunks_per_clause(1);
+        front.set_asr_transcripts(["不对，直接说重点"]);
+        let port = spawn_real_orch_port(front, true);
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            |_| ToolRouteDecision {
+                selected_tool: None,
+                escalate_foreground: true,
+                raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
+                confidence: 0.99,
+                probabilities: BTreeMap::new(),
+                latency_ms: 2.0,
+                fallback_reason: None,
+            },
+        ));
+
+        struct RecordingEscalationProvider {
+            cfg: ModelEscalationConfig,
+            seen_requests: Arc<Mutex<Vec<EscalationRequest>>>,
+        }
+        impl EscalationStreamProvider for RecordingEscalationProvider {
+            fn config(&self) -> &ModelEscalationConfig {
+                &self.cfg
+            }
+            fn start_stream(
+                &self,
+                request: EscalationRequest,
+                _cancel_flag: Arc<AtomicBool>,
+            ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
+                self.seen_requests.lock().unwrap().push(request);
+                let (tx, rx) = tokio_mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    // Delay longer than filler_grace_ms (20 ms) so filler WOULD fire if not skipped.
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                    let _ = tx.send(EscalationStreamEvent::Clause("重点就是直接看配置。".into()));
+                    let _ = tx.send(EscalationStreamEvent::Done {
+                        total_chars: 10,
+                        truncated_at_limit: false,
+                    });
+                });
+                rx
+            }
+        }
+
+        let seen_requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(RecordingEscalationProvider {
+            cfg: ModelEscalationConfig {
+                model: "auto/deepseek-flash".into(),
+                filler_enabled: true,
+                filler_grace_ms: 20,
+                first_clause_timeout_ms: 2_000,
+                total_timeout_ms: 5_000,
+                ..ModelEscalationConfig::default()
+            },
+            seen_requests: Arc::clone(&seen_requests),
+        });
+
+        let tool_runtime = P1aToolRuntimeHandle {
+            tool_router: router,
+            escalation_provider: provider,
+            filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips(
+                vec![vec![111i16; 320]],
+                vec![
+                    vec![1_000i16; 320],
+                    vec![2_000i16; 320],
+                    vec![3_000i16; 320],
+                    vec![4_000i16; 320],
+                ],
+            )),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel();
+        let orch = TurnOrchestrator::new(
+            1,
+            Arc::new(AtomicU64::new(1)),
+            true,
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+            Arc::new(EventLogger::open(None).unwrap()),
+            Arc::new(EventLogger::open(None).unwrap()),
+            push_tx,
+        );
+
+        let _ = feed_turn_onset(&orch, true).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut saw_filler_i16 = false;
+        let mut saw_ext_onset = false;
+        while let Ok(item) = push_rx.try_recv() {
+            match item {
+                P1aServerPush::AudioPcm24kI16(_) => saw_filler_i16 = true,
+                P1aServerPush::Message(P1aServerMessage::Telemetry { event, .. })
+                    if event.as_deref() == Some("EXTERNAL_SPEAK_ONSET") =>
+                {
+                    saw_ext_onset = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_filler_i16,
+            "UrgentFollowUp must skip thinking filler even when 1st clause exceeds filler_grace_ms"
+        );
+        assert!(saw_ext_onset, "expected EXTERNAL_SPEAK_ONSET after wait");
+
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].context, ConversationContext::UrgentFollowUp);
         orch.shutdown();
     }
 }

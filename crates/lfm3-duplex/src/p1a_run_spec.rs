@@ -19,6 +19,7 @@ use crate::{
         DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS, DEFAULT_ESCALATION_MAX_CHARS,
         DEFAULT_ESCALATION_MODEL, DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS, ModelEscalationConfig,
     },
+    p1a_gate::{DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS},
     runtime::FrontModelPolicy,
     tool_router::{
         DEFAULT_DECISION_BASE_URL, DEFAULT_DECISION_MODEL, ToolRouterConfig, ToolRoutingMode,
@@ -395,6 +396,13 @@ pub struct P1aRunSpec {
     #[cfg_attr(feature = "native", arg(long))]
     #[serde(default)]
     pub no_escalation_filler: bool,
+
+    /// Optional override for backchannel cooldown in 160 ms chunks (`None` keeps gate default
+    /// `12` chunks = `1.92 s` in offline `eval-p1a`, and uses `25` chunks = `4.0 s` in live
+    /// `serve-p1a`).
+    #[cfg_attr(feature = "native", arg(long))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bc_cooldown_chunks: Option<usize>,
 }
 
 impl Default for P1aRunSpec {
@@ -421,6 +429,7 @@ impl Default for P1aRunSpec {
             escalation_total_timeout_ms: DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS,
             escalation_max_chars: DEFAULT_ESCALATION_MAX_CHARS,
             no_escalation_filler: false,
+            bc_cooldown_chunks: None,
         }
     }
 }
@@ -491,8 +500,26 @@ impl P1aRunSpec {
                 self.escalation_max_chars
             )));
         }
+        if let Some(bc_cd) = self.bc_cooldown_chunks
+            && bc_cd > MAX_BC_COOLDOWN_CHUNKS
+        {
+            return Err(DuplexError::Protocol(format!(
+                "invalid bc_cooldown_chunks {bc_cd}: expected value in [0, {MAX_BC_COOLDOWN_CHUNKS}]"
+            )));
+        }
         self.front_model_policy()?;
         Ok(())
+    }
+
+    /// Resolves the effective backchannel cooldown (in 160 ms chunks), distinguishing offline
+    /// `eval-p1a` (`gate_default`, e.g. `12` = 1.92 s for E03/E04 parity) from live `serve-p1a`
+    /// (`DEFAULT_LIVE_BC_COOLDOWN_CHUNKS` = `25` = 4.0 s) while honoring explicit overrides.
+    pub fn effective_bc_cooldown_chunks(&self, is_live_server: bool, gate_default: usize) -> usize {
+        self.bc_cooldown_chunks.unwrap_or(if is_live_server {
+            DEFAULT_LIVE_BC_COOLDOWN_CHUNKS
+        } else {
+            gate_default
+        })
     }
 
     /// Resolves and validates the [`FrontModelPolicy`] from the loop flags.
@@ -874,5 +901,40 @@ mod tests {
             parsed.spec.front_model_policy().unwrap(),
             FrontModelPolicy::ExperimentalLoop { max_passes: 3 }
         );
+    }
+
+    #[test]
+    fn bc_cooldown_distinguishes_offline_eval_and_live_serve_defaults_with_override() {
+        let gate_def = P1aGateConfigV2::default();
+        assert_eq!(
+            gate_def.bc_cooldown_chunks, 12,
+            "offline eval-p1a default bc_cooldown must remain 12 chunks (1.92 s) for E03/E04 parity"
+        );
+
+        let spec = P1aRunSpec::default();
+        assert_eq!(spec.bc_cooldown_chunks, None);
+        assert_eq!(
+            spec.effective_bc_cooldown_chunks(false, gate_def.bc_cooldown_chunks),
+            12
+        );
+        assert_eq!(
+            spec.effective_bc_cooldown_chunks(true, gate_def.bc_cooldown_chunks),
+            DEFAULT_LIVE_BC_COOLDOWN_CHUNKS
+        );
+        assert_eq!(DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, 25);
+
+        let custom = P1aRunSpec {
+            bc_cooldown_chunks: Some(30),
+            ..P1aRunSpec::default()
+        };
+        custom.validate().expect("custom bc_cooldown_chunks valid");
+        assert_eq!(custom.effective_bc_cooldown_chunks(false, 12), 30);
+        assert_eq!(custom.effective_bc_cooldown_chunks(true, 12), 30);
+
+        let too_large = P1aRunSpec {
+            bc_cooldown_chunks: Some(MAX_BC_COOLDOWN_CHUNKS + 1),
+            ..P1aRunSpec::default()
+        };
+        assert!(too_large.validate().is_err());
     }
 }

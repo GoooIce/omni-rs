@@ -31,12 +31,13 @@ use tokio::{
 
 use crate::{
     background_tasks::{DEFAULT_BACKEND_BASE_URL, build_conversation_chat_messages},
+    clause_audio::{ClauseSplitPolicy, count_visible_chars, find_clause_split_byte},
     live_mic::LiveHistoryEntry,
     outbound_http::{
         JsonPostRequest, OutboundHttpClient, OutboundHttpError, normalize_chat_completions_url,
         resolve_bearer_api_key,
     },
-    tool_runtime::normalize_for_spoken_tts,
+    tool_runtime::{ThinkingFillerBucket, normalize_for_spoken_tts},
 };
 
 /// Default low-TTFT foreground `Model escalation` model (ADR-0023: measured 1.29 s first clause).
@@ -57,18 +58,209 @@ pub const DEFAULT_ESCALATION_FILLER_GRACE_MS: u64 = 250;
 /// Maximum near-window `LiveTextHistory` entries forwarded to foreground `Model escalation`.
 pub const MAX_ESCALATION_HISTORY_TURNS: usize = 5;
 
-const MIN_ESCALATION_FIRST_CLAUSE_CHARS: usize = 4;
-const MIN_ESCALATION_CLAUSE_CHARS: usize = 6;
-const FIRST_CLAUSE_SOFT_MAX_CHARS: usize = 26;
-const SUBSEQUENT_CLAUSE_SOFT_MAX_CHARS: usize = 36;
-
-/// Spoken-first Chinese system prompt for foreground `Model escalation` (ADR-0023).
+/// Spoken-first Chinese system prompt for foreground `Model escalation` (ADR-0023 + L0 voice polish).
 pub const MODEL_ESCALATION_SYSTEM_PROMPT: &str = "\
 你正在参与实时中文语音对话，你的回答会直接交给语音合成逐句朗读。\
 请严格遵守以下要求：\
 1. 使用自然、简洁、口语化的中文表达，先直接给出结论，再用两到四句话把核心原因或步骤讲清楚，总体控制在三到五句以内。\
-2. 严禁输出任何 Markdown 标记、项目符号、列表编号、代码块、表格、网址链接或 LaTeX 数学公式；遇到数学符号或英文缩写请直接用自然中文口语念出来。\
-3. 严禁编造实时或无法确认的信息：如果用户询问当前或未来天气、实时股价、新闻、或要求你直接操作本地软件和智能设备而当前没有对应工具，请诚实直接地说明你暂时无法直接查询或操作，并给出简短替代建议。";
+2. 严禁播音腔和书面报告腔：不要使用「综上所述」「值得注意的是」「总而言之」「首先、其次、最后」「一方面、另一方面」「需要指出的是」等套话，改用自然口语顺着往下说，不要重复复述用户的问题或说空洞客套话。\
+3. 严禁输出任何 Markdown 标记、项目符号、列表编号、代码块、表格、网址链接或 LaTeX 数学公式；遇到数学符号或英文缩写请直接用自然中文口语念出来。\
+4. 严禁编造实时或无法确认的信息：如果用户询问当前或未来天气、实时股价、新闻、或要求你直接操作本地软件和智能设备而当前没有对应工具，请诚实直接地说明你暂时无法直接查询或操作，并给出简短替代建议。";
+
+/// Post-barge-in natural continuation guidance appended when the user interrupted the previous turn.
+pub const POST_BARGE_IN_CONTINUATION_DIRECTIVE: &str = "\
+补充提示：上一轮你刚被用户打断，请不要生硬重念刚才被打断的内容，也不要道歉或说多余客套话，直接自然轻承接用户的新问题或纠正。";
+
+/// Zero-LLM-overhead 4-state conversation context inferred from fast pre-speak ASR text,
+/// user speech duration/rate, vocal RMS energy, and recent barge-in state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationContext {
+    /// Rapid follow-up or immediately after a user barge-in: skip thinking filler, answer concisely.
+    UrgentFollowUp,
+    /// Longer question or technical/code reasoning query: steady, clear, step-by-step spoken answer.
+    Analytical,
+    /// Everyday conversational chat: relaxed natural phrasing.
+    #[default]
+    Casual,
+    /// Quiet and slower speech: unhurried, gentle, warm tone.
+    LowEnergy,
+}
+
+impl ConversationContext {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UrgentFollowUp => "urgent_follow_up",
+            Self::Analytical => "analytical",
+            Self::Casual => "casual",
+            Self::LowEnergy => "low_energy",
+        }
+    }
+
+    /// Returns `false` for [`ConversationContext::UrgentFollowUp`] so urgent follow-ups skip the
+    /// thinking filler and wait silently for the first spoken clause.
+    pub fn should_play_thinking_filler(self) -> bool {
+        !matches!(self, Self::UrgentFollowUp)
+    }
+
+    /// Maps the 4-state context onto the lightweight [`ThinkingFillerBucket`] pool.
+    pub fn filler_bucket(self) -> ThinkingFillerBucket {
+        match self {
+            Self::UrgentFollowUp => ThinkingFillerBucket::Skip,
+            Self::Analytical => ThinkingFillerBucket::Analytical,
+            Self::Casual | Self::LowEnergy => ThinkingFillerBucket::Soft,
+        }
+    }
+
+    /// Lightweight spoken-style directive appended to the foreground escalation system prompt.
+    pub fn system_prompt_directive(self) -> &'static str {
+        match self {
+            Self::UrgentFollowUp => {
+                "当前语境：用户正在急促追问或刚打断你。请省略铺垫，第一句直接给结论，控制在两到三句短句内，自然承接不要重念废话。"
+            }
+            Self::Analytical => {
+                "当前语境：用户在咨询较复杂或偏技术推理的问题。请保持清晰平稳、分步直说，先给核心结论再顺着讲清关键原因。"
+            }
+            Self::Casual => {
+                "当前语境：轻松日常聊天。请用自然松弛、像熟人聊天一样的口语顺着接话，简短有亲和力。"
+            }
+            Self::LowEnergy => {
+                "当前语境：用户声音偏轻、语速偏慢。请放缓节奏、语气柔和温和、不生硬说教，用简短温暖的口语回应。"
+            }
+        }
+    }
+}
+
+/// Zero-overhead acoustic + lexical signals already available before foreground escalation starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UserUtteranceSignals<'a> {
+    pub text: &'a str,
+    pub audio_ms: u64,
+    pub mean_rms_db: Option<f32>,
+    pub just_barged_in: bool,
+}
+
+fn contains_urgent_followup_cue(text: &str) -> bool {
+    const CUES: [&str; 13] = [
+        "等等",
+        "不对",
+        "不是",
+        "先说",
+        "直接说",
+        "快点",
+        "简单说",
+        "然后呢",
+        "还有吗",
+        "具体呢",
+        "什么意思",
+        "换一个",
+        "重说",
+    ];
+    CUES.iter().any(|c| text.contains(c))
+}
+
+fn contains_analytical_cue(text: &str) -> bool {
+    const ZH_CUES: [&str; 25] = [
+        "代码",
+        "函数",
+        "算法",
+        "架构",
+        "原理",
+        "区别",
+        "对比",
+        "分析",
+        "排查",
+        "报错",
+        "异常",
+        "怎么实现",
+        "步骤",
+        "方案",
+        "优化",
+        "性能",
+        "并发",
+        "异步",
+        "内存",
+        "线程",
+        "网络",
+        "协议",
+        "解释",
+        "介绍",
+        "推理",
+    ];
+    if ZH_CUES.iter().any(|c| text.contains(c)) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    const EN_CUES: [&str; 20] = [
+        "rust", "python", "sql", "api", "docker", "git", "metal", "gpu", "cpu", "http", "tcp",
+        "json", "linux", "async", "tokio", "bug", "error", "kernel", "cache", "wasm",
+    ];
+    EN_CUES.iter().any(|c| lower.contains(c))
+}
+
+/// Deterministic, zero-LLM-overhead 4-state conversation context classifier.
+pub fn classify_conversation_context(signals: &UserUtteranceSignals<'_>) -> ConversationContext {
+    let text = signals.text.trim();
+    let vis = count_visible_chars(text);
+    let audio_sec = (signals.audio_ms as f32) / 1000.0;
+    let cps = if audio_sec >= 0.25 {
+        (vis as f32) / audio_sec
+    } else {
+        0.0
+    };
+    let rms_db = signals.mean_rms_db;
+    let is_analytical = vis >= 22 || contains_analytical_cue(text);
+
+    // 1. UrgentFollowUp: just barged in, short urgent follow-up cue, or rapid high-energy non-analytical burst.
+    if signals.just_barged_in {
+        return ConversationContext::UrgentFollowUp;
+    }
+    if vis > 0 && vis <= 16 && contains_urgent_followup_cue(text) {
+        return ConversationContext::UrgentFollowUp;
+    }
+    if !is_analytical
+        && (5..=14).contains(&vis)
+        && signals.audio_ms >= 300
+        && cps >= 6.5
+        && rms_db.is_some_and(|db| db.is_finite() && db >= -22.0)
+    {
+        return ConversationContext::UrgentFollowUp;
+    }
+
+    // 2. LowEnergy: soft vocal energy + slow speaking rate (or very soft voice) on non-technical speech.
+    if !is_analytical
+        && let Some(db) = rms_db
+        && db.is_finite()
+        && ((db <= -34.0 && signals.audio_ms >= 800 && cps > 0.0 && cps <= 2.8) || db <= -38.0)
+    {
+        return ConversationContext::LowEnergy;
+    }
+
+    // 3. Analytical: long question or technical / code / reasoning cues.
+    if is_analytical {
+        return ConversationContext::Analytical;
+    }
+
+    // 4. Casual: relaxed everyday short/medium conversation.
+    ConversationContext::Casual
+}
+
+/// Composes the foreground escalation system prompt with the active 4-state context directive
+/// and optional post-barge-in continuation guidance.
+pub fn build_escalation_system_prompt(
+    context: ConversationContext,
+    just_barged_in: bool,
+) -> String {
+    let mut prompt = String::with_capacity(MODEL_ESCALATION_SYSTEM_PROMPT.len() + 192);
+    prompt.push_str(MODEL_ESCALATION_SYSTEM_PROMPT);
+    prompt.push('\n');
+    prompt.push_str(context.system_prompt_directive());
+    if just_barged_in {
+        prompt.push('\n');
+        prompt.push_str(POST_BARGE_IN_CONTINUATION_DIRECTIVE);
+    }
+    prompt
+}
 
 /// Runtime configuration for foreground streaming `Model escalation`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +326,8 @@ pub struct EscalationRequest {
     pub session_summary: Option<String>,
     pub recent_entries: Vec<LiveHistoryEntry>,
     pub max_chars: usize,
+    pub context: ConversationContext,
+    pub just_barged_in: bool,
 }
 
 /// Incremental events emitted by an [`EscalationStreamProvider`].
@@ -178,8 +372,27 @@ pub fn build_escalation_chat_messages(
     history_entries: &[LiveHistoryEntry],
     user_text: &str,
 ) -> Vec<Value> {
+    build_escalation_chat_messages_with_context(
+        session_summary,
+        history_entries,
+        user_text,
+        ConversationContext::Casual,
+        false,
+    )
+}
+
+/// Context-aware variant of [`build_escalation_chat_messages`] appending the lightweight 4-state
+/// [`ConversationContext`] directive and optional post-barge-in continuation guidance.
+pub fn build_escalation_chat_messages_with_context(
+    session_summary: Option<&str>,
+    history_entries: &[LiveHistoryEntry],
+    user_text: &str,
+    context: ConversationContext,
+    just_barged_in: bool,
+) -> Vec<Value> {
+    let system_prompt = build_escalation_system_prompt(context, just_barged_in);
     build_conversation_chat_messages(
-        MODEL_ESCALATION_SYSTEM_PROMPT,
+        &system_prompt,
         session_summary,
         history_entries,
         MAX_ESCALATION_HISTORY_TURNS,
@@ -623,67 +836,11 @@ impl SpokenClauseSplitter {
     }
 
     fn find_streaming_split_byte(&self) -> Option<usize> {
-        // Avoid splitting inside an unclosed inline `$...$` or `[label](url)` token if short.
-        let min_soft = if self.emitted_clauses == 0 {
-            MIN_ESCALATION_FIRST_CLAUSE_CHARS
-        } else {
-            MIN_ESCALATION_CLAUSE_CHARS
-        };
-        let soft_max = if self.emitted_clauses == 0 {
-            FIRST_CLAUSE_SOFT_MAX_CHARS
-        } else {
-            SUBSEQUENT_CLAUSE_SOFT_MAX_CHARS
-        };
-
-        let mut visible = 0usize;
-        let mut last_soft_break: Option<usize> = None;
-        let mut last_space_break: Option<usize> = None;
-        let mut dollar_count = 0usize;
-        let mut open_bracket = false;
-
-        for (byte_idx, ch) in self.raw_buf.char_indices() {
-            let end_idx = byte_idx + ch.len_utf8();
-            if ch == '$' {
-                dollar_count += 1;
-            } else if ch == '[' {
-                open_bracket = true;
-            } else if ch == ')' && open_bracket {
-                open_bracket = false;
-            }
-            let inside_unclosed_markup = (dollar_count % 2 == 1) || open_bracket;
-
-            if ch.is_alphanumeric() {
-                visible += 1;
-            }
-
-            if !inside_unclosed_markup {
-                if is_strong_sentence_punct(ch) && visible >= 2 {
-                    return Some(end_idx);
-                }
-                if is_soft_clause_punct(ch) && visible >= min_soft {
-                    return Some(end_idx);
-                }
-                if is_soft_clause_punct(ch) || ch == '、' {
-                    last_soft_break = Some(end_idx);
-                }
-                if ch == ' ' && visible >= soft_max / 2 {
-                    last_space_break = Some(end_idx);
-                }
-            }
-
-            if visible >= soft_max {
-                if let Some(sb) = last_soft_break {
-                    return Some(sb);
-                }
-                if let Some(sp) = last_space_break {
-                    return Some(sp);
-                }
-                if !inside_unclosed_markup || visible >= soft_max + 24 {
-                    return Some(end_idx);
-                }
-            }
-        }
-        None
+        find_clause_split_byte(
+            &self.raw_buf,
+            self.emitted_clauses == 0,
+            ClauseSplitPolicy::escalation_default(),
+        )
     }
 
     fn accept_bounded_clause(&mut self, clause: String) -> Option<String> {
@@ -819,10 +976,12 @@ async fn stream_magpie_sse(
 
     let url = cfg.chat_completions_url();
     let api_key = cfg.effective_api_key();
-    let messages = build_escalation_chat_messages(
+    let messages = build_escalation_chat_messages_with_context(
         request.session_summary.as_deref(),
         &request.recent_entries,
         &request.user_text,
+        request.context,
+        request.just_barged_in,
     );
     let body = json!({
         "model": cfg.model,
@@ -1179,6 +1338,8 @@ mod tests {
                 session_summary: None,
                 recent_entries: Vec::new(),
                 max_chars: DEFAULT_ESCALATION_MAX_CHARS,
+                context: ConversationContext::Analytical,
+                just_barged_in: false,
             },
             Arc::clone(&cancel1),
         );
@@ -1216,6 +1377,8 @@ mod tests {
                 session_summary: None,
                 recent_entries: Vec::new(),
                 max_chars: DEFAULT_ESCALATION_MAX_CHARS,
+                context: ConversationContext::Casual,
+                just_barged_in: false,
             },
             Arc::clone(&cancel2),
         );
@@ -1281,6 +1444,8 @@ mod tests {
                 session_summary: None,
                 recent_entries: Vec::new(),
                 max_chars: DEFAULT_ESCALATION_MAX_CHARS,
+                context: ConversationContext::Casual,
+                just_barged_in: false,
             },
             Arc::clone(&cancel),
         );
@@ -1300,5 +1465,123 @@ mod tests {
         assert!(cancel.load(Ordering::Acquire));
 
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn conversation_context_classifier_covers_all_four_states_and_prompt_directives() {
+        // 1. UrgentFollowUp via barge-in, urgent cue, and loud rapid follow-up.
+        let barge = classify_conversation_context(&UserUtteranceSignals {
+            text: "等等先说结论",
+            audio_ms: 900,
+            mean_rms_db: Some(-20.0),
+            just_barged_in: true,
+        });
+        assert_eq!(barge, ConversationContext::UrgentFollowUp);
+        assert!(!barge.should_play_thinking_filler());
+        assert_eq!(barge.filler_bucket(), ThinkingFillerBucket::Skip);
+
+        let cue = classify_conversation_context(&UserUtteranceSignals {
+            text: "不对，直接说重点",
+            audio_ms: 1_200,
+            mean_rms_db: Some(-26.0),
+            just_barged_in: false,
+        });
+        assert_eq!(cue, ConversationContext::UrgentFollowUp);
+
+        let fast_loud = classify_conversation_context(&UserUtteranceSignals {
+            text: "那明天早上几点出发",
+            audio_ms: 1_100,
+            mean_rms_db: Some(-18.0),
+            just_barged_in: false,
+        });
+        assert_eq!(fast_loud, ConversationContext::UrgentFollowUp);
+
+        // 2. Analytical via technical/code query or long question.
+        let tech = classify_conversation_context(&UserUtteranceSignals {
+            text: "解释一下 Rust 的异步并发原理",
+            audio_ms: 2_400,
+            mean_rms_db: Some(-24.0),
+            just_barged_in: false,
+        });
+        assert_eq!(tech, ConversationContext::Analytical);
+        assert!(tech.should_play_thinking_filler());
+        assert_eq!(tech.filler_bucket(), ThinkingFillerBucket::Analytical);
+
+        let long_q = classify_conversation_context(&UserUtteranceSignals {
+            text: "如果我下周去成都出差三天并且顺便想逛一下宽窄巷子应该怎么安排路线比较合理",
+            audio_ms: 5_200,
+            mean_rms_db: Some(-25.0),
+            just_barged_in: false,
+        });
+        assert_eq!(long_q, ConversationContext::Analytical);
+
+        // 3. LowEnergy via quiet + slow non-technical speech.
+        let low = classify_conversation_context(&UserUtteranceSignals {
+            text: "今天有点累啊",
+            audio_ms: 3_000,
+            mean_rms_db: Some(-36.5),
+            just_barged_in: false,
+        });
+        assert_eq!(low, ConversationContext::LowEnergy);
+        assert!(low.should_play_thinking_filler());
+        assert_eq!(low.filler_bucket(), ThinkingFillerBucket::Soft);
+
+        // 4. Casual everyday short chat.
+        let casual = classify_conversation_context(&UserUtteranceSignals {
+            text: "周末打算吃点啥",
+            audio_ms: 1_800,
+            mean_rms_db: Some(-24.0),
+            just_barged_in: false,
+        });
+        assert_eq!(casual, ConversationContext::Casual);
+        assert!(casual.should_play_thinking_filler());
+        assert_eq!(casual.filler_bucket(), ThinkingFillerBucket::Soft);
+
+        // Verify system prompt contains anti-announcer rules, context directive, and post-barge-in hint.
+        let msgs = build_escalation_chat_messages_with_context(
+            None,
+            &[],
+            "不对，说重点",
+            ConversationContext::UrgentFollowUp,
+            true,
+        );
+        let sys = msgs[0]["content"].as_str().unwrap();
+        assert!(
+            sys.contains("综上所述"),
+            "missing anti-announcer constraint"
+        );
+        assert!(
+            sys.contains(ConversationContext::UrgentFollowUp.system_prompt_directive()),
+            "missing context directive"
+        );
+        assert!(
+            sys.contains(POST_BARGE_IN_CONTINUATION_DIRECTIVE),
+            "missing post-barge-in continuation directive"
+        );
+    }
+
+    #[test]
+    fn spoken_clause_splitter_avoids_two_char_micro_cuts_and_merges_subsequent_phrases() {
+        let mut splitter = SpokenClauseSplitter::new(DEFAULT_ESCALATION_MAX_CHARS);
+        let mut clauses = splitter.push_delta("好！我们先看核心原因，");
+        clauses.extend(
+            splitter.push_delta("第一步把日志导出来，第二步看超时配置，最后重启服务就行了。"),
+        );
+        clauses.extend(splitter.finish());
+
+        assert!(
+            !clauses.iter().any(|c| count_visible_chars(c) <= 2),
+            "must never emit <=2-char micro-clauses: {clauses:?}"
+        );
+        assert!(
+            clauses[0].starts_with("好！"),
+            "short 1-char exclamation must stay attached to first clause: {clauses:?}"
+        );
+        // Subsequent short comma clauses ("第一步把日志导出来，" + "第二步看超时配置，") merge
+        // into a longer prosodic phrase instead of fragmenting at every 8-char comma.
+        assert!(
+            clauses.len() <= 3,
+            "subsequent clauses should merge into prosodic breath groups: {clauses:?}"
+        );
     }
 }

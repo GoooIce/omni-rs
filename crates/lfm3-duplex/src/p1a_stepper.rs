@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 
 use crate::{
     background_tasks::{PROACTIVE_ANNOUNCEMENT_IDLE_MS, PendingAnnouncement},
-    clause_audio::{ClauseAudioConfig, ClausePlaybackQueue, SpeakMode},
+    clause_audio::{
+        ClauseAudioConfig, ClausePlaybackQueue, DEFAULT_FILLER_CROSSFADE_MS, SpeakMode,
+        crossfade_pcm_transition,
+    },
     error::{DuplexError, Result},
     eval_io::{ChunkDecisionKind, round3},
     live_mic::LiveHistoryEntry,
@@ -31,7 +34,7 @@ use crate::{
     },
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
-        AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,
+        AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,
     },
     tool_runtime::{ParsedToolCall, ToolSpec},
 };
@@ -1268,7 +1271,23 @@ where
         {
             return Ok(None);
         }
-        self.launch_speaking_entry(
+        // Capture up to 40 ms of the preempted filler's next audio so the first real reply clause
+        // crossfades smoothly out of the filler instead of hitting a hard splice.
+        let filler_tail: Option<Vec<f32>> = match &self.speak_kind {
+            ActiveSpeakKind::Filler { pending_chunks, .. }
+                if self.mode == P1aCoreMode::Speaking =>
+            {
+                let xfade_samples = (((AUDIO_OUT_SAMPLE_RATE as f32) * DEFAULT_FILLER_CROSSFADE_MS)
+                    / 1000.0)
+                    .round() as usize;
+                pending_chunks
+                    .front()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| c[..c.len().min(xfade_samples)].to_vec())
+            }
+            _ => None,
+        };
+        let mut step = self.launch_speaking_entry(
             chunk_index,
             SpeakLaunchSpec::ExternalStream {
                 turn_epoch,
@@ -1276,8 +1295,20 @@ where
                 source,
                 initial_clause,
             },
-        )
-        .map(Some)
+        )?;
+        if let (Some(tail), Some(head)) = (filler_tail.as_deref(), step.audio_pcm_24k.as_mut())
+            && !head.is_empty()
+        {
+            crossfade_pcm_transition(
+                tail,
+                head,
+                AUDIO_OUT_SAMPLE_RATE,
+                DEFAULT_FILLER_CROSSFADE_MS,
+            );
+            // Keep LiveEchoGuard reference aligned with the crossfaded waveform actually emitted.
+            self.hooks.after_step_audio(false, Some(head.as_slice()));
+        }
+        Ok(Some(step))
     }
 
     /// Appends one external Chinese clause iff an external speaking turn is active for `turn_epoch`.

@@ -24,6 +24,12 @@ use crate::{
 pub const ACOUSTIC_FEAT_DIM_V2: usize = 14;
 /// Extra speaking-elapsed feature dimension for `BargeInGateV2`.
 pub const BARGE_EXTRA_DIM: usize = 2;
+/// Offline `eval-p1a` default backchannel cooldown (`12` chunks = `1.92 s`), preserving E03/E04 parity.
+pub const DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS: usize = 12;
+/// Live `serve-p1a` default backchannel cooldown (`25` chunks = `4.0 s`) to prevent over-frequent interjections.
+pub const DEFAULT_LIVE_BC_COOLDOWN_CHUNKS: usize = 25;
+/// Upper safety cap for configurable backchannel cooldown in 160 ms chunks (`96 s`).
+pub const MAX_BC_COOLDOWN_CHUNKS: usize = 600;
 
 /// Architecture and val-calibrated inference configuration for `P1aGatesV2`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,7 +170,7 @@ fn default_tau_bc() -> f32 {
     0.42
 }
 fn default_bc_cooldown() -> usize {
-    12
+    DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS
 }
 fn default_bc_min_turn() -> usize {
     8

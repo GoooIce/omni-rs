@@ -33,7 +33,13 @@ pub use background_tasks::{
     BackendDelegationConfig, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
     DEFAULT_BACKEND_TIMEOUT_SECS,
 };
-pub use clause_audio::{ClauseAudioConfig, SpeakMode};
+pub use clause_audio::{
+    ClauseAudioConfig, ClauseSplitPolicy, DEFAULT_CLAUSE_MAX_CHARS, DEFAULT_COMMA_PAUSE_MS,
+    DEFAULT_ESCALATION_CLAUSE_MAX_CHARS, DEFAULT_ESCALATION_FIRST_CLAUSE_MAX_CHARS,
+    DEFAULT_FILLER_CROSSFADE_MS, DEFAULT_FIRST_CLAUSE_MAX_CHARS, DEFAULT_SENTENCE_PAUSE_MS,
+    MAX_INTER_CLAUSE_PAUSE_MS, SpeakMode, crossfade_pcm_transition,
+    ends_with_prohibited_zh_boundary, find_clause_split_byte, should_cut_clause,
+};
 pub use error::{DuplexError, Result};
 pub use eval_io::{
     ChunkDecisionKind, EpisodePrediction, EpisodeRecord, load_episodes_jsonl, percentile,
@@ -44,8 +50,21 @@ pub use live_session::{
     ConversationContextSnapshot, LiveP1aChunkOutput, LiveSessionRuntimeStats, LiveUserTranscript,
     P1aLiveState,
 };
-pub use p1a_engine::{P1aDuplexEngine, P1aEpisodeOutput, P1aEvalSummary, summarize_p1a_outputs};
-pub use p1a_gate::{P1aGateConfigV2, P1aGatesV2};
+pub use model_escalation::{
+    ConversationContext, MODEL_ESCALATION_SYSTEM_PROMPT, POST_BARGE_IN_CONTINUATION_DIRECTIVE,
+    SpokenClauseSplitter, UserUtteranceSignals, build_escalation_chat_messages,
+    build_escalation_chat_messages_with_context, build_escalation_system_prompt,
+    classify_conversation_context,
+};
+pub use p1a_engine::{
+    BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES, P1aDuplexEngine,
+    P1aEpisodeOutput, P1aEvalSummary, backchannel_gain_linear, postprocess_backchannel_pcm,
+    summarize_p1a_outputs,
+};
+pub use p1a_gate::{
+    DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS,
+    P1aGateConfigV2, P1aGatesV2,
+};
 pub use p1a_protocol::{
     AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
     ToolSideEffect,
@@ -65,4 +84,9 @@ pub use runtime::{
     validate_front_model_spec, validate_front_model_spec_with_policy,
     validate_front_model_with_policy, validate_front_text_model,
     validate_front_text_model_with_policy,
+};
+pub use tool_runtime::{
+    FillerAudioCache, FillerKind, PronunciationTable, THINKING_FILLER_PHRASES,
+    ThinkingFillerBucket, normalize_for_spoken_tts, normalize_for_spoken_tts_with_table,
+    trim_filler_tail_pcm,
 };

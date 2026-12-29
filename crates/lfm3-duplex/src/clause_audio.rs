@@ -10,16 +10,32 @@ use crate::error::{DuplexError, Result};
 /// Official LFM3-Omni single-speaker Chinese female `audio` mode TTS prompt.
 pub const P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT: &str =
     "Perform TTS in Chinese using a female voice.";
-/// Default soft visible-character budget for the first clause (`ClauseAudio` TTFA).
-pub const DEFAULT_FIRST_CLAUSE_MAX_CHARS: usize = 16;
-/// Default soft visible-character budget for subsequent clauses.
-pub const DEFAULT_CLAUSE_MAX_CHARS: usize = 24;
+/// Default soft visible-character budget for the first clause (`ClauseAudio` TTFA: `10–14` chars).
+pub const DEFAULT_FIRST_CLAUSE_MAX_CHARS: usize = 12;
+/// Default soft visible-character budget for subsequent clauses (local 2B prosodic phrase: `24–30` chars).
+pub const DEFAULT_CLAUSE_MAX_CHARS: usize = 28;
+/// Default soft visible-character budget for the first clause in foreground `Model escalation`.
+pub const DEFAULT_ESCALATION_FIRST_CLAUSE_MAX_CHARS: usize = 14;
+/// Default soft visible-character budget for subsequent clauses in foreground `Model escalation` (`28–36` chars).
+pub const DEFAULT_ESCALATION_CLAUSE_MAX_CHARS: usize = 32;
+/// Minimum visible characters before punctuation triggers the first clause (prevents 2-char micro-cuts).
+pub const DEFAULT_MIN_FIRST_CLAUSE_CHARS: usize = 4;
+/// Minimum visible characters before punctuation triggers subsequent clauses.
+pub const DEFAULT_MIN_CLAUSE_CHARS: usize = 6;
 /// Minimum allowed visible-character budget for the first clause.
 pub const MIN_FIRST_CLAUSE_MAX_CHARS: usize = 6;
 /// Minimum allowed visible-character budget for subsequent clauses.
 pub const MIN_CLAUSE_MAX_CHARS: usize = 8;
 /// Upper safety cap for clause visible-character budgets.
 pub const MAX_CLAUSE_MAX_CHARS: usize = 256;
+/// Default natural intra-sentence comma pause (`95–115 ms`).
+pub const DEFAULT_COMMA_PAUSE_MS: usize = 105;
+/// Default natural sentence-ending breath pause (`240–280 ms`).
+pub const DEFAULT_SENTENCE_PAUSE_MS: usize = 260;
+/// Configurable upper safety cap for inter-clause pauses (`ms`).
+pub const MAX_INTER_CLAUSE_PAUSE_MS: usize = 600;
+/// Default raised-cosine crossfade duration (`ms`) when handing off filler audio into first reply clause.
+pub const DEFAULT_FILLER_CROSSFADE_MS: f32 = 40.0;
 
 /// Speaking generation strategy used by `P1aDuplexEngine` and `LiveP1aSession`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +93,13 @@ pub struct ClauseAudioConfig {
     pub comma_pause_ms: usize,
     /// Natural pause inserted after sentence-ending punctuation (ms).
     pub sentence_pause_ms: usize,
+    /// Configurable upper bound applied to inter-clause pauses (ms).
+    #[serde(default = "default_max_pause_ms")]
+    pub max_pause_ms: usize,
+}
+
+fn default_max_pause_ms() -> usize {
+    MAX_INTER_CLAUSE_PAUSE_MS
 }
 
 impl Default for ClauseAudioConfig {
@@ -84,15 +107,58 @@ impl Default for ClauseAudioConfig {
         Self {
             first_clause_max_chars: DEFAULT_FIRST_CLAUSE_MAX_CHARS,
             clause_max_chars: DEFAULT_CLAUSE_MAX_CHARS,
-            min_clause_chars: MIN_FIRST_CLAUSE_MAX_CHARS,
+            min_clause_chars: DEFAULT_MIN_CLAUSE_CHARS,
             max_turn_text_tokens: 128,
             max_frames_per_clause: 150,
             silence_thresh_db: -42.0,
             edge_pad_ms: 25.0,
             fade_ms: 15.0,
-            comma_pause_ms: 115,
-            sentence_pause_ms: 180,
+            comma_pause_ms: DEFAULT_COMMA_PAUSE_MS,
+            sentence_pause_ms: DEFAULT_SENTENCE_PAUSE_MS,
+            max_pause_ms: MAX_INTER_CLAUSE_PAUSE_MS,
         }
+    }
+}
+
+/// Shared pure-function clause-splitting policy unifying `ClauseAudio` (local 2B) and
+/// `SpokenClauseSplitter` (foreground `Model escalation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClauseSplitPolicy {
+    pub first_clause_max_chars: usize,
+    pub clause_max_chars: usize,
+    pub min_first_clause_chars: usize,
+    pub min_clause_chars: usize,
+    pub allow_newline_strong_break: bool,
+}
+
+impl ClauseSplitPolicy {
+    pub fn from_clause_audio_config(cfg: ClauseAudioConfig) -> Self {
+        Self {
+            first_clause_max_chars: cfg.first_clause_max_chars.max(MIN_FIRST_CLAUSE_MAX_CHARS),
+            clause_max_chars: cfg.clause_max_chars.max(MIN_CLAUSE_MAX_CHARS),
+            min_first_clause_chars: cfg
+                .min_clause_chars
+                .clamp(4, DEFAULT_MIN_FIRST_CLAUSE_CHARS),
+            min_clause_chars: cfg.min_clause_chars.max(4),
+            allow_newline_strong_break: false,
+        }
+    }
+
+    pub fn escalation_default() -> Self {
+        Self {
+            first_clause_max_chars: DEFAULT_ESCALATION_FIRST_CLAUSE_MAX_CHARS,
+            clause_max_chars: DEFAULT_ESCALATION_CLAUSE_MAX_CHARS,
+            min_first_clause_chars: DEFAULT_MIN_FIRST_CLAUSE_CHARS,
+            min_clause_chars: DEFAULT_MIN_CLAUSE_CHARS,
+            allow_newline_strong_break: true,
+        }
+    }
+
+    /// Minimum visible chars before a comma triggers a flush on subsequent clauses,
+    /// allowing short comma-separated sub-clauses to merge into one natural breath group.
+    #[inline]
+    pub fn subsequent_comma_min_chars(self) -> usize {
+        (self.clause_max_chars / 2).max(self.min_clause_chars)
     }
 }
 
@@ -110,13 +176,149 @@ fn is_ascii_word_interior(c: char) -> bool {
 }
 
 #[inline]
-fn is_zh_clause_punct(c: char) -> bool {
-    matches!(c, '，' | '。' | '！' | '？' | '；')
+fn is_zh_strong_punct(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '；')
+}
+
+#[inline]
+fn is_zh_soft_punct(c: char) -> bool {
+    matches!(c, '，' | '：')
 }
 
 #[inline]
 fn is_sentence_end_punct(c: char) -> bool {
     matches!(c, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';')
+}
+
+/// Returns `true` if `trimmed` ends with a Chinese function word, preposition, conjunction,
+/// or incomplete weekday prefix where cutting would break prosody.
+pub fn ends_with_prohibited_zh_boundary(trimmed: &str) -> bool {
+    const PROHIBITED_TWO_CHAR: [&str; 5] = ["如果", "因为", "但是", "所以", "星期"];
+    if PROHIBITED_TWO_CHAR
+        .iter()
+        .any(|suffix| trimmed.ends_with(suffix))
+    {
+        return true;
+    }
+    matches!(
+        trimmed.chars().last(),
+        Some('的' | '地' | '得' | '在' | '把' | '被' | '和' | '与' | '或' | '星')
+    )
+}
+
+#[inline]
+fn is_zh_unit_first_char(c: char) -> bool {
+    matches!(
+        c,
+        '度' | '年'
+            | '月'
+            | '日'
+            | '号'
+            | '点'
+            | '分'
+            | '秒'
+            | '时'
+            | '天'
+            | '周'
+            | '岁'
+            | '元'
+            | '块'
+            | '角'
+            | '毛'
+            | '米'
+            | '厘'
+            | '毫'
+            | '千'
+            | '百'
+            | '万'
+            | '亿'
+            | '克'
+            | '斤'
+            | '两'
+            | '吨'
+            | '升'
+            | '个'
+            | '次'
+            | '倍'
+            | '成'
+            | '折'
+            | '条'
+            | '步'
+            | '种'
+            | '套'
+            | '件'
+            | '份'
+            | '家'
+            | '名'
+            | '位'
+            | '人'
+            | '台'
+            | '辆'
+            | '页'
+            | '行'
+            | '字'
+            | '句'
+            | '层'
+            | '楼'
+            | '级'
+            | '届'
+            | '期'
+            | '轮'
+            | '组'
+            | '项'
+            | '张'
+            | '本'
+            | '支'
+            | '根'
+            | '颗'
+            | '粒'
+            | '杯'
+            | '瓶'
+            | '碗'
+            | '盘'
+            | '盒'
+            | '袋'
+            | '箱'
+            | '包'
+            | '小'
+            | '公'
+            | '摄'
+            | '华'
+            | '平'
+            | '立'
+            | '兆'
+            | '吉'
+            | '赫'
+            | '帧'
+            | '瓦'
+            | '伏'
+            | '安'
+    )
+}
+
+#[inline]
+fn is_zh_two_char_unit_lead(c: char) -> bool {
+    matches!(
+        c,
+        '分' | '小' | '公' | '厘' | '毫' | '摄' | '华' | '平' | '立'
+    )
+}
+
+/// Returns `true` when cutting between `prev` and `next` would tear apart a number+unit pair
+/// (e.g. `160ms`, `24kHz`, `20°C`, `85%`, `20度`, `30分钟`, `100元`) or an ASCII token.
+pub fn is_unbreakable_token_pair(prev: char, next: char) -> bool {
+    if is_ascii_word_interior(prev) && is_ascii_word_interior(next) {
+        return true;
+    }
+    if (prev.is_ascii_digit() || prev == '.')
+        && (matches!(next, '%' | '％' | '°' | '℃' | '℉') || is_zh_unit_first_char(next))
+    {
+        return true;
+    }
+    if prev == '°' && matches!(next, 'C' | 'c' | 'F' | 'f') {
+        return true;
+    }
+    false
 }
 
 /// Counts visible content characters (Hanzi + ASCII alphanumerics), ignoring whitespace and punctuation.
@@ -126,8 +328,178 @@ pub fn count_visible_chars(text: &str) -> usize {
         .count()
 }
 
+fn is_safe_soft_cap_prefix(trimmed: &str, next_char: Option<char>) -> bool {
+    let mut chars = trimmed.chars().rev();
+    let Some(last) = chars.next() else {
+        return false;
+    };
+    let prev = chars.next();
+
+    if ends_with_prohibited_zh_boundary(trimmed) {
+        return false;
+    }
+    if let Some(next) = next_char {
+        if is_unbreakable_token_pair(last, next) {
+            return false;
+        }
+        // Keep two-character Chinese units following digits intact (e.g. "30分|钟", "2小|时").
+        if prev.is_some_and(|p| p.is_ascii_digit())
+            && is_zh_two_char_unit_lead(last)
+            && is_cjk(next)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // No lookahead available (token-by-token streaming): avoid ending on any ASCII token interior
+    // (including digits that might precede a unit), avoid cutting right after the first char of
+    // a new CJK word or a 2-char Chinese unit after digits.
+    if is_ascii_word_interior(last) {
+        return false;
+    }
+    if prev.is_some_and(|p| p.is_ascii_digit()) && is_zh_two_char_unit_lead(last) {
+        return false;
+    }
+    let starts_new_cjk_word = is_cjk(last) && prev.is_some_and(|p| !is_cjk(p));
+    !starts_new_cjk_word
+}
+
+/// Shared pure-function streaming split finder used by `SpokenClauseSplitter` (and aligned with
+/// `should_cut_clause`). Returns the byte offset of the earliest clean clause boundary in `text`,
+/// respecting:
+/// - Compact first clause (`first_clause_max_chars`, no `< 4`-char micro-cuts on strong punct);
+/// - Prosodic phrase merging on subsequent clauses (delaying comma cuts until half the phrase budget);
+/// - Hard bans on splitting Chinese function words/conjunctions, English/code-switching tokens,
+///   number+unit pairs, and unclosed inline Markdown/LaTeX markup.
+pub fn find_clause_split_byte(
+    text: &str,
+    is_first_clause: bool,
+    policy: ClauseSplitPolicy,
+) -> Option<usize> {
+    if text.contains('\u{FFFD}') {
+        return None;
+    }
+
+    let min_strong = if is_first_clause {
+        policy.min_first_clause_chars
+    } else {
+        policy.min_clause_chars
+    };
+    let min_soft = if is_first_clause {
+        policy.min_first_clause_chars
+    } else {
+        policy.subsequent_comma_min_chars()
+    };
+    let soft_max = if is_first_clause {
+        policy.first_clause_max_chars
+    } else {
+        policy.clause_max_chars
+    };
+
+    let mut visible = 0usize;
+    let mut last_soft_break: Option<usize> = None;
+    let mut last_space_break: Option<usize> = None;
+    let mut last_safe_cjk_break: Option<usize> = None;
+    let mut dollar_count = 0usize;
+    let mut open_bracket = false;
+    let mut prev_char: Option<char> = None;
+
+    let mut iter = text.char_indices().peekable();
+    while let Some((byte_idx, ch)) = iter.next() {
+        let end_idx = byte_idx + ch.len_utf8();
+        let next_char = iter.peek().map(|&(_, c)| c);
+
+        if ch == '$' {
+            dollar_count += 1;
+        } else if ch == '[' {
+            open_bracket = true;
+        } else if ch == ')' && open_bracket {
+            open_bracket = false;
+        }
+        let inside_unclosed_markup = (dollar_count % 2 == 1) || open_bracket;
+
+        if is_cjk(ch) || ch.is_ascii_alphanumeric() {
+            visible += 1;
+        }
+
+        if !inside_unclosed_markup {
+            let is_strong = is_zh_strong_punct(ch)
+                || matches!(ch, '!' | '?' | ';')
+                || (ch == '.' && prev_char.is_some_and(is_cjk))
+                || (policy.allow_newline_strong_break && ch == '\n');
+            if is_strong && visible >= min_strong {
+                return Some(end_idx);
+            }
+
+            let is_comma_like = is_zh_soft_punct(ch)
+                || (ch == ',' && !prev_char.is_some_and(|p| p.is_ascii_digit()))
+                || (ch == ':'
+                    && !prev_char.is_some_and(|p| p.is_ascii_alphanumeric())
+                    && !next_char.is_some_and(|n| n.is_ascii_alphanumeric()));
+            if is_comma_like {
+                if visible >= min_soft {
+                    return Some(end_idx);
+                }
+                if visible >= policy.min_first_clause_chars {
+                    last_soft_break = Some(end_idx);
+                }
+            } else if ch == '、' && visible >= policy.min_first_clause_chars {
+                last_soft_break = Some(end_idx);
+            }
+
+            if ch == ' ' && visible >= soft_max / 2 {
+                let prefix = text[..byte_idx].trim_end();
+                if !prefix.is_empty()
+                    && !ends_with_prohibited_zh_boundary(prefix)
+                    && !prefix
+                        .chars()
+                        .last()
+                        .is_some_and(|p| next_char.is_some_and(|n| is_unbreakable_token_pair(p, n)))
+                {
+                    last_space_break = Some(end_idx);
+                }
+            }
+
+            if visible >= soft_max.saturating_sub(4) && is_cjk(ch) {
+                let prefix = text[..end_idx].trim_end();
+                if is_safe_soft_cap_prefix(prefix, next_char) {
+                    last_safe_cjk_break = Some(end_idx);
+                }
+            }
+        }
+
+        if visible >= soft_max {
+            if let Some(sb) = last_soft_break {
+                return Some(sb);
+            }
+            if let Some(sp) = last_space_break {
+                return Some(sp);
+            }
+            if !inside_unclosed_markup {
+                let prefix = text[..end_idx].trim_end();
+                if is_safe_soft_cap_prefix(prefix, next_char) {
+                    return Some(end_idx);
+                }
+                if visible >= soft_max.saturating_add(6)
+                    && let Some(cb) = last_safe_cjk_break
+                {
+                    return Some(cb);
+                }
+            }
+            if visible >= soft_max.saturating_add(if inside_unclosed_markup { 24 } else { 16 }) {
+                return Some(end_idx);
+            }
+        }
+
+        prev_char = Some(ch);
+    }
+    None
+}
+
 /// Returns `true` when `accumulated` has reached a bilingual-safe clause boundary
-/// without splitting English words, numbers, versions, file paths, or `host:port`.
+/// without splitting Chinese function words/conjunctions, English words, numbers+units,
+/// versions, file paths, or `host:port`.
 pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAudioConfig) -> bool {
     if accumulated.contains('\u{FFFD}') {
         return false;
@@ -136,6 +508,7 @@ pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAu
     if trimmed.is_empty() {
         return false;
     }
+    let policy = ClauseSplitPolicy::from_clause_audio_config(cfg);
     let vis = count_visible_chars(trimmed);
     let mut chars = trimmed.chars().rev();
     let Some(last) = chars.next() else {
@@ -143,46 +516,70 @@ pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAu
     };
     let prev = chars.next();
 
-    // 1. Natural Chinese or safe Western punctuation once minimum visible length is reached.
-    if vis >= cfg.min_clause_chars {
-        if is_zh_clause_punct(last) {
+    let min_strong = if is_first_clause {
+        policy.min_first_clause_chars
+    } else {
+        policy.min_clause_chars
+    };
+    let min_soft = if is_first_clause {
+        policy.min_first_clause_chars
+    } else {
+        policy.subsequent_comma_min_chars()
+    };
+
+    // 1. Natural strong sentence punctuation once minimum visible length is reached.
+    if vis >= min_strong {
+        if is_zh_strong_punct(last) || matches!(last, '!' | '?' | ';') {
             return true;
         }
-        if matches!(last, ',' | '!' | '?' | ';') {
-            // Avoid splitting numeric thousands like "1,000" if a digit precedes ','.
-            if !(last == ',' && prev.is_some_and(|p| p.is_ascii_digit())) {
-                return true;
-            }
-        }
-        if last == '.' {
-            // Never split on '.' inside filenames (`README.md`), versions (`3.12`), or decimals.
-            if prev.is_some_and(is_cjk) {
-                return true;
-            }
+        if last == '.' && prev.is_some_and(is_cjk) {
+            return true;
         }
     }
 
-    // 2. Soft character cap — prefer clean whitespace boundaries near the cap and avoid cutting
-    // right after the first Hanzi of a new Chinese word (e.g. "2026-12-28 星 | 期一").
+    // 2. Soft comma/colon breaks: fast on first clause for TTFA, merged into full prosodic
+    //    phrases on subsequent clauses (`vis >= clause_max_chars / 2`).
+    if vis >= min_soft {
+        if is_zh_soft_punct(last) {
+            return true;
+        }
+        if last == ',' && !prev.is_some_and(|p| p.is_ascii_digit()) {
+            return true;
+        }
+        if last == ':' && !prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+
+    // 3. Soft character cap — prefer clean whitespace boundaries near the cap while respecting
+    //    prohibited Chinese function-word endings, ASCII tokens, and number+unit boundaries.
     let soft_cap = if is_first_clause {
-        cfg.first_clause_max_chars
+        policy.first_clause_max_chars
     } else {
-        cfg.clause_max_chars
+        policy.clause_max_chars
     };
     let ends_with_ws = accumulated.chars().last().is_some_and(char::is_whitespace);
-    if ends_with_ws && vis >= cfg.min_clause_chars && vis >= soft_cap.saturating_sub(3) {
+    if ends_with_ws
+        && vis >= policy.min_first_clause_chars
+        && vis >= soft_cap.saturating_sub(3)
+        && !ends_with_prohibited_zh_boundary(trimmed)
+        && !last.is_ascii_digit()
+    {
         return true;
     }
     if vis >= soft_cap {
-        if ends_with_ws {
+        if ends_with_ws && !ends_with_prohibited_zh_boundary(trimmed) && !last.is_ascii_digit() {
             return true;
         }
-        if !is_ascii_word_interior(last) {
-            let starts_new_cjk_word = is_cjk(last) && prev.is_some_and(|p| !is_cjk(p));
-            let mid_weekday_word = trimmed.ends_with('星') || trimmed.ends_with("星期");
-            if (!starts_new_cjk_word && !mid_weekday_word) || vis >= soft_cap.saturating_add(4) {
-                return true;
-            }
+        if is_safe_soft_cap_prefix(trimmed, None) {
+            return true;
+        }
+        // Gentle overflow valve if a prohibited word or CJK word start sits right at soft_cap.
+        if !is_ascii_word_interior(last)
+            && !ends_with_prohibited_zh_boundary(trimmed)
+            && vis >= soft_cap.saturating_add(4)
+        {
+            return true;
         }
         // Hard safety valve so an unpunctuated huge ASCII token cannot buffer indefinitely.
         if vis >= soft_cap.saturating_add(16) {
@@ -223,18 +620,27 @@ pub fn split_text_into_clauses(text: &str, cfg: ClauseAudioConfig) -> Vec<String
     out
 }
 
-/// Computes natural inter-clause silence pause length in samples at `sample_rate`.
+/// Computes natural inter-clause silence pause length in samples at `sample_rate`,
+/// distinguishing light intra-sentence comma breaks (`comma_pause_ms`, default `105 ms`) from
+/// full sentence-ending breath pauses (`sentence_pause_ms`, default `260 ms`), clamped by
+/// `cfg.max_pause_ms`.
 pub fn inter_clause_pause_samples(
     clause_text: &str,
     sample_rate: u32,
     cfg: ClauseAudioConfig,
 ) -> usize {
     let last = clause_text.trim_end().chars().last().unwrap_or('，');
-    let ms = if is_sentence_end_punct(last) {
+    let raw_ms = if is_sentence_end_punct(last) {
         cfg.sentence_pause_ms
     } else {
         cfg.comma_pause_ms
     };
+    let cap = if cfg.max_pause_ms == 0 {
+        MAX_INTER_CLAUSE_PAUSE_MS
+    } else {
+        cfg.max_pause_ms
+    };
+    let ms = raw_ms.min(cap);
     ((sample_rate as usize) * ms) / 1000
 }
 
@@ -325,6 +731,36 @@ pub fn apply_cosine_fade_out(pcm: &mut [f32], sample_rate: u32, fade_ms: f32) {
         let gain = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
         pcm[start + i] *= gain;
     }
+}
+
+/// Blends the trailing `crossfade_ms` window of `tail` (e.g. a preempted filler chunk) into the
+/// opening of `head` (e.g. the first real reply clause) with complementary raised-cosine gains so
+/// the filler-to-reply handoff has zero silence cliff or click. Returns the number of samples
+/// crossfaded.
+pub fn crossfade_pcm_transition(
+    tail: &[f32],
+    head: &mut [f32],
+    sample_rate: u32,
+    crossfade_ms: f32,
+) -> usize {
+    if head.is_empty() {
+        return 0;
+    }
+    let requested = (((sample_rate as f32) * crossfade_ms) / 1000.0).round() as usize;
+    let n = requested.min(tail.len()).min(head.len());
+    if n <= 1 {
+        apply_cosine_fade_in(head, sample_rate, crossfade_ms.min(20.0));
+        return 0;
+    }
+    let tail_slice = &tail[tail.len() - n..];
+    let denom = (n - 1) as f32;
+    for i in 0..n {
+        let t = (i as f32) / denom;
+        let fade_out = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+        let fade_in = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+        head[i] = (tail_slice[i] * fade_out + head[i] * fade_in).clamp(-1.0, 1.0);
+    }
+    n
 }
 
 /// Applies complete clause post-processing (leading+trailing silence trim + cosine fades)
@@ -571,5 +1007,126 @@ mod tests {
                 "must not cut mid-weekday in {text:?}: {clauses:?}"
             );
         }
+    }
+
+    #[test]
+    fn unified_splitter_enforces_first_short_subsequent_merged_and_prohibited_zh_boundaries() {
+        let cfg = ClauseAudioConfig::default();
+        assert_eq!(cfg.first_clause_max_chars, DEFAULT_FIRST_CLAUSE_MAX_CHARS);
+        assert_eq!(cfg.clause_max_chars, DEFAULT_CLAUSE_MAX_CHARS);
+        assert!((10..=14).contains(&cfg.first_clause_max_chars));
+        assert!((24..=30).contains(&cfg.clause_max_chars));
+
+        // 1. No isolated cut after prohibited Chinese function words / conjunctions.
+        for bad in [
+            "系统默认的",
+            "快速地",
+            "跑得",
+            "我们在",
+            "你把",
+            "任务被",
+            "苹果和",
+            "理论与",
+            "开源或",
+            "如果你",
+            "其实如果",
+            "主要因为",
+            "不过但是",
+            "最后所以",
+        ] {
+            let is_bad = ends_with_prohibited_zh_boundary(bad);
+            if bad == "如果你" {
+                assert!(!is_bad);
+            } else {
+                assert!(is_bad, "expected prohibited boundary for {bad:?}");
+            }
+        }
+
+        // Long unpunctuated sentence containing prohibited words right around soft_cap.
+        let unpunctuated = "今天早上我们在会议室讨论了关于全双工语音和音频延迟如果因为网络波动但是所以结果还是稳定的";
+        let clauses = split_text_into_clauses(unpunctuated, cfg);
+        assert!(clauses.len() >= 2);
+        assert!(
+            count_visible_chars(&clauses[0]) <= cfg.first_clause_max_chars + 4,
+            "first clause should stay compact for TTFA: {:?}",
+            clauses[0]
+        );
+        for c in &clauses[..clauses.len().saturating_sub(1)] {
+            assert!(
+                !ends_with_prohibited_zh_boundary(c.trim_end()),
+                "clause ended on prohibited Chinese function word/conjunction: {clauses:?}"
+            );
+        }
+
+        // 2. Number + unit pairs must never be split across clauses.
+        let with_units = "这套流式链路每帧大约160ms，采样率保持在24kHz，室温大概20°C，跑完大概需要30分钟左右，预算不超过100元。";
+        let unit_clauses = split_text_into_clauses(with_units, cfg);
+        for tok in ["160ms", "24kHz", "20°C", "30分钟", "100元"] {
+            assert!(
+                unit_clauses.iter().any(|c| c.contains(tok)),
+                "number+unit {tok:?} split across clauses: {unit_clauses:?}"
+            );
+        }
+
+        // 3. No 2-char strong-punct micro-cutting.
+        let short_exclaim = "好！我们先把核心配置检查一遍，确认没有报错再继续部署。";
+        let exclaim_clauses = split_text_into_clauses(short_exclaim, cfg);
+        assert!(
+            !exclaim_clauses.iter().any(|c| count_visible_chars(c) <= 2),
+            "must not emit <=2-char micro-clause: {exclaim_clauses:?}"
+        );
+
+        // 4. Subsequent short comma sub-clauses merge into one prosodic phrase instead of
+        //    cutting at every 6-8 char comma.
+        let multi = "先把结论告诉你，白天温度大概二十度，晚上稍微有点凉，出门带件薄外套就行。";
+        let multi_clauses = split_text_into_clauses(multi, cfg);
+        assert_eq!(multi_clauses[0], "先把结论告诉你，");
+        assert!(
+            multi_clauses.len() <= 3,
+            "subsequent comma sub-clauses should merge naturally: {multi_clauses:?}"
+        );
+    }
+
+    #[test]
+    fn inter_clause_pause_tiers_and_filler_crossfade_transition_are_bounded_and_smooth() {
+        let sr = 24_000_u32;
+        let cfg = ClauseAudioConfig::default();
+        assert!((95..=115).contains(&cfg.comma_pause_ms));
+        assert!((240..=280).contains(&cfg.sentence_pause_ms));
+
+        let comma_samples = inter_clause_pause_samples("先说第一点，", sr, cfg);
+        let sent_samples = inter_clause_pause_samples("这里先讲完。", sr, cfg);
+        assert_eq!(comma_samples, (sr as usize * cfg.comma_pause_ms) / 1000);
+        assert_eq!(sent_samples, (sr as usize * cfg.sentence_pause_ms) / 1000);
+        assert!(sent_samples > comma_samples * 2);
+
+        // Configurable upper cap clamps oversized pauses cleanly.
+        let capped_cfg = ClauseAudioConfig {
+            sentence_pause_ms: 2_000,
+            max_pause_ms: 300,
+            ..cfg
+        };
+        assert_eq!(
+            inter_clause_pause_samples("结尾。", sr, capped_cfg),
+            (sr as usize * 300) / 1000
+        );
+
+        // 40 ms crossfade blends tail -> head seamlessly without clipping or hard jump.
+        let tail = vec![0.4_f32; 1200];
+        let mut head = vec![-0.4_f32; 2400];
+        let xfade_n = crossfade_pcm_transition(&tail, &mut head, sr, DEFAULT_FILLER_CROSSFADE_MS);
+        assert_eq!(xfade_n, 960);
+        assert!(
+            (head[0] - 0.4).abs() < 1e-4,
+            "must start seamlessly at tail level"
+        );
+        assert!(
+            (head[xfade_n - 1] - (-0.4)).abs() < 1e-4,
+            "must end seamlessly at head level"
+        );
+        assert!(
+            head[xfade_n / 2].abs() < 0.05,
+            "midpoint cancels symmetrically"
+        );
     }
 }
