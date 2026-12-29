@@ -665,16 +665,20 @@ pub fn inter_clause_pause_samples_with_harness(
     inter_clause_pause_samples(clause_text, sample_rate, harness.clause_audio_config())
 }
 
-/// Splits a complete string into bilingual-safe clauses using the exact streaming boundary rule,
-/// merging any tiny trailing fragment (`< min_clause_chars`) into the previous clause.
-#[cfg(test)]
-pub fn split_text_into_clauses(text: &str, cfg: ClauseAudioConfig) -> Vec<String> {
+/// Splits a complete string into bilingual-safe clauses using the exact streaming boundary rule
+/// governed by `harness`, merging any tiny trailing fragment (`< min_clause_chars`) into the
+/// previous clause.
+pub fn split_text_into_clauses_with_harness(
+    text: &str,
+    cfg: ClauseAudioConfig,
+    harness: &ExecutionHarness,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut buf = String::new();
     let mut is_first = true;
     for ch in text.chars() {
         buf.push(ch);
-        if should_cut_clause(&buf, is_first, cfg) {
+        if should_cut_clause_with_harness(&buf, is_first, cfg, harness) {
             let s = buf.trim().to_string();
             if !s.is_empty() {
                 out.push(s);
@@ -694,6 +698,13 @@ pub fn split_text_into_clauses(text: &str, cfg: ClauseAudioConfig) -> Vec<String
         }
     }
     out
+}
+
+/// Splits a complete string into bilingual-safe clauses using the exact streaming boundary rule,
+/// merging any tiny trailing fragment (`< min_clause_chars`) into the previous clause.
+#[cfg(test)]
+pub fn split_text_into_clauses(text: &str, cfg: ClauseAudioConfig) -> Vec<String> {
+    split_text_into_clauses_with_harness(text, cfg, &ExecutionHarness::shared_default())
 }
 
 /// Computes natural inter-clause silence pause length in samples at `sample_rate`,

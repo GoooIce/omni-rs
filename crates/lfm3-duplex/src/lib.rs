@@ -10,6 +10,7 @@ mod clause_audio;
 mod error;
 mod eval_io;
 mod execution_harness;
+mod harness_replay;
 mod http_codec;
 mod live_mic;
 mod live_session;
@@ -55,6 +56,14 @@ pub use execution_harness::{
     ExecutionHarnessError, ExecutionHarnessSnapshot, FillerPolicy, ModelEscalationPolicy,
     ToolRouterPolicy,
 };
+pub use harness_replay::{
+    ClauseSplitReplayDiff, ContextReplayDiff, HARNESS_REPLAY_FORMAT, HARNESS_REPLAY_VERSION,
+    HarnessIdentity, HarnessReplayOptions, HarnessReplayReport, HarnessReplaySummary,
+    PronunciationClauseDiff, PronunciationReplayDiff, ReplayTurnRecord, ReplayViolation,
+    ToolRouterReplayDiff, TurnReplayDiff, load_flywheel_turns_from_file,
+    parse_flywheel_events_jsonl, replay_flywheel_path, replay_turns_with_harnesses,
+    resolve_replay_events_path,
+};
 pub use live_mic::{LiveHistoryEntry, LiveMicConditionerConfig};
 pub use live_session::{
     ConversationContextSnapshot, LiveP1aChunkOutput, LiveSessionRuntimeStats, LiveUserTranscript,
@@ -98,7 +107,7 @@ pub use runtime::{
     validate_front_text_model_with_policy,
 };
 pub use tool_runtime::{
-    FillerAudioCache, FillerKind, PronunciationTable, THINKING_FILLER_PHRASES,
+    FillerAudioCache, FillerKind, PronunciationHit, PronunciationTable, THINKING_FILLER_PHRASES,
     ThinkingFillerBucket, normalize_for_spoken_tts, normalize_for_spoken_tts_with_harness,
     normalize_for_spoken_tts_with_table, trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness,
 };

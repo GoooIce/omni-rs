@@ -12,9 +12,9 @@ use clap::{Parser, Subcommand};
 use lfm3_duplex::{
     AUDIO_OUT_SAMPLE_RATE, BackendDelegationConfig, CODEBOOKS_PER_FRAME, DEFAULT_BACKEND_BASE_URL,
     DEFAULT_BACKEND_MODEL, DEFAULT_BACKEND_TIMEOUT_SECS, DuplexContract, FrontModelPolicy,
-    FrontModelSpec, LiveMicConditionerConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
-    load_episodes_jsonl, serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
-    validate_front_model_spec_with_policy,
+    FrontModelSpec, HarnessReplayOptions, LiveMicConditionerConfig, P1aDuplexEngine, P1aRunSpec,
+    P1aServerConfig, load_episodes_jsonl, replay_flywheel_path, serve_p1a, summarize_p1a_outputs,
+    transcribe_24k_batch_with_stock_lfm3, validate_front_model_spec_with_policy,
 };
 
 #[derive(Parser, Debug)]
@@ -63,6 +63,36 @@ enum Command {
     EvalP1a(Box<EvalP1aArgs>),
     /// Launch a local WebSocket + Browser AEC voice console running real-time `P1aContinuous` on frozen V14c.
     ServeP1a(Box<ServeP1aArgs>),
+    /// Zero-weight, zero-GPU, zero-network offline Execution Harness policy replay over daily flywheel traces.
+    ReplayHarness(Box<ReplayHarnessArgs>),
+}
+
+#[derive(clap::Args, Debug)]
+struct ReplayHarnessArgs {
+    /// Daily flywheel directory (containing `events.jsonl`) or direct `events.jsonl` file path.
+    #[arg(long, alias = "flywheel-dir", alias = "events-jsonl")]
+    input: Option<PathBuf>,
+    /// Positional input path (daily flywheel directory or `events.jsonl` file).
+    #[arg(value_name = "INPUT", conflicts_with = "input")]
+    positional_input: Option<PathBuf>,
+    /// Optional baseline Execution Harness JSON file (defaults to built-in zero-drift baseline).
+    #[arg(long)]
+    base_harness: Option<PathBuf>,
+    /// Candidate Execution Harness JSON file to compare against the baseline.
+    #[arg(long)]
+    candidate_harness: PathBuf,
+    /// Optional output JSON path (writes pretty JSON to stdout when omitted).
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Decision model ID written into offline `Tool router` request bodies.
+    #[arg(long, default_value = "devnas/spark-nv35/nemotron-3.5-decision-8b")]
+    decision_model: String,
+    /// Exclude foreground `Model escalation` option from offline `Tool router` criteria comparison.
+    #[arg(long)]
+    no_escalation: bool,
+    /// Exclude `delegate_background` option from offline `Tool router` criteria comparison.
+    #[arg(long)]
+    no_background_delegation: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -253,6 +283,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::EvalP1a(args) => run_eval_p1a(*args)?,
         Command::ServeP1a(args) => run_serve_p1a(*args)?,
+        Command::ReplayHarness(args) => run_replay_harness(*args)?,
+    }
+    Ok(())
+}
+
+fn run_replay_harness(args: ReplayHarnessArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let input_path = args.input.or(args.positional_input).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing replay input: provide <INPUT> or --input <flywheel_dir_or_events_jsonl>",
+        )
+    })?;
+    let options = HarnessReplayOptions {
+        decision_model: args.decision_model,
+        allow_escalation: !args.no_escalation,
+        allow_background_delegation: !args.no_background_delegation,
+    };
+    let report = replay_flywheel_path(
+        &input_path,
+        args.base_harness.as_deref(),
+        &args.candidate_harness,
+        &options,
+    )?;
+    let rendered = serde_json::to_string_pretty(&report)?;
+    if let Some(ref out_path) = args.output {
+        write_parent_dir(out_path)?;
+        fs::write(out_path, format!("{rendered}\n"))?;
+    } else {
+        println!("{rendered}");
     }
     Ok(())
 }
@@ -536,6 +595,35 @@ mod tests {
                 .expect("parse check-policy")
                 .command,
             Command::CheckPolicy { json: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "lfm3-duplex",
+                "replay-harness",
+                "flywheel/events.jsonl",
+                "--candidate-harness",
+                "cand.json"
+            ])
+            .expect("parse positional replay-harness")
+            .command,
+            Command::ReplayHarness(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "lfm3-duplex",
+                "replay-harness",
+                "--input",
+                "flywheel_dir",
+                "--base-harness",
+                "base.json",
+                "--candidate-harness",
+                "cand.json",
+                "--output",
+                "report.json"
+            ])
+            .expect("parse flagged replay-harness")
+            .command,
+            Command::ReplayHarness(_)
         ));
     }
 

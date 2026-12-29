@@ -1006,6 +1006,14 @@ pub fn trim_tool_response(raw: &str) -> String {
     out
 }
 
+/// One deterministic replacement match recorded by [`PronunciationTable::apply_with_hits`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PronunciationHit {
+    pub source: String,
+    pub spoken: String,
+    pub count: usize,
+}
+
 /// Optional deterministic personal pronunciation replacement table (`key -> spoken`).
 ///
 /// Empty by default (zero runtime overhead on the hot path); entries are matched longest-key-first
@@ -1069,11 +1077,18 @@ impl PronunciationTable {
 
     /// Applies deterministic longest-first replacements, honoring ASCII token boundaries for ASCII keys.
     pub fn apply(&self, text: &str) -> String {
+        self.apply_with_hits(text).0
+    }
+
+    /// Applies deterministic longest-first replacements and returns both the rewritten text and
+    /// deterministic per-entry hit counts.
+    pub fn apply_with_hits(&self, text: &str) -> (String, Vec<PronunciationHit>) {
         if self.entries.is_empty() || text.is_empty() {
-            return text.to_string();
+            return (text.to_string(), Vec::new());
         }
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len() + 16);
+        let mut hit_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         let mut i = 0usize;
         while i < bytes.len() {
             let rest = &text[i..];
@@ -1089,20 +1104,29 @@ impl PronunciationTable {
                             continue;
                         }
                     }
-                    matched = Some((k.len(), v.as_str()));
+                    matched = Some((k.as_str(), v.as_str()));
                     break;
                 }
             }
-            if let Some((consumed, replacement)) = matched {
+            if let Some((source, replacement)) = matched {
+                *hit_counts.entry((source, replacement)).or_insert(0) += 1;
                 out.push_str(replacement);
-                i += consumed;
+                i += source.len();
             } else {
                 let ch = rest.chars().next().expect("valid utf8 boundary");
                 out.push(ch);
                 i += ch.len_utf8();
             }
         }
-        out
+        let hits = hit_counts
+            .into_iter()
+            .map(|((source, spoken), count)| PronunciationHit {
+                source: source.to_string(),
+                spoken: spoken.to_string(),
+                count,
+            })
+            .collect();
+        (out, hits)
     }
 }
 

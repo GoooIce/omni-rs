@@ -674,3 +674,201 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
         } if user_text == "你好呀" && assistant_text == "你好"
     ));
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn replay_harness_cli_end_to_end_self_zero_diff_candidate_diffs_and_readonly_flywheel() {
+    use std::process::Command;
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "lfm3_duplex_replay_cli_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let flywheel_dir = work_dir.join("flywheel");
+    std::fs::create_dir_all(&flywheel_dir).expect("create flywheel dir");
+
+    let events_jsonl = [
+        json!({
+            "ts": "2026-12-29T02:00:00.000Z",
+            "ws_epoch": 1,
+            "event": "user_asr",
+            "data": {
+                "turn_id": 1,
+                "turn_epoch": 1,
+                "text": "你好，帮我看下 CUDA 延迟",
+                "audio_ms": 1300,
+                "interrupted": false
+            }
+        }),
+        json!({
+            "ts": "2026-12-29T02:00:00.120Z",
+            "ws_epoch": 1,
+            "event": "unified_route_trace",
+            "data": {
+                "turn_id": 1,
+                "turn_epoch": 1,
+                "user_text": "你好，帮我看下 CUDA 延迟",
+                "resolved_route": "front_direct",
+                "context_state": "casual"
+            }
+        }),
+        json!({
+            "ts": "2026-12-29T02:00:00.240Z",
+            "ws_epoch": 1,
+            "event": "clause_emit",
+            "data": {
+                "turn_id": 1,
+                "turn_epoch": 1,
+                "response_source": "front_2b",
+                "clause_index": 0,
+                "text": "目前 CUDA 延迟很稳定，"
+            }
+        }),
+        json!({
+            "ts": "2026-12-29T02:00:00.400Z",
+            "ws_epoch": 1,
+            "event": "clause_emit",
+            "data": {
+                "turn_id": 1,
+                "turn_epoch": 1,
+                "response_source": "front_2b",
+                "clause_index": 1,
+                "text": "整体表现正常。"
+            }
+        }),
+        json!({
+            "ts": "2026-12-29T02:00:02.000Z",
+            "ws_epoch": 1,
+            "event": "user_asr",
+            "data": {
+                "turn_id": 2,
+                "turn_epoch": 2,
+                "text": "今天聊聊火星漫游故事",
+                "audio_ms": 1200,
+                "interrupted": false
+            }
+        }),
+        json!({
+            "ts": "2026-12-29T02:00:02.250Z",
+            "ws_epoch": 1,
+            "event": "clause_emit",
+            "data": {
+                "turn_id": 2,
+                "turn_epoch": 2,
+                "response_source": "front_2b",
+                "clause_index": 0,
+                "text": "好的，火星漫游方案主要分三步执行，先探测地形再采样分析。"
+            }
+        }),
+    ]
+    .into_iter()
+    .map(|v| serde_json::to_string(&v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let events_path = flywheel_dir.join("events.jsonl");
+    std::fs::write(&events_path, format!("{events_jsonl}\n")).expect("write events.jsonl");
+    let before_bytes = std::fs::read(&events_path).expect("read original events");
+
+    let default_profile = work_dir.join("default_overlay.json");
+    std::fs::write(&default_profile, "{}\n").expect("write default overlay");
+
+    let cand_profile = work_dir.join("candidate.json");
+    std::fs::write(
+        &cand_profile,
+        r#"{
+            "name": "cli-e2e-candidate",
+            "model_escalation": {
+                "context_classifier": {
+                    "analytical_zh_cues": ["火星漫游"]
+                }
+            },
+            "tool_router": {
+                "front_direct_criterion": "日常问答直出"
+            },
+            "clause_audio": {
+                "first_clause_max_chars": 24,
+                "clause_max_chars": 36,
+                "comma_pause_ms": 140
+            },
+            "pronunciation": {
+                "entries": {
+                    "CUDA": "库达"
+                }
+            }
+        }"#,
+    )
+    .expect("write candidate harness");
+
+    let bin = env!("CARGO_BIN_EXE_lfm3-duplex");
+
+    // 1. Self-comparison against built-in baseline (stdout JSON) -> 0 diffs, 0 violations.
+    let self_out = Command::new(bin)
+        .args([
+            "replay-harness",
+            flywheel_dir.to_str().unwrap(),
+            "--candidate-harness",
+            default_profile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lfm3-duplex replay-harness self");
+    assert!(
+        self_out.status.success(),
+        "replay-harness self failed: {}",
+        String::from_utf8_lossy(&self_out.stderr)
+    );
+    let self_report: lfm3_duplex::HarnessReplayReport =
+        serde_json::from_slice(&self_out.stdout).expect("parse self replay JSON");
+    assert_eq!(self_report.format, lfm3_duplex::HARNESS_REPLAY_FORMAT);
+    assert_eq!(self_report.turns_replayed, 2);
+    assert_eq!(self_report.summary.zero_diff_turns, 2);
+    assert_eq!(self_report.summary.divergent_turns, 0);
+    assert!(self_report.violations.is_empty());
+
+    // 2. Candidate comparison (--input + --output) -> detects all 4 axes cleanly.
+    let out_report_path = work_dir.join("out").join("replay_report.json");
+    let cand_out = Command::new(bin)
+        .args([
+            "replay-harness",
+            "--input",
+            flywheel_dir.to_str().unwrap(),
+            "--candidate-harness",
+            cand_profile.to_str().unwrap(),
+            "--output",
+            out_report_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lfm3-duplex replay-harness candidate");
+    assert!(
+        cand_out.status.success(),
+        "replay-harness candidate failed: {}",
+        String::from_utf8_lossy(&cand_out.stderr)
+    );
+    let cand_report: lfm3_duplex::HarnessReplayReport =
+        serde_json::from_str(&std::fs::read_to_string(&out_report_path).unwrap())
+            .expect("parse candidate replay JSON");
+    assert_eq!(cand_report.candidate_harness.name, "cli-e2e-candidate");
+    assert_eq!(cand_report.turns_replayed, 2);
+    assert_eq!(cand_report.summary.divergent_turns, 2);
+    assert_eq!(cand_report.summary.context_drift_turns, 1);
+    assert_eq!(cand_report.summary.tool_router_changed_turns, 2);
+    assert_eq!(cand_report.summary.clause_split_changed_turns, 2);
+    assert_eq!(cand_report.summary.pronunciation_changed_turns, 1);
+    assert_eq!(cand_report.summary.pronunciation_hit_total, 1);
+
+    // 3. Strictly read-only input directory verification.
+    let after_bytes = std::fs::read(&events_path).expect("read events after replay");
+    assert_eq!(before_bytes, after_bytes);
+    let entries: Vec<_> = std::fs::read_dir(&flywheel_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["events.jsonl".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
