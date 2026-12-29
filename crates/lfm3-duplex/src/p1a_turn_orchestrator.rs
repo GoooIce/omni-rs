@@ -251,11 +251,21 @@ impl TurnOrchestrator {
                 seed,
                 audio_temperature,
             } => {
-                self.cancel_all_foreground_silent(true);
+                self.cancel_all_foreground_silent(false);
+                let next_ep = if self.current_turn_epoch.load(Ordering::Acquire) > 0 {
+                    self.current_turn_epoch.fetch_add(1, Ordering::AcqRel) + 1
+                } else {
+                    0
+                };
                 self.tool_runtime.background_hub.cancel_all();
                 self.tool_runtime
                     .summary_coordinator
                     .reset_epoch(self.ws_epoch, u64::MAX);
+                self.event_logger.log(
+                    self.ws_epoch,
+                    "session_reset",
+                    json!({ "turn_epoch": next_ep }),
+                );
                 if let Ok(mut c) = self.clock.lock() {
                     c.idle_since = Some(Instant::now());
                     c.pending_idle_asr_since = None;

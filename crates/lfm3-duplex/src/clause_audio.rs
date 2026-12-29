@@ -711,6 +711,33 @@ pub fn trim_trailing_silence(
     }
 }
 
+/// Trims trailing silence on the final flushed piece of a streaming clause.
+///
+/// When `started_pcm` is `true` (active speech was already emitted in earlier streaming chunks)
+/// and the final codec flush contains no active speech above `thresh_db`, keeps at most
+/// `fade_ms` samples for a click-free fade-out instead of dumping ~140 ms of digital zeros.
+pub(crate) fn trim_streaming_clause_tail(
+    pcm: &[f32],
+    sample_rate: u32,
+    thresh_db: f32,
+    pad_ms: f32,
+    started_pcm: bool,
+    fade_ms: f32,
+) -> Vec<f32> {
+    let pad = (((sample_rate as f32) * pad_ms) / 1000.0).round() as usize;
+    if let Some((_, end)) = find_active_bounds(pcm, sample_rate, thresh_db) {
+        let keep_until = (end + pad).min(pcm.len());
+        pcm[..keep_until].to_vec()
+    } else if started_pcm {
+        let keep = ((((sample_rate as f32) * fade_ms) / 1000.0).round() as usize)
+            .max(16)
+            .min(pcm.len());
+        pcm[..keep].to_vec()
+    } else {
+        pcm.to_vec()
+    }
+}
+
 /// Applies raised-cosine fade-in at the start of `pcm` (`fade_ms`, capped at 1/4 buffer length).
 pub fn apply_cosine_fade_in(pcm: &mut [f32], sample_rate: u32, fade_ms: f32) {
     let n = ((((sample_rate as f32) * fade_ms) / 1000.0).round() as usize).min(pcm.len() / 4);
@@ -1057,15 +1084,34 @@ impl ClausePlaybackQueue {
         self.pcm_queue.extend(samples.iter().copied());
     }
 
-    /// Pushes a deterministic `-60 dBFS` comfort-noise inter-clause pause instead of digital zeros.
-    pub(crate) fn push_comfort_pause(&mut self, n_samples: usize, sample_rate: u32) {
+    /// Generates `n_samples` of deterministic `-60 dBFS` low-passed comfort noise.
+    pub(crate) fn next_comfort_noise(&mut self, n_samples: usize, sample_rate: u32) -> Vec<f32> {
         if n_samples == 0 {
-            return;
+            return Vec::new();
         }
         self.comfort_noise_seq = self.comfort_noise_seq.wrapping_add(1);
         let seed = 0x51A7_E200_u64
             .wrapping_add(self.comfort_noise_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let pause = generate_comfort_noise_pause(n_samples, sample_rate, seed);
+        generate_comfort_noise_pause(n_samples, sample_rate, seed)
+    }
+
+    /// Pushes streaming clause PCM blended with a continuous `-62 dBFS` room-tone comfort bed so
+    /// Mimi codec digital-zero frames never create `>= 30 ms` `< 1e-6` blackout gaps.
+    pub(crate) fn push_clause_pcm_with_comfort_bed(&mut self, samples: &[f32], sample_rate: u32) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut bed = self.next_comfort_noise(samples.len(), sample_rate);
+        let bed_scale = 0.794_328_2_f32; // -2 dB relative to -60 dBFS -> -62 dBFS
+        for (b, &s) in bed.iter_mut().zip(samples.iter()) {
+            *b = (s + *b * bed_scale).clamp(-CLAUSE_RMS_PEAK_CEILING, CLAUSE_RMS_PEAK_CEILING);
+        }
+        self.pcm_queue.extend(bed);
+    }
+
+    /// Pushes a deterministic `-60 dBFS` comfort-noise inter-clause pause instead of digital zeros.
+    pub(crate) fn push_comfort_pause(&mut self, n_samples: usize, sample_rate: u32) {
+        let pause = self.next_comfort_noise(n_samples, sample_rate);
         self.pcm_queue.extend(pause);
     }
 
@@ -1494,6 +1540,46 @@ mod tests {
         assert!(
             max_peak <= CLAUSE_RMS_PEAK_CEILING + 1e-5,
             "peak exceeded safety ceiling {CLAUSE_RMS_PEAK_CEILING}: {max_peak}"
+        );
+    }
+
+    #[test]
+    fn streaming_clause_tail_trim_and_comfort_bed_eliminate_codec_flush_zero_gaps() {
+        let sr = 24_000_u32;
+        let pure_zero_flush = vec![0.0_f32; 3_360];
+        let trimmed = trim_streaming_clause_tail(&pure_zero_flush, sr, -45.0, 25.0, true, 12.0);
+        assert_eq!(
+            trimmed.len(),
+            288,
+            "pure-silence streaming flush tail should trim to ~12 ms fade window"
+        );
+
+        let mut q = ClausePlaybackQueue::new();
+        let mut piece = Vec::with_capacity(5_760);
+        for i in 0..3_840 {
+            let t = (i as f32) / (sr as f32);
+            piece.push(0.20 * (2.0 * std::f32::consts::PI * 240.0 * t).sin());
+        }
+        piece.extend(std::iter::repeat_n(0.0_f32, 1_920));
+        q.push_clause_pcm_with_comfort_bed(&piece, sr);
+        q.push_clause_pcm_with_comfort_bed(&trimmed, sr);
+        q.push_comfort_pause(2_520, sr);
+        let all = q.pop_chunk(q.queued_samples());
+
+        let mut max_zero_run = 0usize;
+        let mut cur = 0usize;
+        for &s in &all[240..all.len() - 240] {
+            let q16 = ((s.clamp(-1.0, 1.0) * 32_767.0).round() as i16) as f32 / 32_768.0;
+            if q16.abs() < 1e-6 {
+                cur += 1;
+                max_zero_run = max_zero_run.max(cur);
+            } else {
+                cur = 0;
+            }
+        }
+        assert!(
+            max_zero_run < 720,
+            "PCM16 quantized stream still had a {max_zero_run}-sample zero gap"
         );
     }
 }

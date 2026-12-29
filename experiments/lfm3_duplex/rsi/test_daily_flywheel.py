@@ -261,6 +261,74 @@ class TestDailyFlywheelConsumer(unittest.TestCase):
         cats = {p["category"] for p in fb1.explicit_preferences}
         self.assertEqual(cats, {"pronunciation", "tone"})
 
+    def test_rust_post_bump_barge_in_join_session_reset_and_audio_file_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fw_dir = Path(tmp) / "fw"
+            audio_dir = fw_dir / "audio"
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = Path(tmp) / "out"
+
+            # Clean WAV saved under post-bump epoch filename (ws1_turn1_ep2_asst.wav)
+            barge_wav = audio_dir / "ws1_turn1_ep2_asst.wav"
+            _write_wav(barge_wav, _synth_clean_multiclause(sr=24000), sr=24000)
+
+            events = [
+                {"ts": "2026-12-29T12:00:00.000Z", "ws_epoch": 1, "event": "user_asr", "data": {
+                    "turn_id": 1, "turn_epoch": 1, "text": "帮我看看 git 分支怎么切",
+                }},
+                {"ts": "2026-12-29T12:00:00.100Z", "ws_epoch": 1, "event": "unified_route_trace", "data": {
+                    "turn_id": 1, "turn_epoch": 1, "user_text": "帮我看看 git 分支怎么切",
+                    "resolved_route": "escalate_foreground", "confidence": 0.98,
+                }},
+                # Rust YIELD_BARGE_IN bumps turn_epoch 1 -> 2 while keeping turn_id = 1
+                {"ts": "2026-12-29T12:00:01.300Z", "ws_epoch": 1, "event": "barge_in", "data": {
+                    "turn_id": 1, "turn_epoch": 2, "flushed_samples": 18000,
+                    "turn_audio_ms": 2800, "interrupted_source": "external_stream",
+                    "spoken_prefix": "你可以先看下状态", "flush_playback": True,
+                    "audio_file": "audio/ws1_turn1_ep2_asst.wav",
+                }},
+                {"ts": "2026-12-29T12:00:01.301Z", "ws_epoch": 1, "event": "external_speak_cancelled", "data": {
+                    "turn_epoch": 1, "source": "model_escalation", "spoken_prefix": "你可以先看下状态",
+                }},
+                {"ts": "2026-12-29T12:00:02.000Z", "ws_epoch": 1, "event": "unified_route_trace", "data": {
+                    "turn_id": 2, "turn_epoch": 3, "user_text": "不对，停一下，先 stash",
+                    "resolved_route": "escalate_foreground", "confidence": 0.99,
+                }},
+                {"ts": "2026-12-29T12:00:05.000Z", "ws_epoch": 1, "event": "session_reset", "data": {
+                    "turn_epoch": 4,
+                }},
+                {"ts": "2026-12-29T12:00:06.000Z", "ws_epoch": 1, "event": "unified_route_trace", "data": {
+                    "turn_id": 1, "turn_epoch": 5, "user_text": "现在几点了",
+                    "resolved_route": "tool:get_current_time", "confidence": 0.99,
+                }},
+            ]
+            rf = [
+                {"ts": "2026-12-29T12:00:00.100Z", "ws_epoch": 1, "turn_id": 1, "turn_epoch": 1,
+                 "user_text": "帮我看看 git 分支怎么切", "resolved_route": "escalate_foreground",
+                 "confidence": 0.98, "h_t": _make_ht(2048, 0.05)},
+                {"ts": "2026-12-29T12:00:02.000Z", "ws_epoch": 1, "turn_id": 2, "turn_epoch": 3,
+                 "user_text": "不对，停一下，先 stash", "resolved_route": "escalate_foreground",
+                 "confidence": 0.99, "h_t": _make_ht(2048, 0.06)},
+                {"ts": "2026-12-29T12:00:06.000Z", "ws_epoch": 1, "turn_id": 1, "turn_epoch": 5,
+                 "user_text": "现在几点了", "resolved_route": "tool:get_current_time",
+                 "confidence": 0.99, "h_t": _make_ht(2048, 0.07)},
+            ]
+            _write_jsonl(fw_dir / "events.jsonl", events)
+            _write_jsonl(fw_dir / "route_features.jsonl", rf)
+
+            turns = assemble_flywheel_turns(events, rf, audio_dir=audio_dir)
+            self.assertEqual(len(turns), 3)
+            self.assertTrue(turns[0].barge_in)
+            self.assertEqual(turns[0].asst_wav_path, str(barge_wav))
+            # Post-reset turn must NOT bleed into pre-reset turn's next_user_text
+            self.assertIsNone(turns[1].next_user_text)
+            self.assertIsNone(turns[2].prev_assistant_text)
+
+            summary = consume_daily_flywheel(fw_dir, out_dir, expected_h_t_dim=2048)
+            self.assertEqual(summary["turns_assembled"], 3)
+            self.assertEqual(summary["difficulty_gate_exported"], 3)
+            self.assertEqual(summary["feedback_counts"]["negative_barge_in"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

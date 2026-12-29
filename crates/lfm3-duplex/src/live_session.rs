@@ -1616,7 +1616,9 @@ where
         }
         let temp = audio_temperature.unwrap_or_else(|| self.stepper.audio_temperature());
         self.chunk_index = 0;
-        self.turn_epoch = 0;
+        if self.turn_epoch > 0 {
+            self.turn_epoch = self.turn_epoch.saturating_add(1);
+        }
         self.summary_epoch = self.summary_epoch.saturating_add(1);
         self.next_tool_call_seq = 0;
         self.runtime_stats.reset();

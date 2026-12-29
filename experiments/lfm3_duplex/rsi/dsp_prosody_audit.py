@@ -134,6 +134,33 @@ DEFAULT_DSP_GUARDRAIL_THRESHOLDS = DspGuardrailThresholds()
 WavSource = Union[Path, str, Sequence[float], Any]
 
 
+def _parse_riff_wav_raw(path: Path) -> Tuple[int, int, int, int, bytes]:
+    """Parse RIFF/WAVE supporting both PCM (`fmt=1`) and IEEE float (`fmt=3`, e.g. Rust `eval-p1a`)."""
+    data = path.read_bytes()
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError(f"Not a RIFF/WAVE file: {path}")
+    pos = 12
+    fmt_tag: Optional[int] = None
+    n_channels = 0
+    sr = 0
+    bits_per_sample = 0
+    pcm_bytes = b""
+    while pos + 8 <= len(data):
+        chunk_id = data[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", data, pos + 4)[0]
+        pos += 8
+        chunk = data[pos : pos + chunk_size]
+        pos += chunk_size + (chunk_size & 1)
+        if chunk_id == b"fmt " and len(chunk) >= 16:
+            fmt_tag, n_channels, sr, _, _, bits_per_sample = struct.unpack_from("<HHIIHH", chunk, 0)
+        elif chunk_id == b"data":
+            pcm_bytes = chunk
+            break
+    if fmt_tag is None or n_channels <= 0 or sr <= 0:
+        raise ValueError(f"Malformed WAV header in {path}")
+    return fmt_tag, n_channels, sr, bits_per_sample, pcm_bytes
+
+
 def _load_wav_samples_stdlib(
     wav_source: WavSource,
     *,
@@ -146,32 +173,34 @@ def _load_wav_samples_stdlib(
         return [float(x) for x in wav_source], sr
 
     path = Path(wav_source)
-    with wave.open(str(path), "rb") as wf:
-        n_channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        sr = wf.getframerate()
-        n_frames = wf.getnframes()
-        raw = wf.readframes(n_frames)
-
-    if n_frames == 0 or not raw:
+    fmt_tag, n_channels, sr, bits_per_sample, raw = _parse_riff_wav_raw(path)
+    if not raw:
         return [], int(sr)
 
-    if sampwidth == 2:
+    if fmt_tag == 3 and bits_per_sample == 32:
+        arr_f = array("f")
+        arr_f.frombytes(raw[: (len(raw) // 4) * 4])
+        if struct.pack("=f", 1.0) != struct.pack("<f", 1.0):
+            arr_f.byteswap()
+        vals = [float(v) if math.isfinite(v) else 0.0 for v in arr_f]
+    elif fmt_tag == 1 and bits_per_sample == 16:
         arr = array("h")
-        arr.frombytes(raw)
+        arr.frombytes(raw[: (len(raw) // 2) * 2])
         if struct.pack("=h", 1) != struct.pack("<h", 1):
             arr.byteswap()
         vals = [v / 32768.0 for v in arr]
-    elif sampwidth == 1:
+    elif fmt_tag == 1 and bits_per_sample == 8:
         vals = [(b - 128.0) / 128.0 for b in raw]
-    elif sampwidth == 4:
+    elif fmt_tag == 1 and bits_per_sample == 32:
         arr4 = array("i")
-        arr4.frombytes(raw)
+        arr4.frombytes(raw[: (len(raw) // 4) * 4])
         if struct.pack("=i", 1) != struct.pack("<i", 1):
             arr4.byteswap()
         vals = [v / 2147483648.0 for v in arr4]
     else:
-        raise ValueError(f"Unsupported WAV sample width {sampwidth} bytes in {path}")
+        raise ValueError(
+            f"Unsupported WAV format fmt={fmt_tag}, bits={bits_per_sample} in {path}"
+        )
 
     if n_channels > 1:
         mono: List[float] = []
@@ -203,24 +232,23 @@ def load_wav_mono_f32(
         return np.ascontiguousarray(arr, dtype=np.float32), sr
 
     path = Path(wav_source)
-    with wave.open(str(path), "rb") as wf:
-        n_channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        sr = wf.getframerate()
-        n_frames = wf.getnframes()
-        raw = wf.readframes(n_frames)
-
-    if n_frames == 0 or not raw:
+    fmt_tag, n_channels, sr, bits_per_sample, raw = _parse_riff_wav_raw(path)
+    if not raw:
         return np.zeros(0, dtype=np.float32), int(sr)
 
-    if sampwidth == 2:
-        pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    elif sampwidth == 1:
+    if fmt_tag == 3 and bits_per_sample == 32:
+        pcm = np.frombuffer(raw[: (len(raw) // 4) * 4], dtype="<f4").astype(np.float32)
+        pcm = np.nan_to_num(pcm, nan=0.0, posinf=0.0, neginf=0.0)
+    elif fmt_tag == 1 and bits_per_sample == 16:
+        pcm = np.frombuffer(raw[: (len(raw) // 2) * 2], dtype="<i2").astype(np.float32) / 32768.0
+    elif fmt_tag == 1 and bits_per_sample == 8:
         pcm = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sampwidth == 4:
-        pcm = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    elif fmt_tag == 1 and bits_per_sample == 32:
+        pcm = np.frombuffer(raw[: (len(raw) // 4) * 4], dtype="<i4").astype(np.float32) / 2147483648.0
     else:
-        raise ValueError(f"Unsupported WAV sample width {sampwidth} bytes in {path}")
+        raise ValueError(
+            f"Unsupported WAV format fmt={fmt_tag}, bits={bits_per_sample} in {path}"
+        )
 
     if n_channels > 1:
         pcm = pcm.reshape(-1, n_channels).mean(axis=1)

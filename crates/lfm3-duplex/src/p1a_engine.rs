@@ -41,7 +41,7 @@ use crate::{
         ClauseAudioConfig, ClausePlaybackQueue, ClauseRmsSmoother,
         P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode, apply_cosine_fade_in,
         apply_cosine_fade_out, count_visible_chars, inter_clause_pause_samples, should_cut_clause,
-        trim_leading_silence, trim_trailing_silence,
+        trim_leading_silence, trim_streaming_clause_tail, trim_trailing_silence,
     },
     error::{DuplexError, Result},
     eval_io::{
@@ -2635,11 +2635,13 @@ impl P1aDuplexEngine {
                             cst.rms_smoother
                                 .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         }
-                        pcm_piece = trim_trailing_silence(
+                        pcm_piece = trim_streaming_clause_tail(
                             &pcm_piece,
                             AUDIO_OUT_SAMPLE_RATE,
                             self.clause_audio_cfg.silence_thresh_db,
                             self.clause_audio_cfg.edge_pad_ms,
+                            tts.started_pcm,
+                            self.clause_audio_cfg.fade_ms,
                         );
                         apply_cosine_fade_out(
                             &mut pcm_piece,
@@ -2647,7 +2649,8 @@ impl P1aDuplexEngine {
                             self.clause_audio_cfg.fade_ms,
                         );
                         tts.total_pcm_samples += pcm_piece.len();
-                        cst.queue.push_pcm(&pcm_piece);
+                        cst.queue
+                            .push_clause_pcm_with_comfort_bed(&pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                     }
                     cst.rms_smoother.finish_clause();
                     let finished_text = tts.clause_text.clone();
@@ -2707,7 +2710,8 @@ impl P1aDuplexEngine {
                                 .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         }
                         tts.total_pcm_samples += pcm_piece.len();
-                        cst.queue.push_pcm(&pcm_piece);
+                        cst.queue
+                            .push_clause_pcm_with_comfort_bed(&pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                     }
                 }
             }
@@ -2885,11 +2889,13 @@ impl P1aDuplexEngine {
                             cst.rms_smoother
                                 .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         }
-                        pcm_piece = trim_trailing_silence(
+                        pcm_piece = trim_streaming_clause_tail(
                             &pcm_piece,
                             AUDIO_OUT_SAMPLE_RATE,
                             clause_cfg.silence_thresh_db,
                             clause_cfg.edge_pad_ms,
+                            tts.started_pcm,
+                            clause_cfg.fade_ms,
                         );
                         apply_cosine_fade_out(
                             &mut pcm_piece,
@@ -2897,7 +2903,8 @@ impl P1aDuplexEngine {
                             clause_cfg.fade_ms,
                         );
                         tts.total_pcm_samples += pcm_piece.len();
-                        cst.queue.push_pcm(&pcm_piece);
+                        cst.queue
+                            .push_clause_pcm_with_comfort_bed(&pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                     }
                     cst.rms_smoother.finish_clause();
                     let finished_text = tts.clause_text.clone();
@@ -2955,7 +2962,8 @@ impl P1aDuplexEngine {
                                 .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         }
                         tts.total_pcm_samples += pcm_piece.len();
-                        cst.queue.push_pcm(&pcm_piece);
+                        cst.queue
+                            .push_clause_pcm_with_comfort_bed(&pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                     }
                 }
             }
@@ -2964,9 +2972,10 @@ impl P1aDuplexEngine {
         let mut pcm_out = cst.queue.pop_chunk(AUDIO_OUT_SAMPLES_PER_CHUNK);
         let turn_done = cst.queue.is_turn_drained();
         // Underrun wait safety: while upstream SSE has not reached EOF, emit a full 160 ms
-        // silence-padded chunk so playback stays synchronized and BargeInGateV2 stays active.
+        // comfort-noise-padded chunk so playback stays synchronized without digital-zero gaps.
         if !turn_done && pcm_out.len() < AUDIO_OUT_SAMPLES_PER_CHUNK {
-            pcm_out.resize(AUDIO_OUT_SAMPLES_PER_CHUNK, 0.0_f32);
+            let missing = AUDIO_OUT_SAMPLES_PER_CHUNK - pcm_out.len();
+            pcm_out.extend(cst.queue.next_comfort_noise(missing, AUDIO_OUT_SAMPLE_RATE));
         }
         let ttfa = measure_ttfa_t0.map(|_| P1aTurnTtfa {
             chunk: 0,

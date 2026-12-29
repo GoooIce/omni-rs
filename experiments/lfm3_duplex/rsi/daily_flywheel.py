@@ -295,10 +295,17 @@ def assemble_flywheel_turns(
         if ev_name in ("connected", "disconnected", "idle_lead_reset", "listen_guardrail_reset", "kv_compacted", "echo_suppressed"):
             continue
 
+        if ev_name == "session_reset":
+            by_ws_turn = {k: v for k, v in by_ws_turn.items() if k[0] != ws_epoch}
+            by_ws_epoch = {k: v for k, v in by_ws_epoch.items() if k[0] != ws_epoch}
+            last_turn_by_ws.pop(ws_epoch, None)
+            pending_bc_by_ws.pop(ws_epoch, None)
+            continue
+
         if ev_name == "backchannel":
             bc_rec = {"ts": ts, **dict(data)}
             # Attach to explicit turn if provided, else queue onto the next/current user turn in this session
-            if data.get("turn_id") is not None:
+            if data.get("turn_id") is not None and int(data["turn_id"]) > 0:
                 t = _get_or_create(ws_epoch, int(data["turn_id"]), int(data.get("turn_epoch", 0)))
                 t.backchannel_events.append(bc_rec)
                 _update_ts_bounds(t, ts)
@@ -306,10 +313,36 @@ def assemble_flywheel_turns(
                 pending_bc_by_ws.setdefault(ws_epoch, []).append(bc_rec)
             continue
 
-        turn = _resolve_turn(ws_epoch, data)
+        if ev_name == "barge_in" and data.get("turn_id") is not None:
+            tid = int(data["turn_id"])
+            ep = int(data.get("turn_epoch", 0))
+            if (ws_epoch, tid, ep) not in turns_by_key and (ws_epoch, tid) in by_ws_turn:
+                existing_key = by_ws_turn[(ws_epoch, tid)]
+                if existing_key[2] < ep:
+                    turn = turns_by_key[existing_key]
+                else:
+                    turn = _resolve_turn(ws_epoch, data)
+            else:
+                turn = _resolve_turn(ws_epoch, data)
+        else:
+            turn = _resolve_turn(ws_epoch, data)
         if turn is None:
             continue
         _update_ts_bounds(turn, ts)
+
+        def _resolve_logged_audio_path(raw_rel: Any) -> Optional[str]:
+            if not raw_rel or audio_dir is None:
+                return None
+            rel_s = str(raw_rel).strip()
+            if not rel_s:
+                return None
+            cand = audio_dir.parent / rel_s
+            if cand.is_file():
+                return str(cand)
+            cand2 = audio_dir / Path(rel_s).name
+            if cand2.is_file():
+                return str(cand2)
+            return None
 
         if ev_name == "user_asr":
             txt = str(data.get("text", "")).strip()
@@ -321,6 +354,9 @@ def assemble_flywheel_turns(
                 turn.user_audio_ms = int(data["audio_ms"])
             if bool(data.get("interrupted", False)):
                 turn.user_asr_interrupted = True
+            u_logged = _resolve_logged_audio_path(data.get("audio_file"))
+            if u_logged is not None:
+                turn.user_wav_path = u_logged
 
         elif ev_name == "unified_route_trace":
             txt = str(data.get("user_text", "")).strip()
@@ -376,6 +412,9 @@ def assemble_flywheel_turns(
                 turn.turn_audio_ms = max(turn.turn_audio_ms, int(data["turn_audio_ms"]))
             if data.get("spoken_prefix"):
                 turn.spoken_prefix = str(data["spoken_prefix"])
+            a_logged = _resolve_logged_audio_path(data.get("audio_file"))
+            if a_logged is not None:
+                turn.asst_wav_path = a_logged
 
         elif ev_name == "external_speak_cancelled":
             turn.external_speak_cancelled = True
@@ -401,6 +440,9 @@ def assemble_flywheel_turns(
                 turn.speak_done_reason = str(data["reason"])
             if data.get("flushed_samples") is not None:
                 turn.flushed_samples = max(turn.flushed_samples, int(data["flushed_samples"]))
+            a_logged = _resolve_logged_audio_path(data.get("audio_file"))
+            if a_logged is not None:
+                turn.asst_wav_path = a_logged
 
     # 2. Merge bare route_features.jsonl rows (adds full 2048-d h_t + guarantees route coverage)
     for rf in route_features:
@@ -460,9 +502,9 @@ def assemble_flywheel_turns(
         a_wav = audio_idx.get((t.ws_epoch, t.turn_id, t.turn_epoch, "asst")) or audio_idx.get(
             (t.ws_epoch, t.turn_id, None, "asst")
         )
-        if u_wav is not None:
+        if t.user_wav_path is None and u_wav is not None:
             t.user_wav_path = str(u_wav)
-        if a_wav is not None:
+        if t.asst_wav_path is None and a_wav is not None:
             t.asst_wav_path = str(a_wav)
 
     by_ws: Dict[int, List[AssembledTurn]] = {}
@@ -470,11 +512,11 @@ def assemble_flywheel_turns(
         by_ws.setdefault(t.ws_epoch, []).append(t)
 
     for ws_turns in by_ws.values():
-        ws_turns.sort(key=lambda x: (x.turn_id, x.turn_epoch))
+        ws_turns.sort(key=lambda x: (x.turn_epoch, x.turn_id))
         for i, t in enumerate(ws_turns):
-            if i > 0:
+            if i > 0 and t.turn_id > ws_turns[i - 1].turn_id:
                 t.prev_assistant_text = ws_turns[i - 1].assistant_text or ws_turns[i - 1].spoken_prefix
-            if i + 1 < len(ws_turns):
+            if i + 1 < len(ws_turns) and ws_turns[i + 1].turn_id > t.turn_id:
                 nxt = ws_turns[i + 1]
                 t.next_user_text = nxt.user_text
                 t_end = _parse_iso_ms(t.ended_ts)

@@ -529,6 +529,34 @@ class TestParetoAndPromotionGateAcousticIntegration(unittest.TestCase):
             self.assertTrue(loaded["dsp_guardrails"]["passed"])
             self.assertTrue(loaded["thx02_verdict"]["passed"])
 
+    def test_dsp_prosody_audit_supports_ieee_float32_wav_from_eval_p1a(self) -> None:
+        clean = _synth_clean_multiclause(sr=24000)
+        with tempfile.TemporaryDirectory() as td:
+            f32_wav = Path(td) / "eval_p1a_f32.wav"
+            data_bytes = struct.pack(f"<{len(clean)}f", *[float(x) for x in clean])
+            header = struct.pack(
+                "<4sI4s4sIHHIIHH4sI",
+                b"RIFF",
+                36 + len(data_bytes),
+                b"WAVE",
+                b"fmt ",
+                16,
+                3,  # WAVE_FORMAT_IEEE_FLOAT
+                1,
+                24000,
+                24000 * 4,
+                4,
+                32,
+                b"data",
+                len(data_bytes),
+            )
+            f32_wav.write_bytes(header + data_bytes)
+            m = audit_wav_prosody(f32_wav)
+            self.assertGreater(m.dur_s, 1.0)
+            self.assertEqual(m.zero_gap_count, 0)
+            self.assertFalse(m.clipping)
+            self.assertFalse(m.tail_cutoff)
+
 
 if __name__ == "__main__":
     unittest.main()
