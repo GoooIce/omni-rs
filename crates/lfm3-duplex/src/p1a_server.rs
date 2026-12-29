@@ -18,7 +18,7 @@
 //!     `tool_call_event` / `background_task_event` and audio pushes even while the client is idle.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     future::Future,
     io::Write,
     net::TcpListener,
@@ -36,7 +36,7 @@ use std::{
 use burn::tensor::Device;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncWrite, BufReader as TokioBufReader},
+    io::BufReader as TokioBufReader,
     net::{
         TcpListener as TokioTcpListener, TcpStream as TokioTcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -53,12 +53,10 @@ use crate::p1a_transport::{
 };
 use crate::{
     background_tasks::{
-        BackendDelegationConfig, BackgroundTaskHub, CANCEL_BACKGROUND_TASK_TOOL_NAME,
-        DELEGATE_BACKGROUND_TOOL_NAME, MAX_BACKEND_HISTORY_TURNS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+        BackendDelegationConfig, BackgroundTaskHub, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
         PendingAnnouncementQueue, SessionSummaryCoordinator,
     },
     error::{DuplexError, Result},
-    eval_io::round3,
     live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory, SessionSummaryJob},
     live_session::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
@@ -66,8 +64,7 @@ use crate::{
     },
     mcp_client::McpClientManager,
     model_escalation::{
-        EscalationRequest, EscalationStreamEvent, EscalationStreamProvider,
-        MAX_ESCALATION_HISTORY_TURNS, MagpieSseEscalationProvider, ModelEscalationConfig,
+        EscalationStreamProvider, MagpieSseEscalationProvider, ModelEscalationConfig,
     },
     p1a_engine::P1aDuplexEngine,
     p1a_event_log::EventLogger,
@@ -79,28 +76,24 @@ use crate::{
     p1a_stepper::ExternalSpeakCancellation,
     p1a_transport::{
         WsMessage, send_superseded_and_close_async, serve_http_or_validate_ws_upgrade,
-        spawn_ws_reader_task, write_chunk_audio_async, write_server_push_async,
-        write_service_unavailable_async, write_ws_close_async, write_ws_handshake_async,
-        write_ws_pong_async, write_ws_server_msg_async, write_ws_with_timeout,
+        spawn_ws_reader_task, write_server_push_async, write_service_unavailable_async,
+        write_ws_close_async, write_ws_handshake_async, write_ws_pong_async,
+        write_ws_server_msg_async, write_ws_with_timeout,
     },
+    p1a_turn_orchestrator::TurnOrchestrator,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     tool_router::{
-        REQUEST_TOOL_TRIGGER_NAME, SystemOneToolRouter, ToolCatalogEntry, ToolRouteRequest,
-        ToolRouter, ToolRouterConfig, ToolRoutingMode, UnifiedRouteTarget,
-        compact_post_arbitrate_tool_defs, format_lfm3_tool_call_xml,
-        format_recent_history_snippets, is_empty_or_punctuation_only, l2_norm_f32,
-        request_tool_chat_template_def, tool_spec_requires_arguments,
+        SystemOneToolRouter, ToolRouter, ToolRouterConfig, ToolRoutingMode,
+        compact_post_arbitrate_tool_defs, request_tool_chat_template_def,
     },
     tool_runtime::{
-        CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
-        FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, FillerKind, ForegroundToolTrigger,
-        GateDecision, ParsedToolCall, SideEffectGate, ToolRegistry, ToolSpec,
-        builtin_tool_matches_user_intent, trim_tool_response,
+        CANCELLED_BARGE_IN_TOOL_RESPONSE, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
+        FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ParsedToolCall, ToolRegistry, ToolSpec,
+        trim_tool_response,
     },
 };
 
 const MAX_CONCURRENT_CONNS: usize = 32;
-const IDLE_ASR_WALL_CLOCK_MS: u64 = 320;
 
 /// Configuration for launching the live `P1aContinuous` WebSocket + Browser AEC server.
 #[derive(Clone, Debug)]
@@ -1126,6 +1119,20 @@ impl InMemoryP1aSessionPort {
             .map(|g| g.confirm_tool_calls.clone())
             .unwrap_or_default()
     }
+
+    #[cfg(test)]
+    pub(crate) fn turn_epoch(&self) -> u64 {
+        self.inner.lock().map(|g| g.turn_epoch).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_external_clauses(&self) -> Option<(u64, Vec<String>)> {
+        self.inner.lock().ok().and_then(|g| {
+            g.active_external_speak
+                .as_ref()
+                .map(|(ep, _, _, clauses, _)| (*ep, clauses.clone()))
+        })
+    }
 }
 
 impl P1aSessionPort for InMemoryP1aSessionPort {
@@ -1909,1222 +1916,13 @@ pub struct P1aServerMetadata {
 
 struct P1aServerState {
     meta: P1aServerMetadata,
-    active_ws_epoch: AtomicU64,
+    active_ws_epoch: Arc<AtomicU64>,
     epoch_tx: watch::Sender<u64>,
     active_connections: Arc<AtomicUsize>,
     event_logger: Arc<EventLogger>,
     route_feature_dumper: Arc<EventLogger>,
     session: Arc<dyn P1aSessionPort>,
     tool_runtime: P1aToolRuntimeHandle,
-}
-
-struct ActiveForegroundTool {
-    call_id: String,
-    tool_name: String,
-    side_effect: ToolSideEffect,
-    turn_epoch: u64,
-    user_text: String,
-    raw_xml: String,
-    started_at: Instant,
-    abort_handle: tokio::task::AbortHandle,
-}
-
-/// Per-connection asynchronous foreground tool orchestrator implementing:
-/// - `250 ms` silent grace timer before streaming pre-cached 24 kHz filler PCM;
-/// - `turn_epoch` barge-in fence aborting stale in-flight tools and writing G1 cancelled
-///   `<tool_response>` entries;
-/// - `Side-effect gate` hard confirmation enforcement for `Mutating` tools.
-struct ForegroundToolCoordinator {
-    ws_epoch: u64,
-    current_turn_epoch: AtomicU64,
-    in_flight: Mutex<Option<ActiveForegroundTool>>,
-    side_effect_gate: Mutex<SideEffectGate>,
-    session: Arc<dyn P1aSessionPort>,
-    tool_runtime: P1aToolRuntimeHandle,
-    event_logger: Arc<EventLogger>,
-}
-
-impl ForegroundToolCoordinator {
-    fn new(
-        ws_epoch: u64,
-        session: Arc<dyn P1aSessionPort>,
-        tool_runtime: P1aToolRuntimeHandle,
-        event_logger: Arc<EventLogger>,
-    ) -> Self {
-        let timeout = tool_runtime.confirmation_timeout;
-        Self {
-            ws_epoch,
-            current_turn_epoch: AtomicU64::new(0),
-            in_flight: Mutex::new(None),
-            side_effect_gate: Mutex::new(SideEffectGate::new(timeout)),
-            session,
-            tool_runtime,
-            event_logger,
-        }
-    }
-
-    fn cancel_all_silent(&self, reset_epoch: bool) {
-        if let Ok(mut guard) = self.in_flight.lock()
-            && let Some(active) = guard.take()
-        {
-            active.abort_handle.abort();
-        }
-        if let Ok(mut gate) = self.side_effect_gate.lock() {
-            let _ = gate.cancel_all(CANCELLED_BARGE_IN_TOOL_RESPONSE);
-        }
-        if reset_epoch {
-            self.current_turn_epoch.store(0, Ordering::Release);
-        }
-    }
-
-    async fn cancel_active_for_barge_in(
-        &self,
-        push_tx: &tokio_mpsc::UnboundedSender<P1aServerPush>,
-    ) {
-        let new_epoch = self.current_turn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(session_epoch) = self.session.bump_turn_epoch().await
-            && session_epoch > new_epoch
-        {
-            self.current_turn_epoch
-                .store(session_epoch, Ordering::Release);
-        }
-        let effective_epoch = self.current_turn_epoch.load(Ordering::Acquire);
-
-        let aborted = self.in_flight.lock().ok().and_then(|mut g| g.take());
-        if let Some(active) = aborted {
-            active.abort_handle.abort();
-            let elapsed_ms = active.started_at.elapsed().as_millis() as u64;
-            let ev = P1aServerMessage::ToolCallEvent {
-                call_id: active.call_id.clone(),
-                tool_name: active.tool_name.clone(),
-                mode: ToolExecMode::Foreground,
-                side_effect: active.side_effect,
-                status: AsyncTaskStatus::Cancelled,
-                turn_epoch: Some(active.turn_epoch),
-                task_id: None,
-                elapsed_ms: Some(elapsed_ms),
-                summary: Some("cancelled due to user barge-in".into()),
-                error: None,
-                awaiting_confirmation: false,
-            };
-            let _ = push_tx.send(P1aServerPush::Message(ev));
-            self.event_logger.log(
-                self.ws_epoch,
-                "tool_call_cancelled",
-                json!({
-                    "call_id": active.call_id,
-                    "tool_name": active.tool_name,
-                    "turn_epoch": active.turn_epoch,
-                    "reason": "user_barge_in",
-                }),
-            );
-            let _ = self
-                .session
-                .record_cancelled_tool_response(
-                    active.call_id,
-                    active.turn_epoch,
-                    active.user_text,
-                    active.raw_xml,
-                    CANCELLED_BARGE_IN_TOOL_RESPONSE.to_string(),
-                )
-                .await;
-        }
-
-        let cancelled_pending = self
-            .side_effect_gate
-            .lock()
-            .map(|mut gate| gate.cancel_for_turn_epoch_before(effective_epoch))
-            .unwrap_or_default();
-        for (pending, cancelled_resp) in cancelled_pending {
-            let ev = P1aServerMessage::ToolCallEvent {
-                call_id: pending.call_id.clone(),
-                tool_name: pending.tool_spec.name.clone(),
-                mode: pending.tool_spec.mode,
-                side_effect: pending.tool_spec.side_effect,
-                status: AsyncTaskStatus::Cancelled,
-                turn_epoch: Some(pending.turn_epoch),
-                task_id: None,
-                elapsed_ms: Some(pending.created_at.elapsed().as_millis() as u64),
-                summary: Some("confirmation cancelled due to user barge-in".into()),
-                error: None,
-                awaiting_confirmation: false,
-            };
-            let _ = push_tx.send(P1aServerPush::Message(ev));
-            let _ = self
-                .session
-                .record_cancelled_tool_response(
-                    pending.call_id,
-                    pending.turn_epoch,
-                    pending.user_text,
-                    pending.call.raw_xml,
-                    cancelled_resp,
-                )
-                .await;
-        }
-    }
-
-    async fn handle_tool_trigger(
-        self: &Arc<Self>,
-        trigger: ForegroundToolTrigger,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
-    ) {
-        // Sync epoch monotonically and drop any older in-flight tool from an earlier turn.
-        let prev_epoch = self.current_turn_epoch.load(Ordering::Acquire);
-        if trigger.turn_epoch > prev_epoch {
-            self.current_turn_epoch
-                .store(trigger.turn_epoch, Ordering::Release);
-            if let Ok(mut g) = self.in_flight.lock()
-                && let Some(active) = g.take()
-            {
-                active.abort_handle.abort();
-            }
-        } else {
-            self.current_turn_epoch
-                .store(prev_epoch.max(trigger.turn_epoch), Ordering::Release);
-        }
-
-        let Some(tool) = self.tool_runtime.registry.get(&trigger.call.name) else {
-            let err_text = format!("unknown tool: {}", trigger.call.name);
-            let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                call_id: trigger.call_id.clone(),
-                tool_name: trigger.call.name.clone(),
-                mode: ToolExecMode::Foreground,
-                side_effect: ToolSideEffect::ReadOnly,
-                status: AsyncTaskStatus::Failed,
-                turn_epoch: Some(trigger.turn_epoch),
-                task_id: None,
-                elapsed_ms: Some(0),
-                summary: None,
-                error: Some(err_text.clone()),
-                awaiting_confirmation: false,
-            }));
-            let _ = self
-                .session
-                .inject_tool_response_and_speak(
-                    trigger.call_id,
-                    trigger.turn_epoch,
-                    trigger.user_text,
-                    trigger.call.raw_xml,
-                    format!(r#"{{"error":"{err_text}"}}"#),
-                )
-                .await;
-            return;
-        };
-
-        let spec = tool.spec().clone();
-        let decision = self
-            .side_effect_gate
-            .lock()
-            .map(|mut gate| {
-                gate.evaluate(
-                    trigger.call_id.clone(),
-                    trigger.turn_epoch,
-                    trigger.user_text.clone(),
-                    &spec,
-                    trigger.call.clone(),
-                    Instant::now(),
-                )
-            })
-            .unwrap_or(GateDecision::AllowImmediate);
-
-        match decision {
-            GateDecision::AllowImmediate => {
-                self.dispatch_approved_tool(
-                    trigger.call_id,
-                    trigger.turn_epoch,
-                    trigger.user_text,
-                    trigger.call,
-                    tool,
-                    push_tx,
-                )
-                .await;
-            }
-            GateDecision::RequireConfirmation {
-                call_id,
-                tool_name,
-                summary,
-            } => {
-                let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                    call_id: call_id.clone(),
-                    tool_name: tool_name.clone(),
-                    mode: spec.mode,
-                    side_effect: spec.side_effect,
-                    status: AsyncTaskStatus::AwaitingConfirmation,
-                    turn_epoch: Some(trigger.turn_epoch),
-                    task_id: None,
-                    elapsed_ms: Some(0),
-                    summary: Some(summary.clone()),
-                    error: None,
-                    awaiting_confirmation: true,
-                }));
-                self.event_logger.log(
-                    self.ws_epoch,
-                    "tool_call_awaiting_confirmation",
-                    json!({
-                        "call_id": call_id,
-                        "tool_name": tool_name,
-                        "turn_epoch": trigger.turn_epoch,
-                        "summary": summary,
-                    }),
-                );
-
-                // Spawn single-shot confirmation expiration watcher.
-                let coord = Arc::clone(self);
-                let timeout = self.tool_runtime.confirmation_timeout;
-                tokio::spawn(async move {
-                    tokio::time::sleep(timeout).await;
-                    let expired = coord
-                        .side_effect_gate
-                        .lock()
-                        .map(|mut gate| gate.expire_timed_out(Instant::now()))
-                        .unwrap_or_default();
-                    for (pending, cancelled_resp) in expired {
-                        let _ =
-                            push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                                call_id: pending.call_id.clone(),
-                                tool_name: pending.tool_spec.name.clone(),
-                                mode: pending.tool_spec.mode,
-                                side_effect: pending.tool_spec.side_effect,
-                                status: AsyncTaskStatus::TimedOut,
-                                turn_epoch: Some(pending.turn_epoch),
-                                task_id: None,
-                                elapsed_ms: Some(pending.created_at.elapsed().as_millis() as u64),
-                                summary: Some(cancelled_resp.clone()),
-                                error: Some("confirmation_timeout".into()),
-                                awaiting_confirmation: false,
-                            }));
-                        let _ = coord
-                            .session
-                            .record_cancelled_tool_response(
-                                pending.call_id,
-                                pending.turn_epoch,
-                                pending.user_text,
-                                pending.call.raw_xml,
-                                cancelled_resp,
-                            )
-                            .await;
-                    }
-                });
-            }
-        }
-    }
-
-    /// Resolves a client `ConfirmTool` command through `SideEffectGate`.
-    /// Returns `Ok(None)` when handled directly by `SideEffectGate` (pushing events via `push_tx`),
-    /// `Ok(Some(msg))` when an immediate synchronous response message should be written, or
-    /// `Err(())` when `call_id` was never tracked by `SideEffectGate` (allowing Wave 1 fallback).
-    async fn handle_confirm_tool(
-        self: &Arc<Self>,
-        call_id: &str,
-        approved: bool,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
-    ) -> std::result::Result<Option<P1aServerMessage>, ()> {
-        let resolution = self
-            .side_effect_gate
-            .lock()
-            .map(|mut gate| gate.resolve_confirmation(call_id, approved, Instant::now()))
-            .unwrap_or_else(|_| ConfirmResolution::NotFound {
-                call_id: call_id.to_string(),
-            });
-
-        match resolution {
-            ConfirmResolution::Approved(pending) => {
-                if pending.turn_epoch != self.current_turn_epoch.load(Ordering::Acquire) {
-                    let _ = self
-                        .session
-                        .record_cancelled_tool_response(
-                            pending.call_id.clone(),
-                            pending.turn_epoch,
-                            pending.user_text,
-                            pending.call.raw_xml,
-                            CANCELLED_BARGE_IN_TOOL_RESPONSE.to_string(),
-                        )
-                        .await;
-                    return Ok(Some(P1aServerMessage::ToolCallEvent {
-                        call_id: pending.call_id,
-                        tool_name: pending.tool_spec.name,
-                        mode: pending.tool_spec.mode,
-                        side_effect: pending.tool_spec.side_effect,
-                        status: AsyncTaskStatus::Cancelled,
-                        turn_epoch: Some(pending.turn_epoch),
-                        task_id: None,
-                        elapsed_ms: Some(pending.created_at.elapsed().as_millis() as u64),
-                        summary: Some("confirmation arrived after turn epoch changed".into()),
-                        error: None,
-                        awaiting_confirmation: false,
-                    }));
-                }
-                if let Some(tool) = self.tool_runtime.registry.get(&pending.tool_spec.name) {
-                    self.dispatch_approved_tool(
-                        pending.call_id,
-                        pending.turn_epoch,
-                        pending.user_text,
-                        pending.call,
-                        tool,
-                        push_tx,
-                    )
-                    .await;
-                    Ok(None)
-                } else {
-                    Ok(Some(P1aServerMessage::error(format!(
-                        "confirmed tool {:?} is no longer registered",
-                        pending.tool_spec.name
-                    ))))
-                }
-            }
-            ConfirmResolution::Rejected {
-                pending,
-                cancelled_response,
-            } => {
-                let _ = self
-                    .session
-                    .record_cancelled_tool_response(
-                        pending.call_id.clone(),
-                        pending.turn_epoch,
-                        pending.user_text,
-                        pending.call.raw_xml,
-                        cancelled_response.clone(),
-                    )
-                    .await;
-                Ok(Some(P1aServerMessage::ToolCallEvent {
-                    call_id: pending.call_id,
-                    tool_name: pending.tool_spec.name,
-                    mode: pending.tool_spec.mode,
-                    side_effect: pending.tool_spec.side_effect,
-                    status: AsyncTaskStatus::Cancelled,
-                    turn_epoch: Some(pending.turn_epoch),
-                    task_id: None,
-                    elapsed_ms: Some(pending.created_at.elapsed().as_millis() as u64),
-                    summary: Some(cancelled_response),
-                    error: None,
-                    awaiting_confirmation: false,
-                }))
-            }
-            ConfirmResolution::TimedOut {
-                pending,
-                cancelled_response,
-            } => {
-                let _ = self
-                    .session
-                    .record_cancelled_tool_response(
-                        pending.call_id.clone(),
-                        pending.turn_epoch,
-                        pending.user_text,
-                        pending.call.raw_xml,
-                        cancelled_response.clone(),
-                    )
-                    .await;
-                Ok(Some(P1aServerMessage::ToolCallEvent {
-                    call_id: pending.call_id,
-                    tool_name: pending.tool_spec.name,
-                    mode: pending.tool_spec.mode,
-                    side_effect: pending.tool_spec.side_effect,
-                    status: AsyncTaskStatus::TimedOut,
-                    turn_epoch: Some(pending.turn_epoch),
-                    task_id: None,
-                    elapsed_ms: Some(pending.created_at.elapsed().as_millis() as u64),
-                    summary: Some(cancelled_response),
-                    error: Some("confirmation_timeout".into()),
-                    awaiting_confirmation: false,
-                }))
-            }
-            ConfirmResolution::AlreadyConsumed { call_id } => Ok(Some(P1aServerMessage::error(
-                format!("tool confirmation {call_id} already consumed"),
-            ))),
-            ConfirmResolution::NotFound { .. } => Err(()),
-        }
-    }
-
-    /// Routes an already `Side-effect gate`-approved tool call across the 3 execution paths:
-    /// 1. Built-in `cancel_background_task` (`< 1 ms`, foreground, aborts `BackgroundTaskHub`);
-    /// 2. Built-in `delegate_background` or any MCP tool configured with `mode: "background"`
-    ///    (submits to `BackgroundTaskHub`, immediately speaks 1-sentence confirmation);
-    /// 3. Standard `Foreground` tool (`250 ms` silent grace + pre-cached filler + `turn_epoch`).
-    async fn dispatch_approved_tool(
-        self: &Arc<Self>,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        call: crate::tool_runtime::ParsedToolCall,
-        tool: Arc<dyn crate::tool_runtime::ToolExecutor>,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
-    ) {
-        let spec = tool.spec().clone();
-        let started_at = Instant::now();
-
-        if call.name == CANCEL_BACKGROUND_TASK_TOOL_NAME {
-            let target_id = call
-                .arguments
-                .get("task_id")
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let cancelled = self
-                .tool_runtime
-                .background_hub
-                .cancel_task(target_id, Some(&push_tx));
-            let resp_text = match &cancelled {
-                Some(P1aServerMessage::BackgroundTaskEvent { task_id, .. }) => {
-                    format!("已取消后台任务 {task_id}。")
-                }
-                _ => match target_id {
-                    Some(id) => format!("没有找到正在运行的后台任务 {id}。"),
-                    None => "当前没有正在运行的后台任务。".to_string(),
-                },
-            };
-            let elapsed_ms = started_at.elapsed().as_millis() as u64;
-            let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                call_id: call_id.clone(),
-                tool_name: spec.name.clone(),
-                mode: ToolExecMode::Foreground,
-                side_effect: spec.side_effect,
-                status: AsyncTaskStatus::Completed,
-                turn_epoch: Some(turn_epoch),
-                task_id: match &cancelled {
-                    Some(P1aServerMessage::BackgroundTaskEvent { task_id, .. }) => {
-                        Some(task_id.clone())
-                    }
-                    _ => target_id.map(ToString::to_string),
-                },
-                elapsed_ms: Some(elapsed_ms),
-                summary: Some(resp_text.clone()),
-                error: None,
-                awaiting_confirmation: false,
-            }));
-            self.inject_and_push_immediate_reply(
-                call_id,
-                turn_epoch,
-                user_text,
-                call.raw_xml,
-                resp_text,
-                &push_tx,
-            )
-            .await;
-            return;
-        }
-
-        if call.name == DELEGATE_BACKGROUND_TOOL_NAME || spec.mode == ToolExecMode::Background {
-            let submit_res = if call.name == DELEGATE_BACKGROUND_TOOL_NAME {
-                let goal = call
-                    .arguments
-                    .get("goal")
-                    .or_else(|| call.arguments.get("query"))
-                    .or_else(|| call.arguments.get("prompt"))
-                    .or_else(|| call.arguments.get("task"))
-                    .cloned()
-                    .unwrap_or_else(|| user_text.clone());
-                let ctx = self
-                    .session
-                    .recent_conversation_context(MAX_BACKEND_HISTORY_TURNS)
-                    .await
-                    .unwrap_or_default();
-                self.tool_runtime.background_hub.submit_delegation(
-                    goal,
-                    user_text.clone(),
-                    ctx.session_summary,
-                    ctx.recent_entries,
-                    push_tx.clone(),
-                )
-            } else {
-                self.tool_runtime.background_hub.submit_background_tool(
-                    tool,
-                    call.arguments.clone(),
-                    push_tx.clone(),
-                )
-            };
-
-            let elapsed_ms = started_at.elapsed().as_millis() as u64;
-            match submit_res {
-                Ok((task_id, ack_text)) => {
-                    let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                        call_id: call_id.clone(),
-                        tool_name: spec.name.clone(),
-                        mode: ToolExecMode::Background,
-                        side_effect: spec.side_effect,
-                        status: AsyncTaskStatus::Completed,
-                        turn_epoch: Some(turn_epoch),
-                        task_id: Some(task_id.clone()),
-                        elapsed_ms: Some(elapsed_ms),
-                        summary: Some(ack_text.clone()),
-                        error: None,
-                        awaiting_confirmation: false,
-                    }));
-                    self.event_logger.log(
-                        self.ws_epoch,
-                        "background_task_submitted",
-                        json!({
-                            "call_id": call_id,
-                            "task_id": task_id,
-                            "tool_name": spec.name,
-                            "turn_epoch": turn_epoch,
-                        }),
-                    );
-                    self.inject_and_push_immediate_reply(
-                        call_id,
-                        turn_epoch,
-                        user_text,
-                        call.raw_xml,
-                        ack_text,
-                        &push_tx,
-                    )
-                    .await;
-                }
-                Err(cap_msg) => {
-                    let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                        call_id: call_id.clone(),
-                        tool_name: spec.name.clone(),
-                        mode: ToolExecMode::Background,
-                        side_effect: spec.side_effect,
-                        status: AsyncTaskStatus::Failed,
-                        turn_epoch: Some(turn_epoch),
-                        task_id: None,
-                        elapsed_ms: Some(elapsed_ms),
-                        summary: Some(cap_msg.clone()),
-                        error: Some(cap_msg.clone()),
-                        awaiting_confirmation: false,
-                    }));
-                    self.inject_and_push_immediate_reply(
-                        call_id,
-                        turn_epoch,
-                        user_text,
-                        call.raw_xml,
-                        cap_msg,
-                        &push_tx,
-                    )
-                    .await;
-                }
-            }
-            return;
-        }
-
-        self.spawn_foreground_execution(call_id, turn_epoch, user_text, call, tool, push_tx);
-    }
-
-    async fn inject_and_push_immediate_reply(
-        &self,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        raw_xml: String,
-        response_text: String,
-        push_tx: &tokio_mpsc::UnboundedSender<P1aServerPush>,
-    ) {
-        if let Ok(Some(spoken_out)) = self
-            .session
-            .inject_tool_response_and_speak(
-                call_id,
-                turn_epoch,
-                user_text,
-                raw_xml,
-                trim_tool_response(&response_text),
-            )
-            .await
-        {
-            if self.current_turn_epoch.load(Ordering::Acquire) != turn_epoch {
-                return;
-            }
-            if spoken_out.kv_compacted {
-                self.event_logger.log_kv_compacted(
-                    self.ws_epoch,
-                    Some(spoken_out.chunk_index),
-                    spoken_out.turn_id,
-                    "tool_response_speak",
-                    spoken_out.kv_compaction,
-                );
-            }
-            let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::from_chunk_output(
-                &spoken_out,
-            )));
-            if let Some(pcm) = spoken_out.audio_pcm_24k
-                && !pcm.is_empty()
-            {
-                let _ = push_tx.send(P1aServerPush::AudioPcm24k(pcm));
-            }
-        }
-    }
-
-    fn spawn_foreground_execution(
-        self: &Arc<Self>,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        call: crate::tool_runtime::ParsedToolCall,
-        tool: Arc<dyn crate::tool_runtime::ToolExecutor>,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
-    ) {
-        let spec = tool.spec().clone();
-        let started_at = Instant::now();
-        let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-            call_id: call_id.clone(),
-            tool_name: spec.name.clone(),
-            mode: ToolExecMode::Foreground,
-            side_effect: spec.side_effect,
-            status: AsyncTaskStatus::Running,
-            turn_epoch: Some(turn_epoch),
-            task_id: None,
-            elapsed_ms: Some(0),
-            summary: Some(call.concise_summary()),
-            error: None,
-            awaiting_confirmation: false,
-        }));
-        self.event_logger.log(
-            self.ws_epoch,
-            "tool_call_running",
-            json!({
-                "call_id": call_id,
-                "tool_name": spec.name,
-                "turn_epoch": turn_epoch,
-            }),
-        );
-
-        let coord = Arc::clone(self);
-        let call_id_task = call_id.clone();
-        let user_text_task = user_text.clone();
-        let raw_xml_task = call.raw_xml.clone();
-        let spec_task = spec.clone();
-
-        let handle = tokio::spawn(async move {
-            let grace_ms = coord.tool_runtime.filler_grace_ms;
-            let mut exec_fut = std::pin::pin!(tool.invoke(call.arguments));
-            let filler_sleep = tokio::time::sleep(Duration::from_millis(grace_ms));
-            tokio::pin!(filler_sleep);
-            let mut filler_sent = false;
-
-            let exec_result = loop {
-                tokio::select! {
-                    biased;
-                    res = &mut exec_fut => break res,
-                    _ = &mut filler_sleep, if !filler_sent => {
-                        filler_sent = true;
-                        if coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch {
-                            let chunks_i16 = coord.tool_runtime.filler_cache.next_clip_i16_chunks();
-                            if !chunks_i16.is_empty()
-                                && let Ok(Some(first_chunk_i16)) =
-                                    coord.session.play_filler_clip(turn_epoch, chunks_i16).await
-                                && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
-                            {
-                                let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
-                            }
-                        }
-                    }
-                }
-            };
-
-            // Clear in-flight slot if it still points to this call.
-            if let Ok(mut guard) = coord.in_flight.lock()
-                && guard.as_ref().is_some_and(|a| a.call_id == call_id_task)
-            {
-                *guard = None;
-            }
-
-            // Turn epoch fence: if user already barged in / switched turns, silently drop.
-            if coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch {
-                let _ = coord
-                    .session
-                    .record_cancelled_tool_response(
-                        call_id_task,
-                        turn_epoch,
-                        user_text_task,
-                        raw_xml_task,
-                        CANCELLED_BARGE_IN_TOOL_RESPONSE.to_string(),
-                    )
-                    .await;
-                return;
-            }
-
-            let elapsed_ms = started_at.elapsed().as_millis() as u64;
-            let (status, trimmed_resp, error_opt) = match exec_result {
-                Ok(raw) => (AsyncTaskStatus::Completed, trim_tool_response(&raw), None),
-                Err(err) => {
-                    let msg = err.to_string();
-                    (
-                        AsyncTaskStatus::Failed,
-                        trim_tool_response(&format!(r#"{{"error":"{msg}"}}"#)),
-                        Some(msg),
-                    )
-                }
-            };
-
-            match coord
-                .session
-                .inject_tool_response_and_speak(
-                    call_id_task.clone(),
-                    turn_epoch,
-                    user_text_task,
-                    raw_xml_task,
-                    trimmed_resp.clone(),
-                )
-                .await
-            {
-                Ok(Some(spoken_out)) => {
-                    if coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch {
-                        return;
-                    }
-                    let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                        call_id: call_id_task.clone(),
-                        tool_name: spec_task.name.clone(),
-                        mode: ToolExecMode::Foreground,
-                        side_effect: spec_task.side_effect,
-                        status,
-                        turn_epoch: Some(turn_epoch),
-                        task_id: None,
-                        elapsed_ms: Some(elapsed_ms),
-                        summary: Some(trimmed_resp),
-                        error: error_opt,
-                        awaiting_confirmation: false,
-                    }));
-                    let _ = push_tx.send(P1aServerPush::Message(
-                        P1aServerMessage::from_chunk_output(&spoken_out),
-                    ));
-                    if let Some(pcm) = spoken_out.audio_pcm_24k
-                        && !pcm.is_empty()
-                    {
-                        let _ = push_tx.send(P1aServerPush::AudioPcm24k(pcm));
-                    }
-                    coord.event_logger.log(
-                        coord.ws_epoch,
-                        "tool_call_completed",
-                        json!({
-                            "call_id": call_id_task,
-                            "tool_name": spec_task.name,
-                            "turn_epoch": turn_epoch,
-                            "elapsed_ms": elapsed_ms,
-                            "filler_sent": filler_sent,
-                        }),
-                    );
-                    if spoken_out.kv_compacted {
-                        coord.event_logger.log_kv_compacted(
-                            coord.ws_epoch,
-                            Some(spoken_out.chunk_index),
-                            spoken_out.turn_id,
-                            "tool_response_speak",
-                            spoken_out.kv_compaction,
-                        );
-                    }
-                }
-                Ok(None) => {
-                    // Session rejected stale turn_epoch silently; G1 cancelled response already recorded.
-                }
-                Err(err) => {
-                    let _ = push_tx.send(P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                        call_id: call_id_task,
-                        tool_name: spec_task.name,
-                        mode: ToolExecMode::Foreground,
-                        side_effect: spec_task.side_effect,
-                        status: AsyncTaskStatus::Failed,
-                        turn_epoch: Some(turn_epoch),
-                        task_id: None,
-                        elapsed_ms: Some(elapsed_ms),
-                        summary: None,
-                        error: Some(err.to_string()),
-                        awaiting_confirmation: false,
-                    }));
-                }
-            }
-        });
-
-        if let Ok(mut guard) = self.in_flight.lock()
-            && let Some(prev) = guard.replace(ActiveForegroundTool {
-                call_id,
-                tool_name: spec.name,
-                side_effect: spec.side_effect,
-                turn_epoch,
-                user_text,
-                raw_xml: call.raw_xml,
-                started_at,
-                abort_handle: handle.abort_handle(),
-            })
-        {
-            prev.abort_handle.abort();
-        }
-    }
-}
-
-struct ActiveForegroundEscalation {
-    turn_epoch: u64,
-    cancel_flag: Arc<AtomicBool>,
-    abort_handle: tokio::task::AbortHandle,
-}
-
-/// Per-connection asynchronous foreground `Model escalation` orchestrator implementing:
-/// - `250 ms` grace timer before playing a rotating pre-cached `FillerKind::Thinking` clip
-///   through `play_filler_clip` (`LiveEchoGuard` + barge-in controlled);
-/// - `6 s` first-clause timeout & upstream error fail-open fallback to local 2B direct speak;
-/// - `30 s` total streaming timeout & `turn_epoch`-fenced incremental `ClauseAudio` TTS pushes;
-/// - Instant cooperative upstream SSE cancellation via `Arc<AtomicBool>` on `YIELD_BARGE_IN`,
-///   `reset`, or disconnect.
-struct ForegroundEscalationCoordinator {
-    ws_epoch: u64,
-    current_turn_epoch: AtomicU64,
-    in_flight: Mutex<Option<ActiveForegroundEscalation>>,
-    session: Arc<dyn P1aSessionPort>,
-    tool_runtime: P1aToolRuntimeHandle,
-    event_logger: Arc<EventLogger>,
-}
-
-impl ForegroundEscalationCoordinator {
-    fn new(
-        ws_epoch: u64,
-        session: Arc<dyn P1aSessionPort>,
-        tool_runtime: P1aToolRuntimeHandle,
-        event_logger: Arc<EventLogger>,
-    ) -> Self {
-        Self {
-            ws_epoch,
-            current_turn_epoch: AtomicU64::new(0),
-            in_flight: Mutex::new(None),
-            session,
-            tool_runtime,
-            event_logger,
-        }
-    }
-
-    fn sync_turn_epoch(&self, turn_epoch: u64) {
-        let prev = self.current_turn_epoch.load(Ordering::Acquire);
-        if turn_epoch > prev {
-            self.current_turn_epoch.store(turn_epoch, Ordering::Release);
-        }
-    }
-
-    fn cancel_all_silent(&self, reset_epoch: bool) {
-        if let Ok(mut guard) = self.in_flight.lock()
-            && let Some(active) = guard.take()
-        {
-            active.cancel_flag.store(true, Ordering::Release);
-            active.abort_handle.abort();
-        }
-        if reset_epoch {
-            self.current_turn_epoch.store(0, Ordering::Release);
-        }
-    }
-
-    fn cancel_active_for_barge_in(&self) {
-        self.current_turn_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.in_flight.lock()
-            && let Some(active) = guard.take()
-        {
-            active.cancel_flag.store(true, Ordering::Release);
-            active.abort_handle.abort();
-        }
-    }
-
-    fn start_escalation(
-        self: &Arc<Self>,
-        turn_epoch: u64,
-        user_text: String,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
-    ) {
-        self.cancel_all_silent(false);
-        self.sync_turn_epoch(turn_epoch);
-
-        let coord = Arc::clone(self);
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_task = Arc::clone(&cancel_flag);
-        let started_at = Instant::now();
-
-        let handle = tokio::spawn(async move {
-            let cfg = coord.tool_runtime.escalation_provider.config().clone();
-            let ctx = coord
-                .session
-                .recent_conversation_context(MAX_ESCALATION_HISTORY_TURNS)
-                .await
-                .unwrap_or_default();
-            if cancel_task.load(Ordering::Acquire)
-                || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
-            {
-                cancel_task.store(true, Ordering::Release);
-                return;
-            }
-
-            let req = EscalationRequest {
-                turn_epoch,
-                user_text: user_text.clone(),
-                session_summary: ctx.session_summary,
-                recent_entries: ctx.recent_entries,
-                max_chars: cfg.max_chars,
-            };
-            let mut rx = coord
-                .tool_runtime
-                .escalation_provider
-                .start_stream(req, Arc::clone(&cancel_task));
-
-            let first_timeout_dur = Duration::from_millis(cfg.first_clause_timeout_ms.max(100));
-            let total_timeout_dur = Duration::from_millis(
-                cfg.total_timeout_ms
-                    .max(cfg.first_clause_timeout_ms.max(100)),
-            );
-            let filler_sleep = tokio::time::sleep(Duration::from_millis(cfg.filler_grace_ms));
-            tokio::pin!(filler_sleep);
-            let first_timeout = tokio::time::sleep(first_timeout_dur);
-            tokio::pin!(first_timeout);
-            let total_timeout = tokio::time::sleep(total_timeout_dur);
-            tokio::pin!(total_timeout);
-
-            let mut filler_sent = false;
-            let mut first_clause_opt: Option<String> = None;
-            let mut fallback_reason: Option<String> = None;
-
-            // Phase 1: wait for 1st clause with 250 ms thinking filler & 6 s first-clause timeout.
-            loop {
-                tokio::select! {
-                    biased;
-                    ev = rx.recv() => {
-                        match ev {
-                            Some(EscalationStreamEvent::Clause(clause)) => {
-                                let trimmed = clause.trim().to_string();
-                                if !trimmed.is_empty() {
-                                    first_clause_opt = Some(trimmed);
-                                    break;
-                                }
-                            }
-                            Some(EscalationStreamEvent::Done { .. }) | None => {
-                                fallback_reason = Some("empty_stream".into());
-                                break;
-                            }
-                            Some(EscalationStreamEvent::Error(err)) => {
-                                fallback_reason = Some(err);
-                                break;
-                            }
-                        }
-                    }
-                    _ = &mut filler_sleep, if cfg.filler_enabled && !filler_sent => {
-                        filler_sent = true;
-                        if !cancel_task.load(Ordering::Acquire)
-                            && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
-                        {
-                            let chunks_i16 = coord
-                                .tool_runtime
-                                .filler_cache
-                                .next_clip_i16_chunks_for(FillerKind::Thinking);
-                            if !chunks_i16.is_empty()
-                                && let Ok(Some(first_chunk_i16)) =
-                                    coord.session.play_filler_clip(turn_epoch, chunks_i16).await
-                                && !cancel_task.load(Ordering::Acquire)
-                                && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
-                            {
-                                let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
-                                coord.event_logger.log(
-                                    coord.ws_epoch,
-                                    "escalation_thinking_filler",
-                                    json!({
-                                        "turn_epoch": turn_epoch,
-                                        "elapsed_ms": started_at.elapsed().as_millis() as u64,
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                    _ = &mut first_timeout => {
-                        fallback_reason = Some("first_clause_timeout".into());
-                        break;
-                    }
-                }
-            }
-
-            if cancel_task.load(Ordering::Acquire)
-                || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
-            {
-                cancel_task.store(true, Ordering::Release);
-                return;
-            }
-
-            // Fail-open fallback to local 2B if no first clause arrived before error/EOF/6s timeout.
-            let Some(first_clause) = first_clause_opt else {
-                cancel_task.store(true, Ordering::Release);
-                let reason = fallback_reason.unwrap_or_else(|| "escalation_unavailable".into());
-                let elapsed_ms = started_at.elapsed().as_millis() as u64;
-                eprintln!(
-                    "[serve-p1a ws#{}] ESCALATION_FALLBACK_LOCAL epoch={} ms={} filler={} reason={} user={:?}",
-                    coord.ws_epoch, turn_epoch, elapsed_ms, filler_sent, reason, user_text,
-                );
-                coord.event_logger.log(
-                    coord.ws_epoch,
-                    "escalation_fallback_local",
-                    json!({
-                        "turn_epoch": turn_epoch,
-                        "model": cfg.model,
-                        "reason": reason,
-                        "elapsed_ms": elapsed_ms,
-                        "filler_sent": filler_sent,
-                        "user_text": user_text,
-                    }),
-                );
-                if let Ok(Some(direct_out)) = coord
-                    .session
-                    .speak_direct_for_suppressed_tool(turn_epoch, user_text)
-                    .await
-                    && coord.current_turn_epoch.load(Ordering::Acquire) == turn_epoch
-                {
-                    let _ = push_tx.send(P1aServerPush::Message(
-                        P1aServerMessage::from_chunk_output(&direct_out),
-                    ));
-                    if let Some(pcm) = direct_out.audio_pcm_24k
-                        && !pcm.is_empty()
-                    {
-                        let _ = push_tx.send(P1aServerPush::AudioPcm24k(pcm));
-                    }
-                }
-                if let Ok(mut guard) = coord.in_flight.lock()
-                    && guard.as_ref().is_some_and(|a| a.turn_epoch == turn_epoch)
-                {
-                    *guard = None;
-                }
-                return;
-            };
-
-            // Phase 2: 1st clause arrived -> open external ClauseAudio TTS & stream remaining clauses.
-            let first_clause_ms = started_at.elapsed().as_millis() as u64;
-            match coord
-                .session
-                .begin_external_speak(
-                    turn_epoch,
-                    user_text.clone(),
-                    "model_escalation".into(),
-                    Some(first_clause.clone()),
-                )
-                .await
-            {
-                Ok(Some(onset_out)) => {
-                    if cancel_task.load(Ordering::Acquire)
-                        || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
-                    {
-                        cancel_task.store(true, Ordering::Release);
-                        return;
-                    }
-                    eprintln!(
-                        "[serve-p1a ws#{}] ESCALATION_ONSET epoch={} model={} first_clause_ms={} filler={} text={:?}",
-                        coord.ws_epoch,
-                        turn_epoch,
-                        cfg.model,
-                        first_clause_ms,
-                        filler_sent,
-                        first_clause,
-                    );
-                    coord.event_logger.log(
-                        coord.ws_epoch,
-                        "escalation_speak_onset",
-                        json!({
-                            "turn_epoch": turn_epoch,
-                            "model": cfg.model,
-                            "first_clause_ms": first_clause_ms,
-                            "filler_sent": filler_sent,
-                            "first_clause": first_clause,
-                            "user_text": user_text,
-                        }),
-                    );
-                    let _ = push_tx.send(P1aServerPush::Message(
-                        P1aServerMessage::from_chunk_output(&onset_out),
-                    ));
-                    if let Some(pcm) = onset_out.audio_pcm_24k
-                        && !pcm.is_empty()
-                    {
-                        let _ = push_tx.send(P1aServerPush::AudioPcm24k(pcm));
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    cancel_task.store(true, Ordering::Release);
-                    return;
-                }
-            }
-
-            let mut pushed_clauses = 1usize;
-            let mut total_chars = first_clause.chars().count();
-            let mut truncated_at_limit = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    ev = rx.recv() => {
-                        if cancel_task.load(Ordering::Acquire)
-                            || coord.current_turn_epoch.load(Ordering::Acquire) != turn_epoch
-                        {
-                            cancel_task.store(true, Ordering::Release);
-                            break;
-                        }
-                        match ev {
-                            Some(EscalationStreamEvent::Clause(clause)) => {
-                                total_chars += clause.chars().count();
-                                match coord.session.push_external_clause(turn_epoch, clause).await {
-                                    Ok(true) => pushed_clauses += 1,
-                                    Ok(false) | Err(_) => {
-                                        cancel_task.store(true, Ordering::Release);
-                                        break;
-                                    }
-                                }
-                            }
-                            Some(EscalationStreamEvent::Done { total_chars: tc, truncated_at_limit: trunc }) => {
-                                total_chars = total_chars.max(tc);
-                                truncated_at_limit = trunc;
-                                let _ = coord.session.finish_external_stream(turn_epoch).await;
-                                break;
-                            }
-                            None => {
-                                let _ = coord.session.finish_external_stream(turn_epoch).await;
-                                break;
-                            }
-                            Some(EscalationStreamEvent::Error(err)) => {
-                                coord.event_logger.log(
-                                    coord.ws_epoch,
-                                    "escalation_stream_error_after_onset",
-                                    json!({
-                                        "turn_epoch": turn_epoch,
-                                        "error": err,
-                                        "pushed_clauses": pushed_clauses,
-                                    }),
-                                );
-                                let _ = coord.session.finish_external_stream(turn_epoch).await;
-                                break;
-                            }
-                        }
-                    }
-                    _ = &mut total_timeout => {
-                        cancel_task.store(true, Ordering::Release);
-                        coord.event_logger.log(
-                            coord.ws_epoch,
-                            "escalation_total_timeout",
-                            json!({
-                                "turn_epoch": turn_epoch,
-                                "elapsed_ms": started_at.elapsed().as_millis() as u64,
-                                "pushed_clauses": pushed_clauses,
-                            }),
-                        );
-                        let _ = coord.session.finish_external_stream(turn_epoch).await;
-                        break;
-                    }
-                }
-            }
-
-            coord.event_logger.log(
-                coord.ws_epoch,
-                "escalation_stream_done",
-                json!({
-                    "turn_epoch": turn_epoch,
-                    "model": cfg.model,
-                    "elapsed_ms": started_at.elapsed().as_millis() as u64,
-                    "clauses": pushed_clauses,
-                    "total_chars": total_chars,
-                    "truncated_at_limit": truncated_at_limit,
-                    "cancelled": cancel_task.load(Ordering::Acquire),
-                }),
-            );
-
-            if let Ok(mut guard) = coord.in_flight.lock()
-                && guard.as_ref().is_some_and(|a| a.turn_epoch == turn_epoch)
-            {
-                *guard = None;
-            }
-        });
-
-        if let Ok(mut guard) = self.in_flight.lock()
-            && let Some(prev) = guard.replace(ActiveForegroundEscalation {
-                turn_epoch,
-                cancel_flag,
-                abort_handle: handle.abort_handle(),
-            })
-        {
-            prev.cancel_flag.store(true, Ordering::Release);
-            prev.abort_handle.abort();
-        }
-    }
 }
 
 fn build_ready_message(
@@ -3235,6 +2033,16 @@ impl Drop for PushChannelGuard {
     }
 }
 
+async fn write_push_batch_async(
+    writer: &mut OwnedWriteHalf,
+    batch: &[P1aServerPush],
+) -> std::io::Result<()> {
+    for item in batch {
+        write_server_push_async(writer, item).await?;
+    }
+    Ok(())
+}
+
 async fn handle_ws_session_async(
     reader: TokioBufReader<OwnedReadHalf>,
     mut writer: OwnedWriteHalf,
@@ -3304,18 +2112,16 @@ async fn handle_ws_session_async(
         session: Arc::clone(&state.session),
         ws_epoch: my_epoch,
     };
-    let tool_coordinator = Arc::new(ForegroundToolCoordinator::new(
+    let orchestrator = TurnOrchestrator::new(
         my_epoch,
+        Arc::clone(&state.active_ws_epoch),
+        state.meta.tools_enabled,
         Arc::clone(&state.session),
         state.tool_runtime.clone(),
         Arc::clone(&state.event_logger),
-    ));
-    let escalation_coordinator = Arc::new(ForegroundEscalationCoordinator::new(
-        my_epoch,
-        Arc::clone(&state.session),
-        state.tool_runtime.clone(),
-        Arc::clone(&state.event_logger),
-    ));
+        Arc::clone(&state.route_feature_dumper),
+        push_tx,
+    );
 
     eprintln!(
         "[serve-p1a ws#{my_epoch}] CONNECTED speak_mode={} live_mic_conditioner={} tau_speak={:.2} tau_barge={:.2}",
@@ -3338,19 +2144,10 @@ async fn handle_ws_session_async(
     );
 
     let (mut ws_in_rx, reader_task) = spawn_ws_reader_task(reader);
-
+    let announce_notify = orchestrator.announcement_notify();
     let mut push_open = true;
-    let mut idle_since: Option<Instant> = Some(Instant::now());
-    let mut pending_idle_asr_since: Option<Instant> = None;
-    let mut proactive_speaking_active = false;
-    let announce_notify = state
-        .tool_runtime
-        .background_hub
-        .announcements()
-        .notify_handle();
-    let announce_idle_dur = Duration::from_millis(state.tool_runtime.announcement_idle_ms);
-    let idle_asr_dur = Duration::from_millis(IDLE_ASR_WALL_CLOCK_MS);
-    let mut disconnect_reason = String::new();
+    let disconnect_reason;
+
     loop {
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
             send_superseded_and_close_async(&mut writer).await;
@@ -3358,23 +2155,7 @@ async fn handle_ws_session_async(
             break;
         }
 
-        let has_pending_announcement = state.meta.tools_enabled
-            && state
-                .tool_runtime
-                .background_hub
-                .pending_announcement_count()
-                > 0;
-        let idle_wait_dur = if has_pending_announcement && !proactive_speaking_active {
-            idle_since.map(|since| announce_idle_dur.saturating_sub(since.elapsed()))
-        } else {
-            None
-        };
-        let idle_asr_wait_dur = if !proactive_speaking_active {
-            pending_idle_asr_since.map(|since| idle_asr_dur.saturating_sub(since.elapsed()))
-        } else {
-            None
-        };
-
+        let timers = orchestrator.timer_state();
         let msg = tokio::select! {
             biased;
             changed = epoch_rx.changed() => {
@@ -3422,132 +2203,42 @@ async fn handle_ws_session_async(
                     }
                 }
             }
-            // Preemptible >= 320 ms idle ASR wall-clock fallback (handles muted / paused mic after
-            // speak_done; lower priority than `ws_in_rx` so any arriving user speech preempts).
             _ = async {
-                match idle_asr_wait_dur {
+                match timers.idle_asr_wait {
                     Some(wait) => tokio::time::sleep(wait).await,
                     None => std::future::pending::<()>().await,
                 }
-            }, if idle_asr_wait_dur.is_some() => {
-                pending_idle_asr_since = None;
-                if ws_in_rx.is_empty()
-                    && let Ok(Some(tr)) = state.session.run_post_turn_asr().await
-                    && let Err(e) =
-                        emit_user_transcript_and_log(&state, my_epoch, &mut writer, &tr).await
-                {
+            }, if timers.idle_asr_wait.is_some() => {
+                let outgoing = orchestrator.on_idle_asr_timeout(ws_in_rx.is_empty()).await;
+                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
                     disconnect_reason = format!("write_idle_user_asr_error: {e}");
                     break;
                 }
                 continue;
             }
-            // Proactive `Pending announcement` idle timer: fires once user has been silent >= 1.0 s
-            // even when mic streaming is paused / muted (no PCM frames arriving).
             _ = async {
-                match idle_wait_dur {
+                match timers.announcement_wait {
                     Some(wait) => tokio::time::sleep(wait).await,
                     None => std::future::pending::<()>().await,
                 }
-            }, if idle_wait_dur.is_some() => {
-                let elapsed_ms = idle_since
-                    .map(|since| since.elapsed().as_millis() as u64)
-                    .unwrap_or(0)
-                    .max(state.tool_runtime.announcement_idle_ms);
-                match state.session.poll_pending_announcement(elapsed_ms).await {
-                    Ok(Some(out)) => {
-                        state.event_logger.log(
-                            my_epoch,
-                            "background_announcement_speak",
-                            json!({
-                                "chunk_index": out.chunk_index,
-                                "event": out.event,
-                                "text_delta": out.text_delta,
-                            }),
-                        );
-                        if out.kv_compacted {
-                            state.event_logger.log_kv_compacted(
-                                my_epoch,
-                                Some(out.chunk_index),
-                                out.turn_id,
-                                "background_announcement_speak",
-                                out.kv_compaction,
-                            );
-                        }
-                        let telemetry = P1aServerMessage::from_chunk_output(&out);
-                        if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
-                            disconnect_reason = format!("write_announcement_telemetry_error: {e}");
-                            break;
-                        }
-                        if let Err(e) =
-                            write_chunk_audio_async(&mut writer, out.audio_pcm_24k.as_deref()).await
-                        {
-                            disconnect_reason = format!("write_announcement_audio_error: {e}");
-                            break;
-                        }
-                        let still_speaking = out.state == P1aLiveState::Speaking
-                            && !matches!(
-                                out.event.as_deref(),
-                                Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
-                            );
-                        if still_speaking {
-                            proactive_speaking_active = true;
-                            idle_since = None;
-                        } else {
-                            proactive_speaking_active = false;
-                            idle_since = Some(Instant::now());
-                        }
-                    }
-                    Ok(None) => {
-                        // Session is busy or has not met the idle threshold yet; re-check briefly.
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    Err(err) => {
-                        let _ = write_ws_server_msg_async(
-                            &mut writer,
-                            &P1aServerMessage::error(err.to_string()),
-                        )
-                        .await;
-                        idle_since = Some(Instant::now());
-                    }
+            }, if timers.announcement_wait.is_some() => {
+                let outgoing = orchestrator.on_announcement_idle_timeout().await;
+                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                    disconnect_reason = format!("write_announcement_error: {e}");
+                    break;
                 }
                 continue;
             }
-            // Wake immediately when a background task completes and enqueues an announcement.
             _ = announce_notify.notified(),
-                if state.meta.tools_enabled && !has_pending_announcement && !proactive_speaking_active => {
+                if state.meta.tools_enabled && !timers.has_pending_announcement && !timers.proactive_speaking_active => {
                 continue;
             }
-            // Continue multi-chunk proactive announcement smoothly even if client mic is paused.
             _ = tokio::time::sleep(Duration::from_millis(u64::from(CHUNK_MS))),
-                if proactive_speaking_active => {
-                let silent_pcm = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
-                match state.session.step_chunk(silent_pcm).await {
-                    Ok(out) => {
-                        let telemetry = P1aServerMessage::from_chunk_output(&out);
-                        if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
-                            disconnect_reason = format!("write_proactive_cont_error: {e}");
-                            break;
-                        }
-                        if let Err(e) =
-                            write_chunk_audio_async(&mut writer, out.audio_pcm_24k.as_deref()).await
-                        {
-                            disconnect_reason = format!("write_proactive_audio_error: {e}");
-                            break;
-                        }
-                        if out.state != P1aLiveState::Speaking
-                            || matches!(
-                                out.event.as_deref(),
-                                Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
-                            )
-                        {
-                            proactive_speaking_active = false;
-                            idle_since = Some(Instant::now());
-                        }
-                    }
-                    Err(_) => {
-                        proactive_speaking_active = false;
-                        idle_since = Some(Instant::now());
-                    }
+                if timers.proactive_speaking_active => {
+                let outgoing = orchestrator.on_proactive_speaking_tick().await;
+                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                    disconnect_reason = format!("write_proactive_cont_error: {e}");
+                    break;
                 }
                 continue;
             }
@@ -3580,167 +2271,10 @@ async fn handle_ws_session_async(
                         continue;
                     }
                 };
-                match parsed {
-                    P1aClientControl::Ping { ts } => {
-                        if let Err(e) =
-                            write_ws_server_msg_async(&mut writer, &P1aServerMessage::pong(ts))
-                                .await
-                        {
-                            disconnect_reason = format!("write_pong_json_error: {e}");
-                            break;
-                        }
-                    }
-                    P1aClientControl::Reset {
-                        seed,
-                        audio_temperature,
-                    } => {
-                        tool_coordinator.cancel_all_silent(true);
-                        escalation_coordinator.cancel_all_silent(true);
-                        state.tool_runtime.background_hub.cancel_all();
-                        state
-                            .tool_runtime
-                            .summary_coordinator
-                            .reset_epoch(my_epoch, u64::MAX);
-                        idle_since = Some(Instant::now());
-                        pending_idle_asr_since = None;
-                        proactive_speaking_active = false;
-                        match state.session.reset(seed, audio_temperature).await {
-                            Ok(temp) => {
-                                if let Err(e) = write_ws_server_msg_async(
-                                    &mut writer,
-                                    &P1aServerMessage::reset_ok(temp),
-                                )
-                                .await
-                                {
-                                    disconnect_reason = format!("write_reset_ok_error: {e}");
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                if let Err(e) = write_ws_server_msg_async(
-                                    &mut writer,
-                                    &P1aServerMessage::error(err.to_string()),
-                                )
-                                .await
-                                {
-                                    disconnect_reason = format!("write_reset_err_error: {e}");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    P1aClientControl::Config { audio_temperature } => {
-                        if let Some(temp) = audio_temperature {
-                            match state.session.set_audio_temperature(temp).await {
-                                Ok(applied) => {
-                                    if let Err(e) = write_ws_server_msg_async(
-                                        &mut writer,
-                                        &P1aServerMessage::config_ok(applied),
-                                    )
-                                    .await
-                                    {
-                                        disconnect_reason = format!("write_config_ok_error: {e}");
-                                        break;
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Err(e) = write_ws_server_msg_async(
-                                        &mut writer,
-                                        &P1aServerMessage::error(err.to_string()),
-                                    )
-                                    .await
-                                    {
-                                        disconnect_reason = format!("write_config_err_error: {e}");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    P1aClientControl::CancelTask { task_id } => {
-                        state.event_logger.log(
-                            my_epoch,
-                            "cancel_task",
-                            json!({ "task_id": task_id }),
-                        );
-                        if let Some(cancelled_ev) = state
-                            .tool_runtime
-                            .background_hub
-                            .cancel_task(Some(&task_id), None)
-                        {
-                            if let Err(e) =
-                                write_ws_server_msg_async(&mut writer, &cancelled_ev).await
-                            {
-                                disconnect_reason = format!("write_cancel_task_error: {e}");
-                                break;
-                            }
-                        } else {
-                            match state.session.cancel_task(task_id).await {
-                                Ok(Some(ack)) => {
-                                    if let Err(e) =
-                                        write_ws_server_msg_async(&mut writer, &ack).await
-                                    {
-                                        disconnect_reason = format!("write_cancel_task_error: {e}");
-                                        break;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    if let Err(e) = write_ws_server_msg_async(
-                                        &mut writer,
-                                        &P1aServerMessage::error(err.to_string()),
-                                    )
-                                    .await
-                                    {
-                                        disconnect_reason = format!("write_cancel_err_error: {e}");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    P1aClientControl::ConfirmTool { call_id, approved } => {
-                        state.event_logger.log(
-                            my_epoch,
-                            "confirm_tool",
-                            json!({ "call_id": call_id, "approved": approved }),
-                        );
-                        match tool_coordinator
-                            .handle_confirm_tool(&call_id, approved, push_tx.clone())
-                            .await
-                        {
-                            Ok(Some(msg)) => {
-                                if let Err(e) = write_ws_server_msg_async(&mut writer, &msg).await {
-                                    disconnect_reason = format!("write_confirm_tool_error: {e}");
-                                    break;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(()) => match state.session.confirm_tool(call_id, approved).await {
-                                Ok(Some(ack)) => {
-                                    if let Err(e) =
-                                        write_ws_server_msg_async(&mut writer, &ack).await
-                                    {
-                                        disconnect_reason =
-                                            format!("write_confirm_tool_error: {e}");
-                                        break;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    if let Err(e) = write_ws_server_msg_async(
-                                        &mut writer,
-                                        &P1aServerMessage::error(err.to_string()),
-                                    )
-                                    .await
-                                    {
-                                        disconnect_reason = format!("write_confirm_err_error: {e}");
-                                        break;
-                                    }
-                                }
-                            },
-                        }
-                    }
+                let outgoing = orchestrator.handle_control(parsed).await;
+                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                    disconnect_reason = format!("write_control_error: {e}");
+                    break;
                 }
             }
             WsMessage::Binary(bytes) => {
@@ -3771,666 +2305,24 @@ async fn handle_ws_session_async(
                     }
                     continue;
                 }
-
-                match state.session.step_chunk(pcm_16k).await {
-                    Ok(out) => {
-                        if out.state == P1aLiveState::Listening && !out.is_speech {
-                            if idle_since.is_none() {
-                                idle_since = Some(Instant::now());
-                            }
-                            proactive_speaking_active = false;
-                        } else {
-                            idle_since = None;
-                            if out.flush_playback
-                                || out.state == P1aLiveState::BargeIn
-                                || matches!(
-                                    out.event.as_deref(),
-                                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
-                                )
-                            {
-                                proactive_speaking_active = false;
-                            }
-                        }
-                        state.event_logger.log_chunk_observability(my_epoch, &out);
-                        if out.kv_compacted {
-                            maybe_spawn_session_summary(&state, my_epoch).await;
-                        }
-                        let telemetry = P1aServerMessage::from_chunk_output(&out);
-                        if let Err(e) = write_ws_server_msg_async(&mut writer, &telemetry).await {
-                            disconnect_reason = format!("write_telemetry_error: {e}");
-                            break;
-                        }
-                        if let Err(e) =
-                            write_chunk_audio_async(&mut writer, out.audio_pcm_24k.as_deref()).await
-                        {
-                            disconnect_reason = format!("write_audio_error: {e}");
-                            break;
-                        }
-                        let mut write_failed = false;
-                        for skipped_tr in &out.skipped_user_transcripts {
-                            if let Err(e) = emit_user_transcript_and_log(
-                                &state,
-                                my_epoch,
-                                &mut writer,
-                                skipped_tr,
-                            )
-                            .await
-                            {
-                                disconnect_reason = format!("write_skipped_user_asr_error: {e}");
-                                write_failed = true;
-                                break;
-                            }
-                        }
-                        if write_failed {
-                            break;
-                        }
-                        let mut post_turn_asr_text: Option<String> = None;
-                        let mut routing_filler_sent = false;
-                        let tool_grace_start = out.tool_trigger.as_ref().map(|_| Instant::now());
-                        if let Some(pre) = out.pre_speak_trigger {
-                            pending_idle_asr_since = None;
-                            escalation_coordinator.cancel_all_silent(false);
-                            escalation_coordinator.sync_turn_epoch(pre.turn_epoch);
-                            let asr_tr = state.session.run_post_turn_asr().await.ok().flatten();
-                            let (user_text, asr_ms) = match asr_tr.as_ref() {
-                                Some(tr) => (tr.text.clone(), tr.asr_ms),
-                                None => (String::new(), 0.0),
-                            };
-                            let h_t_dim = pre.onset_h_t.len();
-                            let h_t_l2_norm = round3(l2_norm_f32(&pre.onset_h_t));
-
-                            if is_empty_or_punctuation_only(&user_text) {
-                                state.event_logger.log_unified_route_empty_asr(
-                                    &state.route_feature_dumper,
-                                    my_epoch,
-                                    pre.turn_id,
-                                    pre.turn_epoch,
-                                    pre.chunk_index,
-                                    &user_text,
-                                    asr_ms,
-                                    h_t_dim,
-                                    h_t_l2_norm,
-                                    &pre.onset_h_t,
-                                );
-                            } else {
-                                if let Some(ref tr) = asr_tr
-                                    && let Err(e) = emit_user_transcript_and_log(
-                                        &state,
-                                        my_epoch,
-                                        &mut writer,
-                                        tr,
-                                    )
-                                    .await
-                                {
-                                    disconnect_reason = format!("write_pre_speak_asr_error: {e}");
-                                    break;
-                                }
-
-                                let history_entries = state
-                                    .session
-                                    .recent_text_history(2)
-                                    .await
-                                    .unwrap_or_default();
-                                let catalog: Vec<ToolCatalogEntry> = if state.meta.tools_enabled {
-                                    state
-                                        .tool_runtime
-                                        .registry
-                                        .specs_for_front_model()
-                                        .iter()
-                                        .map(ToolCatalogEntry::from_spec)
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-                                let bg_cfg = state.tool_runtime.background_hub.config();
-                                let allow_background_delegation = state.meta.tools_enabled
-                                    && !bg_cfg.base_url.trim().is_empty()
-                                    && !bg_cfg.model.trim().is_empty()
-                                    && !bg_cfg.model.trim().eq_ignore_ascii_case("off");
-                                let route_req = ToolRouteRequest {
-                                    user_text: user_text.clone(),
-                                    recent_history: format_recent_history_snippets(
-                                        &history_entries,
-                                    ),
-                                    candidate_tool: None,
-                                    catalog,
-                                    unified_mode: true,
-                                    allow_escalation: state
-                                        .tool_runtime
-                                        .escalation_provider
-                                        .is_enabled(),
-                                    allow_background_delegation,
-                                };
-                                let decision = if state.tool_runtime.tool_router.is_enabled() {
-                                    state.tool_runtime.tool_router.route(route_req).await
-                                } else {
-                                    crate::tool_router::ToolRouteDecision {
-                                        selected_tool: None,
-                                        escalate_foreground: false,
-                                        raw_choice: "disabled".into(),
-                                        confidence: 0.0,
-                                        probabilities: BTreeMap::new(),
-                                        latency_ms: 0.0,
-                                        fallback_reason: Some("router_disabled".into()),
-                                    }
-                                };
-                                let target = decision.unified_target();
-                                let resolved_route = match &target {
-                                    UnifiedRouteTarget::FrontDirect => "front_direct".to_string(),
-                                    UnifiedRouteTarget::EscalateForeground => {
-                                        "escalate_foreground".to_string()
-                                    }
-                                    UnifiedRouteTarget::Tool(name) => format!("tool:{name}"),
-                                };
-                                state.event_logger.log_unified_route_decision(
-                                    &state.route_feature_dumper,
-                                    my_epoch,
-                                    pre.turn_id,
-                                    pre.turn_epoch,
-                                    pre.chunk_index,
-                                    &user_text,
-                                    asr_ms,
-                                    &decision,
-                                    &resolved_route,
-                                    h_t_dim,
-                                    h_t_l2_norm,
-                                    &pre.onset_h_t,
-                                );
-
-                                match target {
-                                    UnifiedRouteTarget::EscalateForeground
-                                        if state.tool_runtime.escalation_provider.is_enabled() =>
-                                    {
-                                        escalation_coordinator.start_escalation(
-                                            pre.turn_epoch,
-                                            user_text,
-                                            push_tx.clone(),
-                                        );
-                                    }
-                                    UnifiedRouteTarget::Tool(selected_name)
-                                        if state.meta.tools_enabled
-                                            && state
-                                                .tool_runtime
-                                                .registry
-                                                .get(&selected_name)
-                                                .is_some() =>
-                                    {
-                                        let call = build_routed_tool_call(
-                                            &state,
-                                            &selected_name,
-                                            &user_text,
-                                        )
-                                        .await;
-                                        let trigger = ForegroundToolTrigger {
-                                            call_id: format!(
-                                                "tc-{}-{}",
-                                                pre.turn_epoch, pre.turn_id
-                                            ),
-                                            turn_epoch: pre.turn_epoch,
-                                            turn_id: pre.turn_id,
-                                            user_text,
-                                            call,
-                                        };
-                                        tool_coordinator
-                                            .handle_tool_trigger(trigger, push_tx.clone())
-                                            .await;
-                                    }
-                                    UnifiedRouteTarget::FrontDirect
-                                    | UnifiedRouteTarget::EscalateForeground
-                                    | UnifiedRouteTarget::Tool(_) => {
-                                        if let Err(e) = emit_direct_speak_and_log(
-                                            &state,
-                                            my_epoch,
-                                            &mut writer,
-                                            pre.turn_epoch,
-                                            user_text,
-                                            "unified_pre_speak_front_direct",
-                                        )
-                                        .await
-                                        {
-                                            disconnect_reason =
-                                                format!("write_unified_direct_error: {e}");
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        if out.needs_post_turn_asr && out.tool_trigger.is_some() {
-                            pending_idle_asr_since = None;
-                            let grace_ms = state.tool_runtime.filler_grace_ms;
-                            let asr_fut = state.session.run_post_turn_asr();
-                            tokio::pin!(asr_fut);
-                            let filler_timer = tokio::time::sleep(Duration::from_millis(grace_ms));
-                            tokio::pin!(filler_timer);
-                            let asr_res = loop {
-                                tokio::select! {
-                                    biased;
-                                    res = &mut asr_fut => break res,
-                                    _ = &mut filler_timer, if !routing_filler_sent => {
-                                        routing_filler_sent = true;
-                                        let mut chunks_i16 = state.tool_runtime.filler_cache.next_clip_i16_chunks();
-                                        if !chunks_i16.is_empty() {
-                                            let first = chunks_i16.remove(0);
-                                            let turn_ep = out.tool_trigger.as_ref().map(|t| t.turn_epoch).unwrap_or(0);
-                                            let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first.clone()));
-                                            state.session.register_external_filler_playback(turn_ep, first, chunks_i16);
-                                        }
-                                    }
-                                }
-                            };
-                            if let Ok(Some(tr)) = asr_res {
-                                post_turn_asr_text = Some(tr.text.clone());
-                                if let Err(e) =
-                                    emit_user_transcript_and_log(&state, my_epoch, &mut writer, &tr)
-                                        .await
-                                {
-                                    disconnect_reason = format!("write_user_asr_error: {e}");
-                                    break;
-                                }
-                            }
-                        } else if out.ready_for_idle_asr && ws_in_rx.is_empty() {
-                            pending_idle_asr_since = None;
-                            if let Ok(Some(tr)) = state.session.run_post_turn_asr().await {
-                                post_turn_asr_text = Some(tr.text.clone());
-                                if let Err(e) =
-                                    emit_user_transcript_and_log(&state, my_epoch, &mut writer, &tr)
-                                        .await
-                                {
-                                    disconnect_reason = format!("write_idle_user_asr_error: {e}");
-                                    break;
-                                }
-                            }
-                        } else if out.has_pending_idle_asr
-                            || (out.needs_post_turn_asr && out.tool_trigger.is_none())
-                        {
-                            let can_arm_idle_asr = (out.needs_post_turn_asr
-                                && out.tool_trigger.is_none())
-                                || (out.state == P1aLiveState::Listening && !out.is_speech)
-                                || matches!(
-                                    out.event.as_deref(),
-                                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
-                                );
-                            if can_arm_idle_asr {
-                                if pending_idle_asr_since.is_none() {
-                                    pending_idle_asr_since = Some(Instant::now());
-                                }
-                            } else {
-                                pending_idle_asr_since = None;
-                            }
-                        } else {
-                            pending_idle_asr_since = None;
-                        }
-                        if let Some(ref cancel) = out.cancelled_external_speak {
-                            escalation_coordinator.cancel_active_for_barge_in();
-                            state.event_logger.log(
-                                my_epoch,
-                                "external_speak_cancelled",
-                                json!({
-                                    "turn_epoch": cancel.turn_epoch,
-                                    "source": cancel.source,
-                                    "spoken_prefix": cancel.spoken_prefix,
-                                    "reason": "user_barge_in",
-                                }),
-                            );
-                        } else if out.flush_playback
-                            || out.state == P1aLiveState::BargeIn
-                            || matches!(
-                                out.event.as_deref(),
-                                Some("YIELD_BARGE_IN" | "SPEAK_ONSET")
-                            )
-                        {
-                            escalation_coordinator.cancel_active_for_barge_in();
-                        }
-                        if state.meta.tools_enabled {
-                            if let Some(mut trigger) = out.tool_trigger {
-                                if trigger.user_text.trim().is_empty()
-                                    && let Some(ref text) = post_turn_asr_text
-                                {
-                                    trigger.user_text = text.clone();
-                                }
-                                let mut suppress_reason: Option<String> = None;
-                                if state.tool_runtime.tool_router.is_enabled() {
-                                    let routing_mode =
-                                        state.tool_runtime.tool_router.routing_mode();
-                                    let history_entries = state
-                                        .session
-                                        .recent_text_history(2)
-                                        .await
-                                        .unwrap_or_default();
-                                    let catalog: Vec<ToolCatalogEntry> = state
-                                        .tool_runtime
-                                        .registry
-                                        .specs_for_front_model()
-                                        .iter()
-                                        .map(ToolCatalogEntry::from_spec)
-                                        .collect();
-                                    let route_req = ToolRouteRequest {
-                                        user_text: trigger.user_text.clone(),
-                                        recent_history: format_recent_history_snippets(
-                                            &history_entries,
-                                        ),
-                                        candidate_tool: Some(trigger.call.name.clone()),
-                                        catalog,
-                                        ..ToolRouteRequest::default()
-                                    };
-                                    let remaining_grace_ms = tool_grace_start
-                                        .map(|t0| {
-                                            state
-                                                .tool_runtime
-                                                .filler_grace_ms
-                                                .saturating_sub(t0.elapsed().as_millis() as u64)
-                                        })
-                                        .unwrap_or(state.tool_runtime.filler_grace_ms);
-                                    let route_fut = state.tool_runtime.tool_router.route(route_req);
-                                    tokio::pin!(route_fut);
-                                    let route_timer = tokio::time::sleep(Duration::from_millis(
-                                        remaining_grace_ms,
-                                    ));
-                                    tokio::pin!(route_timer);
-                                    let decision = loop {
-                                        tokio::select! {
-                                            biased;
-                                            dec = &mut route_fut => break dec,
-                                            _ = &mut route_timer, if !routing_filler_sent => {
-                                                routing_filler_sent = true;
-                                                let chunks_i16 = state.tool_runtime.filler_cache.next_clip_i16_chunks();
-                                                if !chunks_i16.is_empty()
-                                                    && let Ok(Some(first_chunk_i16)) = state
-                                                        .session
-                                                        .play_filler_clip(trigger.turn_epoch, chunks_i16)
-                                                        .await
-                                                {
-                                                    let _ = push_tx.send(P1aServerPush::AudioPcm24kI16(first_chunk_i16));
-                                                }
-                                            }
-                                        }
-                                    };
-                                    state.event_logger.log_tool_router_decision(
-                                        my_epoch,
-                                        &trigger.call_id,
-                                        routing_mode,
-                                        &trigger.call.name,
-                                        &trigger.user_text,
-                                        &decision,
-                                    );
-                                    if let Some(selected_name) = decision.selected_tool {
-                                        if selected_name != trigger.call.name
-                                            && state
-                                                .tool_runtime
-                                                .registry
-                                                .get(&selected_name)
-                                                .is_some()
-                                        {
-                                            trigger.call = build_routed_tool_call(
-                                                &state,
-                                                &selected_name,
-                                                &trigger.user_text,
-                                            )
-                                            .await;
-                                        }
-                                    } else if decision.is_fail_open()
-                                        && routing_mode == ToolRoutingMode::PostArbitrate
-                                        && trigger.call.name != REQUEST_TOOL_TRIGGER_NAME
-                                    {
-                                        // Fail-open degradation in post-arbitrate mode: keep the
-                                        // front model's concrete tool guarded by the legacy matcher.
-                                        if !builtin_tool_matches_user_intent(
-                                            &trigger.call.name,
-                                            &trigger.user_text,
-                                        ) {
-                                            suppress_reason = Some("fail_open_legacy_guard".into());
-                                        }
-                                    } else {
-                                        suppress_reason = Some(
-                                            decision
-                                                .fallback_reason
-                                                .unwrap_or_else(|| "tool_router_none".into()),
-                                        );
-                                    }
-                                } else if trigger.call.name == REQUEST_TOOL_TRIGGER_NAME
-                                    || !builtin_tool_matches_user_intent(
-                                        &trigger.call.name,
-                                        &trigger.user_text,
-                                    )
-                                {
-                                    suppress_reason = Some("legacy_intent_guard".into());
-                                }
-
-                                if let Some(reason) = suppress_reason {
-                                    eprintln!(
-                                        "[serve-p1a ws#{my_epoch}] TOOL_CALL_SUPPRESSED tool={} reason={} user_text={:?}",
-                                        trigger.call.name, reason, trigger.user_text,
-                                    );
-                                    state.event_logger.log(
-                                        my_epoch,
-                                        "tool_call_suppressed",
-                                        json!({
-                                            "call_id": trigger.call_id,
-                                            "tool_name": trigger.call.name,
-                                            "turn_epoch": trigger.turn_epoch,
-                                            "reason": reason,
-                                            "user_text": trigger.user_text,
-                                        }),
-                                    );
-                                    if let Err(e) = emit_direct_speak_and_log(
-                                        &state,
-                                        my_epoch,
-                                        &mut writer,
-                                        trigger.turn_epoch,
-                                        trigger.user_text,
-                                        "suppressed_tool_direct_speak",
-                                    )
-                                    .await
-                                    {
-                                        disconnect_reason =
-                                            format!("write_direct_telemetry_error: {e}");
-                                        break;
-                                    }
-                                } else {
-                                    tool_coordinator
-                                        .handle_tool_trigger(trigger, push_tx.clone())
-                                        .await;
-                                }
-                            } else if out.flush_playback
-                                || out.state == P1aLiveState::BargeIn
-                                || matches!(
-                                    out.event.as_deref(),
-                                    Some("YIELD_BARGE_IN" | "SPEAK_ONSET")
-                                )
-                            {
-                                tool_coordinator.cancel_active_for_barge_in(&push_tx).await;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if let Err(e) = write_ws_server_msg_async(
-                            &mut writer,
-                            &P1aServerMessage::error(err.to_string()),
-                        )
-                        .await
-                        {
-                            disconnect_reason = format!("write_step_err_error: {e}");
-                            break;
-                        }
-                    }
+                let outgoing = orchestrator
+                    .handle_audio_chunk(pcm_16k, ws_in_rx.is_empty())
+                    .await;
+                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                    disconnect_reason = format!("write_chunk_output_error: {e}");
+                    break;
                 }
             }
         }
     }
 
-    tool_coordinator.cancel_all_silent(false);
-    escalation_coordinator.cancel_all_silent(false);
-    // Only clear shared BackgroundTaskHub when this connection is still the active owner so a
-    // superseded connection exiting late cannot cancel tasks spawned by the newer ws_epoch.
-    if state.active_ws_epoch.load(Ordering::Acquire) == my_epoch {
-        state.tool_runtime.background_hub.cancel_all();
-        state
-            .tool_runtime
-            .summary_coordinator
-            .reset_epoch(my_epoch, u64::MAX);
-    }
+    orchestrator.shutdown();
     reader_task.abort();
     eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
     state.event_logger.log(
         my_epoch,
         "disconnected",
         json!({"reason": disconnect_reason}),
-    );
-}
-
-async fn build_routed_tool_call(
-    state: &Arc<P1aServerState>,
-    selected_name: &str,
-    user_text: &str,
-) -> ParsedToolCall {
-    let spec_opt = state
-        .tool_runtime
-        .registry
-        .get(selected_name)
-        .map(|exec| exec.spec().clone());
-    if selected_name == DELEGATE_BACKGROUND_TOOL_NAME {
-        let mut args = BTreeMap::new();
-        args.insert("goal".to_string(), user_text.to_string());
-        ParsedToolCall {
-            raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
-            name: selected_name.to_string(),
-            arguments: args,
-        }
-    } else if selected_name == CANCEL_BACKGROUND_TASK_TOOL_NAME
-        || spec_opt
-            .as_ref()
-            .is_none_or(|spec| !tool_spec_requires_arguments(spec))
-    {
-        let args = BTreeMap::new();
-        ParsedToolCall {
-            raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
-            name: selected_name.to_string(),
-            arguments: args,
-        }
-    } else if let Some(spec) = spec_opt {
-        match state
-            .session
-            .extract_single_tool_call(spec, user_text.to_string())
-            .await
-        {
-            Ok(Some(extracted)) => extracted,
-            _ => {
-                let args = BTreeMap::new();
-                ParsedToolCall {
-                    raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
-                    name: selected_name.to_string(),
-                    arguments: args,
-                }
-            }
-        }
-    } else {
-        let args = BTreeMap::new();
-        ParsedToolCall {
-            raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
-            name: selected_name.to_string(),
-            arguments: args,
-        }
-    }
-}
-
-async fn emit_direct_speak_and_log<W: AsyncWrite + Unpin>(
-    state: &Arc<P1aServerState>,
-    my_epoch: u64,
-    writer: &mut W,
-    turn_epoch: u64,
-    user_text: String,
-    trigger_label: &str,
-) -> std::io::Result<()> {
-    if let Ok(Some(direct_out)) = state
-        .session
-        .speak_direct_for_suppressed_tool(turn_epoch, user_text)
-        .await
-    {
-        if direct_out.kv_compacted {
-            state.event_logger.log_kv_compacted(
-                my_epoch,
-                Some(direct_out.chunk_index),
-                direct_out.turn_id,
-                trigger_label,
-                direct_out.kv_compaction,
-            );
-        }
-        let tel = P1aServerMessage::from_chunk_output(&direct_out);
-        write_ws_server_msg_async(writer, &tel).await?;
-        write_chunk_audio_async(writer, direct_out.audio_pcm_24k.as_deref()).await?;
-    }
-    Ok(())
-}
-
-async fn emit_user_transcript_and_log<W: AsyncWrite + Unpin>(
-    state: &Arc<P1aServerState>,
-    my_epoch: u64,
-    writer: &mut W,
-    tr: &LiveUserTranscript,
-) -> std::io::Result<()> {
-    state.event_logger.log_user_asr(my_epoch, tr);
-    if tr.kv_compacted {
-        maybe_spawn_session_summary(state, my_epoch).await;
-    }
-    let tr_msg = P1aServerMessage::from_user_transcript(tr);
-    write_ws_server_msg_async(writer, &tr_msg).await
-}
-
-async fn maybe_spawn_session_summary(state: &Arc<P1aServerState>, my_epoch: u64) {
-    if !state.tool_runtime.summary_coordinator.is_enabled()
-        || state.tool_runtime.summary_coordinator.is_in_flight()
-    {
-        return;
-    }
-    let Ok(Some((summary_epoch, job))) = state.session.poll_summary_job().await else {
-        return;
-    };
-    let evicted_count = job.evicted_entries.len();
-    let pending_tokens = job.pending_tokens;
-    let state_cb = Arc::clone(state);
-    let _ = state.tool_runtime.summary_coordinator.maybe_spawn_http(
-        my_epoch,
-        summary_epoch,
-        job,
-        move |epoch, up_to_seq, res| async move {
-            if state_cb.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-                return;
-            }
-            match res {
-                Ok(summary) => {
-                    let chars = summary.chars().count();
-                    if let Ok(true) = state_cb
-                        .session
-                        .apply_session_summary(epoch, up_to_seq, summary)
-                        .await
-                    {
-                        state_cb.event_logger.log(
-                            my_epoch,
-                            "session_summary_updated",
-                            json!({
-                                "summary_epoch": epoch,
-                                "up_to_seq": up_to_seq,
-                                "evicted_count": evicted_count,
-                                "pending_tokens": pending_tokens,
-                                "summary_chars": chars,
-                            }),
-                        );
-                    }
-                }
-                Err(err) => {
-                    state_cb.event_logger.log(
-                        my_epoch,
-                        "session_summary_failed",
-                        json!({
-                            "summary_epoch": epoch,
-                            "error": err.to_string(),
-                        }),
-                    );
-                }
-            }
-        },
     );
 }
 
@@ -4486,7 +2378,7 @@ pub async fn serve_p1a_async_with_tools(
     let (epoch_tx, _epoch_rx) = watch::channel(0u64);
     let state = Arc::new(P1aServerState {
         meta,
-        active_ws_epoch: AtomicU64::new(0),
+        active_ws_epoch: Arc::new(AtomicU64::new(0)),
         epoch_tx,
         active_connections: Arc::clone(&active_conns),
         event_logger,
@@ -5066,12 +2958,16 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
+        background_tasks::DELEGATE_BACKGROUND_TOOL_NAME,
         clause_audio::SpeakMode,
         http_codec::{pcm_f32_to_le_i16_bytes, read_http_head_async, write_json_response_async},
+        model_escalation::{EscalationRequest, EscalationStreamEvent},
         p1a_run_spec::{P1aBackend, P1aPrecision},
+        tool_router::REQUEST_TOOL_TRIGGER_NAME,
+        tool_runtime::ForegroundToolTrigger,
     };
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeMap, BTreeSet},
         io::{BufReader, Cursor, Read},
         net::TcpStream,
         time::{SystemTime, UNIX_EPOCH},
@@ -5299,7 +3195,7 @@ mod tests {
                 tools_enabled: true,
                 tool_count: 1,
             },
-            active_ws_epoch: AtomicU64::new(1),
+            active_ws_epoch: Arc::new(AtomicU64::new(1)),
             epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(2)),
             event_logger: logger,
@@ -5356,7 +3252,7 @@ mod tests {
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
         let state = P1aServerState {
             meta: meta.clone(),
-            active_ws_epoch: AtomicU64::new(1),
+            active_ws_epoch: Arc::new(AtomicU64::new(1)),
             epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(1)),
             event_logger: Arc::new(EventLogger::open(None).unwrap()),
