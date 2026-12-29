@@ -56,8 +56,9 @@ use crate::{
         BackendDelegationConfig, BackgroundTaskHub, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
         PendingAnnouncementQueue, SessionSummaryCoordinator,
     },
+    clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
-    live_mic::{LiveHistoryEntry, LiveMicConditionerConfig, LiveTextHistory, SessionSummaryJob},
+    live_mic::{LiveMicConditionerConfig, LiveTextHistory, SessionSummaryJob},
     live_session::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
         LiveUserTranscript, P1aLiveState,
@@ -68,12 +69,10 @@ use crate::{
     },
     p1a_engine::P1aDuplexEngine,
     p1a_event_log::EventLogger,
-    p1a_protocol::{
-        AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
-        ToolSideEffect,
-    },
+    p1a_gate::P1aGateConfigV2,
+    p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage},
     p1a_run_spec::P1aRunSpec,
-    p1a_stepper::ExternalSpeakCancellation,
+    p1a_stepper::{DirectProbGateScorer, InMemoryP1aFrontModel, P1aFrontModel, P1aGateScorer},
     p1a_transport::{
         WsMessage, send_superseded_and_close_async, serve_http_or_validate_ws_upgrade,
         spawn_ws_reader_task, write_server_push_async, write_service_unavailable_async,
@@ -169,9 +168,9 @@ pub type P1aSessionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Narrow async session port decoupling `tokio` RFC 6455 WebSocket & HTTP handling from the
 /// underlying inference execution model so the `tokio` executor is never blocked by Metal GPU work.
 ///
-/// Production uses [`WorkerP1aSessionPort`] (forwarding over `tokio::sync::mpsc` + `oneshot` to
-/// the dedicated blocking `lfm3-duplex-p1a-gpu` thread owning `LiveP1aSession`); weight-free
-/// end-to-end loopback tests use [`InMemoryP1aSessionPort`].
+/// [`WorkerP1aSessionPort`] forwards commands asynchronously over `tokio::sync::mpsc` + `oneshot`
+/// to a dedicated blocking worker thread owning any `LiveP1aSession<M, G>` (production GPU engine
+/// or weight-free in-memory `InMemoryP1aFrontModel` + `DirectProbGateScorer`).
 pub trait P1aSessionPort: Send + Sync {
     /// Resets the live session to listening state and returns the active `audio_temperature`.
     fn reset<'a>(
@@ -194,36 +193,6 @@ pub trait P1aSessionPort: Send + Sync {
 
     /// Runs deferred post-turn ASR and optional KV compaction when requested by `step_chunk`.
     fn run_post_turn_asr<'a>(&'a self) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>>;
-
-    /// Handles a client `cancel_task` control command (Wave 3 connects this to the background
-    /// delegation scheduler) and optionally returns an immediate downlink status event.
-    fn cancel_task<'a>(
-        &'a self,
-        task_id: String,
-    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
-        let _ = task_id;
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Handles a client `confirm_tool` control command (Wave 2/3 connects this to the
-    /// `Side-effect gate`) and optionally returns an immediate downlink status event.
-    fn confirm_tool<'a>(
-        &'a self,
-        call_id: String,
-        approved: bool,
-    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
-        let _ = (call_id, approved);
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Registers the active WebSocket connection's server-push sender for `ws_epoch` so
-    /// asynchronous tool events, background task updates, and announcements can be pushed to an
-    /// idle client.
-    fn attach_push_channel(&self, _ws_epoch: u64, _tx: tokio_mpsc::UnboundedSender<P1aServerPush>) {
-    }
-
-    /// Detaches the registered server-push sender when `ws_epoch` disconnects.
-    fn detach_push_channel(&self, _ws_epoch: u64) {}
 
     /// Injects a completed foreground tool response into `LiveP1aSession` under the `turn_epoch`
     /// fence, rebuilds compacted `TextCache`, and immediately returns the first M3 spoken chunk
@@ -280,29 +249,14 @@ pub trait P1aSessionPort: Send + Sync {
     /// idle-timer polling share one atomic announcement queue without double-popping.
     fn attach_pending_announcements(&self, _queue: PendingAnnouncementQueue) {}
 
-    /// Returns up to the latest `max_turns` pure-text [`LiveHistoryEntry`] items for
-    /// `Backend delegation` (never includes raw audio).
-    fn recent_text_history<'a>(
-        &'a self,
-        _max_turns: usize,
-    ) -> P1aSessionFuture<'a, Result<Vec<LiveHistoryEntry>>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
     /// Returns the pure-text conversation context snapshot (optional rolling `Session summary` +
     /// up to `max_turns` near-window `LiveHistoryEntry` items) shared by `Backend delegation` and
     /// foreground `Model escalation`.
     fn recent_conversation_context<'a>(
         &'a self,
-        max_turns: usize,
+        _max_turns: usize,
     ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
-        Box::pin(async move {
-            let recent_entries = self.recent_text_history(max_turns).await?;
-            Ok(ConversationContextSnapshot {
-                session_summary: None,
-                recent_entries,
-            })
-        })
+        Box::pin(async { Ok(ConversationContextSnapshot::default()) })
     }
 
     /// Opens an external streaming `ClauseAudio` pure `audio` TTS turn fenced by `turn_epoch`
@@ -333,15 +287,6 @@ pub trait P1aSessionPort: Send + Sync {
         _turn_epoch: u64,
     ) -> P1aSessionFuture<'a, Result<bool>> {
         Box::pin(async { Ok(false) })
-    }
-
-    /// Explicitly cancels an active external speaking turn for `turn_epoch`, flushing buffered
-    /// audio and committing any already-spoken prefix to `LiveTextHistory`.
-    fn cancel_external_speak<'a>(
-        &'a self,
-        _turn_epoch: u64,
-    ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
-        Box::pin(async { Ok(None) })
     }
 
     /// Starts echo-guarded and barge-in-controlled playback of a pre-cached filler clip iff
@@ -451,10 +396,6 @@ enum WorkerCmd {
     AttachPendingAnnouncements {
         queue: PendingAnnouncementQueue,
     },
-    RecentTextHistory {
-        max_turns: usize,
-        reply: oneshot::Sender<Result<Vec<LiveHistoryEntry>>>,
-    },
     RecentConversationContext {
         max_turns: usize,
         reply: oneshot::Sender<Result<ConversationContextSnapshot>>,
@@ -474,10 +415,6 @@ enum WorkerCmd {
     FinishExternalStream {
         turn_epoch: u64,
         reply: oneshot::Sender<Result<bool>>,
-    },
-    CancelExternalSpeak {
-        turn_epoch: u64,
-        reply: oneshot::Sender<Result<Option<ExternalSpeakCancellation>>>,
     },
     PlayFillerClip {
         turn_epoch: u64,
@@ -509,76 +446,263 @@ enum WorkerCmd {
     },
 }
 
-/// Production [`P1aSessionPort`] adapter forwarding commands asynchronously over
-/// `tokio::sync::mpsc` + `tokio::sync::oneshot` to the dedicated serialized blocking GPU thread
-/// (`lfm3-duplex-p1a-gpu`) that owns `LiveP1aSession`.
+fn run_session_worker_loop<M, G>(
+    mut session: LiveP1aSession<M, G>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<WorkerCmd>,
+    worker_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
+) where
+    M: P1aFrontModel,
+    G: P1aGateScorer,
+{
+    if let Ok(mut guard) = worker_stats.lock() {
+        *guard = session.runtime_stats();
+    }
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+        match cmd {
+            WorkerCmd::Reset {
+                seed,
+                audio_temperature,
+                reply,
+            } => {
+                let res = session
+                    .reset(seed, audio_temperature)
+                    .map(|()| session.audio_temperature());
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCmd::SetConfig {
+                audio_temperature,
+                reply,
+            } => {
+                session.set_audio_temperature(audio_temperature);
+                let _ = reply.send(Ok(session.audio_temperature()));
+            }
+            WorkerCmd::StepChunk { pcm_16k, reply } => {
+                let res = session.step_chunk(&pcm_16k);
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCmd::RunPostTurnAsr { reply } => {
+                let res = session.run_post_turn_asr();
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCmd::InjectToolResponseAndSpeak {
+                call_id,
+                turn_epoch,
+                user_text,
+                tool_call_xml,
+                response_text,
+                reply,
+            } => {
+                let res = session.inject_tool_response_and_speak(
+                    &call_id,
+                    turn_epoch,
+                    &user_text,
+                    &tool_call_xml,
+                    &response_text,
+                );
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCmd::SpeakDirectForSuppressedTool {
+                turn_epoch,
+                user_text,
+                reply,
+            } => {
+                let res = session.speak_direct_for_suppressed_tool(turn_epoch, &user_text);
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCmd::RecordCancelledToolResponse {
+                call_id,
+                user_text,
+                tool_call_xml,
+                cancelled_response,
+                reply,
+            } => {
+                let _ = session.record_cancelled_tool_response(
+                    &call_id,
+                    &user_text,
+                    &tool_call_xml,
+                    &cancelled_response,
+                );
+                let _ = reply.send(Ok(()));
+            }
+            WorkerCmd::BumpTurnEpoch { reply } => {
+                let new_epoch = session.bump_turn_epoch();
+                let _ = reply.send(Ok(new_epoch));
+            }
+            WorkerCmd::AttachPendingAnnouncements { queue } => {
+                session.attach_pending_announcements(queue);
+            }
+            WorkerCmd::RecentConversationContext { max_turns, reply } => {
+                let ctx = session.recent_conversation_context(max_turns);
+                let _ = reply.send(Ok(ctx));
+            }
+            WorkerCmd::BeginExternalSpeak {
+                turn_epoch,
+                user_text,
+                source,
+                initial_clause,
+                reply,
+            } => {
+                let res = session.begin_external_speak(
+                    turn_epoch,
+                    &user_text,
+                    &source,
+                    initial_clause.as_deref(),
+                );
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCmd::PushExternalClause {
+                turn_epoch,
+                clause_text,
+                reply,
+            } => {
+                let res = session.push_external_clause(turn_epoch, &clause_text);
+                let _ = reply.send(res);
+            }
+            WorkerCmd::FinishExternalStream { turn_epoch, reply } => {
+                let res = session.finish_external_stream(turn_epoch);
+                let _ = reply.send(res);
+            }
+            WorkerCmd::PlayFillerClip {
+                turn_epoch,
+                chunks_i16,
+                reply,
+            } => {
+                let res = session.play_filler_clip(turn_epoch, chunks_i16);
+                let _ = reply.send(res);
+            }
+            WorkerCmd::RegisterExternalFillerPlayback {
+                turn_epoch,
+                emitted_first_chunk_i16,
+                remaining_chunks_i16,
+            } => {
+                let _ = session.register_external_filler_playback(
+                    turn_epoch,
+                    &emitted_first_chunk_i16,
+                    remaining_chunks_i16,
+                );
+            }
+            WorkerCmd::PollPendingAnnouncement {
+                external_idle_ms,
+                reply,
+            } => {
+                let res = session.try_speak_pending_announcement(external_idle_ms);
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCmd::PollSummaryJob { reply } => {
+                let _ = reply.send(Ok(session.poll_pending_summary_job()));
+            }
+            WorkerCmd::ApplySessionSummary {
+                summary_epoch,
+                up_to_seq,
+                summary,
+                reply,
+            } => {
+                let applied = session.apply_session_summary(summary_epoch, up_to_seq, &summary);
+                let _ = reply.send(Ok(applied));
+            }
+            WorkerCmd::ExtractSingleToolCall {
+                tool_spec,
+                user_text,
+                reply,
+            } => {
+                let res = session.extract_single_tool_call(&tool_spec, &user_text);
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+/// [`P1aSessionPort`] adapter forwarding commands asynchronously over `tokio::sync::mpsc` +
+/// `oneshot` to a dedicated serialized blocking worker thread owning any `LiveP1aSession<M, G>`
+/// (production `OmniP1aFrontModel` + `P1aGatesV2` or weight-free `InMemoryP1aFrontModel` +
+/// `DirectProbGateScorer`).
 pub struct WorkerP1aSessionPort {
     worker_tx: tokio_mpsc::UnboundedSender<WorkerCmd>,
     runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
-    active_push: Mutex<Option<(u64, tokio_mpsc::UnboundedSender<P1aServerPush>)>>,
 }
 
 impl WorkerP1aSessionPort {
-    fn new(
+    fn from_channel(
         worker_tx: tokio_mpsc::UnboundedSender<WorkerCmd>,
         runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
     ) -> Self {
         Self {
             worker_tx,
             runtime_stats,
-            active_push: Mutex::new(None),
         }
+    }
+
+    /// Spawns a dedicated serialized blocking worker thread owning `session` and returns a
+    /// [`WorkerP1aSessionPort`] driving it over the exact same command loop used by `serve_p1a`.
+    pub fn spawn<M, G>(session: LiveP1aSession<M, G>) -> Result<Self>
+    where
+        M: P1aFrontModel + Send + 'static,
+        M::AudioEmbed: Send,
+        G: P1aGateScorer + Send + 'static,
+    {
+        let runtime_stats = Arc::new(Mutex::new(session.runtime_stats()));
+        let worker_stats = Arc::clone(&runtime_stats);
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
+        thread::Builder::new()
+            .name("lfm3-duplex-p1a-worker".into())
+            .spawn(move || {
+                run_session_worker_loop(session, cmd_rx, worker_stats);
+            })
+            .map_err(|e| DuplexError::Protocol(format!("spawn P1a session worker thread: {e}")))?;
+        Ok(Self::from_channel(cmd_tx, runtime_stats))
+    }
+
+    /// Convenience constructor building a weight-free real [`LiveP1aSession`] over
+    /// [`InMemoryP1aFrontModel`] + [`DirectProbGateScorer`] and wrapping it in
+    /// [`WorkerP1aSessionPort::spawn`].
+    pub fn spawn_in_memory(
+        front: InMemoryP1aFrontModel,
+        gate_cfg: P1aGateConfigV2,
+        speak_mode: SpeakMode,
+        clause_cfg: ClauseAudioConfig,
+        seed: u64,
+        audio_temperature: f32,
+    ) -> Result<Self> {
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(gate_cfg),
+            speak_mode,
+            clause_cfg,
+            seed,
+            audio_temperature,
+        )?;
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        Self::spawn(live)
     }
 
     fn send_cmd(&self, cmd: WorkerCmd) -> Result<()> {
         self.worker_tx
             .send(cmd)
             .map_err(|_| DuplexError::Protocol("worker_channel_closed".into()))
-    }
-
-    /// Pushes an asynchronous server event (tool status, background task update, or announcement
-    /// audio) to the currently attached WebSocket connection without touching the GPU thread.
-    pub fn push_server_event(&self, event: P1aServerPush) -> bool {
-        let Ok(guard) = self.active_push.lock() else {
-            return false;
-        };
-        guard.as_ref().is_some_and(|(_, tx)| tx.send(event).is_ok())
-    }
-}
-
-fn default_cancel_task_ack(task_id: String) -> P1aServerMessage {
-    P1aServerMessage::BackgroundTaskEvent {
-        task_id,
-        tool_name: None,
-        status: AsyncTaskStatus::Cancelled,
-        elapsed_ms: Some(0),
-        summary: Some("task cancellation acknowledged".into()),
-        error: None,
-        queued_for_announcement: false,
-    }
-}
-
-fn default_confirm_tool_ack(call_id: String, approved: bool) -> P1aServerMessage {
-    P1aServerMessage::ToolCallEvent {
-        call_id,
-        tool_name: String::new(),
-        mode: ToolExecMode::Foreground,
-        side_effect: ToolSideEffect::Mutating,
-        status: if approved {
-            AsyncTaskStatus::Running
-        } else {
-            AsyncTaskStatus::Cancelled
-        },
-        turn_epoch: None,
-        task_id: None,
-        elapsed_ms: Some(0),
-        summary: Some(if approved {
-            "tool confirmation approved".into()
-        } else {
-            "tool confirmation rejected".into()
-        }),
-        error: None,
-        awaiting_confirmation: false,
     }
 }
 
@@ -634,37 +758,6 @@ impl P1aSessionPort for WorkerP1aSessionPort {
             rx.await
                 .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
         })
-    }
-
-    fn cancel_task<'a>(
-        &'a self,
-        task_id: String,
-    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
-        Box::pin(async move { Ok(Some(default_cancel_task_ack(task_id))) })
-    }
-
-    fn confirm_tool<'a>(
-        &'a self,
-        call_id: String,
-        approved: bool,
-    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
-        Box::pin(async move { Ok(Some(default_confirm_tool_ack(call_id, approved))) })
-    }
-
-    fn attach_push_channel(&self, ws_epoch: u64, tx: tokio_mpsc::UnboundedSender<P1aServerPush>) {
-        if let Ok(mut guard) = self.active_push.lock()
-            && guard.as_ref().is_none_or(|(cur, _)| *cur <= ws_epoch)
-        {
-            *guard = Some((ws_epoch, tx));
-        }
-    }
-
-    fn detach_push_channel(&self, ws_epoch: u64) {
-        if let Ok(mut guard) = self.active_push.lock()
-            && guard.as_ref().is_some_and(|(cur, _)| *cur == ws_epoch)
-        {
-            *guard = None;
-        }
     }
 
     fn inject_tool_response_and_speak<'a>(
@@ -742,18 +835,6 @@ impl P1aSessionPort for WorkerP1aSessionPort {
         let _ = self.send_cmd(WorkerCmd::AttachPendingAnnouncements { queue });
     }
 
-    fn recent_text_history<'a>(
-        &'a self,
-        max_turns: usize,
-    ) -> P1aSessionFuture<'a, Result<Vec<LiveHistoryEntry>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::RecentTextHistory { max_turns, reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
     fn recent_conversation_context<'a>(
         &'a self,
         max_turns: usize,
@@ -808,18 +889,6 @@ impl P1aSessionPort for WorkerP1aSessionPort {
         Box::pin(async move {
             let (reply, rx) = oneshot::channel();
             self.send_cmd(WorkerCmd::FinishExternalStream { turn_epoch, reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn cancel_external_speak<'a>(
-        &'a self,
-        turn_epoch: u64,
-    ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::CancelExternalSpeak { turn_epoch, reply })?;
             rx.await
                 .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
         })
@@ -936,22 +1005,17 @@ struct InMemorySessionInner {
     scripted_asrs: VecDeque<Result<Option<LiveUserTranscript>>>,
     scripted_tool_speaks: VecDeque<Result<Option<LiveP1aChunkOutput>>>,
     scripted_announcement_speaks: VecDeque<Result<Option<LiveP1aChunkOutput>>>,
-    scripted_cancel_outcomes: VecDeque<Result<Option<P1aServerMessage>>>,
-    scripted_confirm_outcomes: VecDeque<Result<Option<P1aServerMessage>>>,
     next_reset_error: Option<String>,
     runtime_stats: LiveSessionRuntimeStats,
     reset_calls: Vec<(Option<u64>, Option<f32>)>,
     config_calls: Vec<f32>,
     step_chunk_lens: Vec<usize>,
     asr_call_count: usize,
-    cancel_task_calls: Vec<String>,
-    confirm_tool_calls: Vec<(String, bool)>,
     injected_tool_responses: Vec<(String, u64, String)>,
     suppressed_tool_direct_speaks: Vec<(u64, String)>,
     cancelled_tool_responses: Vec<(String, u64, String)>,
     played_fillers: Vec<(u64, usize)>,
     active_external_speak: Option<(u64, String, String, Vec<String>, bool)>,
-    active_push: Option<(u64, tokio_mpsc::UnboundedSender<P1aServerPush>)>,
 }
 
 /// Pure in-memory weight-free [`P1aSessionPort`] adapter for deterministic end-to-end loopback
@@ -979,18 +1043,6 @@ impl InMemoryP1aSessionPort {
     pub fn push_asr_outcome(&self, outcome: Result<Option<LiveUserTranscript>>) {
         if let Ok(mut g) = self.inner.lock() {
             g.scripted_asrs.push_back(outcome);
-        }
-    }
-
-    pub fn push_cancel_task_outcome(&self, outcome: Result<Option<P1aServerMessage>>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.scripted_cancel_outcomes.push_back(outcome);
-        }
-    }
-
-    pub fn push_confirm_tool_outcome(&self, outcome: Result<Option<P1aServerMessage>>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.scripted_confirm_outcomes.push_back(outcome);
         }
     }
 
@@ -1047,28 +1099,6 @@ impl InMemoryP1aSessionPort {
             .unwrap_or_default()
     }
 
-    /// Pushes a server-initiated event directly into the currently attached WebSocket session.
-    pub fn push_server_event(&self, event: P1aServerPush) -> bool {
-        let Ok(g) = self.inner.lock() else {
-            return false;
-        };
-        g.active_push
-            .as_ref()
-            .is_some_and(|(_, tx)| tx.send(event).is_ok())
-    }
-
-    /// Convenience wrapper around [`Self::push_server_event`] for JSON downlink messages.
-    pub fn push_server_message(&self, msg: P1aServerMessage) -> bool {
-        self.push_server_event(P1aServerPush::Message(msg))
-    }
-
-    pub fn has_attached_push_channel(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.active_push.is_some())
-            .unwrap_or(false)
-    }
-
     pub fn set_next_reset_error(&self, message: Option<String>) {
         if let Ok(mut g) = self.inner.lock() {
             g.next_reset_error = message;
@@ -1104,20 +1134,6 @@ impl InMemoryP1aSessionPort {
 
     pub fn asr_call_count(&self) -> usize {
         self.inner.lock().map(|g| g.asr_call_count).unwrap_or(0)
-    }
-
-    pub fn cancel_task_calls(&self) -> Vec<String> {
-        self.inner
-            .lock()
-            .map(|g| g.cancel_task_calls.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn confirm_tool_calls(&self) -> Vec<(String, bool)> {
-        self.inner
-            .lock()
-            .map(|g| g.confirm_tool_calls.clone())
-            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -1286,65 +1302,6 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
             outcome
         })();
         Box::pin(async move { res })
-    }
-
-    fn cancel_task<'a>(
-        &'a self,
-        task_id: String,
-    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.cancel_task_calls.push(task_id.clone());
-            if let Some(scripted) = g.scripted_cancel_outcomes.pop_front() {
-                scripted
-            } else {
-                Ok(Some(default_cancel_task_ack(task_id)))
-            }
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn confirm_tool<'a>(
-        &'a self,
-        call_id: String,
-        approved: bool,
-    ) -> P1aSessionFuture<'a, Result<Option<P1aServerMessage>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.confirm_tool_calls.push((call_id.clone(), approved));
-            if let Some(scripted) = g.scripted_confirm_outcomes.pop_front() {
-                scripted
-            } else {
-                Ok(Some(default_confirm_tool_ack(call_id, approved)))
-            }
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn attach_push_channel(&self, ws_epoch: u64, tx: tokio_mpsc::UnboundedSender<P1aServerPush>) {
-        if let Ok(mut g) = self.inner.lock()
-            && g.active_push
-                .as_ref()
-                .is_none_or(|(cur, _)| *cur <= ws_epoch)
-        {
-            g.active_push = Some((ws_epoch, tx));
-        }
-    }
-
-    fn detach_push_channel(&self, ws_epoch: u64) {
-        if let Ok(mut g) = self.inner.lock()
-            && g.active_push
-                .as_ref()
-                .is_some_and(|(cur, _)| *cur == ws_epoch)
-        {
-            g.active_push = None;
-        }
     }
 
     fn speak_direct_for_suppressed_tool<'a>(
@@ -1532,20 +1489,6 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
         }
     }
 
-    fn recent_text_history<'a>(
-        &'a self,
-        max_turns: usize,
-    ) -> P1aSessionFuture<'a, Result<Vec<LiveHistoryEntry>>> {
-        let res = (|| {
-            let g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            Ok(g.text_history.recent_entries(max_turns))
-        })();
-        Box::pin(async move { res })
-    }
-
     fn recent_conversation_context<'a>(
         &'a self,
         max_turns: usize,
@@ -1685,36 +1628,6 @@ impl P1aSessionPort for InMemoryP1aSessionPort {
             }
             *eof = true;
             Ok(true)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn cancel_external_speak<'a>(
-        &'a self,
-        turn_epoch: u64,
-    ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            let matches = g
-                .active_external_speak
-                .as_ref()
-                .is_some_and(|(ep, _, _, _, _)| *ep == turn_epoch);
-            if !matches {
-                return Ok(None);
-            }
-            let (ep, user_text, source, clauses, _) = g.active_external_speak.take().unwrap();
-            let spoken_prefix = clauses.join("");
-            if !spoken_prefix.trim().is_empty() {
-                g.text_history.push_turn(&user_text, &spoken_prefix);
-            }
-            Ok(Some(ExternalSpeakCancellation {
-                turn_epoch: ep,
-                source,
-                spoken_prefix,
-            }))
         })();
         Box::pin(async move { res })
     }
@@ -2022,17 +1935,6 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-struct PushChannelGuard {
-    session: Arc<dyn P1aSessionPort>,
-    ws_epoch: u64,
-}
-
-impl Drop for PushChannelGuard {
-    fn drop(&mut self) {
-        self.session.detach_push_channel(self.ws_epoch);
-    }
-}
-
 async fn write_push_batch_async(
     writer: &mut OwnedWriteHalf,
     batch: &[P1aServerPush],
@@ -2107,11 +2009,6 @@ async fn handle_ws_session_async(
     }
 
     let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
-    state.session.attach_push_channel(my_epoch, push_tx.clone());
-    let _push_guard = PushChannelGuard {
-        session: Arc::clone(&state.session),
-        ws_epoch: my_epoch,
-    };
     let orchestrator = TurnOrchestrator::new(
         my_epoch,
         Arc::clone(&state.active_ws_epoch),
@@ -2519,7 +2416,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
     let worker_stats = Arc::clone(&runtime_stats);
 
-    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
+    let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ReadyMetadata>>(1);
 
     let tool_router_cfg = config.run_spec.tool_router_config();
@@ -2652,7 +2549,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 thinking_filler_clips,
             };
 
-            let mut session = match LiveP1aSession::new(
+            let session = match LiveP1aSession::new(
                 engine,
                 effective_spec.seed,
                 effective_spec.audio_temperature,
@@ -2673,193 +2570,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 return;
             }
 
-            while let Some(cmd) = cmd_rx.blocking_recv() {
-                match cmd {
-                    WorkerCmd::Reset {
-                        seed,
-                        audio_temperature,
-                        reply,
-                    } => {
-                        let res = session
-                            .reset(seed, audio_temperature)
-                            .map(|()| session.audio_temperature());
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::SetConfig {
-                        audio_temperature,
-                        reply,
-                    } => {
-                        session.set_audio_temperature(audio_temperature);
-                        let _ = reply.send(Ok(session.audio_temperature()));
-                    }
-                    WorkerCmd::StepChunk { pcm_16k, reply } => {
-                        let res = session.step_chunk(&pcm_16k);
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::RunPostTurnAsr { reply } => {
-                        let res = session.run_post_turn_asr();
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::InjectToolResponseAndSpeak {
-                        call_id,
-                        turn_epoch,
-                        user_text,
-                        tool_call_xml,
-                        response_text,
-                        reply,
-                    } => {
-                        let res = session.inject_tool_response_and_speak(
-                            &call_id,
-                            turn_epoch,
-                            &user_text,
-                            &tool_call_xml,
-                            &response_text,
-                        );
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::SpeakDirectForSuppressedTool {
-                        turn_epoch,
-                        user_text,
-                        reply,
-                    } => {
-                        let res =
-                            session.speak_direct_for_suppressed_tool(turn_epoch, &user_text);
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::RecordCancelledToolResponse {
-                        call_id,
-                        user_text,
-                        tool_call_xml,
-                        cancelled_response,
-                        reply,
-                    } => {
-                        let _ = session.record_cancelled_tool_response(
-                            &call_id,
-                            &user_text,
-                            &tool_call_xml,
-                            &cancelled_response,
-                        );
-                        let _ = reply.send(Ok(()));
-                    }
-                    WorkerCmd::BumpTurnEpoch { reply } => {
-                        let new_epoch = session.bump_turn_epoch();
-                        let _ = reply.send(Ok(new_epoch));
-                    }
-                    WorkerCmd::AttachPendingAnnouncements { queue } => {
-                        session.attach_pending_announcements(queue);
-                    }
-                    WorkerCmd::RecentTextHistory { max_turns, reply } => {
-                        let entries = session.recent_text_history(max_turns);
-                        let _ = reply.send(Ok(entries));
-                    }
-                    WorkerCmd::RecentConversationContext { max_turns, reply } => {
-                        let ctx = session.recent_conversation_context(max_turns);
-                        let _ = reply.send(Ok(ctx));
-                    }
-                    WorkerCmd::BeginExternalSpeak {
-                        turn_epoch,
-                        user_text,
-                        source,
-                        initial_clause,
-                        reply,
-                    } => {
-                        let res = session.begin_external_speak(
-                            turn_epoch,
-                            &user_text,
-                            &source,
-                            initial_clause.as_deref(),
-                        );
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::PushExternalClause {
-                        turn_epoch,
-                        clause_text,
-                        reply,
-                    } => {
-                        let res = session.push_external_clause(turn_epoch, &clause_text);
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::FinishExternalStream { turn_epoch, reply } => {
-                        let res = session.finish_external_stream(turn_epoch);
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::CancelExternalSpeak { turn_epoch, reply } => {
-                        let res = session.cancel_external_speak(turn_epoch);
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::PlayFillerClip {
-                        turn_epoch,
-                        chunks_i16,
-                        reply,
-                    } => {
-                        let res = session.play_filler_clip(turn_epoch, chunks_i16);
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::RegisterExternalFillerPlayback {
-                        turn_epoch,
-                        emitted_first_chunk_i16,
-                        remaining_chunks_i16,
-                    } => {
-                        let _ = session.register_external_filler_playback(
-                            turn_epoch,
-                            &emitted_first_chunk_i16,
-                            remaining_chunks_i16,
-                        );
-                    }
-                    WorkerCmd::PollPendingAnnouncement {
-                        external_idle_ms,
-                        reply,
-                    } => {
-                        let res = session.try_speak_pending_announcement(external_idle_ms);
-                        if let Ok(mut guard) = worker_stats.lock() {
-                            *guard = session.runtime_stats();
-                        }
-                        let _ = reply.send(res);
-                    }
-                    WorkerCmd::PollSummaryJob { reply } => {
-                        let _ = reply.send(Ok(session.poll_pending_summary_job()));
-                    }
-                    WorkerCmd::ApplySessionSummary {
-                        summary_epoch,
-                        up_to_seq,
-                        summary,
-                        reply,
-                    } => {
-                        let applied =
-                            session.apply_session_summary(summary_epoch, up_to_seq, &summary);
-                        let _ = reply.send(Ok(applied));
-                    }
-                    WorkerCmd::ExtractSingleToolCall {
-                        tool_spec,
-                        user_text,
-                        reply,
-                    } => {
-                        let res = session.extract_single_tool_call(&tool_spec, &user_text);
-                        let _ = reply.send(res);
-                    }
-                }
-            }
+            run_session_worker_loop(session, cmd_rx, worker_stats);
         })
         .map_err(|e| DuplexError::Protocol(format!("spawn P1a GPU worker thread: {e}")))?;
 
@@ -2922,7 +2633,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         dump_route_features: config.dump_route_features,
     };
     let session: Arc<dyn P1aSessionPort> =
-        Arc::new(WorkerP1aSessionPort::new(cmd_tx, runtime_stats));
+        Arc::new(WorkerP1aSessionPort::from_channel(cmd_tx, runtime_stats));
 
     let bind_addr = format!("{}:{}", config.host, config.port);
     let log_file_for_msg = config.log_file.as_ref().map(|p| p.display().to_string());
@@ -2959,9 +2670,10 @@ mod tests {
     use super::*;
     use crate::{
         background_tasks::DELEGATE_BACKGROUND_TOOL_NAME,
-        clause_audio::SpeakMode,
         http_codec::{pcm_f32_to_le_i16_bytes, read_http_head_async, write_json_response_async},
+        live_mic::LiveHistoryEntry,
         model_escalation::{EscalationRequest, EscalationStreamEvent},
+        p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
         p1a_run_spec::{P1aBackend, P1aPrecision},
         tool_router::REQUEST_TOOL_TRIGGER_NAME,
         tool_runtime::ForegroundToolTrigger,
@@ -3990,8 +3702,43 @@ mod tests {
 
     #[tokio::test]
     async fn async_loopback_server_pushes_tool_and_background_events_while_client_is_silent() {
+        let mut registry = ToolRegistry::with_builtins();
+        registry.register(Arc::new(crate::tool_runtime::AsyncToolExecutor::new(
+            crate::tool_runtime::ToolSpec {
+                name: "bg_idle_push".into(),
+                description: "Async background tool verifying server push while client is silent"
+                    .into(),
+                parameters_schema: json!({"type": "object"}),
+                side_effect: ToolSideEffect::ReadOnly,
+                mode: ToolExecMode::Background,
+            },
+            |_| async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok("报告已整理完成".to_string())
+            },
+        )));
+
         let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
+        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
+            0,
+            "tc-101",
+            1,
+            "帮我在后台整理报告",
+            "bg_idle_push",
+            "<tool_call>\n<function=bg_idle_push>\n</function>\n</tool_call>",
+        )));
+
+        let tool_runtime = P1aToolRuntimeHandle {
+            registry: Arc::new(registry),
+            background_hub: Arc::new(BackgroundTaskHub::default()),
+            announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+            ..P1aToolRuntimeHandle::default()
+        };
+        let server = AsyncLoopbackServer::start_with_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+        )
+        .await;
 
         let mut ws = AsyncTestWsClient::connect(server.addr, "DDDDDDDDDDDDDDDDDDDDDD==").await;
         assert!(matches!(
@@ -4002,55 +3749,51 @@ mod tests {
             }
         ));
 
-        // Wait briefly for `attach_push_channel` to settle (runs right after `Ready` send).
-        for _ in 0..50 {
-            if port.has_attached_push_channel() {
+        // Send one trigger chunk then go completely silent (zero further frames sent by client).
+        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        ws.send_binary(&pcm).await;
+
+        // Collect server-pushed events while client stays silent:
+        // Running + Completed ToolCallEvent, Running -> Completed BackgroundTaskEvent,
+        // immediate spoken ack binary PCM.
+        let mut saw_tool_event = false;
+        let mut saw_bg_completed = false;
+        let mut saw_binary_audio = false;
+        for _ in 0..10 {
+            match ws.recv_raw().await {
+                Some(WsMessage::Text(txt)) => {
+                    let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
+                    match msg {
+                        P1aServerMessage::ToolCallEvent {
+                            call_id,
+                            status: AsyncTaskStatus::Completed,
+                            ..
+                        } if call_id == "tc-101" => saw_tool_event = true,
+                        P1aServerMessage::BackgroundTaskEvent {
+                            task_id,
+                            status: AsyncTaskStatus::Completed,
+                            summary,
+                            queued_for_announcement: true,
+                            ..
+                        } if task_id == "bg-1" && summary.as_deref() == Some("报告已整理完成") =>
+                        {
+                            saw_bg_completed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(WsMessage::Binary(raw)) if !raw.is_empty() => {
+                    saw_binary_audio = true;
+                }
+                _ => {}
+            }
+            if saw_tool_event && saw_bg_completed && saw_binary_audio {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(port.has_attached_push_channel());
-
-        // Client sends ZERO PCM frames and ZERO control messages; server asynchronously pushes
-        // ToolCallEvent, BackgroundTaskEvent, and 24 kHz announcement audio in real time.
-        let tool_ev = P1aServerMessage::ToolCallEvent {
-            call_id: "tc-101".into(),
-            tool_name: "get_current_time".into(),
-            mode: ToolExecMode::Foreground,
-            side_effect: ToolSideEffect::ReadOnly,
-            status: AsyncTaskStatus::Completed,
-            turn_epoch: Some(1),
-            task_id: None,
-            elapsed_ms: Some(4),
-            summary: Some("2026-12-28 11:45".into()),
-            error: None,
-            awaiting_confirmation: false,
-        };
-        let bg_ev = P1aServerMessage::BackgroundTaskEvent {
-            task_id: "bg-202".into(),
-            tool_name: Some("delegate_background".into()),
-            status: AsyncTaskStatus::Completed,
-            elapsed_ms: Some(3_420),
-            summary: Some("报告已整理完成".into()),
-            error: None,
-            queued_for_announcement: true,
-        };
-        let announce_pcm: Vec<f32> = (0..480).map(|i| ((i as f32) * 0.1).sin() * 0.2).collect();
-
-        assert!(port.push_server_message(tool_ev.clone()));
-        assert!(port.push_server_message(bg_ev.clone()));
-        assert!(port.push_server_event(P1aServerPush::AudioPcm24k(announce_pcm.clone())));
-
-        assert_eq!(ws.recv_server_msg().await, tool_ev);
-        assert_eq!(ws.recv_server_msg().await, bg_ev);
-        match ws.recv_raw().await {
-            Some(WsMessage::Binary(raw)) => {
-                let decoded = pcm_le_i16_bytes_to_f32(&raw).unwrap();
-                assert_eq!(decoded.len(), announce_pcm.len());
-                assert!((decoded[10] - announce_pcm[10]).abs() < 2e-4);
-            }
-            other => panic!("expected pushed binary 24 kHz audio frame, got {other:?}"),
-        }
+        assert!(saw_tool_event);
+        assert!(saw_bg_completed);
+        assert!(saw_binary_audio);
 
         ws.send_close().await;
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
@@ -4172,12 +3915,6 @@ mod tests {
             other => panic!("expected ToolCallEvent denied ack, got {other:?}"),
         }
 
-        assert_eq!(port.cancel_task_calls(), vec!["bg-77".to_string()]);
-        assert_eq!(
-            port.confirm_tool_calls(),
-            vec![("tc-approve".into(), true), ("tc-deny".into(), false)]
-        );
-
         ws.send_close().await;
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
         server.stop().await;
@@ -4185,136 +3922,43 @@ mod tests {
 
     #[tokio::test]
     async fn async_loopback_full_legacy_protocol_and_worker_thread_isolation_work_end_to_end() {
-        // Verify WorkerP1aSessionPort bridges tokio async calls to a dedicated blocking std::thread
-        // without blocking the tokio executor.
-        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
-        let worker_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
-        let worker_thread = thread::spawn(move || {
-            let mut temp = 0.4_f32;
-            while let Some(cmd) = cmd_rx.blocking_recv() {
-                match cmd {
-                    WorkerCmd::Reset {
-                        audio_temperature,
-                        reply,
-                        ..
-                    } => {
-                        if let Some(t) = audio_temperature {
-                            temp = t;
-                        }
-                        let _ = reply.send(Ok(temp));
-                    }
-                    WorkerCmd::SetConfig {
-                        audio_temperature,
-                        reply,
-                    } => {
-                        temp = audio_temperature;
-                        let _ = reply.send(Ok(temp));
-                    }
-                    WorkerCmd::StepChunk { reply, .. } => {
-                        let _ = reply.send(Ok(LiveP1aChunkOutput {
-                            chunk_index: 0,
-                            turn_id: 1,
-                            state: P1aLiveState::Speaking,
-                            event: Some("SPEAK_ONSET".into()),
-                            flush_playback: false,
-                            text_delta: "好的".into(),
-                            audio_pcm_24k: Some(vec![0.15_f32; 320]),
-                            p_spk: 0.9,
-                            p_bc: 0.02,
-                            p_barge: 0.0,
-                            rms_db: -25.0,
-                            snr_db: 12.0,
-                            is_speech: true,
-                            latency_ms: 8.0,
-                            gate_ms: 0.1,
-                            ttfa_mixed_ms: Some(8.0),
-                            ttfa_first_audio_ms: Some(12.0),
-                            audio_temperature: temp,
-                            clause_index: 1,
-                            turn_audio_ms: 160,
-                            echo_corr: 0.0,
-                            echo_resid_rms_db: -25.0,
-                            echo_suppressed: false,
-                            needs_post_turn_asr: true,
-                            has_pending_idle_asr: false,
-                            ready_for_idle_asr: false,
-                            skipped_user_transcripts: Vec::new(),
-                            kv_compacted: false,
-                            kv_compaction: None,
-                            tool_trigger: None,
-                            pre_speak_trigger: None,
-                            cancelled_external_speak: None,
-                            response_source: Some("front_2b".into()),
-                        }));
-                    }
-                    WorkerCmd::RunPostTurnAsr { reply } => {
-                        let _ = reply.send(Ok(Some(LiveUserTranscript {
-                            turn_id: 1,
-                            text: "现在几点了".into(),
-                            asr_ms: 40.0,
-                            interrupted: false,
-                            skipped: false,
-                            prepare_audio_ms: 0.0,
-                            prefill_ms: 10.0,
-                            decode_ms: 30.0,
-                            decode_steps: 5,
-                            audio_ms: 800,
-                            kv_compacted: false,
-                            kv_compaction: None,
-                        })));
-                    }
-                    WorkerCmd::InjectToolResponseAndSpeak { reply, .. } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                    WorkerCmd::SpeakDirectForSuppressedTool { reply, .. } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                    WorkerCmd::RecordCancelledToolResponse { reply, .. } => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    WorkerCmd::BumpTurnEpoch { reply } => {
-                        let _ = reply.send(Ok(1));
-                    }
-                    WorkerCmd::AttachPendingAnnouncements { .. } => {}
-                    WorkerCmd::RecentTextHistory { reply, .. } => {
-                        let _ = reply.send(Ok(Vec::new()));
-                    }
-                    WorkerCmd::RecentConversationContext { reply, .. } => {
-                        let _ = reply.send(Ok(ConversationContextSnapshot::default()));
-                    }
-                    WorkerCmd::BeginExternalSpeak { reply, .. } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                    WorkerCmd::PushExternalClause { reply, .. } => {
-                        let _ = reply.send(Ok(false));
-                    }
-                    WorkerCmd::FinishExternalStream { reply, .. } => {
-                        let _ = reply.send(Ok(false));
-                    }
-                    WorkerCmd::CancelExternalSpeak { reply, .. } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                    WorkerCmd::PlayFillerClip { reply, .. } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                    WorkerCmd::RegisterExternalFillerPlayback { .. } => {}
-                    WorkerCmd::PollPendingAnnouncement { reply, .. } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                    WorkerCmd::PollSummaryJob { reply } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                    WorkerCmd::ApplySessionSummary { reply, .. } => {
-                        let _ = reply.send(Ok(false));
-                    }
-                    WorkerCmd::ExtractSingleToolCall { reply, .. } => {
-                        let _ = reply.send(Ok(None));
-                    }
-                }
-            }
-        });
+        use crate::p1a_stepper::{ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance};
 
-        let worker_port = Arc::new(WorkerP1aSessionPort::new(cmd_tx, worker_stats));
+        // Verify generalized WorkerP1aSessionPort::spawn_in_memory bridges tokio async calls to a
+        // dedicated blocking std::thread owning a real LiveP1aSession<InMemoryP1aFrontModel, DirectProbGateScorer>.
+        let gate_cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(), // 0: sil (establishes acoustic noise floor)
+            ScriptedChunkSignal::default(), // 1: sil
+            ScriptedChunkSignal::default(), // 2: speech
+            ScriptedChunkSignal::default(), // 3: speech
+            ScriptedChunkSignal {
+                p_bc: 0.02,
+                p_spk: 0.92,
+                p_barge: 0.0,
+            }, // 4: SPEAK_ONSET + UTTERANCE_EOS
+            ScriptedChunkSignal::default(), // 5: silent listening 1
+            ScriptedChunkSignal::default(), // 6: silent listening 2 -> ready_for_idle_asr
+        ];
+        let utt = ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("好的", 2, true)]);
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt]);
+        front.set_asr_transcripts(["现在几点了"]);
+
+        let worker_port = Arc::new(
+            WorkerP1aSessionPort::spawn_in_memory(
+                front,
+                gate_cfg,
+                SpeakMode::ClauseAudio,
+                ClauseAudioConfig::default(),
+                42,
+                0.4,
+            )
+            .expect("spawn in-memory worker"),
+        );
         let server =
             AsyncLoopbackServer::start(Arc::clone(&worker_port) as Arc<dyn P1aSessionPort>).await;
 
@@ -4327,9 +3971,26 @@ mod tests {
             }
         ));
 
-        // 160 ms PCM -> telemetry + binary 24 kHz audio + user_transcript via dedicated blocking thread.
-        let in_pcm = pcm_f32_to_le_i16_bytes(&vec![0.05_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&in_pcm).await;
+        let sil = pcm_f32_to_le_i16_bytes(&vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
+        let voiced_f32: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                0.28 * (2.0 * std::f32::consts::PI * 300.0 * t).sin()
+            })
+            .collect();
+        let voiced = pcm_f32_to_le_i16_bytes(&voiced_f32);
+
+        // Chunks 0..=3: noise-floor priming + listening speech
+        for c in 0..4 {
+            ws.send_binary(if c < 2 { &sil } else { &voiced }).await;
+            assert!(matches!(
+                ws.recv_server_msg().await,
+                P1aServerMessage::Telemetry { state, .. } if state == "LISTENING"
+            ));
+        }
+
+        // Chunk 4: SPEAK_ONSET + UTTERANCE_EOS -> telemetry + binary 24 kHz audio
+        ws.send_binary(&sil).await;
         match ws.recv_server_msg().await {
             P1aServerMessage::Telemetry {
                 text_delta,
@@ -4337,11 +3998,26 @@ mod tests {
                 ..
             } => {
                 assert_eq!(text_delta, "好的");
-                assert_eq!(audio_samples, 320);
+                assert_eq!(audio_samples, crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK);
             }
             other => panic!("expected Telemetry, got {other:?}"),
         }
-        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(b)) if b.len() == 640));
+        assert!(matches!(
+            ws.recv_raw().await,
+            Some(WsMessage::Binary(b)) if b.len() == crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK * 2
+        ));
+
+        // Chunks 2..=3: 2 silent listening chunks -> idle ASR emits UserTranscript
+        ws.send_binary(&sil).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
+        ws.send_binary(&sil).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
+        ));
         match ws.recv_server_msg().await {
             P1aServerMessage::UserTranscript { text, .. } => assert_eq!(text, "现在几点了"),
             other => panic!("expected UserTranscript, got {other:?}"),
@@ -4376,24 +4052,9 @@ mod tests {
         ws.send_ping(b"ok").await;
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Pong(b"ok".to_vec())));
 
-        // Server push also works on WorkerP1aSessionPort without touching GPU thread.
-        let push_msg = P1aServerMessage::BackgroundTaskEvent {
-            task_id: "bg-worker-1".into(),
-            tool_name: Some("delegate_background".into()),
-            status: AsyncTaskStatus::Running,
-            elapsed_ms: Some(250),
-            summary: Some("正在后台整理".into()),
-            error: None,
-            queued_for_announcement: false,
-        };
-        assert!(worker_port.push_server_event(P1aServerPush::Message(push_msg.clone())));
-        assert_eq!(ws.recv_server_msg().await, push_msg);
-
         ws.send_close().await;
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
         server.stop().await;
-        drop(worker_port);
-        worker_thread.join().expect("worker thread exited cleanly");
     }
 
     fn make_tool_trigger_chunk(
@@ -6379,16 +6040,12 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let cancelled = port
-            .cancel_external_speak(epoch)
-            .await
-            .unwrap()
-            .expect("cancelled");
-        assert_eq!(cancelled.turn_epoch, epoch);
-        assert_eq!(cancelled.source, "model_escalation");
-        assert_eq!(
-            cancelled.spoken_prefix,
-            "分布式共识的核心是容错。常见算法包括 Raft。"
+        assert!(port.finish_external_stream(epoch).await.unwrap());
+        assert!(
+            !port
+                .push_external_clause(epoch, "EOF 后分句".into())
+                .await
+                .unwrap()
         );
 
         // Pre-cached filler playback enforces turn_epoch fence.
@@ -6987,132 +6644,8 @@ mod tests {
 
     #[tokio::test]
     async fn model_escalation_barge_in_sets_upstream_cancel_flag_and_commits_only_spoken_clause() {
-        use crate::clause_audio::{ClauseAudioConfig, SpeakMode};
-        use crate::p1a_gate::P1aGateConfigV2;
-        use crate::p1a_stepper::{
-            DirectProbGateScorer, InMemoryP1aFrontModel, ScriptedChunkSignal,
-        };
+        use crate::p1a_stepper::ScriptedChunkSignal;
         use crate::tool_router::{ESCALATE_FOREGROUND_CHOICE, StaticToolRouter, ToolRouteDecision};
-
-        // Wrap a real `LiveP1aSession::with_parts` in `P1aSessionPort` so the WebSocket server
-        // exercises the exact Wave 1 `P1aCoreStepper` + `LiveP1aStepHooks` barge-in & prefix commit!
-        struct LiveTestSessionPort {
-            session: Mutex<LiveP1aSession<InMemoryP1aFrontModel, DirectProbGateScorer>>,
-        }
-
-        impl P1aSessionPort for LiveTestSessionPort {
-            fn reset<'a>(
-                &'a self,
-                seed: Option<u64>,
-                audio_temperature: Option<f32>,
-            ) -> P1aSessionFuture<'a, Result<f32>> {
-                let res = (|| {
-                    let mut s = self.session.lock().unwrap();
-                    s.reset(seed, audio_temperature)?;
-                    Ok(s.audio_temperature())
-                })();
-                Box::pin(async move { res })
-            }
-
-            fn set_audio_temperature<'a>(
-                &'a self,
-                audio_temperature: f32,
-            ) -> P1aSessionFuture<'a, Result<f32>> {
-                let mut s = self.session.lock().unwrap();
-                s.set_audio_temperature(audio_temperature);
-                let t = s.audio_temperature();
-                Box::pin(async move { Ok(t) })
-            }
-
-            fn step_chunk<'a>(
-                &'a self,
-                pcm_16k: Vec<f32>,
-            ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>> {
-                let res = self.session.lock().unwrap().step_chunk(&pcm_16k);
-                Box::pin(async move { res })
-            }
-
-            fn run_post_turn_asr<'a>(
-                &'a self,
-            ) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>> {
-                let res = self.session.lock().unwrap().run_post_turn_asr();
-                Box::pin(async move { res })
-            }
-
-            fn runtime_stats(&self) -> LiveSessionRuntimeStats {
-                self.session.lock().unwrap().runtime_stats()
-            }
-
-            fn recent_conversation_context<'a>(
-                &'a self,
-                max_turns: usize,
-            ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
-                let ctx = self
-                    .session
-                    .lock()
-                    .unwrap()
-                    .recent_conversation_context(max_turns);
-                Box::pin(async move { Ok(ctx) })
-            }
-
-            fn begin_external_speak<'a>(
-                &'a self,
-                turn_epoch: u64,
-                user_text: String,
-                source: String,
-                initial_clause: Option<String>,
-            ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-                let res = self.session.lock().unwrap().begin_external_speak(
-                    turn_epoch,
-                    &user_text,
-                    &source,
-                    initial_clause.as_deref(),
-                );
-                Box::pin(async move { res })
-            }
-
-            fn push_external_clause<'a>(
-                &'a self,
-                turn_epoch: u64,
-                clause_text: String,
-            ) -> P1aSessionFuture<'a, Result<bool>> {
-                let res = self
-                    .session
-                    .lock()
-                    .unwrap()
-                    .push_external_clause(turn_epoch, &clause_text);
-                Box::pin(async move { res })
-            }
-
-            fn finish_external_stream<'a>(
-                &'a self,
-                turn_epoch: u64,
-            ) -> P1aSessionFuture<'a, Result<bool>> {
-                let res = self
-                    .session
-                    .lock()
-                    .unwrap()
-                    .finish_external_stream(turn_epoch);
-                Box::pin(async move { res })
-            }
-
-            fn cancel_external_speak<'a>(
-                &'a self,
-                turn_epoch: u64,
-            ) -> P1aSessionFuture<'a, Result<Option<ExternalSpeakCancellation>>> {
-                let res = self
-                    .session
-                    .lock()
-                    .unwrap()
-                    .cancel_external_speak(turn_epoch);
-                Box::pin(async move { res })
-            }
-
-            fn bump_turn_epoch<'a>(&'a self) -> P1aSessionFuture<'a, Result<u64>> {
-                let ep = self.session.lock().unwrap().bump_turn_epoch();
-                Box::pin(async move { Ok(ep) })
-            }
-        }
 
         struct HangingSecondClauseProvider {
             cfg: ModelEscalationConfig,
@@ -7187,9 +6720,7 @@ mod tests {
         });
         live.set_pre_speak_intercept(true);
 
-        let port = Arc::new(LiveTestSessionPort {
-            session: Mutex::new(live),
-        });
+        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn real worker"));
         let captured_cancel = Arc::new(Mutex::new(None));
         let provider = Arc::new(HangingSecondClauseProvider {
             cfg: ModelEscalationConfig {
@@ -7302,9 +6833,21 @@ mod tests {
         );
 
         // LiveTextHistory MUST contain ONLY the spoken clause 1 prefix — NEVER queued clause 2!
-        let turns = port.session.lock().unwrap().text_history().turns();
+        let ctx = port.recent_conversation_context(8).await.unwrap();
+        let qa_turns: Vec<(String, String)> = ctx
+            .recent_entries
+            .into_iter()
+            .filter_map(|e| match e {
+                LiveHistoryEntry::Qa {
+                    user_text,
+                    assistant_text,
+                    ..
+                } => Some((user_text, assistant_text)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            turns,
+            qa_turns,
             vec![(
                 "讲一下 Rust 异步原理".to_string(),
                 "第一句先讲核心概念，".to_string()

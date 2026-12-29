@@ -1247,24 +1247,23 @@ where
                 P1aLiveState::Listening
             } else if step.flush_playback || event.as_deref() == Some("YIELD_BARGE_IN") {
                 P1aLiveState::BargeIn
+            } else if matches!(
+                event.as_deref(),
+                Some(
+                    "SPEAK_ONSET"
+                        | "BACKGROUND_ANNOUNCEMENT_ONSET"
+                        | "UTTERANCE_EOS"
+                        | "UTTERANCE_MAXLEN_STOP"
+                )
+            ) {
+                P1aLiveState::Speaking
             } else if event.as_deref() == Some("BACKCHANNEL")
                 || (step.was_listening
                     && step.mode_after == P1aCoreMode::Listening
                     && !step.is_silent)
             {
                 P1aLiveState::Backchannel
-            } else if step.mode_after == P1aCoreMode::Speaking
-                || !step.was_listening
-                || matches!(
-                    event.as_deref(),
-                    Some(
-                        "SPEAK_ONSET"
-                            | "BACKGROUND_ANNOUNCEMENT_ONSET"
-                            | "UTTERANCE_EOS"
-                            | "UTTERANCE_MAXLEN_STOP"
-                    )
-                )
-            {
+            } else if step.mode_after == P1aCoreMode::Speaking || !step.was_listening {
                 P1aLiveState::Speaking
             } else {
                 P1aLiveState::Listening

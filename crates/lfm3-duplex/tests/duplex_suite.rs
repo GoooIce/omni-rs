@@ -5,8 +5,8 @@ use lfm3_duplex::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
     AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,
     ChunkDecisionKind, ClauseAudioConfig, DuplexContract, FrontModelPolicy, FrontModelSpec,
-    InMemoryP1aSessionPort, LiveP1aChunkOutput, P1aClientControl, P1aCoreMode, P1aCoreStepper,
-    P1aGateConfigV2, P1aLiveState, P1aServerMessage, P1aSessionPort, SpeakMode,
+    LiveHistoryEntry, P1aClientControl, P1aCoreMode, P1aCoreStepper, P1aGateConfigV2,
+    P1aServerMessage, P1aSessionPort, SpeakMode, WorkerP1aSessionPort,
     p1a_stepper::{
         DirectProbGateScorer, InMemoryBackchannelClip, InMemoryP1aFrontModel, ScriptedChunkSignal,
         ScriptedSpeakStep, ScriptedUtterance,
@@ -572,42 +572,37 @@ fn p1a_stepper_public_seam_drives_multichunk_bc_and_ring_wraparound_barge_replay
 
 #[tokio::test]
 async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
-    let port = InMemoryP1aSessionPort::new(0.4);
-    port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-        chunk_index: 0,
-        turn_id: 1,
-        state: P1aLiveState::Speaking,
-        event: Some("SPEAK_ONSET".into()),
-        flush_playback: false,
-        text_delta: "你好".into(),
-        audio_pcm_24k: Some(vec![0.0_f32; AUDIO_OUT_SAMPLES_PER_CHUNK]),
-        p_spk: 0.92,
-        p_bc: 0.05,
-        p_barge: 0.0,
-        rms_db: -24.0,
-        snr_db: 12.0,
-        is_speech: true,
-        latency_ms: 14.5,
-        gate_ms: 0.07,
-        ttfa_mixed_ms: Some(32.0),
-        ttfa_first_audio_ms: Some(135.0),
-        audio_temperature: 0.45,
-        clause_index: 1,
-        turn_audio_ms: 160,
-        echo_corr: 0.0,
-        echo_resid_rms_db: -60.0,
-        echo_suppressed: false,
-        needs_post_turn_asr: false,
-        has_pending_idle_asr: false,
-        ready_for_idle_asr: false,
-        skipped_user_transcripts: Vec::new(),
-        kv_compacted: false,
-        kv_compaction: None,
-        tool_trigger: None,
-        pre_speak_trigger: None,
-        cancelled_external_speak: None,
-        response_source: Some("front_2b".into()),
-    }));
+    let gate_cfg = P1aGateConfigV2 {
+        speak_confirm_chunks: 1,
+        speak_min_speech_chunks: 2,
+        ..P1aGateConfigV2::default()
+    };
+    let signals = vec![
+        ScriptedChunkSignal::default(), // 0: silence (establishes acoustic noise floor)
+        ScriptedChunkSignal::default(), // 1: silence
+        ScriptedChunkSignal::default(), // 2: voiced speech
+        ScriptedChunkSignal::default(), // 3: voiced speech
+        ScriptedChunkSignal {
+            p_bc: 0.05,
+            p_spk: 0.92,
+            p_barge: 0.0,
+        }, // 4: SPEAK_ONSET + UTTERANCE_EOS
+        ScriptedChunkSignal::default(), // 5: silent listening 1
+        ScriptedChunkSignal::default(), // 6: silent listening 2 -> ready_for_idle_asr
+    ];
+    let utt = ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("你好", 2, true)]);
+    let mut front = InMemoryP1aFrontModel::new(signals, [utt]);
+    front.set_asr_transcripts(["你好呀"]);
+
+    let port = WorkerP1aSessionPort::spawn_in_memory(
+        front,
+        gate_cfg,
+        SpeakMode::ClauseAudio,
+        ClauseAudioConfig::default(),
+        20_261_225,
+        0.4,
+    )
+    .expect("spawn in-memory worker session port");
 
     let cfg_cmd: P1aClientControl =
         serde_json::from_str(r#"{"type":"config","audio_temperature":0.45}"#)
@@ -625,25 +620,57 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
         .expect("set audio temperature");
     assert!((temp - 0.45).abs() < 1e-6);
 
-    let out = port
-        .step_chunk(vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK])
+    let sil = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+    let voiced: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+        .map(|i| {
+            let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+            0.28 * (2.0 * std::f32::consts::PI * 300.0 * t).sin()
+        })
+        .collect();
+
+    for c in 0..4 {
+        let listen_out = port
+            .step_chunk(if c < 2 { sil.clone() } else { voiced.clone() })
+            .await
+            .expect("step listening chunk through real LiveP1aSession");
+        let listen_wire =
+            serde_json::to_value(P1aServerMessage::from_chunk_output(&listen_out)).unwrap();
+        assert_eq!(listen_wire["state"], "LISTENING");
+    }
+
+    let speak_out = port
+        .step_chunk(sil.clone())
         .await
-        .expect("step chunk through session port");
-    let msg = P1aServerMessage::from_chunk_output(&out);
+        .expect("step speaking onset through real LiveP1aSession");
+    let msg = P1aServerMessage::from_chunk_output(&speak_out);
     let wire = serde_json::to_value(&msg).expect("serialize telemetry");
     assert_eq!(wire["type"], "telemetry");
     assert_eq!(wire["state"], "SPEAKING");
-    assert_eq!(wire["event"], "SPEAK_ONSET");
+    assert_eq!(wire["event"], "UTTERANCE_EOS");
     assert_eq!(wire["text_delta"], "你好");
     assert_eq!(wire["audio_samples"], AUDIO_OUT_SAMPLES_PER_CHUNK);
 
-    let cancel_msg = port
-        .cancel_task("bg-9".into())
+    let _ = port.step_chunk(sil.clone()).await.expect("idle chunk 1");
+    let idle2 = port.step_chunk(sil).await.expect("idle chunk 2");
+    assert!(idle2.ready_for_idle_asr);
+    let tr = port
+        .run_post_turn_asr()
         .await
-        .expect("cancel task via session port")
-        .expect("cancel ack message");
-    assert_eq!(
-        serde_json::to_value(&cancel_msg).unwrap()["type"],
-        "background_task_event"
-    );
+        .expect("run idle ASR")
+        .expect("transcript");
+    assert_eq!(tr.text, "你好呀");
+
+    let ctx = port
+        .recent_conversation_context(4)
+        .await
+        .expect("conversation context");
+    assert_eq!(ctx.recent_entries.len(), 1);
+    assert!(matches!(
+        &ctx.recent_entries[0],
+        LiveHistoryEntry::Qa {
+            user_text,
+            assistant_text,
+            ..
+        } if user_text == "你好呀" && assistant_text == "你好"
+    ));
 }

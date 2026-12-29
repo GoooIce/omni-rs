@@ -270,13 +270,7 @@ impl TurnOrchestrator {
                 {
                     return vec![P1aServerPush::Message(cancelled_ev)];
                 }
-                match self.session.cancel_task(task_id).await {
-                    Ok(Some(ack)) => vec![P1aServerPush::Message(ack)],
-                    Ok(None) => Vec::new(),
-                    Err(err) => vec![P1aServerPush::Message(P1aServerMessage::error(
-                        err.to_string(),
-                    ))],
-                }
+                vec![P1aServerPush::Message(default_cancel_task_ack(task_id))]
             }
             P1aClientControl::ConfirmTool { call_id, approved } => {
                 self.event_logger.log(
@@ -285,15 +279,8 @@ impl TurnOrchestrator {
                     json!({ "call_id": call_id, "approved": approved }),
                 );
                 match self.handle_confirm_tool(&call_id, approved).await {
-                    Ok(Some(msg)) => vec![P1aServerPush::Message(msg)],
-                    Ok(None) => Vec::new(),
-                    Err(()) => match self.session.confirm_tool(call_id, approved).await {
-                        Ok(Some(ack)) => vec![P1aServerPush::Message(ack)],
-                        Ok(None) => Vec::new(),
-                        Err(err) => vec![P1aServerPush::Message(P1aServerMessage::error(
-                            err.to_string(),
-                        ))],
-                    },
+                    Some(msg) => vec![P1aServerPush::Message(msg)],
+                    None => Vec::new(),
                 }
             }
         }
@@ -1219,7 +1206,7 @@ impl TurnOrchestrator {
         self: &Arc<Self>,
         call_id: &str,
         approved: bool,
-    ) -> std::result::Result<Option<P1aServerMessage>, ()> {
+    ) -> Option<P1aServerMessage> {
         let resolution = self
             .side_effect_gate
             .lock()
@@ -1241,7 +1228,7 @@ impl TurnOrchestrator {
                             CANCELLED_BARGE_IN_TOOL_RESPONSE.to_string(),
                         )
                         .await;
-                    return Ok(Some(P1aServerMessage::ToolCallEvent {
+                    return Some(P1aServerMessage::ToolCallEvent {
                         call_id: pending.call_id,
                         tool_name: pending.tool_spec.name,
                         mode: pending.tool_spec.mode,
@@ -1253,7 +1240,7 @@ impl TurnOrchestrator {
                         summary: Some("confirmation arrived after turn epoch changed".into()),
                         error: None,
                         awaiting_confirmation: false,
-                    }));
+                    });
                 }
                 if let Some(tool) = self.tool_runtime.registry.get(&pending.tool_spec.name) {
                     self.dispatch_approved_tool(
@@ -1264,12 +1251,12 @@ impl TurnOrchestrator {
                         tool,
                     )
                     .await;
-                    Ok(None)
+                    None
                 } else {
-                    Ok(Some(P1aServerMessage::error(format!(
+                    Some(P1aServerMessage::error(format!(
                         "confirmed tool {:?} is no longer registered",
                         pending.tool_spec.name
-                    ))))
+                    )))
                 }
             }
             ConfirmResolution::Rejected {
@@ -1286,7 +1273,7 @@ impl TurnOrchestrator {
                         cancelled_response.clone(),
                     )
                     .await;
-                Ok(Some(P1aServerMessage::ToolCallEvent {
+                Some(P1aServerMessage::ToolCallEvent {
                     call_id: pending.call_id,
                     tool_name: pending.tool_spec.name,
                     mode: pending.tool_spec.mode,
@@ -1298,7 +1285,7 @@ impl TurnOrchestrator {
                     summary: Some(cancelled_response),
                     error: None,
                     awaiting_confirmation: false,
-                }))
+                })
             }
             ConfirmResolution::TimedOut {
                 pending,
@@ -1314,7 +1301,7 @@ impl TurnOrchestrator {
                         cancelled_response.clone(),
                     )
                     .await;
-                Ok(Some(P1aServerMessage::ToolCallEvent {
+                Some(P1aServerMessage::ToolCallEvent {
                     call_id: pending.call_id,
                     tool_name: pending.tool_spec.name,
                     mode: pending.tool_spec.mode,
@@ -1326,12 +1313,14 @@ impl TurnOrchestrator {
                     summary: Some(cancelled_response),
                     error: Some("confirmation_timeout".into()),
                     awaiting_confirmation: false,
-                }))
+                })
             }
-            ConfirmResolution::AlreadyConsumed { call_id } => Ok(Some(P1aServerMessage::error(
+            ConfirmResolution::AlreadyConsumed { call_id } => Some(P1aServerMessage::error(
                 format!("tool confirmation {call_id} already consumed"),
-            ))),
-            ConfirmResolution::NotFound { .. } => Err(()),
+            )),
+            ConfirmResolution::NotFound { call_id } => {
+                Some(default_confirm_tool_ack(call_id, approved))
+            }
         }
     }
 
@@ -2169,6 +2158,42 @@ fn push_chunk_output(outgoing: &mut Vec<P1aServerPush>, out: &LiveP1aChunkOutput
         && !pcm_24k.is_empty()
     {
         outgoing.push(P1aServerPush::AudioPcm24k(pcm_24k.clone()));
+    }
+}
+
+fn default_cancel_task_ack(task_id: String) -> P1aServerMessage {
+    P1aServerMessage::BackgroundTaskEvent {
+        task_id,
+        tool_name: None,
+        status: AsyncTaskStatus::Cancelled,
+        elapsed_ms: Some(0),
+        summary: Some("task cancellation acknowledged".into()),
+        error: None,
+        queued_for_announcement: false,
+    }
+}
+
+fn default_confirm_tool_ack(call_id: String, approved: bool) -> P1aServerMessage {
+    P1aServerMessage::ToolCallEvent {
+        call_id,
+        tool_name: String::new(),
+        mode: ToolExecMode::Foreground,
+        side_effect: ToolSideEffect::Mutating,
+        status: if approved {
+            AsyncTaskStatus::Running
+        } else {
+            AsyncTaskStatus::Cancelled
+        },
+        turn_epoch: None,
+        task_id: None,
+        elapsed_ms: Some(0),
+        summary: Some(if approved {
+            "tool confirmation approved".into()
+        } else {
+            "tool confirmation rejected".into()
+        }),
+        error: None,
+        awaiting_confirmation: false,
     }
 }
 
