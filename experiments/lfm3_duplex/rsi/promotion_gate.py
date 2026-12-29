@@ -26,7 +26,7 @@ import json
 from pathlib import Path
 import random
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import wave
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -44,6 +44,13 @@ for _p in (
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from dsp_prosody_audit import (
+    AcousticAuditMetrics,
+    DEFAULT_DSP_GUARDRAIL_THRESHOLDS,
+    DspGuardrailThresholds,
+    audit_wav_prosody,
+    evaluate_dsp_hard_guardrails,
+)
 from magpie_client import MagpieChatClient
 from multi_axis_judge import (
     detect_early_truncation,
@@ -62,6 +69,7 @@ from pareto_decision import (
     aggregate_paired_aux_seed_runs,
     aggregate_paired_canary_seed_runs,
     aggregate_paired_e01_seed_runs,
+    check_acoustic_gate,
     check_hard_guardrails,
     check_historical_regression,
     check_zero_regression,
@@ -82,6 +90,15 @@ from rust_eval_runner import (
     run_paired_rust_eval_p1a,
     run_rust_eval_p1a,
     select_canary_asr_mode,
+)
+from thx02_audio_gate import (
+    AudioPairInput,
+    DEFAULT_SYSTEMONE_URL,
+    DEFAULT_THX02_MODEL,
+    DEFAULT_THX02_THRESHOLDS,
+    SystemOneTransport,
+    Thx02GateThresholds,
+    evaluate_thx02_audio_gate,
 )
 
 
@@ -964,4 +981,108 @@ def evaluate_rotating_canary_rust(
     (out_dir / "canary_eval_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    return report
+
+
+def evaluate_acoustic_promotion_gate(
+    cand_wav_dir: Path,
+    champ_wav_dir: Optional[Path] = None,
+    *,
+    texts_by_id: Optional[Mapping[str, str]] = None,
+    run_thx02: bool = True,
+    thx02_endpoint: str = DEFAULT_SYSTEMONE_URL,
+    thx02_model: str = DEFAULT_THX02_MODEL,
+    thx02_timeout_s: float = 30.0,
+    dsp_thresholds: DspGuardrailThresholds = DEFAULT_DSP_GUARDRAIL_THRESHOLDS,
+    thx02_thresholds: Thx02GateThresholds = DEFAULT_THX02_THRESHOLDS,
+    thx02_transport: Optional[SystemOneTransport] = None,
+    out_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run deterministic DSP prosody guardrails + debiased `THX-02` judge over candidate/champion WAV dirs.
+
+    Returns a report dict directly consumable by `evaluate_pareto_promotion(..., acoustic_gate_report=...)`.
+    """
+    cand_dir = Path(cand_wav_dir)
+    cand_wavs = sorted(p for p in cand_dir.glob("*.wav") if p.is_file())
+    champ_map: Dict[str, Path] = {}
+    if champ_wav_dir is not None and Path(champ_wav_dir).is_dir():
+        for p in sorted(Path(champ_wav_dir).glob("*.wav")):
+            if p.is_file():
+                champ_map[p.stem] = p
+
+    texts = texts_by_id or {}
+    cand_metrics_by_id: Dict[str, AcousticAuditMetrics] = {}
+    champ_metrics_by_id: Dict[str, AcousticAuditMetrics] = {}
+    pairs: List[AudioPairInput] = []
+
+    for cw in cand_wavs:
+        pid = cw.stem
+        txt = texts.get(pid)
+        cm = audit_wav_prosody(cw, text=txt)
+        cand_metrics_by_id[pid] = cm
+        if pid in champ_map:
+            ch_w = champ_map[pid]
+            ch_m = audit_wav_prosody(ch_w, text=txt)
+            champ_metrics_by_id[pid] = ch_m
+            pairs.append(
+                AudioPairInput(
+                    pair_id=pid,
+                    cand_wav=cw,
+                    champ_wav=ch_w,
+                    text=txt,
+                    cand_metrics=cm,
+                    champ_metrics=ch_m,
+                )
+            )
+
+    if champ_metrics_by_id:
+        paired_ids = [p.pair_id for p in pairs]
+        dsp_guardrails = evaluate_dsp_hard_guardrails(
+            [cand_metrics_by_id[pid] for pid in paired_ids],
+            [champ_metrics_by_id[pid] for pid in paired_ids],
+            thresholds=dsp_thresholds,
+        )
+    else:
+        dsp_guardrails = evaluate_dsp_hard_guardrails(
+            list(cand_metrics_by_id.values()),
+            None,
+            thresholds=dsp_thresholds,
+        )
+
+    thx02_verdict_dict: Optional[Dict[str, Any]] = None
+    if run_thx02 and champ_wav_dir is not None:
+        thx02_verdict = evaluate_thx02_audio_gate(
+            pairs,
+            endpoint=thx02_endpoint,
+            model=thx02_model,
+            timeout_s=thx02_timeout_s,
+            thresholds=thx02_thresholds,
+            transport=thx02_transport,
+        )
+        thx02_verdict_dict = thx02_verdict.to_dict()
+
+    report: Dict[str, Any] = {
+        "cand_wav_dir": str(cand_dir),
+        "champ_wav_dir": str(champ_wav_dir) if champ_wav_dir is not None else None,
+        "n_cand_wavs": len(cand_wavs),
+        "n_paired_wavs": len(pairs),
+        "dsp_guardrails": dsp_guardrails,
+        "thx02_verdict": thx02_verdict_dict,
+        "per_item_dsp": {
+            pid: {
+                "candidate": cand_metrics_by_id[pid].to_dict(),
+                "champion": champ_metrics_by_id[pid].to_dict() if pid in champ_metrics_by_id else None,
+            }
+            for pid in sorted(cand_metrics_by_id)
+        },
+    }
+    gate_eval = check_acoustic_gate(report)
+    report["passed"] = bool(gate_eval["passed"])
+    report["comparable"] = bool(gate_eval["thx02_comparable"])
+    report["failures"] = list(gate_eval["failures"])
+
+    if out_path is not None:
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
