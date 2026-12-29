@@ -2261,6 +2261,7 @@ pub struct InMemoryP1aFrontModel {
     pub asr_calls: Vec<(usize, usize)>,
     pub pre_speak_stash_count: usize,
     pub kv_ops: Vec<String>,
+    next_encode_error: Option<String>,
 }
 
 impl InMemoryP1aFrontModel {
@@ -2316,7 +2317,15 @@ impl InMemoryP1aFrontModel {
             asr_calls: Vec::new(),
             pre_speak_stash_count: 0,
             kv_ops: Vec::new(),
+            next_encode_error: None,
         }
+    }
+
+    /// Schedules a one-shot error returned by the next [`P1aFrontModel::encode_user_audio_chunk`]
+    /// call (used to test real error propagation through `LiveP1aSession` without dropping the
+    /// session).
+    pub fn set_next_encode_error(&mut self, msg: impl Into<String>) {
+        self.next_encode_error = Some(msg.into());
     }
 
     pub fn set_backchannel_clips(&mut self, clips: Vec<InMemoryBackchannelClip>) {
@@ -2367,6 +2376,9 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         pcm_16k: &[f32],
         _is_last: bool,
     ) -> Result<Self::AudioEmbed> {
+        if let Some(msg) = self.next_encode_error.take() {
+            return Err(DuplexError::Protocol(msg));
+        }
         let seq = self.next_seq;
         self.next_seq += 1;
         self.encoded_pcm_chunks.push(pcm_16k.to_vec());

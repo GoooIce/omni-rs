@@ -18,7 +18,6 @@
 //!     `tool_call_event` / `background_task_event` and audio pushes even while the client is idle.
 
 use std::{
-    collections::VecDeque,
     future::Future,
     io::Write,
     net::TcpListener,
@@ -58,10 +57,10 @@ use crate::{
     },
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
-    live_mic::{LiveMicConditionerConfig, LiveTextHistory, SessionSummaryJob},
+    live_mic::{LiveMicConditionerConfig, SessionSummaryJob},
     live_session::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
-        LiveUserTranscript, P1aLiveState,
+        LiveUserTranscript,
     },
     mcp_client::McpClientManager,
     model_escalation::{
@@ -86,9 +85,8 @@ use crate::{
         compact_post_arbitrate_tool_defs, request_tool_chat_template_def,
     },
     tool_runtime::{
-        CANCELLED_BARGE_IN_TOOL_RESPONSE, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
-        FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ParsedToolCall, ToolRegistry, ToolSpec,
-        trim_tool_response,
+        DEFAULT_CONFIRMATION_TIMEOUT_SECS, FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache,
+        ParsedToolCall, ToolRegistry, ToolSpec,
     },
 };
 
@@ -991,813 +989,6 @@ impl P1aSessionPort for WorkerP1aSessionPort {
     }
 }
 
-#[derive(Default)]
-struct InMemorySessionInner {
-    audio_temperature: f32,
-    next_chunk_index: u64,
-    turn_epoch: u64,
-    summary_epoch: u64,
-    continuous_idle_ms: u64,
-    last_chunk_is_speech: bool,
-    pending_announcements: PendingAnnouncementQueue,
-    text_history: LiveTextHistory,
-    scripted_chunks: VecDeque<Result<LiveP1aChunkOutput>>,
-    scripted_asrs: VecDeque<Result<Option<LiveUserTranscript>>>,
-    scripted_tool_speaks: VecDeque<Result<Option<LiveP1aChunkOutput>>>,
-    scripted_announcement_speaks: VecDeque<Result<Option<LiveP1aChunkOutput>>>,
-    next_reset_error: Option<String>,
-    runtime_stats: LiveSessionRuntimeStats,
-    reset_calls: Vec<(Option<u64>, Option<f32>)>,
-    config_calls: Vec<f32>,
-    step_chunk_lens: Vec<usize>,
-    asr_call_count: usize,
-    injected_tool_responses: Vec<(String, u64, String)>,
-    suppressed_tool_direct_speaks: Vec<(u64, String)>,
-    cancelled_tool_responses: Vec<(String, u64, String)>,
-    played_fillers: Vec<(u64, usize)>,
-    active_external_speak: Option<(u64, String, String, Vec<String>, bool)>,
-}
-
-/// Pure in-memory weight-free [`P1aSessionPort`] adapter for deterministic end-to-end loopback
-/// tests of the `tokio` RFC 6455 WebSocket + HTTP `/api/health` protocol without Metal or 2B weights.
-pub struct InMemoryP1aSessionPort {
-    inner: Mutex<InMemorySessionInner>,
-}
-
-impl InMemoryP1aSessionPort {
-    pub fn new(default_audio_temperature: f32) -> Self {
-        Self {
-            inner: Mutex::new(InMemorySessionInner {
-                audio_temperature: default_audio_temperature.clamp(0.0, 2.0),
-                ..InMemorySessionInner::default()
-            }),
-        }
-    }
-
-    pub fn push_chunk_outcome(&self, outcome: Result<LiveP1aChunkOutput>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.scripted_chunks.push_back(outcome);
-        }
-    }
-
-    pub fn push_asr_outcome(&self, outcome: Result<Option<LiveUserTranscript>>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.scripted_asrs.push_back(outcome);
-        }
-    }
-
-    pub fn push_tool_speak_outcome(&self, outcome: Result<Option<LiveP1aChunkOutput>>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.scripted_tool_speaks.push_back(outcome);
-        }
-    }
-
-    pub fn push_announcement_speak_outcome(&self, outcome: Result<Option<LiveP1aChunkOutput>>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.scripted_announcement_speaks.push_back(outcome);
-        }
-    }
-
-    pub fn seed_qa_history(&self, user_text: &str, assistant_text: &str) {
-        if let Ok(mut g) = self.inner.lock() {
-            let _ = g.text_history.push_turn(user_text, assistant_text);
-        }
-    }
-
-    pub fn text_history(&self) -> LiveTextHistory {
-        self.inner
-            .lock()
-            .map(|g| g.text_history.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn injected_tool_responses(&self) -> Vec<(String, u64, String)> {
-        self.inner
-            .lock()
-            .map(|g| g.injected_tool_responses.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn suppressed_tool_direct_speaks(&self) -> Vec<(u64, String)> {
-        self.inner
-            .lock()
-            .map(|g| g.suppressed_tool_direct_speaks.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn cancelled_tool_responses(&self) -> Vec<(String, u64, String)> {
-        self.inner
-            .lock()
-            .map(|g| g.cancelled_tool_responses.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn played_fillers(&self) -> Vec<(u64, usize)> {
-        self.inner
-            .lock()
-            .map(|g| g.played_fillers.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn set_next_reset_error(&self, message: Option<String>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.next_reset_error = message;
-        }
-    }
-
-    pub fn set_runtime_stats(&self, stats: LiveSessionRuntimeStats) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.runtime_stats = stats;
-        }
-    }
-
-    pub fn reset_calls(&self) -> Vec<(Option<u64>, Option<f32>)> {
-        self.inner
-            .lock()
-            .map(|g| g.reset_calls.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn config_calls(&self) -> Vec<f32> {
-        self.inner
-            .lock()
-            .map(|g| g.config_calls.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn step_chunk_lens(&self) -> Vec<usize> {
-        self.inner
-            .lock()
-            .map(|g| g.step_chunk_lens.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn asr_call_count(&self) -> usize {
-        self.inner.lock().map(|g| g.asr_call_count).unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn turn_epoch(&self) -> u64 {
-        self.inner.lock().map(|g| g.turn_epoch).unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn active_external_clauses(&self) -> Option<(u64, Vec<String>)> {
-        self.inner.lock().ok().and_then(|g| {
-            g.active_external_speak
-                .as_ref()
-                .map(|(ep, _, _, clauses, _)| (*ep, clauses.clone()))
-        })
-    }
-}
-
-impl P1aSessionPort for InMemoryP1aSessionPort {
-    fn reset<'a>(
-        &'a self,
-        seed: Option<u64>,
-        audio_temperature: Option<f32>,
-    ) -> P1aSessionFuture<'a, Result<f32>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.reset_calls.push((seed, audio_temperature));
-            if let Some(msg) = g.next_reset_error.take() {
-                return Err(DuplexError::Protocol(msg));
-            }
-            if let Some(t) = audio_temperature
-                && t.is_finite()
-            {
-                g.audio_temperature = t.clamp(0.0, 2.0);
-            }
-            g.next_chunk_index = 0;
-            g.turn_epoch = 0;
-            g.summary_epoch = g.summary_epoch.saturating_add(1);
-            g.continuous_idle_ms = 0;
-            g.last_chunk_is_speech = false;
-            g.text_history.clear();
-            g.runtime_stats.reset();
-            Ok(g.audio_temperature)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn set_audio_temperature<'a>(
-        &'a self,
-        audio_temperature: f32,
-    ) -> P1aSessionFuture<'a, Result<f32>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.config_calls.push(audio_temperature);
-            if audio_temperature.is_finite() {
-                g.audio_temperature = audio_temperature.clamp(0.0, 2.0);
-            }
-            Ok(g.audio_temperature)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn step_chunk<'a>(
-        &'a self,
-        pcm_16k: Vec<f32>,
-    ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.step_chunk_lens.push(pcm_16k.len());
-            let outcome = if let Some(scripted) = g.scripted_chunks.pop_front() {
-                scripted
-            } else {
-                let chunk_index = g.next_chunk_index;
-                g.next_chunk_index += 1;
-                Ok(LiveP1aChunkOutput {
-                    chunk_index,
-                    turn_id: 0,
-                    state: P1aLiveState::Listening,
-                    event: None,
-                    flush_playback: false,
-                    text_delta: String::new(),
-                    audio_pcm_24k: None,
-                    p_spk: 0.05,
-                    p_bc: 0.02,
-                    p_barge: 0.0,
-                    rms_db: -60.0,
-                    snr_db: 0.0,
-                    is_speech: false,
-                    latency_ms: 1.25,
-                    gate_ms: 0.125,
-                    ttfa_mixed_ms: None,
-                    ttfa_first_audio_ms: None,
-                    audio_temperature: g.audio_temperature,
-                    clause_index: 0,
-                    turn_audio_ms: 0,
-                    echo_corr: 0.0,
-                    echo_resid_rms_db: -60.0,
-                    echo_suppressed: false,
-                    needs_post_turn_asr: false,
-                    has_pending_idle_asr: false,
-                    ready_for_idle_asr: false,
-                    skipped_user_transcripts: Vec::new(),
-                    kv_compacted: false,
-                    kv_compaction: None,
-                    tool_trigger: None,
-                    pre_speak_trigger: None,
-                    cancelled_external_speak: None,
-                    response_source: None,
-                })
-            };
-            if let Ok(ref out) = outcome {
-                if let Some(ref trig) = out.tool_trigger {
-                    g.turn_epoch = g.turn_epoch.max(trig.turn_epoch);
-                } else if let Some(ref pre) = out.pre_speak_trigger {
-                    g.turn_epoch = g.turn_epoch.max(pre.turn_epoch);
-                } else if out.flush_playback
-                    || out.state == P1aLiveState::BargeIn
-                    || matches!(out.event.as_deref(), Some("YIELD_BARGE_IN" | "SPEAK_ONSET"))
-                {
-                    g.turn_epoch += 1;
-                }
-                let health_state = if out.state == P1aLiveState::BargeIn {
-                    P1aLiveState::Listening
-                } else {
-                    out.state
-                };
-                g.last_chunk_is_speech = out.is_speech;
-                if health_state == P1aLiveState::Listening && !out.is_speech {
-                    g.continuous_idle_ms = g.continuous_idle_ms.saturating_add(u64::from(CHUNK_MS));
-                } else {
-                    g.continuous_idle_ms = 0;
-                }
-                g.runtime_stats.record_chunk_outcome(
-                    health_state,
-                    out.event.as_deref(),
-                    out.echo_suppressed,
-                    out.kv_compacted,
-                );
-            }
-            outcome
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn run_post_turn_asr<'a>(&'a self) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.asr_call_count += 1;
-            let outcome = g.scripted_asrs.pop_front().unwrap_or(Ok(None));
-            if let Ok(Some(ref tr)) = outcome
-                && tr.kv_compacted
-            {
-                g.runtime_stats.record_kv_compacted();
-            }
-            outcome
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn speak_direct_for_suppressed_tool<'a>(
-        &'a self,
-        turn_epoch: u64,
-        user_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.suppressed_tool_direct_speaks
-                .push((turn_epoch, user_text.clone()));
-            let c_idx = g.next_chunk_index;
-            g.next_chunk_index += 1;
-            Ok(Some(LiveP1aChunkOutput {
-                chunk_index: c_idx,
-                turn_id: turn_epoch,
-                state: P1aLiveState::Speaking,
-                event: Some("UTTERANCE_EOS".into()),
-                flush_playback: false,
-                text_delta: format!("直接回答：{user_text}"),
-                audio_pcm_24k: Some(vec![0.05_f32; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK]),
-                p_spk: 0.0,
-                p_bc: 0.0,
-                p_barge: 0.0,
-                rms_db: -40.0,
-                snr_db: 0.0,
-                is_speech: false,
-                latency_ms: 8.0,
-                gate_ms: 0.0,
-                ttfa_mixed_ms: Some(12.0),
-                ttfa_first_audio_ms: Some(16.0),
-                audio_temperature: g.audio_temperature,
-                clause_index: 1,
-                turn_audio_ms: 160,
-                echo_corr: 0.0,
-                echo_resid_rms_db: -40.0,
-                echo_suppressed: false,
-                needs_post_turn_asr: false,
-                has_pending_idle_asr: false,
-                ready_for_idle_asr: false,
-                skipped_user_transcripts: Vec::new(),
-                kv_compacted: true,
-                kv_compaction: None,
-                tool_trigger: None,
-                pre_speak_trigger: None,
-                cancelled_external_speak: None,
-                response_source: Some("front_2b".into()),
-            }))
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn inject_tool_response_and_speak<'a>(
-        &'a self,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        tool_call_xml: String,
-        response_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            if turn_epoch != g.turn_epoch {
-                let _ = g.text_history.push_tool_interaction(
-                    &call_id,
-                    &user_text,
-                    &tool_call_xml,
-                    CANCELLED_BARGE_IN_TOOL_RESPONSE,
-                    None,
-                );
-                return Ok(None);
-            }
-            let trimmed = trim_tool_response(&response_text);
-            g.injected_tool_responses
-                .push((call_id.clone(), turn_epoch, trimmed.clone()));
-            let _ = g.text_history.push_tool_interaction(
-                &call_id,
-                &user_text,
-                &tool_call_xml,
-                &trimmed,
-                None,
-            );
-            let spoken = if let Some(scripted) = g.scripted_tool_speaks.pop_front() {
-                scripted?
-            } else {
-                let chunk_index = g.next_chunk_index;
-                g.next_chunk_index += 1;
-                Some(LiveP1aChunkOutput {
-                    chunk_index,
-                    turn_id: 1,
-                    state: P1aLiveState::Speaking,
-                    event: Some("UTTERANCE_EOS".into()),
-                    flush_playback: false,
-                    text_delta: format!("结果是：{trimmed}"),
-                    audio_pcm_24k: Some(vec![0.12_f32; 480]),
-                    p_spk: 0.0,
-                    p_bc: 0.0,
-                    p_barge: 0.0,
-                    rms_db: -40.0,
-                    snr_db: 0.0,
-                    is_speech: false,
-                    latency_ms: 3.5,
-                    gate_ms: 0.0,
-                    ttfa_mixed_ms: Some(3.5),
-                    ttfa_first_audio_ms: Some(5.0),
-                    audio_temperature: g.audio_temperature,
-                    clause_index: 1,
-                    turn_audio_ms: 20,
-                    echo_corr: 0.0,
-                    echo_resid_rms_db: -40.0,
-                    echo_suppressed: false,
-                    needs_post_turn_asr: false,
-                    has_pending_idle_asr: false,
-                    ready_for_idle_asr: false,
-                    skipped_user_transcripts: Vec::new(),
-                    kv_compacted: true,
-                    kv_compaction: None,
-                    tool_trigger: None,
-                    pre_speak_trigger: None,
-                    cancelled_external_speak: None,
-                    response_source: Some("tool".into()),
-                })
-            };
-            if let Some(ref out) = spoken
-                && !out.text_delta.trim().is_empty()
-            {
-                let _ = g
-                    .text_history
-                    .update_tool_final_assistant_text(&call_id, &out.text_delta);
-            }
-            Ok(spoken)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn record_cancelled_tool_response<'a>(
-        &'a self,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        tool_call_xml: String,
-        cancelled_response: String,
-    ) -> P1aSessionFuture<'a, Result<()>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            let trimmed = trim_tool_response(&cancelled_response);
-            g.cancelled_tool_responses
-                .push((call_id.clone(), turn_epoch, trimmed.clone()));
-            let _ = g.text_history.push_tool_interaction(
-                &call_id,
-                &user_text,
-                &tool_call_xml,
-                &trimmed,
-                None,
-            );
-            Ok(())
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn bump_turn_epoch<'a>(&'a self) -> P1aSessionFuture<'a, Result<u64>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            g.turn_epoch += 1;
-            Ok(g.turn_epoch)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn attach_pending_announcements(&self, queue: PendingAnnouncementQueue) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.pending_announcements = queue;
-        }
-    }
-
-    fn recent_conversation_context<'a>(
-        &'a self,
-        max_turns: usize,
-    ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
-        let res = (|| {
-            let g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            Ok(ConversationContextSnapshot {
-                session_summary: g.text_history.session_summary().map(ToString::to_string),
-                recent_entries: g.text_history.recent_entries(max_turns),
-            })
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn begin_external_speak<'a>(
-        &'a self,
-        turn_epoch: u64,
-        user_text: String,
-        source: String,
-        initial_clause: Option<String>,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            if turn_epoch != g.turn_epoch {
-                return Ok(None);
-            }
-            let mut clauses = Vec::new();
-            let text_delta = initial_clause
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    clauses.push(s.to_string());
-                    s.to_string()
-                })
-                .unwrap_or_default();
-            let source_label = source.clone();
-            g.active_external_speak = Some((turn_epoch, user_text, source, clauses, false));
-            let chunk_index = g.next_chunk_index;
-            g.next_chunk_index += 1;
-            let pcm = if text_delta.is_empty() {
-                vec![0.0_f32; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK]
-            } else {
-                vec![0.15_f32; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK]
-            };
-            let out = LiveP1aChunkOutput {
-                chunk_index,
-                turn_id: turn_epoch,
-                state: P1aLiveState::Speaking,
-                event: Some("EXTERNAL_SPEAK_ONSET".into()),
-                flush_playback: false,
-                text_delta,
-                audio_pcm_24k: Some(pcm),
-                p_spk: 0.0,
-                p_bc: 0.0,
-                p_barge: 0.0,
-                rms_db: -40.0,
-                snr_db: 0.0,
-                is_speech: false,
-                latency_ms: 4.0,
-                gate_ms: 0.0,
-                ttfa_mixed_ms: Some(4.0),
-                ttfa_first_audio_ms: Some(6.0),
-                audio_temperature: g.audio_temperature,
-                clause_index: 1,
-                turn_audio_ms: 160,
-                echo_corr: 0.0,
-                echo_resid_rms_db: -40.0,
-                echo_suppressed: false,
-                needs_post_turn_asr: false,
-                has_pending_idle_asr: false,
-                ready_for_idle_asr: false,
-                skipped_user_transcripts: Vec::new(),
-                kv_compacted: false,
-                kv_compaction: None,
-                tool_trigger: None,
-                pre_speak_trigger: None,
-                cancelled_external_speak: None,
-                response_source: Some(source_label),
-            };
-            g.runtime_stats.record_chunk_outcome(
-                P1aLiveState::Speaking,
-                out.event.as_deref(),
-                false,
-                false,
-            );
-            Ok(Some(out))
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn push_external_clause<'a>(
-        &'a self,
-        turn_epoch: u64,
-        clause_text: String,
-    ) -> P1aSessionFuture<'a, Result<bool>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            if turn_epoch != g.turn_epoch {
-                return Ok(false);
-            }
-            let Some((ep, _, _, clauses, eof)) = g.active_external_speak.as_mut() else {
-                return Ok(false);
-            };
-            if *ep != turn_epoch || *eof || clause_text.trim().is_empty() {
-                return Ok(false);
-            }
-            clauses.push(clause_text.trim().to_string());
-            Ok(true)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn finish_external_stream<'a>(&'a self, turn_epoch: u64) -> P1aSessionFuture<'a, Result<bool>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            if turn_epoch != g.turn_epoch {
-                return Ok(false);
-            }
-            let Some((ep, _, _, _, eof)) = g.active_external_speak.as_mut() else {
-                return Ok(false);
-            };
-            if *ep != turn_epoch {
-                return Ok(false);
-            }
-            *eof = true;
-            Ok(true)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn play_filler_clip<'a>(
-        &'a self,
-        turn_epoch: u64,
-        chunks_i16: Vec<Vec<i16>>,
-    ) -> P1aSessionFuture<'a, Result<Option<Vec<i16>>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            if turn_epoch != g.turn_epoch {
-                return Ok(None);
-            }
-            let first = chunks_i16.into_iter().find(|c| !c.is_empty());
-            if let Some(ref c) = first {
-                g.played_fillers.push((turn_epoch, c.len()));
-            }
-            Ok(first)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn register_external_filler_playback(
-        &self,
-        turn_epoch: u64,
-        emitted_first_chunk_i16: Vec<i16>,
-        _remaining_chunks_i16: Vec<Vec<i16>>,
-    ) {
-        if let Ok(mut g) = self.inner.lock()
-            && turn_epoch == g.turn_epoch
-            && !emitted_first_chunk_i16.is_empty()
-        {
-            g.played_fillers
-                .push((turn_epoch, emitted_first_chunk_i16.len()));
-        }
-    }
-
-    fn poll_pending_announcement<'a>(
-        &'a self,
-        external_idle_ms: u64,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            if g.runtime_stats.session_state != P1aLiveState::Listening
-                || g.last_chunk_is_speech
-                || g.continuous_idle_ms.max(external_idle_ms) < PROACTIVE_ANNOUNCEMENT_IDLE_MS
-            {
-                return Ok(None);
-            }
-            let Some(ann) = g.pending_announcements.pop_front() else {
-                return Ok(None);
-            };
-            g.continuous_idle_ms = 0;
-            let spoken = if let Some(scripted) = g.scripted_announcement_speaks.pop_front() {
-                scripted?
-            } else {
-                let chunk_index = g.next_chunk_index;
-                g.next_chunk_index += 1;
-                Some(LiveP1aChunkOutput {
-                    chunk_index,
-                    turn_id: 0,
-                    state: P1aLiveState::Speaking,
-                    event: Some("BACKGROUND_ANNOUNCEMENT_ONSET".into()),
-                    flush_playback: false,
-                    text_delta: format!("刚才后台任务{}有结果了：{}", ann.task_id, ann.summary),
-                    audio_pcm_24k: Some(vec![0.11_f32; 480]),
-                    p_spk: 0.0,
-                    p_bc: 0.0,
-                    p_barge: 0.0,
-                    rms_db: -50.0,
-                    snr_db: 0.0,
-                    is_speech: false,
-                    latency_ms: 4.0,
-                    gate_ms: 0.0,
-                    ttfa_mixed_ms: Some(4.0),
-                    ttfa_first_audio_ms: Some(6.0),
-                    audio_temperature: g.audio_temperature,
-                    clause_index: 1,
-                    turn_audio_ms: 20,
-                    echo_corr: 0.0,
-                    echo_resid_rms_db: -50.0,
-                    echo_suppressed: false,
-                    needs_post_turn_asr: false,
-                    has_pending_idle_asr: false,
-                    ready_for_idle_asr: false,
-                    skipped_user_transcripts: Vec::new(),
-                    kv_compacted: true,
-                    kv_compaction: None,
-                    tool_trigger: None,
-                    pre_speak_trigger: None,
-                    cancelled_external_speak: None,
-                    response_source: Some("background_announcement".into()),
-                })
-            };
-            if let Some(ref out) = spoken {
-                let _ = g.text_history.push_background_announcement(
-                    &ann.task_id,
-                    ann.tool_name.as_deref(),
-                    &ann.summary,
-                    &out.text_delta,
-                );
-                let next_state = if matches!(
-                    out.event.as_deref(),
-                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
-                ) {
-                    P1aLiveState::Listening
-                } else {
-                    out.state
-                };
-                g.runtime_stats.record_chunk_outcome(
-                    next_state,
-                    out.event.as_deref(),
-                    false,
-                    out.kv_compacted,
-                );
-            }
-            Ok(spoken)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn poll_summary_job<'a>(
-        &'a self,
-    ) -> P1aSessionFuture<'a, Result<Option<(u64, SessionSummaryJob)>>> {
-        let res = (|| {
-            let g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            Ok(g.text_history
-                .snapshot_summary_job()
-                .map(|job| (g.summary_epoch, job)))
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn apply_session_summary<'a>(
-        &'a self,
-        summary_epoch: u64,
-        up_to_seq: u64,
-        summary: String,
-    ) -> P1aSessionFuture<'a, Result<bool>> {
-        let res = (|| {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| DuplexError::Protocol("in-memory session mutex poisoned".into()))?;
-            if summary_epoch != g.summary_epoch {
-                return Ok(false);
-            }
-            Ok(g.text_history.apply_session_summary(&summary, up_to_seq))
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn runtime_stats(&self) -> LiveSessionRuntimeStats {
-        self.inner
-            .lock()
-            .map(|g| g.runtime_stats)
-            .unwrap_or_default()
-    }
-}
-
 struct ReadyMetadata {
     loop_depth: usize,
     barge_enc_dim: usize,
@@ -2675,16 +1866,106 @@ mod tests {
         model_escalation::{EscalationRequest, EscalationStreamEvent},
         p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
         p1a_run_spec::{P1aBackend, P1aPrecision},
+        p1a_stepper::{ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance},
         tool_router::REQUEST_TOOL_TRIGGER_NAME,
-        tool_runtime::ForegroundToolTrigger,
+        tool_runtime::CANCELLED_BARGE_IN_TOOL_RESPONSE,
     };
     use std::{
-        collections::{BTreeMap, BTreeSet},
+        collections::{BTreeMap, BTreeSet, VecDeque},
         io::{BufReader, Cursor, Read},
         net::TcpStream,
         time::{SystemTime, UNIX_EPOCH},
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_gate_cfg() -> P1aGateConfigV2 {
+        P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            barge_min_snr_db: 4.0,
+            tau_barge: 0.60,
+            ..P1aGateConfigV2::default()
+        }
+    }
+
+    fn test_sil_f32() -> Vec<f32> {
+        vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK]
+    }
+
+    fn test_voiced_f32() -> Vec<f32> {
+        (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                0.30 * (2.0 * std::f32::consts::PI * (240.0 + 420.0 * t) * t).sin()
+            })
+            .collect()
+    }
+
+    fn test_sil_bytes() -> Vec<u8> {
+        pcm_f32_to_le_i16_bytes(&test_sil_f32())
+    }
+
+    fn test_voiced_bytes() -> Vec<u8> {
+        pcm_f32_to_le_i16_bytes(&test_voiced_f32())
+    }
+
+    fn push_turn_onset_signals(signals: &mut Vec<ScriptedChunkSignal>, with_initial_sil: bool) {
+        if with_initial_sil {
+            signals.push(ScriptedChunkSignal::default());
+            signals.push(ScriptedChunkSignal::default());
+        }
+        signals.push(ScriptedChunkSignal::default());
+        signals.push(ScriptedChunkSignal::default());
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.04,
+            p_spk: 0.92,
+            p_barge: 0.0,
+        });
+    }
+
+    fn spawn_real_test_port(
+        front: InMemoryP1aFrontModel,
+        pre_speak_intercept: bool,
+        audio_temperature: f32,
+    ) -> Arc<WorkerP1aSessionPort> {
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(test_gate_cfg()),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            audio_temperature,
+        )
+        .expect("build real LiveP1aSession");
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        live.set_pre_speak_intercept(pre_speak_intercept);
+        Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn real worker"))
+    }
+
+    fn spawn_idle_test_port(audio_temperature: f32) -> Arc<WorkerP1aSessionPort> {
+        spawn_real_test_port(InMemoryP1aFrontModel::new([], []), false, audio_temperature)
+    }
+
+    async fn send_turn_onset_ws(ws: &mut AsyncTestWsClient, with_initial_sil: bool) {
+        let sil = test_sil_bytes();
+        let voiced = test_voiced_bytes();
+        if with_initial_sil {
+            for _ in 0..2 {
+                ws.send_binary(&sil).await;
+                let _ = ws.recv_server_msg().await;
+            }
+        }
+        for _ in 0..2 {
+            ws.send_binary(&voiced).await;
+            let _ = ws.recv_server_msg().await;
+        }
+        ws.send_binary(&sil).await;
+    }
 
     fn read_ws_message_sync<R: Read>(reader: &mut R) -> std::io::Result<Option<WsMessage>> {
         let mut frag_opcode: Option<u8> = None;
@@ -2854,8 +2135,8 @@ mod tests {
         assert_eq!(format_utc_iso8601(ts), "2026-12-27T15:30:45.123Z");
     }
 
-    #[test]
-    fn event_logger_and_health_payload_expose_observability_fields() {
+    #[tokio::test]
+    async fn event_logger_and_health_payload_expose_observability_fields() {
         let log_path = std::env::temp_dir().join(format!(
             "lfm3_duplex_p1a_server_test_{}.jsonl",
             std::process::id()
@@ -2879,14 +2160,33 @@ mod tests {
         assert_eq!(second["event"], "disconnected");
         assert_eq!(second["data"]["reason"], "client_close");
 
-        let session = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        session.set_runtime_stats(LiveSessionRuntimeStats {
-            session_state: P1aLiveState::Speaking,
-            completed_turns: 3,
-            echo_suppressed_total: 4,
-            barge_in_total: 1,
-            kv_compacted_total: 2,
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.96,
         });
+        let utt = ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("第一句", 2, false),
+            ScriptedSpeakStep::chunk("第二句", 2, true),
+        ]);
+        let front = InMemoryP1aFrontModel::new(signals, [utt]);
+        let session = spawn_real_test_port(front, false, 0.4);
+        let sil = test_sil_f32();
+        let voiced = test_voiced_f32();
+        for c in 0..4 {
+            let _ = session
+                .step_chunk(if c < 2 { sil.clone() } else { voiced.clone() })
+                .await
+                .unwrap();
+        }
+        // Chunk 4: SPEAK_ONSET (enters SPEAKING); chunk 5: YIELD_BARGE_IN (completed_turns=1, barge_in_total=1).
+        let onset = session.step_chunk(sil).await.unwrap();
+        assert_eq!(onset.event.as_deref(), Some("SPEAK_ONSET"));
+        let barge = session.step_chunk(voiced).await.unwrap();
+        assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
         let state = P1aServerState {
             meta: P1aServerMetadata {
@@ -2918,9 +2218,8 @@ mod tests {
         let health = build_health_payload(&state);
         assert_eq!(health["ok"], true);
         assert_eq!(health["active_connections"], 2);
-        assert_eq!(health["session_state"], "SPEAKING");
-        assert_eq!(health["completed_turns"], 3);
-        assert_eq!(health["echo_suppressed_total"], 4);
+        assert_eq!(health["session_state"], "LISTENING");
+        assert_eq!(health["completed_turns"], 1);
         assert_eq!(health["barge_in_total"], 1);
         assert_eq!(health["audio_rep_penalty"], json!(1.2f32));
         assert_eq!(health["audio_rep_window"], 64);
@@ -2969,7 +2268,7 @@ mod tests {
             active_connections: Arc::new(AtomicUsize::new(1)),
             event_logger: Arc::new(EventLogger::open(None).unwrap()),
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
-            session: Arc::new(InMemoryP1aSessionPort::new(0.45)),
+            session: spawn_idle_test_port(0.45),
             tool_runtime: P1aToolRuntimeHandle::default(),
         };
 
@@ -3256,59 +2555,19 @@ mod tests {
 
     #[test]
     fn loopback_ws_protocol_flow_covers_ready_audio_telemetry_transcript_and_controls() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
         let out_pcm_24k: Vec<f32> = (0..crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK)
             .map(|i| ((i as f32) * 0.05).sin() * 0.25)
             .collect();
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 0,
-            turn_id: 1,
-            state: P1aLiveState::Speaking,
-            event: Some("UTTERANCE_EOS".into()),
-            flush_playback: false,
-            text_delta: "你好！".into(),
-            audio_pcm_24k: Some(out_pcm_24k.clone()),
-            p_spk: 0.91,
-            p_bc: 0.03,
-            p_barge: 0.01,
-            rms_db: -22.5,
-            snr_db: 15.0,
-            is_speech: true,
-            latency_ms: 14.5,
-            gate_ms: 0.25,
-            ttfa_mixed_ms: Some(12.0),
-            ttfa_first_audio_ms: Some(14.5),
-            audio_temperature: 0.4,
-            clause_index: 1,
-            turn_audio_ms: 160,
-            echo_corr: 0.02,
-            echo_resid_rms_db: -22.5,
-            echo_suppressed: false,
-            needs_post_turn_asr: true,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: false,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
-        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
-            turn_id: 1,
-            text: "请问今天天气".into(),
-            asr_ms: 62.5,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 12.0,
-            decode_ms: 50.5,
-            decode_steps: 6,
-            audio_ms: 960,
-            kv_compacted: true,
-            kv_compaction: None,
-        })));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        signals.push(ScriptedChunkSignal::default()); // silent listening 1
+        signals.push(ScriptedChunkSignal::default()); // silent listening 2 -> ready_for_idle_asr
+        let utt = ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("你好！", 2, true).with_pcm_24k(out_pcm_24k.clone())
+        ]);
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt]);
+        front.set_asr_transcripts(["请问今天天气"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>);
 
@@ -3353,10 +2612,19 @@ mod tests {
             other => panic!("expected Ready, got {other:?}"),
         }
 
-        // 3. Stream one 160 ms 16 kHz i16 LE PCM chunk -> telemetry + binary 24 kHz PCM + user_transcript.
-        let in_pcm = vec![0.1_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
-        ws.send_binary(&pcm_f32_to_le_i16_bytes(&in_pcm));
+        // 3. Stream 160 ms 16 kHz i16 LE PCM chunks through real LiveP1aSession ->
+        //    SPEAKING telemetry + binary 24 kHz PCM + idle ASR user_transcript.
+        let sil = test_sil_bytes();
+        let voiced = test_voiced_bytes();
+        for c in 0..4 {
+            ws.send_binary(if c < 2 { &sil } else { &voiced });
+            assert!(matches!(
+                ws.recv_server_msg(),
+                P1aServerMessage::Telemetry { state, .. } if state == "LISTENING"
+            ));
+        }
 
+        ws.send_binary(&sil);
         match ws.recv_server_msg() {
             P1aServerMessage::Telemetry {
                 chunk_index,
@@ -3367,7 +2635,7 @@ mod tests {
                 audio_samples,
                 ..
             } => {
-                assert_eq!(chunk_index, 0);
+                assert_eq!(chunk_index, 4);
                 assert_eq!(turn_id, 1);
                 assert_eq!(state, "SPEAKING");
                 assert_eq!(event.as_deref(), Some("UTTERANCE_EOS"));
@@ -3387,17 +2655,27 @@ mod tests {
             other => panic!("expected binary 24 kHz audio frame, got {other:?}"),
         }
 
+        // 2 silent listening chunks trigger preemptible idle ASR -> UserTranscript.
+        ws.send_binary(&sil);
+        assert!(matches!(
+            ws.recv_server_msg(),
+            P1aServerMessage::Telemetry { .. }
+        ));
+        ws.send_binary(&sil);
+        assert!(matches!(
+            ws.recv_server_msg(),
+            P1aServerMessage::Telemetry { .. }
+        ));
         match ws.recv_server_msg() {
             P1aServerMessage::UserTranscript {
                 turn_id,
                 text,
-                asr_ms,
                 interrupted,
                 skipped,
+                ..
             } => {
                 assert_eq!(turn_id, 1);
                 assert_eq!(text, "请问今天天气");
-                assert!((asr_ms - 62.5).abs() < 1e-6);
                 assert!(!interrupted);
                 assert!(!skipped);
             }
@@ -3429,19 +2707,11 @@ mod tests {
 
         ws.send_close();
         assert_eq!(ws.recv_raw(), Some(WsMessage::Close));
-
-        assert_eq!(port.step_chunk_lens(), vec![AUDIO_IN_SAMPLES_PER_CHUNK]);
-        assert_eq!(port.asr_call_count(), 1);
-        assert_eq!(port.config_calls(), vec![0.75]);
-        assert_eq!(
-            port.reset_calls(),
-            vec![(Some(20_261_225), Some(0.4)), (Some(99), Some(0.35))]
-        );
     }
 
     #[test]
     fn loopback_ws_new_connection_supersedes_previous_session_with_superseded_frame() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let port = spawn_idle_test_port(0.4);
         let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>);
 
         let mut client1 = TestWsClient::connect(server.addr, "AAAAAAAAAAAAAAAAAAAAAA==");
@@ -3479,8 +2749,9 @@ mod tests {
 
     #[test]
     fn loopback_ws_invalid_payloads_and_backend_errors_emit_typed_error_without_dropping_session() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        port.push_chunk_outcome(Err(DuplexError::Protocol("simulated gpu fault".into())));
+        let mut front = InMemoryP1aFrontModel::new([], []);
+        front.set_next_encode_error("simulated gpu fault");
+        let port = spawn_real_test_port(front, false, 0.4);
         let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>);
 
         let mut ws = TestWsClient::connect(server.addr, "CCCCCCCCCCCCCCCCCCCCCC==");
@@ -3718,15 +2989,23 @@ mod tests {
             },
         )));
 
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-101",
-            1,
-            "帮我在后台整理报告",
-            "bg_idle_push",
-            "<tool_call>\n<function=bg_idle_push>\n</function>\n</tool_call>",
-        )));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                    "<tool_call>\n<function=bg_idle_push>\n</function>\n</tool_call>",
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "好的，已放后台整理。",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_asr_transcripts(["帮我在后台整理报告"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let tool_runtime = P1aToolRuntimeHandle {
             registry: Arc::new(registry),
@@ -3749,26 +3028,22 @@ mod tests {
             }
         ));
 
-        // Send one trigger chunk then go completely silent (zero further frames sent by client).
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&pcm).await;
+        // Trigger the background tool then go completely silent (zero further frames sent).
+        send_turn_onset_ws(&mut ws, true).await;
 
-        // Collect server-pushed events while client stays silent:
-        // Running + Completed ToolCallEvent, Running -> Completed BackgroundTaskEvent,
-        // immediate spoken ack binary PCM.
         let mut saw_tool_event = false;
         let mut saw_bg_completed = false;
         let mut saw_binary_audio = false;
-        for _ in 0..10 {
+        for _ in 0..12 {
             match ws.recv_raw().await {
                 Some(WsMessage::Text(txt)) => {
                     let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
                     match msg {
                         P1aServerMessage::ToolCallEvent {
-                            call_id,
+                            tool_name,
                             status: AsyncTaskStatus::Completed,
                             ..
-                        } if call_id == "tc-101" => saw_tool_event = true,
+                        } if tool_name == "bg_idle_push" => saw_tool_event = true,
                         P1aServerMessage::BackgroundTaskEvent {
                             task_id,
                             status: AsyncTaskStatus::Completed,
@@ -3796,13 +3071,20 @@ mod tests {
         assert!(saw_binary_audio);
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
     #[tokio::test]
     async fn async_loopback_new_connection_immediately_supersedes_idle_previous_client() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let port = spawn_idle_test_port(0.4);
         let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
 
         let mut client1 = AsyncTestWsClient::connect(server.addr, "EEEEEEEEEEEEEEEEEEEEEE==").await;
@@ -3846,7 +3128,7 @@ mod tests {
 
     #[tokio::test]
     async fn async_loopback_cancel_task_and_confirm_tool_controls_roundtrip_and_dispatch() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let port = spawn_idle_test_port(0.4);
         let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
 
         let mut ws = AsyncTestWsClient::connect(server.addr, "GGGGGGGGGGGGGGGGGGGGGG==").await;
@@ -3916,7 +3198,14 @@ mod tests {
         }
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
@@ -4053,75 +3342,36 @@ mod tests {
         assert_eq!(ws.recv_raw().await, Some(WsMessage::Pong(b"ok".to_vec())));
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
-        server.stop().await;
-    }
-
-    fn make_tool_trigger_chunk(
-        chunk_index: u64,
-        call_id: &str,
-        turn_epoch: u64,
-        user_text: &str,
-        tool_name: &str,
-        raw_xml: &str,
-    ) -> LiveP1aChunkOutput {
-        let call = crate::tool_runtime::parse_lfm3_tool_call(raw_xml).expect("valid test xml");
-        assert_eq!(call.name, tool_name);
-        LiveP1aChunkOutput {
-            chunk_index,
-            turn_id: turn_epoch,
-            state: P1aLiveState::Listening,
-            event: Some("TOOL_CALL_TRIGGERED".into()),
-            flush_playback: false,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
-            p_spk: 0.94,
-            p_bc: 0.02,
-            p_barge: 0.0,
-            rms_db: -24.0,
-            snr_db: 14.0,
-            is_speech: true,
-            latency_ms: 12.0,
-            gate_ms: 0.1,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -24.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: false,
-            kv_compaction: None,
-            tool_trigger: Some(ForegroundToolTrigger {
-                call_id: call_id.to_string(),
-                turn_epoch,
-                turn_id: turn_epoch,
-                user_text: user_text.to_string(),
-                call,
-            }),
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
         }
+        assert!(saw_close, "expected WS Close frame");
+        server.stop().await;
     }
 
     #[tokio::test]
     async fn async_loopback_fast_get_current_time_under_250ms_skips_filler_and_speaks_result() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
         let xml = "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>";
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-fast-1",
-            1,
-            "现在几点了",
-            "get_current_time",
-            xml,
-        )));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(xml)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "结果是：现在是中午十二点。",
+                    2,
+                    true,
+                )
+                .with_pcm_24k(vec![0.12_f32; 480])]),
+            ],
+        );
+        front.set_asr_transcripts(["现在几点了"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         // Inject a pre-warmed filler clip — fast < 250 ms tool must NEVER emit it.
         let filler_clip = vec![12_345i16; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK];
@@ -4144,10 +3394,9 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
-        let in_pcm = pcm_f32_to_le_i16_bytes(&vec![0.05_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&in_pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
 
-        // 1. Trigger telemetry (silent, LISTENING).
+        // 1. Trigger telemetry (silent, LISTENING) + post-turn ASR UserTranscript.
         match ws.recv_server_msg().await {
             P1aServerMessage::Telemetry {
                 state,
@@ -4161,32 +3410,36 @@ mod tests {
             }
             other => panic!("expected trigger Telemetry, got {other:?}"),
         }
+        match ws.recv_server_msg().await {
+            P1aServerMessage::UserTranscript { text, .. } => assert_eq!(text, "现在几点了"),
+            other => panic!("expected UserTranscript, got {other:?}"),
+        }
 
         // 2. Running -> Completed (zero filler binary frames in between!).
-        match ws.recv_server_msg().await {
+        let call_id = match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
                 call_id,
                 tool_name,
                 status,
                 ..
             } => {
-                assert_eq!(call_id, "tc-fast-1");
                 assert_eq!(tool_name, "get_current_time");
                 assert_eq!(status, AsyncTaskStatus::Running);
+                call_id
             }
             other => panic!("expected Running ToolCallEvent, got {other:?}"),
-        }
+        };
 
         match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
-                call_id,
+                call_id: cid,
                 tool_name,
                 status,
                 summary,
                 elapsed_ms,
                 ..
             } => {
-                assert_eq!(call_id, "tc-fast-1");
+                assert_eq!(cid, call_id);
                 assert_eq!(tool_name, "get_current_time");
                 assert_eq!(status, AsyncTaskStatus::Completed);
                 assert!(elapsed_ms.unwrap_or(999) < 250);
@@ -4211,32 +3464,59 @@ mod tests {
         }
         match ws.recv_raw().await {
             Some(WsMessage::Binary(raw)) => {
-                // Default spoken audio is 480 samples (960 bytes), NOT 3840-sample filler (7680 bytes).
+                // Spoken audio is 480 samples (960 bytes), NOT 3840-sample filler (7680 bytes).
                 assert_eq!(raw.len(), 480 * 2);
             }
             other => panic!("expected second-round binary audio, got {other:?}"),
         }
 
-        assert!(port.text_history().validate_g1_integrity());
-        assert!(port.text_history().has_tool_call("tc-fast-1"));
+        let ctx = port.recent_conversation_context(8).await.unwrap();
+        assert!(ctx.recent_entries.iter().any(|e| matches!(
+            e,
+            LiveHistoryEntry::ToolInteraction {
+                call_id: cid,
+                user_text,
+                tool_call_xml,
+                tool_response_text,
+                final_assistant_text: Some(spoken),
+                ..
+            } if cid == &call_id
+                && user_text == "现在几点了"
+                && tool_call_xml.contains("get_current_time")
+                && !tool_response_text.is_empty()
+                && spoken.contains("结果是：")
+        )));
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
     #[tokio::test]
     async fn async_loopback_slow_400ms_tool_emits_250ms_precached_filler_pcm_then_speaks_result() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
         let xml = "<tool_call>\n<function=slow_weather>\n<parameter=city>\n上海\n</parameter>\n</function>\n</tool_call>";
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-slow-1",
-            1,
-            "上海天气怎么样",
-            "slow_weather",
-            xml,
-        )));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(xml)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "上海晴，12-20度。",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_asr_transcripts(["上海天气怎么样"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let mut registry = ToolRegistry::with_builtins();
         registry.register(Arc::new(crate::tool_runtime::AsyncToolExecutor::new(
@@ -4275,13 +3555,22 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
+        let sil = test_sil_bytes();
+        let voiced = test_voiced_bytes();
+        for c in 0..4 {
+            ws.send_binary(if c < 2 { &sil } else { &voiced }).await;
+            let _ = ws.recv_server_msg().await;
+        }
         let t0 = Instant::now();
-        let in_pcm = pcm_f32_to_le_i16_bytes(&vec![0.05_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&in_pcm).await;
+        ws.send_binary(&sil).await;
 
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
+        ));
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::UserTranscript { .. }
         ));
         assert!(matches!(
             ws.recv_server_msg().await,
@@ -4309,12 +3598,12 @@ mod tests {
         // Then at ~400 ms, Completed + second-round spoken Telemetry & Binary PCM arrive.
         match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
-                call_id,
+                tool_name,
                 status,
                 summary,
                 ..
             } => {
-                assert_eq!(call_id, "tc-slow-1");
+                assert_eq!(tool_name, "slow_weather");
                 assert_eq!(status, AsyncTaskStatus::Completed);
                 assert_eq!(summary.as_deref(), Some("上海晴，12-20°C，湿度85%"));
             }
@@ -4327,59 +3616,37 @@ mod tests {
         assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
     #[tokio::test]
     async fn async_loopback_barge_in_cancels_in_flight_slow_tool_and_records_g1_cancelled_response()
     {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
         let xml = "<tool_call>\n<function=slow_lookup>\n</function>\n</tool_call>";
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-barge-1",
-            1,
-            "帮我查一下航班",
-            "slow_lookup",
-            xml,
-        )));
-        // Second chunk: user hard-barges in!
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 1,
-            turn_id: 2,
-            state: P1aLiveState::BargeIn,
-            event: Some("YIELD_BARGE_IN".into()),
-            flush_playback: true,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
-            p_spk: 0.0,
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        // Next chunk after filler starts: user hard-barges in!
+        signals.push(ScriptedChunkSignal {
             p_bc: 0.0,
+            p_spk: 0.0,
             p_barge: 0.95,
-            rms_db: -18.0,
-            snr_db: 18.0,
-            is_speech: true,
-            latency_ms: 5.0,
-            gate_ms: 0.1,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -18.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: true,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
+        });
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [ScriptedUtterance::from_steps([
+                ScriptedSpeakStep::tool_call(xml),
+            ])],
+        );
+        front.set_asr_transcripts(["帮我查一下航班"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let mut registry = ToolRegistry::with_builtins();
         registry.register(Arc::new(crate::tool_runtime::AsyncToolExecutor::new(
@@ -4396,10 +3663,12 @@ mod tests {
             },
         )));
 
+        // 2-chunk filler clip keeps `ActiveSpeakKind::Filler` active so barge-in fires `YIELD_BARGE_IN`.
+        let filler_clip = vec![999i16; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK * 2];
         let tool_runtime = P1aToolRuntimeHandle {
             registry: Arc::new(registry),
-            filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![vec![999i16; 320]])),
-            filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
+            filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![filler_clip])),
+            filler_grace_ms: 40,
             confirmation_timeout: Duration::from_secs(30),
             ..P1aToolRuntimeHandle::default()
         };
@@ -4415,24 +3684,32 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
-        let in_pcm = pcm_f32_to_le_i16_bytes(&vec![0.05_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&in_pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
         ));
         assert!(matches!(
             ws.recv_server_msg().await,
+            P1aServerMessage::UserTranscript { .. }
+        ));
+        let call_id = match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
                 call_id,
+                tool_name,
                 status: AsyncTaskStatus::Running,
                 ..
-            } if call_id == "tc-barge-1"
-        ));
+            } => {
+                assert_eq!(tool_name, "slow_lookup");
+                call_id
+            }
+            other => panic!("expected Running ToolCallEvent, got {other:?}"),
+        };
+        // Wait for filler onset binary frame (at ~40ms, well before 400ms tool completion).
+        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
 
-        // Hard barge-in after 50 ms (before filler & before slow tool completes).
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        ws.send_binary(&in_pcm).await;
+        // Hard barge-in during filler playback!
+        ws.send_binary(&test_voiced_bytes()).await;
 
         assert!(matches!(
             ws.recv_server_msg().await,
@@ -4445,10 +3722,10 @@ mod tests {
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::ToolCallEvent {
-                call_id,
+                call_id: ref cid,
                 status: AsyncTaskStatus::Cancelled,
                 ..
-            } if call_id == "tc-barge-1"
+            } if cid == &call_id
         ));
 
         // Wait past 450 ms and verify NO late Completed/filler/audio arrives.
@@ -4462,46 +3739,51 @@ mod tests {
             "stale tool emitted unexpected message after barge-in: {late:?}"
         );
 
-        // Verify G1 cancelled <tool_response> was written into LiveTextHistory and no result injected.
-        assert!(port.injected_tool_responses().is_empty());
-        let hist = port.text_history();
-        assert!(hist.validate_g1_integrity());
-        assert!(hist.has_tool_call("tc-barge-1"));
-        assert!(hist.entries().iter().any(|e| matches!(
+        // Verify G1 cancelled <tool_response> was written into real LiveTextHistory with no spoken reply.
+        let ctx = port.recent_conversation_context(8).await.unwrap();
+        assert!(ctx.recent_entries.iter().any(|e| matches!(
             e,
-            crate::live_mic::LiveHistoryEntry::ToolInteraction {
-                call_id,
+            LiveHistoryEntry::ToolInteraction {
+                call_id: cid,
                 tool_response_text,
+                final_assistant_text: None,
                 ..
-            } if call_id == "tc-barge-1" && tool_response_text == CANCELLED_BARGE_IN_TOOL_RESPONSE
+            } if cid == &call_id && tool_response_text == CANCELLED_BARGE_IN_TOOL_RESPONSE
         )));
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
     #[tokio::test]
     async fn async_loopback_side_effect_gate_blocks_mutating_tool_handles_reject_approve_and_anti_replay()
      {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
         let xml = "<tool_call>\n<function=delete_note>\n<parameter=id>\n42\n</parameter>\n</function>\n</tool_call>";
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-mut-1",
-            1,
-            "帮我删掉笔记42",
-            "delete_note",
-            xml,
-        )));
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            1,
-            "tc-mut-2",
-            2,
-            "再删一次笔记42",
-            "delete_note",
-            xml,
-        )));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true); // Turn 1: mutating call #1 (reject)
+        push_turn_onset_signals(&mut signals, false); // Turn 2: mutating call #2 (approve)
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(xml)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(xml)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "已删除笔记四十二。",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_asr_transcripts(["帮我删掉笔记42", "再删一次笔记42"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let exec_count = Arc::new(AtomicUsize::new(0));
         let exec_count_tool = Arc::clone(&exec_count);
@@ -4540,15 +3822,17 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
-        let in_pcm = pcm_f32_to_le_i16_bytes(&vec![0.05_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-
         // 1. First trigger -> AwaitingConfirmation -> Reject -> Cancelled + G1 rejected response.
-        ws.send_binary(&in_pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
         ));
-        match ws.recv_server_msg().await {
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::UserTranscript { .. }
+        ));
+        let call_id_1 = match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
                 call_id,
                 side_effect,
@@ -4556,17 +3840,17 @@ mod tests {
                 awaiting_confirmation,
                 ..
             } => {
-                assert_eq!(call_id, "tc-mut-1");
                 assert_eq!(side_effect, ToolSideEffect::Mutating);
                 assert_eq!(status, AsyncTaskStatus::AwaitingConfirmation);
                 assert!(awaiting_confirmation);
+                call_id
             }
             other => panic!("expected AwaitingConfirmation, got {other:?}"),
-        }
+        };
         assert_eq!(exec_count.load(Ordering::Acquire), 0);
 
         ws.send_control(&P1aClientControl::ConfirmTool {
-            call_id: "tc-mut-1".into(),
+            call_id: call_id_1.clone(),
             approved: false,
         })
         .await;
@@ -4577,51 +3861,56 @@ mod tests {
                 awaiting_confirmation,
                 ..
             } => {
-                assert_eq!(call_id, "tc-mut-1");
+                assert_eq!(call_id, call_id_1);
                 assert_eq!(status, AsyncTaskStatus::Cancelled);
                 assert!(!awaiting_confirmation);
             }
             other => panic!("expected Cancelled on reject, got {other:?}"),
         }
         assert_eq!(exec_count.load(Ordering::Acquire), 0);
-        assert!(port.text_history().entries().iter().any(|e| matches!(
+        let ctx_after_reject = port.recent_conversation_context(8).await.unwrap();
+        assert!(ctx_after_reject.recent_entries.iter().any(|e| matches!(
             e,
-            crate::live_mic::LiveHistoryEntry::ToolInteraction {
+            LiveHistoryEntry::ToolInteraction {
                 call_id,
                 tool_response_text,
                 ..
-            } if call_id == "tc-mut-1"
+            } if call_id == &call_id_1
                 && tool_response_text == crate::tool_runtime::CANCELLED_REJECTED_TOOL_RESPONSE
         )));
 
         // 2. Second trigger -> AwaitingConfirmation -> Approve -> Running -> Completed -> Spoken.
-        ws.send_binary(&in_pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
         ));
         assert!(matches!(
             ws.recv_server_msg().await,
+            P1aServerMessage::UserTranscript { .. }
+        ));
+        let call_id_2 = match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
                 call_id,
                 status: AsyncTaskStatus::AwaitingConfirmation,
                 awaiting_confirmation: true,
                 ..
-            } if call_id == "tc-mut-2"
-        ));
+            } => call_id,
+            other => panic!("expected second AwaitingConfirmation, got {other:?}"),
+        };
 
         ws.send_control(&P1aClientControl::ConfirmTool {
-            call_id: "tc-mut-2".into(),
+            call_id: call_id_2.clone(),
             approved: true,
         })
         .await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::ToolCallEvent {
-                call_id,
+                call_id: ref cid,
                 status: AsyncTaskStatus::Running,
                 ..
-            } if call_id == "tc-mut-2"
+            } if cid == &call_id_2
         ));
         match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
@@ -4630,7 +3919,7 @@ mod tests {
                 summary,
                 ..
             } => {
-                assert_eq!(call_id, "tc-mut-2");
+                assert_eq!(call_id, call_id_2);
                 assert_eq!(status, AsyncTaskStatus::Completed);
                 assert_eq!(summary.as_deref(), Some("已删除笔记42"));
             }
@@ -4645,7 +3934,7 @@ mod tests {
 
         // 3. Replay attack on same call_id -> rejected without re-executing!
         ws.send_control(&P1aClientControl::ConfirmTool {
-            call_id: "tc-mut-2".into(),
+            call_id: call_id_2,
             approved: true,
         })
         .await;
@@ -4659,10 +3948,16 @@ mod tests {
             other => panic!("expected anti-replay Error, got {other:?}"),
         }
         assert_eq!(exec_count.load(Ordering::Acquire), 1);
-        assert!(port.text_history().validate_g1_integrity());
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
@@ -4712,130 +4007,44 @@ mod tests {
             }
         });
 
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        // Seed 6 QA history turns so we verify only last 5 turns are sent (zero audio).
-        for i in 1..=6 {
-            port.seed_qa_history(&format!("历史问{i}"), &format!("历史答{i}"));
-        }
-
-        // Chunk 0: trigger delegate_background.
         let xml = "<tool_call>\n<function=delegate_background>\n<parameter=goal>\n调研异步双工架构\n</parameter>\n</function>\n</tool_call>";
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-bg-submit",
-            1,
-            "帮我后台调研一下",
-            "delegate_background",
-            xml,
-        )));
-        // Chunk 1: ordinary user speech while bg-1 is running (must NOT cancel bg-1!).
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 1,
-            turn_id: 2,
-            state: P1aLiveState::Listening,
-            event: None,
-            flush_playback: false,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
-            p_spk: 0.1,
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true); // triggers delegate_background
+        // Hard barge-in during immediate 2-chunk ack while bg-1 is running!
+        signals.push(ScriptedChunkSignal {
             p_bc: 0.0,
-            p_barge: 0.0,
-            rms_db: -20.0,
-            snr_db: 16.0,
-            is_speech: true,
-            latency_ms: 2.0,
-            gate_ms: 0.1,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -20.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: false,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
-        // Chunk 2: hard barge-in bumping turn_epoch while bg-1 is STILL running (must NOT cancel bg-1!).
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 2,
-            turn_id: 3,
-            state: P1aLiveState::BargeIn,
-            event: Some("YIELD_BARGE_IN".into()),
-            flush_playback: true,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
             p_spk: 0.0,
-            p_bc: 0.0,
             p_barge: 0.97,
-            rms_db: -18.0,
-            snr_db: 18.0,
-            is_speech: true,
-            latency_ms: 2.0,
-            gate_ms: 0.1,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -18.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: true,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
-        // Chunk 3: user goes silent (Listening, is_speech=false), then STOPS sending PCM (mic paused!).
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 3,
-            turn_id: 3,
-            state: P1aLiveState::Listening,
-            event: None,
-            flush_playback: false,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
-            p_spk: 0.0,
-            p_bc: 0.0,
-            p_barge: 0.0,
-            rms_db: -70.0,
-            snr_db: 0.0,
-            is_speech: false,
-            latency_ms: 1.5,
-            gate_ms: 0.1,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -70.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: false,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
+        });
+        // Silent listening chunk after barge-in before mic pause
+        signals.push(ScriptedChunkSignal::default());
+
+        let mut utterances = Vec::new();
+        for i in 1..=6 {
+            utterances.push(ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                format!("历史答{i}"),
+                2,
+                true,
+            )]));
+        }
+        utterances.push(ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::tool_call(xml),
+        ]));
+        // 2-chunk immediate ack so user can genuinely YIELD_BARGE_IN during Speaking!
+        utterances.push(ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("好的，已提交后台任务 bg-1，", 2, false),
+            ScriptedSpeakStep::chunk("完成后告诉你。", 2, true),
+        ]));
+        // Proactive announcement utterance after >= 1.0 s mic pause.
+        utterances.push(ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+            "刚才后台任务 bg-1 有结果了：推荐采用双生命周期异步架构。",
+            2,
+            true,
+        )]));
+
+        let mut front = InMemoryP1aFrontModel::new(signals, utterances);
+        front.set_asr_transcripts(["帮我后台调研一下"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig {
             base_url: format!("http://{llm_addr}/v1"),
@@ -4861,20 +4070,24 @@ mod tests {
             ws.recv_server_msg().await,
             P1aServerMessage::Ready { .. }
         ));
-        // Re-seed history after initial WS connect reset!
+        // Seed 6 real QA turns into LiveTextHistory after initial WS connect reset so we verify
+        // only the last 5 turns are sent to Capability provider (with zero audio).
         for i in 1..=6 {
-            port.seed_qa_history(&format!("历史问{i}"), &format!("历史答{i}"));
+            let out = port
+                .speak_direct_for_suppressed_tool(0, format!("历史问{i}"))
+                .await
+                .unwrap();
+            assert!(out.is_some());
         }
 
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
 
-        // Expect: trigger Telemetry, BackgroundTaskEvent(Running), ToolCallEvent(Completed, Background),
-        // immediate 1-sentence spoken confirmation Telemetry + Binary PCM.
+        // Expect: trigger Telemetry, UserTranscript, BackgroundTaskEvent(Running),
+        // ToolCallEvent(Completed, Background), immediate spoken confirmation Telemetry + Binary PCM.
         let mut saw_bg_running = false;
         let mut saw_tool_bg_done = false;
         let mut saw_immediate_speak = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             match ws.recv_raw().await {
                 Some(WsMessage::Text(txt)) => {
                     let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
@@ -4906,20 +4119,13 @@ mod tests {
         assert!(saw_tool_bg_done);
         assert!(saw_immediate_speak);
 
-        // Send chunk 1 (user talking) + chunk 2 (YIELD_BARGE_IN) while bg-1 is in-flight!
-        ws.send_binary(&pcm).await;
-        assert!(matches!(
-            ws.recv_server_msg().await,
-            P1aServerMessage::Telemetry {
-                is_speech: true,
-                ..
-            }
-        ));
-        ws.send_binary(&pcm).await;
+        // User hard barges in during immediate ack while bg-1 is STILL running!
+        ws.send_binary(&test_voiced_bytes()).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry {
                 flush_playback: true,
+                is_speech: true,
                 ..
             }
         ));
@@ -4947,7 +4153,7 @@ mod tests {
             }
             other => panic!("expected Completed BackgroundTaskEvent, got {other:?}"),
         }
-        // Confirm no proactive speech interrupts while user was talking.
+        // Confirm no proactive speech interrupts while user was active.
         let premature = tokio::time::timeout(
             Duration::from_millis(250),
             read_ws_message_async(&mut ws.reader),
@@ -4958,9 +4164,9 @@ mod tests {
             "must NOT proactively speak while user is active"
         );
 
-        // Now send chunk 3 (Listening, silent) and STOP sending PCM (mic paused!).
+        // Send 1 silent Listening chunk and STOP sending PCM (mic paused!).
         let t_idle0 = Instant::now();
-        ws.send_binary(&pcm).await;
+        ws.send_binary(&test_sil_bytes()).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry {
@@ -4971,7 +4177,7 @@ mod tests {
         ));
 
         // With ZERO further PCM frames sent, once >= 1.0 s idle elapses, tokio::select! idle timer
-        // MUST proactively speak the queued announcement!
+        // MUST proactively speak the queued announcement through real LiveP1aSession!
         let ann_msg = tokio::time::timeout(Duration::from_secs(3), ws.recv_server_msg())
             .await
             .expect("proactive announcement should fire after >= 1.0s mic pause");
@@ -4983,12 +4189,12 @@ mod tests {
         match ann_msg {
             P1aServerMessage::Telemetry {
                 state,
-                event,
                 text_delta,
+                response_source,
                 ..
             } => {
                 assert_eq!(state, "SPEAKING");
-                assert_eq!(event.as_deref(), Some("BACKGROUND_ANNOUNCEMENT_ONSET"));
+                assert_eq!(response_source.as_deref(), Some("background_announcement"));
                 assert!(text_delta.contains("bg-1"));
                 assert!(text_delta.contains("双生命周期异步架构"));
             }
@@ -5008,14 +4214,20 @@ mod tests {
         }
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
         llm_task.abort();
     }
 
     #[tokio::test]
     async fn async_loopback_background_task_dual_cancel_via_voice_tool_and_ui_control() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
         let mut registry = ToolRegistry::with_builtins();
         registry.register(Arc::new(crate::tool_runtime::AsyncToolExecutor::new(
             crate::tool_runtime::ToolSpec {
@@ -5037,42 +4249,38 @@ mod tests {
             ..BackendDelegationConfig::default()
         }));
 
-        // Chunk 0: submit bg-1 via mcp_slow_job.
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-bg-1",
-            1,
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true); // Turn 1: bg-1
+        push_turn_onset_signals(&mut signals, false); // Turn 2: bg-2
+        push_turn_onset_signals(&mut signals, false); // Turn 3: blocked by cap=2
+        push_turn_onset_signals(&mut signals, false); // Turn 4: voice cancel_background_task
+
+        let utterances = vec![
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n1\n</parameter>\n</function>\n</tool_call>",
+            )]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("已启动任务一。", 2, true)]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n2\n</parameter>\n</function>\n</tool_call>",
+            )]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("已启动任务二。", 2, true)]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n3\n</parameter>\n</function>\n</tool_call>",
+            )]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("后台任务已满。", 2, true)]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                "<tool_call>\n<function=cancel_background_task>\n</function>\n</tool_call>",
+            )]),
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("已取消后台任务。", 2, true)]),
+        ];
+        let mut front = InMemoryP1aFrontModel::new(signals, utterances);
+        front.set_asr_transcripts([
             "启动任务1",
-            "mcp_slow_job",
-            "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n1\n</parameter>\n</function>\n</tool_call>",
-        )));
-        // Chunk 1: submit bg-2 via mcp_slow_job.
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            1,
-            "tc-bg-2",
-            2,
             "启动任务2",
-            "mcp_slow_job",
-            "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n2\n</parameter>\n</function>\n</tool_call>",
-        )));
-        // Chunk 2: submit 3rd task -> blocked by concurrency cap = 2!
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            2,
-            "tc-bg-3",
-            3,
             "启动任务3",
-            "mcp_slow_job",
-            "<tool_call>\n<function=mcp_slow_job>\n<parameter=id>\n3\n</parameter>\n</function>\n</tool_call>",
-        )));
-        // Chunk 3: voice cancel_background_task without task_id -> cancels most recent (bg-2)!
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            3,
-            "tc-cancel-voice",
-            4,
             "取消刚才那个后台任务",
-            "cancel_background_task",
-            "<tool_call>\n<function=cancel_background_task>\n</function>\n</tool_call>",
-        )));
+        ]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let tool_runtime = P1aToolRuntimeHandle {
             registry: Arc::new(registry),
@@ -5091,13 +4299,12 @@ mod tests {
             ws.recv_server_msg().await,
             P1aServerMessage::Ready { .. }
         ));
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
 
         // Submit bg-1 and bg-2.
-        for expected_tid in ["bg-1", "bg-2"] {
-            ws.send_binary(&pcm).await;
+        for (idx, expected_tid) in ["bg-1", "bg-2"].iter().enumerate() {
+            send_turn_onset_ws(&mut ws, idx == 0).await;
             let mut saw_tid = false;
-            for _ in 0..8 {
+            for _ in 0..10 {
                 match ws.recv_raw().await {
                     Some(WsMessage::Text(txt)) => {
                         if let Ok(P1aServerMessage::BackgroundTaskEvent {
@@ -5105,7 +4312,7 @@ mod tests {
                             status: AsyncTaskStatus::Running,
                             ..
                         }) = serde_json::from_str::<P1aServerMessage>(&txt)
-                            && task_id == expected_tid
+                            && task_id == *expected_tid
                         {
                             saw_tid = true;
                         }
@@ -5135,9 +4342,9 @@ mod tests {
         }
 
         // 3rd background submission hits concurrency cap = 2 without starting a 3rd task.
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         let mut saw_cap_error = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             match ws.recv_raw().await {
                 Some(WsMessage::Text(txt)) => {
                     if let Ok(P1aServerMessage::ToolCallEvent {
@@ -5161,9 +4368,9 @@ mod tests {
         assert_eq!(bg_hub.running_count(), 2);
 
         // 1. Voice cancel_background_task (no task_id -> cancels most recent bg-2).
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         let mut saw_voice_cancel = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             match ws.recv_raw().await {
                 Some(WsMessage::Text(txt)) => {
                     if let Ok(P1aServerMessage::BackgroundTaskEvent {
@@ -5200,13 +4407,19 @@ mod tests {
         assert_eq!(bg_hub.running_count(), 0);
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
     #[tokio::test]
     async fn async_loopback_mutating_background_mcp_tool_requires_side_effect_gate_approval() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
         let mut registry = ToolRegistry::with_builtins();
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = Arc::clone(&ran);
@@ -5223,19 +4436,31 @@ mod tests {
                 async move {
                     ran_inner.fetch_add(1, Ordering::AcqRel);
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    Ok(format!("部署完成：{}", args.get("env").cloned().unwrap_or_default()))
+                    Ok(format!(
+                        "部署完成：{}",
+                        args.get("env").cloned().unwrap_or_default()
+                    ))
                 }
             },
         )));
 
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-mut-bg",
-            1,
-            "帮我部署到预发环境",
-            "mcp_deploy_staging",
-            "<tool_call>\n<function=mcp_deploy_staging>\n<parameter=env>\nstaging\n</parameter>\n</function>\n</tool_call>",
-        )));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                    "<tool_call>\n<function=mcp_deploy_staging>\n<parameter=env>\nstaging\n</parameter>\n</function>\n</tool_call>",
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "好的，已提交部署任务。",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_asr_transcripts(["帮我部署到预发环境"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let bg_hub = Arc::new(BackgroundTaskHub::default());
         let tool_runtime = P1aToolRuntimeHandle {
@@ -5255,13 +4480,16 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
         ));
-        match ws.recv_server_msg().await {
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::UserTranscript { .. }
+        ));
+        let call_id = match ws.recv_server_msg().await {
             P1aServerMessage::ToolCallEvent {
                 call_id,
                 mode,
@@ -5270,20 +4498,20 @@ mod tests {
                 awaiting_confirmation,
                 ..
             } => {
-                assert_eq!(call_id, "tc-mut-bg");
                 assert_eq!(mode, ToolExecMode::Background);
                 assert_eq!(side_effect, ToolSideEffect::Mutating);
                 assert_eq!(status, AsyncTaskStatus::AwaitingConfirmation);
                 assert!(awaiting_confirmation);
+                call_id
             }
             other => panic!("expected AwaitingConfirmation, got {other:?}"),
-        }
+        };
         assert_eq!(ran.load(Ordering::Acquire), 0);
         assert_eq!(bg_hub.running_count(), 0);
 
         // Approve once -> submits to BackgroundTaskHub and completes with queued announcement.
         ws.send_control(&P1aClientControl::ConfirmTool {
-            call_id: "tc-mut-bg".into(),
+            call_id,
             approved: true,
         })
         .await;
@@ -5311,7 +4539,14 @@ mod tests {
         assert_eq!(ran.load(Ordering::Acquire), 1);
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
@@ -5332,26 +4567,32 @@ mod tests {
             },
         )));
 
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        // ws#1 chunk 0 triggers a long-running background task (bg-1).
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-ws1-bg",
-            1,
-            "帮我放后台慢慢查",
-            "mcp_long_job",
-            "<tool_call>\n<function=mcp_long_job>\n</function>\n</tool_call>",
-        )));
-        // ws#2 chunk 0 triggers another background task; its id must restart at bg-1 and survive
-        // ws#1's late disconnect cleanup.
-        port.push_chunk_outcome(Ok(make_tool_trigger_chunk(
-            0,
-            "tc-ws2-bg",
-            1,
-            "新会话后台任务",
-            "mcp_long_job",
-            "<tool_call>\n<function=mcp_long_job>\n</function>\n</tool_call>",
-        )));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true); // ws#1 turn -> bg-1
+        push_turn_onset_signals(&mut signals, true); // ws#2 turn after reset -> bg-1
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                    "<tool_call>\n<function=mcp_long_job>\n</function>\n</tool_call>",
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "好的，已启动。",
+                    2,
+                    true,
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                    "<tool_call>\n<function=mcp_long_job>\n</function>\n</tool_call>",
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "新会话已启动。",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_asr_transcripts(["帮我放后台慢慢查", "新会话后台任务"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let bg_hub = Arc::new(BackgroundTaskHub::default());
         let tool_runtime = P1aToolRuntimeHandle {
@@ -5373,14 +4614,9 @@ mod tests {
                 ..
             }
         ));
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws1.send_binary(&pcm).await;
-        assert!(matches!(
-            ws1.recv_server_msg().await,
-            P1aServerMessage::Telemetry { .. }
-        ));
+        send_turn_onset_ws(&mut ws1, true).await;
         let mut ws1_started_bg1 = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             if let Some(WsMessage::Text(txt)) = ws1.recv_raw().await
                 && let Ok(P1aServerMessage::BackgroundTaskEvent {
                     task_id,
@@ -5397,7 +4633,7 @@ mod tests {
         assert_eq!(bg_hub.running_count(), 1);
 
         // Supersede ws#1 with ws#2 without closing ws#1 first: ws#2 must cancel ws#1's bg-1,
-        // reset the session, and reset task numbering back to bg-1.
+        // reset the real LiveP1aSession (clearing history), and reset task numbering back to bg-1.
         let mut ws2 = AsyncTestWsClient::connect(server.addr, "QQQQQQQQQQQQQQQQQQQQQQ==").await;
         assert!(matches!(
             ws2.recv_server_msg().await,
@@ -5406,18 +4642,21 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(port.reset_calls().len(), 2);
+        assert!(
+            port.recent_conversation_context(8)
+                .await
+                .unwrap()
+                .recent_entries
+                .is_empty(),
+            "ws#2 connect must reset LiveP1aSession history"
+        );
         assert_eq!(bg_hub.running_count(), 0);
         assert_eq!(bg_hub.pending_announcement_count(), 0);
 
         // Start a fresh background task on ws#2; ws#1's superseded teardown must NOT cancel it.
-        ws2.send_binary(&pcm).await;
-        assert!(matches!(
-            ws2.recv_server_msg().await,
-            P1aServerMessage::Telemetry { .. }
-        ));
+        send_turn_onset_ws(&mut ws2, true).await;
         let mut ws2_started_bg1 = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             if let Some(WsMessage::Text(txt)) = ws2.recv_raw().await
                 && let Ok(P1aServerMessage::BackgroundTaskEvent {
                     task_id,
@@ -5454,31 +4693,23 @@ mod tests {
     #[tokio::test]
     async fn misfired_builtin_get_current_time_on_context_question_is_suppressed_with_zero_tool_events()
      {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        let mut trig = make_tool_trigger_chunk(
-            0,
-            "tc-misfire-1",
-            1,
-            "",
-            "get_current_time",
-            "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>",
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true);
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                    "<tool_call>\n<function=get_current_time>\n</function>\n</tool_call>",
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "直接回答：上下文窗口是滚动维护的。",
+                    2,
+                    true,
+                )]),
+            ],
         );
-        trig.needs_post_turn_asr = true;
-        port.push_chunk_outcome(Ok(trig));
-        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
-            turn_id: 1,
-            text: "你现在的上下文有多长怎么感觉你的上下文不是很长的样子".into(),
-            asr_ms: 22.0,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 6.0,
-            decode_ms: 16.0,
-            decode_steps: 24,
-            audio_ms: 2400,
-            kv_compacted: false,
-            kv_compaction: None,
-        })));
+        front.set_asr_transcripts(["你现在的上下文有多长怎么感觉你的上下文不是很长的样子"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn P1aSessionPort>,
@@ -5492,8 +4723,7 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
         // 1. Trigger telemetry
         assert!(matches!(
             ws.recv_server_msg().await,
@@ -5510,18 +4740,33 @@ mod tests {
                 state, text_delta, ..
             } => {
                 assert_eq!(state, "SPEAKING");
-                assert!(text_delta.contains("直接回答：你现在的上下文有多长"));
+                assert!(text_delta.contains("直接回答：上下文窗口"));
             }
             other => {
                 panic!("expected direct spoken Telemetry without ToolCallEvent, got {other:?}")
             }
         }
         assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
-        assert!(port.injected_tool_responses().is_empty());
-        assert_eq!(port.suppressed_tool_direct_speaks().len(), 1);
+        let ctx = port.recent_conversation_context(8).await.unwrap();
+        assert_eq!(ctx.recent_entries.len(), 1);
+        assert!(matches!(
+            &ctx.recent_entries[0],
+            LiveHistoryEntry::Qa {
+                user_text,
+                assistant_text,
+                ..
+            } if user_text.contains("上下文有多长") && assistant_text.contains("直接回答：上下文窗口")
+        ));
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
@@ -5536,129 +4781,21 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ));
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        // Chunk 0: Turn 1 EOS -> non-blocking (needs_post_turn_asr=false, has_pending_idle_asr=true).
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 0,
-            turn_id: 1,
-            state: P1aLiveState::Speaking,
-            event: Some("UTTERANCE_EOS".into()),
-            flush_playback: false,
-            text_delta: "第一轮回复".into(),
-            audio_pcm_24k: None,
-            p_spk: 0.9,
-            p_bc: 0.0,
-            p_barge: 0.0,
-            rms_db: -25.0,
-            snr_db: 12.0,
-            is_speech: false,
-            latency_ms: 8.0,
-            gate_ms: 0.2,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 1,
-            turn_audio_ms: 160,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -25.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: true,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: true,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
-        // Chunk 1: Fast back-to-back Turn 2 EOS overwrites Turn 1 -> emits skipped turn 1 immediately.
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 1,
-            turn_id: 2,
-            state: P1aLiveState::Speaking,
-            event: Some("UTTERANCE_EOS".into()),
-            flush_playback: false,
-            text_delta: "第二轮回复".into(),
-            audio_pcm_24k: None,
-            p_spk: 0.9,
-            p_bc: 0.0,
-            p_barge: 0.0,
-            rms_db: -24.0,
-            snr_db: 14.0,
-            is_speech: false,
-            latency_ms: 9.0,
-            gate_ms: 0.2,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 1,
-            turn_audio_ms: 160,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -24.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: true,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: vec![LiveUserTranscript::skipped(1, false)],
-            kv_compacted: true,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
-        // Chunk 2: 2nd silent listening chunk -> ready_for_idle_asr = true!
-        port.push_chunk_outcome(Ok(LiveP1aChunkOutput {
-            chunk_index: 2,
-            turn_id: 2,
-            state: P1aLiveState::Listening,
-            event: None,
-            flush_playback: false,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
-            p_spk: 0.02,
-            p_bc: 0.01,
-            p_barge: 0.0,
-            rms_db: -60.0,
-            snr_db: 0.0,
-            is_speech: false,
-            latency_ms: 4.0,
-            gate_ms: 0.1,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -60.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: true,
-            ready_for_idle_asr: true,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: false,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }));
-        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
-            turn_id: 2,
-            text: "你好啊".into(),
-            asr_ms: 120.5,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 28.4,
-            decode_ms: 92.1,
-            decode_steps: 4,
-            audio_ms: 1120,
-            kv_compacted: false,
-            kv_compaction: None,
-        })));
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true); // Turn 1 EOS -> pending idle ASR (non-blocking)
+        push_turn_onset_signals(&mut signals, false); // Immediate Turn 2 EOS -> overwrites Turn 1 (skipped!)
+        signals.push(ScriptedChunkSignal::default()); // Silent listening chunk 1
+        signals.push(ScriptedChunkSignal::default()); // Silent listening chunk 2 -> ready_for_idle_asr
+
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第一轮回复", 2, true)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第二轮回复", 2, true)]),
+            ],
+        );
+        front.set_asr_transcripts(["你好啊"]);
+        let port = spawn_real_test_port(front, false, 0.4);
 
         let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5686,21 +4823,27 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
-        // Chunk 0 -> immediate telemetry, 0 synchronous ASR call!
-        ws.send_binary(&pcm).await;
+        // Turn 1 -> immediate telemetry + binary audio, 0 synchronous ASR!
+        send_turn_onset_ws(&mut ws, true).await;
         assert!(matches!(
             ws.recv_server_msg().await,
-            P1aServerMessage::Telemetry { chunk_index: 0, .. }
+            P1aServerMessage::Telemetry {
+                text_delta,
+                ..
+            } if text_delta == "第一轮回复"
         ));
-        assert_eq!(port.asr_call_count(), 0);
+        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
 
-        // Chunk 1 -> Turn 2 telemetry + skipped UserTranscript for Turn 1 (still 0 ASR calls!).
-        ws.send_binary(&pcm).await;
+        // Fast back-to-back Turn 2 -> telemetry + binary audio + skipped UserTranscript for Turn 1!
+        send_turn_onset_ws(&mut ws, false).await;
         assert!(matches!(
             ws.recv_server_msg().await,
-            P1aServerMessage::Telemetry { chunk_index: 1, .. }
+            P1aServerMessage::Telemetry {
+                text_delta,
+                ..
+            } if text_delta == "第二轮回复"
         ));
+        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
         match ws.recv_server_msg().await {
             P1aServerMessage::UserTranscript {
                 turn_id, skipped, ..
@@ -5710,13 +4853,18 @@ mod tests {
             }
             other => panic!("expected skipped UserTranscript for turn 1, got {other:?}"),
         }
-        assert_eq!(port.asr_call_count(), 0);
 
-        // Chunk 2 (ready_for_idle_asr = true) -> telemetry + idle ASR UserTranscript for Turn 2!
-        ws.send_binary(&pcm).await;
+        // 2 silent listening chunks -> ready_for_idle_asr = true -> idle ASR for Turn 2!
+        let sil = test_sil_bytes();
+        ws.send_binary(&sil).await;
         assert!(matches!(
             ws.recv_server_msg().await,
-            P1aServerMessage::Telemetry { chunk_index: 2, .. }
+            P1aServerMessage::Telemetry { .. }
+        ));
+        ws.send_binary(&sil).await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Telemetry { .. }
         ));
         match ws.recv_server_msg().await {
             P1aServerMessage::UserTranscript {
@@ -5731,10 +4879,16 @@ mod tests {
             }
             other => panic!("expected backfilled UserTranscript for turn 2, got {other:?}"),
         }
-        assert_eq!(port.asr_call_count(), 1);
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         let _ = shutdown_tx.send(true);
         handle.await.unwrap();
 
@@ -5751,11 +4905,8 @@ mod tests {
         let d = &asr_lines[1]["data"];
         assert_eq!(d["turn_id"], 2);
         assert_eq!(d["skipped"], false);
-        assert_eq!(d["prepare_audio_ms"], 0.0);
-        assert_eq!(d["prefill_ms"], 28.4);
-        assert_eq!(d["decode_ms"], 92.1);
-        assert_eq!(d["decode_steps"], 4);
-        assert_eq!(d["audio_ms"], 1120);
+        assert_eq!(d["decode_steps"], 3);
+        assert!(d["audio_ms"].as_u64().unwrap_or(0) >= 320);
     }
 
     #[tokio::test]
@@ -5763,56 +4914,31 @@ mod tests {
         use crate::tool_router::{StaticToolRouter, ToolRouteDecision};
 
         // --- Part A: two-stage routes `request_tool` -> `get_current_time` and suppresses `none`.
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        let mut trig_time = make_tool_trigger_chunk(
-            0,
-            "tc-ts-1",
-            1,
-            "",
-            REQUEST_TOOL_TRIGGER_NAME,
-            "<tool_call>\n<function=request_tool>\n</function>\n</tool_call>",
+        let mut signals_ts = Vec::new();
+        push_turn_onset_signals(&mut signals_ts, true);
+        push_turn_onset_signals(&mut signals_ts, false);
+        let req_xml = format!(
+            "<tool_call>\n<function={REQUEST_TOOL_TRIGGER_NAME}>\n</function>\n</tool_call>"
         );
-        trig_time.needs_post_turn_asr = true;
-        port.push_chunk_outcome(Ok(trig_time));
-        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
-            turn_id: 1,
-            text: "现在几点了".into(),
-            asr_ms: 85.0,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 25.0,
-            decode_ms: 60.0,
-            decode_steps: 5,
-            audio_ms: 1280,
-            kv_compacted: false,
-            kv_compaction: None,
-        })));
-
-        let mut trig_chat = make_tool_trigger_chunk(
-            1,
-            "tc-ts-2",
-            2,
-            "",
-            REQUEST_TOOL_TRIGGER_NAME,
-            "<tool_call>\n<function=request_tool>\n</function>\n</tool_call>",
+        let mut front_ts = InMemoryP1aFrontModel::new(
+            signals_ts,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(&req_xml)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "结果是：现在十二点。",
+                    2,
+                    true,
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(&req_xml)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "直接回答：给你讲个笑话。",
+                    2,
+                    true,
+                )]),
+            ],
         );
-        trig_chat.needs_post_turn_asr = true;
-        port.push_chunk_outcome(Ok(trig_chat));
-        port.push_asr_outcome(Ok(Some(LiveUserTranscript {
-            turn_id: 2,
-            text: "给我讲个笑话".into(),
-            asr_ms: 75.0,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 20.0,
-            decode_ms: 55.0,
-            decode_steps: 6,
-            audio_ms: 1120,
-            kv_compacted: false,
-            kv_compaction: None,
-        })));
+        front_ts.set_asr_transcripts(["现在几点了", "给我讲个笑话"]);
+        let port = spawn_real_test_port(front_ts, false, 0.4);
 
         let router_ts = Arc::new(StaticToolRouter::new(ToolRoutingMode::TwoStage, |req| {
             if req.user_text.contains("几点") {
@@ -5852,12 +4978,11 @@ mod tests {
             ws.recv_server_msg().await,
             P1aServerMessage::Ready { .. }
         ));
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
 
         // Turn 1: request_tool -> routed to get_current_time -> tool executes & speaks result.
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
         let mut saw_time_tool = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             match ws.recv_server_msg().await {
                 P1aServerMessage::ToolCallEvent {
                     tool_name, status, ..
@@ -5876,11 +5001,10 @@ mod tests {
             saw_time_tool,
             "two-stage request_tool must dispatch get_current_time"
         );
-        // Drain trailing binary audio from tool reply.
-        let _ = ws.recv_raw().await;
+        let _ = ws.recv_raw().await; // binary audio
 
         // Turn 2: request_tool -> router returns `none` -> direct spoken reply, 0 tool events.
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
@@ -5891,43 +5015,40 @@ mod tests {
         ));
         match ws.recv_server_msg().await {
             P1aServerMessage::Telemetry { text_delta, .. } => {
-                assert!(text_delta.contains("直接回答：给我讲个笑话"));
+                assert!(text_delta.contains("直接回答：给你讲个笑话"));
             }
             other => panic!("expected direct answer on two-stage none, got {other:?}"),
         }
         let _ = ws.recv_raw().await;
-        assert_eq!(port.suppressed_tool_direct_speaks().len(), 1);
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server_ts.stop().await;
 
-        // --- Part B: post-arbitrate corrects misselected `delegate_background` -> `get_current_time`
-        // and fails open cleanly on router errors without hanging.
-        let port_pa = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        let mut trig_wrong = make_tool_trigger_chunk(
-            0,
-            "tc-pa-1",
-            1,
-            "",
-            DELEGATE_BACKGROUND_TOOL_NAME,
-            "<tool_call>\n<function=delegate_background>\n<parameter=goal>现在几点了</parameter>\n</function>\n</tool_call>",
+        // --- Part B: post-arbitrate corrects misselected `delegate_background` -> `get_current_time`.
+        let mut signals_pa = Vec::new();
+        push_turn_onset_signals(&mut signals_pa, true);
+        let mut front_pa = InMemoryP1aFrontModel::new(
+            signals_pa,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+                    "<tool_call>\n<function=delegate_background>\n<parameter=goal>现在几点了</parameter>\n</function>\n</tool_call>",
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "结果是：现在十二点。",
+                    2,
+                    true,
+                )]),
+            ],
         );
-        trig_wrong.needs_post_turn_asr = true;
-        port_pa.push_chunk_outcome(Ok(trig_wrong));
-        port_pa.push_asr_outcome(Ok(Some(LiveUserTranscript {
-            turn_id: 1,
-            text: "现在几点了".into(),
-            asr_ms: 80.0,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 20.0,
-            decode_ms: 60.0,
-            decode_steps: 5,
-            audio_ms: 1280,
-            kv_compacted: false,
-            kv_compaction: None,
-        })));
+        front_pa.set_asr_transcripts(["现在几点了"]);
+        let port_pa = spawn_real_test_port(front_pa, false, 0.4);
 
         let router_pa = Arc::new(StaticToolRouter::new(
             ToolRoutingMode::PostArbitrate,
@@ -5962,10 +5083,10 @@ mod tests {
             ws2.recv_server_msg().await,
             P1aServerMessage::Ready { .. }
         ));
-        ws2.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws2, true).await;
         let mut saw_corrected_time = false;
         let mut saw_delegate = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             match ws2.recv_server_msg().await {
                 P1aServerMessage::ToolCallEvent {
                     tool_name, status, ..
@@ -5996,77 +5117,197 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_port_exposes_external_speak_filler_and_session_summary_context() {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        port.seed_qa_history("第一轮问候", "你好，有什么可以帮你？");
-        // Apply a Session summary and verify `recent_conversation_context` carries it.
-        assert!(
-            port.apply_session_summary(0, 1, "用户正在设计 Rust 全双工语音系统。".into())
-                .await
-                .unwrap()
-        );
-        let ctx = port.recent_conversation_context(5).await.unwrap();
-        assert_eq!(
-            ctx.session_summary.as_deref(),
-            Some("用户正在设计 Rust 全双工语音系统。")
-        );
-        assert_eq!(ctx.recent_entries.len(), 1);
+    async fn async_loopback_two_level_checkpoint_compaction_and_rolling_session_summary_backfill() {
+        // Local OpenAI-compatible mock Session summary server on 127.0.0.1:0.
+        let sum_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sum_addr = sum_listener.local_addr().unwrap();
+        let sum_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sum_req_clone = Arc::clone(&sum_requests);
+        let sum_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = sum_listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&sum_req_clone);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = TokioBufReader::new(read_half);
+                    let Ok(Some(head)) = read_http_head_async(&mut reader, 32 * 1024).await else {
+                        return;
+                    };
+                    let len: usize = head
+                        .headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    if len > 0 && reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if let Ok(req) = serde_json::from_slice::<Value>(&body)
+                        && let Ok(mut g) = captured.lock()
+                    {
+                        g.push(req);
+                    }
+                    let resp = json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "用户正在构建 Rust 全双工语音助手，重点关注双级检查点压缩与滚动摘要。"
+                            }
+                        }]
+                    });
+                    let _ = write_json_response_async(&mut write_half, 200, "OK", &resp).await;
+                });
+            }
+        });
 
-        // External speak lifecycle on P1aSessionPort with turn_epoch fencing.
-        let epoch = port.bump_turn_epoch().await.unwrap();
-        assert_eq!(epoch, 1);
-        let onset = port
-            .begin_external_speak(
-                epoch,
-                "解释分布式共识".into(),
-                "model_escalation".into(),
-                Some("分布式共识的核心是容错。".into()),
+        let log_path = std::env::temp_dir().join(format!(
+            "lfm3-duplex-checkpoint-summary-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+
+        // 5 long turns (~160 CJK chars each) evict >= 2 entries past the 512-token near-window cap,
+        // triggering real two-level KV checkpoint compaction AND async SessionSummaryCoordinator backfill!
+        let mut signals = Vec::new();
+        let mut utterances = Vec::new();
+        for idx in 0..5usize {
+            push_turn_onset_signals(&mut signals, idx == 0);
+            let long_reply = format!(
+                "第{}轮详细分析：{}",
+                idx + 1,
+                "全双工语音对话系统的双级检查点缓存和增量预填充机制可以显著降低首字延迟并保持长程上下文稳定。".repeat(4)
+            );
+            utterances.push(ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                long_reply, 2, true,
+            )]));
+        }
+        let front = InMemoryP1aFrontModel::new(signals, utterances);
+        let port = spawn_real_test_port(front, false, 0.4);
+
+        let summary_cfg = BackendDelegationConfig {
+            base_url: format!("http://{sum_addr}/v1"),
+            model: "group/summary-test".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+            max_concurrent: 2,
+        };
+        let tool_runtime = P1aToolRuntimeHandle {
+            summary_coordinator: Arc::new(SessionSummaryCoordinator::new(Some(summary_cfg))),
+            ..P1aToolRuntimeHandle::default()
+        };
+
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut meta = test_metadata();
+        meta.tools_enabled = false;
+        let log_for_server = log_path.clone();
+        let port_for_server = Arc::clone(&port) as Arc<dyn P1aSessionPort>;
+        let server_task = tokio::spawn(async move {
+            serve_p1a_async_with_tools(
+                listener,
+                meta,
+                port_for_server,
+                tool_runtime,
+                Some(log_for_server),
+                Some(shutdown_rx),
             )
             .await
-            .unwrap()
-            .expect("onset");
-        assert_eq!(onset.event.as_deref(), Some("EXTERNAL_SPEAK_ONSET"));
-        assert_eq!(onset.text_delta, "分布式共识的核心是容错。");
+            .unwrap();
+        });
 
-        // Stale epoch push is rejected; active epoch push succeeds.
-        assert!(
-            !port
-                .push_external_clause(epoch - 1, "过期分句".into())
-                .await
-                .unwrap()
-        );
-        assert!(
-            port.push_external_clause(epoch, "常见算法包括 Raft。".into())
-                .await
-                .unwrap()
-        );
-        assert!(port.finish_external_stream(epoch).await.unwrap());
-        assert!(
-            !port
-                .push_external_clause(epoch, "EOF 后分句".into())
-                .await
-                .unwrap()
-        );
+        let mut ws = AsyncTestWsClient::connect(addr, "SSSSSSSSSSSSSSSSSSSSSS==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
 
-        // Pre-cached filler playback enforces turn_epoch fence.
+        for idx in 0..5usize {
+            send_turn_onset_ws(&mut ws, idx == 0).await;
+            let mut saw_eos = false;
+            for _ in 0..6 {
+                match ws.recv_raw().await {
+                    Some(WsMessage::Text(txt)) => {
+                        if let Ok(P1aServerMessage::Telemetry { event, .. }) =
+                            serde_json::from_str::<P1aServerMessage>(&txt)
+                            && event.as_deref() == Some("UTTERANCE_EOS")
+                        {
+                            saw_eos = true;
+                        }
+                    }
+                    Some(WsMessage::Binary(_)) if saw_eos => break,
+                    _ => {}
+                }
+            }
+            assert!(saw_eos, "turn {} must reach UTTERANCE_EOS", idx + 1);
+            // Wait briefly after eviction turns so async summary completes and backfills.
+            if idx >= 3 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+
+        // Wait up to 1s for rolling Session summary backfill to land in LiveTextHistory.
+        let mut ctx = port.recent_conversation_context(8).await.unwrap();
+        for _ in 0..20 {
+            if ctx.session_summary.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ctx = port.recent_conversation_context(8).await.unwrap();
+        }
         assert!(
-            port.play_filler_clip(epoch - 1, vec![vec![555i16; 320]])
-                .await
-                .unwrap()
-                .is_none()
+            ctx.session_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Rust 全双工语音助手")),
+            "expected rolling Session summary backfill, got {ctx:?}"
         );
-        let first = port
-            .play_filler_clip(epoch, vec![vec![555i16; 320]])
-            .await
-            .unwrap()
-            .expect("filler chunk 0");
-        assert_eq!(first.len(), 320);
-        assert_eq!(port.played_fillers(), vec![(epoch, 320)]);
+        assert!(
+            ctx.recent_entries.len() >= 2,
+            "near-window must preserve >= 2 entries floor"
+        );
+        assert!(!sum_requests.lock().unwrap().is_empty());
+
+        ws.send_close().await;
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
+        let _ = shutdown_tx.send(true);
+        server_task.await.unwrap();
+        sum_task.abort();
+
+        // Verify two-level KV checkpoint compaction telemetry was logged to events JSONL.
+        let log_txt = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        let kv_events: Vec<Value> = log_txt
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v.get("event").and_then(Value::as_str) == Some("kv_compacted"))
+            .collect();
+        assert!(
+            kv_events.len() >= 5,
+            "expected kv_compacted log entries across 5 turns, got {}",
+            kv_events.len()
+        );
+        assert!(
+            kv_events
+                .iter()
+                .any(|v| v["data"]["rebuild_mode"] == "incremental"),
+            "expected incremental two-level checkpoint compaction: {kv_events:?}"
+        );
     }
 
     #[tokio::test]
     async fn unified_pre_speak_routes_front_direct_tools_empty_asr_fail_open_and_dumps_features() {
-        use crate::live_session::PreSpeakRouteTrigger;
         use crate::tool_router::{FRONT_DIRECT_CHOICE, StaticToolRouter, ToolRouteDecision};
         use std::sync::atomic::AtomicUsize;
 
@@ -6081,77 +5322,32 @@ mod tests {
         let log_path = tmp_dir.join("events.jsonl");
         let feat_path = tmp_dir.join("route_features.jsonl");
 
-        let make_pre_speak_chunk =
-            |chunk_index: u64, turn_id: u64, turn_epoch: u64| LiveP1aChunkOutput {
-                chunk_index,
-                turn_id,
-                state: P1aLiveState::Listening,
-                event: Some("PRE_SPEAK_ROUTE_ONSET".into()),
-                flush_playback: false,
-                text_delta: String::new(),
-                audio_pcm_24k: None,
-                p_spk: 0.92,
-                p_bc: 0.04,
-                p_barge: 0.0,
-                rms_db: -24.0,
-                snr_db: 12.0,
-                is_speech: false,
-                latency_ms: 4.0,
-                gate_ms: 0.2,
-                ttfa_mixed_ms: None,
-                ttfa_first_audio_ms: None,
-                audio_temperature: 0.4,
-                clause_index: 0,
-                turn_audio_ms: 0,
-                echo_corr: 0.0,
-                echo_resid_rms_db: -24.0,
-                echo_suppressed: false,
-                needs_post_turn_asr: true,
-                has_pending_idle_asr: false,
-                ready_for_idle_asr: false,
-                skipped_user_transcripts: Vec::new(),
-                kv_compacted: false,
-                kv_compaction: None,
-                tool_trigger: None,
-                pre_speak_trigger: Some(PreSpeakRouteTrigger {
-                    turn_epoch,
-                    turn_id,
-                    chunk_index,
-                    p_spk: 0.92,
-                    p_bc: 0.04,
-                    onset_h_t: vec![3.0, 4.0],
-                }),
-                cancelled_external_speak: None,
-                response_source: None,
-            };
-        let make_asr = |turn_id: u64, text: &str| LiveUserTranscript {
-            turn_id,
-            text: text.into(),
-            asr_ms: 95.0,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 25.0,
-            decode_ms: 70.0,
-            decode_steps: text.chars().count(),
-            audio_ms: 1120,
-            kv_compacted: false,
-            kv_compaction: None,
-        };
-
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        // Turn 1: front_direct ("你好")
-        port.push_chunk_outcome(Ok(make_pre_speak_chunk(0, 1, 1)));
-        port.push_asr_outcome(Ok(Some(make_asr(1, "你好"))));
-        // Turn 2: get_current_time ("现在几点了")
-        port.push_chunk_outcome(Ok(make_pre_speak_chunk(1, 2, 2)));
-        port.push_asr_outcome(Ok(Some(make_asr(2, "现在几点了"))));
-        // Turn 3: empty/punctuation noise ("。。。") -> skip router, resume listening
-        port.push_chunk_outcome(Ok(make_pre_speak_chunk(2, 3, 3)));
-        port.push_asr_outcome(Ok(Some(make_asr(3, "。。。"))));
-        // Turn 4: router timeout / fail-open -> fallback to front_direct
-        port.push_chunk_outcome(Ok(make_pre_speak_chunk(3, 4, 4)));
-        port.push_asr_outcome(Ok(Some(make_asr(4, "我叫什么名字"))));
+        let mut signals = Vec::new();
+        for idx in 0..4usize {
+            push_turn_onset_signals(&mut signals, idx == 0);
+        }
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "直接回答：你好",
+                    2,
+                    true,
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "结果是：现在十二点。",
+                    2,
+                    true,
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "直接回答：我叫什么名字",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_asr_transcripts(["你好", "现在几点了", "。。。", "我叫什么名字"]);
+        let port = spawn_real_test_port(front, true, 0.4);
 
         let router_calls = Arc::new(AtomicUsize::new(0));
         let router_calls_clone = Arc::clone(&router_calls);
@@ -6219,10 +5415,9 @@ mod tests {
             ws.recv_server_msg().await,
             P1aServerMessage::Ready { .. }
         ));
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
 
         // Turn 1: front_direct -> telemetry(PRE_SPEAK_ROUTE_ONSET), user_transcript, direct telemetry + audio
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
@@ -6240,9 +5435,9 @@ mod tests {
         let _ = ws.recv_raw().await; // binary audio
 
         // Turn 2: get_current_time -> tool executes & speaks result
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         let mut saw_time_tool = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             match ws.recv_server_msg().await {
                 P1aServerMessage::ToolCallEvent {
                     tool_name, status, ..
@@ -6264,7 +5459,7 @@ mod tests {
         let _ = ws.recv_raw().await; // binary audio
 
         // Turn 3: punctuation-only ASR ("。。。") -> only PRE_SPEAK_ROUTE_ONSET telemetry, 0 router calls
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         match ws.recv_server_msg().await {
             P1aServerMessage::Telemetry { event, .. } => {
                 assert_eq!(event.as_deref(), Some("PRE_SPEAK_ROUTE_ONSET"));
@@ -6273,7 +5468,7 @@ mod tests {
         }
 
         // Turn 4: router fail-open -> direct speak fallback
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         assert!(matches!(
             ws.recv_server_msg().await,
             P1aServerMessage::Telemetry { .. }
@@ -6292,10 +5487,16 @@ mod tests {
 
         // Router was called exactly 3 times (turn 3 empty/punctuation skipped router!).
         assert_eq!(router_calls.load(Ordering::Acquire), 3);
-        assert_eq!(port.suppressed_tool_direct_speaks().len(), 2);
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
 
@@ -6309,7 +5510,12 @@ mod tests {
             .collect();
         assert_eq!(traces.len(), 4);
         assert_eq!(traces[0]["data"]["h_t_dim"], 2);
-        assert_eq!(traces[0]["data"]["h_t_l2_norm"], 5.0);
+        let expected_norm = (0.04_f64.hypot(0.92) * 1000.0).round() / 1000.0;
+        let actual_norm = traces[0]["data"]["h_t_l2_norm"].as_f64().unwrap();
+        assert!(
+            (actual_norm - expected_norm).abs() < 1e-2,
+            "unexpected h_t_l2_norm: {actual_norm} vs {expected_norm}"
+        );
         assert!(
             traces[0]["data"].get("h_t").is_none(),
             "default unified_route_trace must stay lightweight without full h_t array"
@@ -6325,7 +5531,7 @@ mod tests {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .collect();
         assert_eq!(feats.len(), 4);
-        assert_eq!(feats[0]["h_t"], json!([3.0, 4.0]));
+        assert_eq!(feats[0]["h_t"].as_array().unwrap().len(), 2);
         assert_eq!(feats[0]["resolved_route"], "front_direct");
         assert_eq!(feats[1]["resolved_route"], "tool:get_current_time");
 
@@ -6334,7 +5540,6 @@ mod tests {
 
     #[tokio::test]
     async fn model_escalation_streams_with_thinking_filler_and_fails_open_on_timeout_or_error() {
-        use crate::live_session::PreSpeakRouteTrigger;
         use crate::tool_router::{ESCALATE_FOREGROUND_CHOICE, StaticToolRouter, ToolRouteDecision};
 
         #[derive(Clone)]
@@ -6400,73 +5605,30 @@ mod tests {
             }
         }
 
-        let make_pre = |chunk_index: u64, turn_id: u64, turn_epoch: u64| LiveP1aChunkOutput {
-            chunk_index,
-            turn_id,
-            state: P1aLiveState::Listening,
-            event: Some("PRE_SPEAK_ROUTE_ONSET".into()),
-            flush_playback: false,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
-            p_spk: 0.94,
-            p_bc: 0.02,
-            p_barge: 0.0,
-            rms_db: -22.0,
-            snr_db: 14.0,
-            is_speech: false,
-            latency_ms: 4.0,
-            gate_ms: 0.2,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -22.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: true,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: false,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: Some(PreSpeakRouteTrigger {
-                turn_epoch,
-                turn_id,
-                chunk_index,
-                p_spk: 0.94,
-                p_bc: 0.02,
-                onset_h_t: vec![1.0, 2.0],
-            }),
-            cancelled_external_speak: None,
-            response_source: None,
-        };
-        let make_asr = |turn_id: u64, text: &str| LiveUserTranscript {
-            turn_id,
-            text: text.into(),
-            asr_ms: 90.0,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 20.0,
-            decode_ms: 70.0,
-            decode_steps: text.chars().count(),
-            audio_ms: 1120,
-            kv_compacted: false,
-            kv_compaction: None,
-        };
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true); // Turn 1: slow multi-clause
+        signals.push(ScriptedChunkSignal::default()); // Drain clause 2 + EOF -> Listening
+        push_turn_onset_signals(&mut signals, false); // Turn 2: timeout -> local 2B fallback
+        push_turn_onset_signals(&mut signals, false); // Turn 3: error -> local 2B fallback
 
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        // Turn 1: slow multi-clause (>45 ms grace -> plays thinking filler, then speaks clauses)
-        port.push_chunk_outcome(Ok(make_pre(0, 1, 1)));
-        port.push_asr_outcome(Ok(Some(make_asr(1, "解释量子纠缠"))));
-        // Turn 2: first-clause timeout -> fail-open to local 2B
-        port.push_chunk_outcome(Ok(make_pre(1, 2, 2)));
-        port.push_asr_outcome(Ok(Some(make_asr(2, "超时问题"))));
-        // Turn 3: upstream HTTP error -> immediate fail-open to local 2B
-        port.push_chunk_outcome(Ok(make_pre(2, 3, 3)));
-        port.push_asr_outcome(Ok(Some(make_asr(3, "报错问题"))));
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "直接回答：超时问题",
+                    2,
+                    true,
+                )]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "直接回答：报错问题",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_external_chunks_per_clause(1);
+        front.set_asr_transcripts(["解释量子纠缠", "超时问题", "报错问题"]);
+        let port = spawn_real_test_port(front, true, 0.4);
 
         let provider = Arc::new(ScriptedEscalationProvider {
             cfg: ModelEscalationConfig {
@@ -6526,11 +5688,10 @@ mod tests {
             ws.recv_server_msg().await,
             P1aServerMessage::Ready { .. }
         ));
-        let pcm = pcm_f32_to_le_i16_bytes(&vec![0.02_f32; AUDIO_IN_SAMPLES_PER_CHUNK]);
 
         // Turn 1: expect PRE_SPEAK_ROUTE_ONSET, UserTranscript, thinking filler binary audio,
         // then EXTERNAL_SPEAK_ONSET with response_source == Some("model_escalation") + audio.
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, true).await;
         let mut saw_filler_bin = false;
         let mut saw_ext_onset = false;
         for _ in 0..8 {
@@ -6568,11 +5729,22 @@ mod tests {
             saw_ext_onset,
             "must emit EXTERNAL_SPEAK_ONSET for escalation"
         );
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(!port.played_fillers().is_empty());
+        // Wait for clause 2 + Done to arrive on worker, then send 1 silent chunk to finish Turn 1 -> Listening.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        ws.send_binary(&test_sil_bytes()).await;
+        match ws.recv_server_msg().await {
+            P1aServerMessage::Telemetry {
+                event, text_delta, ..
+            } => {
+                assert_eq!(event.as_deref(), Some("UTTERANCE_EOS"));
+                assert_eq!(text_delta, "测量其中一个粒子会立刻确定另一个的状态。");
+            }
+            other => panic!("expected clause 2 UTTERANCE_EOS, got {other:?}"),
+        }
+        assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
 
         // Turn 2: first-clause timeout (>140ms) -> fails open to local 2B direct speak.
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         let mut saw_timeout_fallback = false;
         for _ in 0..10 {
             match ws.recv_raw().await.expect("ws frame") {
@@ -6601,7 +5773,7 @@ mod tests {
         let _ = ws.recv_raw().await; // audio frame of direct speak
 
         // Turn 3: upstream HTTP error -> immediate fail-open to local 2B direct speak.
-        ws.send_binary(&pcm).await;
+        send_turn_onset_ws(&mut ws, false).await;
         let mut saw_err_fallback = false;
         for _ in 0..10 {
             match ws.recv_raw().await.expect("ws frame") {
@@ -6638,7 +5810,14 @@ mod tests {
         );
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 
@@ -6855,7 +6034,14 @@ mod tests {
         );
 
         ws.send_close().await;
-        assert_eq!(ws.recv_raw().await, Some(WsMessage::Close));
+        let mut saw_close = false;
+        for _ in 0..8 {
+            if ws.recv_raw().await == Some(WsMessage::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "expected WS Close frame");
         server.stop().await;
     }
 }

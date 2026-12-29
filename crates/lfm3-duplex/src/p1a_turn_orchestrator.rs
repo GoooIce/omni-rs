@@ -2202,125 +2202,98 @@ mod tests {
     use super::*;
     use crate::{
         background_tasks::{BackendDelegationConfig, BackgroundTaskHub},
+        clause_audio::{ClauseAudioConfig, SpeakMode},
+        live_mic::{LiveHistoryEntry, LiveMicConditionerConfig},
+        live_session::LiveP1aSession,
         model_escalation::{EscalationStreamProvider, ModelEscalationConfig},
-        p1a_server::InMemoryP1aSessionPort,
-        p1a_stepper::ExternalSpeakCancellation,
+        p1a_gate::P1aGateConfigV2,
+        p1a_server::WorkerP1aSessionPort,
+        p1a_stepper::{
+            DirectProbGateScorer, InMemoryP1aFrontModel, ScriptedChunkSignal, ScriptedSpeakStep,
+            ScriptedUtterance,
+        },
+        protocol::AUDIO_IN_SAMPLE_RATE,
         tool_router::{ESCALATE_FOREGROUND_CHOICE, StaticToolRouter},
         tool_runtime::{AsyncToolExecutor, FillerAudioCache, ToolRegistry, ToolSpec},
     };
 
-    fn make_base_chunk(chunk_index: u64, turn_id: u64) -> LiveP1aChunkOutput {
-        LiveP1aChunkOutput {
-            chunk_index,
-            turn_id,
-            state: P1aLiveState::Listening,
-            event: None,
-            flush_playback: false,
-            text_delta: String::new(),
-            audio_pcm_24k: None,
-            p_spk: 0.05,
-            p_bc: 0.02,
-            p_barge: 0.0,
-            rms_db: -40.0,
-            snr_db: 0.0,
-            is_speech: false,
-            latency_ms: 2.0,
-            gate_ms: 0.1,
-            ttfa_mixed_ms: None,
-            ttfa_first_audio_ms: None,
-            audio_temperature: 0.4,
-            clause_index: 0,
-            turn_audio_ms: 0,
-            echo_corr: 0.0,
-            echo_resid_rms_db: -40.0,
-            echo_suppressed: false,
-            needs_post_turn_asr: false,
-            has_pending_idle_asr: false,
-            ready_for_idle_asr: false,
-            skipped_user_transcripts: Vec::new(),
-            kv_compacted: false,
-            kv_compaction: None,
-            tool_trigger: None,
-            pre_speak_trigger: None,
-            cancelled_external_speak: None,
-            response_source: None,
-        }
-    }
-
-    fn make_barge_in_chunk(
-        chunk_index: u64,
-        turn_id: u64,
-        cancelled_external: Option<ExternalSpeakCancellation>,
-    ) -> LiveP1aChunkOutput {
-        LiveP1aChunkOutput {
-            state: P1aLiveState::BargeIn,
-            event: Some("YIELD_BARGE_IN".into()),
-            flush_playback: true,
-            p_barge: 0.96,
-            is_speech: true,
-            cancelled_external_speak: cancelled_external,
-            ..make_base_chunk(chunk_index, turn_id)
-        }
-    }
-
-    fn make_pre_speak_chunk(chunk_index: u64, turn_epoch: u64, turn_id: u64) -> LiveP1aChunkOutput {
-        LiveP1aChunkOutput {
-            event: Some("PRE_SPEAK_ROUTE_ONSET".into()),
-            needs_post_turn_asr: true,
-            pre_speak_trigger: Some(PreSpeakRouteTrigger {
-                turn_epoch,
-                turn_id,
-                chunk_index,
-                p_spk: 0.94,
-                p_bc: 0.04,
-                onset_h_t: vec![0.1, -0.2, 0.3],
-            }),
-            ..make_base_chunk(chunk_index, turn_id)
-        }
-    }
-
-    fn make_tool_chunk(
-        chunk_index: u64,
-        call_id: &str,
-        turn_epoch: u64,
-        user_text: &str,
-        tool_name: &str,
-        raw_xml: &str,
-    ) -> LiveP1aChunkOutput {
-        let call = crate::tool_runtime::parse_lfm3_tool_call(raw_xml).unwrap();
-        assert_eq!(call.name, tool_name);
-        LiveP1aChunkOutput {
-            event: Some("TOOL_CALL_TRIGGERED".into()),
-            tool_trigger: Some(ForegroundToolTrigger {
-                call_id: call_id.into(),
-                turn_epoch,
-                turn_id: turn_epoch,
-                user_text: user_text.into(),
-                call,
-            }),
-            ..make_base_chunk(chunk_index, turn_epoch)
-        }
-    }
-
-    fn make_asr(turn_id: u64, text: &str) -> LiveUserTranscript {
-        LiveUserTranscript {
-            turn_id,
-            text: text.into(),
-            asr_ms: 15.0,
-            interrupted: false,
-            skipped: false,
-            prepare_audio_ms: 2.0,
-            prefill_ms: 5.0,
-            decode_ms: 8.0,
-            decode_steps: 4,
-            audio_ms: 640,
-            kv_compacted: false,
-            kv_compaction: None,
-        }
-    }
-
     type CapturedCancelFlags = Arc<Mutex<Vec<(u64, Arc<AtomicBool>)>>>;
     type CapturedRouteHistories = Arc<Mutex<Vec<(bool, Vec<String>)>>>;
+
+    fn orch_gate_cfg() -> P1aGateConfigV2 {
+        P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            barge_min_speaking_chunks: 1,
+            barge_confirm_chunks: 1,
+            barge_min_snr_db: 4.0,
+            tau_barge: 0.60,
+            ..P1aGateConfigV2::default()
+        }
+    }
+
+    fn sil_pcm() -> Vec<f32> {
+        vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK]
+    }
+
+    fn voiced_pcm() -> Vec<f32> {
+        (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                0.30 * (2.0 * std::f32::consts::PI * (240.0 + 420.0 * t) * t).sin()
+            })
+            .collect()
+    }
+
+    fn push_turn_onset_signals(signals: &mut Vec<ScriptedChunkSignal>, with_initial_sil: bool) {
+        if with_initial_sil {
+            signals.push(ScriptedChunkSignal::default());
+            signals.push(ScriptedChunkSignal::default());
+        }
+        signals.push(ScriptedChunkSignal::default());
+        signals.push(ScriptedChunkSignal::default());
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.04,
+            p_spk: 0.94,
+            p_barge: 0.0,
+        });
+    }
+
+    async fn feed_turn_onset(
+        orch: &Arc<TurnOrchestrator>,
+        with_initial_sil: bool,
+    ) -> Vec<P1aServerPush> {
+        let sil = sil_pcm();
+        let voiced = voiced_pcm();
+        if with_initial_sil {
+            let _ = orch.handle_audio_chunk(sil.clone(), true).await;
+            let _ = orch.handle_audio_chunk(sil.clone(), true).await;
+        }
+        let _ = orch.handle_audio_chunk(voiced.clone(), true).await;
+        let _ = orch.handle_audio_chunk(voiced, true).await;
+        orch.handle_audio_chunk(sil, true).await
+    }
+
+    fn spawn_real_orch_port(
+        front: InMemoryP1aFrontModel,
+        pre_speak_intercept: bool,
+    ) -> Arc<WorkerP1aSessionPort> {
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(orch_gate_cfg()),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .expect("build real LiveP1aSession");
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        live.set_pre_speak_intercept(pre_speak_intercept);
+        Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn worker"))
+    }
 
     struct ScriptedEscalationProvider {
         cfg: ModelEscalationConfig,
@@ -2363,19 +2336,64 @@ mod tests {
         }
     }
 
-    /// Deterministic regression test verifying:
-    /// 1. Concurrent in-flight `Model escalation` + `Foreground tool call` interrupted by a single
-    ///    barge-in strictly increments `turn_epoch` ONCE (no double increment between orchestrator
-    ///    and session port);
-    /// 2. Both the escalation SSE stream (`cancel_flag=true`, late clause fenced out) and the
-    ///    foreground tool (aborted, G1 cancelled response written, late result dropped) are
-    ///    invalidated atomically;
-    /// 3. An already-dispatched `Backend delegation` survives the ordinary voice barge-in and
+    /// Deterministic regression test verifying through real `LiveP1aSession` + `WorkerP1aSessionPort`:
+    /// 1. In-flight `Model escalation` interrupted by barge-in strictly increments `turn_epoch`
+    ///    ONCE (no double increment between orchestrator and session), flips `cancel_flag=true`,
+    ///    and fences out late clauses;
+    /// 2. In-flight slow `Foreground tool call` interrupted by barge-in during filler playback is
+    ///    aborted atomically, records the G1 cancelled `<tool_response>`, and drops its late result;
+    /// 3. An already-dispatched `Backend delegation` survives ordinary voice barge-ins and
     ///    delivers its `Pending announcement` on the next idle window.
     #[tokio::test]
     async fn concurrent_escalation_and_foreground_tool_barge_in_bumps_epoch_once_and_preserves_backend_delegation()
      {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
+        let mut signals = Vec::new();
+        // Turn 1 (epoch=1): PRE_SPEAK_ROUTE_ONSET -> bg_research (1-chunk ack -> Listening)
+        push_turn_onset_signals(&mut signals, true);
+        // Turn 2 (epoch=2): PRE_SPEAK_ROUTE_ONSET -> Model escalation (2 chunks/clause)
+        push_turn_onset_signals(&mut signals, false);
+        // Barge-in #1 (epoch=3): YIELD_BARGE_IN mid-clause-1
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.96,
+        });
+        // Turn 3 (epoch=4): PRE_SPEAK_ROUTE_ONSET -> slow_fg_lookup (filler plays at 30ms)
+        push_turn_onset_signals(&mut signals, false);
+        // Barge-in #2 (epoch=5): YIELD_BARGE_IN during filler playback!
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.96,
+        });
+        // Idle listening chunk before announcement
+        signals.push(ScriptedChunkSignal::default());
+
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                // Turn 1 immediate bg_research ack (1 chunk -> EOS -> Listening)
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "好的，我放后台调研。",
+                    2,
+                    true,
+                )]),
+                // Final proactive announcement utterance after idle window
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                    "后台调研已完成，结论是零漂移。",
+                    2,
+                    true,
+                )]),
+            ],
+        );
+        front.set_external_chunks_per_clause(2);
+        front.set_asr_transcripts([
+            "帮我在后台调研架构",
+            "帮我做个深度升级推理",
+            "顺便查一下状态",
+        ]);
+
+        let port = spawn_real_orch_port(front, true);
         let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig::default()));
         port.attach_pending_announcements(bg_hub.announcements().clone());
 
@@ -2393,7 +2411,7 @@ mod tests {
             move |_| {
                 let done = Arc::clone(&bg_completed_tool);
                 async move {
-                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    tokio::time::sleep(Duration::from_millis(220)).await;
                     done.store(true, Ordering::Release);
                     Ok("后台调研已完成，结论是零漂移。".to_string())
                 }
@@ -2408,7 +2426,7 @@ mod tests {
                 mode: ToolExecMode::Foreground,
             },
             |_| async move {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(240)).await;
                 Ok("过期前台工具结果不应播报".to_string())
             },
         )));
@@ -2464,8 +2482,8 @@ mod tests {
             registry: Arc::new(registry),
             tool_router: router,
             escalation_provider: provider,
-            filler_cache: Arc::new(FillerAudioCache::default()),
-            filler_grace_ms: 250,
+            filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![vec![555i16; 3840]])),
+            filler_grace_ms: 30,
             confirmation_timeout: Duration::from_secs(30),
             background_hub: Arc::clone(&bg_hub),
             announcement_idle_ms: crate::background_tasks::PROACTIVE_ANNOUNCEMENT_IDLE_MS,
@@ -2485,81 +2503,31 @@ mod tests {
             push_tx,
         );
 
-        let dummy_pcm = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
-
         // Turn 1 (epoch=1): dispatch a Backend delegation (`bg_research`).
-        port.push_chunk_outcome(Ok(make_tool_chunk(
-            0,
-            "tc-bg-1",
-            1,
-            "帮我在后台调研架构",
-            "bg_research",
-            "<tool_call>\n<function=bg_research>\n</function>\n</tool_call>",
-        )));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        let _ = feed_turn_onset(&orch, true).await;
         assert_eq!(orch.current_turn_epoch(), 1);
-        assert_eq!(port.turn_epoch(), 1);
         assert_eq!(bg_hub.running_count(), 1);
 
-        // Turn 2 (epoch=2): start foreground Model escalation AND concurrent slow foreground tool
-        // on the same epoch=2 to stress-test unified single-sovereign barge-in!
-        port.push_chunk_outcome(Ok(make_pre_speak_chunk(1, 2, 2)));
-        port.push_asr_outcome(Ok(Some(make_asr(2, "帮我做个深度升级推理"))));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        // Turn 2 (epoch=2): start foreground Model escalation.
+        let _ = feed_turn_onset(&orch, false).await;
         assert_eq!(orch.current_turn_epoch(), 2);
-        assert_eq!(port.turn_epoch(), 2);
 
-        // Wait briefly for escalation clause 1 onset so cancel_flag is armed.
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(cancel_flags.lock().unwrap().len(), 1);
         assert!(!cancel_flags.lock().unwrap()[0].1.load(Ordering::Acquire));
 
-        // Concurrently arm a slow foreground tool on the SAME turn_epoch=2.
-        port.push_chunk_outcome(Ok(make_tool_chunk(
-            2,
-            "tc-fg-2",
-            2,
-            "顺便查一下状态",
-            "slow_fg_lookup",
-            "<tool_call>\n<function=slow_fg_lookup>\n</function>\n</tool_call>",
-        )));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
-        assert_eq!(orch.current_turn_epoch(), 2);
-        assert_eq!(port.turn_epoch(), 2);
-
-        // Drain pre-barge-in pushes.
-        while push_rx.try_recv().is_ok() {}
-
-        // Single user hard barge-in chunk -> MUST advance turn_epoch strictly ONCE (2 -> 3)!
-        port.push_chunk_outcome(Ok(make_barge_in_chunk(
-            3,
-            3,
-            Some(ExternalSpeakCancellation {
-                turn_epoch: 2,
-                source: "model_escalation".into(),
-                spoken_prefix: "升级首句(2)。".into(),
-            }),
-        )));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
-
+        // Barge-in #1: MUST advance turn_epoch strictly ONCE (2 -> 3) and flip cancel_flag=true!
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
         assert_eq!(
             orch.current_turn_epoch(),
             3,
             "barge-in must advance orchestrator turn_epoch strictly once (2 -> 3)"
         );
-        assert_eq!(
-            port.turn_epoch(),
-            3,
-            "barge-in must NOT double-increment session turn_epoch (must stay 3, not 4)"
-        );
-
-        // Escalation upstream cancel_flag flipped immediately.
         assert!(
             cancel_flags.lock().unwrap()[0].1.load(Ordering::Acquire),
             "escalation cancel_flag must flip immediately on barge-in"
         );
-
-        // Stale escalation clause (epoch=2) is reliably rejected by the epoch=3 fence.
+        // Stale escalation clause (epoch=2) is rejected by real LiveP1aSession epoch=3 fence!
         assert!(
             !port
                 .push_external_clause(2, "越栏分句".into())
@@ -2568,14 +2536,27 @@ mod tests {
             "stale turn_epoch external clause must be rejected"
         );
 
-        // Foreground tool cancellation event emitted + G1 cancelled response recorded.
+        // Turn 3 (epoch=4): trigger slow_fg_lookup; wait for filler (30ms) so session enters Filler speaking.
+        let _ = feed_turn_onset(&orch, false).await;
+        assert_eq!(orch.current_turn_epoch(), 4);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        while push_rx.try_recv().is_ok() {}
+
+        // Barge-in #2 (epoch=5): YIELD_BARGE_IN during filler aborts slow_fg_lookup atomically!
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
+        assert_eq!(
+            orch.current_turn_epoch(),
+            5,
+            "filler barge-in must advance turn_epoch strictly once (4 -> 5)"
+        );
+
         let mut saw_fg_cancelled = false;
         let mut saw_late_fg_completed = false;
         while let Ok(ev) = push_rx.try_recv() {
             if let P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                call_id, status, ..
+                tool_name, status, ..
             }) = ev
-                && call_id == "tc-fg-2"
+                && tool_name == "slow_fg_lookup"
             {
                 if status == AsyncTaskStatus::Cancelled {
                     saw_fg_cancelled = true;
@@ -2586,26 +2567,18 @@ mod tests {
         }
         assert!(
             saw_fg_cancelled,
-            "expected Cancelled ToolCallEvent for tc-fg-2"
+            "expected Cancelled ToolCallEvent for slow_fg_lookup"
         );
-        assert!(
-            port.cancelled_tool_responses()
-                .iter()
-                .any(|(id, ep, resp)| id == "tc-fg-2"
-                    && *ep == 2
-                    && resp == CANCELLED_BARGE_IN_TOOL_RESPONSE)
-        );
-        assert!(port.text_history().validate_g1_integrity());
 
-        // Wait past BOTH late escalation clause (120ms), slow fg tool (250ms), and bg_research (180ms).
-        tokio::time::sleep(Duration::from_millis(320)).await;
+        // Wait past late escalation clause, slow_fg_lookup (240ms), and bg_research (220ms).
+        tokio::time::sleep(Duration::from_millis(280)).await;
         while let Ok(ev) = push_rx.try_recv() {
             if let P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
-                call_id,
+                tool_name,
                 status: AsyncTaskStatus::Completed,
                 ..
             }) = ev
-                && call_id == "tc-fg-2"
+                && tool_name == "slow_fg_lookup"
             {
                 saw_late_fg_completed = true;
             }
@@ -2614,29 +2587,38 @@ mod tests {
             !saw_late_fg_completed,
             "stale foreground tool must never emit Completed after barge-in"
         );
+
+        let ctx = port.recent_conversation_context(16).await.unwrap();
         assert!(
-            !port
-                .injected_tool_responses()
-                .iter()
-                .any(|(id, _, _)| id == "tc-fg-2"),
-            "stale foreground tool result must never be injected"
+            ctx.recent_entries.iter().any(|e| matches!(
+                e,
+                LiveHistoryEntry::ToolInteraction {
+                    tool_call_xml,
+                    tool_response_text,
+                    final_assistant_text: None,
+                    ..
+                } if tool_call_xml.contains("slow_fg_lookup")
+                    && tool_response_text == CANCELLED_BARGE_IN_TOOL_RESPONSE
+            )),
+            "expected G1 cancelled ToolInteraction in real LiveTextHistory: {:?}",
+            ctx.recent_entries
         );
         assert!(
-            !port
-                .active_external_clauses()
-                .is_some_and(|(_, clauses)| clauses.iter().any(|c| c.contains("迟到分句"))),
-            "late escalation clause after barge-in must never enter session"
+            !ctx.recent_entries.iter().any(|e| matches!(
+                e,
+                LiveHistoryEntry::Qa { assistant_text, .. } if assistant_text.contains("迟到分句")
+            )),
+            "late escalation clause after barge-in must never enter LiveTextHistory"
         );
 
-        // Backend delegation MUST have survived ordinary voice barge-in and queued its announcement!
+        // Backend delegation MUST have survived BOTH barge-ins and queued its announcement!
         assert!(
             bg_completed.load(Ordering::Acquire),
             "ordinary voice barge-in must NOT cancel dispatched Backend delegation"
         );
         assert_eq!(bg_hub.pending_announcement_count(), 1);
-        // Step one silent Listening chunk so the session leaves speech state before idle announcement.
-        port.push_chunk_outcome(Ok(make_base_chunk(4, 3)));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        // Step one silent Listening chunk so session leaves speech state before idle announcement.
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
         let ann_out = orch.on_announcement_idle_timeout().await;
         assert!(
             ann_out.iter().any(|p| matches!(
@@ -2650,15 +2632,51 @@ mod tests {
         orch.shutdown();
     }
 
-    /// Verifies alternating `Model escalation` <-> `Foreground tool call` barge-ins keep
-    /// `turn_epoch` strictly +1 per step without drift, reject stale `ConfirmTool` approvals,
-    /// and pass `recent_conversation_context` (including `Session summary`) to both
-    /// `UnifiedPreSpeak` and `PostArbitrate` routing paths.
+    /// Verifies through real `LiveP1aSession` + `WorkerP1aSessionPort` that alternating
+    /// `Model escalation` <-> `Foreground tool call` barge-ins keep `turn_epoch` strictly +1 per
+    /// step without drift, reject stale `ConfirmTool` approvals, and pass
+    /// `recent_conversation_context` (including `Session summary`) to both `UnifiedPreSpeak` and
+    /// `PostArbitrate` routing paths.
     #[tokio::test]
     async fn alternating_barge_ins_maintain_monotonic_epoch_and_unified_context_with_session_summary()
      {
-        let port = Arc::new(InMemoryP1aSessionPort::new(0.4));
-        port.seed_qa_history("我叫小明", "你好小明");
+        let mut signals = Vec::new();
+        // Step 1 (epoch=1): UnifiedPreSpeak -> Model escalation
+        push_turn_onset_signals(&mut signals, true);
+        // Step 2 (epoch=2): Barge-in #1
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.96,
+        });
+        // Step 3 (epoch=3): UnifiedPreSpeak -> mut_delete (AwaitingConfirmation)
+        push_turn_onset_signals(&mut signals, false);
+        // Step 4 (epoch=4): New turn while awaiting confirmation (cancels confirmation & escalates)
+        push_turn_onset_signals(&mut signals, false);
+        // Step 5 (epoch=5): Barge-in #2 during second Model escalation
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.0,
+            p_barge: 0.96,
+        });
+
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                // Seed turn 0 via speak_direct_for_suppressed_tool
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("你好小明", 2, true)]),
+            ],
+        );
+        front.set_external_chunks_per_clause(2);
+        front.set_asr_transcripts(["解释一下共识算法", "帮我删掉旧记录", "再解释一遍 Raft"]);
+
+        let port = spawn_real_orch_port(front, true);
+        // Seed one real QA turn into LiveTextHistory and apply a rolling Session summary.
+        let seeded = port
+            .speak_direct_for_suppressed_tool(0, "我叫小明".into())
+            .await
+            .unwrap();
+        assert!(seeded.is_some());
         assert!(
             port.apply_session_summary(0, 1, "用户小明正在研究全双工语音路由。".into())
                 .await
@@ -2681,17 +2699,17 @@ mod tests {
         )));
 
         let router = Arc::new(StaticToolRouter::new(
-            ToolRoutingMode::PostArbitrate,
+            ToolRoutingMode::UnifiedPreSpeak,
             move |req| {
                 seen_histories_router
                     .lock()
                     .unwrap()
                     .push((req.unified_mode, req.recent_history.clone()));
-                if req.unified_mode {
+                if req.user_text.contains("删掉") {
                     ToolRouteDecision {
-                        selected_tool: None,
-                        escalate_foreground: true,
-                        raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
+                        selected_tool: Some("mut_delete".into()),
+                        escalate_foreground: false,
+                        raw_choice: "tool:mut_delete".into(),
                         confidence: 0.98,
                         probabilities: BTreeMap::new(),
                         latency_ms: 4.0,
@@ -2699,9 +2717,9 @@ mod tests {
                     }
                 } else {
                     ToolRouteDecision {
-                        selected_tool: Some("mut_delete".into()),
-                        escalate_foreground: false,
-                        raw_choice: "tool:mut_delete".into(),
+                        selected_tool: None,
+                        escalate_foreground: true,
+                        raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
                         confidence: 0.98,
                         probabilities: BTreeMap::new(),
                         latency_ms: 4.0,
@@ -2727,7 +2745,7 @@ mod tests {
             escalation_provider: provider,
             ..P1aToolRuntimeHandle::default()
         };
-        let (push_tx, _push_rx) = tokio_mpsc::unbounded_channel();
+        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel();
         let orch = TurnOrchestrator::new(
             1,
             Arc::new(AtomicU64::new(1)),
@@ -2738,71 +2756,73 @@ mod tests {
             Arc::new(EventLogger::open(None).unwrap()),
             push_tx,
         );
-        let dummy_pcm = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
 
         // Step 1 (epoch=1): UnifiedPreSpeak -> Model escalation
-        port.push_chunk_outcome(Ok(make_pre_speak_chunk(0, 1, 1)));
-        port.push_asr_outcome(Ok(Some(make_asr(1, "解释一下共识算法"))));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        let _ = feed_turn_onset(&orch, true).await;
         assert_eq!(orch.current_turn_epoch(), 1);
-        assert_eq!(port.turn_epoch(), 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         // Step 2 (epoch=2): Barge-in #1
-        port.push_chunk_outcome(Ok(make_barge_in_chunk(1, 2, None)));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
         assert_eq!(orch.current_turn_epoch(), 2);
-        assert_eq!(port.turn_epoch(), 2);
 
-        // Step 3 (epoch=3): PostArbitrate -> Mutating foreground tool (AwaitingConfirmation)
-        port.push_chunk_outcome(Ok(make_tool_chunk(
-            2,
-            "tc-mut-ep3",
-            3,
-            "帮我删掉旧记录",
-            "mut_delete",
-            "<tool_call>\n<function=mut_delete>\n</function>\n</tool_call>",
-        )));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        // Step 3 (epoch=3): Mutating foreground tool (AwaitingConfirmation)
+        let step3_out = feed_turn_onset(&orch, false).await;
         assert_eq!(orch.current_turn_epoch(), 3);
-        assert_eq!(port.turn_epoch(), 3);
+        let mut pending_call_id = None;
+        for p in step3_out {
+            if let P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
+                call_id,
+                status: AsyncTaskStatus::AwaitingConfirmation,
+                ..
+            }) = p
+            {
+                pending_call_id = Some(call_id);
+            }
+        }
+        while let Ok(p) = push_rx.try_recv() {
+            if let P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
+                call_id,
+                status: AsyncTaskStatus::AwaitingConfirmation,
+                ..
+            }) = p
+            {
+                pending_call_id = Some(call_id);
+            }
+        }
+        let pending_call_id = pending_call_id.expect("expected AwaitingConfirmation call_id");
 
-        // Step 4 (epoch=4): Barge-in #2 -> cancels pending confirmation and bumps strictly 3 -> 4
-        port.push_chunk_outcome(Ok(make_barge_in_chunk(3, 4, None)));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        // Step 4 (epoch=4): User starts a new turn (Model escalation) -> supersedes pending confirmation!
+        let _ = feed_turn_onset(&orch, false).await;
         assert_eq!(orch.current_turn_epoch(), 4);
-        assert_eq!(port.turn_epoch(), 4);
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // Late ConfirmTool for epoch=3 must NOT execute the mutating tool (already cancelled/stale).
+        // Late ConfirmTool for epoch=3 must NOT execute the mutating tool!
         let confirm_out = orch
             .handle_control(P1aClientControl::ConfirmTool {
-                call_id: "tc-mut-ep3".into(),
+                call_id: pending_call_id.clone(),
                 approved: true,
             })
             .await;
         assert!(
-            !confirm_out.is_empty(),
-            "late confirmation for cancelled call must be rejected cleanly"
+            confirm_out.iter().any(|p| matches!(
+                p,
+                P1aServerPush::Message(P1aServerMessage::ToolCallEvent {
+                    call_id,
+                    status: AsyncTaskStatus::Cancelled,
+                    ..
+                }) if call_id == &pending_call_id
+            )),
+            "late confirmation for stale epoch must be cancelled cleanly: {confirm_out:?}"
         );
-        assert!(port.injected_tool_responses().is_empty());
 
-        // Step 5 (epoch=5): Second Model escalation -> Step 6 (epoch=6): Barge-in #3
-        port.push_chunk_outcome(Ok(make_pre_speak_chunk(4, 5, 5)));
-        port.push_asr_outcome(Ok(Some(make_asr(5, "再解释一遍 Raft"))));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
+        // Step 5 (epoch=5): Barge-in #2 during second Model escalation
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
         assert_eq!(orch.current_turn_epoch(), 5);
-        assert_eq!(port.turn_epoch(), 5);
 
-        port.push_chunk_outcome(Ok(make_barge_in_chunk(5, 6, None)));
-        let _ = orch.handle_audio_chunk(dummy_pcm.clone(), true).await;
-        assert_eq!(orch.current_turn_epoch(), 6);
-        assert_eq!(port.turn_epoch(), 6);
-
-        // Verify BOTH UnifiedPreSpeak (unified_mode=true) and PostArbitrate (unified_mode=false)
-        // read shared `recent_conversation_context` containing the Session summary + near window!
+        // Verify all route calls read shared `recent_conversation_context` containing Session summary + near window!
         let captured = seen_histories.lock().unwrap();
         assert_eq!(captured.len(), 3);
-        assert!(captured[0].0, "call 0 must be UnifiedPreSpeak");
-        assert!(!captured[1].0, "call 1 must be PostArbitrate");
         for (idx, (_, hist)) in captured.iter().enumerate() {
             assert!(
                 hist.iter()

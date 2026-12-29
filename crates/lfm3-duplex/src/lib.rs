@@ -83,8 +83,8 @@ pub use p1a_protocol::{
 };
 pub use p1a_run_spec::{P1aBackend, P1aPrecision, P1aRunSpec};
 pub use p1a_server::{
-    InMemoryP1aSessionPort, P1aServerConfig, P1aServerMetadata, P1aServerPush, P1aSessionFuture,
-    P1aSessionPort, P1aToolRuntimeHandle, WorkerP1aSessionPort, serve_p1a, serve_p1a_async,
+    P1aServerConfig, P1aServerMetadata, P1aServerPush, P1aSessionFuture, P1aSessionPort,
+    P1aToolRuntimeHandle, WorkerP1aSessionPort, serve_p1a, serve_p1a_async,
     serve_p1a_async_with_tools, serve_p1a_listener,
 };
 pub use p1a_stepper::{
