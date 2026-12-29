@@ -38,9 +38,10 @@ use serde_json::{Value, json};
 
 use crate::{
     clause_audio::{
-        ClauseAudioConfig, ClausePlaybackQueue, P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode,
-        apply_cosine_fade_in, apply_cosine_fade_out, count_visible_chars,
-        inter_clause_pause_samples, should_cut_clause, trim_leading_silence, trim_trailing_silence,
+        ClauseAudioConfig, ClausePlaybackQueue, ClauseRmsSmoother,
+        P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT, SpeakMode, apply_cosine_fade_in,
+        apply_cosine_fade_out, count_visible_chars, inter_clause_pause_samples, should_cut_clause,
+        trim_leading_silence, trim_trailing_silence,
     },
     error::{DuplexError, Result},
     eval_io::{
@@ -411,6 +412,7 @@ pub struct P1aTemplateIds {
     pub asr_suppress_ids: HashSet<u32>,
     pub asr_prefix_ids: Vec<u32>,
     pub asr_suffix_ids: Vec<u32>,
+    pub audio_tts_system_prefix_ids: Vec<u32>,
     pub tool_call_start_id: u32,
     pub tool_call_end_id: u32,
     pub audio_eos_code: u32,
@@ -606,6 +608,12 @@ impl P1aTemplateIds {
 
         let asr_suffix_ids = speak_open_ids.clone();
 
+        let mut audio_tts_system_prefix_ids = vec![bos_id, im_start_id];
+        audio_tts_system_prefix_ids
+            .extend(tokenizer.encode(&format!("system\n{P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT}"))?);
+        audio_tts_system_prefix_ids.push(im_end_id);
+        audio_tts_system_prefix_ids.extend(&nl_ids);
+
         Ok(Self {
             prefill_ids,
             speak_open_ids,
@@ -624,6 +632,7 @@ impl P1aTemplateIds {
             asr_suppress_ids,
             asr_prefix_ids,
             asr_suffix_ids,
+            audio_tts_system_prefix_ids,
             tool_call_start_id,
             tool_call_end_id,
             audio_eos_code,
@@ -632,6 +641,33 @@ impl P1aTemplateIds {
             interleaved_n_text,
             interleaved_n_audio,
         })
+    }
+
+    /// Builds ONLY the per-clause suffix (`<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think></think><|audio_start|>`)
+    /// appended after restoring the read-only `tts_system_snapshot` (`audio_tts_system_prefix_ids`).
+    /// Concatenating `audio_tts_system_prefix_ids + build_audio_tts_clause_suffix_ids` is bit-identical
+    /// to [`Self::build_audio_tts_prompt_ids`].
+    pub fn build_audio_tts_clause_suffix_ids(
+        tokenizer: &Tokenizer,
+        audio_start_id: u32,
+        text: &str,
+    ) -> Result<Vec<u32>> {
+        let im_start_id = single_tok(tokenizer, "<|im_start|>")?;
+        let im_end_id = single_tok(tokenizer, "<|im_end|>")?;
+        let think_start_id = single_tok(tokenizer, "<think>")?;
+        let think_end_id = single_tok(tokenizer, "</think>")?;
+        let nl_ids = tokenizer.encode("\n")?;
+
+        let mut ids = vec![im_start_id];
+        ids.extend(tokenizer.encode(&format!("user\n{text}"))?);
+        ids.push(im_end_id);
+        ids.extend(&nl_ids);
+        ids.push(im_start_id);
+        ids.extend(tokenizer.encode("assistant\n")?);
+        ids.push(think_start_id);
+        ids.push(think_end_id);
+        ids.push(audio_start_id);
+        Ok(ids)
     }
 
     /// Builds exact official `audio` mode TTS prompt ending with `<|audio_start|>` for side-chain `M3` clause synthesis.
@@ -726,6 +762,7 @@ pub(crate) struct ActiveClauseTts {
 pub(crate) struct ClauseSpeakState {
     pub(crate) queue: ClausePlaybackQueue,
     pub(crate) active_tts: Option<ActiveClauseTts>,
+    pub(crate) rms_smoother: ClauseRmsSmoother,
     pub(crate) text_history: VecDeque<u32>,
     pub(crate) turn_text_tokens: usize,
     pub(crate) turn_audio_frames: usize,
@@ -1093,6 +1130,7 @@ impl ClauseSpeakState {
     pub(crate) fn reset(&mut self) {
         self.queue = ClausePlaybackQueue::new();
         self.active_tts = None;
+        self.rms_smoother.reset();
         self.text_history.clear();
         self.turn_text_tokens = 0;
         self.turn_audio_frames = 0;
@@ -1128,6 +1166,7 @@ pub struct P1aDuplexEngine {
     trailing_tools_reopen_emb: Option<Tensor<3>>,
     trailing_tools_reopen_len: usize,
     asr_prefix_checkpoint: Option<PrefixCheckpoint>,
+    tts_system_snapshot: Option<PrefixCheckpoint>,
     asr_prefix_emb: Tensor<3>,
     asr_suffix_emb: Tensor<3>,
     base_prefill_emb: Tensor<3>,
@@ -1203,6 +1242,7 @@ impl P1aDuplexEngine {
             trailing_tools_reopen_emb: None,
             trailing_tools_reopen_len: 0,
             asr_prefix_checkpoint: None,
+            tts_system_snapshot: None,
             asr_prefix_emb,
             asr_suffix_emb,
             base_prefill_emb,
@@ -1227,6 +1267,8 @@ impl P1aDuplexEngine {
             engine.build_prefix_checkpoint(&no_tools_prefix_ids, engine.prefix_revision)?;
         engine.asr_prefix_checkpoint =
             engine.build_prefix_checkpoint(&engine.tids.asr_prefix_ids, 1)?;
+        engine.tts_system_snapshot =
+            engine.build_prefix_checkpoint(&engine.tids.audio_tts_system_prefix_ids, 1)?;
         let (bc_clips, bc_clips_pcm) = engine.prepare_sidechain_backchannels()?;
         engine.bc_clips = bc_clips;
         engine.bc_clips_pcm = bc_clips_pcm;
@@ -2361,18 +2403,34 @@ impl P1aDuplexEngine {
     }
 
     /// Opens an isolated side-chain `audio` mode synthesis stream for one short clause
-    /// using the SAME loaded `OmniModel` weights on a temporary `TextCache` (zero main KV pollution).
-    /// Prefills in bounded `<= METAL_MAX_PREFILL_TOKENS`-token slices to stay strictly below Apple
-    /// Metal's 32 KiB threadgroup shared-memory limit even on long unpunctuated or formatted clauses.
+    /// using the SAME loaded `OmniModel` weights on a fresh `TextCache` (zero main KV pollution,
+    /// zero cross-clause audio frames — exact `Cold_M3` distribution).
+    ///
+    /// Restores the immutable pre-computed `tts_system_snapshot` (`P1A_OFFICIAL_AUDIO_TTS_SYSTEM_PROMPT`)
+    /// so only the clause suffix (`user\n{clause}` + `assistant\n<think></think><|audio_start|>`) is
+    /// prefilled, safely falling back to a full cold prefill if the snapshot cannot be restored.
     fn open_clause_tts(&self, clause_text: &str) -> Result<ActiveClauseTts> {
-        let prompt_ids = P1aTemplateIds::build_audio_tts_prompt_ids(
-            &self.model.tokenizer,
-            self.tids.audio_start_id,
-            clause_text,
-        )?;
         let mut tts_cache = self.model.new_text_cache();
+        let restored = self
+            .tts_system_snapshot
+            .as_ref()
+            .is_some_and(|ckpt| tts_cache.restore_from(&ckpt.snapshot).is_ok());
+        let prefill_ids = if restored {
+            P1aTemplateIds::build_audio_tts_clause_suffix_ids(
+                &self.model.tokenizer,
+                self.tids.audio_start_id,
+                clause_text,
+            )?
+        } else {
+            tts_cache = self.model.new_text_cache();
+            P1aTemplateIds::build_audio_tts_prompt_ids(
+                &self.model.tokenizer,
+                self.tids.audio_start_id,
+                clause_text,
+            )?
+        };
         let h_last = self
-            .prefill_token_ids_chunked(&prompt_ids, &mut tts_cache)?
+            .prefill_token_ids_chunked(&prefill_ids, &mut tts_cache)?
             .ok_or_else(|| DuplexError::Protocol("empty audio TTS prompt ids".into()))?;
         Ok(ActiveClauseTts {
             cache: tts_cache,
@@ -2537,12 +2595,18 @@ impl P1aDuplexEngine {
                                 self.clause_audio_cfg.silence_thresh_db,
                                 self.clause_audio_cfg.edge_pad_ms,
                             );
+                            let _ = cst
+                                .rms_smoother
+                                .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                             apply_cosine_fade_in(
                                 &mut pcm_piece,
                                 AUDIO_OUT_SAMPLE_RATE,
                                 self.clause_audio_cfg.fade_ms,
                             );
                             tts.started_pcm = true;
+                        } else {
+                            cst.rms_smoother
+                                .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         }
                         pcm_piece = trim_trailing_silence(
                             &pcm_piece,
@@ -2557,6 +2621,7 @@ impl P1aDuplexEngine {
                         );
                         cst.queue.push_pcm(&pcm_piece);
                     }
+                    cst.rms_smoother.finish_clause();
                     let finished_text = tts.clause_text.clone();
                     cst.active_tts = None;
                     cst.queue.active_clause_open = false;
@@ -2568,7 +2633,7 @@ impl P1aDuplexEngine {
                             AUDIO_OUT_SAMPLE_RATE,
                             self.clause_audio_cfg,
                         );
-                        cst.queue.push_silence(pause);
+                        cst.queue.push_comfort_pause(pause, AUDIO_OUT_SAMPLE_RATE);
                     }
                 } else if !pcm_piece.is_empty() {
                     if !tts.started_pcm {
@@ -2578,12 +2643,18 @@ impl P1aDuplexEngine {
                             self.clause_audio_cfg.silence_thresh_db,
                             self.clause_audio_cfg.edge_pad_ms,
                         );
+                        let _ = cst
+                            .rms_smoother
+                            .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         apply_cosine_fade_in(
                             &mut pcm_piece,
                             AUDIO_OUT_SAMPLE_RATE,
                             self.clause_audio_cfg.fade_ms,
                         );
                         tts.started_pcm = true;
+                    } else {
+                        cst.rms_smoother
+                            .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                     }
                     cst.queue.push_pcm(&pcm_piece);
                 }
@@ -2741,12 +2812,18 @@ impl P1aDuplexEngine {
                                 clause_cfg.silence_thresh_db,
                                 clause_cfg.edge_pad_ms,
                             );
+                            let _ = cst
+                                .rms_smoother
+                                .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                             apply_cosine_fade_in(
                                 &mut pcm_piece,
                                 AUDIO_OUT_SAMPLE_RATE,
                                 clause_cfg.fade_ms,
                             );
                             tts.started_pcm = true;
+                        } else {
+                            cst.rms_smoother
+                                .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         }
                         pcm_piece = trim_trailing_silence(
                             &pcm_piece,
@@ -2761,6 +2838,7 @@ impl P1aDuplexEngine {
                         );
                         cst.queue.push_pcm(&pcm_piece);
                     }
+                    cst.rms_smoother.finish_clause();
                     let finished_text = tts.clause_text.clone();
                     cst.active_tts = None;
                     cst.queue.active_clause_open = false;
@@ -2770,7 +2848,7 @@ impl P1aDuplexEngine {
                             AUDIO_OUT_SAMPLE_RATE,
                             clause_cfg,
                         );
-                        cst.queue.push_silence(pause);
+                        cst.queue.push_comfort_pause(pause, AUDIO_OUT_SAMPLE_RATE);
                     }
                 } else if !pcm_piece.is_empty() {
                     if !tts.started_pcm {
@@ -2780,12 +2858,18 @@ impl P1aDuplexEngine {
                             clause_cfg.silence_thresh_db,
                             clause_cfg.edge_pad_ms,
                         );
+                        let _ = cst
+                            .rms_smoother
+                            .begin_clause_and_smooth(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                         apply_cosine_fade_in(
                             &mut pcm_piece,
                             AUDIO_OUT_SAMPLE_RATE,
                             clause_cfg.fade_ms,
                         );
                         tts.started_pcm = true;
+                    } else {
+                        cst.rms_smoother
+                            .continue_clause_piece(&mut pcm_piece, AUDIO_OUT_SAMPLE_RATE);
                     }
                     cst.queue.push_pcm(&pcm_piece);
                 }
@@ -4844,5 +4928,72 @@ mod tests {
         // Cosine fades eliminate edge clicks.
         assert!(flat[0].abs() < 1e-4);
         assert!(flat[flat.len() - 1].abs() < 1e-4);
+    }
+
+    #[test]
+    fn tts_system_snapshot_reuse_matches_cold_full_prefill_across_clauses() {
+        let fixture_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../lfm3-omni/tests/fixtures/text");
+        let cfg = omni_lfm3::config::Config::load(&fixture_dir).expect("load synthetic config");
+        let weights = omni_r2t2::weights::Weights::open_file(&fixture_dir.join("synthetic.bin"))
+            .expect("open synthetic.bin");
+        let device = Device::flex();
+        let model =
+            omni_lfm3::TextModel::from_weights(&weights, cfg.text_config, Precision::F32, &device)
+                .expect("load synthetic TextModel");
+        let vocab = model.vocab_size() as u32;
+        let mk = |vals: &[u32]| -> Vec<u32> { vals.iter().map(|&v| v % vocab).collect() };
+
+        let system_prefix_ids = mk(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let clauses = [
+            mk(&[11, 12, 13, 14, 15, 16]),
+            mk(&[21, 22, 23, 24, 25, 26, 27]),
+            mk(&[31, 32, 33, 34, 35]),
+        ];
+
+        // Build immutable read-only `tts_system_snapshot` ONCE (no clause audio frames ever stored).
+        let mut sys_cache = model.new_cache();
+        let _ = model.forward(&system_prefix_ids, &mut sys_cache).unwrap();
+        let sys_snap = sys_cache.snapshot().unwrap();
+
+        for (idx, suffix) in clauses.iter().enumerate() {
+            // Fast path: fresh cache restored from immutable `system_snapshot` + clause suffix only.
+            let mut snap_cache = model.new_cache();
+            snap_cache.restore_from(&sys_snap).unwrap();
+            let snap_hidden = model.forward(suffix, &mut snap_cache).unwrap();
+            let [_, s_len, h_dim] = snap_hidden.dims();
+            let snap_last = snap_hidden.slice([0..1, s_len - 1..s_len, 0..h_dim]);
+            let snap_logits: Vec<f32> = model
+                .logits(snap_last)
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec()
+                .unwrap();
+
+            // Reference path: full cold-start prefill from scratch (`system_prefix + clause_suffix`).
+            let mut cold_cache = model.new_cache();
+            let mut full_ids = system_prefix_ids.clone();
+            full_ids.extend_from_slice(suffix);
+            let cold_hidden = model.forward(&full_ids, &mut cold_cache).unwrap();
+            let [_, c_len, _] = cold_hidden.dims();
+            let cold_last = cold_hidden.slice([0..1, c_len - 1..c_len, 0..h_dim]);
+            let cold_logits: Vec<f32> = model
+                .logits(cold_last)
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec()
+                .unwrap();
+
+            assert_eq!(snap_logits.len(), cold_logits.len());
+            let max_err = snap_logits
+                .iter()
+                .zip(&cold_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err <= 1e-4,
+                "clause {idx} system_snapshot logits diverged from cold prefill: max_err={max_err}"
+            );
+        }
     }
 }

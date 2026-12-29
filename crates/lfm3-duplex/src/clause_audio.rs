@@ -36,6 +36,14 @@ pub const DEFAULT_SENTENCE_PAUSE_MS: usize = 260;
 pub const MAX_INTER_CLAUSE_PAUSE_MS: usize = 600;
 /// Default raised-cosine crossfade duration (`ms`) when handing off filler audio into first reply clause.
 pub const DEFAULT_FILLER_CROSSFADE_MS: f32 = 40.0;
+/// Target RMS level (`dBFS`) for low-level comfort noise replacing digital-zero inter-clause gaps.
+pub(crate) const COMFORT_NOISE_TARGET_DBFS: f32 = -60.0;
+/// Raised-cosine edge fade duration (`ms`) on each comfort-noise pause boundary.
+pub(crate) const COMFORT_NOISE_EDGE_FADE_MS: f32 = 10.0;
+/// Maximum per-clause RMS alignment gain magnitude (`±3.0 dB`) to preserve natural prosody.
+pub(crate) const MAX_CLAUSE_RMS_GAIN_DB: f32 = 3.0;
+/// Safe peak amplitude ceiling after per-clause RMS smoothing to prevent clipping.
+pub(crate) const CLAUSE_RMS_PEAK_CEILING: f32 = 0.96;
 
 /// Speaking generation strategy used by `P1aDuplexEngine` and `LiveP1aSession`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -763,8 +771,222 @@ pub fn crossfade_pcm_transition(
     n
 }
 
-/// Applies complete clause post-processing (leading+trailing silence trim + cosine fades)
-/// and stitches multiple clause PCM clips with natural punctuation pauses.
+/// Deterministic SplitMix64 PRNG for zero-dependency comfort-noise generation.
+#[inline]
+fn next_splitmix64_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Map upper 24 bits into [-1.0, 1.0].
+    let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+    u * 2.0 - 1.0
+}
+
+/// Generates a deterministic low-level comfort-noise pause (`~-60 dBFS`, gentle 1st-order low-pass
+/// smoothing, `10 ms` cosine edge fades) to replace digital-zero inter-clause silence gaps.
+///
+/// Guarantees:
+/// - No interior `>= 30 ms` run of exact `0.0_f32` samples (`zero_gap_count -> 0`);
+/// - Overall RMS `~ -60 dBFS` (strictly well below the `-42 dBFS` silence threshold so it never
+///   triggers VAD, barge-in, or `LiveEchoGuard` artifacts);
+/// - Smooth zero-crossing endpoints with zero clicks or clipping.
+pub(crate) fn generate_comfort_noise_pause(
+    n_samples: usize,
+    sample_rate: u32,
+    seed: u64,
+) -> Vec<f32> {
+    if n_samples == 0 {
+        return Vec::new();
+    }
+    let mut rng_state = seed ^ 0xA076_1D64_78BD_642F;
+    let mut buf = Vec::with_capacity(n_samples);
+    let alpha = 0.28_f32;
+    let mut lp = 0.0_f32;
+    let mut mean = 0.0_f64;
+    for _ in 0..n_samples {
+        let white = next_splitmix64_f32(&mut rng_state);
+        lp = alpha * white + (1.0 - alpha) * lp;
+        buf.push(lp);
+        mean += f64::from(lp);
+    }
+    let dc = (mean / (n_samples as f64)) as f32;
+    let mut energy = 0.0_f64;
+    for s in &mut buf {
+        *s -= dc;
+        energy += f64::from(*s) * f64::from(*s);
+    }
+    let rms = ((energy / (n_samples as f64)).sqrt() as f32).max(1e-9);
+    let target_rms = 10.0_f32.powf(COMFORT_NOISE_TARGET_DBFS / 20.0); // ~0.001 (-60 dBFS)
+    let scale = target_rms / rms;
+    let peak_cap = target_rms * 3.5; // ~-49 dBFS ceiling, strictly below -42 dBFS
+    for s in &mut buf {
+        *s = (*s * scale).clamp(-peak_cap, peak_cap);
+    }
+    apply_cosine_fade_in(&mut buf, sample_rate, COMFORT_NOISE_EDGE_FADE_MS);
+    apply_cosine_fade_out(&mut buf, sample_rate, COMFORT_NOISE_EDGE_FADE_MS);
+    buf
+}
+
+/// Computes active speech RMS over 10 ms windows above `thresh_db`, falling back to overall RMS
+/// if speech energy is faint but non-silent (`> -50 dBFS`).
+pub(crate) fn active_speech_rms(pcm: &[f32], sample_rate: u32, thresh_db: f32) -> Option<f32> {
+    if pcm.is_empty() {
+        return None;
+    }
+    let win = ((sample_rate as usize) / 100).max(16);
+    let thresh_sq = 10.0_f32.powf(thresh_db / 10.0);
+    let mut active_energy = 0.0_f64;
+    let mut active_count = 0usize;
+    if pcm.len() >= win {
+        let hop = (win / 2).max(1);
+        let n_steps = (pcm.len() - win) / hop + 1;
+        for i in 0..n_steps {
+            let s = i * hop;
+            let e = s + win;
+            let sum_sq: f64 = pcm[s..e].iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let mean_sq = (sum_sq / (win as f64)) as f32;
+            if mean_sq > thresh_sq {
+                active_energy += sum_sq;
+                active_count += win;
+            }
+        }
+    }
+    if active_count > 0 {
+        return Some((active_energy / (active_count as f64)).sqrt() as f32);
+    }
+    let total_sq: f64 = pcm.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let overall_rms = (total_sq / (pcm.len() as f64)).sqrt() as f32;
+    let floor = 10.0_f32.powf(-50.0 / 20.0);
+    (overall_rms > floor).then_some(overall_rms)
+}
+
+/// Applies a bounded gain to `pcm` while enforcing a smooth safe peak ceiling (`<= 0.96`).
+fn apply_gain_with_peak_ceiling(pcm: &mut [f32], gain: f32) -> f32 {
+    if pcm.is_empty() {
+        return gain;
+    }
+    let peak = pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    let effective_gain = if peak > 1e-6 && peak * gain > CLAUSE_RMS_PEAK_CEILING {
+        CLAUSE_RMS_PEAK_CEILING / peak
+    } else {
+        gain
+    };
+    if (effective_gain - 1.0).abs() > 1e-4 {
+        for s in pcm.iter_mut() {
+            *s = (*s * effective_gain).clamp(-CLAUSE_RMS_PEAK_CEILING, CLAUSE_RMS_PEAK_CEILING);
+        }
+    } else if peak > CLAUSE_RMS_PEAK_CEILING {
+        let cap_scale = CLAUSE_RMS_PEAK_CEILING / peak;
+        for s in pcm.iter_mut() {
+            *s = (*s * cap_scale).clamp(-CLAUSE_RMS_PEAK_CEILING, CLAUSE_RMS_PEAK_CEILING);
+        }
+    }
+    effective_gain
+}
+
+/// Per-turn gentle clause-level RMS smoother.
+///
+/// Anchors to the first clause's active speech RMS (with gentle sliding EMA update across clauses),
+/// softly pulls subsequent clauses toward the turn target RMS within a strict `±3.0 dB` bound,
+/// locks gain per clause so loudness never steps mid-clause, and enforces a `<= 0.96` peak ceiling.
+#[derive(Clone, Debug)]
+pub(crate) struct ClauseRmsSmoother {
+    turn_target_rms: Option<f32>,
+    active_clause_gain: f32,
+    active_clause_sq_sum: f64,
+    active_clause_samples: usize,
+}
+
+impl Default for ClauseRmsSmoother {
+    fn default() -> Self {
+        Self {
+            turn_target_rms: None,
+            active_clause_gain: 1.0,
+            active_clause_sq_sum: 0.0,
+            active_clause_samples: 0,
+        }
+    }
+}
+
+impl ClauseRmsSmoother {
+    pub(crate) fn reset(&mut self) {
+        self.turn_target_rms = None;
+        self.active_clause_gain = 1.0;
+        self.active_clause_sq_sum = 0.0;
+        self.active_clause_samples = 0;
+    }
+
+    fn accumulate_active_energy(&mut self, pcm: &[f32], sample_rate: u32) {
+        if let Some(rms) = active_speech_rms(pcm, sample_rate, -42.0) {
+            let n = pcm.len();
+            self.active_clause_sq_sum += f64::from(rms) * f64::from(rms) * (n as f64);
+            self.active_clause_samples += n;
+        }
+    }
+
+    /// Starts a new clause using its initial active PCM piece, locking a bounded `±3.0 dB` gain
+    /// for the entire clause and returning the applied linear gain.
+    pub(crate) fn begin_clause_and_smooth(&mut self, pcm: &mut [f32], sample_rate: u32) -> f32 {
+        self.active_clause_sq_sum = 0.0;
+        self.active_clause_samples = 0;
+        let measured = active_speech_rms(pcm, sample_rate, -42.0);
+        let desired_gain = match (self.turn_target_rms, measured) {
+            (None, Some(rms)) => {
+                self.turn_target_rms = Some(rms);
+                1.0
+            }
+            (Some(target), Some(rms)) if rms > 1e-6 => {
+                let delta_db = 20.0 * (target / rms).log10();
+                // Pull 75% of deviation toward the turn reference while clamping to ±3.0 dB.
+                let applied_db =
+                    (delta_db * 0.75).clamp(-MAX_CLAUSE_RMS_GAIN_DB, MAX_CLAUSE_RMS_GAIN_DB);
+                10.0_f32.powf(applied_db / 20.0)
+            }
+            _ => 1.0,
+        };
+        self.active_clause_gain = desired_gain;
+        let applied = apply_gain_with_peak_ceiling(pcm, desired_gain);
+        self.accumulate_active_energy(pcm, sample_rate);
+        applied
+    }
+
+    /// Applies the locked per-clause gain to subsequent streaming pieces of the same clause.
+    pub(crate) fn continue_clause_piece(&mut self, pcm: &mut [f32], sample_rate: u32) {
+        let _ = apply_gain_with_peak_ceiling(pcm, self.active_clause_gain);
+        self.accumulate_active_energy(pcm, sample_rate);
+    }
+
+    /// Commits the finished clause's post-smoothed active RMS into the turn sliding target.
+    pub(crate) fn finish_clause(&mut self) {
+        if self.active_clause_samples > 0 {
+            let clause_rms =
+                (self.active_clause_sq_sum / (self.active_clause_samples as f64)).sqrt() as f32;
+            if clause_rms > 1e-6 {
+                self.turn_target_rms = Some(match self.turn_target_rms {
+                    Some(prev) => prev * 0.75 + clause_rms * 0.25,
+                    None => clause_rms,
+                });
+            }
+        }
+        self.active_clause_gain = 1.0;
+        self.active_clause_sq_sum = 0.0;
+        self.active_clause_samples = 0;
+    }
+
+    /// Convenience helper for full-clause offline stitching and deterministic unit tests.
+    #[cfg(test)]
+    pub(crate) fn smooth_full_clause(&mut self, pcm: &mut [f32], sample_rate: u32) -> f32 {
+        let gain = self.begin_clause_and_smooth(pcm, sample_rate);
+        self.finish_clause();
+        gain
+    }
+}
+
+/// Applies complete clause post-processing (leading+trailing silence trim + cosine fades +
+/// gentle per-clause RMS smoothing) and stitches multiple clause PCM clips with comfort-noise
+/// natural punctuation pauses.
 #[cfg(test)]
 pub fn stitch_clause_pcms(
     clauses: &[String],
@@ -773,6 +995,7 @@ pub fn stitch_clause_pcms(
     cfg: ClauseAudioConfig,
 ) -> Vec<f32> {
     let mut out = Vec::new();
+    let mut smoother = ClauseRmsSmoother::default();
     for (idx, (clause, raw)) in clauses.iter().zip(pcms.iter()).enumerate() {
         if raw.is_empty() {
             continue;
@@ -780,12 +1003,18 @@ pub fn stitch_clause_pcms(
         let lead = trim_leading_silence(raw, sample_rate, cfg.silence_thresh_db, cfg.edge_pad_ms);
         let mut trimmed =
             trim_trailing_silence(&lead, sample_rate, cfg.silence_thresh_db, cfg.edge_pad_ms);
+        let _ = smoother.smooth_full_clause(&mut trimmed, sample_rate);
         apply_cosine_fade_in(&mut trimmed, sample_rate, cfg.fade_ms);
         apply_cosine_fade_out(&mut trimmed, sample_rate, cfg.fade_ms);
         out.extend_from_slice(&trimmed);
         if idx + 1 < clauses.len() {
             let pause = inter_clause_pause_samples(clause, sample_rate, cfg);
-            out.resize(out.len() + pause, 0.0);
+            let noise = generate_comfort_noise_pause(
+                pause,
+                sample_rate,
+                0xC0FF_EE01_u64.wrapping_add((idx as u64 + 1).wrapping_mul(1_000_003)),
+            );
+            out.extend_from_slice(&noise);
         }
     }
     out
@@ -796,6 +1025,7 @@ pub fn stitch_clause_pcms(
 pub struct ClausePlaybackQueue {
     pcm_queue: VecDeque<f32>,
     pending_clauses: VecDeque<String>,
+    comfort_noise_seq: u64,
     pub text_turn_done: bool,
     pub active_clause_open: bool,
     pub emitted_clauses: usize,
@@ -827,9 +1057,16 @@ impl ClausePlaybackQueue {
         self.pcm_queue.extend(samples.iter().copied());
     }
 
-    pub fn push_silence(&mut self, n_samples: usize) {
-        self.pcm_queue
-            .extend(std::iter::repeat_n(0.0_f32, n_samples));
+    /// Pushes a deterministic `-60 dBFS` comfort-noise inter-clause pause instead of digital zeros.
+    pub(crate) fn push_comfort_pause(&mut self, n_samples: usize, sample_rate: u32) {
+        if n_samples == 0 {
+            return;
+        }
+        self.comfort_noise_seq = self.comfort_noise_seq.wrapping_add(1);
+        let seed = 0x51A7_E200_u64
+            .wrapping_add(self.comfort_noise_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let pause = generate_comfort_noise_pause(n_samples, sample_rate, seed);
+        self.pcm_queue.extend(pause);
     }
 
     pub fn queued_samples(&self) -> usize {
@@ -1127,6 +1364,136 @@ mod tests {
         assert!(
             head[xfade_n / 2].abs() < 0.05,
             "midpoint cancels symmetrically"
+        );
+    }
+
+    #[test]
+    fn comfort_noise_pause_eliminates_digital_zero_gaps_and_stays_below_minus_55_dbfs() {
+        let sr = 24_000_u32;
+        let pause_samples = (sr as usize * DEFAULT_SENTENCE_PAUSE_MS) / 1000; // 260 ms = 6240 samples
+        let pause = generate_comfort_noise_pause(pause_samples, sr, 20_261_229);
+        assert_eq!(pause.len(), pause_samples);
+
+        // 1. No continuous >= 30 ms run of exact digital 0.0_f32 samples.
+        let thirty_ms = (sr as usize * 30) / 1000;
+        let mut max_zero_run = 0usize;
+        let mut cur_zero_run = 0usize;
+        for &s in &pause {
+            if s == 0.0 {
+                cur_zero_run += 1;
+                max_zero_run = max_zero_run.max(cur_zero_run);
+            } else {
+                cur_zero_run = 0;
+            }
+        }
+        assert!(
+            max_zero_run < thirty_ms,
+            "comfort noise pause must not contain >=30ms ({thirty_ms}) pure-zero gap, got {max_zero_run}"
+        );
+
+        // 2. Overall RMS must stay softly around -60 dBFS and strictly <= -55 dBFS (well below -42 dBFS VAD/echo gate).
+        let rms = (pause
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / (pause.len() as f64))
+            .sqrt() as f32;
+        let rms_db = 20.0 * rms.max(1e-12).log10();
+        assert!(
+            (-68.0..=-55.0).contains(&rms_db),
+            "comfort noise RMS expected in [-68, -55] dBFS, got {rms_db:.2} dBFS"
+        );
+        // 3. Smooth fade edges (zero click) and no clipping.
+        assert!(pause[0].abs() < 1e-6);
+        assert!(pause[pause.len() - 1].abs() < 1e-6);
+        let peak = pause.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak < 0.005, "comfort noise peak too loud: {peak}");
+
+        // 4. Stitched multi-clause audio must have zero >= 30 ms digital-zero gaps between clauses.
+        let make_tone = |amp: f32, dur_ms: usize| -> Vec<f32> {
+            let n = (sr as usize * dur_ms) / 1000;
+            (0..n)
+                .map(|i| {
+                    amp * (2.0 * std::f32::consts::PI * 260.0 * (i as f32) / (sr as f32)).sin()
+                })
+                .collect()
+        };
+        let stitched = stitch_clause_pcms(
+            &["第一句结束。".into(), "第二句继续。".into()],
+            &[make_tone(0.2, 220), make_tone(0.2, 220)],
+            sr,
+            ClauseAudioConfig::default(),
+        );
+        let mut max_stitched_zero_run = 0usize;
+        let mut run = 0usize;
+        for &s in &stitched {
+            if s == 0.0 {
+                run += 1;
+                max_stitched_zero_run = max_stitched_zero_run.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        assert!(
+            max_stitched_zero_run < thirty_ms,
+            "stitched clauses had {max_stitched_zero_run}-sample digital-zero gap (>= {thirty_ms})"
+        );
+    }
+
+    #[test]
+    fn clause_rms_smoother_converges_6db_step_within_3db_bound_with_zero_clipping() {
+        let sr = 24_000_u32;
+        let make_sine = |amp: f32| -> Vec<f32> {
+            let n = (sr as usize * 300) / 1000;
+            (0..n)
+                .map(|i| {
+                    amp * (2.0 * std::f32::consts::PI * 300.0 * (i as f32) / (sr as f32)).sin()
+                })
+                .collect()
+        };
+
+        let mut smoother = ClauseRmsSmoother::default();
+        // Clause 1 sets turn reference level (amp = 0.20).
+        let mut c1 = make_sine(0.20);
+        let g1 = smoother.smooth_full_clause(&mut c1, sr);
+        assert!((g1 - 1.0).abs() < 1e-4);
+        let rms1 = active_speech_rms(&c1, sr, -42.0).unwrap();
+
+        // Clause 2 is +6 dB louder (amp = 0.40) -> smoothed down by ~3 dB (strictly within ±3 dB).
+        let mut c2 = make_sine(0.40);
+        let g2 = smoother.smooth_full_clause(&mut c2, sr);
+        let g2_db = 20.0 * g2.log10();
+        assert!(
+            (-3.01..=-2.9).contains(&g2_db),
+            "expected ~-3.0 dB clamped attenuation for +6 dB jump, got {g2_db:.2} dB"
+        );
+        let rms2 = active_speech_rms(&c2, sr, -42.0).unwrap();
+        let residual_step_db = (20.0 * (rms2 / rms1).log10()).abs();
+        assert!(
+            residual_step_db < 3.2,
+            "6 dB step should converge significantly below 3.2 dB, got {residual_step_db:.2} dB"
+        );
+
+        // Clause 3 is -6 dB quieter (amp = 0.10) -> boosted within +3 dB bound.
+        let mut c3 = make_sine(0.10);
+        let g3 = smoother.smooth_full_clause(&mut c3, sr);
+        let g3_db = 20.0 * g3.log10();
+        assert!(
+            (2.8..=3.01).contains(&g3_db),
+            "expected ~+3.0 dB clamped boost for -6 dB drop, got {g3_db:.2} dB"
+        );
+
+        // Peak safety ceiling: high-amplitude transient must never clip above 0.96 even when boosted.
+        let mut loud_smoother = ClauseRmsSmoother::default();
+        let mut ref_loud = make_sine(0.85);
+        let _ = loud_smoother.smooth_full_clause(&mut ref_loud, sr);
+        let mut spiky = make_sine(0.30);
+        spiky[500] = 0.90; // transient spike that would exceed 1.0 if boosted by +3 dB
+        let _ = loud_smoother.smooth_full_clause(&mut spiky, sr);
+        let max_peak = spiky.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            max_peak <= CLAUSE_RMS_PEAK_CEILING + 1e-5,
+            "peak exceeded safety ceiling {CLAUSE_RMS_PEAK_CEILING}: {max_peak}"
         );
     }
 }
