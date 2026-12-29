@@ -28,6 +28,7 @@ use tokio::{
 
 use crate::{
     error::{DuplexError, Result},
+    outbound_http::{JsonPostRequest, OutboundHttpClient},
     p1a_protocol::{ToolExecMode, ToolSideEffect},
     tool_runtime::{
         MAX_FRONT_MODEL_TOOLS, ToolExecutor, ToolFuture, ToolRegistry, ToolSpec, trim_tool_response,
@@ -674,7 +675,7 @@ pub struct McpHttpClient {
     url: String,
     headers: BTreeMap<String, String>,
     session_id: Arc<Mutex<Option<String>>>,
-    agent: ureq::Agent,
+    http: OutboundHttpClient,
     next_id: AtomicU64,
     timeout: Duration,
 }
@@ -693,13 +694,12 @@ impl McpHttpClient {
             })?
             .to_string();
         let timeout = cfg.effective_timeout();
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
         let client = Self {
             server_name,
             url,
             headers: cfg.headers.clone(),
             session_id: Arc::new(Mutex::new(None)),
-            agent,
+            http: OutboundHttpClient::shared().clone(),
             next_id: AtomicU64::new(1),
             timeout,
         };
@@ -743,100 +743,59 @@ impl McpHttpClient {
         payload: Value,
         expected_id: Option<u64>,
     ) -> Result<Option<Value>> {
-        let agent = self.agent.clone();
-        let url = self.url.clone();
-        let headers = self.headers.clone();
-        let session_slot = Arc::clone(&self.session_id);
-        let server_name = self.server_name.clone();
-        let timeout = self.timeout;
+        let mut req = JsonPostRequest::new(self.url.clone(), payload, self.timeout)
+            .with_header("Accept", "application/json, text/event-stream")
+            .with_headers(self.headers.clone());
+        if let Some(sid) = self.session_id() {
+            req = req.with_header("Mcp-Session-Id", sid);
+        }
 
-        let fut = tokio::task::spawn_blocking(move || -> Result<Option<Value>> {
-            let mut req = agent
-                .post(&url)
-                .set("Content-Type", "application/json")
-                .set("Accept", "application/json, text/event-stream");
-            for (k, v) in &headers {
-                req = req.set(k, v);
-            }
-            if let Ok(guard) = session_slot.lock()
-                && let Some(ref sid) = *guard
-            {
-                req = req.set("Mcp-Session-Id", sid);
-            }
-
-            let resp = match req.send_json(payload) {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => {
-                    let body = r.into_string().unwrap_or_default();
-                    return Err(DuplexError::Protocol(format!(
-                        "MCP HTTP server {server_name:?} returned HTTP {code}: {}",
-                        trim_tool_response(&body)
-                    )));
-                }
-                Err(ureq::Error::Transport(t)) => {
-                    return Err(DuplexError::Protocol(format!(
-                        "MCP HTTP server {server_name:?} transport error: {t}"
-                    )));
-                }
-            };
-
-            if let Some(new_sid) = resp.header("Mcp-Session-Id")
-                && !new_sid.trim().is_empty()
-                && let Ok(mut guard) = session_slot.lock()
-            {
-                *guard = Some(new_sid.trim().to_string());
-            }
-
-            let content_type = resp
-                .header("Content-Type")
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let status = resp.status();
-            let body = resp.into_string().map_err(|e| {
-                DuplexError::Protocol(format!(
-                    "MCP HTTP server {server_name:?} read body error: {e}"
-                ))
-            })?;
-
-            let Some(req_id) = expected_id else {
-                return Ok(None);
-            };
-            if status == 202 || status == 204 || body.trim().is_empty() {
-                return Err(DuplexError::Protocol(format!(
-                    "MCP HTTP server {server_name:?} returned empty body (HTTP {status}) for request id={req_id}"
-                )));
-            }
-
-            if content_type.contains("text/event-stream")
-                || body.trim_start().starts_with("data:")
-                || body.trim_start().starts_with("event:")
-            {
-                let parsed = parse_sse_jsonrpc_response(&body, req_id)?;
-                Ok(Some(parsed))
-            } else {
-                let parsed: Value = serde_json::from_str(&body).map_err(|e| {
-                    DuplexError::Protocol(format!(
-                        "MCP HTTP server {server_name:?} invalid JSON response: {e}"
-                    ))
-                })?;
-                Ok(Some(parsed))
-            }
-        });
-
-        tokio::time::timeout(timeout, fut)
+        let context = format!("MCP HTTP server {:?}", self.server_name);
+        let resp = self
+            .http
+            .post_json_raw(req)
             .await
-            .map_err(|_| {
+            .map_err(|err| err.into_duplex_error(&context))?;
+
+        if let Some(new_sid) = resp.header("Mcp-Session-Id")
+            && !new_sid.trim().is_empty()
+            && let Ok(mut guard) = self.session_id.lock()
+        {
+            *guard = Some(new_sid.trim().to_string());
+        }
+
+        let content_type = resp
+            .header("Content-Type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let status = resp.status;
+        let body = resp.body;
+
+        let Some(req_id) = expected_id else {
+            return Ok(None);
+        };
+        if status == 202 || status == 204 || body.trim().is_empty() {
+            return Err(DuplexError::Protocol(format!(
+                "MCP HTTP server {:?} returned empty body (HTTP {status}) for request id={req_id}",
+                self.server_name
+            )));
+        }
+
+        if content_type.contains("text/event-stream")
+            || body.trim_start().starts_with("data:")
+            || body.trim_start().starts_with("event:")
+        {
+            let parsed = parse_sse_jsonrpc_response(&body, req_id)?;
+            Ok(Some(parsed))
+        } else {
+            let parsed: Value = serde_json::from_str(&body).map_err(|e| {
                 DuplexError::Protocol(format!(
-                    "MCP HTTP server {:?} request timed out after {:?}",
-                    self.server_name, self.timeout
-                ))
-            })?
-            .map_err(|e| {
-                DuplexError::Protocol(format!(
-                    "MCP HTTP server {:?} worker join error: {e}",
+                    "MCP HTTP server {:?} invalid JSON response: {e}",
                     self.server_name
                 ))
-            })?
+            })?;
+            Ok(Some(parsed))
+        }
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {

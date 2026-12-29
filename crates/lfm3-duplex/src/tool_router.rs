@@ -26,6 +26,7 @@ use crate::{
     error::{DuplexError, Result},
     eval_io::round3,
     live_mic::LiveHistoryEntry,
+    outbound_http::{JsonPostRequest, OutboundHttpClient},
     tool_runtime::{GetCurrentTimeTool, ToolSpec},
 };
 
@@ -714,26 +715,13 @@ impl ToolRouter for SystemOneToolRouter {
             }
             let body = build_system_one_request_body(&model, &req);
 
-            let blocking = tokio::task::spawn_blocking(move || -> Result<Value> {
-                let agent = ureq::AgentBuilder::new()
-                    .timeout_connect(timeout)
-                    .timeout_read(timeout)
-                    .timeout_write(timeout)
-                    .timeout(timeout)
-                    .build();
-                let resp = agent
-                    .post(&endpoint)
-                    .set("Content-Type", "application/json")
-                    .send_json(body)
-                    .map_err(|e| DuplexError::Protocol(format!("systemone_http_error: {e}")))?;
-                resp.into_json::<Value>()
-                    .map_err(|e| DuplexError::Protocol(format!("systemone_json_error: {e}")))
-            })
-            .await;
+            let response = OutboundHttpClient::shared()
+                .post_json(JsonPostRequest::new(endpoint, body, timeout))
+                .await;
 
             let latency_ms = round3(t0.elapsed().as_secs_f64() * 1000.0);
-            match blocking {
-                Ok(Ok(raw)) => match parse_system_one_choice_response(
+            match response {
+                Ok(raw) => match parse_system_one_choice_response(
                     &raw,
                     &allowed_tools,
                     threshold,
@@ -750,23 +738,14 @@ impl ToolRouter for SystemOneToolRouter {
                         fallback_reason: Some(err.to_string()),
                     },
                 },
-                Ok(Err(err)) => ToolRouteDecision {
+                Err(err) => ToolRouteDecision {
                     selected_tool: None,
                     escalate_foreground: false,
                     raw_choice: "fail_open".to_string(),
                     confidence: 0.0,
                     probabilities: BTreeMap::new(),
                     latency_ms,
-                    fallback_reason: Some(err.to_string()),
-                },
-                Err(join_err) => ToolRouteDecision {
-                    selected_tool: None,
-                    escalate_foreground: false,
-                    raw_choice: "fail_open".to_string(),
-                    confidence: 0.0,
-                    probabilities: BTreeMap::new(),
-                    latency_ms,
-                    fallback_reason: Some(format!("systemone_join_error: {join_err}")),
+                    fallback_reason: Some(err.into_duplex_error("systemone").to_string()),
                 },
             }
         })

@@ -14,6 +14,7 @@ mod live_mic;
 mod live_session;
 pub mod mcp_client;
 pub mod model_escalation;
+mod outbound_http;
 mod p1a_engine;
 mod p1a_gate;
 mod p1a_protocol;

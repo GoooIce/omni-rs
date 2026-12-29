@@ -33,6 +33,9 @@ use crate::{
         LiveHistoryEntry, SESSION_SUMMARY_MAX_CHARS, SESSION_SUMMARY_MAX_TOKENS, SessionSummaryJob,
         truncate_session_summary,
     },
+    outbound_http::{
+        JsonPostRequest, OutboundHttpClient, normalize_chat_completions_url, resolve_bearer_api_key,
+    },
     p1a_protocol::{AsyncTaskStatus, P1aServerMessage, ToolExecMode, ToolSideEffect},
     p1a_server::P1aServerPush,
     tool_runtime::{ToolExecutor, ToolFuture, ToolSpec, trim_tool_response},
@@ -102,30 +105,14 @@ impl Default for BackendDelegationConfig {
 }
 
 impl BackendDelegationConfig {
-    /// Resolves the Bearer API key from explicit config first, falling back to standard env vars.
+    /// Resolves the Bearer API key from explicit config first, falling back to standard env vars
+    /// (`LFM3_BACKEND_API_KEY` -> `MAGPIE_API_KEY` -> `OPENAI_API_KEY`).
     pub fn effective_api_key(&self) -> Option<String> {
-        if let Some(ref key) = self.api_key
-            && !key.trim().is_empty()
-        {
-            return Some(key.trim().to_string());
-        }
-        for var in ["LFM3_BACKEND_API_KEY", "MAGPIE_API_KEY", "OPENAI_API_KEY"] {
-            if let Ok(val) = std::env::var(var)
-                && !val.trim().is_empty()
-            {
-                return Some(val.trim().to_string());
-            }
-        }
-        None
+        resolve_bearer_api_key(self.api_key.as_deref())
     }
 
     pub fn chat_completions_url(&self) -> String {
-        let base = self.base_url.trim().trim_end_matches('/');
-        if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
-        }
+        normalize_chat_completions_url(&self.base_url)
     }
 }
 
@@ -468,59 +455,28 @@ pub async fn call_session_summary_provider(
         "stream": false,
     });
 
-    let fut = tokio::task::spawn_blocking(move || -> Result<String> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(timeout.saturating_add(Duration::from_secs(2)))
-            .build();
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
-        if let Some(ref key) = api_key {
-            req = req.set("Authorization", &format!("Bearer {key}"));
-        }
-        let resp = match req.send_json(body) {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => {
-                let err_body = r.into_string().unwrap_or_default();
-                return Err(DuplexError::Protocol(format!(
-                    "session summary HTTP {code}: {}",
-                    trim_tool_response(&err_body)
-                )));
-            }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(DuplexError::Protocol(format!(
-                    "session summary transport error: {t}"
-                )));
-            }
-        };
-        let text = resp
-            .into_string()
-            .map_err(|e| DuplexError::Protocol(format!("session summary read body failed: {e}")))?;
-        let parsed: Value = serde_json::from_str(&text)
-            .map_err(|e| DuplexError::Protocol(format!("session summary invalid JSON: {e}")))?;
-        let raw = extract_openai_message_raw(&parsed)?;
-        let clean = truncate_session_summary(
-            &raw,
-            SESSION_SUMMARY_MAX_CHARS,
-            SESSION_SUMMARY_MAX_TOKENS,
-            None,
-        );
-        if clean.is_empty() {
-            return Err(DuplexError::Protocol(
-                "session summary provider returned empty content".into(),
-            ));
-        }
-        Ok(clean)
-    });
+    let parsed = OutboundHttpClient::shared()
+        .post_json(
+            JsonPostRequest::new(url, body, timeout)
+                .with_bearer_token(api_key)
+                .with_socket_grace(Duration::from_secs(2)),
+        )
+        .await
+        .map_err(|err| err.into_duplex_error("session summary"))?;
 
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(join_err)) => Err(DuplexError::Protocol(format!(
-            "session summary worker join error: {join_err}"
-        ))),
-        Err(_) => Err(DuplexError::Protocol(format!(
-            "session summary timed out after {}ms",
-            timeout.as_millis()
-        ))),
+    let raw = extract_openai_message_raw(&parsed)?;
+    let clean = truncate_session_summary(
+        &raw,
+        SESSION_SUMMARY_MAX_CHARS,
+        SESSION_SUMMARY_MAX_TOKENS,
+        None,
+    );
+    if clean.is_empty() {
+        return Err(DuplexError::Protocol(
+            "session summary provider returned empty content".into(),
+        ));
     }
+    Ok(clean)
 }
 
 struct SummaryCoordinatorInner {
@@ -731,40 +687,17 @@ pub async fn call_capability_provider(
         "stream": false,
     });
 
-    tokio::task::spawn_blocking(move || -> Result<String> {
-        // Give ureq a small grace margin over the outer `tokio::time::timeout` so `BackgroundTaskHub`
-        // classifies deadline expiry deterministically as `TimedOut` while still reaping the socket.
-        let agent = ureq::AgentBuilder::new()
-            .timeout(timeout.saturating_add(Duration::from_secs(2)))
-            .build();
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
-        if let Some(ref key) = api_key {
-            req = req.set("Authorization", &format!("Bearer {key}"));
-        }
-        let resp = match req.send_json(body) {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => {
-                let err_body = r.into_string().unwrap_or_default();
-                return Err(DuplexError::Protocol(format!(
-                    "backend HTTP {code}: {}",
-                    trim_tool_response(&err_body)
-                )));
-            }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(DuplexError::Protocol(format!(
-                    "backend transport error: {t}"
-                )));
-            }
-        };
-        let text = resp
-            .into_string()
-            .map_err(|e| DuplexError::Protocol(format!("backend read body failed: {e}")))?;
-        let parsed: Value = serde_json::from_str(&text)
-            .map_err(|e| DuplexError::Protocol(format!("backend invalid JSON: {e}")))?;
-        extract_openai_message_content(&parsed)
-    })
-    .await
-    .map_err(|e| DuplexError::Protocol(format!("backend worker join error: {e}")))?
+    // Give ureq a small grace margin over the async timeout so `BackgroundTaskHub` and direct
+    // callers classify deadline expiry deterministically as `TimedOut` while reaping the socket.
+    let parsed = OutboundHttpClient::shared()
+        .post_json(
+            JsonPostRequest::new(url, body, timeout)
+                .with_bearer_token(api_key)
+                .with_socket_grace(Duration::from_secs(2)),
+        )
+        .await
+        .map_err(|err| err.into_duplex_error("backend"))?;
+    extract_openai_message_content(&parsed)
 }
 
 struct RunningBackgroundTask {

@@ -15,21 +15,27 @@
 //!   cancellation via `Arc<AtomicBool>` on `YIELD_BARGE_IN`.
 
 use std::{
-    io::{BufRead, BufReader, ErrorKind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::{
+    sync::mpsc as tokio_mpsc,
+    time::{Instant as TokioInstant, MissedTickBehavior},
+};
 
 use crate::{
     background_tasks::{DEFAULT_BACKEND_BASE_URL, build_conversation_chat_messages},
     live_mic::LiveHistoryEntry,
+    outbound_http::{
+        JsonPostRequest, OutboundHttpClient, OutboundHttpError, normalize_chat_completions_url,
+        resolve_bearer_api_key,
+    },
     tool_runtime::normalize_for_spoken_tts,
 };
 
@@ -109,29 +115,14 @@ impl ModelEscalationConfig {
 
     /// Resolves the OpenAI-compatible `/chat/completions` URL.
     pub fn chat_completions_url(&self) -> String {
-        let trimmed = self.base_url.trim().trim_end_matches('/');
-        if trimmed.ends_with("/chat/completions") {
-            trimmed.to_string()
-        } else {
-            format!("{trimmed}/chat/completions")
-        }
+        normalize_chat_completions_url(&self.base_url)
     }
 
-    /// Resolves the optional Bearer API key from config or environment (`MAGPIE_API_KEY` /
-    /// `OPENAI_API_KEY`), matching [`crate::BackendDelegationConfig::effective_api_key`].
+    /// Resolves the optional Bearer API key from config or environment (`LFM3_BACKEND_API_KEY` /
+    /// `MAGPIE_API_KEY` / `OPENAI_API_KEY`), matching
+    /// [`crate::BackendDelegationConfig::effective_api_key`].
     pub fn effective_api_key(&self) -> Option<String> {
-        self.api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                std::env::var("MAGPIE_API_KEY")
-                    .ok()
-                    .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
+        resolve_bearer_api_key(self.api_key.as_deref())
     }
 }
 
@@ -804,29 +795,32 @@ impl EscalationStreamProvider for MagpieSseEscalationProvider {
             return rx;
         }
 
-        tokio::task::spawn_blocking(move || {
-            stream_magpie_sse_blocking(&cfg, &request, &cancel_flag, &tx);
+        tokio::spawn(async move {
+            stream_magpie_sse(&cfg, &request, cancel_flag, tx).await;
         });
         rx
     }
 }
 
-fn stream_magpie_sse_blocking(
+async fn stream_magpie_sse(
     cfg: &ModelEscalationConfig,
     request: &EscalationRequest,
-    cancel_flag: &AtomicBool,
-    tx: &tokio_mpsc::UnboundedSender<EscalationStreamEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    tx: tokio_mpsc::UnboundedSender<EscalationStreamEvent>,
 ) {
     if cancel_flag.load(Ordering::Acquire) || tx.is_closed() {
         return;
     }
 
-    let started_at = Instant::now();
+    let started_at = TokioInstant::now();
     let first_timeout = Duration::from_millis(cfg.first_clause_timeout_ms.max(100));
     let total_timeout = Duration::from_millis(
         cfg.total_timeout_ms
             .max(cfg.first_clause_timeout_ms.max(100)),
     );
+    let first_deadline = started_at + first_timeout;
+    let total_deadline = started_at + total_timeout;
+
     let url = cfg.chat_completions_url();
     let api_key = cfg.effective_api_key();
     let messages = build_escalation_chat_messages(
@@ -841,125 +835,105 @@ fn stream_magpie_sse_blocking(
         "reasoning_effort": "none",
     });
 
-    // Use `first_timeout` as socket read timeout so slow-TTFT models (e.g. 1.29s–3s) receive
-    // HTTP headers cleanly while stalled connections still wake up promptly.
-    let read_timeout = first_timeout.min(total_timeout);
-    let connect_timeout = Duration::from_millis(3_000).min(read_timeout);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(connect_timeout)
-        .timeout_write(connect_timeout)
-        .timeout_read(read_timeout)
-        .build();
-
-    let mut req = agent
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .set("Accept", "text/event-stream");
-    if let Some(ref key) = api_key {
-        req = req.set("Authorization", &format!("Bearer {key}"));
-    }
-
-    let resp = match req.send_json(body) {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => {
-            if !cancel_flag.load(Ordering::Acquire) {
-                let err_body = r.into_string().unwrap_or_default();
-                let snippet: String = err_body.trim().chars().take(180).collect();
-                let _ = tx.send(EscalationStreamEvent::Error(format!(
-                    "escalation_http_{code}: {snippet}"
-                )));
-            }
-            return;
-        }
-        Err(ureq::Error::Transport(t)) => {
-            if !cancel_flag.load(Ordering::Acquire) {
-                let _ = tx.send(EscalationStreamEvent::Error(format!(
-                    "escalation_transport_error: {t}"
-                )));
-            }
-            return;
-        }
-    };
-
-    if cancel_flag.load(Ordering::Acquire) || tx.is_closed() {
-        return;
-    }
+    let mut line_rx = OutboundHttpClient::shared().post_sse_lines(
+        JsonPostRequest::new(url, body, total_timeout)
+            .with_bearer_token(api_key)
+            .with_header("Accept", "text/event-stream"),
+        Arc::clone(&cancel_flag),
+    );
 
     let max_chars = request.max_chars.min(cfg.max_chars).max(16);
     let mut splitter = SpokenClauseSplitter::new(max_chars);
-    let mut reader = BufReader::new(resp.into_reader());
-    let mut line_buf = String::new();
     let mut emitted_any = false;
+    let mut cancel_poll = tokio::time::interval(Duration::from_millis(25));
+    cancel_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         if cancel_flag.load(Ordering::Acquire) || tx.is_closed() {
             return;
         }
-        if started_at.elapsed() >= total_timeout {
-            let _ = tx.send(EscalationStreamEvent::Error(
-                "escalation_total_timeout".into(),
-            ));
-            return;
-        }
-        if !emitted_any && started_at.elapsed() >= first_timeout {
-            let _ = tx.send(EscalationStreamEvent::Error(
-                "escalation_first_clause_timeout".into(),
-            ));
-            return;
-        }
-
-        line_buf.clear();
-        match reader.read_line(&mut line_buf) {
-            Ok(0) => break,
-            Ok(_) => {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                cancel_flag.store(true, Ordering::Release);
+                return;
+            }
+            _ = tokio::time::sleep_until(total_deadline) => {
+                cancel_flag.store(true, Ordering::Release);
+                let _ = tx.send(EscalationStreamEvent::Error(
+                    "escalation_total_timeout".into(),
+                ));
+                return;
+            }
+            _ = tokio::time::sleep_until(first_deadline), if !emitted_any => {
+                cancel_flag.store(true, Ordering::Release);
+                let _ = tx.send(EscalationStreamEvent::Error(
+                    "escalation_first_clause_timeout".into(),
+                ));
+                return;
+            }
+            _ = cancel_poll.tick() => {
                 if cancel_flag.load(Ordering::Acquire) || tx.is_closed() {
                     return;
                 }
-                match parse_sse_data_line(&line_buf) {
-                    SseLineAction::Ignore => {}
-                    SseLineAction::Done => break,
-                    SseLineAction::ContentDelta(delta) => {
-                        for clause in splitter.push_delta(&delta) {
-                            emitted_any = true;
-                            if tx.send(EscalationStreamEvent::Clause(clause)).is_err() {
+            }
+            maybe_item = line_rx.recv() => {
+                let Some(item) = maybe_item else {
+                    break;
+                };
+                if cancel_flag.load(Ordering::Acquire) || tx.is_closed() {
+                    return;
+                }
+                match item {
+                    Ok(line) => match parse_sse_data_line(&line) {
+                        SseLineAction::Ignore => {}
+                        SseLineAction::Done => break,
+                        SseLineAction::ContentDelta(delta) => {
+                            for clause in splitter.push_delta(&delta) {
+                                emitted_any = true;
+                                if tx.send(EscalationStreamEvent::Clause(clause)).is_err() {
+                                    cancel_flag.store(true, Ordering::Release);
+                                    return;
+                                }
+                            }
+                            if splitter.reached_limit() {
+                                cancel_flag.store(true, Ordering::Release);
+                                let _ = tx.send(EscalationStreamEvent::Done {
+                                    total_chars: splitter.emitted_chars(),
+                                    truncated_at_limit: true,
+                                });
                                 return;
                             }
                         }
-                        if splitter.reached_limit() {
-                            // Actively stop reading upstream SSE once hard char cap is reached.
-                            let _ = tx.send(EscalationStreamEvent::Done {
-                                total_chars: splitter.emitted_chars(),
-                                truncated_at_limit: true,
-                            });
-                            return;
+                    },
+                    Err(err) => {
+                        if !cancel_flag.load(Ordering::Acquire) {
+                            let msg = match err {
+                                OutboundHttpError::Status { status, body } => {
+                                    let snippet: String = body.trim().chars().take(180).collect();
+                                    format!("escalation_http_{status}: {snippet}")
+                                }
+                                OutboundHttpError::Timeout { .. } => {
+                                    if !emitted_any {
+                                        "escalation_first_clause_timeout".to_string()
+                                    } else {
+                                        "escalation_total_timeout".to_string()
+                                    }
+                                }
+                                OutboundHttpError::Transport(t) => {
+                                    format!("escalation_transport_error: {t}")
+                                }
+                                OutboundHttpError::ReadBody(e)
+                                | OutboundHttpError::InvalidJson(e)
+                                | OutboundHttpError::WorkerJoin(e) => {
+                                    format!("escalation_stream_read_error: {e}")
+                                }
+                            };
+                            let _ = tx.send(EscalationStreamEvent::Error(msg));
                         }
+                        return;
                     }
                 }
-            }
-            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                if cancel_flag.load(Ordering::Acquire) || tx.is_closed() {
-                    return;
-                }
-                if !emitted_any && started_at.elapsed() >= first_timeout {
-                    let _ = tx.send(EscalationStreamEvent::Error(
-                        "escalation_first_clause_timeout".into(),
-                    ));
-                    return;
-                }
-                if started_at.elapsed() >= total_timeout {
-                    let _ = tx.send(EscalationStreamEvent::Error(
-                        "escalation_total_timeout".into(),
-                    ));
-                    return;
-                }
-            }
-            Err(err) => {
-                if !cancel_flag.load(Ordering::Acquire) {
-                    let _ = tx.send(EscalationStreamEvent::Error(format!(
-                        "escalation_stream_read_error: {err}"
-                    )));
-                }
-                return;
             }
         }
     }
@@ -1266,6 +1240,68 @@ mod tests {
             extra_clauses <= 1,
             "cooperative cancellation must stop stream immediately, got {extra_clauses} extra clauses"
         );
+
+        server_thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn magpie_sse_provider_enforces_first_clause_timeout_and_sends_bearer_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                head.contains("Authorization: Bearer escalation-secret"),
+                "SSE escalation request must forward Bearer header: {head}"
+            );
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            // Stall longer than `first_clause_timeout_ms` without emitting any spoken clause.
+            std::thread::sleep(Duration::from_millis(600));
+        });
+
+        let provider = MagpieSseEscalationProvider::new(ModelEscalationConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: DEFAULT_ESCALATION_MODEL.into(),
+            api_key: Some("escalation-secret".into()),
+            first_clause_timeout_ms: 150,
+            total_timeout_ms: 3_000,
+            max_chars: DEFAULT_ESCALATION_MAX_CHARS,
+            ..ModelEscalationConfig::default()
+        });
+
+        let t0 = std::time::Instant::now();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut rx = provider.start_stream(
+            EscalationRequest {
+                turn_epoch: 3,
+                user_text: "超时测试".into(),
+                session_summary: None,
+                recent_entries: Vec::new(),
+                max_chars: DEFAULT_ESCALATION_MAX_CHARS,
+            },
+            Arc::clone(&cancel),
+        );
+        let ev = rx
+            .recv()
+            .await
+            .expect("expected first-clause timeout event");
+        assert_eq!(
+            ev,
+            EscalationStreamEvent::Error("escalation_first_clause_timeout".into())
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "first_clause_timeout must fire promptly, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert!(cancel.load(Ordering::Acquire));
 
         server_thread.join().unwrap();
     }
