@@ -169,6 +169,35 @@ pub async fn read_http_head_async<R: AsyncBufRead + Unpin>(
     }))
 }
 
+/// Reads an optional HTTP/1.1 request body bounded by `max_body_bytes` according to the
+/// `Content-Length` header. Returns an empty `Vec` when `Content-Length` is omitted or `0`.
+pub async fn read_http_body_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    headers: &HashMap<String, String>,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>> {
+    let Some(raw_len) = headers.get("content-length") else {
+        return Ok(Vec::new());
+    };
+    let len: usize = raw_len.trim().parse().map_err(|_| {
+        DuplexError::Protocol(format!("invalid Content-Length header: {raw_len:?}"))
+    })?;
+    if len > max_body_bytes {
+        return Err(DuplexError::Protocol(format!(
+            "HTTP body length {len} exceeds {max_body_bytes} byte cap"
+        )));
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| DuplexError::Protocol(format!("HTTP body read failed: {e}")))?;
+    Ok(buf)
+}
+
 fn format_http_header(
     status: u16,
     reason: &str,
@@ -302,5 +331,43 @@ mod tests {
         assert!(rendered.contains("Content-Type: application/json; charset=utf-8\r\n"));
         assert!(rendered.contains("Cache-Control: no-store\r\n"));
         assert!(rendered.ends_with("\r\n\r\n{\"ok\":true}"));
+    }
+
+    #[tokio::test]
+    async fn read_http_body_async_reads_exact_length_and_enforces_cap() {
+        let payload = br#"{"path":"profile.json"}"#;
+        let wire = format!(
+            "POST /api/harness/reload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            std::str::from_utf8(payload).unwrap()
+        );
+        let mut reader = tokio::io::BufReader::new(Cursor::new(wire.into_bytes()));
+        let head = read_http_head_async(&mut reader, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        let body = read_http_body_async(&mut reader, &head.headers, 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, payload);
+
+        // Oversized Content-Length rejected cleanly.
+        let mut big_headers = HashMap::new();
+        big_headers.insert("content-length".into(), "4096".into());
+        let mut empty = tokio::io::BufReader::new(Cursor::new(Vec::<u8>::new()));
+        assert!(
+            read_http_body_async(&mut empty, &big_headers, 128)
+                .await
+                .is_err()
+        );
+
+        // Missing Content-Length yields empty body.
+        let empty_headers = HashMap::new();
+        assert!(
+            read_http_body_async(&mut empty, &empty_headers, 128)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

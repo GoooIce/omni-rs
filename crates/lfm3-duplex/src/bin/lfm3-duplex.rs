@@ -260,17 +260,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
     args.run_spec.validate()?;
     let policy = args.run_spec.front_model_policy()?;
+    let harness = args.run_spec.load_execution_harness()?;
     let device = args.run_spec.resolve_device()?;
     let precision = args.run_spec.precision_value();
     precision.validate_device(&device)?;
 
     let load_t0 = Instant::now();
     eprintln!(
-        "[lfm3-duplex/p1a] Loading model={} gates={} ({precision:?}, device={device:?}, policy={policy})",
+        "[lfm3-duplex/p1a] Loading model={} gates={} ({precision:?}, device={device:?}, policy={policy}, harness={}#{})",
         args.model.display(),
         args.gates.display(),
+        harness.name(),
+        harness.short_fingerprint(),
     );
-    let mut engine = P1aDuplexEngine::load(&args.model, &args.gates, precision, &device, policy)?;
+    let mut engine = P1aDuplexEngine::load_with_harness(
+        &args.model,
+        &args.gates,
+        precision,
+        &device,
+        policy,
+        harness,
+    )?;
     engine.apply_run_spec(&args.run_spec)?;
     eprintln!(
         "[lfm3-duplex/p1a] Loaded in {:.2}s (speak_mode={}, guard: loop_depth={}, barge_enc_dim={}, tau_speak={:.3}, tau_bc={:.3}, tau_barge={:.3}, audio_rep={:.2}/{}, text_rep={:.2})",
@@ -608,6 +618,8 @@ mod tests {
             "--allow-experimental-loop",
             "--max-loop-passes",
             "4",
+            "--harness-profile",
+            "profiles/my_harness.json",
         ];
 
         let mut eval_argv = vec![
@@ -663,6 +675,10 @@ mod tests {
         assert_eq!(eval_args.run_spec.seed, 12345);
         assert!(eval_args.run_spec.allow_experimental_loop);
         assert_eq!(eval_args.run_spec.max_loop_passes, 4);
+        assert_eq!(
+            eval_args.run_spec.harness_profile,
+            Some(PathBuf::from("profiles/my_harness.json"))
+        );
         assert!(serve_args.no_live_mic_conditioner);
         assert!(serve_args.no_tools);
         assert_eq!(serve_args.mcp_config, Some(PathBuf::from("mcp.json")));

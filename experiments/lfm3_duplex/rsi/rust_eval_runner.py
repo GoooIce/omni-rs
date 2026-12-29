@@ -302,6 +302,7 @@ class RustEvalRunner:
         escalation_max_chars: Optional[int] = None,
         no_escalation_filler: Optional[bool] = None,
         bc_cooldown_chunks: Optional[int] = None,
+        harness_profile: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run one `lfm3-duplex eval-p1a` invocation, retrying without `--asr-model` on Metal 32 KiB overflow."""
         spec = resolve_run_spec(
@@ -328,6 +329,7 @@ class RustEvalRunner:
             escalation_max_chars=escalation_max_chars,
             no_escalation_filler=no_escalation_filler,
             bc_cooldown_chunks=bc_cooldown_chunks,
+            harness_profile=harness_profile,
         )
         effective_seed = int(spec.seed if seed is None else seed)
         out_dir = Path(out_dir)
@@ -473,6 +475,7 @@ def run_rust_eval_p1a(
     escalation_max_chars: Optional[int] = None,
     no_escalation_filler: Optional[bool] = None,
     bc_cooldown_chunks: Optional[int] = None,
+    harness_profile: Optional[str] = None,
     executor: Optional[CommandExecutor] = None,
     asr_backfill: Optional[AsrBackfillFn] = None,
     binary: Path = RELEASE_BINARY,
@@ -520,6 +523,7 @@ def run_rust_eval_p1a(
         escalation_max_chars=escalation_max_chars,
         no_escalation_filler=no_escalation_filler,
         bc_cooldown_chunks=bc_cooldown_chunks,
+        harness_profile=harness_profile,
     )
 
 

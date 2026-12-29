@@ -329,6 +329,20 @@ pub struct P1aHealthResponse {
     pub escalation_enabled: bool,
     #[serde(default)]
     pub escalation_model: String,
+    #[serde(default)]
+    pub harness_fingerprint: String,
+    #[serde(default)]
+    pub harness_name: String,
+    #[serde(default)]
+    pub harness_schema_version: u32,
+    #[serde(default)]
+    pub harness_profile: Option<String>,
+    #[serde(default)]
+    pub harness_reload_count: u64,
+    #[serde(default)]
+    pub harness_last_reload_status: String,
+    #[serde(default)]
+    pub harness_last_reload_error: Option<String>,
 }
 
 #[cfg(test)]

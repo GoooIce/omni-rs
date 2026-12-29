@@ -46,7 +46,8 @@ AUTHORITATIVE_CONTRACT_JSON: str = r"""
     "escalation_total_timeout_ms": 30000,
     "escalation_max_chars": 450,
     "no_escalation_filler": false,
-    "bc_cooldown_chunks": null
+    "bc_cooldown_chunks": null,
+    "harness_profile": null
   },
   "enums": {
     "backend": [
@@ -119,6 +120,7 @@ AUTHORITATIVE_CONTRACT_JSON: str = r"""
     "escalation_model": "--escalation-model",
     "escalation_total_timeout_ms": "--escalation-total-timeout-ms",
     "first_clause_max_chars": "--first-clause-max-chars",
+    "harness_profile": "--harness-profile",
     "max_loop_passes": "--max-loop-passes",
     "no_escalation_filler": "--no-escalation-filler",
     "precision": "--precision",
@@ -165,6 +167,7 @@ DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS: int = int(_CONTRACT_DEFAULTS["escalation_to
 DEFAULT_ESCALATION_MAX_CHARS: int = int(_CONTRACT_DEFAULTS["escalation_max_chars"])
 DEFAULT_NO_ESCALATION_FILLER: bool = bool(_CONTRACT_DEFAULTS["no_escalation_filler"])
 DEFAULT_BC_COOLDOWN_CHUNKS: Optional[int] = _CONTRACT_DEFAULTS["bc_cooldown_chunks"]
+DEFAULT_HARNESS_PROFILE: Optional[str] = _CONTRACT_DEFAULTS["harness_profile"]
 
 # Adapter defaults for legacy `loop_depth` and live `serve-p1a` `--no-live-mic-conditioner`.
 DEFAULT_LOOP_DEPTH: int = DEFAULT_MAX_LOOP_PASSES if DEFAULT_ALLOW_EXPERIMENTAL_LOOP else 1
@@ -276,6 +279,7 @@ class P1aRunSpec:
     escalation_max_chars: int = DEFAULT_ESCALATION_MAX_CHARS
     no_escalation_filler: bool = DEFAULT_NO_ESCALATION_FILLER
     bc_cooldown_chunks: Optional[int] = DEFAULT_BC_COOLDOWN_CHUNKS
+    harness_profile: Optional[str] = DEFAULT_HARNESS_PROFILE
     # Legacy/serve-only Python adapter fields (omitted from `to_rust_dict()`, preserved in `champion.json`).
     loop_depth: Optional[int] = None
     live_mic_conditioner: bool = DEFAULT_LIVE_MIC_CONDITIONER
@@ -325,6 +329,7 @@ class P1aRunSpec:
             if self.bc_cooldown_chunks is None
             else _coerce_int(self.bc_cooldown_chunks, field_name="bc_cooldown_chunks")
         )
+        harness_profile = _coerce_optional_str(self.harness_profile)
         live_mic = _coerce_bool(self.live_mic_conditioner, field_name="live_mic_conditioner")
 
         # Reconcile legacy `loop_depth` with canonical `(allow_experimental_loop, max_loop_passes)`.
@@ -428,6 +433,7 @@ class P1aRunSpec:
         object.__setattr__(self, "escalation_max_chars", esc_max_chars)
         object.__setattr__(self, "no_escalation_filler", no_esc_filler)
         object.__setattr__(self, "bc_cooldown_chunks", bc_cooldown)
+        object.__setattr__(self, "harness_profile", harness_profile)
         object.__setattr__(self, "loop_depth", effective_loop_depth)
         object.__setattr__(self, "live_mic_conditioner", live_mic)
 
@@ -596,6 +602,9 @@ class P1aRunSpec:
                 field_name="no_escalation_filler",
             ),
             bc_cooldown_chunks=bc_cooldown_chunks,
+            harness_profile=_coerce_optional_str(
+                _pick_nullable(("harness_profile",), DEFAULT_HARNESS_PROFILE)
+            ),
             loop_depth=loop_depth,
             live_mic_conditioner=_coerce_bool(
                 _pick(("live_mic_conditioner",), DEFAULT_LIVE_MIC_CONDITIONER),
@@ -605,7 +614,7 @@ class P1aRunSpec:
         return base.with_overrides(**overrides)
 
     def to_rust_dict(self) -> Dict[str, Any]:
-        """Serialize strictly to the 22 canonical Rust `P1aRunSpec` JSON fields."""
+        """Serialize strictly to the 23 canonical Rust `P1aRunSpec` JSON fields."""
         return {
             "backend": self.backend,
             "precision": self.precision,
@@ -629,12 +638,13 @@ class P1aRunSpec:
             "escalation_max_chars": self.escalation_max_chars,
             "no_escalation_filler": self.no_escalation_filler,
             "bc_cooldown_chunks": self.bc_cooldown_chunks,
+            "harness_profile": self.harness_profile,
         }
 
     def to_champion_inference_defaults(self) -> Dict[str, Any]:
         """Serialize to the canonical `champion.json` `inference_defaults` dictionary.
 
-        Preserves all 22 Rust `P1aRunSpec` fields plus legacy/serve-only adapter fields
+        Preserves all 23 Rust `P1aRunSpec` fields plus legacy/serve-only adapter fields
         (`loop_depth`, `live_mic_conditioner`) for lossless round-trip persistence.
         """
         out = self.to_rust_dict()
@@ -688,6 +698,8 @@ class P1aRunSpec:
             args.append(CLI_FLAGS["no_escalation_filler"])
         if self.bc_cooldown_chunks is not None:
             args.extend([CLI_FLAGS["bc_cooldown_chunks"], str(self.bc_cooldown_chunks)])
+        if self.harness_profile is not None:
+            args.extend([CLI_FLAGS["harness_profile"], self.harness_profile])
         if self.allow_experimental_loop:
             args.extend([CLI_FLAGS["allow_experimental_loop"], CLI_FLAGS["max_loop_passes"], str(self.max_loop_passes)])
         elif self.max_loop_passes != DEFAULT_MAX_LOOP_PASSES:

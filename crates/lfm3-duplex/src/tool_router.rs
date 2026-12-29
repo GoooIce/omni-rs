@@ -276,10 +276,13 @@ pub trait ToolRouter: Send + Sync {
     fn is_enabled(&self) -> bool;
     fn routing_mode(&self) -> ToolRoutingMode;
     fn route<'a>(&'a self, req: ToolRouteRequest) -> ToolRouteFuture<'a>;
+    /// Atomically updates the active [`ExecutionHarness`] during an idle-only reload.
+    fn update_harness(&self, _harness: Arc<ExecutionHarness>) {}
 }
 
 /// Returns the ultra-compact single-trigger function schema mounted in 2B KV-cache under
 /// `ToolRoutingMode::TwoStage` (shrinking fixed tool prefix from ~341–962 tok to ~80–110 tok).
+#[cfg(test)]
 pub fn request_tool_chat_template_def() -> Value {
     request_tool_chat_template_def_with_harness(&ExecutionHarness::shared_default())
 }
@@ -304,6 +307,7 @@ pub fn request_tool_chat_template_def_with_harness(harness: &ExecutionHarness) -
 /// `Front model` retains native in-distribution recall while keeping `<tools>` tight inside the
 /// 256-token sliding-attention window (amortized by Wave 2 `prefix_checkpoint`); full tool
 /// catalog arbitration and rerouting are handled by `SystemOneToolRouter`.
+#[cfg(test)]
 pub fn compact_post_arbitrate_tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
     compact_post_arbitrate_tool_defs_with_harness(specs, &ExecutionHarness::shared_default())
 }
@@ -673,7 +677,7 @@ pub fn parse_system_one_choice_response(
 /// `tokio::task::spawn_blocking` with strict fail-open semantics.
 pub struct SystemOneToolRouter {
     config: ToolRouterConfig,
-    harness: Arc<ExecutionHarness>,
+    harness: std::sync::RwLock<Arc<ExecutionHarness>>,
 }
 
 impl SystemOneToolRouter {
@@ -682,12 +686,23 @@ impl SystemOneToolRouter {
     }
 
     pub fn with_harness(config: ToolRouterConfig, harness: Arc<ExecutionHarness>) -> Self {
-        Self { config, harness }
+        Self {
+            config,
+            harness: std::sync::RwLock::new(harness),
+        }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn harness(&self) -> &Arc<ExecutionHarness> {
-        &self.harness
+    pub fn harness(&self) -> Arc<ExecutionHarness> {
+        self.harness
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
+    }
+
+    pub fn set_harness(&self, harness: Arc<ExecutionHarness>) {
+        if let Ok(mut g) = self.harness.write() {
+            *g = harness;
+        }
     }
 }
 
@@ -700,9 +715,13 @@ impl ToolRouter for SystemOneToolRouter {
         self.config.routing_mode
     }
 
+    fn update_harness(&self, harness: Arc<ExecutionHarness>) {
+        self.set_harness(harness);
+    }
+
     fn route<'a>(&'a self, req: ToolRouteRequest) -> ToolRouteFuture<'a> {
         let cfg = self.config.clone();
-        let harness = Arc::clone(&self.harness);
+        let harness = self.harness();
         Box::pin(async move {
             if !cfg.is_enabled() {
                 return ToolRouteDecision {

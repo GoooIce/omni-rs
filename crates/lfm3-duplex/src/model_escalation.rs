@@ -355,6 +355,9 @@ pub trait EscalationStreamProvider: Send + Sync {
         self.config().is_enabled()
     }
 
+    /// Atomically updates the active [`ExecutionHarness`] during an idle-only reload.
+    fn update_harness(&self, _harness: Arc<ExecutionHarness>) {}
+
     /// Starts streaming foreground escalation for `request`. Setting `cancel_flag` to `true`
     /// (or dropping the returned receiver) cooperatively aborts the upstream SSE request.
     fn start_stream(
@@ -959,7 +962,7 @@ fn truncate_at_natural_boundary(text: &str, max_chars: usize) -> String {
 /// `tokio::task::spawn_blocking`.
 pub struct MagpieSseEscalationProvider {
     config: ModelEscalationConfig,
-    harness: Arc<ExecutionHarness>,
+    harness: std::sync::RwLock<Arc<ExecutionHarness>>,
 }
 
 impl MagpieSseEscalationProvider {
@@ -968,18 +971,33 @@ impl MagpieSseEscalationProvider {
     }
 
     pub fn with_harness(config: ModelEscalationConfig, harness: Arc<ExecutionHarness>) -> Self {
-        Self { config, harness }
+        Self {
+            config,
+            harness: std::sync::RwLock::new(harness),
+        }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn harness(&self) -> &Arc<ExecutionHarness> {
-        &self.harness
+    pub fn harness(&self) -> Arc<ExecutionHarness> {
+        self.harness
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
+    }
+
+    pub fn set_harness(&self, harness: Arc<ExecutionHarness>) {
+        if let Ok(mut g) = self.harness.write() {
+            *g = harness;
+        }
     }
 }
 
 impl EscalationStreamProvider for MagpieSseEscalationProvider {
     fn config(&self) -> &ModelEscalationConfig {
         &self.config
+    }
+
+    fn update_harness(&self, harness: Arc<ExecutionHarness>) {
+        self.set_harness(harness);
     }
 
     fn start_stream(
@@ -989,7 +1007,7 @@ impl EscalationStreamProvider for MagpieSseEscalationProvider {
     ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
         let (tx, rx) = tokio_mpsc::unbounded_channel();
         let cfg = self.config.clone();
-        let harness = Arc::clone(&self.harness);
+        let harness = self.harness();
         if !cfg.is_enabled() {
             let _ = tx.send(EscalationStreamEvent::Error(
                 "model_escalation_disabled".into(),

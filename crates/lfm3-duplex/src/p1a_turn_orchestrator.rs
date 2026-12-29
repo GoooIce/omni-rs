@@ -143,6 +143,7 @@ pub(crate) struct TurnOrchestrator {
 }
 
 impl TurnOrchestrator {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ws_epoch: u64,

@@ -14,7 +14,7 @@
 //!   `eval-p1a`; `LiveP1aStepHooks` in `live_session.rs` for real-time mic conditioning,
 //!   idle-lead KV pause/reset, echo guard, multi-turn compaction, and deferred turn ASR).
 
-use std::{borrow::Cow, collections::VecDeque, time::Instant};
+use std::{borrow::Cow, collections::VecDeque, sync::Arc, time::Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,16 +22,19 @@ use serde_json::{Value, json};
 use crate::{
     background_tasks::{PROACTIVE_ANNOUNCEMENT_IDLE_MS, PendingAnnouncement},
     clause_audio::{
-        ClauseAudioConfig, ClausePlaybackQueue, DEFAULT_FILLER_CROSSFADE_MS, SpeakMode,
+        ClauseAudioConfig, ClausePlaybackQueue, DEFAULT_CLAUSE_MAX_CHARS,
+        DEFAULT_FILLER_CROSSFADE_MS, DEFAULT_FIRST_CLAUSE_MAX_CHARS, SpeakMode,
         crossfade_pcm_transition,
     },
     error::{DuplexError, Result},
     eval_io::{ChunkDecisionKind, round3},
+    execution_harness::ExecutionHarness,
     live_mic::LiveHistoryEntry,
     p1a_gate::{
         ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, CausalAcousticStateV2, P1aBargeStateMachine,
         P1aGateConfigV2, P1aGatesV2, P1aListenAction, P1aListenStateMachine,
     },
+    p1a_run_spec::P1aRunSpec,
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
         AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,
@@ -359,6 +362,57 @@ pub trait P1aFrontModel {
 
     /// Returns the `idx`-th startup-cached side-chain backchannel clip.
     fn backchannel_clip(&self, idx: usize, speak_mode: SpeakMode) -> BackchannelClipRef<'_>;
+
+    /// Atomically reloads the active [`ExecutionHarness`] on the exclusive worker thread,
+    /// refreshing prefix checkpoints, side-chain backchannel clips, and pre-warmed filler clips.
+    /// Implementations must leave all active state untouched if any step fails.
+    fn reload_execution_harness(
+        &mut self,
+        harness: Arc<ExecutionHarness>,
+        _tool_defs: Option<Vec<Value>>,
+        _prewarm_tool_fillers: bool,
+        _seed: u64,
+        run_spec: &P1aRunSpec,
+    ) -> Result<HarnessReloadArtifacts> {
+        let clause_audio_cfg = resolve_effective_clause_audio_config(&harness, run_spec);
+        Ok(HarnessReloadArtifacts {
+            harness,
+            clause_audio_cfg,
+            tool_filler_clips: Vec::new(),
+            thinking_filler_clips: Vec::new(),
+            prefix_revision: 1,
+            backchannel_clip_count: self.backchannel_clip_count(),
+        })
+    }
+}
+
+/// Artifacts returned by [`P1aFrontModel::reload_execution_harness`] after atomically
+/// refreshing policy-dependent prefix checkpoints, side-chain backchannels, and filler clips.
+#[derive(Clone, Debug)]
+pub struct HarnessReloadArtifacts {
+    pub harness: Arc<ExecutionHarness>,
+    pub clause_audio_cfg: ClauseAudioConfig,
+    pub tool_filler_clips: Vec<Vec<i16>>,
+    pub thinking_filler_clips: Vec<Vec<i16>>,
+    pub prefix_revision: u64,
+    pub backchannel_clip_count: usize,
+}
+
+/// Computes the effective [`ClauseAudioConfig`] by merging `harness` defaults with any explicit
+/// non-default CLI clause-budget overrides carried in `run_spec`.
+pub(crate) fn resolve_effective_clause_audio_config(
+    harness: &ExecutionHarness,
+    run_spec: &P1aRunSpec,
+) -> ClauseAudioConfig {
+    let mut clause_cfg = harness.clause_audio_config();
+    let spec_clause_cfg = run_spec.clause_audio_config();
+    if spec_clause_cfg.first_clause_max_chars != DEFAULT_FIRST_CLAUSE_MAX_CHARS {
+        clause_cfg.first_clause_max_chars = spec_clause_cfg.first_clause_max_chars;
+    }
+    if spec_clause_cfg.clause_max_chars != DEFAULT_CLAUSE_MAX_CHARS {
+        clause_cfg.clause_max_chars = spec_clause_cfg.clause_max_chars;
+    }
+    clause_cfg
 }
 
 /// Gate-scoring seam consumed by `P1aCoreStepper`.
@@ -949,6 +1003,31 @@ where
 
     pub fn speak_mode(&self) -> SpeakMode {
         self.speak_mode
+    }
+
+    pub fn clause_audio_config(&self) -> ClauseAudioConfig {
+        self.clause_audio_cfg
+    }
+
+    /// Atomically reloads the [`ExecutionHarness`] through the front-model seam and updates
+    /// `clause_audio_cfg` only after all front-model checkpoints and audio caches succeed.
+    pub fn reload_execution_harness(
+        &mut self,
+        harness: Arc<ExecutionHarness>,
+        tool_defs: Option<Vec<Value>>,
+        prewarm_tool_fillers: bool,
+        seed: u64,
+        run_spec: &P1aRunSpec,
+    ) -> Result<HarnessReloadArtifacts> {
+        let artifacts = self.front.reload_execution_harness(
+            harness,
+            tool_defs,
+            prewarm_tool_fillers,
+            seed,
+            run_spec,
+        )?;
+        self.clause_audio_cfg = artifacts.clause_audio_cfg;
+        Ok(artifacts)
     }
 
     pub fn audio_temperature(&self) -> f32 {
@@ -2376,6 +2455,10 @@ pub struct InMemoryP1aFrontModel {
     pub pre_speak_stash_count: usize,
     pub kv_ops: Vec<String>,
     next_encode_error: Option<String>,
+    harness: Arc<ExecutionHarness>,
+    prefix_revision: u64,
+    pub reload_count: usize,
+    next_reload_error: Option<String>,
 }
 
 impl InMemoryP1aFrontModel {
@@ -2432,7 +2515,50 @@ impl InMemoryP1aFrontModel {
             pre_speak_stash_count: 0,
             kv_ops: Vec::new(),
             next_encode_error: None,
+            harness: ExecutionHarness::shared_default(),
+            prefix_revision: 1,
+            reload_count: 0,
+            next_reload_error: None,
         }
+    }
+
+    /// Binds an initial [`ExecutionHarness`] to this in-memory front model and seeds its
+    /// backchannel clips from `harness.backchannel().phrases`.
+    pub fn with_harness(mut self, harness: Arc<ExecutionHarness>) -> Self {
+        self.bc_clips = Self::build_bc_clips_from_harness(&harness);
+        self.harness = harness;
+        self
+    }
+
+    /// Returns the currently active [`ExecutionHarness`] on this in-memory front model.
+    pub fn harness(&self) -> &Arc<ExecutionHarness> {
+        &self.harness
+    }
+
+    /// Schedules a one-shot error returned by the next [`P1aFrontModel::reload_execution_harness`]
+    /// call so tests can verify complete rollback on warmup/prewarm failure.
+    pub fn set_next_reload_error(&mut self, msg: impl Into<String>) {
+        self.next_reload_error = Some(msg.into());
+    }
+
+    fn build_bc_clips_from_harness(harness: &ExecutionHarness) -> Vec<InMemoryBackchannelClip> {
+        harness
+            .backchannel()
+            .phrases
+            .iter()
+            .enumerate()
+            .map(|(idx, phrase)| InMemoryBackchannelClip {
+                text: phrase.clone(),
+                pcm_chunks: vec![vec![
+                    0.15_f32 + (idx as f32) * 0.01;
+                    AUDIO_OUT_SAMPLES_PER_CHUNK
+                ]],
+                frames: vec![
+                    vec![11u32 + (idx as u32); CODEBOOKS_PER_FRAME];
+                    AUDIO_OUT_FRAMES_PER_CHUNK
+                ],
+            })
+            .collect()
     }
 
     /// Schedules a one-shot error returned by the next [`P1aFrontModel::encode_user_audio_chunk`]
@@ -2895,6 +3021,53 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
             pcm_chunks: &clip.pcm_chunks,
             frames: &clip.frames,
         }
+    }
+
+    fn reload_execution_harness(
+        &mut self,
+        harness: Arc<ExecutionHarness>,
+        _tool_defs: Option<Vec<Value>>,
+        prewarm_tool_fillers: bool,
+        _seed: u64,
+        run_spec: &P1aRunSpec,
+    ) -> Result<HarnessReloadArtifacts> {
+        if let Some(msg) = self.next_reload_error.take() {
+            return Err(DuplexError::Protocol(msg));
+        }
+        let clause_audio_cfg = resolve_effective_clause_audio_config(&harness, run_spec);
+        let new_bc_clips = Self::build_bc_clips_from_harness(&harness);
+        let tool_filler_clips = if prewarm_tool_fillers {
+            harness
+                .fillers()
+                .tool_phrases
+                .iter()
+                .enumerate()
+                .map(|(idx, _)| vec![1200i16 + (idx as i16) * 50; AUDIO_OUT_SAMPLES_PER_CHUNK])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let thinking_filler_clips = harness
+            .fillers()
+            .thinking_phrases
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| vec![900i16 + (idx as i16) * 50; AUDIO_OUT_SAMPLES_PER_CHUNK])
+            .collect();
+        self.bc_clips = new_bc_clips;
+        self.prefix_revision = self.prefix_revision.saturating_add(1);
+        self.reload_count += 1;
+        self.harness = Arc::clone(&harness);
+        self.kv_ops
+            .push(format!("reload_harness({})", harness.short_fingerprint()));
+        Ok(HarnessReloadArtifacts {
+            harness,
+            clause_audio_cfg,
+            tool_filler_clips,
+            thinking_filler_clips,
+            prefix_revision: self.prefix_revision,
+            backchannel_clip_count: self.bc_clips.len(),
+        })
     }
 }
 

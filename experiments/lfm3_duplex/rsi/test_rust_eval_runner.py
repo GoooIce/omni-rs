@@ -496,6 +496,7 @@ class TestRustEvalRunnerSeam(unittest.TestCase):
                 escalation_max_chars=300,
                 no_escalation_filler=True,
                 bc_cooldown_chunks=18,
+                harness_profile="profiles/candidate_v1.json",
                 executor=fake_exec,
                 binary=root / "lfm3-duplex",
                 verbose=False,
@@ -512,6 +513,7 @@ class TestRustEvalRunnerSeam(unittest.TestCase):
             self.assertEqual(_flag_value(cmd, "--escalation-max-chars"), "300")
             self.assertIn("--no-escalation-filler", cmd)
             self.assertEqual(_flag_value(cmd, "--bc-cooldown-chunks"), "18")
+            self.assertEqual(_flag_value(cmd, "--harness-profile"), "profiles/candidate_v1.json")
             self.assertEqual(info["seed"], 20261225)
 
             # Contract loader falls back cleanly to locked snapshot when binary is absent

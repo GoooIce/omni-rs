@@ -335,7 +335,7 @@ pub(crate) fn build_kv_compacted_payload(
 pub(crate) struct EventLogger {
     path: Option<PathBuf>,
     writer: Mutex<Option<BufWriter<File>>>,
-    harness: Arc<ExecutionHarness>,
+    harness: std::sync::RwLock<Arc<ExecutionHarness>>,
 }
 
 impl EventLogger {
@@ -372,13 +372,21 @@ impl EventLogger {
         Ok(Self {
             path,
             writer: Mutex::new(writer),
-            harness,
+            harness: std::sync::RwLock::new(harness),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn harness(&self) -> &Arc<ExecutionHarness> {
-        &self.harness
+    pub(crate) fn harness(&self) -> Arc<ExecutionHarness> {
+        self.harness
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
+    }
+
+    pub(crate) fn set_harness(&self, harness: Arc<ExecutionHarness>) {
+        if let Ok(mut g) = self.harness.write() {
+            *g = harness;
+        }
     }
 
     pub(crate) fn path_string(&self) -> Option<String> {
@@ -656,7 +664,7 @@ impl EventLogger {
             && out.event.as_deref() != Some("BACKCHANNEL")
             && crate::clause_audio::count_visible_chars(&out.text_delta) > 0
         {
-            let normalized = self.harness.normalize_for_spoken_tts(&out.text_delta);
+            let normalized = self.harness().normalize_for_spoken_tts(&out.text_delta);
             eprintln!(
                 "[serve-p1a ws#{ws_epoch}] CLAUSE_EMIT ch=#{} ep={} src={} clause=#{} chars={} audio_ms={} text={:?}",
                 out.chunk_index,

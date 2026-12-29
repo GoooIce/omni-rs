@@ -93,7 +93,7 @@ class TestP1aRunSpecCrossLanguageContract(unittest.TestCase):
 
         # 1. Exact field list & order parity with `pub struct P1aRunSpec`
         rust_fields = _extract_rust_struct_pub_fields(run_spec_rs, "P1aRunSpec")
-        self.assertEqual(len(rust_fields), 22)
+        self.assertEqual(len(rust_fields), 23)
         self.assertEqual(tuple(rust_fields), RUST_RUN_SPEC_FIELDS)
         self.assertEqual(tuple(P1aRunSpec().to_rust_dict().keys()), tuple(rust_fields))
         self.assertEqual(set(CLI_FLAGS.keys()), set(rust_fields))
@@ -128,6 +128,7 @@ class TestP1aRunSpecCrossLanguageContract(unittest.TestCase):
             "escalation_max_chars": _parse_rust_int_const(esc_rs, "DEFAULT_ESCALATION_MAX_CHARS"),
             "no_escalation_filler": False,
             "bc_cooldown_chunks": None,
+            "harness_profile": None,
         }
         self.assertEqual(AUTHORITATIVE_CONTRACT["defaults"], expected_defaults)
         self.assertEqual(P1aRunSpec().to_rust_dict(), expected_defaults)
@@ -337,8 +338,9 @@ class TestP1aRunSpecCrossLanguageContract(unittest.TestCase):
         self.assertEqual(parsed_m3.escalation_max_chars, 450)
         self.assertFalse(parsed_m3.no_escalation_filler)
         self.assertIsNone(parsed_m3.bc_cooldown_chunks)
+        self.assertIsNone(parsed_m3.harness_profile)
 
-        # 3. Full new champion with all 22 Rust fields + adapter fields round-trips losslessly through JSON
+        # 3. Full new champion with all 23 Rust fields + adapter fields round-trips losslessly through JSON
         full_spec = P1aRunSpec(
             backend="cpu",
             precision="f32",
@@ -362,6 +364,7 @@ class TestP1aRunSpecCrossLanguageContract(unittest.TestCase):
             escalation_max_chars=320,
             no_escalation_filler=True,
             bc_cooldown_chunks=20,
+            harness_profile="profiles/candidate_harness.json",
             live_mic_conditioner=False,
         )
         champ_payload = {

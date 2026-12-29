@@ -23,7 +23,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
@@ -34,6 +34,7 @@ use std::{
 use std::{net::TcpListener, sync::atomic::AtomicBool};
 
 use burn::tensor::Device;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::BufReader as TokioBufReader,
@@ -41,7 +42,7 @@ use tokio::{
         TcpListener as TokioTcpListener, TcpStream as TokioTcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::{mpsc as tokio_mpsc, oneshot, watch},
+    sync::{RwLock as TokioRwLock, mpsc as tokio_mpsc, oneshot, watch},
 };
 
 use crate::http_codec::pcm_le_i16_bytes_to_f32;
@@ -58,6 +59,7 @@ use crate::{
     },
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
+    execution_harness::ExecutionHarness,
     live_mic::{LiveMicConditionerConfig, SessionSummaryJob},
     live_session::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
@@ -74,18 +76,22 @@ use crate::{
     p1a_gate::P1aGateConfigV2,
     p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage},
     p1a_run_spec::P1aRunSpec,
-    p1a_stepper::{DirectProbGateScorer, InMemoryP1aFrontModel, P1aFrontModel, P1aGateScorer},
+    p1a_stepper::{
+        DirectProbGateScorer, HarnessReloadArtifacts, InMemoryP1aFrontModel, P1aFrontModel,
+        P1aGateScorer, resolve_effective_clause_audio_config,
+    },
     p1a_transport::{
-        WsMessage, send_superseded_and_close_async, serve_http_or_validate_ws_upgrade,
-        spawn_ws_reader_task, write_server_push_async, write_service_unavailable_async,
-        write_ws_close_async, write_ws_handshake_async, write_ws_pong_async,
-        write_ws_server_msg_async, write_ws_with_timeout,
+        HttpJsonReply, WsMessage, send_superseded_and_close_async,
+        serve_http_or_validate_ws_upgrade_with_reload, spawn_ws_reader_task,
+        write_server_push_async, write_service_unavailable_async, write_ws_close_async,
+        write_ws_handshake_async, write_ws_pong_async, write_ws_server_msg_async,
+        write_ws_with_timeout,
     },
     p1a_turn_orchestrator::TurnOrchestrator,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     tool_router::{
         SystemOneToolRouter, ToolRouter, ToolRouterConfig, ToolRoutingMode,
-        compact_post_arbitrate_tool_defs, request_tool_chat_template_def,
+        compact_post_arbitrate_tool_defs_with_harness, request_tool_chat_template_def_with_harness,
     },
     tool_runtime::{
         DEFAULT_CONFIRMATION_TIMEOUT_SECS, FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache,
@@ -131,6 +137,7 @@ pub struct P1aToolRuntimeHandle {
     pub dump_route_features: Option<PathBuf>,
     pub flywheel_audio_dir: Option<PathBuf>,
     pub flywheel_audio_max_mb: u64,
+    pub harness: Arc<ExecutionHarness>,
 }
 
 impl Default for P1aToolRuntimeHandle {
@@ -151,6 +158,7 @@ impl Default for P1aToolRuntimeHandle {
             dump_route_features: None,
             flywheel_audio_dir: None,
             flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
+            harness: ExecutionHarness::shared_default(),
         }
     }
 }
@@ -359,6 +367,23 @@ pub trait P1aSessionPort: Send + Sync {
 
     /// Snapshot of runtime observability counters surfaced by `GET /api/health`.
     fn runtime_stats(&self) -> LiveSessionRuntimeStats;
+
+    /// Atomically reloads the active [`ExecutionHarness`] on the exclusive session worker thread
+    /// at an idle boundary (`active_connections == 0`), rebuilding prefix checkpoints, side-chain
+    /// backchannel clips, and pre-warmed filler clips.
+    fn reload_execution_harness<'a>(
+        &'a self,
+        _harness: Arc<ExecutionHarness>,
+        _tool_defs: Option<Vec<Value>>,
+        _prewarm_tool_fillers: bool,
+        _run_spec: P1aRunSpec,
+    ) -> P1aSessionFuture<'a, Result<HarnessReloadArtifacts>> {
+        Box::pin(async {
+            Err(DuplexError::Protocol(
+                "execution harness reload not supported by this session port".into(),
+            ))
+        })
+    }
 }
 
 enum WorkerCmd {
@@ -451,6 +476,13 @@ enum WorkerCmd {
         tool_spec: ToolSpec,
         user_text: String,
         reply: oneshot::Sender<Result<Option<ParsedToolCall>>>,
+    },
+    ReloadExecutionHarness {
+        harness: Arc<ExecutionHarness>,
+        tool_defs: Option<Vec<Value>>,
+        prewarm_tool_fillers: bool,
+        run_spec: P1aRunSpec,
+        reply: oneshot::Sender<Result<HarnessReloadArtifacts>>,
     },
 }
 
@@ -635,6 +667,24 @@ fn run_session_worker_loop<M, G>(
                 reply,
             } => {
                 let res = session.extract_single_tool_call(&tool_spec, &user_text);
+                let _ = reply.send(res);
+            }
+            WorkerCmd::ReloadExecutionHarness {
+                harness,
+                tool_defs,
+                prewarm_tool_fillers,
+                run_spec,
+                reply,
+            } => {
+                let res = session.reload_execution_harness(
+                    harness,
+                    tool_defs,
+                    prewarm_tool_fillers,
+                    &run_spec,
+                );
+                if let Ok(mut guard) = worker_stats.lock() {
+                    *guard = session.runtime_stats();
+                }
                 let _ = reply.send(res);
             }
         }
@@ -997,6 +1047,27 @@ impl P1aSessionPort for WorkerP1aSessionPort {
     fn runtime_stats(&self) -> LiveSessionRuntimeStats {
         self.runtime_stats.lock().map(|s| *s).unwrap_or_default()
     }
+
+    fn reload_execution_harness<'a>(
+        &'a self,
+        harness: Arc<ExecutionHarness>,
+        tool_defs: Option<Vec<Value>>,
+        prewarm_tool_fillers: bool,
+        run_spec: P1aRunSpec,
+    ) -> P1aSessionFuture<'a, Result<HarnessReloadArtifacts>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.send_cmd(WorkerCmd::ReloadExecutionHarness {
+                harness,
+                tool_defs,
+                prewarm_tool_fillers,
+                run_spec,
+                reply,
+            })?;
+            rx.await
+                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
+        })
+    }
 }
 
 struct ReadyMetadata {
@@ -1028,11 +1099,73 @@ pub struct P1aServerMetadata {
     pub tool_count: usize,
 }
 
+#[derive(Clone)]
+struct P1aServerHarnessState {
+    harness: Arc<ExecutionHarness>,
+    harness_profile: Option<PathBuf>,
+    first_clause_max_chars: usize,
+    clause_max_chars: usize,
+    filler_cache: Arc<FillerAudioCache>,
+    reload_count: u64,
+    last_reload_status: String,
+    last_reload_error: Option<String>,
+}
+
+impl P1aServerHarnessState {
+    fn initial(meta: &P1aServerMetadata, tool_runtime: &P1aToolRuntimeHandle) -> Self {
+        let effective_clause =
+            resolve_effective_clause_audio_config(&tool_runtime.harness, &meta.run_spec);
+        Self {
+            harness: Arc::clone(&tool_runtime.harness),
+            harness_profile: meta.run_spec.harness_profile.clone(),
+            first_clause_max_chars: effective_clause.first_clause_max_chars,
+            clause_max_chars: effective_clause.clause_max_chars,
+            filler_cache: Arc::clone(&tool_runtime.filler_cache),
+            reload_count: 0,
+            last_reload_status: "initial".to_string(),
+            last_reload_error: None,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct HarnessReloadRequest {
+    path: Option<PathBuf>,
+    harness_profile: Option<PathBuf>,
+    reset_to_default: bool,
+}
+
+fn compute_worker_tool_defs_for_harness(
+    tools_enabled: bool,
+    tool_registry: &ToolRegistry,
+    tool_router_enabled: bool,
+    routing_mode: ToolRoutingMode,
+    harness: &ExecutionHarness,
+) -> Vec<Value> {
+    let unified_pre_speak_active =
+        tool_router_enabled && routing_mode == ToolRoutingMode::UnifiedPreSpeak;
+    if !tools_enabled || unified_pre_speak_active {
+        Vec::new()
+    } else if tool_router_enabled && routing_mode == ToolRoutingMode::TwoStage {
+        vec![request_tool_chat_template_def_with_harness(harness)]
+    } else if tool_router_enabled {
+        compact_post_arbitrate_tool_defs_with_harness(
+            &tool_registry.specs_for_front_model(),
+            harness,
+        )
+    } else {
+        tool_registry.chat_template_tools()
+    }
+}
+
 struct P1aServerState {
     meta: P1aServerMetadata,
     active_ws_epoch: Arc<AtomicU64>,
     epoch_tx: watch::Sender<u64>,
     active_connections: Arc<AtomicUsize>,
+    session_reload_gate: Arc<TokioRwLock<()>>,
+    harness_state: Arc<RwLock<P1aServerHarnessState>>,
     event_logger: Arc<EventLogger>,
     route_feature_dumper: Arc<EventLogger>,
     flywheel_audio: Arc<FlywheelAudioRecorder>,
@@ -1068,6 +1201,11 @@ fn build_ready_message(
 fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
     let stats = state.session.runtime_stats();
     let spec = &state.meta.run_spec;
+    let h = state
+        .harness_state
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     P1aHealthResponse {
         ok: true,
         protocol: "p1a_continuous".into(),
@@ -1084,8 +1222,8 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
         audio_rep_penalty: spec.audio_rep_penalty,
         audio_rep_window: spec.audio_rep_window,
         text_rep_penalty: spec.text_rep_penalty,
-        first_clause_max_chars: spec.first_clause_max_chars,
-        clause_max_chars: spec.clause_max_chars,
+        first_clause_max_chars: h.first_clause_max_chars,
+        clause_max_chars: h.clause_max_chars,
         speak_mode: spec.speak_mode.as_str().into(),
         live_mic_conditioner: state.meta.live_mic_conditioner_enabled,
         tau_speak: state.meta.tau_speak,
@@ -1120,6 +1258,13 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
             .config()
             .model
             .clone(),
+        harness_fingerprint: h.harness.fingerprint().to_string(),
+        harness_name: h.harness.name().to_string(),
+        harness_schema_version: h.harness.schema_version(),
+        harness_profile: h.harness_profile.as_ref().map(|p| p.display().to_string()),
+        harness_reload_count: h.reload_count,
+        harness_last_reload_status: h.last_reload_status,
+        harness_last_reload_error: h.last_reload_error,
     }
 }
 
@@ -1127,8 +1272,286 @@ fn build_health_payload(state: &P1aServerState) -> Value {
     serde_json::to_value(build_health_response(state)).unwrap_or_else(|_| json!({ "ok": false }))
 }
 
+fn record_harness_reload_outcome(
+    state: &P1aServerState,
+    status: &str,
+    error: Option<String>,
+) -> P1aServerHarnessState {
+    let mut guard = state
+        .harness_state
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.last_reload_status = status.to_string();
+    guard.last_reload_error = error;
+    guard.clone()
+}
+
+fn harness_reload_error_reply(
+    status: u16,
+    reason: &'static str,
+    reload_status: &str,
+    err_msg: String,
+    active_connections: Option<usize>,
+    snap: &P1aServerHarnessState,
+) -> HttpJsonReply {
+    let mut payload = json!({
+        "ok": false,
+        "status": reload_status,
+        "error": err_msg,
+        "harness_fingerprint": snap.harness.fingerprint(),
+        "harness_name": snap.harness.name(),
+        "harness_schema_version": snap.harness.schema_version(),
+        "harness_profile": snap.harness_profile.as_ref().map(|p| p.display().to_string()),
+        "harness_reload_count": snap.reload_count,
+    });
+    if let Some(active) = active_connections {
+        payload["active_connections"] = json!(active);
+    }
+    HttpJsonReply {
+        status,
+        reason,
+        payload,
+    }
+}
+
+async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) -> HttpJsonReply {
+    let active_before = state.active_connections.load(Ordering::Acquire);
+    let Ok(_reload_write_guard) = state.session_reload_gate.try_write() else {
+        let active = active_before.max(state.active_connections.load(Ordering::Acquire));
+        let err_msg = format!(
+            "cannot reload execution harness while active duplex session(s) or another reload are in progress (active_connections={active})"
+        );
+        let snap = record_harness_reload_outcome(&state, "rejected_busy", Some(err_msg.clone()));
+        return harness_reload_error_reply(
+            409,
+            "Conflict",
+            "rejected_busy",
+            err_msg,
+            Some(active),
+            &snap,
+        );
+    };
+    let active_after = state.active_connections.load(Ordering::Acquire);
+    if active_after > 0 {
+        let err_msg = format!(
+            "cannot reload execution harness while active duplex session(s) exist (active_connections={active_after})"
+        );
+        let snap = record_harness_reload_outcome(&state, "rejected_busy", Some(err_msg.clone()));
+        return harness_reload_error_reply(
+            409,
+            "Conflict",
+            "rejected_busy",
+            err_msg,
+            Some(active_after),
+            &snap,
+        );
+    }
+
+    let req: HarnessReloadRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        HarnessReloadRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_msg = format!("invalid reload request JSON: {err}");
+                let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+                return harness_reload_error_reply(
+                    400,
+                    "Bad Request",
+                    "failed",
+                    err_msg,
+                    None,
+                    &snap,
+                );
+            }
+        }
+    };
+
+    let current_profile = state
+        .harness_state
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .harness_profile
+        .clone();
+
+    let explicit_path = match (req.path, req.harness_profile) {
+        (Some(p1), Some(p2)) if p1 != p2 => {
+            let err_msg = format!(
+                "conflicting 'path' ({}) and 'harness_profile' ({}) in reload request",
+                p1.display(),
+                p2.display()
+            );
+            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
+        }
+        (Some(p), _) | (_, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+
+    if req.reset_to_default && explicit_path.is_some() {
+        let err_msg =
+            "cannot combine 'reset_to_default: true' with 'path' or 'harness_profile'".to_string();
+        let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+        return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
+    }
+
+    let (new_harness, next_profile) = if req.reset_to_default {
+        (ExecutionHarness::shared_default(), None)
+    } else {
+        let Some(target_path) = explicit_path.or(current_profile) else {
+            let err_msg = "no harness_profile configured and no 'path' provided in reload request"
+                .to_string();
+            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
+        };
+        if target_path.to_string_lossy().trim().is_empty() {
+            let err_msg = "harness reload 'path' must not be empty".to_string();
+            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
+        }
+        let load_path = target_path.clone();
+        let loaded =
+            tokio::task::spawn_blocking(move || ExecutionHarness::load_from_file(&load_path))
+                .await
+                .map_err(|e| format!("harness file loader task failed: {e}"))
+                .and_then(|res| res.map_err(|e| e.to_string()));
+        match loaded {
+            Ok(harness) => (Arc::new(harness), Some(target_path)),
+            Err(err_msg) => {
+                let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+                return harness_reload_error_reply(
+                    400,
+                    "Bad Request",
+                    "failed",
+                    err_msg,
+                    None,
+                    &snap,
+                );
+            }
+        }
+    };
+
+    let worker_tool_defs = compute_worker_tool_defs_for_harness(
+        state.meta.tools_enabled,
+        &state.tool_runtime.registry,
+        state.meta.tools_enabled && state.tool_runtime.tool_router.is_enabled(),
+        state.tool_runtime.tool_router.routing_mode(),
+        &new_harness,
+    );
+
+    let artifacts = match state
+        .session
+        .reload_execution_harness(
+            Arc::clone(&new_harness),
+            Some(worker_tool_defs),
+            state.meta.tools_enabled,
+            state.meta.run_spec.clone(),
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let err_msg = format!("execution harness worker reload failed: {err}");
+            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            return harness_reload_error_reply(
+                500,
+                "Internal Server Error",
+                "failed",
+                err_msg,
+                None,
+                &snap,
+            );
+        }
+    };
+
+    // Commit refreshed server-side runtime caches and harness references atomically.
+    let tool_filler_count = artifacts.tool_filler_clips.len();
+    let thinking_filler_count = artifacts.thinking_filler_clips.len();
+    let new_filler_cache = Arc::new(FillerAudioCache::from_tool_and_thinking_clips_with_harness(
+        artifacts.tool_filler_clips,
+        artifacts.thinking_filler_clips,
+        &new_harness,
+    ));
+    state
+        .tool_runtime
+        .tool_router
+        .update_harness(Arc::clone(&new_harness));
+    state
+        .tool_runtime
+        .escalation_provider
+        .update_harness(Arc::clone(&new_harness));
+    state
+        .tool_runtime
+        .background_hub
+        .set_harness(Arc::clone(&new_harness));
+    state
+        .tool_runtime
+        .summary_coordinator
+        .set_harness(Arc::clone(&new_harness));
+    state.event_logger.set_harness(Arc::clone(&new_harness));
+
+    let committed = {
+        let mut guard = state
+            .harness_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.harness = Arc::clone(&new_harness);
+        guard.harness_profile = next_profile;
+        guard.first_clause_max_chars = artifacts.clause_audio_cfg.first_clause_max_chars;
+        guard.clause_max_chars = artifacts.clause_audio_cfg.clause_max_chars;
+        guard.filler_cache = new_filler_cache;
+        guard.reload_count = guard.reload_count.saturating_add(1);
+        guard.last_reload_status = "reloaded".to_string();
+        guard.last_reload_error = None;
+        guard.clone()
+    };
+
+    state.event_logger.log(
+        state.active_ws_epoch.load(Ordering::Acquire),
+        "harness_reloaded",
+        json!({
+            "harness_fingerprint": committed.harness.fingerprint(),
+            "harness_name": committed.harness.name(),
+            "harness_schema_version": committed.harness.schema_version(),
+            "harness_profile": committed.harness_profile.as_ref().map(|p| p.display().to_string()),
+            "harness_reload_count": committed.reload_count,
+            "prefix_revision": artifacts.prefix_revision,
+            "backchannel_clip_count": artifacts.backchannel_clip_count,
+            "tool_filler_count": tool_filler_count,
+            "thinking_filler_count": thinking_filler_count,
+        }),
+    );
+
+    HttpJsonReply {
+        status: 200,
+        reason: "OK",
+        payload: json!({
+            "ok": true,
+            "status": "reloaded",
+            "harness_fingerprint": committed.harness.fingerprint(),
+            "harness_name": committed.harness.name(),
+            "harness_schema_version": committed.harness.schema_version(),
+            "harness_profile": committed.harness_profile.as_ref().map(|p| p.display().to_string()),
+            "harness_reload_count": committed.reload_count,
+            "prefix_revision": artifacts.prefix_revision,
+            "backchannel_clip_count": artifacts.backchannel_clip_count,
+            "tool_filler_count": tool_filler_count,
+            "thinking_filler_count": thinking_filler_count,
+            "first_clause_max_chars": committed.first_clause_max_chars,
+            "clause_max_chars": committed.clause_max_chars,
+        }),
+    }
+}
+
 struct ActiveConnGuard {
     counter: Arc<AtomicUsize>,
+}
+
+impl ActiveConnGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
 }
 
 impl Drop for ActiveConnGuard {
@@ -1153,6 +1576,12 @@ async fn handle_ws_session_async(
     state: Arc<P1aServerState>,
     client_key: &str,
 ) {
+    // Acquire shared read guard BEFORE incrementing active_connections or handshaking so
+    // an idle-only reload cannot overlap with a WebSocket duplex session, and any incoming
+    // session waits cleanly for an in-flight reload to commit before starting.
+    let _ws_reload_guard = state.session_reload_gate.read().await;
+    let _ws_conn_guard = ActiveConnGuard::enter(Arc::clone(&state.active_connections));
+
     if write_ws_handshake_async(&mut writer, client_key)
         .await
         .is_err()
@@ -1210,16 +1639,28 @@ async fn handle_ws_session_async(
         return;
     }
 
+    let (active_harness, active_filler_cache) = {
+        let g = state
+            .harness_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (Arc::clone(&g.harness), Arc::clone(&g.filler_cache))
+    };
+    let mut session_tool_runtime = state.tool_runtime.clone();
+    session_tool_runtime.filler_cache = active_filler_cache;
+    session_tool_runtime.harness = Arc::clone(&active_harness);
+
     let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
-    let orchestrator = TurnOrchestrator::new(
+    let orchestrator = TurnOrchestrator::new_with_harness(
         my_epoch,
         Arc::clone(&state.active_ws_epoch),
         state.meta.tools_enabled,
         Arc::clone(&state.session),
-        state.tool_runtime.clone(),
+        session_tool_runtime,
         Arc::clone(&state.event_logger),
         Arc::clone(&state.route_feature_dumper),
         Arc::clone(&state.flywheel_audio),
+        active_harness,
         push_tx,
     );
 
@@ -1431,9 +1872,13 @@ async fn handle_client_async(stream: TokioTcpStream, state: Arc<P1aServerState>)
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
 
-    if let Some(ws_key) = serve_http_or_validate_ws_upgrade(&mut reader, &mut write_half, || {
-        build_health_payload(&state)
-    })
+    let state_for_reload = Arc::clone(&state);
+    if let Some(ws_key) = serve_http_or_validate_ws_upgrade_with_reload(
+        &mut reader,
+        &mut write_half,
+        || build_health_payload(&state),
+        move |body| handle_harness_reload_async(state_for_reload, body),
+    )
     .await
     {
         handle_ws_session_async(reader, write_half, state, &ws_key).await;
@@ -1472,20 +1917,30 @@ pub async fn serve_p1a_async_with_tools(
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
     session.attach_pending_announcements(tool_runtime.background_hub.announcements().clone());
-    let event_logger = Arc::new(EventLogger::open(log_file)?);
+    let event_logger = Arc::new(EventLogger::open_with_harness(
+        log_file,
+        Arc::clone(&tool_runtime.harness),
+    )?);
     let route_feature_dumper =
         Arc::new(EventLogger::open(tool_runtime.dump_route_features.clone())?);
     let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(
         tool_runtime.flywheel_audio_dir.clone(),
         tool_runtime.flywheel_audio_max_mb,
     )?);
-    let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_tcp_conns = Arc::new(AtomicUsize::new(0));
+    let active_ws_conns = Arc::new(AtomicUsize::new(0));
+    let harness_state = Arc::new(RwLock::new(P1aServerHarnessState::initial(
+        &meta,
+        &tool_runtime,
+    )));
     let (epoch_tx, _epoch_rx) = watch::channel(0u64);
     let state = Arc::new(P1aServerState {
         meta,
         active_ws_epoch: Arc::new(AtomicU64::new(0)),
         epoch_tx,
-        active_connections: Arc::clone(&active_conns),
+        active_connections: active_ws_conns,
+        session_reload_gate: Arc::new(TokioRwLock::new(())),
+        harness_state,
         event_logger,
         route_feature_dumper,
         flywheel_audio,
@@ -1524,14 +1979,14 @@ pub async fn serve_p1a_async_with_tools(
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
-        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        let prev = active_tcp_conns.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNS {
-            active_conns.fetch_sub(1, Ordering::AcqRel);
+            active_tcp_conns.fetch_sub(1, Ordering::AcqRel);
             write_service_unavailable_async(&mut stream).await;
             continue;
         }
         let conn_guard = ActiveConnGuard {
-            counter: Arc::clone(&active_conns),
+            counter: Arc::clone(&active_tcp_conns),
         };
         let state_clone = Arc::clone(&state);
         tokio::spawn(async move {
@@ -1594,6 +2049,7 @@ pub fn serve_p1a_listener(
 pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     config.run_spec.validate()?;
     let worker_policy = config.run_spec.front_model_policy()?;
+    let startup_harness = config.run_spec.load_execution_harness()?;
 
     let rt = build_p1a_tokio_runtime()?;
     let mut tool_registry = if config.tools_enabled {
@@ -1620,7 +2076,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         .as_ref()
         .map_or(0, McpClientManager::server_count);
     let tool_registry = Arc::new(tool_registry);
-    let background_hub = Arc::new(BackgroundTaskHub::new(config.backend_delegation.clone()));
+    let background_hub = Arc::new(BackgroundTaskHub::with_harness(
+        config.backend_delegation.clone(),
+        Arc::clone(&startup_harness),
+    ));
     let worker_announcements = background_hub.announcements().clone();
 
     let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
@@ -1636,21 +2095,20 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let worker_tools_enabled = config.tools_enabled;
     // In `UnifiedPreSpeak` mode, 2B main KV completely removes `<tools>` (clean 36-tok no-tool
     // system prompt) so 2B never hallucinates `<tool_call>` XML; routing happens before speaking.
-    let worker_tool_defs = if !config.tools_enabled || unified_pre_speak_active {
-        Vec::new()
-    } else if tool_router_enabled && tool_router_cfg.routing_mode == ToolRoutingMode::TwoStage {
-        vec![request_tool_chat_template_def()]
-    } else if tool_router_enabled {
-        compact_post_arbitrate_tool_defs(&tool_registry.specs_for_front_model())
-    } else {
-        tool_registry.chat_template_tools()
-    };
+    let worker_tool_defs = compute_worker_tool_defs_for_harness(
+        config.tools_enabled,
+        &tool_registry,
+        tool_router_enabled,
+        tool_router_cfg.routing_mode,
+        &startup_harness,
+    );
 
     let worker_model_dir = config.model_dir.clone();
     let worker_gates_path = config.gates_path.clone();
     let worker_device = config.device.clone();
     let worker_run_spec = config.run_spec.clone();
     let worker_mic_cfg = config.live_mic_conditioner;
+    let worker_harness = Arc::clone(&startup_harness);
 
     thread::Builder::new()
         .name("lfm3-duplex-p1a-gpu".into())
@@ -1658,16 +2116,19 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             let worker_precision = worker_run_spec.precision_value();
             let load_t0 = Instant::now();
             eprintln!(
-                "[lfm3-duplex serve-p1a] Loading model={} gates={} ({worker_precision:?}, device={worker_device:?}, policy={worker_policy}, tools_enabled={worker_tools_enabled})",
+                "[lfm3-duplex serve-p1a] Loading model={} gates={} ({worker_precision:?}, device={worker_device:?}, policy={worker_policy}, tools_enabled={worker_tools_enabled}, harness={}#{})",
                 worker_model_dir.display(),
                 worker_gates_path.display(),
+                worker_harness.name(),
+                worker_harness.short_fingerprint(),
             );
-            let mut engine = match P1aDuplexEngine::load(
+            let mut engine = match P1aDuplexEngine::load_with_harness(
                 &worker_model_dir,
                 &worker_gates_path,
                 worker_precision,
                 &worker_device,
                 worker_policy,
+                worker_harness,
             ) {
                 Ok(engine) => engine,
                 Err(err) => {
@@ -1802,6 +2263,13 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.gates_path.display().to_string());
 
+    // Preserve CLI-supplied clause budgets in `meta.run_spec` so subsequent idle reloads can
+    // distinguish explicit CLI overrides from startup harness defaults; active clause limits are
+    // tracked in `P1aServerHarnessState` and surfaced via `/api/health`.
+    let mut meta_run_spec = ready.run_spec.clone();
+    meta_run_spec.first_clause_max_chars = config.run_spec.first_clause_max_chars;
+    meta_run_spec.clause_max_chars = config.run_spec.clause_max_chars;
+
     let meta = P1aServerMetadata {
         model_name,
         gates_name,
@@ -1810,25 +2278,33 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         tau_speak: ready.tau_speak,
         tau_bc: ready.tau_bc,
         tau_barge: ready.tau_barge,
-        run_spec: ready.run_spec.clone(),
+        run_spec: meta_run_spec,
         live_mic_conditioner_enabled: config.live_mic_conditioner.enabled,
         tools_enabled: ready.tools_enabled,
         tool_count: tool_registry.front_model_tool_count(),
     };
-    let summary_coordinator = Arc::new(SessionSummaryCoordinator::new(Some(
-        config.backend_delegation.clone(),
-    )));
+    let summary_coordinator = Arc::new(SessionSummaryCoordinator::with_harness(
+        Some(config.backend_delegation.clone()),
+        Arc::clone(&startup_harness),
+    ));
     let tool_router: Arc<dyn ToolRouter> = if config.tools_enabled {
-        Arc::new(SystemOneToolRouter::new(tool_router_cfg.clone()))
+        Arc::new(SystemOneToolRouter::with_harness(
+            tool_router_cfg.clone(),
+            Arc::clone(&startup_harness),
+        ))
     } else {
-        Arc::new(SystemOneToolRouter::new(ToolRouterConfig::disabled()))
+        Arc::new(SystemOneToolRouter::with_harness(
+            ToolRouterConfig::disabled(),
+            Arc::clone(&startup_harness),
+        ))
     };
     let escalation_cfg = config.run_spec.model_escalation_config(
         &config.backend_delegation.base_url,
         config.backend_delegation.api_key.clone(),
     );
-    let escalation_provider: Arc<dyn EscalationStreamProvider> =
-        Arc::new(MagpieSseEscalationProvider::new(escalation_cfg));
+    let escalation_provider: Arc<dyn EscalationStreamProvider> = Arc::new(
+        MagpieSseEscalationProvider::with_harness(escalation_cfg, Arc::clone(&startup_harness)),
+    );
     let (effective_log_file, effective_route_features, effective_flywheel_audio_dir) =
         resolve_flywheel_paths(
             config.flywheel_dir.as_deref(),
@@ -1840,9 +2316,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         registry: tool_registry,
         tool_router,
         escalation_provider,
-        filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips(
+        filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips_with_harness(
             ready.filler_clips,
             ready.thinking_filler_clips,
+            &startup_harness,
         )),
         filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
         confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
@@ -1853,6 +2330,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         dump_route_features: effective_route_features,
         flywheel_audio_dir: effective_flywheel_audio_dir,
         flywheel_audio_max_mb: config.flywheel_audio_max_mb.max(1),
+        harness: startup_harness,
     };
     let session: Arc<dyn P1aSessionPort> =
         Arc::new(WorkerP1aSessionPort::from_channel(cmd_tx, runtime_stats));
@@ -2219,33 +2697,41 @@ mod tests {
         assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
 
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
-        let state = P1aServerState {
-            meta: P1aServerMetadata {
-                model_name: "v19_merged_model".into(),
-                gates_name: "gates.safetensors".into(),
-                loop_depth: 1,
-                barge_enc_dim: 2048,
-                tau_speak: 0.48,
-                tau_bc: 0.52,
-                tau_barge: 0.60,
-                run_spec: P1aRunSpec {
-                    backend: P1aBackend::Metal,
-                    precision: P1aPrecision::F16,
-                    speak_mode: SpeakMode::ClauseAudio,
-                    ..P1aRunSpec::default()
-                },
-                live_mic_conditioner_enabled: true,
-                tools_enabled: true,
-                tool_count: 1,
+        let tool_runtime = P1aToolRuntimeHandle::default();
+        let meta = P1aServerMetadata {
+            model_name: "v19_merged_model".into(),
+            gates_name: "gates.safetensors".into(),
+            loop_depth: 1,
+            barge_enc_dim: 2048,
+            tau_speak: 0.48,
+            tau_bc: 0.52,
+            tau_barge: 0.60,
+            run_spec: P1aRunSpec {
+                backend: P1aBackend::Metal,
+                precision: P1aPrecision::F16,
+                speak_mode: SpeakMode::ClauseAudio,
+                ..P1aRunSpec::default()
             },
+            live_mic_conditioner_enabled: true,
+            tools_enabled: true,
+            tool_count: 1,
+        };
+        let harness_state = Arc::new(RwLock::new(P1aServerHarnessState::initial(
+            &meta,
+            &tool_runtime,
+        )));
+        let state = P1aServerState {
+            meta,
             active_ws_epoch: Arc::new(AtomicU64::new(1)),
             epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(2)),
+            session_reload_gate: Arc::new(TokioRwLock::new(())),
+            harness_state,
             event_logger: logger,
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
             session,
-            tool_runtime: P1aToolRuntimeHandle::default(),
+            tool_runtime,
         };
         let health = build_health_payload(&state);
         assert_eq!(health["ok"], true);
@@ -2299,16 +2785,23 @@ mod tests {
             tool_count: 1,
         };
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
+        let tool_runtime = P1aToolRuntimeHandle::default();
+        let harness_state = Arc::new(RwLock::new(P1aServerHarnessState::initial(
+            &meta,
+            &tool_runtime,
+        )));
         let state = P1aServerState {
             meta: meta.clone(),
             active_ws_epoch: Arc::new(AtomicU64::new(1)),
             epoch_tx,
             active_connections: Arc::new(AtomicUsize::new(1)),
+            session_reload_gate: Arc::new(TokioRwLock::new(())),
+            harness_state,
             event_logger: Arc::new(EventLogger::open(None).unwrap()),
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
             session: spawn_idle_test_port(0.45),
-            tool_runtime: P1aToolRuntimeHandle::default(),
+            tool_runtime,
         };
 
         let health = build_health_payload(&state);
@@ -2357,10 +2850,24 @@ mod tests {
             "tool_routing_mode",
             "escalation_enabled",
             "escalation_model",
+            "harness_fingerprint",
+            "harness_name",
+            "harness_schema_version",
+            "harness_profile",
+            "harness_reload_count",
+            "harness_last_reload_status",
+            "harness_last_reload_error",
         ]
         .into_iter()
         .collect();
         assert_eq!(health_keys, expected_health_keys);
+        assert_eq!(
+            health["harness_fingerprint"],
+            ExecutionHarness::shared_default().fingerprint()
+        );
+        assert_eq!(health["harness_reload_count"], 0);
+        assert_eq!(health["harness_last_reload_status"], "initial");
+        assert!(health["harness_last_reload_error"].is_null());
         assert_eq!(health["tools_enabled"], true);
         assert_eq!(health["tool_count"], 1);
         assert_eq!(health["mcp_server_count"], 0);
@@ -2875,20 +3382,29 @@ mod tests {
             session: Arc<dyn P1aSessionPort>,
             tool_runtime: P1aToolRuntimeHandle,
         ) -> Self {
+            let mut meta = test_metadata();
+            meta.tool_count = tool_runtime.registry.front_model_tool_count();
+            Self::start_with_meta_and_tools(session, meta, tool_runtime, None).await
+        }
+
+        async fn start_with_meta_and_tools(
+            session: Arc<dyn P1aSessionPort>,
+            meta: P1aServerMetadata,
+            tool_runtime: P1aToolRuntimeHandle,
+            log_file: Option<PathBuf>,
+        ) -> Self {
             let listener = TokioTcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind async loopback 127.0.0.1:0");
             let addr = listener.local_addr().expect("local_addr");
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let mut meta = test_metadata();
-            meta.tool_count = tool_runtime.registry.front_model_tool_count();
             let task = tokio::spawn(async move {
                 let _ = serve_p1a_async_with_tools(
                     listener,
                     meta,
                     session,
                     tool_runtime,
-                    None,
+                    log_file,
                     Some(shutdown_rx),
                 )
                 .await;
@@ -6127,5 +6643,559 @@ mod tests {
                 && html.contains("crossfadeSec = 0.040"),
             "p1a_ui.html must implement 40 ms soft crossfade from filler to first reply clause"
         );
+    }
+
+    async fn http_json_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, Value) {
+        let mut stream = TokioTcpStream::connect(addr).await.expect("connect http");
+        let payload = body.unwrap_or("");
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        };
+        stream.write_all(req.as_bytes()).await.expect("write http");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.expect("read http");
+        let (head, body_str) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+        let status: u16 = head
+            .lines()
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status");
+        let json_val: Value = serde_json::from_str(body_str).expect("JSON response body");
+        (status, json_val)
+    }
+
+    fn write_temp_harness_file(tag: &str, json_body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lfm3_duplex_harness_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp harness dir");
+        let path = dir.join("harness.json");
+        std::fs::write(&path, json_body).expect("write harness json");
+        path
+    }
+
+    #[tokio::test]
+    async fn harness_startup_profile_and_idle_reload_refresh_health_caches_routers_and_ws_session()
+    {
+        let profile_v1 = write_temp_harness_file(
+            "v1",
+            r#"{
+                "name": "profile-alpha-v1",
+                "clause_audio": {
+                    "first_clause_max_chars": 10,
+                    "clause_max_chars": 22
+                },
+                "backchannel": {
+                    "phrases": ["明白啦"]
+                },
+                "fillers": {
+                    "tool_phrases": ["好嘞我马上查。"],
+                    "thinking_phrases": ["我想一想。", "稍等一秒。"]
+                },
+                "pronunciation": {
+                    "entries": {
+                        "CUDA": "库达"
+                    }
+                }
+            }"#,
+        );
+        let profile_v2 = write_temp_harness_file(
+            "v2",
+            r#"{
+                "name": "profile-beta-v2",
+                "clause_audio": {
+                    "first_clause_max_chars": 16,
+                    "clause_max_chars": 34
+                },
+                "backchannel": {
+                    "phrases": ["收到咯", "嗯哼"]
+                },
+                "fillers": {
+                    "tool_phrases": ["马上帮你看。", "请稍等哦。"],
+                    "thinking_phrases": ["让我理一理。", "嗯我想想。", "稍微梳理下。", "好我看看。"]
+                },
+                "pronunciation": {
+                    "entries": {
+                        "Metal": "美特尔"
+                    }
+                }
+            }"#,
+        );
+
+        let h1 = Arc::new(ExecutionHarness::load_from_file(&profile_v1).expect("load v1"));
+        let h2 = Arc::new(ExecutionHarness::load_from_file(&profile_v2).expect("load v2"));
+        assert_ne!(h1.fingerprint(), h2.fingerprint());
+
+        // Scripted signals: 2 voiced chunks + 1 backchannel trigger on chunk 2 (for session 1 & session 2).
+        let bc_signals = || {
+            vec![
+                ScriptedChunkSignal::default(),
+                ScriptedChunkSignal::default(),
+                ScriptedChunkSignal {
+                    p_bc: 0.95,
+                    p_spk: 0.02,
+                    p_barge: 0.0,
+                },
+                ScriptedChunkSignal::default(),
+                ScriptedChunkSignal::default(),
+                ScriptedChunkSignal {
+                    p_bc: 0.95,
+                    p_spk: 0.02,
+                    p_barge: 0.0,
+                },
+            ]
+        };
+        let bc_gate_cfg = P1aGateConfigV2 {
+            bc_min_turn_chunks: 1,
+            bc_min_silence_chunks: 0,
+            bc_cooldown_chunks: 0,
+            ..test_gate_cfg()
+        };
+        let front = InMemoryP1aFrontModel::new(bc_signals(), []).with_harness(Arc::clone(&h1));
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(bc_gate_cfg),
+            SpeakMode::ClauseAudio,
+            h1.clause_audio_config(),
+            42,
+            0.4,
+        )
+        .expect("build real LiveP1aSession");
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn real worker"));
+
+        let router = Arc::new(SystemOneToolRouter::with_harness(
+            ToolRouterConfig::disabled(),
+            Arc::clone(&h1),
+        ));
+        let escalation = Arc::new(MagpieSseEscalationProvider::with_harness(
+            ModelEscalationConfig::disabled(),
+            Arc::clone(&h1),
+        ));
+        let bg_hub = Arc::new(BackgroundTaskHub::with_harness(
+            BackendDelegationConfig::default(),
+            Arc::clone(&h1),
+        ));
+        let summary_coord = Arc::new(SessionSummaryCoordinator::with_harness(
+            None,
+            Arc::clone(&h1),
+        ));
+        let tool_runtime = P1aToolRuntimeHandle {
+            tool_router: Arc::clone(&router) as Arc<dyn ToolRouter>,
+            escalation_provider: Arc::clone(&escalation) as Arc<dyn EscalationStreamProvider>,
+            background_hub: Arc::clone(&bg_hub),
+            summary_coordinator: Arc::clone(&summary_coord),
+            harness: Arc::clone(&h1),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let mut meta = test_metadata();
+        meta.run_spec.harness_profile = Some(profile_v1.clone());
+        let log_path = profile_v1.parent().unwrap().join("events.jsonl");
+
+        let server = AsyncLoopbackServer::start_with_meta_and_tools(
+            port,
+            meta,
+            tool_runtime,
+            Some(log_path.clone()),
+        )
+        .await;
+
+        // 1. Startup `/api/health` exposes external profile fingerprint, name, clause caps, and idle status.
+        let (st0, health0) = http_json_request(server.addr, "GET", "/api/health", None).await;
+        assert_eq!(st0, 200);
+        assert_eq!(health0["active_connections"], 0);
+        assert_eq!(health0["harness_fingerprint"], h1.fingerprint());
+        assert_eq!(health0["harness_name"], "profile-alpha-v1");
+        assert_eq!(health0["harness_schema_version"], 1);
+        assert_eq!(health0["harness_profile"], profile_v1.display().to_string());
+        assert_eq!(health0["harness_reload_count"], 0);
+        assert_eq!(health0["harness_last_reload_status"], "initial");
+        assert!(health0["harness_last_reload_error"].is_null());
+        assert_eq!(health0["first_clause_max_chars"], 10);
+        assert_eq!(health0["clause_max_chars"], 22);
+
+        // 2. Idle reload (`active_connections == 0`) switches to profile_v2 cleanly.
+        let body_v2 = json!({ "path": profile_v2.display().to_string() }).to_string();
+        let (st1, reload1) =
+            http_json_request(server.addr, "POST", "/api/harness/reload", Some(&body_v2)).await;
+        assert_eq!(st1, 200, "idle reload failed: {reload1}");
+        assert_eq!(reload1["ok"], true);
+        assert_eq!(reload1["status"], "reloaded");
+        assert_eq!(reload1["harness_fingerprint"], h2.fingerprint());
+        assert_eq!(reload1["harness_name"], "profile-beta-v2");
+        assert_eq!(reload1["harness_reload_count"], 1);
+        assert_eq!(reload1["prefix_revision"], 2);
+        assert_eq!(reload1["backchannel_clip_count"], 2);
+        assert_eq!(reload1["tool_filler_count"], 2);
+        assert_eq!(reload1["thinking_filler_count"], 4);
+
+        // Router, escalation provider, background hub, summary coordinator, and /api/health all updated.
+        assert_eq!(router.harness().fingerprint(), h2.fingerprint());
+        assert_eq!(escalation.harness().fingerprint(), h2.fingerprint());
+        assert_eq!(bg_hub.harness().fingerprint(), h2.fingerprint());
+        assert_eq!(summary_coord.harness().fingerprint(), h2.fingerprint());
+        let (st2, health1) = http_json_request(server.addr, "GET", "/api/health", None).await;
+        assert_eq!(st2, 200);
+        assert_eq!(health1["harness_fingerprint"], h2.fingerprint());
+        assert_eq!(health1["harness_name"], "profile-beta-v2");
+        assert_eq!(health1["harness_profile"], profile_v2.display().to_string());
+        assert_eq!(health1["harness_reload_count"], 1);
+        assert_eq!(health1["harness_last_reload_status"], "reloaded");
+        assert!(health1["harness_last_reload_error"].is_null());
+        assert_eq!(health1["first_clause_max_chars"], 16);
+        assert_eq!(health1["clause_max_chars"], 34);
+
+        // 3. New WS session immediately uses the reloaded backchannel clip ("收到咯")!
+        {
+            let mut ws = AsyncTestWsClient::connect(server.addr, "RELOADWSKEY00000000001==").await;
+            assert!(matches!(
+                ws.recv_server_msg().await,
+                P1aServerMessage::Ready { .. }
+            ));
+            let voiced = test_voiced_bytes();
+            let mut saw_v2_bc = false;
+            for _ in 0..3 {
+                ws.send_binary(&voiced).await;
+                let msg = ws.recv_server_msg().await;
+                if let P1aServerMessage::Telemetry {
+                    event, text_delta, ..
+                } = msg
+                    && event.as_deref() == Some("BACKCHANNEL")
+                {
+                    assert_eq!(text_delta, "收到咯");
+                    saw_v2_bc = true;
+                    // Drain the binary backchannel audio frame.
+                    assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
+                }
+            }
+            assert!(
+                saw_v2_bc,
+                "new WS session must use reloaded backchannel phrase"
+            );
+            ws.send_close().await;
+        }
+
+        // Wait briefly for WS disconnect to drop active_connections back to 0.
+        for _ in 0..30 {
+            let (_, h) = http_json_request(server.addr, "GET", "/api/health", None).await;
+            if h["active_connections"] == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 4. Modify profile_v2 in place and trigger bodyless `POST /api/harness/reload` (reloads mounted path).
+        std::fs::write(
+            &profile_v2,
+            r#"{
+                "name": "profile-beta-v2-inplace",
+                "backchannel": { "phrases": ["懂了呀"] }
+            }"#,
+        )
+        .expect("update profile_v2 in place");
+        let h3 = Arc::new(ExecutionHarness::load_from_file(&profile_v2).expect("load v2-inplace"));
+        let (st3, reload2) =
+            http_json_request(server.addr, "POST", "/api/harness/reload", None).await;
+        assert_eq!(st3, 200, "in-place reload failed: {reload2}");
+        assert_eq!(reload2["harness_fingerprint"], h3.fingerprint());
+        assert_eq!(reload2["harness_name"], "profile-beta-v2-inplace");
+        assert_eq!(reload2["harness_reload_count"], 2);
+        assert_eq!(reload2["prefix_revision"], 3);
+
+        // Verify structured `harness_reloaded` events were recorded.
+        let log_contents = std::fs::read_to_string(&log_path).expect("read events log");
+        assert!(log_contents.contains("\"event\":\"harness_reloaded\""));
+        assert!(log_contents.contains(h3.fingerprint()));
+
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(profile_v1.parent().unwrap());
+        let _ = std::fs::remove_dir_all(profile_v2.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn harness_reload_deterministically_rejected_while_ws_active_then_succeeds_when_idle() {
+        let profile_v1 = write_temp_harness_file(
+            "busy_v1",
+            r#"{
+                "name": "busy-v1",
+                "backchannel": { "phrases": ["初版应和"] }
+            }"#,
+        );
+        let profile_v2 = write_temp_harness_file(
+            "busy_v2",
+            r#"{
+                "name": "busy-v2",
+                "backchannel": { "phrases": ["新版应和"] }
+            }"#,
+        );
+        let h1 = Arc::new(ExecutionHarness::load_from_file(&profile_v1).expect("load v1"));
+        let h2 = Arc::new(ExecutionHarness::load_from_file(&profile_v2).expect("load v2"));
+
+        let signals = vec![
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal {
+                p_bc: 0.95,
+                p_spk: 0.02,
+                p_barge: 0.0,
+            },
+        ];
+        let bc_gate_cfg = P1aGateConfigV2 {
+            bc_min_turn_chunks: 1,
+            bc_min_silence_chunks: 0,
+            bc_cooldown_chunks: 0,
+            ..test_gate_cfg()
+        };
+        let front = InMemoryP1aFrontModel::new(signals, []).with_harness(Arc::clone(&h1));
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(bc_gate_cfg),
+            SpeakMode::ClauseAudio,
+            h1.clause_audio_config(),
+            42,
+            0.4,
+        )
+        .expect("build live");
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn worker"));
+        let tool_runtime = P1aToolRuntimeHandle {
+            harness: Arc::clone(&h1),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let mut meta = test_metadata();
+        meta.run_spec.harness_profile = Some(profile_v1.clone());
+
+        let server =
+            AsyncLoopbackServer::start_with_meta_and_tools(port, meta, tool_runtime, None).await;
+
+        // Open an active WebSocket duplex session.
+        let mut ws = AsyncTestWsClient::connect(server.addr, "BUSYWSKEY0000000000001==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        let (_, health_active) = http_json_request(server.addr, "GET", "/api/health", None).await;
+        assert_eq!(health_active["active_connections"], 1);
+
+        // Attempt reload while active_connections == 1 -> MUST return 409 Conflict immediately.
+        let body_v2 = json!({ "path": profile_v2.display().to_string() }).to_string();
+        let (st_busy, busy_resp) =
+            http_json_request(server.addr, "POST", "/api/harness/reload", Some(&body_v2)).await;
+        assert_eq!(st_busy, 409, "expected 409 Conflict, got {busy_resp}");
+        assert_eq!(busy_resp["ok"], false);
+        assert_eq!(busy_resp["status"], "rejected_busy");
+        assert_eq!(busy_resp["active_connections"], 1);
+        assert_eq!(busy_resp["harness_fingerprint"], h1.fingerprint());
+        assert_eq!(busy_resp["harness_reload_count"], 0);
+
+        // In-flight WS session continues uninterrupted with the original v1 harness!
+        let voiced = test_voiced_bytes();
+        let mut saw_v1_bc = false;
+        for _ in 0..3 {
+            ws.send_binary(&voiced).await;
+            let msg = ws.recv_server_msg().await;
+            if let P1aServerMessage::Telemetry {
+                event, text_delta, ..
+            } = msg
+                && event.as_deref() == Some("BACKCHANNEL")
+            {
+                assert_eq!(text_delta, "初版应和");
+                saw_v1_bc = true;
+                assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
+            }
+        }
+        assert!(saw_v1_bc, "in-flight WS call must stay undisturbed on v1");
+
+        // Close WS session and wait for idle (`active_connections == 0`).
+        ws.send_close().await;
+        drop(ws);
+        for _ in 0..30 {
+            let (_, h) = http_json_request(server.addr, "GET", "/api/health", None).await;
+            if h["active_connections"] == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Now idle reload MUST succeed with 200 OK.
+        let (st_ok, ok_resp) =
+            http_json_request(server.addr, "POST", "/api/harness/reload", Some(&body_v2)).await;
+        assert_eq!(st_ok, 200, "idle reload after disconnect failed: {ok_resp}");
+        assert_eq!(ok_resp["ok"], true);
+        assert_eq!(ok_resp["harness_fingerprint"], h2.fingerprint());
+        assert_eq!(ok_resp["harness_reload_count"], 1);
+
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(profile_v1.parent().unwrap());
+        let _ = std::fs::remove_dir_all(profile_v2.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn harness_reload_invalid_json_bad_params_and_worker_error_roll_back_cleanly() {
+        let valid_v1 = write_temp_harness_file(
+            "rb_v1",
+            r#"{
+                "name": "stable-v1",
+                "clause_audio": { "first_clause_max_chars": 11, "clause_max_chars": 25 },
+                "backchannel": { "phrases": ["稳定版"] }
+            }"#,
+        );
+        let corrupt_json = write_temp_harness_file("rb_corrupt", "{ not valid json !!!");
+        let invalid_param = write_temp_harness_file(
+            "rb_badparam",
+            r#"{
+                "name": "bad-param",
+                "clause_audio": { "first_clause_max_chars": 2 }
+            }"#,
+        );
+        let valid_v2 = write_temp_harness_file(
+            "rb_v2",
+            r#"{
+                "name": "candidate-v2",
+                "clause_audio": { "first_clause_max_chars": 15, "clause_max_chars": 30 },
+                "backchannel": { "phrases": ["候选版"] }
+            }"#,
+        );
+        let h1 = Arc::new(ExecutionHarness::load_from_file(&valid_v1).expect("load v1"));
+
+        // Inject a one-shot worker prewarm failure to verify full rollback when GPU prewarm fails.
+        let mut front = InMemoryP1aFrontModel::new([], []).with_harness(Arc::clone(&h1));
+        front.set_next_reload_error("simulated_prewarm_oom");
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(test_gate_cfg()),
+            SpeakMode::ClauseAudio,
+            h1.clause_audio_config(),
+            42,
+            0.4,
+        )
+        .expect("build live");
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn worker"));
+        let router = Arc::new(SystemOneToolRouter::with_harness(
+            ToolRouterConfig::disabled(),
+            Arc::clone(&h1),
+        ));
+        let tool_runtime = P1aToolRuntimeHandle {
+            tool_router: Arc::clone(&router) as Arc<dyn ToolRouter>,
+            harness: Arc::clone(&h1),
+            ..P1aToolRuntimeHandle::default()
+        };
+        let mut meta = test_metadata();
+        meta.run_spec.harness_profile = Some(valid_v1.clone());
+
+        let server =
+            AsyncLoopbackServer::start_with_meta_and_tools(port, meta, tool_runtime, None).await;
+
+        // 1. Corrupted JSON file -> 400 Bad Request, v1 untouched.
+        let (st_corrupt, resp_corrupt) = http_json_request(
+            server.addr,
+            "POST",
+            "/api/harness/reload",
+            Some(&json!({ "path": corrupt_json.display().to_string() }).to_string()),
+        )
+        .await;
+        assert_eq!(st_corrupt, 400);
+        assert_eq!(resp_corrupt["ok"], false);
+        assert_eq!(resp_corrupt["status"], "failed");
+        assert_eq!(resp_corrupt["harness_fingerprint"], h1.fingerprint());
+        assert_eq!(resp_corrupt["harness_reload_count"], 0);
+
+        // 2. Out-of-bounds parameter JSON -> 400 Bad Request, v1 untouched.
+        let (st_bad, resp_bad) = http_json_request(
+            server.addr,
+            "POST",
+            "/api/harness/reload",
+            Some(&json!({ "path": invalid_param.display().to_string() }).to_string()),
+        )
+        .await;
+        assert_eq!(st_bad, 400);
+        assert_eq!(resp_bad["ok"], false);
+        assert_eq!(resp_bad["harness_fingerprint"], h1.fingerprint());
+
+        // 3. Malformed HTTP request body -> 400 Bad Request, v1 untouched.
+        let (st_req, _) =
+            http_json_request(server.addr, "POST", "/api/harness/reload", Some("{broken")).await;
+        assert_eq!(st_req, 400);
+
+        // 4. Valid JSON file but worker prewarm fails -> 500 Internal Server Error, full rollback!
+        let (st_worker, resp_worker) = http_json_request(
+            server.addr,
+            "POST",
+            "/api/harness/reload",
+            Some(&json!({ "path": valid_v2.display().to_string() }).to_string()),
+        )
+        .await;
+        assert_eq!(st_worker, 500);
+        assert_eq!(resp_worker["ok"], false);
+        assert_eq!(resp_worker["status"], "failed");
+        assert!(
+            resp_worker["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("simulated_prewarm_oom")
+        );
+        assert_eq!(resp_worker["harness_fingerprint"], h1.fingerprint());
+        assert_eq!(resp_worker["harness_reload_count"], 0);
+
+        // Verify `/api/health` and router still hold v1 cleanly with zero partial mutation.
+        let (_, health) = http_json_request(server.addr, "GET", "/api/health", None).await;
+        assert_eq!(health["harness_fingerprint"], h1.fingerprint());
+        assert_eq!(health["harness_name"], "stable-v1");
+        assert_eq!(health["harness_profile"], valid_v1.display().to_string());
+        assert_eq!(health["harness_reload_count"], 0);
+        assert_eq!(health["harness_last_reload_status"], "failed");
+        assert!(health["harness_last_reload_error"].is_string());
+        assert_eq!(health["first_clause_max_chars"], 11);
+        assert_eq!(health["clause_max_chars"], 25);
+        assert_eq!(router.harness().fingerprint(), h1.fingerprint());
+
+        // 5. Subsequent retry of valid_v2 succeeds cleanly once the transient prewarm fault clears!
+        let h2 = Arc::new(ExecutionHarness::load_from_file(&valid_v2).expect("load v2"));
+        let (st_retry, resp_retry) = http_json_request(
+            server.addr,
+            "POST",
+            "/api/harness/reload",
+            Some(&json!({ "path": valid_v2.display().to_string() }).to_string()),
+        )
+        .await;
+        assert_eq!(st_retry, 200);
+        assert_eq!(resp_retry["harness_fingerprint"], h2.fingerprint());
+        assert_eq!(resp_retry["harness_reload_count"], 1);
+
+        server.stop().await;
+        for p in [valid_v1, corrupt_json, invalid_param, valid_v2] {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
     }
 }

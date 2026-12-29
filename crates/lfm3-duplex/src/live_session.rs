@@ -6,7 +6,12 @@
 //! compacted text history, and deferred post-turn isolated Chinese ASR through the `P1aStepHooks`
 //! seam.
 
-use std::{borrow::Cow, collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    sync::{Arc, RwLock},
+    time::Instant,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +21,7 @@ use crate::{
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::Result,
     eval_io::round3,
+    execution_harness::ExecutionHarness,
     live_mic::{
         LiveEchoGuard, LiveEchoGuardConfig, LiveHistoryEntry, LiveIdleLeadAction,
         LiveIdleLeadTracker, LiveMicConditioner, LiveMicConditionerConfig, LiveTextHistory,
@@ -27,11 +33,13 @@ use crate::{
         P1aDuplexEngine,
     },
     p1a_gate::CausalAcousticStateV2,
+    p1a_run_spec::P1aRunSpec,
     p1a_stepper::{
         BARGE_RING_CAPACITY, BargeInFilterDecision, BargeInTarget, BargeInYieldOutcome,
         CompactedHistoryPayload, CompletedClauseStats, ExternalSpeakCancellation,
-        KvCompactionStats, ListeningPreAction, P1aCoreMode, P1aCoreStepper, P1aFrontModel,
-        P1aGateScorer, P1aStepHooks, P1aStepOutput, SpeakStartContext, TurnEndKvAction,
+        HarnessReloadArtifacts, KvCompactionStats, ListeningPreAction, P1aCoreMode, P1aCoreStepper,
+        P1aFrontModel, P1aGateScorer, P1aStepHooks, P1aStepOutput, SpeakStartContext,
+        TurnEndKvAction,
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
     tool_runtime::{
@@ -1087,7 +1095,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
 /// `P1aCoreStepper` with `LiveP1aStepHooks` mounted; defaults to the production
 /// `OmniP1aFrontModel<Arc<P1aDuplexEngine>>` + `EngineGateScorer` adapters while accepting
 /// weight-free in-memory adapters via `LiveP1aSession::with_parts`.
-pub struct LiveP1aSession<M = OmniP1aFrontModel<Arc<P1aDuplexEngine>>, G = EngineGateScorer>
+pub struct LiveP1aSession<M = OmniP1aFrontModel<Arc<RwLock<P1aDuplexEngine>>>, G = EngineGateScorer>
 where
     M: P1aFrontModel,
     G: P1aGateScorer,
@@ -1105,12 +1113,12 @@ impl LiveP1aSession {
     /// Initializes a production live session primed with 80 ms silence on `AudioEncoderStream`
     /// and ready to accept continuous 160 ms 16 kHz microphone PCM chunks.
     pub fn new(engine: P1aDuplexEngine, seed: u64, audio_temperature: f32) -> Result<Self> {
-        let engine = Arc::new(engine);
         let speak_mode = engine.speak_mode();
         let clause_audio_cfg = engine.clause_audio_config();
-        let tok_engine = Arc::clone(&engine);
-        let front = OmniP1aFrontModel::new_live(Arc::clone(&engine), seed);
-        let gates = EngineGateScorer(engine);
+        let gates = EngineGateScorer(Arc::clone(&engine.gates));
+        let shared_engine = Arc::new(RwLock::new(engine));
+        let tok_engine = Arc::clone(&shared_engine);
+        let front = OmniP1aFrontModel::new_live(Arc::clone(&shared_engine), seed);
         let mut session = Self::with_parts(
             front,
             gates,
@@ -1124,18 +1132,16 @@ impl LiveP1aSession {
             .hooks_mut()
             .set_text_history_token_counter(Arc::new(move |text: &str| {
                 tok_engine
-                    .count_text_tokens(text)
+                    .read()
+                    .ok()
+                    .and_then(|eng| eng.count_text_tokens(text))
                     .unwrap_or_else(|| estimate_text_tokens(text))
             }));
         Ok(session)
     }
 
-    pub fn engine(&self) -> &P1aDuplexEngine {
-        self.stepper.front().engine()
-    }
-
-    pub fn harness(&self) -> &Arc<crate::execution_harness::ExecutionHarness> {
-        self.engine().harness()
+    pub fn harness(&self) -> Arc<ExecutionHarness> {
+        self.stepper.front().harness()
     }
 }
 
@@ -1755,6 +1761,27 @@ where
         user_text: &str,
     ) -> Result<Option<ParsedToolCall>> {
         self.stepper.extract_single_tool_call(tool_spec, user_text)
+    }
+
+    /// Atomically reloads the active [`ExecutionHarness`] on this idle session, rebuilding
+    /// prefix checkpoints, side-chain backchannels, and pre-warmed filler clips before resetting
+    /// the live stepper onto the new prefix snapshot. On failure, previous state is preserved.
+    pub fn reload_execution_harness(
+        &mut self,
+        harness: Arc<ExecutionHarness>,
+        tool_defs: Option<Vec<Value>>,
+        prewarm_tool_fillers: bool,
+        run_spec: &P1aRunSpec,
+    ) -> Result<HarnessReloadArtifacts> {
+        let artifacts = self.stepper.reload_execution_harness(
+            harness,
+            tool_defs,
+            prewarm_tool_fillers,
+            self.seed,
+            run_spec,
+        )?;
+        self.reset(Some(self.seed), None)?;
+        Ok(artifacts)
     }
 
     /// Processes exactly one 160 ms (2,560-sample @ 16 kHz) chunk through the unified

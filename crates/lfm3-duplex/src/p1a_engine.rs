@@ -13,10 +13,11 @@
 //!     of the last `barge_replay_chunks` (2 chunks = 320 ms) of user audio into the next listening turn.
 
 use std::{
-    borrow::{Borrow, Cow},
+    borrow::Cow,
     collections::{HashSet, VecDeque},
+    ops::Deref,
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, RwLock, RwLockReadGuard, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -54,8 +55,8 @@ use crate::{
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{
         AsrTranscriptionOutput, BackchannelClipRef, CompactedHistoryPayload, CompletedClauseStats,
-        KvCompactionStats, KvRebuildMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer,
-        SpeakStepResult,
+        HarnessReloadArtifacts, KvCompactionStats, KvRebuildMode, P1aCoreStepper, P1aFrontModel,
+        P1aGateScorer, SpeakStepResult, resolve_effective_clause_audio_config,
     },
     protocol::{
         AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
@@ -1246,8 +1247,9 @@ impl ClauseSpeakState {
 pub struct P1aDuplexEngine {
     pub(crate) model: OmniModel,
     pub(crate) chat_template: ChatTemplate,
+    config_json: Value,
     guard: FrontModelGuard,
-    pub(crate) gates: P1aGatesV2,
+    pub(crate) gates: Arc<P1aGatesV2>,
     pub(crate) tids: P1aTemplateIds,
     pub(crate) device: Device,
     pub(crate) precision: Precision,
@@ -1275,8 +1277,8 @@ pub struct P1aDuplexEngine {
     close_and_reopen_user_emb: Tensor<3>,
     text_end_emb: Tensor<3>,
     mixed_start_emb: Tensor<3>,
-    bc_clips: Vec<(String, Vec<Vec<u32>>)>,
-    pub(crate) bc_clips_pcm: Vec<(String, Vec<Vec<f32>>)>,
+    bc_clips: Arc<Vec<(String, Vec<Vec<u32>>)>>,
+    pub(crate) bc_clips_pcm: Arc<Vec<(String, Vec<Vec<f32>>)>>,
 }
 
 impl P1aDuplexEngine {
@@ -1343,8 +1345,9 @@ impl P1aDuplexEngine {
         let mut engine = Self {
             model,
             chat_template,
+            config_json,
             guard,
-            gates,
+            gates: Arc::new(gates),
             tids,
             device: device.clone(),
             precision,
@@ -1372,8 +1375,8 @@ impl P1aDuplexEngine {
             close_and_reopen_user_emb,
             text_end_emb,
             mixed_start_emb,
-            bc_clips: Vec::new(),
-            bc_clips_pcm: Vec::new(),
+            bc_clips: Arc::new(Vec::new()),
+            bc_clips_pcm: Arc::new(Vec::new()),
         };
         let no_tools_prefix_text = render_system_prefix_with_chat_template(
             &engine.chat_template,
@@ -1388,8 +1391,8 @@ impl P1aDuplexEngine {
         engine.tts_system_snapshot =
             engine.build_prefix_checkpoint(&engine.tids.audio_tts_system_prefix_ids, 1)?;
         let (bc_clips, bc_clips_pcm) = engine.prepare_sidechain_backchannels()?;
-        engine.bc_clips = bc_clips;
-        engine.bc_clips_pcm = bc_clips_pcm;
+        engine.bc_clips = Arc::new(bc_clips);
+        engine.bc_clips_pcm = Arc::new(bc_clips_pcm);
         engine.sync_device()?;
         Ok(engine)
     }
@@ -1438,28 +1441,34 @@ impl P1aDuplexEngine {
     }
 
     pub fn set_bc_cooldown_chunks(&mut self, chunks: usize) {
-        self.gates.config.bc_cooldown_chunks = chunks;
+        Arc::make_mut(&mut self.gates).config.bc_cooldown_chunks = chunks;
     }
 
     pub fn set_audio_temperature(&mut self, temp: f32) {
         if temp.is_finite() {
-            self.gates.config.audio_temperature = temp.clamp(0.0, 2.0);
+            Arc::make_mut(&mut self.gates).config.audio_temperature = temp.clamp(0.0, 2.0);
         }
     }
 
     pub fn set_audio_repetition_penalty(&mut self, penalty: f32) {
         if penalty.is_finite() {
-            self.gates.config.audio_repetition_penalty = penalty.max(1.0);
+            Arc::make_mut(&mut self.gates)
+                .config
+                .audio_repetition_penalty = penalty.max(1.0);
         }
     }
 
     pub fn set_audio_repetition_window(&mut self, window: usize) {
-        self.gates.config.audio_repetition_window = window;
+        Arc::make_mut(&mut self.gates)
+            .config
+            .audio_repetition_window = window;
     }
 
     pub fn set_text_repetition_penalty(&mut self, penalty: f32) {
         if penalty.is_finite() {
-            self.gates.config.text_repetition_penalty = penalty.max(1.0);
+            Arc::make_mut(&mut self.gates)
+                .config
+                .text_repetition_penalty = penalty.max(1.0);
         }
     }
 
@@ -1569,7 +1578,26 @@ impl P1aDuplexEngine {
         seed: u64,
         max_frames: usize,
     ) -> Result<(Vec<Vec<u32>>, Vec<f32>)> {
-        let mut tts = self.open_clause_tts(phrase)?;
+        self.synthesize_audio_only_raw_with(
+            phrase,
+            seed,
+            max_frames,
+            &self.tids,
+            &self.harness,
+            self.tts_system_snapshot.as_ref(),
+        )
+    }
+
+    fn synthesize_audio_only_raw_with(
+        &self,
+        phrase: &str,
+        seed: u64,
+        max_frames: usize,
+        tids: &P1aTemplateIds,
+        harness: &ExecutionHarness,
+        tts_system_snapshot: Option<&PrefixCheckpoint>,
+    ) -> Result<(Vec<Vec<u32>>, Vec<f32>)> {
+        let mut tts = self.open_clause_tts_with(phrase, tids, harness, tts_system_snapshot)?;
         let hidden_size = self.model.text.hidden_size();
         let audio_rep_win = self.gates.config.audio_repetition_window;
         let audio_sampling = AudioSampling {
@@ -1580,23 +1608,23 @@ impl P1aDuplexEngine {
         let mut rng = SplitMix64::new(seed);
         let mut frames: Vec<Vec<u32>> = Vec::new();
         for _ in 0..max_frames {
-            let mut order: Vec<usize> = (0..self.tids.num_codebooks).collect();
+            let mut order: Vec<usize> = (0..tids.num_codebooks).collect();
             rng.shuffle(&mut order);
             let hist_slice: Vec<Vec<u32>> = tts.audio_history.iter().cloned().collect();
             let codes = self.model.depth.sample_frame_with_history(
                 tts.h_last.clone().reshape([1, hidden_size]),
                 &order,
-                &self.tids.maskgit_schedule,
+                &tids.maskgit_schedule,
                 &hist_slice,
                 audio_sampling,
                 || rng.next_f64(),
             )?;
-            if codes.contains(&self.tids.audio_eos_code) {
+            if codes.contains(&tids.audio_eos_code) {
                 break;
             }
             let clamped: Vec<u32> = codes
                 .iter()
-                .map(|&c| c.min(self.tids.audio_eos_code - 1))
+                .map(|&c| c.min(tids.audio_eos_code - 1))
                 .collect();
             tts.audio_history.push_back(clamped.clone());
             while tts.audio_history.len() > audio_rep_win {
@@ -1659,33 +1687,94 @@ impl P1aDuplexEngine {
             .collect())
     }
 
-    fn synthesize_filler_pcm_i16(&self, phrase: &str, seed: u64) -> Result<Vec<i16>> {
-        let max_frames = self.clause_audio_cfg.max_frames_per_clause.min(64);
-        let (_, raw_pcm) = self.synthesize_audio_only_raw(phrase, seed, max_frames)?;
-        let trimmed =
-            trim_filler_tail_pcm_with_harness(&raw_pcm, AUDIO_OUT_SAMPLE_RATE, &self.harness);
+    fn synthesize_filler_pcm_i16_with(
+        &self,
+        phrase: &str,
+        seed: u64,
+        tids: &P1aTemplateIds,
+        harness: &ExecutionHarness,
+        tts_system_snapshot: Option<&PrefixCheckpoint>,
+        clause_audio_cfg: ClauseAudioConfig,
+    ) -> Result<Vec<i16>> {
+        let max_frames = clause_audio_cfg.max_frames_per_clause.min(64);
+        let (_, raw_pcm) = self.synthesize_audio_only_raw_with(
+            phrase,
+            seed,
+            max_frames,
+            tids,
+            harness,
+            tts_system_snapshot,
+        )?;
+        let trimmed = trim_filler_tail_pcm_with_harness(&raw_pcm, AUDIO_OUT_SAMPLE_RATE, harness);
         Ok(trimmed
             .into_iter()
             .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
             .collect())
     }
 
-    /// Synthesizes the short `female-chengshu` transition filler phrases from `ExecutionHarness`
-    /// into memory (`Vec<Vec<i16>>`) during `serve-p1a` startup warmup so slow foreground tools
-    /// (`> 250 ms`) incur 0 ms live GPU usage.
-    pub fn prewarm_tool_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
-        let phrases = &self.harness.fillers().tool_phrases;
+    fn prewarm_tool_filler_clips_with(
+        &self,
+        seed: u64,
+        tids: &P1aTemplateIds,
+        harness: &ExecutionHarness,
+        tts_system_snapshot: Option<&PrefixCheckpoint>,
+        clause_audio_cfg: ClauseAudioConfig,
+    ) -> Result<Vec<Vec<i16>>> {
+        let phrases = &harness.fillers().tool_phrases;
         let mut clips = Vec::with_capacity(phrases.len());
         for (idx, phrase) in phrases.iter().enumerate() {
-            let clip = self.synthesize_filler_pcm_i16(
+            let clip = self.synthesize_filler_pcm_i16_with(
                 phrase,
                 seed.wrapping_add((idx as u64 + 1).wrapping_mul(7_919)),
+                tids,
+                harness,
+                tts_system_snapshot,
+                clause_audio_cfg,
             )?;
             if !clip.is_empty() {
                 clips.push(clip);
             }
         }
         Ok(clips)
+    }
+
+    fn prewarm_thinking_filler_clips_with(
+        &self,
+        seed: u64,
+        tids: &P1aTemplateIds,
+        harness: &ExecutionHarness,
+        tts_system_snapshot: Option<&PrefixCheckpoint>,
+        clause_audio_cfg: ClauseAudioConfig,
+    ) -> Result<Vec<Vec<i16>>> {
+        let phrases = &harness.fillers().thinking_phrases;
+        let mut clips = Vec::with_capacity(phrases.len());
+        for (idx, phrase) in phrases.iter().enumerate() {
+            let clip = self.synthesize_filler_pcm_i16_with(
+                phrase,
+                seed.wrapping_add((idx as u64 + 17).wrapping_mul(104_729)),
+                tids,
+                harness,
+                tts_system_snapshot,
+                clause_audio_cfg,
+            )?;
+            if !clip.is_empty() {
+                clips.push(clip);
+            }
+        }
+        Ok(clips)
+    }
+
+    /// Synthesizes the short `female-chengshu` transition filler phrases from `ExecutionHarness`
+    /// into memory (`Vec<Vec<i16>>`) during `serve-p1a` startup warmup so slow foreground tools
+    /// (`> 250 ms`) incur 0 ms live GPU usage.
+    pub fn prewarm_tool_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
+        self.prewarm_tool_filler_clips_with(
+            seed,
+            &self.tids,
+            &self.harness,
+            self.tts_system_snapshot.as_ref(),
+            self.clause_audio_cfg,
+        )
     }
 
     /// Synthesizes the short `female-chengshu` natural thinking filler phrases from `ExecutionHarness`
@@ -1693,18 +1782,157 @@ impl P1aDuplexEngine {
     /// foreground `Model escalation` waits (`0 ms` live GPU usage, round-robin rotation without
     /// consecutive repeats).
     pub fn prewarm_thinking_filler_clips(&self, seed: u64) -> Result<Vec<Vec<i16>>> {
-        let phrases = &self.harness.fillers().thinking_phrases;
-        let mut clips = Vec::with_capacity(phrases.len());
-        for (idx, phrase) in phrases.iter().enumerate() {
-            let clip = self.synthesize_filler_pcm_i16(
-                phrase,
-                seed.wrapping_add((idx as u64 + 17).wrapping_mul(104_729)),
+        self.prewarm_thinking_filler_clips_with(
+            seed,
+            &self.tids,
+            &self.harness,
+            self.tts_system_snapshot.as_ref(),
+            self.clause_audio_cfg,
+        )
+    }
+
+    /// Atomically reloads the active [`ExecutionHarness`] on this engine when idle, rebuilding
+    /// template IDs, prompt embeddings, `prefix_checkpoint` snapshots (no-tools, with-tools, ASR,
+    /// TTS), side-chain backchannel clips, and pre-warmed filler clips. Any failure before final
+    /// commit leaves the previous harness, checkpoints, and audio caches completely untouched.
+    pub fn reload_execution_harness(
+        &mut self,
+        new_harness: Arc<ExecutionHarness>,
+        new_tool_defs: Option<Vec<Value>>,
+        prewarm_tool_fillers: bool,
+        seed: u64,
+        run_spec: &P1aRunSpec,
+    ) -> Result<HarnessReloadArtifacts> {
+        let new_tids = P1aTemplateIds::resolve_with_harness(
+            &self.model.tokenizer,
+            &self.config_json,
+            &new_harness,
+        )?;
+        let new_base_prefill_emb = self.model.text.embed_tokens(&new_tids.prefill_ids)?;
+        let new_asr_prefix_emb = self.model.text.embed_tokens(&new_tids.asr_prefix_ids)?;
+        let new_asr_suffix_emb = self.model.text.embed_tokens(&new_tids.asr_suffix_ids)?;
+        let next_prefix_revision = self.prefix_revision.saturating_add(1);
+
+        let no_tools_prefix_text = render_system_prefix_with_chat_template(
+            &self.chat_template,
+            &new_harness.dialogue().qa_system_prompt,
+            None,
+        )?;
+        let no_tools_prefix_ids = self.model.tokenizer.encode(&no_tools_prefix_text)?;
+        let new_prefix_checkpoint_no_tools =
+            self.build_prefix_checkpoint(&no_tools_prefix_ids, next_prefix_revision)?;
+        let new_asr_prefix_checkpoint =
+            self.build_prefix_checkpoint(&new_tids.asr_prefix_ids, next_prefix_revision)?;
+        let new_tts_system_snapshot = self
+            .build_prefix_checkpoint(&new_tids.audio_tts_system_prefix_ids, next_prefix_revision)?;
+
+        let effective_tool_defs = new_tool_defs.unwrap_or_else(|| self.tool_defs.clone());
+        let (
+            new_tools_enabled,
+            new_tool_defs_committed,
+            new_prefix_checkpoint_with_tools,
+            new_trailing_tools_reopen_emb,
+            new_trailing_tools_reopen_len,
+            new_prefill_emb,
+        ) = if effective_tool_defs.is_empty() {
+            (
+                false,
+                Vec::new(),
+                None,
+                None,
+                0usize,
+                new_base_prefill_emb.clone(),
+            )
+        } else {
+            let prefix_rendered = render_system_prefix_with_chat_template(
+                &self.chat_template,
+                &new_harness.dialogue().qa_tools_system_prompt,
+                Some(&effective_tool_defs),
             )?;
-            if !clip.is_empty() {
-                clips.push(clip);
-            }
-        }
-        Ok(clips)
+            let prefix_ids = self.model.tokenizer.encode(&prefix_rendered)?;
+            let ckpt_with_tools =
+                self.build_prefix_checkpoint(&prefix_ids, next_prefix_revision)?;
+            let trailing_sys_raw = render_system_prefix_with_chat_template(
+                &self.chat_template,
+                "",
+                Some(&effective_tool_defs),
+            )?;
+            let trailing_sys = trailing_sys_raw
+                .strip_prefix("<|startoftext|>")
+                .unwrap_or(&trailing_sys_raw);
+            let mut trailing_ids = self.model.tokenizer.encode(trailing_sys)?;
+            trailing_ids.extend(&new_tids.reopen_user_after_nl_ids);
+            let trailing_len = trailing_ids.len();
+            let trailing_emb = self.model.text.embed_tokens(&trailing_ids)?;
+            let mut full_prefill_ids = prefix_ids;
+            full_prefill_ids.extend(&new_tids.reopen_user_after_nl_ids);
+            let prefill_emb = self.model.text.embed_tokens(&full_prefill_ids)?;
+            (
+                true,
+                effective_tool_defs,
+                ckpt_with_tools,
+                Some(trailing_emb),
+                trailing_len,
+                prefill_emb,
+            )
+        };
+
+        let new_clause_audio_cfg = resolve_effective_clause_audio_config(&new_harness, run_spec);
+        let (new_bc_clips, new_bc_clips_pcm) = self.prepare_sidechain_backchannels_with(
+            &new_tids,
+            &new_harness,
+            new_tts_system_snapshot.as_ref(),
+        )?;
+        let tool_filler_clips = if prewarm_tool_fillers {
+            self.prewarm_tool_filler_clips_with(
+                seed,
+                &new_tids,
+                &new_harness,
+                new_tts_system_snapshot.as_ref(),
+                new_clause_audio_cfg,
+            )?
+        } else {
+            Vec::new()
+        };
+        let thinking_filler_clips = self.prewarm_thinking_filler_clips_with(
+            seed,
+            &new_tids,
+            &new_harness,
+            new_tts_system_snapshot.as_ref(),
+            new_clause_audio_cfg,
+        )?;
+        self.sync_device()?;
+
+        // Infallible atomic commit: only reached after every prefix checkpoint, backchannel clip,
+        // and filler audio clip succeeded.
+        let backchannel_clip_count = new_bc_clips.len();
+        self.tids = new_tids;
+        self.harness = Arc::clone(&new_harness);
+        self.clause_audio_cfg = new_clause_audio_cfg;
+        self.prefix_revision = next_prefix_revision;
+        self.prefix_checkpoint_no_tools = new_prefix_checkpoint_no_tools;
+        self.prefix_checkpoint_with_tools = new_prefix_checkpoint_with_tools;
+        self.trailing_tools_reopen_emb = new_trailing_tools_reopen_emb;
+        self.trailing_tools_reopen_len = new_trailing_tools_reopen_len;
+        self.asr_prefix_checkpoint = new_asr_prefix_checkpoint;
+        self.tts_system_snapshot = new_tts_system_snapshot;
+        self.asr_prefix_emb = new_asr_prefix_emb;
+        self.asr_suffix_emb = new_asr_suffix_emb;
+        self.base_prefill_emb = new_base_prefill_emb;
+        self.prefill_emb = new_prefill_emb;
+        self.tools_enabled = new_tools_enabled;
+        self.tool_defs = new_tool_defs_committed;
+        self.bc_clips = Arc::new(new_bc_clips);
+        self.bc_clips_pcm = Arc::new(new_bc_clips_pcm);
+
+        Ok(HarnessReloadArtifacts {
+            harness: new_harness,
+            clause_audio_cfg: new_clause_audio_cfg,
+            tool_filler_clips,
+            thinking_filler_clips,
+            prefix_revision: next_prefix_revision,
+            backchannel_clip_count,
+        })
     }
 
     /// Validates and applies a unified [`P1aRunSpec`] (sampling, repetition penalties,
@@ -1979,15 +2207,36 @@ impl P1aDuplexEngine {
     fn prepare_sidechain_backchannels(
         &self,
     ) -> Result<(Vec<(String, Vec<Vec<u32>>)>, Vec<(String, Vec<Vec<f32>>)>)> {
+        self.prepare_sidechain_backchannels_with(
+            &self.tids,
+            &self.harness,
+            self.tts_system_snapshot.as_ref(),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_sidechain_backchannels_with(
+        &self,
+        tids: &P1aTemplateIds,
+        harness: &ExecutionHarness,
+        tts_system_snapshot: Option<&PrefixCheckpoint>,
+    ) -> Result<(Vec<(String, Vec<Vec<u32>>)>, Vec<(String, Vec<Vec<f32>>)>)> {
         let n_frames = (self.gates.config.bc_emit_chunks * AUDIO_OUT_FRAMES_PER_CHUNK).max(2);
         let max_gen_frames = 12usize; // ~960 ms ceiling before silence trimming & 380 ms cap
-        let phrases = &self.harness.backchannel().phrases;
+        let phrases = &harness.backchannel().phrases;
         let mut frame_clips = Vec::with_capacity(phrases.len());
         let mut pcm_clips = Vec::with_capacity(phrases.len());
 
         for (idx, text) in phrases.iter().enumerate() {
             let seed = 20_261_225_u64.wrapping_add((idx as u64 + 1).wrapping_mul(31_337));
-            let (valid, raw_pcm) = self.synthesize_audio_only_raw(text, seed, max_gen_frames)?;
+            let (valid, raw_pcm) = self.synthesize_audio_only_raw_with(
+                text,
+                seed,
+                max_gen_frames,
+                tids,
+                harness,
+                tts_system_snapshot,
+            )?;
             let frames = if valid.len() >= n_frames {
                 let start = if valid.len() >= n_frames + 2 { 1 } else { 0 };
                 valid[start..start + n_frames].to_vec()
@@ -1998,14 +2247,11 @@ impl P1aDuplexEngine {
                 }
                 f
             } else {
-                vec![vec![0u32; self.tids.num_codebooks]; n_frames]
+                vec![vec![0u32; tids.num_codebooks]; n_frames]
             };
 
-            let mut chunks = postprocess_backchannel_pcm_with_harness(
-                &raw_pcm,
-                AUDIO_OUT_SAMPLE_RATE,
-                &self.harness,
-            );
+            let mut chunks =
+                postprocess_backchannel_pcm_with_harness(&raw_pcm, AUDIO_OUT_SAMPLE_RATE, harness);
             if chunks.is_empty() {
                 chunks.push(vec![0.0_f32; AUDIO_OUT_SAMPLES_PER_CHUNK]);
             }
@@ -2549,25 +2795,38 @@ impl P1aDuplexEngine {
     /// so only the clause suffix (`user\n{clause}` + `assistant\n<think></think><|audio_start|>`) is
     /// prefilled, safely falling back to a full cold prefill if the snapshot cannot be restored.
     fn open_clause_tts(&self, clause_text: &str) -> Result<ActiveClauseTts> {
+        self.open_clause_tts_with(
+            clause_text,
+            &self.tids,
+            &self.harness,
+            self.tts_system_snapshot.as_ref(),
+        )
+    }
+
+    fn open_clause_tts_with(
+        &self,
+        clause_text: &str,
+        tids: &P1aTemplateIds,
+        harness: &ExecutionHarness,
+        tts_system_snapshot: Option<&PrefixCheckpoint>,
+    ) -> Result<ActiveClauseTts> {
         let open_t0 = Instant::now();
         let mut tts_cache = self.model.new_text_cache();
-        let restored = self
-            .tts_system_snapshot
-            .as_ref()
-            .is_some_and(|ckpt| tts_cache.restore_from(&ckpt.snapshot).is_ok());
+        let restored =
+            tts_system_snapshot.is_some_and(|ckpt| tts_cache.restore_from(&ckpt.snapshot).is_ok());
         let prefill_ids = if restored {
             P1aTemplateIds::build_audio_tts_clause_suffix_ids(
                 &self.model.tokenizer,
-                self.tids.audio_start_id,
+                tids.audio_start_id,
                 clause_text,
             )?
         } else {
             tts_cache = self.model.new_text_cache();
             P1aTemplateIds::build_audio_tts_prompt_ids_with_prompt(
                 &self.model.tokenizer,
-                self.tids.audio_start_id,
+                tids.audio_start_id,
                 clause_text,
-                &self.harness.clause_audio().tts_system_prompt,
+                &harness.clause_audio().tts_system_prompt,
             )?
         };
         let h_last = self
@@ -3152,7 +3411,7 @@ impl P1aDuplexEngine {
         let front = OmniP1aFrontModel::new(self, seed);
         let mut stepper = P1aCoreStepper::new(
             front,
-            &self.gates,
+            self.gates.as_ref(),
             self.speak_mode,
             self.clause_audio_cfg,
             seed,
@@ -3366,22 +3625,22 @@ impl P1aDuplexEngine {
     }
 }
 
-/// Shared-ownership `P1aGateScorer` wrapper backed by `Arc<P1aDuplexEngine>` so live sessions
-/// can hand the same loaded `P1aDuplexEngine` to both `OmniP1aFrontModel` and `P1aCoreStepper`.
+/// Shared-ownership `P1aGateScorer` wrapper backed by `Arc<P1aGatesV2>` so live sessions
+/// share frozen gate weights without holding a lock on `P1aDuplexEngine`.
 #[derive(Clone)]
-pub struct EngineGateScorer(pub Arc<P1aDuplexEngine>);
+pub struct EngineGateScorer(pub Arc<P1aGatesV2>);
 
 impl P1aGateScorer for EngineGateScorer {
     fn config(&self) -> &P1aGateConfigV2 {
-        &self.0.gates.config
+        &self.0.config
     }
 
     fn listen_state_dim(&self) -> usize {
-        self.0.gates.listen.gru_dim
+        self.0.listen.gru_dim
     }
 
     fn barge_state_dim(&self) -> usize {
-        self.0.gates.barge.gru_dim
+        self.0.barge.gru_dim
     }
 
     fn score_listen(
@@ -3390,7 +3649,7 @@ impl P1aGateScorer for EngineGateScorer {
         a_feat: &[f32; ACOUSTIC_FEAT_DIM_V2],
         state: &mut [f32],
     ) -> Result<([f32; 2], [f32; 2])> {
-        self.0.gates.listen.step(h_lm, a_feat, state)
+        self.0.listen.step(h_lm, a_feat, state)
     }
 
     fn score_barge(
@@ -3400,7 +3659,54 @@ impl P1aGateScorer for EngineGateScorer {
         extra: &[f32; BARGE_EXTRA_DIM],
         state: &mut [f32],
     ) -> Result<([f32; 2], [f32; 2])> {
-        self.0.gates.barge.step(e_enc, a_feat, extra, state)
+        self.0.barge.step(e_enc, a_feat, extra, state)
+    }
+}
+
+/// Read guard abstracting borrowed offline `&P1aDuplexEngine` and worker-owned
+/// `Arc<RwLock<P1aDuplexEngine>>` with zero overhead on the offline evaluation path.
+pub enum EngineReadGuard<'a> {
+    Borrowed(&'a P1aDuplexEngine),
+    Locked(RwLockReadGuard<'a, P1aDuplexEngine>),
+}
+
+impl Deref for EngineReadGuard<'_> {
+    type Target = P1aDuplexEngine;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(engine) => engine,
+            Self::Locked(guard) => guard,
+        }
+    }
+}
+
+/// Access seam for [`OmniP1aFrontModel`] supporting both immutable offline `&P1aDuplexEngine`
+/// and idle-reloadable live `Arc<RwLock<P1aDuplexEngine>>`.
+pub trait P1aEngineAccess {
+    fn read_guard(&self) -> EngineReadGuard<'_>;
+
+    fn write_engine<R>(&self, _f: impl FnOnce(&mut P1aDuplexEngine) -> Result<R>) -> Result<R> {
+        Err(DuplexError::Protocol(
+            "execution harness reload requires an exclusive mutable live engine".into(),
+        ))
+    }
+}
+
+impl P1aEngineAccess for &P1aDuplexEngine {
+    fn read_guard(&self) -> EngineReadGuard<'_> {
+        EngineReadGuard::Borrowed(self)
+    }
+}
+
+impl P1aEngineAccess for Arc<RwLock<P1aDuplexEngine>> {
+    fn read_guard(&self) -> EngineReadGuard<'_> {
+        EngineReadGuard::Locked(self.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn write_engine<R>(&self, f: impl FnOnce(&mut P1aDuplexEngine) -> Result<R>) -> Result<R> {
+        let mut guard = self.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
     }
 }
 
@@ -3409,8 +3715,10 @@ impl P1aGateScorer for EngineGateScorer {
 /// Preserves the exact `METAL_MAX_PREFILL_TOKENS = 24` chunked prefill cap, 80 ms streaming
 /// audio encoder priming, zero-control-token continuous listening stream, and unified
 /// `ClauseAudio` / `Interleaved` speaking generation without touching `crates/lfm3-omni`.
-pub struct OmniP1aFrontModel<E: Borrow<P1aDuplexEngine> = Arc<P1aDuplexEngine>> {
+pub struct OmniP1aFrontModel<E: P1aEngineAccess = Arc<RwLock<P1aDuplexEngine>>> {
     engine: E,
+    bc_clips: Arc<Vec<(String, Vec<Vec<u32>>)>>,
+    bc_clips_pcm: Arc<Vec<(String, Vec<Vec<f32>>)>>,
     cache: TextCache,
     committed_history_checkpoint: Option<CommittedHistoryCheckpoint>,
     last_kv_compaction: Option<KvCompactionStats>,
@@ -3431,7 +3739,7 @@ pub struct OmniP1aFrontModel<E: Borrow<P1aDuplexEngine> = Arc<P1aDuplexEngine>> 
     rng: SplitMix64,
 }
 
-impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
+impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
     /// Creates an offline adapter (`eval-p1a` path: interleaved frames decoded at episode end).
     pub fn new(engine: E, seed: u64) -> Self {
         Self::build(engine, seed, false)
@@ -3444,16 +3752,42 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
     }
 
     fn build(engine: E, seed: u64, streaming_interleaved_pcm: bool) -> Self {
-        let eng = engine.borrow();
-        let hidden_size = eng.model.text.hidden_size();
-        let cache = eng.model.new_text_cache();
-        let enc_stream = eng.model.audio.new_stream();
-        let codec_stream = eng.model.codec.new_stream();
-        let last_proj =
-            Tensor::<3>::zeros([1, 2, hidden_size], &eng.device).cast(eng.precision.dtype());
-        let il_n_text = eng.tids.interleaved_n_text;
+        let (
+            hidden_size,
+            cache,
+            enc_stream,
+            codec_stream,
+            last_proj,
+            il_n_text,
+            bc_clips,
+            bc_clips_pcm,
+        ) = {
+            let eng = engine.read_guard();
+            let hidden_size = eng.model.text.hidden_size();
+            let cache = eng.model.new_text_cache();
+            let enc_stream = eng.model.audio.new_stream();
+            let codec_stream = eng.model.codec.new_stream();
+            let last_proj =
+                Tensor::<3>::zeros([1, 2, hidden_size], &eng.device).cast(eng.precision.dtype());
+            let il_n_text = eng.tids.interleaved_n_text;
+            let bc_clips = Arc::clone(&eng.bc_clips);
+            let bc_clips_pcm = Arc::clone(&eng.bc_clips_pcm);
+            (
+                hidden_size,
+                cache,
+                enc_stream,
+                codec_stream,
+                last_proj,
+                il_n_text,
+                bc_clips,
+                bc_clips_pcm,
+            )
+        };
+        let _ = hidden_size;
         Self {
             engine,
+            bc_clips,
+            bc_clips_pcm,
             cache,
             committed_history_checkpoint: None,
             last_kv_compaction: None,
@@ -3483,12 +3817,12 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
         }
     }
 
-    pub fn engine(&self) -> &P1aDuplexEngine {
-        self.engine.borrow()
+    pub fn harness(&self) -> Arc<ExecutionHarness> {
+        Arc::clone(self.engine.read_guard().harness())
     }
 
     fn prime_audio_encoder_80ms(&mut self) -> Result<()> {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         self.feat_stream = AudioFeatureStream::new();
         self.enc_stream = eng.model.audio.new_stream();
         let prime_feats =
@@ -3514,7 +3848,10 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
         if self.turn_text_ids.is_empty() {
             return Ok(String::new());
         }
-        let full = self.engine.borrow().decode_text_ids(&self.turn_text_ids)?;
+        let full = self
+            .engine
+            .read_guard()
+            .decode_text_ids(&self.turn_text_ids)?;
         let usable = if flush_final {
             full.as_str()
         } else {
@@ -3537,7 +3874,7 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
         update_committed: bool,
         use_tools_prefix: bool,
     ) -> Result<(KvRebuildMode, usize)> {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let prefix_ckpt = if use_tools_prefix {
             eng.prefix_checkpoint_with_tools.as_ref()
         } else {
@@ -3624,7 +3961,7 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
         payload: &CompactedHistoryPayload,
         update_committed: bool,
     ) -> Result<(KvRebuildMode, usize)> {
-        let use_tools_prefix = self.engine.borrow().tools_enabled;
+        let use_tools_prefix = self.engine.read_guard().tools_enabled;
         self.apply_history_base_checkpoint_for_mode(
             full_ids,
             payload,
@@ -3635,7 +3972,7 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
 
     fn restore_active_prefix_for_listening(&mut self, reset_committed: bool) -> Result<()> {
         let t0 = Instant::now();
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         if let Some(prefix) = eng.active_prefix_checkpoint() {
             self.cache.restore_from(&prefix.snapshot)?;
             if reset_committed && let Ok(snapshot) = self.cache.snapshot() {
@@ -3674,7 +4011,7 @@ impl<E: Borrow<P1aDuplexEngine>> OmniP1aFrontModel<E> {
     }
 }
 
-impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
+impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
     type AudioEmbed = Tensor<3>;
 
     fn reset_session(&mut self, seed: u64, _audio_temperature: f32) -> Result<()> {
@@ -3684,7 +4021,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         // Prime AudioEncoder with 80 ms silence -> exact 2 causal tokens per 160 ms chunk.
         self.prime_audio_encoder_80ms()?;
 
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let hidden_size = eng.model.text.hidden_size();
         self.last_proj =
             Tensor::<3>::zeros([1, 2, hidden_size], &eng.device).cast(eng.precision.dtype());
@@ -3718,11 +4055,11 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     }
 
     fn sync_device(&self) -> Result<()> {
-        self.engine.borrow().sync_device()
+        self.engine.read_guard().sync_device()
     }
 
     fn encode_user_audio_chunk(&mut self, pcm_16k: &[f32], is_last: bool) -> Result<Tensor<3>> {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let hidden_size = eng.model.text.hidden_size();
         let feats = self
             .feat_stream
@@ -3772,7 +4109,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             self.turn_audio_embeds.pop_front();
         }
         self.turn_audio_embeds.push_back(embed.clone());
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let h_last_t = eng.step_lm_last(embed.clone(), &mut self.cache)?;
         P1aDuplexEngine::tensor_to_f32_vec(h_last_t)
     }
@@ -3782,7 +4119,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         _speak_mode: SpeakMode,
         _clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         if !self.turn_audio_embeds.is_empty() {
             self.stashed_turn_audio_embeds = Some(self.turn_audio_embeds.drain(..).collect());
         }
@@ -3815,7 +4152,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         audio_temperature: f32,
         measure_ttfa_t0: Option<Instant>,
     ) -> Result<SpeakStepResult> {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let h_ref = self.h_asst_last.as_mut().ok_or_else(|| {
             DuplexError::Protocol("missing h_asst_last in OmniP1aFrontModel Speaking mode".into())
         })?;
@@ -3885,6 +4222,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
                         )?);
                         self.codec_stream = eng.model.codec.new_stream();
                     }
+                    drop(eng);
                     let delta = self.take_utf8_text_delta(&txt_ids, reached)?;
                     (delta, (!pcm.is_empty()).then_some(pcm))
                 } else {
@@ -3910,19 +4248,21 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     }
 
     fn close_speaking_turn(&mut self, close_with_reopen: bool) -> Result<()> {
-        let eng = self.engine.borrow();
-        let reopen = if close_with_reopen {
-            &eng.reopen_after_im_end_emb
-        } else {
-            &eng.close_and_reopen_user_emb
-        };
-        let _ = eng.prefill_embeddings_chunked(reopen, &mut self.cache)?;
+        {
+            let eng = self.engine.read_guard();
+            let reopen = if close_with_reopen {
+                &eng.reopen_after_im_end_emb
+            } else {
+                &eng.close_and_reopen_user_emb
+            };
+            let _ = eng.prefill_embeddings_chunked(reopen, &mut self.cache)?;
+        }
         self.clear_speaking_state();
         Ok(())
     }
 
     fn clear_speaking_state(&mut self) {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         self.h_asst_last = None;
         self.external_speaking = false;
         self.codec_stream = eng.model.codec.new_stream();
@@ -3937,7 +4277,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     ) -> Result<usize> {
         self.clear_speaking_state();
         self.turn_audio_embeds.clear();
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         if speak_mode == SpeakMode::ClauseAudio {
             let dropped = self.clause_state.flush_barge_in();
             if reopen_kv {
@@ -3968,7 +4308,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     ) -> Result<()> {
         let t0 = Instant::now();
         let (full_ids, reopen_len, post_qa_boost, use_trailing_tools) = {
-            let eng = self.engine.borrow();
+            let eng = self.engine.read_guard();
             let use_trailing = eng.tools_enabled
                 && !eng.legacy_post_qa_tool_boost
                 && !payload.entries.is_empty()
@@ -4002,7 +4342,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         let use_tools_prefix = if use_trailing_tools {
             false
         } else {
-            self.engine.borrow().tools_enabled
+            self.engine.read_guard().tools_enabled
         };
         let (rebuild_mode, base_prefill_tokens) = self.apply_history_base_checkpoint_for_mode(
             &full_ids,
@@ -4011,7 +4351,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             use_tools_prefix,
         )?;
         {
-            let eng = self.engine.borrow();
+            let eng = self.engine.read_guard();
             let reopen_emb = if use_trailing_tools {
                 eng.trailing_tools_reopen_emb
                     .as_ref()
@@ -4043,7 +4383,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     ) -> Result<()> {
         let t0 = Instant::now();
         let (full_ids, open_len) = {
-            let eng = self.engine.borrow();
+            let eng = self.engine.read_guard();
             let base_rendered = render_history_base_with_chat_template(
                 &eng.chat_template,
                 eng.effective_system_prompt(),
@@ -4057,7 +4397,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
 
         let (rebuild_mode, base_prefill_tokens) =
             self.apply_history_base_checkpoint(&full_ids, payload, true)?;
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let h_open = eng
             .prefill_embeddings_chunked(&eng.open_assistant_after_nl_emb, &mut self.cache)?
             .ok_or_else(|| DuplexError::Protocol("empty tool-response open embeddings".into()))?;
@@ -4093,7 +4433,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         _clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
         let t0 = Instant::now();
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let base_rendered = render_direct_user_text_base_with_chat_template(
             &eng.chat_template,
             P1A_QA_SYSTEM_PROMPT,
@@ -4176,7 +4516,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         pcm_16k: &[f32],
         max_tokens: usize,
     ) -> Result<AsrTranscriptionOutput> {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         // Fast path: reuse listening-phase streaming `AudioEncoderStream` embeddings (0 ms
         // 17-layer Conformer re-encoding) unless `LFM3_ASR_FORCE_OFFLINE_AUDIO=1` is set.
         let force_offline = std::env::var("LFM3_ASR_FORCE_OFFLINE_AUDIO")
@@ -4204,12 +4544,14 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         payload: &CompactedHistoryPayload,
         user_text: &str,
     ) -> Result<Option<ParsedToolCall>> {
-        self.engine.borrow().extract_tool_arguments_for_single_tool(
-            tool_spec,
-            &payload.entries,
-            payload.session_summary.as_deref(),
-            user_text,
-        )
+        self.engine
+            .read_guard()
+            .extract_tool_arguments_for_single_tool(
+                tool_spec,
+                &payload.entries,
+                payload.session_summary.as_deref(),
+                user_text,
+            )
     }
 
     fn clause_index(&self) -> usize {
@@ -4217,7 +4559,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     }
 
     fn open_external_clause_speaking_turn(&mut self, _clause_cfg: ClauseAudioConfig) -> Result<()> {
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         self.codec_stream = eng.model.codec.new_stream();
         self.turn_text_ids.clear();
         self.turn_text_emitted_bytes = 0;
@@ -4260,7 +4602,7 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
                 "step_external_clause_chunk called without active external speaking turn".into(),
             ));
         }
-        let eng = self.engine.borrow();
+        let eng = self.engine.read_guard();
         let (txt, pcm_out, fr_cnt, td, ttfa_opt, _, completed_clauses) = eng
             .advance_external_clause_audio_chunk(
                 &mut self.clause_state,
@@ -4296,13 +4638,12 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
     }
 
     fn backchannel_clip_count(&self) -> usize {
-        self.engine.borrow().bc_clips.len()
+        self.bc_clips.len()
     }
 
     fn backchannel_clip(&self, idx: usize, _speak_mode: SpeakMode) -> BackchannelClipRef<'_> {
-        let eng = self.engine.borrow();
-        let (text, frames) = &eng.bc_clips[idx];
-        let pcm_chunks = eng
+        let (text, frames) = &self.bc_clips[idx];
+        let pcm_chunks = self
             .bc_clips_pcm
             .get(idx)
             .map(|(_, chunks)| chunks.as_slice())
@@ -4312,6 +4653,35 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
             pcm_chunks,
             frames,
         }
+    }
+
+    fn reload_execution_harness(
+        &mut self,
+        harness: Arc<ExecutionHarness>,
+        tool_defs: Option<Vec<Value>>,
+        prewarm_tool_fillers: bool,
+        seed: u64,
+        run_spec: &P1aRunSpec,
+    ) -> Result<HarnessReloadArtifacts> {
+        let (artifacts, bc_clips, bc_clips_pcm) = self.engine.write_engine(|eng| {
+            let artifacts = eng.reload_execution_harness(
+                harness,
+                tool_defs,
+                prewarm_tool_fillers,
+                seed,
+                run_spec,
+            )?;
+            Ok((
+                artifacts,
+                Arc::clone(&eng.bc_clips),
+                Arc::clone(&eng.bc_clips_pcm),
+            ))
+        })?;
+        self.bc_clips = bc_clips;
+        self.bc_clips_pcm = bc_clips_pcm;
+        self.committed_history_checkpoint = None;
+        self.restore_active_prefix_for_listening(true)?;
+        Ok(artifacts)
     }
 }
 

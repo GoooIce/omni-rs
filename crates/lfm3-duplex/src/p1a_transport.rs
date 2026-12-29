@@ -23,8 +23,8 @@ use tokio::{
 
 use crate::{
     http_codec::{
-        base64_encode, pcm_f32_to_le_i16_bytes, read_http_head_async, write_http_response_async,
-        write_json_response_async,
+        base64_encode, pcm_f32_to_le_i16_bytes, read_http_body_async, read_http_head_async,
+        write_http_response_async, write_json_response_async,
     },
     p1a_protocol::P1aServerMessage,
     p1a_server::P1aServerPush,
@@ -33,6 +33,7 @@ use crate::{
 const P1A_UI_HTML: &str = include_str!("p1a_ui.html");
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub(crate) const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_WS_PAYLOAD_BYTES: usize = 256 * 1024;
 pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -434,18 +435,29 @@ pub(crate) async fn write_service_unavailable_async<W: AsyncWrite + Unpin>(write
     .await;
 }
 
-/// Handles one incoming HTTP/1.1 connection: serves `/`, `/index.html`, `/api/health`, `OPTIONS`,
-/// and error responses (`400`, `404`, `426`) directly under [`HTTP_TIMEOUT`], or returns
-/// `Some(client_ws_key)` when the request is a valid RFC 6455 `GET /ws` upgrade.
-pub(crate) async fn serve_http_or_validate_ws_upgrade<R, W, F>(
+/// Structured JSON HTTP reply returned by async control endpoints such as `POST /api/harness/reload`.
+pub(crate) struct HttpJsonReply {
+    pub(crate) status: u16,
+    pub(crate) reason: &'static str,
+    pub(crate) payload: Value,
+}
+
+/// Handles one incoming HTTP/1.1 connection: serves `/`, `/index.html`, `/api/health`,
+/// `POST /api/harness/reload`, `OPTIONS`, and error responses (`400`, `404`, `405`, `426`)
+/// directly under [`HTTP_TIMEOUT`], or returns `Some(client_ws_key)` when the request is a
+/// valid RFC 6455 `GET /ws` upgrade.
+pub(crate) async fn serve_http_or_validate_ws_upgrade_with_reload<R, W, F, RF, RFut>(
     reader: &mut R,
     writer: &mut W,
     build_health: F,
+    on_harness_reload: RF,
 ) -> Option<String>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
     F: FnOnce() -> Value,
+    RF: FnOnce(Vec<u8>) -> RFut,
+    RFut: Future<Output = HttpJsonReply>,
 {
     let req = match tokio::time::timeout(
         HTTP_TIMEOUT,
@@ -491,6 +503,50 @@ where
             let _ = tokio::time::timeout(
                 HTTP_TIMEOUT,
                 write_json_response_async(writer, 200, "OK", &payload),
+            )
+            .await;
+            None
+        }
+        ("POST", "/api/harness/reload") => {
+            let body = match tokio::time::timeout(
+                HTTP_TIMEOUT,
+                read_http_body_async(reader, &req.headers, MAX_HTTP_BODY_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) => {
+                    let _ = tokio::time::timeout(
+                        HTTP_TIMEOUT,
+                        write_json_response_async(
+                            writer,
+                            400,
+                            "Bad Request",
+                            &json!({ "ok": false, "status": "failed", "error": err.to_string() }),
+                        ),
+                    )
+                    .await;
+                    return None;
+                }
+                Err(_) => return None,
+            };
+            let reply = on_harness_reload(body).await;
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_json_response_async(writer, reply.status, reply.reason, &reply.payload),
+            )
+            .await;
+            None
+        }
+        (_, "/api/harness/reload") if req.method != "OPTIONS" => {
+            let _ = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                write_json_response_async(
+                    writer,
+                    405,
+                    "Method Not Allowed",
+                    &json!({ "ok": false, "error": "use POST /api/harness/reload" }),
+                ),
             )
             .await;
             None
@@ -551,6 +607,27 @@ where
             None
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_http_or_validate_ws_upgrade<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    build_health: F,
+) -> Option<String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnOnce() -> Value,
+{
+    serve_http_or_validate_ws_upgrade_with_reload(reader, writer, build_health, |_| async {
+        HttpJsonReply {
+            status: 501,
+            reason: "Not Implemented",
+            payload: json!({ "ok": false, "error": "reload handler not configured" }),
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

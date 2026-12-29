@@ -5,7 +5,7 @@
 //! feature), authoritative defaults aligned with `clause_audio.rs` and `p1a_gate.rs`, and
 //! boundary validation.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use burn::tensor::Device;
 use omni_lfm3::Precision;
@@ -18,6 +18,7 @@ use crate::{
         MAX_CLAUSE_MAX_CHARS, MIN_CLAUSE_MAX_CHARS, MIN_FIRST_CLAUSE_MAX_CHARS, SpeakMode,
     },
     error::{DuplexError, Result},
+    execution_harness::ExecutionHarness,
     model_escalation::{
         DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS, DEFAULT_ESCALATION_MAX_CHARS,
         DEFAULT_ESCALATION_MODEL, DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS, ModelEscalationConfig,
@@ -417,6 +418,12 @@ pub struct P1aRunSpec {
     #[cfg_attr(feature = "native", arg(long))]
     #[serde(default)]
     pub bc_cooldown_chunks: Option<usize>,
+
+    /// Optional external Execution Harness JSON policy file path (`None` uses the built-in
+    /// zero-drift baseline).
+    #[cfg_attr(feature = "native", arg(long))]
+    #[serde(default)]
+    pub harness_profile: Option<PathBuf>,
 }
 
 impl Default for P1aRunSpec {
@@ -444,6 +451,7 @@ impl Default for P1aRunSpec {
             escalation_max_chars: DEFAULT_ESCALATION_MAX_CHARS,
             no_escalation_filler: false,
             bc_cooldown_chunks: None,
+            harness_profile: None,
         }
     }
 }
@@ -521,8 +529,26 @@ impl P1aRunSpec {
                 "invalid bc_cooldown_chunks {bc_cd}: expected value in [0, {MAX_BC_COOLDOWN_CHUNKS}]"
             )));
         }
+        if let Some(ref path) = self.harness_profile
+            && path.to_string_lossy().trim().is_empty()
+        {
+            return Err(DuplexError::Protocol(
+                "invalid harness_profile: path must not be empty".into(),
+            ));
+        }
         self.front_model_policy()?;
         Ok(())
+    }
+
+    /// Loads the configured external [`ExecutionHarness`] file if `harness_profile` is set,
+    /// otherwise returns the process-wide zero-drift built-in baseline.
+    pub fn load_execution_harness(&self) -> Result<Arc<ExecutionHarness>> {
+        match self.harness_profile.as_deref() {
+            Some(path) => ExecutionHarness::load_from_file(path)
+                .map(Arc::new)
+                .map_err(|e| DuplexError::Protocol(format!("load execution harness: {e}"))),
+            None => Ok(ExecutionHarness::shared_default()),
+        }
     }
 
     /// Resolves the effective backchannel cooldown (in 160 ms chunks), distinguishing offline
@@ -712,6 +738,7 @@ impl P1aRunSpecContract {
             ("escalation_max_chars", "--escalation-max-chars"),
             ("no_escalation_filler", "--no-escalation-filler"),
             ("bc_cooldown_chunks", "--bc-cooldown-chunks"),
+            ("harness_profile", "--harness-profile"),
         ]);
         Self {
             format: P1A_RUN_SPEC_CONTRACT_FORMAT,
@@ -1021,6 +1048,8 @@ mod tests {
             "--escalation-max-chars",
             "320",
             "--no-escalation-filler",
+            "--harness-profile",
+            "profiles/custom_harness.json",
         ])
         .unwrap();
 
@@ -1049,6 +1078,10 @@ mod tests {
         assert_eq!(esc_cfg.total_timeout_ms, 20000);
         assert_eq!(esc_cfg.max_chars, 320);
         assert!(!esc_cfg.filler_enabled);
+        assert_eq!(
+            parsed.spec.harness_profile,
+            Some(PathBuf::from("profiles/custom_harness.json"))
+        );
 
         let off = Harness::try_parse_from([
             "harness",
@@ -1141,11 +1174,13 @@ mod tests {
             default_keys, cli_flag_keys,
             "P1aRunSpec serialized fields and contract cli_flags must stay 1:1 aligned"
         );
-        assert_eq!(default_keys.len(), 22);
+        assert_eq!(default_keys.len(), 23);
         assert!(defaults_obj.contains_key("escalation_base_url"));
         assert!(defaults_obj["escalation_base_url"].is_null());
         assert!(defaults_obj.contains_key("bc_cooldown_chunks"));
         assert!(defaults_obj["bc_cooldown_chunks"].is_null());
+        assert!(defaults_obj.contains_key("harness_profile"));
+        assert!(defaults_obj["harness_profile"].is_null());
         assert_eq!(
             defaults_obj["first_clause_max_chars"].as_u64(),
             Some(DEFAULT_FIRST_CLAUSE_MAX_CHARS as u64)

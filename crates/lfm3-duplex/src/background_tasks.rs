@@ -533,7 +533,7 @@ struct SummaryCoordinatorInner {
 ///   previous summary and enter a short cooldown without ever disrupting live audio.
 pub struct SessionSummaryCoordinator {
     config: Option<BackendDelegationConfig>,
-    harness: Arc<ExecutionHarness>,
+    harness: std::sync::RwLock<Arc<ExecutionHarness>>,
     failure_cooldown: Duration,
     inner: Arc<Mutex<SummaryCoordinatorInner>>,
 }
@@ -564,7 +564,7 @@ impl SessionSummaryCoordinator {
             config.filter(|c| !c.base_url.trim().is_empty() && !c.model.trim().is_empty());
         Self {
             config: effective,
-            harness,
+            harness: std::sync::RwLock::new(harness),
             failure_cooldown: Duration::from_secs(DEFAULT_SESSION_SUMMARY_FAILURE_COOLDOWN_SECS),
             inner: Arc::new(Mutex::new(SummaryCoordinatorInner {
                 in_flight: false,
@@ -576,9 +576,17 @@ impl SessionSummaryCoordinator {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn harness(&self) -> &Arc<ExecutionHarness> {
-        &self.harness
+    pub fn harness(&self) -> Arc<ExecutionHarness> {
+        self.harness
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
+    }
+
+    pub fn set_harness(&self, harness: Arc<ExecutionHarness>) {
+        if let Ok(mut g) = self.harness.write() {
+            *g = harness;
+        }
     }
 
     #[cfg(test)]
@@ -702,7 +710,7 @@ impl SessionSummaryCoordinator {
         let Some(cfg) = self.config.clone() else {
             return false;
         };
-        let harness = Arc::clone(&self.harness);
+        let harness = self.harness();
         self.maybe_spawn_with(
             ws_epoch,
             summary_epoch,
@@ -775,7 +783,7 @@ struct RunningBackgroundTask {
 /// LLM delegations and slow MCP tools configured with `mode: "background"`.
 pub struct BackgroundTaskHub {
     config: BackendDelegationConfig,
-    harness: Arc<ExecutionHarness>,
+    harness: std::sync::RwLock<Arc<ExecutionHarness>>,
     next_seq: AtomicU64,
     running: Arc<Mutex<Vec<RunningBackgroundTask>>>,
     announcements: PendingAnnouncementQueue,
@@ -803,7 +811,7 @@ impl BackgroundTaskHub {
     ) -> Self {
         Self {
             config,
-            harness,
+            harness: std::sync::RwLock::new(harness),
             next_seq: AtomicU64::new(0),
             running: Arc::new(Mutex::new(Vec::new())),
             announcements,
@@ -814,9 +822,17 @@ impl BackgroundTaskHub {
         &self.config
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn harness(&self) -> &Arc<ExecutionHarness> {
-        &self.harness
+    pub fn harness(&self) -> Arc<ExecutionHarness> {
+        self.harness
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
+    }
+
+    pub fn set_harness(&self, harness: Arc<ExecutionHarness>) {
+        if let Ok(mut g) = self.harness.write() {
+            *g = harness;
+        }
     }
 
     pub fn announcements(&self) -> &PendingAnnouncementQueue {
@@ -843,7 +859,7 @@ impl BackgroundTaskHub {
         push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
     ) -> std::result::Result<(String, String), String> {
         let cfg = self.config.clone();
-        let harness = Arc::clone(&self.harness);
+        let harness = self.harness();
         let goal_summary = trim_tool_response(if goal.trim().is_empty() {
             &user_text
         } else {
