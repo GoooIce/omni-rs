@@ -35,6 +35,12 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Print or write the canonical cross-language `p1a-run-spec-v1` JSON contract.
+    RunSpecContract {
+        /// Optional output path; writes to stdout when omitted.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Inspect and validate a candidate front-model configuration against `FrontModelPolicy`.
     CheckPolicy {
         /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
@@ -204,6 +210,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(path) = output {
                 fs::write(&path, format!("{json}\n"))?;
                 println!("Wrote lfm3-duplex-v1 contract to {}", path.display());
+            } else {
+                println!("{json}");
+            }
+        }
+        Command::RunSpecContract { output } => {
+            let json = P1aRunSpec::canonical_contract_json_pretty()?;
+            if let Some(path) = output {
+                write_parent_dir(&path)?;
+                fs::write(&path, format!("{json}\n"))?;
+                println!("Wrote p1a-run-spec-v1 contract to {}", path.display());
             } else {
                 println!("{json}");
             }
@@ -487,6 +503,23 @@ mod tests {
                 .expect("parse contract")
                 .command,
             Command::Contract { output: None }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["lfm3-duplex", "run-spec-contract"])
+                .expect("parse run-spec-contract")
+                .command,
+            Command::RunSpecContract { output: None }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "lfm3-duplex",
+                "run-spec-contract",
+                "--output",
+                "out/run_spec.json"
+            ])
+            .expect("parse run-spec-contract --output")
+            .command,
+            Command::RunSpecContract { output: Some(_) }
         ));
         assert!(matches!(
             Cli::try_parse_from(["lfm3-duplex", "check-policy", "--json"])

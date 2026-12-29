@@ -1138,11 +1138,11 @@ class TestChampionInferenceDefaults(unittest.TestCase):
             resolve_champion_inference_defaults,
         )
 
-        # Legacy champion without speak_mode falls back to interleaved
+        # Legacy champion without speak_mode falls back to authoritative Rust defaults (interleaved, 12/28)
         legacy = resolve_champion_inference_defaults({"label": "Round11_RSI_GatesOnly_Promoted"})
         self.assertEqual(legacy["speak_mode"], "interleaved")
-        self.assertEqual(legacy["first_clause_max_chars"], 16)
-        self.assertEqual(legacy["clause_max_chars"], 24)
+        self.assertEqual(legacy["first_clause_max_chars"], 12)
+        self.assertEqual(legacy["clause_max_chars"], 28)
         self.assertAlmostEqual(legacy["audio_rep_penalty"], 1.2, places=4)
         self.assertEqual(legacy["audio_rep_window"], 64)
 

@@ -30,10 +30,20 @@ for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
         sys.path.insert(0, _p)
 
 try:
-    from .p1a_run_spec import P1aRunSpec, resolve_run_spec
+    from .p1a_run_spec import (
+        AUTHORITATIVE_CONTRACT,
+        P1aRunSpec,
+        resolve_run_spec,
+        validate_contract_dict,
+    )
     from .rsi_ledger import MODEL_DIR, RELEASE_BINARY
 except ImportError:
-    from p1a_run_spec import P1aRunSpec, resolve_run_spec
+    from p1a_run_spec import (
+        AUTHORITATIVE_CONTRACT,
+        P1aRunSpec,
+        resolve_run_spec,
+        validate_contract_dict,
+    )
     from rsi_ledger import MODEL_DIR, RELEASE_BINARY
 
 METAL_SHARED_MEM_ERROR_MARKER = "Too much shared memory requested"
@@ -109,6 +119,50 @@ def select_canary_asr_mode(
     return "stock_py" if max_chunks > int(max_chunks_threshold) else "rust_with_fallback"
 
 
+def load_rust_run_spec_contract(
+    *,
+    binary: Path = RELEASE_BINARY,
+    executor: Optional[CommandExecutor] = None,
+    allow_snapshot_fallback: bool = True,
+) -> Dict[str, Any]:
+    """Load the authoritative `p1a-run-spec-v1` contract from `lfm3-duplex run-spec-contract`.
+
+    When `executor` is explicitly provided (e.g., unit tests), always invokes it directly.
+    Otherwise invokes `binary` when present on disk, and falls back to the locked
+    `AUTHORITATIVE_CONTRACT` snapshot only when `allow_snapshot_fallback=True` and the
+    compiled binary is absent (offline pure-Python environments).
+    """
+    binary_path = Path(binary)
+    if executor is None and not binary_path.is_file():
+        if allow_snapshot_fallback:
+            return validate_contract_dict(AUTHORITATIVE_CONTRACT)
+        raise FileNotFoundError(f"lfm3-duplex binary not found for contract export: {binary_path}")
+
+    exec_fn = executor if executor is not None else default_subprocess_executor
+    res = exec_fn([str(binary_path), "run-spec-contract"])
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"lfm3-duplex run-spec-contract failed (rc={res.returncode}):\n"
+            f"STDOUT:\n{res.stdout[-1000:]}\nSTDERR:\n{res.stderr[-1000:]}"
+        )
+    return validate_contract_dict(json.loads(res.stdout))
+
+
+def load_authoritative_run_spec(
+    *,
+    binary: Path = RELEASE_BINARY,
+    executor: Optional[CommandExecutor] = None,
+    allow_snapshot_fallback: bool = True,
+) -> P1aRunSpec:
+    """Instantiate the default `P1aRunSpec` from the authoritative Rust contract."""
+    contract = load_rust_run_spec_contract(
+        binary=binary,
+        executor=executor,
+        allow_snapshot_fallback=allow_snapshot_fallback,
+    )
+    return P1aRunSpec.from_contract_dict(contract)
+
+
 def build_eval_p1a_command(
     model_dir: Path,
     gates_path: Path,
@@ -116,7 +170,7 @@ def build_eval_p1a_command(
     out_dir: Path,
     *,
     run_spec: P1aRunSpec,
-    seed: int = 20261225,
+    seed: Optional[int] = None,
     dataset_dir: Optional[Path] = None,
     sample_prefix: str = "p1a_rsi",
     asr_model_dir: Optional[Path] = None,
@@ -128,6 +182,7 @@ def build_eval_p1a_command(
     summary_json = out_dir / "latency_summary.json"
     events_json = out_dir / "events_telemetry.json"
     samples_dir = out_dir / "pred_wavs"
+    effective_seed = int(run_spec.seed if seed is None else seed)
 
     cmd = [
         str(binary),
@@ -141,7 +196,7 @@ def build_eval_p1a_command(
         "--sample-prefix", str(sample_prefix),
         "--summary-json", str(summary_json),
         "--events-json", str(events_json),
-        *run_spec.to_eval_cli_args(seed=int(seed)),
+        *run_spec.to_eval_cli_args(seed=effective_seed),
     ]
     if asr_model_dir is not None:
         cmd.extend(["--asr-model", str(asr_model_dir)])
@@ -221,7 +276,7 @@ class RustEvalRunner:
         *,
         run_spec: Optional[P1aRunSpec] = None,
         dataset_dir: Optional[Path] = None,
-        seed: int = 20261225,
+        seed: Optional[int] = None,
         run_asr: bool = True,
         asr_mode: str = "rust_with_fallback",
         sample_prefix: str = "p1a_rsi",
@@ -234,7 +289,19 @@ class RustEvalRunner:
         speak_mode: Optional[str] = None,
         first_clause_max_chars: Optional[int] = None,
         clause_max_chars: Optional[int] = None,
+        allow_experimental_loop: Optional[bool] = None,
+        max_loop_passes: Optional[int] = None,
         loop_depth: Optional[int] = None,
+        decision_base_url: Optional[str] = None,
+        decision_model: Optional[str] = None,
+        tool_routing_mode: Optional[str] = None,
+        escalation_base_url: Optional[str] = None,
+        escalation_model: Optional[str] = None,
+        escalation_first_clause_timeout_ms: Optional[int] = None,
+        escalation_total_timeout_ms: Optional[int] = None,
+        escalation_max_chars: Optional[int] = None,
+        no_escalation_filler: Optional[bool] = None,
+        bc_cooldown_chunks: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Run one `lfm3-duplex eval-p1a` invocation, retrying without `--asr-model` on Metal 32 KiB overflow."""
         spec = resolve_run_spec(
@@ -248,8 +315,21 @@ class RustEvalRunner:
             speak_mode=speak_mode,
             first_clause_max_chars=first_clause_max_chars,
             clause_max_chars=clause_max_chars,
+            allow_experimental_loop=allow_experimental_loop,
+            max_loop_passes=max_loop_passes,
             loop_depth=loop_depth,
+            decision_base_url=decision_base_url,
+            decision_model=decision_model,
+            tool_routing_mode=tool_routing_mode,
+            escalation_base_url=escalation_base_url,
+            escalation_model=escalation_model,
+            escalation_first_clause_timeout_ms=escalation_first_clause_timeout_ms,
+            escalation_total_timeout_ms=escalation_total_timeout_ms,
+            escalation_max_chars=escalation_max_chars,
+            no_escalation_filler=no_escalation_filler,
+            bc_cooldown_chunks=bc_cooldown_chunks,
         )
+        effective_seed = int(spec.seed if seed is None else seed)
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         use_rust_asr = bool(run_asr and asr_mode != "stock_py")
@@ -259,7 +339,7 @@ class RustEvalRunner:
             test_jsonl,
             out_dir,
             run_spec=spec,
-            seed=seed,
+            seed=effective_seed,
             dataset_dir=dataset_dir,
             sample_prefix=sample_prefix,
             asr_model_dir=(self.asr_model_dir if use_rust_asr else None),
@@ -311,7 +391,7 @@ class RustEvalRunner:
             "py_asr_fallback": used_py_asr_fallback,
             "metal_32kib_fallback_triggered": metal_fallback_triggered,
             "asr_backfilled_episodes": backfilled_count,
-            "seed": int(seed),
+            "seed": effective_seed,
             "command": list(executed_cmd),
         }
 
@@ -373,14 +453,26 @@ def run_rust_eval_p1a(
     audio_rep_penalty: Optional[float] = None,
     audio_rep_window: Optional[int] = None,
     text_repetition_penalty: Optional[float] = None,
-    seed: int = 20261225,
+    seed: Optional[int] = None,
     run_asr: bool = True,
     asr_mode: str = "rust_with_fallback",
     sample_prefix: str = "p1a_rsi",
     speak_mode: Optional[str] = None,
     first_clause_max_chars: Optional[int] = None,
     clause_max_chars: Optional[int] = None,
+    allow_experimental_loop: Optional[bool] = None,
+    max_loop_passes: Optional[int] = None,
     loop_depth: Optional[int] = None,
+    decision_base_url: Optional[str] = None,
+    decision_model: Optional[str] = None,
+    tool_routing_mode: Optional[str] = None,
+    escalation_base_url: Optional[str] = None,
+    escalation_model: Optional[str] = None,
+    escalation_first_clause_timeout_ms: Optional[int] = None,
+    escalation_total_timeout_ms: Optional[int] = None,
+    escalation_max_chars: Optional[int] = None,
+    no_escalation_filler: Optional[bool] = None,
+    bc_cooldown_chunks: Optional[int] = None,
     executor: Optional[CommandExecutor] = None,
     asr_backfill: Optional[AsrBackfillFn] = None,
     binary: Path = RELEASE_BINARY,
@@ -415,7 +507,19 @@ def run_rust_eval_p1a(
         speak_mode=speak_mode,
         first_clause_max_chars=first_clause_max_chars,
         clause_max_chars=clause_max_chars,
+        allow_experimental_loop=allow_experimental_loop,
+        max_loop_passes=max_loop_passes,
         loop_depth=loop_depth,
+        decision_base_url=decision_base_url,
+        decision_model=decision_model,
+        tool_routing_mode=tool_routing_mode,
+        escalation_base_url=escalation_base_url,
+        escalation_model=escalation_model,
+        escalation_first_clause_timeout_ms=escalation_first_clause_timeout_ms,
+        escalation_total_timeout_ms=escalation_total_timeout_ms,
+        escalation_max_chars=escalation_max_chars,
+        no_escalation_filler=no_escalation_filler,
+        bc_cooldown_chunks=bc_cooldown_chunks,
     )
 
 

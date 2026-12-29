@@ -33,6 +33,8 @@ from rust_eval_runner import (
     RustEvalRunner,
     build_eval_p1a_command,
     is_metal_shared_mem_error,
+    load_authoritative_run_spec,
+    load_rust_run_spec_contract,
     run_rust_eval_p1a,
     select_canary_asr_mode,
     strip_asr_model_flag,
@@ -110,6 +112,17 @@ class TestRustEvalRunnerSeam(unittest.TestCase):
             self.assertEqual(_flag_value(cmd, "--audio-rep-penalty"), "1.25")
             self.assertEqual(_flag_value(cmd, "--audio-rep-window"), "48")
             self.assertEqual(_flag_value(cmd, "--text-rep-penalty"), "1.15")
+            self.assertEqual(spec.first_clause_max_chars, 14)
+            self.assertEqual(_flag_value(cmd, "--decision-base-url"), "http://127.0.0.1:3425")
+            self.assertEqual(_flag_value(cmd, "--decision-model"), "devnas/spark-nv35/nemotron-3.5-decision-8b")
+            self.assertEqual(_flag_value(cmd, "--tool-routing-mode"), "unified-pre-speak")
+            self.assertEqual(_flag_value(cmd, "--escalation-model"), "auto/deepseek-flash")
+            self.assertEqual(_flag_value(cmd, "--escalation-first-clause-timeout-ms"), "6000")
+            self.assertEqual(_flag_value(cmd, "--escalation-total-timeout-ms"), "30000")
+            self.assertEqual(_flag_value(cmd, "--escalation-max-chars"), "450")
+            self.assertNotIn("--escalation-base-url", cmd)
+            self.assertNotIn("--no-escalation-filler", cmd)
+            self.assertNotIn("--bc-cooldown-chunks", cmd)
             self.assertEqual(_flag_value(cmd, "--seed"), "20261225")
             self.assertEqual(_flag_value(cmd, "--asr-model"), str(root / "stock_lfm3"))
             self.assertIn("--allow-experimental-loop", cmd)
@@ -441,6 +454,71 @@ class TestRustEvalRunnerSeam(unittest.TestCase):
             self.assertEqual(rep["metrics"]["eval_seeds"], list(PAIRED_LOCKED_EVAL_SEEDS))
             self.assertAlmostEqual(rep["metrics"]["align_cer_mean"], 0.0, places=4)
             self.assertTrue((root / "gate_out" / "e01_e10_eval_report.json").is_file())
+
+    def test_authoritative_defaults_and_adr0022_0023_flags_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Default P1aRunSpec passes authoritative 12/28 (never stale 16/24) and auto backend
+            cmd_default, _ = build_eval_p1a_command(
+                root / "model",
+                root / "gates.safetensors",
+                root / "test.jsonl",
+                root / "out_default",
+                run_spec=P1aRunSpec(),
+                binary=root / "lfm3-duplex",
+            )
+            self.assertEqual(_flag_value(cmd_default, "--backend"), "auto")
+            self.assertEqual(_flag_value(cmd_default, "--first-clause-max-chars"), "12")
+            self.assertEqual(_flag_value(cmd_default, "--clause-max-chars"), "28")
+            self.assertEqual(_flag_value(cmd_default, "--seed"), "20261225")
+            self.assertEqual(_flag_value(cmd_default, "--tool-routing-mode"), "unified-pre-speak")
+
+            # All 10 ADR-0022/0023 overrides pass through run_rust_eval_p1a cleanly
+            captured: List[List[str]] = []
+
+            def fake_exec(cmd: Sequence[str]) -> CommandResult:
+                captured.append(list(cmd))
+                return CommandResult(returncode=0)
+
+            info = run_rust_eval_p1a(
+                root / "model",
+                root / "gates.safetensors",
+                root / "test.jsonl",
+                root / "out_adr",
+                run_asr=False,
+                decision_base_url="http://127.0.0.1:4444",
+                decision_model="off",
+                tool_routing_mode="two-stage",
+                escalation_base_url="http://127.0.0.1:5555/v1",
+                escalation_model="off",
+                escalation_first_clause_timeout_ms=4200,
+                escalation_total_timeout_ms=18000,
+                escalation_max_chars=300,
+                no_escalation_filler=True,
+                bc_cooldown_chunks=18,
+                executor=fake_exec,
+                binary=root / "lfm3-duplex",
+                verbose=False,
+            )
+            self.assertEqual(len(captured), 1)
+            cmd = captured[0]
+            self.assertEqual(_flag_value(cmd, "--decision-base-url"), "http://127.0.0.1:4444")
+            self.assertEqual(_flag_value(cmd, "--decision-model"), "off")
+            self.assertEqual(_flag_value(cmd, "--tool-routing-mode"), "two-stage")
+            self.assertEqual(_flag_value(cmd, "--escalation-base-url"), "http://127.0.0.1:5555/v1")
+            self.assertEqual(_flag_value(cmd, "--escalation-model"), "off")
+            self.assertEqual(_flag_value(cmd, "--escalation-first-clause-timeout-ms"), "4200")
+            self.assertEqual(_flag_value(cmd, "--escalation-total-timeout-ms"), "18000")
+            self.assertEqual(_flag_value(cmd, "--escalation-max-chars"), "300")
+            self.assertIn("--no-escalation-filler", cmd)
+            self.assertEqual(_flag_value(cmd, "--bc-cooldown-chunks"), "18")
+            self.assertEqual(info["seed"], 20261225)
+
+            # Contract loader falls back cleanly to locked snapshot when binary is absent
+            contract = load_rust_run_spec_contract(binary=root / "nonexistent_bin")
+            self.assertEqual(contract["defaults"]["first_clause_max_chars"], 12)
+            self.assertEqual(contract["defaults"]["clause_max_chars"], 28)
+            self.assertEqual(load_authoritative_run_spec(binary=root / "nonexistent_bin"), P1aRunSpec())
 
 
 if __name__ == "__main__":

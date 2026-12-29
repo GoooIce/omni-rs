@@ -5,9 +5,12 @@
 //! feature), authoritative defaults aligned with `clause_audio.rs` and `p1a_gate.rs`, and
 //! boundary validation.
 
+use std::collections::BTreeMap;
+
 use burn::tensor::Device;
 use omni_lfm3::Precision;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     clause_audio::{
@@ -19,12 +22,23 @@ use crate::{
         DEFAULT_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS, DEFAULT_ESCALATION_MAX_CHARS,
         DEFAULT_ESCALATION_MODEL, DEFAULT_ESCALATION_TOTAL_TIMEOUT_MS, ModelEscalationConfig,
     },
-    p1a_gate::{DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS},
+    p1a_gate::{
+        DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS,
+    },
     runtime::FrontModelPolicy,
     tool_router::{
         DEFAULT_DECISION_BASE_URL, DEFAULT_DECISION_MODEL, ToolRouterConfig, ToolRoutingMode,
     },
 };
+
+/// Canonical cross-language contract identifier for `P1aRunSpec`.
+pub const P1A_RUN_SPEC_CONTRACT_FORMAT: &str = "p1a-run-spec-v1";
+/// Canonical schema version for `p1a-run-spec-v1`.
+pub const P1A_RUN_SPEC_CONTRACT_VERSION: u32 = 1;
+/// Minimum allowed `escalation_first_clause_timeout_ms`.
+pub const MIN_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS: u64 = 100;
+/// Minimum allowed `escalation_max_chars`.
+pub const MIN_ESCALATION_MAX_CHARS: usize = 32;
 
 /// Official LFM3-Omni DepthDecoder sampling temperature default.
 pub const DEFAULT_P1A_AUDIO_TEMPERATURE: f32 = 0.4;
@@ -296,7 +310,7 @@ pub struct P1aRunSpec {
     #[serde(default)]
     pub speak_mode: SpeakMode,
 
-    /// Soft max visible chars for the first clause in `clause-audio` mode (default: 16).
+    /// Soft max visible chars for the first clause in `clause-audio` mode (default: 12).
     #[cfg_attr(
         feature = "native",
         arg(long, default_value_t = DEFAULT_FIRST_CLAUSE_MAX_CHARS)
@@ -304,7 +318,7 @@ pub struct P1aRunSpec {
     #[serde(default = "default_first_clause_max_chars")]
     pub first_clause_max_chars: usize,
 
-    /// Soft max visible chars for subsequent clauses in `clause-audio` mode (default: 24).
+    /// Soft max visible chars for subsequent clauses in `clause-audio` mode (default: 28).
     #[cfg_attr(
         feature = "native",
         arg(long, default_value_t = DEFAULT_CLAUSE_MAX_CHARS)
@@ -338,7 +352,7 @@ pub struct P1aRunSpec {
     #[serde(default = "default_decision_base_url")]
     pub decision_base_url: String,
 
-    /// Decision model ID for `Tool router` (`off` or empty disables; e.g. `devnas/spark-thx02/THX-02`).
+    /// Decision model ID for `Tool router` (`off` or empty disables; default: `devnas/spark-nv35/nemotron-3.5-decision-8b`).
     #[cfg_attr(
         feature = "native",
         arg(long, default_value = DEFAULT_DECISION_MODEL)
@@ -401,7 +415,7 @@ pub struct P1aRunSpec {
     /// `12` chunks = `1.92 s` in offline `eval-p1a`, and uses `25` chunks = `4.0 s` in live
     /// `serve-p1a`).
     #[cfg_attr(feature = "native", arg(long))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub bc_cooldown_chunks: Option<usize>,
 }
 
@@ -482,10 +496,10 @@ impl P1aRunSpec {
                 self.clause_max_chars, MIN_CLAUSE_MAX_CHARS, MAX_CLAUSE_MAX_CHARS
             )));
         }
-        if self.escalation_first_clause_timeout_ms < 100 {
+        if self.escalation_first_clause_timeout_ms < MIN_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS {
             return Err(DuplexError::Protocol(format!(
-                "invalid escalation_first_clause_timeout_ms {}: expected >= 100",
-                self.escalation_first_clause_timeout_ms
+                "invalid escalation_first_clause_timeout_ms {}: expected >= {}",
+                self.escalation_first_clause_timeout_ms, MIN_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS
             )));
         }
         if self.escalation_total_timeout_ms < self.escalation_first_clause_timeout_ms {
@@ -494,10 +508,10 @@ impl P1aRunSpec {
                 self.escalation_total_timeout_ms, self.escalation_first_clause_timeout_ms
             )));
         }
-        if self.escalation_max_chars < 32 {
+        if self.escalation_max_chars < MIN_ESCALATION_MAX_CHARS {
             return Err(DuplexError::Protocol(format!(
-                "invalid escalation_max_chars {}: expected >= 32",
-                self.escalation_max_chars
+                "invalid escalation_max_chars {}: expected >= {}",
+                self.escalation_max_chars, MIN_ESCALATION_MAX_CHARS
             )));
         }
         if let Some(bc_cd) = self.bc_cooldown_chunks
@@ -593,6 +607,162 @@ impl P1aRunSpec {
             max_chars: self.escalation_max_chars,
             filler_enabled: !self.no_escalation_filler,
             ..ModelEscalationConfig::default()
+        }
+    }
+
+    /// Returns the deterministic cross-language `p1a-run-spec-v1` contract JSON object.
+    ///
+    /// Serves as the single authoritative source of truth for Python RSI adapters and
+    /// cross-language parity tests, exporting all active `P1aRunSpec` defaults, enum values,
+    /// numeric validation bounds, backchannel cooldown policy defaults, and CLI flag names.
+    pub fn canonical_contract_value() -> Result<Value> {
+        let json = Self::canonical_contract_json_pretty()?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    /// Serializes the validated cross-language `p1a-run-spec-v1` contract to deterministic
+    /// pretty-printed JSON.
+    pub fn canonical_contract_json_pretty() -> Result<String> {
+        let contract = P1aRunSpecContract::canonical();
+        contract.defaults.validate()?;
+        Ok(serde_json::to_string_pretty(&contract)?)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct FloatRange {
+    min: f32,
+    max: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct UsizeRange {
+    min: usize,
+    max: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct BcCooldownBounds {
+    min: usize,
+    max: usize,
+    offline_default: usize,
+    live_default: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct P1aRunSpecEnums {
+    backend: [&'static str; 3],
+    precision: [&'static str; 2],
+    speak_mode: [&'static str; 2],
+    tool_routing_mode: [&'static str; 3],
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct P1aRunSpecBounds {
+    audio_temperature: FloatRange,
+    audio_rep_penalty: FloatRange,
+    audio_rep_window: UsizeRange,
+    text_rep_penalty: FloatRange,
+    first_clause_max_chars: UsizeRange,
+    clause_max_chars: UsizeRange,
+    max_loop_passes_when_enabled_min: usize,
+    escalation_first_clause_timeout_ms_min: u64,
+    escalation_max_chars_min: usize,
+    bc_cooldown_chunks: BcCooldownBounds,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct P1aRunSpecContract {
+    format: &'static str,
+    version: u32,
+    defaults: P1aRunSpec,
+    enums: P1aRunSpecEnums,
+    bounds: P1aRunSpecBounds,
+    cli_flags: BTreeMap<&'static str, &'static str>,
+}
+
+impl P1aRunSpecContract {
+    fn canonical() -> Self {
+        let cli_flags = BTreeMap::from([
+            ("backend", "--backend"),
+            ("precision", "--precision"),
+            ("audio_temperature", "--audio-temperature"),
+            ("audio_rep_penalty", "--audio-rep-penalty"),
+            ("audio_rep_window", "--audio-rep-window"),
+            ("text_rep_penalty", "--text-rep-penalty"),
+            ("speak_mode", "--speak-mode"),
+            ("first_clause_max_chars", "--first-clause-max-chars"),
+            ("clause_max_chars", "--clause-max-chars"),
+            ("seed", "--seed"),
+            ("allow_experimental_loop", "--allow-experimental-loop"),
+            ("max_loop_passes", "--max-loop-passes"),
+            ("decision_base_url", "--decision-base-url"),
+            ("decision_model", "--decision-model"),
+            ("tool_routing_mode", "--tool-routing-mode"),
+            ("escalation_base_url", "--escalation-base-url"),
+            ("escalation_model", "--escalation-model"),
+            (
+                "escalation_first_clause_timeout_ms",
+                "--escalation-first-clause-timeout-ms",
+            ),
+            (
+                "escalation_total_timeout_ms",
+                "--escalation-total-timeout-ms",
+            ),
+            ("escalation_max_chars", "--escalation-max-chars"),
+            ("no_escalation_filler", "--no-escalation-filler"),
+            ("bc_cooldown_chunks", "--bc-cooldown-chunks"),
+        ]);
+        Self {
+            format: P1A_RUN_SPEC_CONTRACT_FORMAT,
+            version: P1A_RUN_SPEC_CONTRACT_VERSION,
+            defaults: P1aRunSpec::default(),
+            enums: P1aRunSpecEnums {
+                backend: ["auto", "metal", "cpu"],
+                precision: ["f16", "f32"],
+                speak_mode: ["interleaved", "clause-audio"],
+                tool_routing_mode: [
+                    ToolRoutingMode::UnifiedPreSpeak.as_str(),
+                    ToolRoutingMode::TwoStage.as_str(),
+                    ToolRoutingMode::PostArbitrate.as_str(),
+                ],
+            },
+            bounds: P1aRunSpecBounds {
+                audio_temperature: FloatRange {
+                    min: MIN_P1A_AUDIO_TEMPERATURE,
+                    max: MAX_P1A_AUDIO_TEMPERATURE,
+                },
+                audio_rep_penalty: FloatRange {
+                    min: MIN_P1A_REP_PENALTY,
+                    max: MAX_P1A_REP_PENALTY,
+                },
+                audio_rep_window: UsizeRange {
+                    min: MIN_P1A_AUDIO_REP_WINDOW,
+                    max: MAX_P1A_AUDIO_REP_WINDOW,
+                },
+                text_rep_penalty: FloatRange {
+                    min: MIN_P1A_REP_PENALTY,
+                    max: MAX_P1A_REP_PENALTY,
+                },
+                first_clause_max_chars: UsizeRange {
+                    min: MIN_FIRST_CLAUSE_MAX_CHARS,
+                    max: MAX_CLAUSE_MAX_CHARS,
+                },
+                clause_max_chars: UsizeRange {
+                    min: MIN_CLAUSE_MAX_CHARS,
+                    max: MAX_CLAUSE_MAX_CHARS,
+                },
+                max_loop_passes_when_enabled_min: 2,
+                escalation_first_clause_timeout_ms_min: MIN_ESCALATION_FIRST_CLAUSE_TIMEOUT_MS,
+                escalation_max_chars_min: MIN_ESCALATION_MAX_CHARS,
+                bc_cooldown_chunks: BcCooldownBounds {
+                    min: 0,
+                    max: MAX_BC_COOLDOWN_CHUNKS,
+                    offline_default: DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS,
+                    live_default: DEFAULT_LIVE_BC_COOLDOWN_CHUNKS,
+                },
+            },
+            cli_flags,
         }
     }
 }
@@ -936,5 +1106,83 @@ mod tests {
             ..P1aRunSpec::default()
         };
         assert!(too_large.validate().is_err());
+    }
+
+    #[test]
+    fn canonical_contract_covers_all_serialized_fields_and_matches_python_snapshot() {
+        let contract_val = P1aRunSpec::canonical_contract_value().expect("contract value");
+        let contract_json = P1aRunSpec::canonical_contract_json_pretty().expect("contract json");
+        let reparsed: Value = serde_json::from_str(&contract_json).expect("valid JSON");
+        assert_eq!(reparsed, contract_val);
+        assert_eq!(
+            contract_val["format"].as_str(),
+            Some(P1A_RUN_SPEC_CONTRACT_FORMAT)
+        );
+        assert_eq!(
+            contract_val["version"].as_u64(),
+            Some(u64::from(P1A_RUN_SPEC_CONTRACT_VERSION))
+        );
+
+        let defaults_obj = contract_val["defaults"]
+            .as_object()
+            .expect("defaults must be a JSON object");
+        let cli_flags_obj = contract_val["cli_flags"]
+            .as_object()
+            .expect("cli_flags must be a JSON object");
+
+        // Every serialized field of P1aRunSpec (including nullable fields such as
+        // `escalation_base_url` and `bc_cooldown_chunks`) must be present in both
+        // `defaults` and `cli_flags` with 1:1 key parity.
+        let default_keys: std::collections::BTreeSet<&str> =
+            defaults_obj.keys().map(String::as_str).collect();
+        let cli_flag_keys: std::collections::BTreeSet<&str> =
+            cli_flags_obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            default_keys, cli_flag_keys,
+            "P1aRunSpec serialized fields and contract cli_flags must stay 1:1 aligned"
+        );
+        assert_eq!(default_keys.len(), 22);
+        assert!(defaults_obj.contains_key("escalation_base_url"));
+        assert!(defaults_obj["escalation_base_url"].is_null());
+        assert!(defaults_obj.contains_key("bc_cooldown_chunks"));
+        assert!(defaults_obj["bc_cooldown_chunks"].is_null());
+        assert_eq!(
+            defaults_obj["first_clause_max_chars"].as_u64(),
+            Some(DEFAULT_FIRST_CLAUSE_MAX_CHARS as u64)
+        );
+        assert_eq!(defaults_obj["first_clause_max_chars"].as_u64(), Some(12));
+        assert_eq!(
+            defaults_obj["clause_max_chars"].as_u64(),
+            Some(DEFAULT_CLAUSE_MAX_CHARS as u64)
+        );
+        assert_eq!(defaults_obj["clause_max_chars"].as_u64(), Some(28));
+        assert_eq!(defaults_obj["backend"].as_str(), Some("auto"));
+
+        let decoded_defaults: P1aRunSpec = serde_json::from_value(contract_val["defaults"].clone())
+            .expect("defaults must deserialize back to P1aRunSpec");
+        assert_eq!(decoded_defaults, P1aRunSpec::default());
+
+        // Cross-language lock: Python `p1a_run_spec.py` embeds the exact authoritative snapshot.
+        let py_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../experiments/lfm3_duplex/rsi/p1a_run_spec.py");
+        if py_path.is_file() {
+            let py_src = std::fs::read_to_string(&py_path).expect("read p1a_run_spec.py");
+            let marker = "AUTHORITATIVE_CONTRACT_JSON: str = r\"\"\"";
+            let start = py_src
+                .find(marker)
+                .expect("p1a_run_spec.py must define AUTHORITATIVE_CONTRACT_JSON")
+                + marker.len();
+            let rest = &py_src[start..];
+            let end = rest
+                .find("\"\"\"")
+                .expect("unterminated AUTHORITATIVE_CONTRACT_JSON");
+            let py_json: Value = serde_json::from_str(rest[..end].trim())
+                .expect("Python AUTHORITATIVE_CONTRACT_JSON must be valid JSON");
+            assert_eq!(
+                py_json, contract_val,
+                "Rust P1aRunSpec contract drifted from Python experiments/lfm3_duplex/rsi/p1a_run_spec.py; \
+                 re-export via `lfm3-duplex run-spec-contract` and sync Python snapshot"
+            );
+        }
     }
 }

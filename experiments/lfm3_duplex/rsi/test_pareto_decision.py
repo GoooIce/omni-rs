@@ -128,11 +128,23 @@ class TestP1aRunSpec(unittest.TestCase):
 
         legacy_r11 = P1aRunSpec.from_champion_dict({"label": "Round11_RSI_GatesOnly_Promoted", "round_id": 11})
         self.assertEqual(legacy_r11.speak_mode, "interleaved")
-        self.assertEqual(legacy_r11.first_clause_max_chars, 16)
-        self.assertEqual(legacy_r11.clause_max_chars, 24)
-        self.assertEqual(legacy_r11.backend, "metal")
+        self.assertEqual(legacy_r11.first_clause_max_chars, 12)
+        self.assertEqual(legacy_r11.clause_max_chars, 28)
+        self.assertEqual(legacy_r11.backend, "auto")
         self.assertEqual(legacy_r11.precision, "f16")
         self.assertEqual(legacy_r11.loop_depth, 1)
+        self.assertFalse(legacy_r11.allow_experimental_loop)
+        self.assertEqual(legacy_r11.max_loop_passes, 2)
+        self.assertEqual(legacy_r11.decision_base_url, "http://127.0.0.1:3425")
+        self.assertEqual(legacy_r11.decision_model, "devnas/spark-nv35/nemotron-3.5-decision-8b")
+        self.assertEqual(legacy_r11.tool_routing_mode, "unified-pre-speak")
+        self.assertIsNone(legacy_r11.escalation_base_url)
+        self.assertEqual(legacy_r11.escalation_model, "auto/deepseek-flash")
+        self.assertEqual(legacy_r11.escalation_first_clause_timeout_ms, 6000)
+        self.assertEqual(legacy_r11.escalation_total_timeout_ms, 30000)
+        self.assertEqual(legacy_r11.escalation_max_chars, 450)
+        self.assertFalse(legacy_r11.no_escalation_filler)
+        self.assertIsNone(legacy_r11.bc_cooldown_chunks)
         self.assertTrue(legacy_r11.live_mic_conditioner)
 
         # Legacy text_repetition_penalty alias is also accepted
@@ -214,8 +226,8 @@ class TestP1aRunSpec(unittest.TestCase):
     def test_cli_args_alignment_with_rust_eval_and_serve(self) -> None:
         spec = P1aRunSpec(
             speak_mode="clause-audio",
-            first_clause_max_chars=16,
-            clause_max_chars=24,
+            first_clause_max_chars=12,
+            clause_max_chars=28,
             audio_temperature=0.4,
             audio_rep_penalty=1.2,
             audio_rep_window=64,
@@ -236,14 +248,24 @@ class TestP1aRunSpec(unittest.TestCase):
                 "--audio-rep-window", "64",
                 "--text-rep-penalty", "1.1",
                 "--speak-mode", "clause-audio",
-                "--first-clause-max-chars", "16",
-                "--clause-max-chars", "24",
+                "--first-clause-max-chars", "12",
+                "--clause-max-chars", "28",
+                "--decision-base-url", "http://127.0.0.1:3425",
+                "--decision-model", "devnas/spark-nv35/nemotron-3.5-decision-8b",
+                "--tool-routing-mode", "unified-pre-speak",
+                "--escalation-model", "auto/deepseek-flash",
+                "--escalation-first-clause-timeout-ms", "6000",
+                "--escalation-total-timeout-ms", "30000",
+                "--escalation-max-chars", "450",
                 "--seed", "20261225",
             ],
         )
         # Offline eval-p1a MUST never include live-mic flag or experimental loop flags for loop_depth=1
         self.assertNotIn("--no-live-mic-conditioner", eval_args)
         self.assertNotIn("--allow-experimental-loop", eval_args)
+        self.assertNotIn("--escalation-base-url", eval_args)
+        self.assertNotIn("--no-escalation-filler", eval_args)
+        self.assertNotIn("--bc-cooldown-chunks", eval_args)
 
         serve_args = spec.to_serve_cli_args(seed=20261225)
         self.assertIn("--no-live-mic-conditioner", serve_args)
