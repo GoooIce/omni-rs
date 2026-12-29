@@ -19,11 +19,12 @@ from __future__ import annotations
 import os
 
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
@@ -33,13 +34,18 @@ for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from decoupled_trainer import export_static_merged_candidate, run_phase_a_and_b, run_phase_c_gates_sync
 from magpie_client import MagpieChatClient, MagpieTtsClient
 from multi_axis_judge import judge_simulation_suite
+from pareto_decision import (
+    DECISION_PENDING_HUMAN_SIGNOFF,
+    DECISION_PROMOTED,
+    DECISION_ROLLED_BACK,
+)
 from promotion_gate import (
     PAIRED_LOCKED_EVAL_SEEDS,
     compute_blind_composite,
     derive_canary_eval_seeds,
+    evaluate_acoustic_promotion_gate,
     evaluate_locked_aux_blind_suite,
     evaluate_locked_e01_e10_rust,
     evaluate_pareto_promotion,
@@ -65,24 +71,139 @@ from rsi_ledger import (
     READONLY_V14C_GATES,
     READONLY_V14C_MERGED,
     append_ledger_entry,
+    approve_pending_signoff,
+    build_blind_audition_checklist,
     check_disk_space,
     cleanup_merged_model_weights,
     enforce_weight_budget,
     get_free_disk_gb,
     init_round0_champion,
+    list_pending_signoffs,
     load_champion,
+    load_historical_baselines,
     now_iso,
+    reject_pending_signoff,
     resolve_backbone_hparams,
     resolve_champion_run_spec,
     resolve_round_mode,
     resolve_run_spec,
     save_champion,
+    save_pending_signoff,
     summarize_past_pitfalls,
 )
-from targeted_synthesizer import synthesize_backbone_hard_cases, synthesize_timing_hard_cases
-from user_simulator import build_rotating_unseen_canary, run_simulation_suite
 
 DEFAULT_PREVIEW_DIR = Path(os.environ.get("ORCA_CHAT_SCRATCH_DIR", str(Path.home() / "Library" / "Application Support" / "orca" / "chat-scratch"))) / "eb3163b78e2daf94b3dfcf4579e7a423/rsi_round1_preview"
+
+
+@dataclass
+class RsiLoopAdapters:
+    """Optional dependency-injection seam for zero-GPU end-to-end orchestration testing.
+
+    Any unset field falls back lazily to the real production implementation (keeping
+    heavy GPU/ML modules out of top-level stdlib imports for offline CLI & unit tests).
+    """
+
+    build_canary: Optional[Callable[..., Dict[str, Any]]] = None
+    eval_canary: Optional[Callable[..., Dict[str, Any]]] = None
+    run_sim: Optional[Callable[..., Dict[str, Any]]] = None
+    judge_sim: Optional[Callable[..., Dict[str, Any]]] = None
+    synth_backbone: Optional[Callable[..., Dict[str, Any]]] = None
+    synth_timing: Optional[Callable[..., Dict[str, Any]]] = None
+    train_phase_ab: Optional[Callable[..., Dict[str, Any]]] = None
+    export_merged: Optional[Callable[..., Dict[str, Any]]] = None
+    train_phase_c: Optional[Callable[..., Dict[str, Any]]] = None
+    eval_e01: Optional[Callable[..., Dict[str, Any]]] = None
+    eval_aux: Optional[Callable[..., Dict[str, Any]]] = None
+    eval_acoustic_gate: Optional[Callable[..., Dict[str, Any]]] = None
+    thx02_transport: Optional[Callable[..., Any]] = None
+    render_previews: Optional[Callable[..., List[Dict[str, Any]]]] = None
+    check_disk_space_fn: Optional[Callable[..., float]] = None
+
+
+def _lazy_import_ml_stage(module_name: str, attr_name: str) -> Callable[..., Any]:
+    mod = __import__(module_name, fromlist=[attr_name])
+    return getattr(mod, attr_name)
+
+
+def _count_paired_wavs(cand_dir: Optional[Path], champ_dir: Optional[Path]) -> int:
+    if cand_dir is None or champ_dir is None:
+        return 0
+    if not cand_dir.is_dir() or not champ_dir.is_dir():
+        return 0
+    champ_stems = {p.stem for p in champ_dir.glob("*.wav") if p.is_file()}
+    if not champ_stems:
+        return 0
+    return sum(1 for p in cand_dir.glob("*.wav") if p.is_file() and p.stem in champ_stems)
+
+
+def _resolve_acoustic_wav_dirs(
+    rsi_root: Path,
+    round_dir: Path,
+    champ_blind_for_gate: Mapping[str, Any],
+    cand_e01_rep: Mapping[str, Any],
+    champ_canary_rep: Mapping[str, Any],
+    cand_canary_rep: Mapping[str, Any],
+) -> Tuple[Optional[Path], Optional[Path], str]:
+    """Locate paired `(cand_wav_dir, champ_wav_dir)` for the acoustic promotion gate."""
+    cand_e01_m = cand_e01_rep.get("metrics") if isinstance(cand_e01_rep, Mapping) else {}
+    champ_e01_m = champ_blind_for_gate.get("e01_e10") if isinstance(champ_blind_for_gate, Mapping) else {}
+
+    cand_e01_candidates: List[Path] = []
+    if isinstance(cand_e01_m, Mapping) and cand_e01_m.get("samples_dir"):
+        cand_e01_candidates.append(Path(str(cand_e01_m["samples_dir"])))
+    cand_e01_candidates.append(round_dir / "eval_e01_e10_candidate" / "pred_wavs")
+
+    champ_e01_candidates: List[Path] = []
+    if isinstance(champ_e01_m, Mapping) and champ_e01_m.get("samples_dir"):
+        champ_e01_candidates.append(Path(str(champ_e01_m["samples_dir"])))
+    champ_e01_candidates.append(round_dir / "eval_e01_e10_champion" / "pred_wavs")
+    champ_e01_candidates.append(rsi_root / "rounds" / "round_00_baseline" / "eval_e01_e10" / "pred_wavs")
+
+    for c_dir in cand_e01_candidates:
+        for ch_dir in champ_e01_candidates:
+            if _count_paired_wavs(c_dir, ch_dir) > 0:
+                return c_dir, ch_dir, "locked_blind_e01_e10"
+
+    # Fallback to paired canary WAVs if E01 samples_dir has no paired WAVs
+    cand_can_m = cand_canary_rep.get("metrics") if isinstance(cand_canary_rep, Mapping) else {}
+    champ_can_m = champ_canary_rep.get("metrics") if isinstance(champ_canary_rep, Mapping) else {}
+    c_can = Path(str(cand_can_m["samples_dir"])) if isinstance(cand_can_m, Mapping) and cand_can_m.get("samples_dir") else None
+    ch_can = Path(str(champ_can_m["samples_dir"])) if isinstance(champ_can_m, Mapping) and champ_can_m.get("samples_dir") else None
+    if _count_paired_wavs(c_can, ch_can) > 0:
+        return c_can, ch_can, "rotating_canary"
+
+    first_cand = next((p for p in cand_e01_candidates if p.is_dir()), None)
+    first_champ = next((p for p in champ_e01_candidates if p.is_dir()), None)
+    return first_cand, first_champ, "unavailable"
+
+
+def _make_unavailable_acoustic_report(
+    reason: str,
+    *,
+    cand_wav_dir: Optional[Path],
+    champ_wav_dir: Optional[Path],
+    out_path: Path,
+) -> Dict[str, Any]:
+    report: Dict[str, Any] = {
+        "cand_wav_dir": str(cand_wav_dir) if cand_wav_dir is not None else None,
+        "champ_wav_dir": str(champ_wav_dir) if champ_wav_dir is not None else None,
+        "n_cand_wavs": 0,
+        "n_paired_wavs": 0,
+        "dsp_guardrails": {"passed": False, "failures": [reason]},
+        "thx02_verdict": {
+            "status": "unavailable",
+            "comparable": False,
+            "passed": False,
+            "reasons": [reason],
+        },
+        "per_item_dsp": {},
+        "passed": False,
+        "comparable": False,
+        "failures": [reason],
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def ensure_round0_baseline(
@@ -267,9 +388,21 @@ def run_single_round(
     text_repetition_penalty: Optional[float] = None,
     seed: int = 20261225,
     preview_dir: Optional[Path] = None,
+    adapters: Optional[RsiLoopAdapters] = None,
 ) -> Dict[str, Any]:
-    """Execute one complete atomic RSI round: Canary -> Sim -> 4-Axis Judge -> Synth -> 3-Phase Train -> Gate -> Promote/Rollback."""
+    """Execute one complete atomic RSI round: Canary -> Sim -> 4-Axis Judge -> Synth -> 3-Phase Train -> Gate (Acoustic + Historical + Pareto) -> Promote/PendingSignoff/Rollback."""
     t_round = time.perf_counter()
+    ad = adapters or RsiLoopAdapters()
+    build_canary_fn = ad.build_canary or _lazy_import_ml_stage("user_simulator", "build_rotating_unseen_canary")
+    eval_canary_fn = ad.eval_canary or evaluate_rotating_canary_rust
+    run_sim_fn = ad.run_sim or _lazy_import_ml_stage("user_simulator", "run_simulation_suite")
+    judge_sim_fn = ad.judge_sim or judge_simulation_suite
+    eval_e01_fn = ad.eval_e01 or evaluate_locked_e01_e10_rust
+    eval_aux_fn = ad.eval_aux or evaluate_locked_aux_blind_suite
+    eval_acoustic_fn = ad.eval_acoustic_gate or evaluate_acoustic_promotion_gate
+    render_previews_fn = ad.render_previews or render_before_after_previews
+    check_disk_fn = ad.check_disk_space_fn or check_disk_space
+
     champ = load_champion(rsi_root)
     assert champ is not None, "Round 0 champion must be initialized first."
 
@@ -308,7 +441,7 @@ def run_single_round(
     eff_long_context_ratio = float(hp["long_context_ratio"])
     sqa_kl_alpha = float(hp["sqa_kl_alpha"])
     rsi_sqa_kl_alpha = float(hp["rsi_sqa_kl_alpha"])
-    free_gb_start = check_disk_space(min_free_gb=15.0, path=rsi_root)
+    free_gb_start = check_disk_fn(min_free_gb=15.0, path=rsi_root)
 
     round_dir = rsi_root / "rounds" / f"round_{round_id:02d}"
     round_dir.mkdir(parents=True, exist_ok=True)
@@ -332,7 +465,7 @@ def run_single_round(
 
     # 1. Build Round-specific Rotating Unseen Canary FIRST (so its texts are locked out of training synthesis!)
     canary_dir = round_dir / "rotating_canary"
-    canary_meta = build_rotating_unseen_canary(
+    canary_meta = build_canary_fn(
         canary_dir,
         chat_client=chat_client,
         tts_client=tts_client,
@@ -362,7 +495,7 @@ def run_single_round(
             f"({canary_episodes} eps, paired 3 seeds={list(canary_eval_seeds)}, text_rep={champ_run_spec.text_rep_penalty:.2f})...",
             flush=True,
         )
-        champ_canary_rep = evaluate_rotating_canary_rust(
+        champ_canary_rep = eval_canary_fn(
             champ_model_dir,
             champ_gates_path,
             canary_meta,
@@ -382,7 +515,7 @@ def run_single_round(
         sim_manifest = json.loads(sim_json.read_text(encoding="utf-8"))
     else:
         print(f"\n[Round {round_id}] Running {sim_episodes}-episode live WS dynamic simulation...", flush=True)
-        sim_manifest = run_simulation_suite(
+        sim_manifest = run_sim_fn(
             champ_model_dir,
             champ_gates_path,
             sim_dir,
@@ -402,7 +535,7 @@ def run_single_round(
         judge_rep = json.loads(judge_path.read_text(encoding="utf-8"))
     else:
         print(f"\n[Round {round_id}] Running 4-axis anti-Goodhart judge & failure clustering...", flush=True)
-        judge_rep = judge_simulation_suite(
+        judge_rep = judge_sim_fn(
             sim_manifest,
             chat_client=chat_client,
             out_dir=round_dir,
@@ -421,7 +554,8 @@ def run_single_round(
     timing_meta: Optional[Dict[str, Any]] = None
 
     if phases["phase_a"] or phases["phase_b"]:
-        backbone_meta = synthesize_backbone_hard_cases(
+        synth_backbone_fn = ad.synth_backbone or _lazy_import_ml_stage("targeted_synthesizer", "synthesize_backbone_hard_cases")
+        backbone_meta = synth_backbone_fn(
             synth_dir / "backbone",
             chat_client=chat_client,
             tts_client=tts_client,
@@ -436,7 +570,8 @@ def run_single_round(
             device=device,
         )
     if phases["phase_c"]:
-        timing_meta = synthesize_timing_hard_cases(
+        synth_timing_fn = ad.synth_timing or _lazy_import_ml_stage("targeted_synthesizer", "synthesize_timing_hard_cases")
+        timing_meta = synth_timing_fn(
             synth_dir / "timing",
             chat_client=chat_client,
             tts_client=tts_client,
@@ -462,7 +597,8 @@ def run_single_round(
             print(f"[Round {round_id}] Reusing completed Phase A/B checkpoint from {pab_summary_p}", flush=True)
             phase_ab_rep = json.loads(pab_summary_p.read_text(encoding="utf-8"))
         else:
-            phase_ab_rep = run_phase_a_and_b(
+            train_phase_ab_fn = ad.train_phase_ab or _lazy_import_ml_stage("decoupled_trainer", "run_phase_a_and_b")
+            phase_ab_rep = train_phase_ab_fn(
                 champ_ckpt_dir,
                 backbone_meta,
                 train_dir / "ckpt_backbone",
@@ -486,7 +622,8 @@ def run_single_round(
             print(f"[Round {round_id}] Reusing verified candidate merged model at {cand_merged_dir}", flush=True)
             merge_rep = {"reused": True, "merged_model_dir": str(cand_merged_dir)}
         else:
-            merge_rep = export_static_merged_candidate(cand_ckpt_dir, cand_merged_dir)
+            export_merged_fn = ad.export_merged or _lazy_import_ml_stage("decoupled_trainer", "export_static_merged_candidate")
+            merge_rep = export_merged_fn(cand_ckpt_dir, cand_merged_dir)
 
     cand_gates_path = champ_gates_path
     phase_c_rep: Optional[Dict[str, Any]] = None
@@ -497,7 +634,8 @@ def run_single_round(
             print(f"[Round {round_id}] Reusing completed Phase C gates from {pc_gates_p}", flush=True)
             phase_c_rep = json.loads(pc_summary_p.read_text(encoding="utf-8"))
         else:
-            phase_c_rep = run_phase_c_gates_sync(
+            train_phase_c_fn = ad.train_phase_c or _lazy_import_ml_stage("decoupled_trainer", "run_phase_c_gates_sync")
+            phase_c_rep = train_phase_c_fn(
                 cand_ckpt_dir,
                 timing_meta,
                 train_dir / "gates_v2_postproj",
@@ -536,7 +674,7 @@ def run_single_round(
                 f"(text_rep={champ_run_spec.text_rep_penalty:.2f})...",
                 flush=True,
             )
-            champ_e01_rep = evaluate_locked_e01_e10_rust(
+            champ_e01_rep = eval_e01_fn(
                 champ_model_dir,
                 champ_gates_path,
                 round_dir / "eval_e01_e10_champion",
@@ -566,7 +704,7 @@ def run_single_round(
                 f"(text_rep={champ_run_spec.text_rep_penalty:.2f})...",
                 flush=True,
             )
-            champ_aux_rep = evaluate_locked_aux_blind_suite(
+            champ_aux_rep = eval_aux_fn(
                 champ_ckpt_dir,
                 round_dir / "eval_aux_champion",
                 run_spec=champ_run_spec,
@@ -579,7 +717,7 @@ def run_single_round(
             champ_blind_for_gate["e01_e10"], champ_blind_for_gate["aux"]
         )
 
-    cand_e01_rep = evaluate_locked_e01_e10_rust(
+    cand_e01_rep = eval_e01_fn(
         cand_merged_dir,
         cand_gates_path,
         round_dir / "eval_e01_e10_candidate",
@@ -589,7 +727,7 @@ def run_single_round(
         eval_seeds=PAIRED_LOCKED_EVAL_SEEDS,
     )
     if backbone_changed:
-        cand_aux_rep = evaluate_locked_aux_blind_suite(
+        cand_aux_rep = eval_aux_fn(
             cand_ckpt_dir,
             round_dir / "eval_aux_candidate",
             run_spec=champ_run_spec,
@@ -601,7 +739,7 @@ def run_single_round(
         # Backbone weights untouched -> aux metrics identical to paired champion
         cand_aux_rep = {"metrics": dict(champ_blind_for_gate["aux"]), "reused_from_champion": True}
 
-    cand_canary_rep = evaluate_rotating_canary_rust(
+    cand_canary_rep = eval_canary_fn(
         cand_merged_dir,
         cand_gates_path,
         canary_meta,
@@ -619,12 +757,58 @@ def run_single_round(
         "blind_composite": compute_blind_composite(cand_e01_rep["metrics"], cand_aux_rep["metrics"]),
     }
 
+    # 6b. Closed Acoustic Promotion Gate (DSP hard guardrails + debiased THX-02 pairwise judge)
+    acoustic_report_path = round_dir / "acoustic_gate_report.json"
+    cand_wav_dir, champ_wav_dir, acoustic_source_suite = _resolve_acoustic_wav_dirs(
+        rsi_root,
+        round_dir,
+        champ_blind_for_gate,
+        cand_e01_rep,
+        champ_canary_rep,
+        cand_canary_rep,
+    )
+    texts_by_id: Dict[str, str] = {}
+    for ep in cand_canary_rep.get("per_episode", []) or []:
+        if isinstance(ep, Mapping) and ep.get("episode_id") and ep.get("assistant_text"):
+            texts_by_id[str(ep["episode_id"])] = str(ep["assistant_text"])
+
+    if cand_wav_dir is None or champ_wav_dir is None or _count_paired_wavs(cand_wav_dir, champ_wav_dir) == 0:
+        acoustic_gate_report = _make_unavailable_acoustic_report(
+            f"acoustic_gate_unavailable: missing paired candidate/champion WAVs "
+            f"(cand_dir={cand_wav_dir}, champ_dir={champ_wav_dir})",
+            cand_wav_dir=cand_wav_dir,
+            champ_wav_dir=champ_wav_dir,
+            out_path=acoustic_report_path,
+        )
+    else:
+        try:
+            acoustic_gate_report = eval_acoustic_fn(
+                cand_wav_dir,
+                champ_wav_dir,
+                texts_by_id=texts_by_id,
+                run_thx02=True,
+                thx02_transport=ad.thx02_transport,
+                out_path=acoustic_report_path,
+            )
+        except Exception as exc:
+            acoustic_gate_report = _make_unavailable_acoustic_report(
+                f"acoustic_gate_unavailable: evaluator raised {type(exc).__name__}: {exc}",
+                cand_wav_dir=cand_wav_dir,
+                champ_wav_dir=champ_wav_dir,
+                out_path=acoustic_report_path,
+            )
+
+    # 6c. Load historical anchor baselines from ledger (blocks multi-round creeping drift)
+    historical_baselines = load_historical_baselines(rsi_root)
+
     verdict = evaluate_pareto_promotion(
         champ_blind_for_gate,
         cand_blind_metrics,
         champ_canary_rep["metrics"],
         cand_canary_rep["metrics"],
         mode=mode,
+        historical_baselines=historical_baselines,
+        acoustic_gate_report=acoustic_gate_report,
     )
     decision = verdict["decision"]
     print(f"\n[Round {round_id} VERDICT] {decision}: {verdict['reasons']}", flush=True)
@@ -632,18 +816,47 @@ def run_single_round(
     # 7. Render before/after mobile `.m4a` previews BEFORE cleanup (WAVs are small & preserved anyway)
     rendered_previews: List[Dict[str, Any]] = []
     if preview_dir is not None:
-        r0_samples = rsi_root / "rounds" / "round_00_baseline" / "eval_e01_e10" / "pred_wavs"
-        r1_samples = round_dir / "eval_e01_e10_candidate" / "pred_wavs"
+        r0_samples = champ_wav_dir if (champ_wav_dir is not None and champ_wav_dir.is_dir()) else (
+            rsi_root / "rounds" / "round_00_baseline" / "eval_e01_e10" / "pred_wavs"
+        )
+        r1_samples = cand_wav_dir if (cand_wav_dir is not None and cand_wav_dir.is_dir()) else (
+            round_dir / "eval_e01_e10_candidate" / "pred_wavs"
+        )
         if r0_samples.is_dir() and r1_samples.is_dir():
-            rendered_previews = render_before_after_previews(
+            rendered_previews = render_previews_fn(
                 preview_dir, r0_samples, r1_samples, canary_meta, champ_canary_rep, cand_canary_rep,
                 cand_tag=f"r{round_id}_cand",
             )
 
-    # 8. Atomic Champion Promotion OR Rollback + Disk Cleanup
+    # 8. Strict Three-State Disposition: PROMOTED | PENDING_HUMAN_SIGNOFF | ROLLED_BACK
     cleanup_info: Dict[str, Any] = {}
-    mode_tag = {"gates-only": "GatesOnly", "backbone-only": "Backbone", "full": "Full"}.get(mode, mode)
-    if decision == "PROMOTED":
+    pending_package_path: Optional[Path] = None
+    blind_checklist: Optional[Dict[str, Any]] = None
+    mode_tag = {
+        "gates-only": "GatesOnly",
+        "harness-only": "HarnessOnly",
+        "backbone-only": "Backbone",
+        "full": "Full",
+    }.get(mode, mode)
+    acoustic_summary = {
+        "source_suite": acoustic_source_suite,
+        "report_path": str(acoustic_report_path.resolve()),
+        "evaluated": bool(verdict["acoustic_gate_evaluated"]),
+        "passed": bool(verdict["acoustic_gate_passed"]),
+        "comparable": bool(verdict["acoustic_gate_comparable"]),
+        "n_paired_wavs": int(acoustic_gate_report.get("n_paired_wavs", 0)),
+        "dsp_passed": bool((acoustic_gate_report.get("dsp_guardrails") or {}).get("passed", False)),
+        "thx02_status": (acoustic_gate_report.get("thx02_verdict") or {}).get("status"),
+        "thx02_passed": bool((acoustic_gate_report.get("thx02_verdict") or {}).get("passed", False)),
+        "failures": list(acoustic_gate_report.get("failures") or []),
+    }
+    historical_summary = {
+        "checked_anchors": [str(a.get("label")) for a in historical_baselines],
+        "anchor_count": len(historical_baselines),
+        "passed": bool(verdict["historical_regression_passed"]),
+    }
+
+    if decision == DECISION_PROMOTED:
         old_merged = Path(champ["merged_model_dir"])
         inf_defaults = champ_run_spec.to_champion_inference_defaults()
         new_champ = {
@@ -667,11 +880,84 @@ def run_single_round(
         if old_merged.resolve() != cand_merged_dir.resolve():
             cleanup_info["superseded_cleanup"] = cleanup_merged_model_weights(old_merged)
         cleanup_info["budget_sweep"] = enforce_weight_budget(rsi_root, keep_model_dirs=[cand_merged_dir])
+        human_signoff_summary: Dict[str, Any] = {
+            "required": False,
+            "status": "NOT_REQUIRED",
+            "pending_package_path": None,
+            "blind_checklist_count": 0,
+        }
+    elif decision == DECISION_PENDING_HUMAN_SIGNOFF:
+        # Anti-Goodhart Iron Law: NEVER overwrite champion.json, NEVER delete old champion weights!
+        blind_checklist = build_blind_audition_checklist(
+            cand_wav_dir,
+            champ_wav_dir,
+            cand_canary_rep=cand_canary_rep,
+            champ_canary_rep=champ_canary_rep,
+            rendered_previews=rendered_previews,
+            round_id=round_id,
+            seed=canary_eval_seed,
+        )
+        pending_pkg = {
+            "schema_version": "lfm3-duplex-rsi-pending-signoff-v1",
+            "status": DECISION_PENDING_HUMAN_SIGNOFF,
+            "round_id": round_id,
+            "label": f"Round{round_id}_{mode_tag}_{DECISION_PENDING_HUMAN_SIGNOFF}",
+            "mode": mode,
+            "created_utc": now_iso(),
+            "champion_before": {
+                "round_id": champ.get("round_id"),
+                "label": champ.get("label"),
+                "merged_model_dir": champ.get("merged_model_dir"),
+                "gates_path": champ.get("gates_path"),
+                "ckpt_dir": champ.get("ckpt_dir"),
+            },
+            "candidate": {
+                "merged_model_dir": str(cand_merged_dir.resolve()),
+                "gates_path": str(cand_gates_path.resolve()),
+                "ckpt_dir": str(cand_ckpt_dir.resolve()),
+                "backbone_changed": backbone_changed,
+                "run_spec": champ_run_spec.to_champion_inference_defaults(),
+                "locked_blind_metrics": cand_blind_metrics,
+                "canary_metrics": cand_canary_rep["metrics"],
+            },
+            "verdict": verdict,
+            "acoustic_gate": acoustic_summary,
+            "historical_regression": historical_summary,
+            "blind_audition_checklist": blind_checklist,
+            "human_signoff": {
+                "status": "PENDING",
+                "reviewer": None,
+                "note": None,
+                "decided_utc": None,
+            },
+        }
+        pending_package_path = save_pending_signoff(
+            pending_pkg, rsi_root, round_id=round_id, round_dir=round_dir
+        )
+        # Keep BOTH active champion weights AND pending candidate weights intact!
+        cleanup_info["champion_preserved"] = True
+        cleanup_info["budget_sweep"] = enforce_weight_budget(
+            rsi_root, keep_model_dirs=[champ_model_dir, cand_merged_dir]
+        )
+        human_signoff_summary = {
+            "required": True,
+            "status": DECISION_PENDING_HUMAN_SIGNOFF,
+            "pending_package_path": str(pending_package_path.resolve()),
+            "blind_checklist_count": int(blind_checklist["available_item_count"]),
+            "approve_command": f"python3 experiments/lfm3_duplex/rsi/run_rsi_loop.py --rsi-root {rsi_root} --approve-pending {round_id}",
+            "reject_command": f"python3 experiments/lfm3_duplex/rsi/run_rsi_loop.py --rsi-root {rsi_root} --reject-pending {round_id}",
+        }
     else:
-        # Rollback: keep champion unchanged, immediately delete unpromoted ~4.33 GB model.safetensors!
+        # Rollback: keep champion unchanged, immediately delete unpromoted candidate model.safetensors!
         if backbone_changed and cand_merged_dir.resolve() != champ_model_dir.resolve():
             cleanup_info["candidate_cleanup"] = cleanup_merged_model_weights(cand_merged_dir)
         cleanup_info["budget_sweep"] = enforce_weight_budget(rsi_root, keep_model_dirs=[champ_model_dir])
+        human_signoff_summary = {
+            "required": False,
+            "status": "BLOCKED_BY_ROLLBACK",
+            "pending_package_path": None,
+            "blind_checklist_count": 0,
+        }
 
     ledger_entry = {
         "round_id": round_id,
@@ -689,6 +975,9 @@ def run_single_round(
         "decision": decision,
         "decision_reasons": verdict["reasons"],
         "verdict_details": verdict,
+        "acoustic_gate": acoustic_summary,
+        "historical_regression": historical_summary,
+        "human_signoff": human_signoff_summary,
         "phases_triggered": [k for k in ("phase_a", "phase_b", "phase_c") if phases.get(k)],
         "phase_routing": phases,
         "sim_summary": judge_rep["summary"],
@@ -726,7 +1015,7 @@ def run_single_round(
     return ledger_entry
 
 
-def main() -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Continuous Multi-Round Full-Duplex RSI Orchestrator")
     parser.add_argument("--rounds", type=int, default=1, help="Number of RSI rounds to run")
     parser.add_argument(
@@ -813,7 +1102,53 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--round0-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--approve-pending",
+        type=str,
+        default=None,
+        help="Approve a PENDING_HUMAN_SIGNOFF round ID or package JSON path and atomically switch champion.json",
+    )
+    parser.add_argument(
+        "--reject-pending",
+        type=str,
+        default=None,
+        help="Reject a PENDING_HUMAN_SIGNOFF round ID or package JSON path and safely clean up candidate weights",
+    )
+    parser.add_argument(
+        "--list-pending",
+        action="store_true",
+        help="List all PENDING_HUMAN_SIGNOFF packages under --rsi-root and exit",
+    )
+    parser.add_argument("--reviewer", type=str, default="human", help="Reviewer identity recorded on human signoff")
+    parser.add_argument("--signoff-note", type=str, default="", help="Optional human blind audition note")
+    args = parser.parse_args(argv)
+
+    if args.approve_pending and args.reject_pending:
+        parser.error("--approve-pending and --reject-pending are mutually exclusive")
+
+    if args.list_pending:
+        print(json.dumps(list_pending_signoffs(args.rsi_root), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.approve_pending:
+        res = approve_pending_signoff(
+            args.rsi_root,
+            args.approve_pending,
+            reviewer=args.reviewer,
+            note=args.signoff_note,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.reject_pending:
+        res = reject_pending_signoff(
+            args.rsi_root,
+            args.reject_pending,
+            reviewer=args.reviewer,
+            note=args.signoff_note,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     free_gb = check_disk_space(min_free_gb=15.0, path=args.rsi_root)
     chat_client = MagpieChatClient()
