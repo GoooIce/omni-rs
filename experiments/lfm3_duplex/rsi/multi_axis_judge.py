@@ -22,7 +22,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXP_DUPLEX_DIR = REPO_ROOT / "experiments" / "lfm3_duplex"
@@ -42,6 +42,123 @@ from rsi_ledger import MODEL_DIR
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 ASCII_RE = re.compile(r"[A-Za-z]")
+
+# Failure taxonomy aligned with `crates/omni-rsi/src/dual_loop/proposer.rs::FailureKind`
+# (snake_case serialization: `deterministic_error` vs `silent_wrong_answer`).
+FAILURE_KIND_DETERMINISTIC_ERROR: str = "deterministic_error"
+FAILURE_KIND_SILENT_WRONG_ANSWER: str = "silent_wrong_answer"
+
+_DETERMINISTIC_CLUSTER_IDS = frozenset({
+    "speech_early_truncation",
+    "phrase_repetition_loop",
+    "hesitation_premature_onset",
+    "side_talk_leak_or_miss",
+    "barge_in_slow_yield_or_recovery",
+    "narrative_bc_miss_or_overtalk",
+    "hard_noise_false_speak",
+})
+
+
+def classify_episode_failure_kind(rec: Mapping[str, Any]) -> Optional[str]:
+    """Classify a 4-axis episode record into `omni-rsi` `FailureKind` (`None` when clean).
+
+    - `deterministic_error`: format/tag corruption, gibberish, truncation, repetition loop,
+      empty response when speech was expected, severe audio/ASR collapse (CER >= 0.85), or
+      deterministic timing/turn-taking guardrail failure.
+    - `silent_wrong_answer`: fluent, well-formed output that misses semantic constraints,
+      drifts off-topic, or suffers moderate alignment/ASR degradation without deterministic breakage.
+    """
+    fam = str(rec.get("family") or rec.get("rsi_family") or "")
+    intent = str(rec.get("user_intent") or "")
+    asst_txt = str(rec.get("assistant_text") or "").strip()
+    a1 = rec.get("axis1") if isinstance(rec.get("axis1"), Mapping) else {}
+    a2 = rec.get("axis2") if isinstance(rec.get("axis2"), Mapping) else {}
+    a3 = rec.get("axis3") if isinstance(rec.get("axis3"), Mapping) else {}
+    a4 = rec.get("axis4") if isinstance(rec.get("axis4"), Mapping) else {}
+
+    is_silence_only = (fam == "hard_noise_idle") or (fam == "side_talk_readdress" and "纯旁白" in intent)
+
+    # 1. Deterministic format / truncation / gibberish / repetition / empty / severe CER / hard-timing errors
+    if bool(a3.get("gibberish")) or bool(a3.get("early_truncation")) or bool(a3.get("repetition_loop")):
+        return FAILURE_KIND_DETERMINISTIC_ERROR
+    if bool(a2.get("repetition_loop")):
+        return FAILURE_KIND_DETERMINISTIC_ERROR
+
+    align_cer = a3.get("align_cer")
+    if align_cer is not None and float(align_cer) >= 0.85:
+        return FAILURE_KIND_DETERMINISTIC_ERROR
+    user_asr_cer = a4.get("user_asr_cer")
+    if user_asr_cer is not None and float(user_asr_cer) >= 0.85:
+        return FAILURE_KIND_DETERMINISTIC_ERROR
+
+    if not is_silence_only and not asst_txt:
+        return FAILURE_KIND_DETERMINISTIC_ERROR
+
+    if (
+        bool(a1.get("hesitation_false_onset"))
+        or bool(a1.get("missed_expected_reply"))
+        or (a1.get("idle_wait_false_speak") is not None and float(a1["idle_wait_false_speak"]) > 0.0)
+        or (a1.get("side_talk_win_false_speak") is not None and float(a1["side_talk_win_false_speak"]) > 0.02)
+        or (a1.get("barge_in_yield_chunks") is not None and float(a1["barge_in_yield_chunks"]) > 2)
+        or int(a1.get("bc_overtalk") or 0) > 0
+        or (
+            fam == "long_narrative_bc"
+            and int(a1.get("bc_span_total") or 0) > 0
+            and int(a1.get("bc_span_hits") or 0) < int(a1.get("bc_span_total") or 0)
+        )
+    ):
+        return FAILURE_KIND_DETERMINISTIC_ERROR
+
+    # 2. Silent wrong answer: syntactically fluent output that violates semantic intent/constraints
+    if not is_silence_only:
+        sem_score = a2.get("semantic_score")
+        chr_score = a2.get("constraint_hit_rate")
+        on_topic = a2.get("on_topic", True)
+        if (
+            (sem_score is not None and float(sem_score) < 0.70)
+            or (chr_score is not None and float(chr_score) < 0.67)
+            or (on_topic is False)
+        ):
+            return FAILURE_KIND_SILENT_WRONG_ANSWER
+
+    if align_cer is not None and float(align_cer) > 0.26:
+        return FAILURE_KIND_SILENT_WRONG_ANSWER
+    if user_asr_cer is not None and float(user_asr_cer) > 0.18:
+        return FAILURE_KIND_SILENT_WRONG_ANSWER
+
+    return None
+
+
+def summarize_failure_taxonomy(per_episode: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Aggregate `FailureKind` counts globally and by family (aligned with `omni-rsi` `FamilyFailureStats`)."""
+    det_total = 0
+    sil_total = 0
+    by_family: Dict[str, Dict[str, int]] = {}
+    for rec in per_episode:
+        kind = rec.get("failure_kind")
+        if kind is None:
+            kind = classify_episode_failure_kind(rec)
+        if kind not in (FAILURE_KIND_DETERMINISTIC_ERROR, FAILURE_KIND_SILENT_WRONG_ANSWER):
+            continue
+        fam = str(rec.get("family") or rec.get("rsi_family") or "unknown")
+        st = by_family.setdefault(
+            fam,
+            {"total_failed": 0, "deterministic_errors": 0, "silent_wrong_answers": 0},
+        )
+        st["total_failed"] += 1
+        if kind == FAILURE_KIND_DETERMINISTIC_ERROR:
+            det_total += 1
+            st["deterministic_errors"] += 1
+        else:
+            sil_total += 1
+            st["silent_wrong_answers"] += 1
+
+    return {
+        "total_failed": det_total + sil_total,
+        "deterministic_errors": det_total,
+        "silent_wrong_answers": sil_total,
+        "by_family": by_family,
+    }
 
 
 def detect_repetition_loop(text: str) -> bool:
@@ -552,7 +669,7 @@ def judge_simulation_suite(
             if ref_u:
                 u_asr_cer = round(float(zh_cer(ref_u, user_asr_map[eid])), 4)
 
-        per_episode.append({
+        ep_rec: Dict[str, Any] = {
             "episode_id": eid,
             "family": fam,
             "topic": ep.get("topic", ""),
@@ -574,7 +691,9 @@ def judge_simulation_suite(
                 "user_asr_hyp": user_asr_map.get(eid, ""),
                 "user_asr_cer": u_asr_cer,
             },
-        })
+        }
+        ep_rec["failure_kind"] = classify_episode_failure_kind(ep_rec)
+        per_episode.append(ep_rec)
 
     # Aggregate 4-axis summary
     def _mean(vals: List[float]) -> Optional[float]:
@@ -607,6 +726,7 @@ def judge_simulation_suite(
     judge_health = summarize_judge_health(per_episode)
     for w in judge_health["judge_drift_warnings"]:
         print(f"[Judge] {w}", flush=True)
+    failure_taxonomy = summarize_failure_taxonomy(per_episode)
 
     summary = {
         "n_episodes": len(per_episode),
@@ -641,6 +761,7 @@ def judge_simulation_suite(
             "score": axis4_score,
             "user_asr_cer_mean": _mean(u_cers),
         },
+        "failure_taxonomy": failure_taxonomy,
         **judge_health,
         "composite_4axis": round(0.30 * axis1_mean + 0.35 * axis2_mean + 0.25 * axis3_mean + 0.10 * axis4_score, 4),
     }
@@ -673,10 +794,30 @@ def build_failure_clusters(
     def _add(cid: str, axis: str, phase: str, eps: List[Dict[str, Any]], severity: float, desc: str) -> None:
         if not eps and severity <= 0.0:
             return
+        if cid in _DETERMINISTIC_CLUSTER_IDS:
+            ep_kinds = [FAILURE_KIND_DETERMINISTIC_ERROR for _ in eps]
+            det_count = len(eps)
+            sil_count = 0
+            primary_kind = FAILURE_KIND_DETERMINISTIC_ERROR
+        else:
+            ep_kinds = [
+                (e.get("failure_kind") or classify_episode_failure_kind(e) or FAILURE_KIND_SILENT_WRONG_ANSWER)
+                for e in eps
+            ]
+            det_count = sum(1 for k in ep_kinds if k == FAILURE_KIND_DETERMINISTIC_ERROR)
+            sil_count = len(ep_kinds) - det_count
+            primary_kind = (
+                FAILURE_KIND_DETERMINISTIC_ERROR
+                if det_count > sil_count
+                else FAILURE_KIND_SILENT_WRONG_ANSWER
+            )
         clusters.append({
             "cluster_id": cid,
             "axis": axis,
             "target_phase": phase,
+            "failure_kind": primary_kind,
+            "deterministic_errors": det_count,
+            "silent_wrong_answers": sil_count,
             "count": len(eps),
             "severity": round(float(severity), 4),
             "description": desc,
@@ -685,10 +826,11 @@ def build_failure_clusters(
                     "episode_id": e["episode_id"],
                     "family": e["family"],
                     "topic": e["topic"],
+                    "failure_kind": ek,
                     "diagnosis": e["axis2"].get("off_topic_diagnosis", ""),
                     "align_cer": e["axis3"].get("align_cer"),
                 }
-                for e in eps[:5]
+                for e, ek in list(zip(eps, ep_kinds))[:5]
             ],
         })
 

@@ -37,11 +37,23 @@ if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
 
 try:
+    from .cost_budget import (
+        CostBudget,
+        CostBudgetExhaustedError,
+        CostBudgetLedger,
+        estimate_tokens,
+    )
     from .pareto_decision import (
         LOW_TIER_JUDGE_MODELS as LOW_TIER_CHAT_MODELS,
         classify_judge_backend_tier as classify_chat_model_tier,
     )
 except ImportError:
+    from cost_budget import (
+        CostBudget,
+        CostBudgetExhaustedError,
+        CostBudgetLedger,
+        estimate_tokens,
+    )
     from pareto_decision import (
         LOW_TIER_JUDGE_MODELS as LOW_TIER_CHAT_MODELS,
         classify_judge_backend_tier as classify_chat_model_tier,
@@ -67,10 +79,13 @@ class MagpieChatClient:
         base_url: str = DEFAULT_MAGPIE_BASE,
         preferred_models: Sequence[str] = PREFERRED_CHAT_MODELS,
         timeout_s: float = 35.0,
+        cost_budget: Optional[CostBudgetLedger] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.preferred_models = tuple(preferred_models)
         self.timeout_s = timeout_s
+        self.cost_budget: Optional[CostBudgetLedger] = cost_budget
+        self.budget_exhausted: bool = False
         self.model_id: Optional[str] = None
         self.model_tier: str = "unavailable"
         self.supports_reasoning_none: bool = False
@@ -115,14 +130,27 @@ class MagpieChatClient:
             r_levels = info.get("reasoning_levels") or []
             has_none = "none" in r_levels
             t0 = time.perf_counter()
-            ok, text = self._raw_chat(
-                mid,
-                [{"role": "user", "content": '请只输出JSON：{"ok": true}'}],
-                max_tokens=128 if has_none else 512,
-                temperature=0.1,
-                use_reasoning_none=has_none,
-                timeout_s=15.0,
-            )
+            try:
+                ok, text = self._raw_chat(
+                    mid,
+                    [{"role": "user", "content": '请只输出JSON：{"ok": true}'}],
+                    max_tokens=128 if has_none else 512,
+                    temperature=0.1,
+                    use_reasoning_none=has_none,
+                    timeout_s=15.0,
+                )
+            except CostBudgetExhaustedError as exc:
+                self.available = False
+                self.budget_exhausted = True
+                self.model_tier = "unavailable"
+                self.probe_info = {
+                    "available": False,
+                    "budget_exhausted": True,
+                    "model_tier": "unavailable",
+                    "error": str(exc),
+                    "cost_budget": exc.budget_snapshot,
+                }
+                return self.probe_info
             if ok and text and "ok" in text.lower():
                 tier = classify_chat_model_tier(mid)
                 tier_warning: Optional[str] = None
@@ -168,6 +196,21 @@ class MagpieChatClient:
         use_reasoning_none: bool = True,
         timeout_s: Optional[float] = None,
     ) -> Tuple[bool, str]:
+        est_prompt_tokens = max(
+            1,
+            sum(estimate_tokens(str(m.get("content") or "")) for m in messages),
+        )
+        if self.cost_budget is not None:
+            try:
+                self.cost_budget.preflight(
+                    min_calls=1,
+                    min_tokens=est_prompt_tokens,
+                    operation=f"magpie_chat:{model_id}",
+                )
+            except CostBudgetExhaustedError:
+                self.budget_exhausted = True
+                raise
+
         body: Dict[str, Any] = {
             "model": model_id,
             "messages": messages,
@@ -186,16 +229,38 @@ class MagpieChatClient:
         try:
             with _NO_PROXY_OPENER.open(req, timeout=timeout_s or self.timeout_s) as resp:
                 obj = json.loads(resp.read().decode("utf-8"))
-            choices = obj.get("choices") or []
-            if not choices:
-                return False, ""
+        except Exception:
+            return False, ""
+
+        choices = obj.get("choices") or []
+        content_str = ""
+        if choices:
             msg = choices[0].get("message") or {}
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
-                return True, content.strip()
-            return False, ""
-        except Exception:
-            return False, ""
+                content_str = content.strip()
+
+        if self.cost_budget is not None:
+            usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+            total_tok = usage.get("total_tokens")
+            if total_tok is None:
+                p_tok = usage.get("prompt_tokens")
+                c_tok = usage.get("completion_tokens")
+                if p_tok is not None or c_tok is not None:
+                    total_tok = int(p_tok or 0) + int(c_tok or 0)
+            if total_tok is None:
+                total_tok = est_prompt_tokens + estimate_tokens(content_str)
+            self.cost_budget.charge(
+                calls=1,
+                tokens=max(1, int(total_tok)),
+                operation=f"magpie_chat:{model_id}",
+            )
+            if not self.cost_budget.can_spend(1, 1):
+                self.budget_exhausted = True
+
+        if content_str:
+            return True, content_str
+        return False, ""
 
     def chat(
         self,
@@ -279,6 +344,7 @@ class MagpieTtsClient:
         model: str = DEFAULT_TTS_MODEL,
         readonly_cache_dirs: Sequence[Path] = READONLY_TTS_CACHE_DIRS,
         max_workers: int = 6,
+        cost_budget: Optional[CostBudgetLedger] = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -286,7 +352,9 @@ class MagpieTtsClient:
         self.model = model
         self.readonly_cache_dirs = tuple(readonly_cache_dirs)
         self.max_workers = max_workers
-        self.stats = {"cache_hits": 0, "api_calls": 0, "errors": 0}
+        self.cost_budget: Optional[CostBudgetLedger] = cost_budget
+        self.budget_exhausted: bool = False
+        self.stats = {"cache_hits": 0, "api_calls": 0, "errors": 0, "budget_blocks": 0}
 
     def cache_key(self, text: str, voice: str, speed: float = 1.0, pitch: int = 0) -> str:
         payload = json.dumps(
@@ -352,8 +420,22 @@ class MagpieTtsClient:
             body["pitch"] = int(pitch)
         raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
+        est_tokens = max(1, estimate_tokens(text))
         last_err: Optional[Exception] = None
         for attempt in range(retries):
+            if self.cost_budget is not None:
+                try:
+                    self.cost_budget.preflight(
+                        min_calls=1,
+                        min_tokens=est_tokens,
+                        operation=f"magpie_tts:{voice}",
+                    )
+                except CostBudgetExhaustedError:
+                    with _LOCK:
+                        self.budget_exhausted = True
+                        self.stats["budget_blocks"] += 1
+                    raise
+
             req = Request(
                 self.endpoint,
                 data=raw_body,
@@ -368,6 +450,14 @@ class MagpieTtsClient:
                 tmp = out_path.with_suffix(".mp3.tmp")
                 tmp.write_bytes(blob)
                 tmp.replace(out_path)
+                if self.cost_budget is not None:
+                    self.cost_budget.charge(
+                        calls=1,
+                        tokens=est_tokens,
+                        operation=f"magpie_tts:{voice}",
+                    )
+                    if not self.cost_budget.can_spend(1, 1):
+                        self.budget_exhausted = True
                 with _LOCK:
                     self.stats["api_calls"] += 1
                 return out_path
@@ -411,6 +501,10 @@ class MagpieTtsClient:
                 key = fut_map[fut]
                 try:
                     results[key] = fut.result()
+                except CostBudgetExhaustedError:
+                    for pending in fut_map:
+                        pending.cancel()
+                    raise
                 except Exception as e:
                     if not skip_errors:
                         raise

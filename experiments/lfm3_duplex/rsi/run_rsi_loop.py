@@ -34,6 +34,7 @@ for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from cost_budget import CostBudgetExhaustedError, CostBudgetLedger
 from magpie_client import MagpieChatClient, MagpieTtsClient
 from multi_axis_judge import judge_simulation_suite
 from pareto_decision import (
@@ -389,13 +390,124 @@ def run_single_round(
     seed: int = 20261225,
     preview_dir: Optional[Path] = None,
     adapters: Optional[RsiLoopAdapters] = None,
+    cost_budget: Optional[CostBudgetLedger] = None,
 ) -> Dict[str, Any]:
-    """Execute one complete atomic RSI round: Canary -> Sim -> 4-Axis Judge -> Synth -> 3-Phase Train -> Gate (Acoustic + Historical + Pareto) -> Promote/PendingSignoff/Rollback."""
+    """Execute one complete atomic RSI round with deterministic `CostBudget` stop-loss handling."""
     t_round = time.perf_counter()
+    eff_budget = (
+        cost_budget
+        or getattr(chat_client, "cost_budget", None)
+        or getattr(tts_client, "cost_budget", None)
+    )
+    round_dir = rsi_root / "rounds" / f"round_{round_id:02d}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _run_single_round_body(
+            round_id,
+            rsi_root=rsi_root,
+            round_dir=round_dir,
+            t_round=t_round,
+            chat_client=chat_client,
+            tts_client=tts_client,
+            mode=mode,
+            requested_mode=requested_mode,
+            sim_episodes=sim_episodes,
+            canary_episodes=canary_episodes,
+            backbone_synth_count=backbone_synth_count,
+            timing_synth_count=timing_synth_count,
+            phase_a_steps=phase_a_steps,
+            phase_b_steps=phase_b_steps,
+            phase_b_tts_ratio_override=phase_b_tts_ratio_override,
+            phase_b_eos_weight_override=phase_b_eos_weight_override,
+            backbone_long_context_ratio_override=backbone_long_context_ratio_override,
+            long_context_min_s=long_context_min_s,
+            long_context_max_s=long_context_max_s,
+            phase_c_epochs=phase_c_epochs,
+            phase_c_anchor_kd_override=phase_c_anchor_kd_override,
+            freeze_barge_gate_override=freeze_barge_gate_override,
+            lr_scale_override=lr_scale_override,
+            sqa_kl_alpha_override=sqa_kl_alpha_override,
+            rsi_sqa_kl_alpha_override=rsi_sqa_kl_alpha_override,
+            run_spec=run_spec,
+            device=device,
+            precision=precision,
+            audio_temperature=audio_temperature,
+            text_repetition_penalty=text_repetition_penalty,
+            seed=seed,
+            preview_dir=preview_dir,
+            adapters=adapters,
+            eff_budget=eff_budget,
+        )
+    except CostBudgetExhaustedError as exc:
+        champ = load_champion(rsi_root)
+        snap = eff_budget.snapshot() if eff_budget is not None else dict(exc.budget_snapshot)
+        mode_tag = {
+            "gates-only": "GatesOnly",
+            "harness-only": "HarnessOnly",
+            "backbone-only": "Backbone",
+            "full": "Full",
+        }.get(mode, mode)
+        halted_entry: Dict[str, Any] = {
+            "round_id": round_id,
+            "label": f"Round{round_id}_{mode_tag}_BUDGET_EXHAUSTED",
+            "mode": mode,
+            "requested_mode": requested_mode or mode,
+            "decision": "BUDGET_EXHAUSTED",
+            "decision_reasons": [str(exc)],
+            "budget_exhausted": True,
+            "cost_budget": snap,
+            "champion_before": champ["label"] if champ else None,
+            "champion_unchanged": True,
+            "elapsed_seconds": round(time.perf_counter() - t_round, 2),
+            "free_disk_gb": round(get_free_disk_gb(rsi_root), 2),
+        }
+        append_ledger_entry(halted_entry, rsi_root)
+        (round_dir / "round_report.json").write_text(
+            json.dumps(halted_entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"\n[Round {round_id} HALTED] BUDGET_EXHAUSTED: {exc}", flush=True)
+        return halted_entry
+
+
+def _run_single_round_body(
+    round_id: int,
+    *,
+    rsi_root: Path,
+    round_dir: Path,
+    t_round: float,
+    chat_client: MagpieChatClient,
+    tts_client: MagpieTtsClient,
+    mode: str,
+    requested_mode: Optional[str],
+    sim_episodes: int,
+    canary_episodes: int,
+    backbone_synth_count: int,
+    timing_synth_count: int,
+    phase_a_steps: int,
+    phase_b_steps: Optional[int],
+    phase_b_tts_ratio_override: Optional[float],
+    phase_b_eos_weight_override: Optional[float],
+    backbone_long_context_ratio_override: Optional[float],
+    long_context_min_s: float,
+    long_context_max_s: float,
+    phase_c_epochs: int,
+    phase_c_anchor_kd_override: Optional[float],
+    freeze_barge_gate_override: Optional[bool],
+    lr_scale_override: Optional[float],
+    sqa_kl_alpha_override: Optional[float],
+    rsi_sqa_kl_alpha_override: Optional[float],
+    run_spec: Optional[P1aRunSpec],
+    device: str,
+    precision: Optional[str],
+    audio_temperature: Optional[float],
+    text_repetition_penalty: Optional[float],
+    seed: int,
+    preview_dir: Optional[Path],
+    adapters: Optional[RsiLoopAdapters],
+    eff_budget: Optional[CostBudgetLedger],
+) -> Dict[str, Any]:
     ad = adapters or RsiLoopAdapters()
-    build_canary_fn = ad.build_canary or _lazy_import_ml_stage("user_simulator", "build_rotating_unseen_canary")
     eval_canary_fn = ad.eval_canary or evaluate_rotating_canary_rust
-    run_sim_fn = ad.run_sim or _lazy_import_ml_stage("user_simulator", "run_simulation_suite")
     judge_sim_fn = ad.judge_sim or judge_simulation_suite
     eval_e01_fn = ad.eval_e01 or evaluate_locked_e01_e10_rust
     eval_aux_fn = ad.eval_aux or evaluate_locked_aux_blind_suite
@@ -465,6 +577,7 @@ def run_single_round(
 
     # 1. Build Round-specific Rotating Unseen Canary FIRST (so its texts are locked out of training synthesis!)
     canary_dir = round_dir / "rotating_canary"
+    build_canary_fn = ad.build_canary or _lazy_import_ml_stage("user_simulator", "build_rotating_unseen_canary")
     canary_meta = build_canary_fn(
         canary_dir,
         chat_client=chat_client,
@@ -515,6 +628,7 @@ def run_single_round(
         sim_manifest = json.loads(sim_json.read_text(encoding="utf-8"))
     else:
         print(f"\n[Round {round_id}] Running {sim_episodes}-episode live WS dynamic simulation...", flush=True)
+        run_sim_fn = ad.run_sim or _lazy_import_ml_stage("user_simulator", "run_simulation_suite")
         sim_manifest = run_sim_fn(
             champ_model_dir,
             champ_gates_path,
@@ -1004,6 +1118,7 @@ def run_single_round(
         "canary_metrics_champion": champ_canary_rep["metrics"],
         "canary_metrics_candidate": cand_canary_rep["metrics"],
         "cleanup": cleanup_info,
+        "cost_budget": eff_budget.snapshot() if eff_budget is not None else None,
         "rendered_previews": [p.get("path") for p in rendered_previews],
         "elapsed_seconds": round(time.perf_counter() - t_round, 2),
         "free_disk_gb": round(get_free_disk_gb(rsi_root), 2),
@@ -1121,6 +1236,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--reviewer", type=str, default="human", help="Reviewer identity recorded on human signoff")
     parser.add_argument("--signoff-note", type=str, default="", help="Optional human blind audition note")
+    parser.add_argument(
+        "--budget-calls",
+        type=int,
+        default=None,
+        help="Optional hard stop-loss cap on total external Magpie chat+TTS API calls (persisted at <rsi_root>/cost_budget.json)",
+    )
+    parser.add_argument(
+        "--budget-tokens",
+        type=int,
+        default=None,
+        help="Optional hard stop-loss cap on total external Magpie chat+TTS tokens (persisted at <rsi_root>/cost_budget.json)",
+    )
     args = parser.parse_args(argv)
 
     if args.approve_pending and args.reject_pending:
@@ -1151,9 +1278,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     free_gb = check_disk_space(min_free_gb=15.0, path=args.rsi_root)
-    chat_client = MagpieChatClient()
+    cost_budget: Optional[CostBudgetLedger] = None
+    if args.budget_calls is not None or args.budget_tokens is not None:
+        cost_budget = CostBudgetLedger.load_or_create(
+            args.rsi_root / "cost_budget.json",
+            budget_calls=int(args.budget_calls if args.budget_calls is not None else 10_000_000),
+            budget_tokens=int(args.budget_tokens if args.budget_tokens is not None else 1_000_000_000),
+        )
+    chat_client = MagpieChatClient(cost_budget=cost_budget)
     probe = chat_client.probe()
-    tts_client = MagpieTtsClient(cache_dir=args.rsi_root / "tts_cache")
+    tts_client = MagpieTtsClient(cache_dir=args.rsi_root / "tts_cache", cost_budget=cost_budget)
 
     print(
         f"[RSI Init] rsi_root={args.rsi_root} | free_disk={free_gb:.2f} GiB | "
@@ -1203,7 +1337,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for offset in range(args.rounds):
         rid = start_round + offset
         eff_mode = resolve_round_mode(args.mode, offset, alternating_start=args.alternating_start)
-        run_single_round(
+        res = run_single_round(
             rid,
             rsi_root=args.rsi_root,
             chat_client=chat_client,
@@ -1233,7 +1367,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             text_repetition_penalty=args.text_rep_penalty,
             seed=args.seed,
             preview_dir=(None if args.no_preview else (args.preview_dir if offset == args.rounds - 1 else None)),
+            cost_budget=cost_budget,
         )
+        if res.get("decision") == "BUDGET_EXHAUSTED":
+            break
 
     return 0
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 __all__ = [
     "p1a_run_spec",
     "pareto_decision",
+    "cost_budget",
     "dsp_prosody_audit",
     "thx02_audio_gate",
     "daily_flywheel",
