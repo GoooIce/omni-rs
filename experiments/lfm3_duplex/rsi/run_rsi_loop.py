@@ -23,6 +23,7 @@ import os
 
 import argparse
 from dataclasses import dataclass
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -59,6 +60,10 @@ from harness_ppc import (
     load_harness_snapshot_from_file,
     snapshot_to_rust_overlay,
     validate_harness_patch,
+)
+from harnessing_experience import (
+    HarnessingExperienceStore,
+    _extract_digest_cues,
 )
 from magpie_client import MagpieChatClient, MagpieTtsClient
 from multi_axis_judge import judge_simulation_suite
@@ -854,6 +859,22 @@ def _run_harness_only_round_body(
         probe = two_stage_probe
 
     historical_baselines = load_historical_baselines(rsi_root)
+    exp_store = HarnessingExperienceStore(rsi_root)
+    digest_cues = _extract_digest_cues({
+        "preference_counts": digest.preference_counts,
+        "prosody_tag_counts": digest.prosody_tag_counts,
+        "feedback_counts": digest.feedback_counts,
+        "route_misclassification_count": digest.route_misclassification_count,
+        "failure_kind_counts": digest.failure_kind_counts,
+        "mixed_en_tokens": list(digest.mixed_en_token_counts.keys()),
+    })
+    digest_clusters = [
+        str(c.get("cluster_id"))
+        for c in (digest.simulation_failure_clusters or ())
+        if isinstance(c, Mapping) and c.get("cluster_id")
+    ]
+    exp_guidance = exp_store.retrieve(failure_clusters=digest_clusters, cues=digest_cues)
+
     ppc_engine = HarnessPpcEngine(
         probe,
         proposer=proposer,
@@ -868,6 +889,7 @@ def _run_harness_only_round_body(
         base_snapshot=base_snapshot,
         historical_baselines=historical_baselines,
         cost_budget=eff_budget,
+        experience_guidance=exp_guidance,
         out_dir=ppc_out_dir,
     )
 
@@ -1044,9 +1066,19 @@ def _run_harness_only_round_body(
         "phases_triggered": [],
         "cleanup": {"weights_untouched": True, "deleted_merged_weights": []},
         "cost_budget": eff_budget.snapshot() if eff_budget is not None else None,
+        "experience_retrieval": {
+            "query_clusters": list(exp_guidance.query_clusters),
+            "query_cues": list(exp_guidance.query_cues),
+            "helpful_count": len(exp_guidance.helpful_lessons),
+            "avoid_count": len(exp_guidance.avoid_lessons),
+            "no_effect_count": len(exp_guidance.no_effect_lessons),
+            "avoid_paths": list(exp_guidance.avoid_paths),
+        },
         "elapsed_seconds": round(time.perf_counter() - t_round, 2),
         "free_disk_gb": round(get_free_disk_gb(rsi_root), 2),
     }
+    reflection = exp_store.reflect_and_record(ledger_entry)
+    ledger_entry["experience_reflection"] = reflection.to_dict()
     append_ledger_entry(ledger_entry, rsi_root)
     (round_dir / "round_report.json").write_text(
         json.dumps(ledger_entry, ensure_ascii=False, indent=2) + "\n",
@@ -1094,6 +1126,9 @@ def _run_harness_only_dry_run(
         "planned_rounds": int(planned_rounds),
     }
 
+    exp_store = HarnessingExperienceStore(rsi_root)
+    report["experience_store_entries"] = len(exp_store.read_all())
+
     if flywheel_dir is not None:
         with tempfile.TemporaryDirectory(prefix="harness_dry_run_") as tmp:
             work_dir = Path(tmp)
@@ -1102,6 +1137,16 @@ def _run_harness_only_dry_run(
             )
             assert consumed_dir is not None
             digest = ingest_flywheel_pain_points(consumed_dir, enforce_zero_leakage=True)
+            digest_cues = _extract_digest_cues({
+                "preference_counts": digest.preference_counts,
+                "prosody_tag_counts": digest.prosody_tag_counts,
+                "feedback_counts": digest.feedback_counts,
+                "route_misclassification_count": digest.route_misclassification_count,
+                "failure_kind_counts": digest.failure_kind_counts,
+                "mixed_en_tokens": list(digest.mixed_en_token_counts.keys()),
+            })
+            exp_guidance = exp_store.retrieve(cues=digest_cues)
+            report["experience_avoid_paths"] = list(exp_guidance.avoid_paths)
             proposer: HarnessProposerPort = (
                 MagpieHarnessProposer(
                     chat_client,
@@ -1111,7 +1156,7 @@ def _run_harness_only_dry_run(
                 if harness_proposer_mode == "magpie"
                 else DeterministicRuleHarnessProposer()
             )
-            batch = proposer.propose(digest, base_snapshot, cost_budget=cost_budget)
+            batch = proposer.propose(digest, base_snapshot, cost_budget=cost_budget, experience_guidance=exp_guidance)  # type: ignore[call-arg]
             proposals_preview: Dict[str, Any] = {}
             stage1_preview: Dict[str, Any] = {}
             base_file_for_replay: Optional[Path] = Path(base_harness_path) if base_harness_path else None
@@ -1750,10 +1795,27 @@ def _run_single_round_body(
     synth_dir = round_dir / "targeted_synth"
     backbone_meta: Optional[Dict[str, Any]] = None
     timing_meta: Optional[Dict[str, Any]] = None
+    exp_store = HarnessingExperienceStore(rsi_root)
+    exp_guidance = exp_store.retrieve(
+        failure_clusters=[str(c.get("cluster_id")) for c in clusters if isinstance(c, Mapping) and c.get("cluster_id")],
+        cues=[f"mode:{mode}"],
+    )
+
+    def _call_synth_with_optional_experience(fn: Callable[..., Dict[str, Any]], *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        try:
+            sig = inspect.signature(fn)
+            if "experience_guidance" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["experience_guidance"] = exp_guidance
+        except (TypeError, ValueError):
+            pass
+        return fn(*args, **kwargs)
 
     if phases["phase_a"] or phases["phase_b"]:
         synth_backbone_fn = ad.synth_backbone or _lazy_import_ml_stage("targeted_synthesizer", "synthesize_backbone_hard_cases")
-        backbone_meta = synth_backbone_fn(
+        backbone_meta = _call_synth_with_optional_experience(
+            synth_backbone_fn,
             synth_dir / "backbone",
             chat_client=chat_client,
             tts_client=tts_client,
@@ -1769,7 +1831,8 @@ def _run_single_round_body(
         )
     if phases["phase_c"]:
         synth_timing_fn = ad.synth_timing or _lazy_import_ml_stage("targeted_synthesizer", "synthesize_timing_hard_cases")
-        timing_meta = synth_timing_fn(
+        timing_meta = _call_synth_with_optional_experience(
+            synth_timing_fn,
             synth_dir / "timing",
             chat_client=chat_client,
             tts_client=tts_client,
@@ -2203,10 +2266,20 @@ def _run_single_round_body(
         "canary_metrics_candidate": cand_canary_rep["metrics"],
         "cleanup": cleanup_info,
         "cost_budget": eff_budget.snapshot() if eff_budget is not None else None,
+        "experience_retrieval": {
+            "query_clusters": list(exp_guidance.query_clusters),
+            "query_cues": list(exp_guidance.query_cues),
+            "helpful_count": len(exp_guidance.helpful_lessons),
+            "avoid_count": len(exp_guidance.avoid_lessons),
+            "no_effect_count": len(exp_guidance.no_effect_lessons),
+            "avoid_paths": list(exp_guidance.avoid_paths),
+        },
         "rendered_previews": [p.get("path") for p in rendered_previews],
         "elapsed_seconds": round(time.perf_counter() - t_round, 2),
         "free_disk_gb": round(get_free_disk_gb(rsi_root), 2),
     }
+    reflection = exp_store.reflect_and_record(ledger_entry)
+    ledger_entry["experience_reflection"] = reflection.to_dict()
     append_ledger_entry(ledger_entry, rsi_root)
     (round_dir / "round_report.json").write_text(
         json.dumps(ledger_entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

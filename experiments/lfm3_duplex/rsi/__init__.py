@@ -10,6 +10,7 @@ __all__ = [
     "thx02_audio_gate",
     "daily_flywheel",
     "harness_ppc",
+    "harnessing_experience",
     "rust_eval_runner",
     "rsi_ledger",
     "magpie_client",

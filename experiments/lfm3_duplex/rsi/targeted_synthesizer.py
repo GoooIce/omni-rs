@@ -56,6 +56,7 @@ from rsi_ledger import (
     RSI_USER_VOICES,
     assert_zero_leakage,
     normalize_text,
+    render_banned_blind_topics_prompt,
 )
 from train_zh_duplex import _import_loop_lfm3, _resolve_device, _resolve_dtype
 from user_simulator import (
@@ -451,6 +452,19 @@ def validate_long_context_duration_bounds(
     return stats
 
 
+def _format_experience_guidance_block(experience_guidance: Optional[Any]) -> str:
+    """Extract sanitized prompt guidance from an `ExperienceRetrievalResult` or mapping."""
+    if experience_guidance is None:
+        return ""
+    if isinstance(experience_guidance, str):
+        return experience_guidance.strip()
+    if hasattr(experience_guidance, "prompt_guidance"):
+        return str(getattr(experience_guidance, "prompt_guidance") or "").strip()
+    if isinstance(experience_guidance, dict):
+        return str(experience_guidance.get("prompt_guidance") or "").strip()
+    return ""
+
+
 def _generate_long_context_teacher_qa_pairs(
     chat_client: MagpieChatClient,
     clusters: Sequence[Dict[str, Any]],
@@ -459,12 +473,17 @@ def _generate_long_context_teacher_qa_pairs(
     extra_forbidden_norms: Set[str],
     *,
     batch_offset: int = 0,
+    experience_guidance: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Generate zero-leakage concise multi-clause narrative QA pairs (28-55 chars, target 6.0-13.0 s)."""
     if target_count <= 0:
         return []
     cluster_hints = [f"- {c['cluster_id']}: {c['description']}" for c in clusters[:4]]
     hint_block = "\n".join(cluster_hints) if cluster_hints else "- 长上下文多子句流式语音理解与紧扣前文细节直答"
+    exp_block = _format_experience_guidance_block(experience_guidance)
+    if exp_block:
+        hint_block = f"{hint_block}\n{exp_block}"
+    banned_clause = render_banned_blind_topics_prompt()
 
     pairs: List[Dict[str, Any]] = []
     seen_norms: Set[str] = set(extra_forbidden_norms)
@@ -492,7 +511,7 @@ def _generate_long_context_teacher_qa_pairs(
                 "2. final_question：10–18 字结尾向助手提问，必须依赖前文 clauses 的细节才能答准。\n"
                 "3. clauses 拼接 final_question 的总字数必须严格控制在 28–55 字（最佳 36–48 字），确保朗读时长精准落在 6–13 秒（均值约 9.5 秒）。\n"
                 "4. assistant_text：22–62 字自然简洁口语中文直答，紧扣前文条件，无 Markdown/序号/列表/英文/复读，以句号/问号/感叹号结尾。\n"
-                "5. 绝对禁止涉及：成都飞深圳/双流/天府/早班机/拍夜景/橘猫/猫粮/手冲咖啡/耶加雪菲/牙医/冲锋衣/出国转机/联程票/结婚观念/火锅料/小明小红/会议室/牛肉面/图书馆/鞋柜。\n"
+                f"5. {banned_clause}\n"
                 '只输出合法JSON数组：[{"clauses": ["子句1", "子句2"], "final_question": "...", "assistant_text": "..."}]'
             )
             user_p = (
@@ -590,6 +609,8 @@ def _generate_teacher_qa_pairs(
     target_count: int,
     round_id: int,
     extra_forbidden_norms: Set[str],
+    *,
+    experience_guidance: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Generate fresh multi-constraint / clarity / anti-repetition QA pairs via Strong Teacher LLM."""
     cluster_hints = [
@@ -597,6 +618,10 @@ def _generate_teacher_qa_pairs(
         for c in clusters[:4]
     ]
     hint_block = "\n".join(cluster_hints) if cluster_hints else "- 多约束中文口语问答与清晰自然发声"
+    exp_block = _format_experience_guidance_block(experience_guidance)
+    if exp_block:
+        hint_block = f"{hint_block}\n{exp_block}"
+    banned_clause = render_banned_blind_topics_prompt()
 
     pairs: List[Dict[str, str]] = []
     seen_norms: Set[str] = set(extra_forbidden_norms)
@@ -621,7 +646,7 @@ def _generate_teacher_qa_pairs(
                 "硬性规范：\n"
                 "1. user_text：18-52字自然中文口语提问，优先包含2-3个具体约束条件、句中改口（如“哦对了别买…”）或易错简短问句。\n"
                 "2. assistant_text：22-62字自然简洁口语中文直答，逐条回应所有约束，不要废话、不要Markdown/序号/列表/英文/复读，必须以句号/问号/感叹号结尾。\n"
-                "3. 绝对禁止涉及：成都飞深圳/双流/天府/早班机/拍夜景/橘猫/猫粮/手冲咖啡/耶加雪菲/牙医/冲锋衣/出国转机/联程票/结婚观念/火锅料/小明小红/会议室/牛肉面/图书馆/鞋柜。\n"
+                f"3. {banned_clause}\n"
                 '只输出合法JSON数组：[{"user_text": "...", "assistant_text": "..."}]'
             )
             user_p = (
@@ -689,6 +714,7 @@ def synthesize_backbone_hard_cases(
     seed: int = 20261225,
     extra_forbidden_norms: Optional[Set[str]] = None,
     device: str = "mps",
+    experience_guidance: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Synthesize mixed short + hard-clamped [6.0, 13.0] s long-context (35%) backbone hard cases."""
     t0 = time.perf_counter()
@@ -719,7 +745,13 @@ def synthesize_backbone_hard_cases(
         else 0
     )
     long_pairs = _generate_long_context_teacher_qa_pairs(
-        chat_client, failure_clusters, long_overgen_target, round_id, forbidden, batch_offset=0
+        chat_client,
+        failure_clusters,
+        long_overgen_target,
+        round_id,
+        forbidden,
+        batch_offset=0,
+        experience_guidance=experience_guidance,
     )
     for lp in long_pairs:
         forbidden.add(normalize_text(lp["user_text"]))
@@ -727,7 +759,12 @@ def synthesize_backbone_hard_cases(
         forbidden.add(normalize_text(lp["assistant_text"]))
 
     short_pairs = _generate_teacher_qa_pairs(
-        chat_client, failure_clusters, short_quota, round_id, forbidden
+        chat_client,
+        failure_clusters,
+        short_quota,
+        round_id,
+        forbidden,
+        experience_guidance=experience_guidance,
     )
     for sp_row in short_pairs:
         sp_row["context_style"] = "short_multi_constraint"
@@ -1152,6 +1189,7 @@ def synthesize_timing_hard_cases(
     round_id: int = 1,
     seed: int = 20261225,
     extra_forbidden_norms: Optional[Set[str]] = None,
+    experience_guidance: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Synthesize adversarial 160 ms dual-track timing episodes with exact GT labels for Phase C."""
     t0 = time.perf_counter()

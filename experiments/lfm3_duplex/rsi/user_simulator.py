@@ -48,6 +48,7 @@ from rsi_ledger import (
     VAL_USER_VOICES,
     assert_zero_leakage,
     normalize_text,
+    render_banned_blind_topics_prompt,
     resolve_run_spec,
 )
 
@@ -411,7 +412,7 @@ def _generate_llm_scenarios_for_family(
 
     sys_prompt = (
         "你是中文全双工语音助手测试场景设计师。生成的口语内容必须接地气、生活化、无Markdown、无英文、"
-        "绝不涉及机票/双流/天府/夜景拍照/橘猫/手冲咖啡/牙医/冲锋衣/出国转机/结婚观念/火锅料/小明小红/会议室/牛肉面/图书馆/鞋柜。"
+        f"{render_banned_blind_topics_prompt(prefix='绝不涉及')}"
         "只输出合法JSON数组。"
     )
     user_prompt = (

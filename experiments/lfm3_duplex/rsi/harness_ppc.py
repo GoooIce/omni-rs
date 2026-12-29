@@ -36,6 +36,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -2284,6 +2285,88 @@ class HarnessProposerPort(Protocol):
     ) -> HarnessProposalBatch: ...
 
 
+def _extract_experience_avoid_paths(experience_guidance: Optional[Any]) -> Set[str]:
+    if experience_guidance is None:
+        return set()
+    raw = getattr(experience_guidance, "avoid_paths", None)
+    if raw is None and isinstance(experience_guidance, Mapping):
+        raw = experience_guidance.get("avoid_paths")
+    return {str(p).strip() for p in (raw or ()) if str(p).strip()}
+
+
+def _extract_experience_prompt_guidance(experience_guidance: Optional[Any]) -> str:
+    if experience_guidance is None:
+        return ""
+    if isinstance(experience_guidance, str):
+        return experience_guidance.strip()
+    raw = getattr(experience_guidance, "prompt_guidance", None)
+    if raw is None and isinstance(experience_guidance, Mapping):
+        raw = experience_guidance.get("prompt_guidance")
+    return str(raw or "").strip()
+
+
+def _prune_patch_avoid_paths(
+    patch: Mapping[str, Any],
+    avoid_paths: Set[str],
+    prefix: str = "",
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Remove any leaf policy path proven harmful in `HarnessingExperienceStore`."""
+    if not avoid_paths:
+        return copy.deepcopy(dict(patch)), []
+    kept: Dict[str, Any] = {}
+    pruned: List[str] = []
+    for k, v in patch.items():
+        # Map `pronunciation.entries.<term>` to snapshot path `pronunciation.<term>` for consistent matching
+        if prefix == "pronunciation" and k == "entries" and isinstance(v, Mapping):
+            sub_entries: Dict[str, Any] = {}
+            for ek, ev in v.items():
+                epath = f"pronunciation.{ek}"
+                if epath in avoid_paths or "pronunciation" in avoid_paths:
+                    pruned.append(epath)
+                else:
+                    sub_entries[ek] = copy.deepcopy(ev)
+            if sub_entries:
+                kept["entries"] = sub_entries
+            continue
+        full = f"{prefix}.{k}" if prefix else str(k)
+        if full in avoid_paths:
+            pruned.append(full)
+            continue
+        if isinstance(v, Mapping):
+            sub_kept, sub_pruned = _prune_patch_avoid_paths(v, avoid_paths, full)
+            pruned.extend(sub_pruned)
+            if sub_kept:
+                kept[k] = sub_kept
+        else:
+            kept[k] = copy.deepcopy(v)
+    return kept, pruned
+
+
+def _invoke_proposer(
+    proposer: HarnessProposerPort,
+    digest: PainPointDigest,
+    base_snapshot: Mapping[str, Any],
+    *,
+    cost_budget: Optional[CostBudgetLedger] = None,
+    experience_guidance: Optional[Any] = None,
+) -> HarnessProposalBatch:
+    try:
+        sig = inspect.signature(proposer.propose)
+        accepts_exp = "experience_guidance" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_exp = False
+    if accepts_exp:
+        return proposer.propose(  # type: ignore[call-arg]
+            digest,
+            base_snapshot,
+            cost_budget=cost_budget,
+            experience_guidance=experience_guidance,
+        )
+    return proposer.propose(digest, base_snapshot, cost_budget=cost_budget)
+
+
 def _append_directive_once(base_text: str, clause: str) -> str:
     base_s = str(base_text or "").strip()
     clause_s = str(clause or "").strip()
@@ -2342,8 +2425,11 @@ class DeterministicRuleHarnessProposer:
         base_snapshot: Mapping[str, Any],
         *,
         cost_budget: Optional[CostBudgetLedger] = None,
+        experience_guidance: Optional[Any] = None,
     ) -> HarnessProposalBatch:
         del cost_budget  # zero external calls
+        avoid_paths = _extract_experience_avoid_paths(experience_guidance)
+        notes: List[str] = []
         inv_patch: Dict[str, Any] = {}
         inv_signals: List[str] = []
         inv_reasons: List[str] = []
@@ -2425,6 +2511,11 @@ class DeterministicRuleHarnessProposer:
                 ] = ana_new
             inv_signals.append(f"simulation:silent_wrong_answer({silent_wrong})")
             inv_reasons.append("reinforce analytical constraint adherence")
+
+        if inv_patch and avoid_paths:
+            inv_patch, pruned_inv = _prune_patch_avoid_paths(inv_patch, avoid_paths)
+            if pruned_inv:
+                notes.append(f"experience_avoid_pruned(invariant): {', '.join(sorted(pruned_inv))}")
 
         inv_prop: Optional[HarnessCandidateProposal] = None
         if inv_patch:
@@ -2543,6 +2634,11 @@ class DeterministicRuleHarnessProposer:
                 dom_signals.append(f"feedback:backchannel_false_floor_grab({bc_false})")
                 dom_reasons.append("attenuate and shorten side-chain backchannel to avoid floor grabs")
 
+        if dom_patch and avoid_paths:
+            dom_patch, pruned_dom = _prune_patch_avoid_paths(dom_patch, avoid_paths)
+            if pruned_dom:
+                notes.append(f"experience_avoid_pruned(domain): {', '.join(sorted(pruned_dom))}")
+
         dom_prop: Optional[HarnessCandidateProposal] = None
         if dom_patch:
             dom_prop = HarnessCandidateProposal(
@@ -2558,7 +2654,7 @@ class DeterministicRuleHarnessProposer:
             invariant=inv_prop,
             domain=dom_prop,
             proposer_name="deterministic_rules",
-            notes=(),
+            notes=tuple(notes),
             budget_exhausted=False,
         )
 
@@ -2593,6 +2689,7 @@ class MagpieHarnessProposer:
         base_snapshot: Mapping[str, Any],
         *,
         cost_budget: Optional[CostBudgetLedger] = None,
+        experience_guidance: Optional[Any] = None,
     ) -> HarnessProposalBatch:
         # Guard against passing zero-signal digest into an external LLM call
         if digest.total_signal_count == 0:
@@ -2611,9 +2708,11 @@ class MagpieHarnessProposer:
             "`domain.patch` 仅改局部痛点策略（pronunciation.entries / clause_audio / backchannel / fillers）。"
             "禁止修改任何未知字段、禁止使用任何 `*_file` 路径引用、禁止包含任何盲测样本内容。"
         )
+        exp_text = _extract_experience_prompt_guidance(experience_guidance)
         user_msg = (
             "脱敏日常飞轮痛点摘要如下，请给出最小、可 diff、数值合法的两路候选补丁：\n"
             + digest.to_prompt_summary()
+            + (f"\n\n跨轮次 Harnessing 经验库检索结果：\n{exp_text}" if exp_text else "")
         )
         messages = [
             {"role": "system", "content": system_msg},
@@ -3217,6 +3316,7 @@ class HarnessPpcEngine:
         base_snapshot: Optional[Mapping[str, Any]] = None,
         historical_baselines: Optional[Sequence[Mapping[str, Any]]] = None,
         cost_budget: Optional[CostBudgetLedger] = None,
+        experience_guidance: Optional[Any] = None,
         out_dir: Optional[Path] = None,
     ) -> HarnessPpcDecision:
         """Execute one complete offline frozen-weight Propose-Probe-Compose step."""
@@ -3247,11 +3347,13 @@ class HarnessPpcEngine:
         base_fp = compute_harness_fingerprint(base_snap)
         paired_seeds = tuple(int(s) for s in cfg.paired_seeds)
 
-        # 1. Two-track Propose
-        proposal_batch = self._proposer.propose(
+        # 1. Two-track Propose (informed by optional cross-round Harnessing experience guidance)
+        proposal_batch = _invoke_proposer(
+            self._proposer,
             resolved_digest,
             copy.deepcopy(base_snap),
             cost_budget=cost_budget,
+            experience_guidance=experience_guidance,
         )
 
         # 2. Strict schema + range + path-traversal + zero-leakage validation per track
@@ -3638,6 +3740,7 @@ def run_ppc_step(
     config: Optional[HarnessPpcConfig] = None,
     historical_baselines: Optional[Sequence[Mapping[str, Any]]] = None,
     cost_budget: Optional[CostBudgetLedger] = None,
+    experience_guidance: Optional[Any] = None,
     out_dir: Optional[Path] = None,
 ) -> HarnessPpcDecision:
     """Convenience single-call entry point for one offline frozen-weight PPC evolution step."""
@@ -3649,5 +3752,6 @@ def run_ppc_step(
         base_snapshot=base_snapshot,
         historical_baselines=historical_baselines,
         cost_budget=cost_budget,
+        experience_guidance=experience_guidance,
         out_dir=out_dir,
     )

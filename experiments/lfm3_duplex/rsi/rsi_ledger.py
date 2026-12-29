@@ -156,6 +156,26 @@ BANNED_BLIND_SUBSTRINGS: Tuple[str, ...] = (
     "明天上午九点半", "顺便把雨伞带上", "这碗牛肉面", "周末打算去图书馆", "刚才放在鞋柜",
 )
 
+# Single authoritative banned blind-benchmark topic list used to dynamically render LLM prompts
+# across `targeted_synthesizer.py` and `user_simulator.py` (zero hand-copied duplicates).
+BANNED_BLIND_TOPICS: Tuple[str, ...] = (
+    "成都飞深圳", "双流", "天府", "早班机",
+    "拍夜景", "橘猫", "猫粮", "手冲咖啡", "耶加雪菲",
+    "牙医", "冲锋衣", "出国转机", "联程票",
+    "结婚观念", "火锅料", "小明和小红",
+    "会议室", "牛肉面", "图书馆", "鞋柜",
+)
+
+
+def render_banned_blind_topics_prompt(
+    *,
+    prefix: str = "绝对禁止涉及：",
+    separator: str = "/",
+    suffix: str = "。",
+) -> str:
+    """Dynamically render the authoritative blind-benchmark banned topic clause for LLM prompts."""
+    return f"{prefix}{separator.join(BANNED_BLIND_TOPICS)}{suffix}"
+
 BANNED_SESSION_TOKENS: Set[str] = {
     "A1012_S0006_0",
     "G0019",
@@ -1227,9 +1247,6 @@ def summarize_past_pitfalls(rsi_root: Path = DEFAULT_RSI_ROOT) -> Dict[str, Any]
     promotions = [r for r in rows if r.get("decision") in ("PROMOTED", "HUMAN_APPROVED")]
     pending_signoffs = [r for r in rows if r.get("decision") == "PENDING_HUMAN_SIGNOFF"]
     human_rejections = [r for r in rows if r.get("decision") == "HUMAN_REJECTED"]
-    recent_reasons: List[str] = []
-    for rb in rollbacks[-3:]:
-        recent_reasons.extend(rb.get("decision_reasons", []))
     return {
         "total_rounds_recorded": len(rows),
         "promotions": len(promotions),
@@ -1238,7 +1255,6 @@ def summarize_past_pitfalls(rsi_root: Path = DEFAULT_RSI_ROOT) -> Dict[str, Any]
         "rollbacks": len(rollbacks),
         "backbone_rollbacks": len(backbone_rollbacks),
         "backbone_instability_rollbacks": len(instability_rollbacks),
-        "recent_rollback_reasons": recent_reasons,
         "recommended_lr_scale": round(0.7 ** min(3, len(instability_rollbacks)), 4) if instability_rollbacks else 1.0,
     }
 
