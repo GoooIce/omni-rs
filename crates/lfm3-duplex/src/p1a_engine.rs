@@ -2390,17 +2390,6 @@ impl P1aDuplexEngine {
         self.transcribe_user_turn_embeds(&audio_embeds, audio_ms, prepare_audio_ms, max_tokens)
     }
 
-    /// Runs an isolated single-turn Chinese ASR transcription on buffered 16 kHz user PCM.
-    pub fn transcribe_user_turn_pcm_16k(
-        &self,
-        pcm_16k: &[f32],
-        max_tokens: usize,
-    ) -> Result<String> {
-        Ok(self
-            .transcribe_user_turn_pcm_16k_detailed(pcm_16k, max_tokens)?
-            .text)
-    }
-
     /// Opens an isolated side-chain `audio` mode synthesis stream for one short clause
     /// using the SAME loaded `OmniModel` weights on a temporary `TextCache` (zero main KV pollution).
     /// Prefills in bounded `<= METAL_MAX_PREFILL_TOKENS`-token slices to stay strictly below Apple
@@ -3688,41 +3677,6 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         }
     }
 
-    fn rebuild_compacted_cache(
-        &mut self,
-        history_turns: &[(String, String)],
-        reprime_audio_encoder: bool,
-    ) -> Result<()> {
-        let entries: Vec<LiveHistoryEntry> = history_turns
-            .iter()
-            .map(|(user_text, assistant_text)| LiveHistoryEntry::Qa {
-                user_text: user_text.clone(),
-                assistant_text: assistant_text.clone(),
-            })
-            .collect();
-        let payload = CompactedHistoryPayload {
-            entries,
-            session_summary: None,
-            history_revision: 0,
-            summary_revision: 0,
-        };
-        self.rebuild_compacted_cache_payload(&payload, reprime_audio_encoder)
-    }
-
-    fn rebuild_compacted_cache_entries(
-        &mut self,
-        entries: &[LiveHistoryEntry],
-        reprime_audio_encoder: bool,
-    ) -> Result<()> {
-        let payload = CompactedHistoryPayload {
-            entries: entries.to_vec(),
-            session_summary: None,
-            history_revision: 0,
-            summary_revision: 0,
-        };
-        self.rebuild_compacted_cache_payload(&payload, reprime_audio_encoder)
-    }
-
     fn rebuild_compacted_cache_payload(
         &mut self,
         payload: &CompactedHistoryPayload,
@@ -3797,21 +3751,6 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         Ok(())
     }
 
-    fn open_tool_response_speaking_turn(
-        &mut self,
-        entries: &[LiveHistoryEntry],
-        speak_mode: SpeakMode,
-        clause_cfg: ClauseAudioConfig,
-    ) -> Result<()> {
-        let payload = CompactedHistoryPayload {
-            entries: entries.to_vec(),
-            session_summary: None,
-            history_revision: 0,
-            summary_revision: 0,
-        };
-        self.open_tool_response_speaking_turn_payload(&payload, speak_mode, clause_cfg)
-    }
-
     fn open_tool_response_speaking_turn_payload(
         &mut self,
         payload: &CompactedHistoryPayload,
@@ -3860,22 +3799,6 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         self.clause_state.suppress_tool_calls = true;
         self.h_asst_last = Some(h_open);
         Ok(())
-    }
-
-    fn open_direct_text_speaking_turn(
-        &mut self,
-        entries: &[LiveHistoryEntry],
-        user_text: &str,
-        speak_mode: SpeakMode,
-        clause_cfg: ClauseAudioConfig,
-    ) -> Result<()> {
-        let payload = CompactedHistoryPayload {
-            entries: entries.to_vec(),
-            session_summary: None,
-            history_revision: 0,
-            summary_revision: 0,
-        };
-        self.open_direct_text_speaking_turn_payload(&payload, user_text, speak_mode, clause_cfg)
     }
 
     fn open_direct_text_speaking_turn_payload(
@@ -3962,16 +3885,6 @@ impl<E: Borrow<P1aDuplexEngine>> P1aFrontModel for OmniP1aFrontModel<E> {
         if !self.turn_audio_embeds.is_empty() {
             self.stashed_turn_audio_embeds = Some(self.turn_audio_embeds.drain(..).collect());
         }
-    }
-
-    fn transcribe_user_turn_pcm_16k(
-        &mut self,
-        pcm_16k: &[f32],
-        max_tokens: usize,
-    ) -> Result<String> {
-        Ok(self
-            .transcribe_user_turn_pcm_16k_detailed(pcm_16k, max_tokens)?
-            .text)
     }
 
     fn transcribe_user_turn_pcm_16k_detailed(

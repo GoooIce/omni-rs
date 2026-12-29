@@ -214,97 +214,43 @@ pub trait P1aFrontModel {
         reopen_kv: bool,
     ) -> Result<usize>;
 
-    /// Rebuilds the main KV-cache from compact multi-turn `(user, assistant)` text history
-    /// (optionally re-priming the causal audio encoder with 80 ms silence).
-    fn rebuild_compacted_cache(
-        &mut self,
-        _history_turns: &[(String, String)],
-        _reprime_audio_encoder: bool,
-    ) -> Result<()> {
-        self.reset_prefill_cache()
-    }
-
-    /// Rebuilds the main KV-cache from structured `LiveHistoryEntry` items (including G1-paired
-    /// `<tool_call>` / `<tool_response>` turns and Wave 3 background announcements).
-    fn rebuild_compacted_cache_entries(
-        &mut self,
-        entries: &[LiveHistoryEntry],
-        reprime_audio_encoder: bool,
-    ) -> Result<()> {
-        let pairs: Vec<(String, String)> = entries
-            .iter()
-            .filter_map(|e| match e {
-                LiveHistoryEntry::Qa {
-                    user_text,
-                    assistant_text,
-                } => Some((user_text.clone(), assistant_text.clone())),
-                LiveHistoryEntry::ToolInteraction {
-                    user_text,
-                    final_assistant_text: Some(asst),
-                    ..
-                } => Some((user_text.clone(), asst.clone())),
-                _ => None,
-            })
-            .collect();
-        self.rebuild_compacted_cache(&pairs, reprime_audio_encoder)
-    }
-
     /// Rebuilds compacted `TextCache` from a versioned [`CompactedHistoryPayload`] (carrying
     /// near-window entries, optional `Session summary`, and monotonic revisions for two-tier
     /// `Conversation checkpoint` selection).
     fn rebuild_compacted_cache_payload(
         &mut self,
-        payload: &CompactedHistoryPayload,
-        reprime_audio_encoder: bool,
+        _payload: &CompactedHistoryPayload,
+        _reprime_audio_encoder: bool,
     ) -> Result<()> {
-        self.rebuild_compacted_cache_entries(&payload.entries, reprime_audio_encoder)
+        self.reset_prefill_cache()
     }
 
-    /// Rebuilds compacted `TextCache` ending with `<|im_start|>tool\n<tool_response>...` +
-    /// `<|im_start|>assistant\n<think></think>` and prepares immediate M3 speaking output.
-    fn open_tool_response_speaking_turn(
-        &mut self,
-        entries: &[LiveHistoryEntry],
-        speak_mode: SpeakMode,
-        clause_cfg: ClauseAudioConfig,
-    ) -> Result<()> {
-        self.rebuild_compacted_cache_entries(entries, false)?;
-        self.open_speaking_turn(speak_mode, clause_cfg)
-    }
-
-    /// Versioned [`CompactedHistoryPayload`] variant of [`Self::open_tool_response_speaking_turn`].
+    /// Rebuilds compacted `TextCache` from a versioned [`CompactedHistoryPayload`] ending with
+    /// `<|im_start|>tool\n<tool_response>...` + `<|im_start|>assistant\n<think></think>` and
+    /// prepares immediate M3 speaking output.
     fn open_tool_response_speaking_turn_payload(
         &mut self,
         payload: &CompactedHistoryPayload,
         speak_mode: SpeakMode,
         clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
-        self.open_tool_response_speaking_turn(&payload.entries, speak_mode, clause_cfg)
+        self.rebuild_compacted_cache_payload(payload, false)?;
+        self.open_speaking_turn(speak_mode, clause_cfg)
     }
 
-    /// Rebuilds compacted `TextCache` without `<tools>` ending with a pure-text user turn +
+    /// Rebuilds compacted `TextCache` without `<tools>` from a versioned
+    /// [`CompactedHistoryPayload`] ending with a pure-text user turn +
     /// `<|im_start|>assistant\n<think></think>` so a suppressed misfired tool call falls back
     /// immediately to a direct spoken answer.
-    fn open_direct_text_speaking_turn(
+    fn open_direct_text_speaking_turn_payload(
         &mut self,
-        entries: &[LiveHistoryEntry],
+        payload: &CompactedHistoryPayload,
         _user_text: &str,
         speak_mode: SpeakMode,
         clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
-        self.rebuild_compacted_cache_entries(entries, false)?;
+        self.rebuild_compacted_cache_payload(payload, false)?;
         self.open_speaking_turn(speak_mode, clause_cfg)
-    }
-
-    /// Versioned [`CompactedHistoryPayload`] variant of [`Self::open_direct_text_speaking_turn`].
-    fn open_direct_text_speaking_turn_payload(
-        &mut self,
-        payload: &CompactedHistoryPayload,
-        user_text: &str,
-        speak_mode: SpeakMode,
-        clause_cfg: ClauseAudioConfig,
-    ) -> Result<()> {
-        self.open_direct_text_speaking_turn(&payload.entries, user_text, speak_mode, clause_cfg)
     }
 
     /// Takes the most recently recorded [`KvCompactionStats`] produced by a cache rebuild or
@@ -317,32 +263,17 @@ pub trait P1aFrontModel {
     /// pre-speak ASR without opening a 2B speaking turn (`ToolRoutingMode::UnifiedPreSpeak`).
     fn stash_turn_audio_embeds_for_pre_speak_asr(&mut self) {}
 
-    /// Runs isolated post-turn ASR on captured 16 kHz user PCM (used by live deferred ASR).
-    fn transcribe_user_turn_pcm_16k(
-        &mut self,
-        _pcm_16k: &[f32],
-        _max_tokens: usize,
-    ) -> Result<String> {
-        Ok(String::new())
-    }
-
-    /// Runs isolated post-turn ASR and returns per-stage timing breakdown (`prepare_audio_ms`,
-    /// `prefill_ms`, `decode_ms`, `decode_steps`, `audio_ms`).
+    /// Runs isolated post-turn ASR on captured 16 kHz user PCM and returns per-stage timing
+    /// breakdown (`prepare_audio_ms`, `prefill_ms`, `decode_ms`, `decode_steps`, `audio_ms`).
     fn transcribe_user_turn_pcm_16k_detailed(
         &mut self,
         pcm_16k: &[f32],
-        max_tokens: usize,
+        _max_tokens: usize,
     ) -> Result<AsrTranscriptionOutput> {
-        let text = self.transcribe_user_turn_pcm_16k(pcm_16k, max_tokens)?;
         let audio_ms = ((pcm_16k.len() as u64) * 1000) / u64::from(AUDIO_IN_SAMPLE_RATE);
-        let decode_steps = text.chars().count().min(max_tokens);
         Ok(AsrTranscriptionOutput {
-            text,
-            prepare_audio_ms: 0.0,
-            prefill_ms: 0.0,
-            decode_ms: 0.0,
-            decode_steps,
             audio_ms,
+            ..AsrTranscriptionOutput::default()
         })
     }
 
@@ -545,7 +476,7 @@ pub enum TurnEndKvAction {
     /// Defer KV rebuild to post-turn ASR compaction (skip writing closing tokens into a KV-cache
     /// that is about to be replaced).
     DeferCompaction,
-    /// Immediately rebuild the main KV-cache from `P1aStepHooks::compacted_history_turns()`.
+    /// Immediately rebuild the main KV-cache from `P1aStepHooks::compacted_history_payload()`.
     CompactNow { reprime_audio_encoder: bool },
 }
 
@@ -682,32 +613,10 @@ pub trait P1aStepHooks {
         self.on_barge_in_yield(replay_chunks)
     }
 
-    /// Compacted `(user, assistant)` text turns supplied when `TurnEndKvAction::CompactNow` runs.
-    fn compacted_history_turns(&self) -> Vec<(String, String)> {
-        Vec::new()
-    }
-
-    /// Compacted structured history entries (QA, G1-paired tool interactions, Wave 3 background
-    /// announcements) supplied when `TurnEndKvAction::CompactNow` runs.
-    fn compacted_history_entries(&self) -> Vec<LiveHistoryEntry> {
-        self.compacted_history_turns()
-            .into_iter()
-            .map(|(user_text, assistant_text)| LiveHistoryEntry::Qa {
-                user_text,
-                assistant_text,
-            })
-            .collect()
-    }
-
     /// Versioned compacted history payload (entries + optional `Session summary` + monotonic
     /// revisions) supplied to two-tier `Conversation checkpoint` rebuilds and restores.
     fn compacted_history_payload(&self) -> CompactedHistoryPayload {
-        CompactedHistoryPayload {
-            entries: self.compacted_history_entries(),
-            session_summary: None,
-            history_revision: 0,
-            summary_revision: 0,
-        }
+        CompactedHistoryPayload::default()
     }
 
     /// Optional notification invoked after a speaking turn finishes transitioning back to
@@ -2516,10 +2425,8 @@ pub struct InMemoryP1aFrontModel {
     pub speaking_turns_opened: usize,
     pub speaking_turns_closed: Vec<bool>,
     pub barge_in_aborts: Vec<SpeakMode>,
-    pub compacted_cache_rebuilds: Vec<(Vec<(String, String)>, bool)>,
-    pub compacted_cache_entries_rebuilds: Vec<(Vec<LiveHistoryEntry>, bool)>,
     pub compacted_cache_payload_rebuilds: Vec<(CompactedHistoryPayload, bool)>,
-    pub tool_response_speaking_turns: Vec<Vec<LiveHistoryEntry>>,
+    pub tool_response_speaking_turns: Vec<CompactedHistoryPayload>,
     pub direct_text_speaking_turns: Vec<(CompactedHistoryPayload, String)>,
     pub last_kv_compaction: Option<KvCompactionStats>,
     pub asr_calls: Vec<(usize, usize)>,
@@ -2573,8 +2480,6 @@ impl InMemoryP1aFrontModel {
             speaking_turns_opened: 0,
             speaking_turns_closed: Vec::new(),
             barge_in_aborts: Vec::new(),
-            compacted_cache_rebuilds: Vec::new(),
-            compacted_cache_entries_rebuilds: Vec::new(),
             compacted_cache_payload_rebuilds: Vec::new(),
             tool_response_speaking_turns: Vec::new(),
             direct_text_speaking_turns: Vec::new(),
@@ -2801,53 +2706,14 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         Ok(flushed)
     }
 
-    fn rebuild_compacted_cache(
-        &mut self,
-        history_turns: &[(String, String)],
-        reprime_audio_encoder: bool,
-    ) -> Result<()> {
-        if reprime_audio_encoder {
-            self.primed_80ms_count += 1;
-        }
-        self.compacted_cache_rebuilds
-            .push((history_turns.to_vec(), reprime_audio_encoder));
-        self.kv_ops.push(format!(
-            "compact(turns={},reprime={reprime_audio_encoder})",
-            history_turns.len()
-        ));
-        Ok(())
-    }
-
-    fn rebuild_compacted_cache_entries(
-        &mut self,
-        entries: &[LiveHistoryEntry],
-        reprime_audio_encoder: bool,
-    ) -> Result<()> {
-        self.compacted_cache_entries_rebuilds
-            .push((entries.to_vec(), reprime_audio_encoder));
-        let pairs: Vec<(String, String)> = entries
-            .iter()
-            .filter_map(|e| match e {
-                LiveHistoryEntry::Qa {
-                    user_text,
-                    assistant_text,
-                } => Some((user_text.clone(), assistant_text.clone())),
-                LiveHistoryEntry::ToolInteraction {
-                    user_text,
-                    final_assistant_text: Some(asst),
-                    ..
-                } => Some((user_text.clone(), asst.clone())),
-                _ => None,
-            })
-            .collect();
-        self.rebuild_compacted_cache(&pairs, reprime_audio_encoder)
-    }
-
     fn rebuild_compacted_cache_payload(
         &mut self,
         payload: &CompactedHistoryPayload,
         reprime_audio_encoder: bool,
     ) -> Result<()> {
+        if reprime_audio_encoder {
+            self.primed_80ms_count += 1;
+        }
         let mode = match self.compacted_cache_payload_rebuilds.last() {
             Some((prev, _))
                 if prev.history_revision == payload.history_revision
@@ -2870,6 +2736,10 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         };
         self.compacted_cache_payload_rebuilds
             .push((payload.clone(), reprime_audio_encoder));
+        self.kv_ops.push(format!(
+            "compact(turns={},reprime={reprime_audio_encoder})",
+            payload.entries.len()
+        ));
         self.last_kv_compaction = Some(KvCompactionStats {
             rebuild_mode: mode,
             prefill_tokens: match mode {
@@ -2880,16 +2750,16 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
             },
             rebuild_ms: 0.1,
         });
-        self.rebuild_compacted_cache_entries(&payload.entries, reprime_audio_encoder)
+        Ok(())
     }
 
-    fn open_tool_response_speaking_turn(
+    fn open_tool_response_speaking_turn_payload(
         &mut self,
-        entries: &[LiveHistoryEntry],
+        payload: &CompactedHistoryPayload,
         speak_mode: SpeakMode,
         clause_cfg: ClauseAudioConfig,
     ) -> Result<()> {
-        self.tool_response_speaking_turns.push(entries.to_vec());
+        self.tool_response_speaking_turns.push(payload.clone());
         self.last_kv_compaction = Some(KvCompactionStats {
             rebuild_mode: KvRebuildMode::Incremental,
             prefill_tokens: 24,
@@ -2923,13 +2793,23 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
         self.pre_speak_stash_count += 1;
     }
 
-    fn transcribe_user_turn_pcm_16k(
+    fn transcribe_user_turn_pcm_16k_detailed(
         &mut self,
         pcm_16k: &[f32],
         max_tokens: usize,
-    ) -> Result<String> {
+    ) -> Result<AsrTranscriptionOutput> {
         self.asr_calls.push((pcm_16k.len(), max_tokens));
-        Ok(self.asr_transcripts.pop_front().unwrap_or_default())
+        let text = self.asr_transcripts.pop_front().unwrap_or_default();
+        let audio_ms = ((pcm_16k.len() as u64) * 1000) / u64::from(AUDIO_IN_SAMPLE_RATE);
+        let decode_steps = text.chars().count().min(max_tokens);
+        Ok(AsrTranscriptionOutput {
+            text,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decode_steps,
+            audio_ms,
+        })
     }
 
     fn open_external_clause_speaking_turn(&mut self, _clause_cfg: ClauseAudioConfig) -> Result<()> {
@@ -3558,7 +3438,7 @@ mod tests {
                 );
             }
         }
-        assert!(stepper.front().compacted_cache_rebuilds.is_empty());
+        assert!(stepper.front().compacted_cache_payload_rebuilds.is_empty());
         assert!(stepper.front().asr_calls.is_empty());
     }
 }

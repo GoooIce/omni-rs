@@ -757,10 +757,11 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 is_pre_speak_route: false,
             });
         }
-        // Defer KV compaction: the next step is almost always `open_tool_response_speaking_turn`
-        // or `open_direct_text_speaking_turn`, which immediately restores from checkpoint. If a
-        // listening chunk arrives before that (slow tool / confirmation / cancel / parse error),
-        // `kv_needs_listening_restore` lazily restores from `committed_history_checkpoint`.
+        // Defer KV compaction: the next step is almost always
+        // `open_tool_response_speaking_turn_payload` or `open_direct_text_speaking_turn_payload`,
+        // which immediately restores from checkpoint. If a listening chunk arrives before that
+        // (slow tool / confirmation / cancel / parse error), `kv_needs_listening_restore` lazily
+        // restores from `committed_history_checkpoint`.
         self.kv_needs_listening_restore = true;
         TurnEndKvAction::DeferCompaction
     }
@@ -919,14 +920,6 @@ impl P1aStepHooks for LiveP1aStepHooks {
         TurnEndKvAction::CompactNow {
             reprime_audio_encoder: false,
         }
-    }
-
-    fn compacted_history_turns(&self) -> Vec<(String, String)> {
-        self.live_text_history.turns()
-    }
-
-    fn compacted_history_entries(&self) -> Vec<LiveHistoryEntry> {
-        self.live_text_history.entries().iter().cloned().collect()
     }
 
     fn compacted_history_payload(&self) -> CompactedHistoryPayload {
@@ -2284,20 +2277,37 @@ mod tests {
             assert!(!tr.kv_compacted);
         }
 
-        let rebuilds = &session.stepper().front().compacted_cache_rebuilds;
+        let rebuilds = &session.stepper().front().compacted_cache_payload_rebuilds;
         assert_eq!(rebuilds.len(), 4);
         // Every normal post-turn compaction must re-prime the 80 ms audio encoder.
         assert!(rebuilds.iter().all(|(_, reprime)| *reprime));
         // Turn 1: immediately committed with placeholder user_text before idle ASR backfills it.
-        assert_eq!(rebuilds[0].0.len(), 1);
-        assert_eq!(rebuilds[0].0[0].0, PLACEHOLDER_USER_TEXT);
+        assert_eq!(rebuilds[0].0.entries.len(), 1);
+        assert_eq!(
+            rebuilds[0].0.entries[0],
+            LiveHistoryEntry::Qa {
+                user_text: PLACEHOLDER_USER_TEXT.to_string(),
+                assistant_text: "北京今天晴。".to_string(),
+            }
+        );
         // Turn 2: identical assistant reply deduplicated -> still 1 turn (already backfilled with Turn 1 ASR)!
-        assert_eq!(rebuilds[1].0.len(), 1);
-        assert_eq!(rebuilds[1].0[0].0, "今天天气");
-        assert_eq!(rebuilds[1].0[0].1, "北京今天晴。");
+        assert_eq!(rebuilds[1].0.entries.len(), 1);
+        assert_eq!(
+            rebuilds[1].0.entries[0],
+            LiveHistoryEntry::Qa {
+                user_text: "今天天气".to_string(),
+                assistant_text: "北京今天晴。".to_string(),
+            }
+        );
         // Turn 3: [今天天气, placeholder -> 明天有小雨。]
-        assert_eq!(rebuilds[2].0.len(), 2);
-        assert_eq!(rebuilds[2].0[0].0, "今天天气");
+        assert_eq!(rebuilds[2].0.entries.len(), 2);
+        assert_eq!(
+            rebuilds[2].0.entries[0],
+            LiveHistoryEntry::Qa {
+                user_text: "今天天气".to_string(),
+                assistant_text: "北京今天晴。".to_string(),
+            }
+        );
         // Turn 4 (cap=2): oldest dropped -> [明天带伞吗, placeholder -> 周末回温。]; after Turn 4 ASR
         // backfills LiveTextHistory, final history holds [明天带伞吗, 周末呢]!
         assert_eq!(
