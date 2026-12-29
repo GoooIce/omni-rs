@@ -1706,6 +1706,96 @@ def compose_harness_patches(
     )
 
 
+def _diff_section_overlay(
+    default_obj: Any,
+    target_obj: Any,
+) -> Any:
+    if isinstance(default_obj, Mapping) and isinstance(target_obj, Mapping):
+        out: Dict[str, Any] = {}
+        for k in sorted(target_obj.keys()):
+            tv = target_obj[k]
+            if k not in default_obj:
+                out[k] = copy.deepcopy(tv)
+            else:
+                dv = default_obj[k]
+                if isinstance(dv, Mapping) and isinstance(tv, Mapping):
+                    sub = _diff_section_overlay(dv, tv)
+                    if sub:
+                        out[k] = sub
+                elif dv != tv:
+                    out[k] = copy.deepcopy(tv)
+        return out
+    return copy.deepcopy(target_obj) if default_obj != target_obj else None
+
+
+def snapshot_to_rust_overlay(snapshot: Mapping[str, Any]) -> Dict[str, Any]:
+    """Convert a resolved `ExecutionHarnessSnapshot` dict into a minimal Rust `#143` loadable overlay JSON.
+
+    Emits `schema_version` plus only the cumulative fields differing from `default_execution_harness_snapshot()`,
+    converting flat `pronunciation` maps into `RawPronunciationOverlay { "entries": ... }`. This guarantees
+    zero drift against untouched Rust built-in defaults and preserves full multi-round cumulation.
+    """
+    snap = copy.deepcopy(dict(snapshot))
+    _canonicalize_snapshot_inplace(snap)
+    default_snap = default_execution_harness_snapshot()
+    _canonicalize_snapshot_inplace(default_snap)
+
+    overlay: Dict[str, Any] = {
+        "schema_version": int(snap.get("schema_version", EXECUTION_HARNESS_SCHEMA_VERSION)),
+    }
+    for top_str in ("name", "description"):
+        if snap.get(top_str) and snap.get(top_str) != default_snap.get(top_str):
+            overlay[top_str] = str(snap[top_str])
+
+    for section in (
+        "dialogue",
+        "model_escalation",
+        "tool_router",
+        "clause_audio",
+        "backend",
+        "backchannel",
+        "fillers",
+    ):
+        if section in snap and isinstance(snap[section], Mapping):
+            sec_diff = _diff_section_overlay(default_snap.get(section) or {}, snap[section])
+            if sec_diff:
+                overlay[section] = sec_diff
+
+    pr_raw = snap.get("pronunciation")
+    if isinstance(pr_raw, Mapping):
+        if "entries" in pr_raw and isinstance(pr_raw["entries"], Mapping) and set(pr_raw.keys()) <= {"entries", "entries_file"}:
+            entries = {str(k): str(v) for k, v in sorted(pr_raw["entries"].items())}
+        else:
+            entries = {str(k): str(v) for k, v in sorted(pr_raw.items())}
+        default_pr = default_snap.get("pronunciation") or {}
+        if entries != default_pr and entries:
+            overlay["pronunciation"] = {"entries": entries}
+
+    return overlay
+
+
+def load_harness_snapshot_from_file(
+    path: Path,
+    *,
+    enforce_zero_leakage: bool = True,
+) -> Dict[str, Any]:
+    """Load and validate a Rust `#143` Execution Harness JSON file into a canonical snapshot."""
+    target = Path(path)
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    val = validate_harness_patch(
+        raw,
+        base_snapshot=default_execution_harness_snapshot(),
+        base_dir=target.parent,
+        enforce_zero_leakage=enforce_zero_leakage,
+    )
+    if not val.valid or val.resolved_snapshot is None:
+        err_summary = "; ".join(
+            f"{e.get('field')} ({e.get('code')}): {e.get('reason')}" for e in val.errors[:5]
+        )
+        raise ValueError(f"Invalid Execution Harness file {target}: {err_summary}")
+    return val.resolved_snapshot
+
+
 # ---------------------------------------------------------------------------
 # Stage 1: Daily flywheel pain-point ingestion + strict zero-leakage guard
 # ---------------------------------------------------------------------------

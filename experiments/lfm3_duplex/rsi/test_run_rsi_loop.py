@@ -20,6 +20,13 @@ RSI_DIR = Path(__file__).resolve().parent
 if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
 
+from harness_ppc import (
+    DECISION_KEEP_BASE,
+    compute_harness_fingerprint,
+    default_execution_harness_snapshot,
+    load_harness_snapshot_from_file,
+    snapshot_to_rust_overlay,
+)
 from pareto_decision import (
     BARGE_IN_SCORER_VERSION,
     DECISION_PENDING_HUMAN_SIGNOFF,
@@ -31,6 +38,7 @@ from pareto_decision import (
 from promotion_gate import compute_blind_composite
 from rsi_ledger import (
     DEFAULT_TEXT_REPETITION_PENALTY,
+    RELEASE_BINARY,
     approve_pending_signoff,
     init_round0_champion,
     list_pending_signoffs,
@@ -38,9 +46,16 @@ from rsi_ledger import (
     load_historical_baselines,
     read_ledger,
     reject_pending_signoff,
+    resolve_round_mode,
     save_champion,
 )
-from run_rsi_loop import RsiLoopAdapters, main as rsi_cli_main, run_single_round
+from run_rsi_loop import (
+    HARNESS_REPLAY_FORMAT,
+    RsiLoopAdapters,
+    main as rsi_cli_main,
+    run_replay_harness_cli,
+    run_single_round,
+)
 from test_acoustic_gate import _synth_clean_multiclause, _write_wav
 
 
@@ -627,6 +642,388 @@ class TestRunRsiLoopClosedGates(unittest.TestCase):
             assert champ_after is not None
             self.assertEqual(champ_after["round_id"], 1)
             self.assertEqual(champ_after["mode"], "gates-only")
+
+
+class TestRunRsiLoopHarnessOnlyMode(unittest.TestCase):
+    """End-to-end integration tests for `--mode harness-only` offline track (#150)."""
+
+    def _setup_workspace(self, root: Path) -> Dict[str, Path]:
+        rsi_root = root / "rsi_engine"
+        r0_merged = root / "baseline_v14c_merged"
+        r0_merged.mkdir(parents=True, exist_ok=True)
+        weights_file = r0_merged / "model.safetensors"
+        weights_file.write_bytes(b"FROZEN_WEIGHTS_SENTINEL" * 64)
+        r0_gates = root / "baseline_gates.safetensors"
+        r0_gates.write_bytes(b"FROZEN_GATES_SENTINEL")
+        r0_ckpt = root / "baseline_ckpt"
+        r0_ckpt.mkdir(parents=True, exist_ok=True)
+
+        champ_wav_dir = rsi_root / "rounds" / "round_00_baseline" / "eval_e01_e10" / "pred_wavs"
+        clean_pcm = _synth_clean_multiclause(sr=16000)
+        for i in range(2):
+            _write_wav(champ_wav_dir / f"test_E{i+1:02d}.wav", clean_pcm, sr=16000)
+
+        blind0 = _make_blind_metrics(samples_dir=champ_wav_dir, align_cer=0.28, all10_cer=0.24, bc_hits=3)
+        init_round0_champion(
+            blind0,
+            rsi_root=rsi_root,
+            merged_model_dir=r0_merged,
+            gates_path=r0_gates,
+            ckpt_dir=r0_ckpt,
+        )
+        return {
+            "rsi_root": rsi_root,
+            "r0_merged": r0_merged,
+            "weights_file": weights_file,
+            "r0_gates": r0_gates,
+            "r0_ckpt": r0_ckpt,
+        }
+
+    def _write_raw_flywheel_dir(self, fw_dir: Path) -> Path:
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        events = [
+            {
+                "ts_utc": "2026-12-29T10:00:00.000Z",
+                "ws_epoch": 1,
+                "event": "user_asr",
+                "data": {
+                    "turn_id": 1,
+                    "turn_epoch": 1,
+                    "text": "请帮我介绍一下 Rust 和 CUDA 怎么配合，说话太播音腔了，自然一点。",
+                    "audio_ms": 2400,
+                    "mean_rms_db": -24.0,
+                },
+            },
+            {
+                "ts_utc": "2026-12-29T10:00:01.000Z",
+                "ws_epoch": 1,
+                "event": "unified_route_trace",
+                "data": {"turn_id": 1, "turn_epoch": 1, "resolved_route": "escalate_foreground"},
+            },
+            {
+                "ts_utc": "2026-12-29T10:00:02.000Z",
+                "ws_epoch": 1,
+                "event": "clause_emit",
+                "data": {
+                    "turn_id": 1,
+                    "turn_epoch": 1,
+                    "clause_index": 0,
+                    "response_source": "escalate_foreground",
+                    "text": "好的，Rust 配合 CUDA 可以高效调用内核，平时写底层加速很方便。",
+                },
+            },
+            {
+                "ts_utc": "2026-12-29T10:00:03.000Z",
+                "ws_epoch": 1,
+                "event": "speak_done",
+                "data": {"turn_id": 1, "turn_epoch": 1, "response_source": "escalate_foreground"},
+            },
+            {
+                "ts_utc": "2026-12-29T10:00:05.000Z",
+                "ws_epoch": 1,
+                "event": "user_asr",
+                "data": {
+                    "turn_id": 2,
+                    "turn_epoch": 2,
+                    "text": "刚才读错了，以后把 CUDA 读成库达，另外语速慢一点。",
+                    "audio_ms": 1800,
+                    "mean_rms_db": -25.0,
+                },
+            },
+            {
+                "ts_utc": "2026-12-29T10:00:06.000Z",
+                "ws_epoch": 1,
+                "event": "clause_emit",
+                "data": {
+                    "turn_id": 2,
+                    "turn_epoch": 2,
+                    "clause_index": 0,
+                    "response_source": "front_direct",
+                    "text": "好的，后面我会把 CUDA 读成库达，并放慢说话节奏。",
+                },
+            },
+            {
+                "ts_utc": "2026-12-29T10:00:07.000Z",
+                "ws_epoch": 1,
+                "event": "speak_done",
+                "data": {"turn_id": 2, "turn_epoch": 2, "response_source": "front_direct"},
+            },
+        ]
+        (fw_dir / "events.jsonl").write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events),
+            encoding="utf-8",
+        )
+        return fw_dir
+
+    def _make_replay_report(
+        self,
+        *,
+        turns_replayed: int = 2,
+        divergent_turns: int = 2,
+        violations: Optional[list] = None,
+    ) -> Dict[str, Any]:
+        viols = list(violations or [])
+        return {
+            "format": HARNESS_REPLAY_FORMAT,
+            "version": 1,
+            "input_path": "flywheel/events.jsonl",
+            "events_loaded": 7,
+            "turns_replayed": turns_replayed,
+            "base_harness": {"name": "builtin-default", "schema_version": 1, "fingerprint": "0" * 64},
+            "candidate_harness": {"name": "candidate", "schema_version": 1, "fingerprint": "1" * 64},
+            "summary": {
+                "zero_diff_turns": max(0, turns_replayed - divergent_turns),
+                "divergent_turns": divergent_turns,
+                "context_drift_turns": 0,
+                "escalation_prompt_changed_turns": 1 if divergent_turns > 0 else 0,
+                "tool_router_changed_turns": 0,
+                "clause_split_evaluated_turns": turns_replayed,
+                "clause_split_changed_turns": 1 if divergent_turns > 0 else 0,
+                "clause_split_change_rate": 0.5 if divergent_turns > 0 else 0.0,
+                "pronunciation_changed_turns": 1 if divergent_turns > 0 else 0,
+                "pronunciation_hit_total": 2 if divergent_turns > 0 else 0,
+                "violation_count": len(viols),
+                "violations_by_kind": {},
+            },
+            "violations": viols,
+            "turns": [],
+        }
+
+    def test_harness_only_flywheel_driven_promotion_updates_pointer_without_touching_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = self._setup_workspace(root)
+            rsi_root = ws["rsi_root"]
+            fw_dir = self._write_raw_flywheel_dir(root / "daily_flywheel")
+            weights_before = ws["weights_file"].read_bytes()
+            observed_harness_profiles: list[Optional[str]] = []
+            replay_calls: list[str] = []
+
+            def fake_replay(replay_input, cand_harness_path, *, base_harness_path=None, out_path=None):
+                replay_calls.append(Path(cand_harness_path).name)
+                return self._make_replay_report(turns_replayed=2, divergent_turns=2, violations=[])
+
+            def fake_e01(model_dir, gates_path, out_dir, **kwargs):
+                spec = kwargs["run_spec"]
+                observed_harness_profiles.append(spec.harness_profile)
+                arm_name = kwargs["arm_name"]
+                wdir = Path(out_dir) / "pred_wavs"
+                clean_pcm = _synth_clean_multiclause(sr=16000)
+                for i in range(2):
+                    _write_wav(wdir / f"test_E{i+1:02d}.wav", clean_pcm, sr=16000)
+                # Candidate arms improve align_cer while base stays at baseline
+                is_base = arm_name.endswith("_base")
+                cer = 0.28 if is_base else (0.24 if "composed" in arm_name else 0.26)
+                return {"metrics": _make_blind_metrics(samples_dir=wdir, align_cer=cer, all10_cer=0.24, bc_hits=3)["e01_e10"]}
+
+            def fake_canary(model_dir, gates_path, canary_meta, out_dir, **kwargs):
+                arm_name = kwargs["arm_name"]
+                seeds = tuple(kwargs["eval_seeds"])
+                if arm_name.endswith("_base_Canary"):
+                    return _make_canary_report(Path(out_dir), seeds, timing_score=0.88, semantic_score=0.70, composite_canary=0.76)
+                if "composed" in arm_name:
+                    return _make_canary_report(Path(out_dir), seeds, timing_score=0.93, semantic_score=0.78, composite_canary=0.84)
+                return _make_canary_report(Path(out_dir), seeds, timing_score=0.91, semantic_score=0.75, composite_canary=0.81)
+
+            def forbidden_training(*args, **kwargs):
+                raise AssertionError("Weight training / export must NEVER be called in --mode harness-only")
+
+            adapters = RsiLoopAdapters(
+                build_canary=lambda d, **kw: {"dataset_dir": str(d), "test_jsonl": str(d / "test.jsonl"), "canary_norm_texts": []},
+                eval_e01=fake_e01,
+                eval_canary=fake_canary,
+                replay_harness=fake_replay,
+                thx02_transport=_ok_thx02_transport,
+                synth_backbone=forbidden_training,
+                synth_timing=forbidden_training,
+                train_phase_ab=forbidden_training,
+                export_merged=forbidden_training,
+                train_phase_c=forbidden_training,
+                check_disk_space_fn=lambda **kw: 100.0,
+            )
+
+            entry = run_single_round(
+                1,
+                rsi_root=rsi_root,
+                chat_client=_DummyClient(),  # type: ignore[arg-type]
+                tts_client=_DummyClient(),  # type: ignore[arg-type]
+                mode="harness-only",
+                flywheel_dir=fw_dir,
+                adapters=adapters,
+            )
+            self.assertEqual(resolve_round_mode("harness-only", 0), "harness-only")
+            self.assertEqual(entry["mode"], "harness-only")
+            self.assertEqual(entry["track"], "harness-only")
+            self.assertTrue(entry["weights_frozen"])
+            self.assertEqual(entry["decision"], DECISION_PROMOTED)
+            self.assertEqual(entry["ppc_decision"], "ADOPT_COMPOSED")
+            self.assertTrue(entry["adopted"])
+            self.assertEqual(entry["phases_triggered"], [])
+            self.assertTrue(entry["cleanup"]["weights_untouched"])
+            self.assertGreaterEqual(len(replay_calls), 2)
+            # Base arm ran with None harness_profile; candidate arms ran with materialized profile paths
+            self.assertIsNone(observed_harness_profiles[0])
+            self.assertTrue(all(p is not None and Path(p).is_file() for p in observed_harness_profiles[1:]))
+
+            # Verify versioned Execution Harness snapshot/overlay/diff & champion pointer update
+            champ_after = load_champion(rsi_root)
+            assert champ_after is not None
+            self.assertEqual(champ_after["mode"], "harness-only")
+            self.assertEqual(champ_after["merged_model_dir"], str(ws["r0_merged"].resolve()))
+            self.assertEqual(champ_after["gates_path"], str(ws["r0_gates"].resolve()))
+            self.assertEqual(champ_after["ckpt_dir"], str(ws["r0_ckpt"].resolve()))
+            self.assertEqual(ws["weights_file"].read_bytes(), weights_before)
+            hp_path = Path(champ_after["harness_profile"])
+            self.assertTrue(hp_path.is_file())
+            self.assertTrue(Path(champ_after["harness_overlay_path"]).is_file())
+            self.assertTrue(Path(champ_after["harness_diff_path"]).is_file())
+            self.assertEqual(len(champ_after["harness_history"]), 1)
+            reloaded = load_harness_snapshot_from_file(hp_path)
+            self.assertEqual(reloaded["pronunciation"].get("CUDA"), "库达")
+
+            # Live binary check when compiled release binary exists
+            if RELEASE_BINARY.is_file():
+                live_rep = run_replay_harness_cli(fw_dir, hp_path, binary=RELEASE_BINARY)
+                self.assertEqual(live_rep["format"], HARNESS_REPLAY_FORMAT)
+                self.assertEqual(live_rep["turns_replayed"], 2)
+                self.assertGreaterEqual(live_rep["summary"]["pronunciation_changed_turns"], 1)
+                self.assertEqual(live_rep["summary"]["violation_count"], 0)
+
+    def test_stage1_replay_prescreen_blocks_violations_and_zero_diff_without_running_stage2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = self._setup_workspace(root)
+            rsi_root = ws["rsi_root"]
+            fw_dir = self._write_raw_flywheel_dir(root / "daily_flywheel")
+            champ_before = load_champion(rsi_root)
+            stage2_e01_arms: list[str] = []
+
+            def fake_replay_reject(replay_input, cand_harness_path, *, base_harness_path=None, out_path=None):
+                name = Path(cand_harness_path).name
+                if name.startswith("invariant_"):
+                    return self._make_replay_report(
+                        turns_replayed=2,
+                        divergent_turns=1,
+                        violations=[{"ws_epoch": 1, "turn_id": 1, "kind": "overlong_clause", "detail": "len=60 > 48"}],
+                    )
+                return self._make_replay_report(turns_replayed=2, divergent_turns=0, violations=[])
+
+            def fake_e01(model_dir, gates_path, out_dir, **kwargs):
+                stage2_e01_arms.append(kwargs["arm_name"])
+                wdir = Path(out_dir) / "pred_wavs"
+                clean_pcm = _synth_clean_multiclause(sr=16000)
+                for i in range(2):
+                    _write_wav(wdir / f"test_E{i+1:02d}.wav", clean_pcm, sr=16000)
+                return {"metrics": _make_blind_metrics(samples_dir=wdir)["e01_e10"]}
+
+            def fake_canary(model_dir, gates_path, canary_meta, out_dir, **kwargs):
+                return _make_canary_report(Path(out_dir), tuple(kwargs["eval_seeds"]))
+
+            adapters = RsiLoopAdapters(
+                build_canary=lambda d, **kw: {"dataset_dir": str(d), "test_jsonl": str(d / "test.jsonl"), "canary_norm_texts": []},
+                eval_e01=fake_e01,
+                eval_canary=fake_canary,
+                replay_harness=fake_replay_reject,
+                thx02_transport=_ok_thx02_transport,
+                check_disk_space_fn=lambda **kw: 100.0,
+            )
+
+            entry = run_single_round(
+                1,
+                rsi_root=rsi_root,
+                chat_client=_DummyClient(),  # type: ignore[arg-type]
+                tts_client=_DummyClient(),  # type: ignore[arg-type]
+                mode="harness-only",
+                flywheel_dir=fw_dir,
+                adapters=adapters,
+            )
+            self.assertEqual(entry["decision"], DECISION_KEEP_BASE)
+            self.assertEqual(entry["ppc_decision"], DECISION_KEEP_BASE)
+            self.assertFalse(entry["adopted"])
+            # Only `base` ran Stage 2; both `invariant` (violation) and `domain` (zero_diff) were stopped at Stage 1!
+            self.assertEqual(entry["stage2_arms_evaluated"], ["base"])
+            self.assertEqual(len(stage2_e01_arms), 1)
+            self.assertTrue(stage2_e01_arms[0].endswith("_base"))
+            self.assertEqual(load_champion(rsi_root), champ_before)
+
+    def test_no_gain_keep_base_streak_emits_weight_track_escalation_signal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = self._setup_workspace(root)
+            rsi_root = ws["rsi_root"]
+            fw_dir = self._write_raw_flywheel_dir(root / "daily_flywheel")
+            champ_before = load_champion(rsi_root)
+
+            def fake_replay_ok(replay_input, cand_harness_path, *, base_harness_path=None, out_path=None):
+                return self._make_replay_report(turns_replayed=2, divergent_turns=1, violations=[])
+
+            def fake_e01_flat(model_dir, gates_path, out_dir, **kwargs):
+                wdir = Path(out_dir) / "pred_wavs"
+                clean_pcm = _synth_clean_multiclause(sr=16000)
+                for i in range(2):
+                    _write_wav(wdir / f"test_E{i+1:02d}.wav", clean_pcm, sr=16000)
+                return {"metrics": _make_blind_metrics(samples_dir=wdir, align_cer=0.28)["e01_e10"]}
+
+            def fake_canary_flat(model_dir, gates_path, canary_meta, out_dir, **kwargs):
+                return _make_canary_report(Path(out_dir), tuple(kwargs["eval_seeds"]), composite_canary=0.76)
+
+            adapters = RsiLoopAdapters(
+                build_canary=lambda d, **kw: {"dataset_dir": str(d), "test_jsonl": str(d / "test.jsonl"), "canary_norm_texts": []},
+                eval_e01=fake_e01_flat,
+                eval_canary=fake_canary_flat,
+                replay_harness=fake_replay_ok,
+                thx02_transport=_ok_thx02_transport,
+                check_disk_space_fn=lambda **kw: 100.0,
+            )
+
+            r1 = run_single_round(
+                1,
+                rsi_root=rsi_root,
+                chat_client=_DummyClient(),  # type: ignore[arg-type]
+                tts_client=_DummyClient(),  # type: ignore[arg-type]
+                mode="harness-only",
+                flywheel_dir=fw_dir,
+                keep_base_escalation_threshold=2,
+                adapters=adapters,
+            )
+            self.assertEqual(r1["decision"], DECISION_KEEP_BASE)
+            self.assertFalse(r1["weight_track_recommendation"]["recommend_weight_track"])
+            self.assertEqual(r1["weight_track_recommendation"]["consecutive_keep_base_rounds"], 1)
+
+            r2 = run_single_round(
+                2,
+                rsi_root=rsi_root,
+                chat_client=_DummyClient(),  # type: ignore[arg-type]
+                tts_client=_DummyClient(),  # type: ignore[arg-type]
+                mode="harness-only",
+                flywheel_dir=fw_dir,
+                keep_base_escalation_threshold=2,
+                adapters=adapters,
+            )
+            self.assertEqual(r2["decision"], DECISION_KEEP_BASE)
+            self.assertTrue(r2["weight_track_recommendation"]["recommend_weight_track"])
+            self.assertEqual(r2["weight_track_recommendation"]["consecutive_keep_base_rounds"], 2)
+            self.assertEqual(r2["weight_track_recommendation"]["recommended_mode"], "alternating")
+            self.assertEqual(load_champion(rsi_root), champ_before)
+
+    def test_cli_harness_only_dry_run_is_side_effect_free(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = self._setup_workspace(root)
+            rsi_root = ws["rsi_root"]
+            fw_dir = self._write_raw_flywheel_dir(root / "daily_flywheel")
+            champ_before = load_champion(rsi_root)
+            ledger_before = read_ledger(rsi_root)
+
+            rc = rsi_cli_main([
+                "--mode", "harness-only",
+                "--rsi-root", str(rsi_root),
+                "--flywheel-dir", str(fw_dir),
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(load_champion(rsi_root), champ_before)
+            self.assertEqual(read_ledger(rsi_root), ledger_before)
 
 
 if __name__ == "__main__":

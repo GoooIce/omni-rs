@@ -3,8 +3,11 @@
 
 Supports:
   - `--rounds N`: continuously run N self-improvement rounds with automatic promotion/rollback
-  - `--mode full|gates-only|backbone-only|alternating`: control phase routing (`alternating` runs
-    odd sub-rounds as `gates-only` and even sub-rounds as tightened `backbone-only` on the latest champion)
+  - `--mode full|gates-only|backbone-only|alternating|harness-only`: control phase routing
+    (`alternating` runs odd sub-rounds as `gates-only` and even sub-rounds as tightened
+    `backbone-only` on the latest champion; `harness-only` runs the offline frozen-weight
+    Propose-Probe-Compose track with zero weight training or `model.safetensors` exports)
+  - `--flywheel-dir PATH`: daily L1 flywheel directory (raw `events.jsonl` or consumed output) for `--mode harness-only`
   - `--sim-episodes K`: number of dynamic adversarial episodes per round (default 24)
   - `--canary-episodes M`: number of rotating unseen canary episodes per round (default 30, 6x5 balanced)
   - `--resume`: resume from `champion.json` & existing round artifacts
@@ -23,6 +26,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -35,6 +39,27 @@ for _p in (str(EXP_DUPLEX_DIR), str(RSI_DIR)):
         sys.path.insert(0, _p)
 
 from cost_budget import CostBudgetExhaustedError, CostBudgetLedger
+from daily_flywheel import consume_daily_flywheel
+from harness_ppc import (
+    DECISION_KEEP_BASE,
+    DeterministicRuleHarnessProposer,
+    EXECUTION_HARNESS_SCHEMA_VERSION,
+    HarnessPpcConfig,
+    HarnessPpcDecision,
+    HarnessPpcEngine,
+    HarnessProbePort,
+    HarnessProbeRequest,
+    HarnessProbeResult,
+    HarnessProposerPort,
+    MagpieHarnessProposer,
+    compute_harness_fingerprint,
+    default_execution_harness_snapshot,
+    diff_harness_snapshots,
+    ingest_flywheel_pain_points,
+    load_harness_snapshot_from_file,
+    snapshot_to_rust_overlay,
+    validate_harness_patch,
+)
 from magpie_client import MagpieChatClient, MagpieTtsClient
 from multi_axis_judge import judge_simulation_suite
 from pareto_decision import (
@@ -52,6 +77,7 @@ from promotion_gate import (
     evaluate_pareto_promotion,
     evaluate_rotating_canary_rust,
 )
+from rust_eval_runner import CommandExecutor, default_subprocess_executor
 from rsi_ledger import (
     BARGE_IN_SCORER_VERSION,
     DEFAULT_BACKBONE_LONG_CONTEXT_RATIO,
@@ -71,6 +97,7 @@ from rsi_ledger import (
     READONLY_V14C_CKPT,
     READONLY_V14C_GATES,
     READONLY_V14C_MERGED,
+    RELEASE_BINARY,
     append_ledger_entry,
     approve_pending_signoff,
     build_blind_audition_checklist,
@@ -83,6 +110,7 @@ from rsi_ledger import (
     load_champion,
     load_historical_baselines,
     now_iso,
+    read_ledger,
     reject_pending_signoff,
     resolve_backbone_hparams,
     resolve_champion_run_spec,
@@ -119,6 +147,1032 @@ class RsiLoopAdapters:
     thx02_transport: Optional[Callable[..., Any]] = None
     render_previews: Optional[Callable[..., List[Dict[str, Any]]]] = None
     check_disk_space_fn: Optional[Callable[..., float]] = None
+    replay_harness: Optional[Callable[..., Dict[str, Any]]] = None
+    consume_flywheel: Optional[Callable[..., Dict[str, Any]]] = None
+    harness_proposer: Optional[HarnessProposerPort] = None
+    harness_probe: Optional[HarnessProbePort] = None
+
+
+HARNESS_REPLAY_FORMAT = "lfm3-duplex-harness-replay-v1"
+DEFAULT_KEEP_BASE_ESCALATION_THRESHOLD = 3
+
+
+def run_replay_harness_cli(
+    replay_input: Path,
+    candidate_harness_path: Path,
+    *,
+    base_harness_path: Optional[Path] = None,
+    out_path: Optional[Path] = None,
+    binary: Path = RELEASE_BINARY,
+    executor: Optional[CommandExecutor] = None,
+) -> Dict[str, Any]:
+    """Stage-1 zero-GPU pre-screen wrapper invoking `lfm3-duplex replay-harness` (#145)."""
+    exec_fn = executor if executor is not None else default_subprocess_executor
+    cmd: List[str] = [
+        str(binary),
+        "replay-harness",
+        "--input",
+        str(replay_input),
+        "--candidate-harness",
+        str(candidate_harness_path),
+    ]
+    if base_harness_path is not None:
+        cmd.extend(["--base-harness", str(base_harness_path)])
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--output", str(out_path)])
+
+    res = exec_fn(cmd)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"lfm3-duplex replay-harness failed (rc={res.returncode}):\n"
+            f"STDOUT:\n{res.stdout[-800:]}\nSTDERR:\n{res.stderr[-800:]}"
+        )
+    if out_path is not None and out_path.is_file():
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+    else:
+        report = json.loads(res.stdout)
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if not isinstance(report, Mapping) or report.get("format") != HARNESS_REPLAY_FORMAT:
+        raise ValueError(
+            f"Unexpected replay-harness report format: expected {HARNESS_REPLAY_FORMAT!r}, "
+            f"got {report.get('format') if isinstance(report, Mapping) else type(report).__name__!r}"
+        )
+    return dict(report)
+
+
+def _resolve_flywheel_inputs(
+    flywheel_dir: Optional[Path],
+    work_dir: Path,
+    *,
+    consume_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Tuple[Optional[Path], Optional[Path], Optional[Dict[str, Any]]]:
+    """Resolve `(consumed_pain_dir, raw_replay_input, consume_summary)` from `--flywheel-dir`.
+
+    Supports both:
+      - Raw L1 `serve-p1a --flywheel-dir` directories (containing `events.jsonl`), which are
+        consumed read-only into `work_dir / "flywheel_consumed"` for `ingest_flywheel_pain_points`
+        while passing the raw `events.jsonl` path to `lfm3-duplex replay-harness`;
+      - Pre-consumed `daily_flywheel.py` output directories (containing `flywheel_summary.json` /
+        `preference_events.jsonl` / `prosody_pain_points.jsonl`), with optional sibling `events.jsonl`.
+    """
+    if flywheel_dir is None:
+        return None, None, None
+
+    src = Path(flywheel_dir)
+    if not src.exists():
+        raise FileNotFoundError(f"flywheel_dir does not exist: {src}")
+
+    if src.is_file():
+        # Direct events.jsonl file path
+        raw_events = src
+        consumed_dir = work_dir / "flywheel_consumed"
+        c_fn = consume_fn or consume_daily_flywheel
+        summary = c_fn(src.parent, consumed_dir)
+        return consumed_dir, raw_events, summary
+
+    has_consumed_artifacts = any(
+        (src / fname).is_file()
+        for fname in ("flywheel_summary.json", "preference_events.jsonl", "prosody_pain_points.jsonl")
+    )
+    raw_events_path = src / "events.jsonl"
+    replay_input: Optional[Path] = raw_events_path if raw_events_path.is_file() else None
+
+    if has_consumed_artifacts:
+        summary_path = src / "flywheel_summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else None
+        if replay_input is None and isinstance(summary, Mapping) and summary.get("flywheel_dir"):
+            linked_events = Path(str(summary["flywheel_dir"])) / "events.jsonl"
+            if linked_events.is_file():
+                replay_input = linked_events
+        return src, replay_input, summary
+
+    if replay_input is not None:
+        consumed_dir = work_dir / "flywheel_consumed"
+        c_fn = consume_fn or consume_daily_flywheel
+        summary = c_fn(src, consumed_dir)
+        return consumed_dir, replay_input, summary
+
+    # Empty or custom directory without events.jsonl: let ingest handle gracefully
+    return src, None, None
+
+
+def assess_weight_track_escalation(
+    rsi_root: Path,
+    *,
+    current_ppc_decision: str,
+    current_proposals_audit: Mapping[str, Any],
+    consecutive_threshold: int = DEFAULT_KEEP_BASE_ESCALATION_THRESHOLD,
+) -> Dict[str, Any]:
+    """Emit a diagnostic signal recommending the weight track after repeated `KEEP_BASE` or policy saturation."""
+    rows = read_ledger(rsi_root)
+    prior_keep_base_streak = 0
+    for row in reversed(rows):
+        if row.get("mode") != "harness-only":
+            break
+        if row.get("decision") == DECISION_KEEP_BASE or row.get("ppc_decision") == DECISION_KEEP_BASE:
+            prior_keep_base_streak += 1
+        else:
+            break
+
+    is_current_keep_base = current_ppc_decision == DECISION_KEEP_BASE
+    streak = (prior_keep_base_streak + 1) if is_current_keep_base else 0
+
+    accepted = list(current_proposals_audit.get("accepted") or [])
+    rejected = list(current_proposals_audit.get("rejected") or [])
+    all_empty_diff = bool(rejected) and all(
+        all(e.get("code") == "empty_patch" for e in (r.get("errors") or []))
+        for r in rejected
+    )
+    policy_saturated = is_current_keep_base and (not accepted) and (not rejected or all_empty_diff)
+
+    reasons: List[str] = []
+    if streak >= int(consecutive_threshold):
+        reasons.append(
+            f"consecutive harness-only KEEP_BASE streak reached {streak} "
+            f"(>= threshold {int(consecutive_threshold)}); frozen-weight policy gains appear exhausted"
+        )
+    if policy_saturated:
+        reasons.append(
+            "harness policy proposals saturated (no new non-empty valid patch candidates left on current digest)"
+        )
+    recommend = bool(reasons)
+    return {
+        "recommend_weight_track": recommend,
+        "consecutive_keep_base_rounds": streak,
+        "threshold": int(consecutive_threshold),
+        "policy_saturated": policy_saturated,
+        "recommended_mode": "alternating" if recommend else None,
+        "reasons": reasons,
+    }
+
+
+def _persist_versioned_harness_snapshot(
+    rsi_root: Path,
+    round_id: int,
+    ppc_decision: HarnessPpcDecision,
+    base_snapshot: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Persist reviewable, one-click rollback Execution Harness snapshot + overlay + diff under `rsi_root`."""
+    short_fp = ppc_decision.selected_fingerprint[:12]
+    ver_dir = rsi_root / "harness_profiles" / f"round_{round_id:02d}_{short_fp}"
+    ver_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_overlay = snapshot_to_rust_overlay(ppc_decision.selected_snapshot)
+    resolved_overlay["name"] = f"rsi-round{round_id:02d}-{ppc_decision.selected_track}-{short_fp}"
+    resolved_overlay["description"] = (
+        f"Promoted by harness-only RSI round {round_id} ({ppc_decision.decision}, "
+        f"changed_paths={len(ppc_decision.changed_paths)})"
+    )
+    profile_path = ver_dir / "harness_profile.json"
+    profile_path.write_text(
+        json.dumps(resolved_overlay, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    minimal_overlay = {
+        "schema_version": EXECUTION_HARNESS_SCHEMA_VERSION,
+        **ppc_decision.selected_patch,
+    }
+    overlay_path = ver_dir / "harness_overlay.json"
+    overlay_path.write_text(
+        json.dumps(minimal_overlay, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    diffs = list(diff_harness_snapshots(base_snapshot, ppc_decision.selected_snapshot))
+    diff_summary = {
+        "schema_version": "lfm3-duplex-harness-diff-v1",
+        "round_id": round_id,
+        "decision": ppc_decision.decision,
+        "selected_track": ppc_decision.selected_track,
+        "base_fingerprint": ppc_decision.base_fingerprint,
+        "selected_fingerprint": ppc_decision.selected_fingerprint,
+        "changed_path_count": len(diffs),
+        "changed_paths": [d["path"] for d in diffs],
+        "diffs": diffs,
+    }
+    diff_path = ver_dir / "harness_diff.json"
+    diff_path.write_text(
+        json.dumps(diff_summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "version_dir": str(ver_dir.resolve()),
+        "harness_profile_path": str(profile_path.resolve()),
+        "harness_overlay_path": str(overlay_path.resolve()),
+        "harness_diff_path": str(diff_path.resolve()),
+        "diff_summary": diff_summary,
+    }
+
+
+class TwoStageHarnessProbeAdapter:
+    """Fast-then-heavy `HarnessProbePort` wiring `#145` replay-harness -> `#148`/`#144` `RustEvalRunner` + `#147` acoustic gate.
+
+    Stage 1 (zero-GPU offline pre-screen):
+      Calls `lfm3-duplex replay-harness` (or injected `replay_harness` adapter) on candidate
+      arms against the flywheel `events.jsonl`. Immediately rejects candidates with any safety
+      violation (`violation_count > 0`) or zero behavioral diff across replayed turns
+      (`turns_replayed > 0 and divergent_turns == 0`), skipping Stage 2 GPU/Metal eval.
+
+    Stage 2 (paired real evaluation):
+      Constructs a unified `#148` `P1aRunSpec` with `--harness-profile <arm_harness.json>`,
+      runs paired 3-seed locked `E01-E10` + rotating unseen canary via `RustEvalRunner` (reusing
+      frozen champion `aux` metrics), and executes the closed `#147` DSP + debiased `THX-02`
+      acoustic promotion gate against the paired `base` arm WAVs.
+    """
+
+    def __init__(
+        self,
+        *,
+        round_id: int,
+        rsi_root: Path,
+        round_dir: Path,
+        champion: Mapping[str, Any],
+        base_run_spec: P1aRunSpec,
+        base_snapshot: Mapping[str, Any],
+        replay_input: Optional[Path],
+        canary_meta: Optional[Dict[str, Any]],
+        canary_eval_seed: int,
+        canary_eval_seeds: Tuple[int, ...],
+        locked_eval_seed: int,
+        chat_client: MagpieChatClient,
+        eval_e01_fn: Callable[..., Dict[str, Any]],
+        eval_canary_fn: Callable[..., Dict[str, Any]],
+        eval_acoustic_fn: Callable[..., Dict[str, Any]],
+        replay_harness_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        replay_binary: Path = RELEASE_BINARY,
+        thx02_transport: Optional[Callable[..., Any]] = None,
+        build_canary_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        canary_episodes: int = 30,
+        tts_client: Any = None,
+    ) -> None:
+        self._round_id = int(round_id)
+        self._rsi_root = Path(rsi_root)
+        self._round_dir = Path(round_dir)
+        self._champion = dict(champion)
+        self._base_run_spec = base_run_spec
+        self._base_snapshot = dict(base_snapshot)
+        self._replay_input = Path(replay_input) if replay_input is not None else None
+        self._canary_meta: Optional[Dict[str, Any]] = dict(canary_meta) if canary_meta is not None else None
+        self._canary_eval_seed = int(canary_eval_seed)
+        self._canary_eval_seeds = tuple(int(s) for s in canary_eval_seeds)
+        self._locked_eval_seed = int(locked_eval_seed)
+        self._chat_client = chat_client
+        self._eval_e01_fn = eval_e01_fn
+        self._eval_canary_fn = eval_canary_fn
+        self._eval_acoustic_fn = eval_acoustic_fn
+        self._replay_harness_fn = replay_harness_fn
+        self._replay_binary = Path(replay_binary)
+        self._thx02_transport = thx02_transport
+        self._build_canary_fn = build_canary_fn
+        self._canary_episodes = int(canary_episodes)
+        self._tts_client = tts_client
+
+        self._cand_dir = self._round_dir / "harness_candidates"
+        self._cand_dir.mkdir(parents=True, exist_ok=True)
+        self._base_harness_file: Optional[Path] = None
+        if base_run_spec.harness_profile:
+            hp_path = Path(str(base_run_spec.harness_profile))
+            if hp_path.is_file():
+                self._base_harness_file = hp_path
+        if self._base_harness_file is None and compute_harness_fingerprint(base_snapshot) != compute_harness_fingerprint(
+            default_execution_harness_snapshot()
+        ):
+            self._base_harness_file = self._write_arm_harness_file(
+                "base", base_snapshot, compute_harness_fingerprint(base_snapshot)
+            )
+
+        self.stage1_reports: Dict[str, Dict[str, Any]] = {}
+        self.stage2_invocations: List[str] = []
+        self.arm_reports: Dict[str, Dict[str, Any]] = {}
+
+    def _write_arm_harness_file(
+        self,
+        arm_name: str,
+        snapshot: Mapping[str, Any],
+        fingerprint: str,
+    ) -> Path:
+        out_path = self._cand_dir / f"{arm_name}_{fingerprint[:12]}.json"
+        payload = snapshot_to_rust_overlay(snapshot)
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return out_path
+
+    def _run_stage1_replay(
+        self,
+        arm_name: str,
+        cand_harness_path: Path,
+    ) -> Optional[Dict[str, Any]]:
+        if self._replay_input is None and self._replay_harness_fn is None:
+            return None
+        replay_target = self._replay_input if self._replay_input is not None else self._round_dir
+        out_path = self._cand_dir / f"replay_{arm_name}.json"
+        if self._replay_harness_fn is not None:
+            rep = self._replay_harness_fn(
+                replay_target,
+                cand_harness_path,
+                base_harness_path=self._base_harness_file,
+                out_path=out_path,
+            )
+        else:
+            if not self._replay_binary.is_file():
+                raise FileNotFoundError(
+                    f"lfm3-duplex binary not found for Stage-1 replay-harness pre-screen: {self._replay_binary}"
+                )
+            rep = run_replay_harness_cli(
+                replay_target,
+                cand_harness_path,
+                base_harness_path=self._base_harness_file,
+                out_path=out_path,
+                binary=self._replay_binary,
+            )
+        self.stage1_reports[arm_name] = rep
+        return rep
+
+    def probe(self, request: HarnessProbeRequest) -> HarnessProbeResult:
+        arm_name = request.arm_name
+        arm_harness_path: Optional[Path]
+        if arm_name == "base":
+            arm_harness_path = self._base_harness_file
+        else:
+            arm_harness_path = self._write_arm_harness_file(
+                arm_name, request.harness_snapshot, request.harness_fingerprint
+            )
+
+        # Stage 1: Zero-GPU offline replay-harness pre-screen on non-base candidate arms
+        stage1_rep: Optional[Dict[str, Any]] = None
+        if arm_name != "base" and arm_harness_path is not None:
+            stage1_rep = self._run_stage1_replay(arm_name, arm_harness_path)
+            if isinstance(stage1_rep, Mapping):
+                summary = stage1_rep.get("summary") or {}
+                violations = list(stage1_rep.get("violations") or [])
+                violation_count = int(summary.get("violation_count", len(violations)))
+                turns_replayed = int(stage1_rep.get("turns_replayed", 0))
+                divergent_turns = int(summary.get("divergent_turns", 0))
+                esc_prompt_changed = int(summary.get("escalation_prompt_changed_turns", 0))
+                effective_diff_turns = max(divergent_turns, esc_prompt_changed)
+
+                if violation_count > 0 or violations:
+                    v_msgs = tuple(
+                        f"replay_harness_violation[{v.get('kind', 'unknown')}]: "
+                        f"turn={v.get('turn_id')} {v.get('detail', '')}".strip()
+                        for v in violations[:5]
+                    ) or (f"replay_harness_violation: violation_count={violation_count}",)
+                    return HarnessProbeResult(
+                        arm_name=arm_name,
+                        harness_fingerprint=request.harness_fingerprint,
+                        paired_seeds=request.paired_seeds,
+                        comparable=True,
+                        behavior_metrics={
+                            "composite_score": 0.0,
+                            "replay_divergent_turns": float(effective_diff_turns),
+                            "replay_violation_count": float(max(violation_count, len(violations))),
+                        },
+                        hard_guardrail_failures=v_msgs,
+                        traces=tuple(stage1_rep.get("turns") or ())[:20],
+                        metadata={
+                            "stage1_replay": stage1_rep,
+                            "stage1_outcome": "rejected_violations",
+                            "stage2_skipped": True,
+                            "harness_profile_path": str(arm_harness_path),
+                        },
+                    )
+
+                # Sections directly exercised by offline `replay-harness`
+                overlay_keys = set((request.harness_overlay or {}).keys())
+                replay_observable = bool(
+                    overlay_keys & {"pronunciation", "clause_audio", "tool_router", "model_escalation"}
+                ) or not overlay_keys
+                if turns_replayed > 0 and effective_diff_turns == 0 and replay_observable:
+                    return HarnessProbeResult(
+                        arm_name=arm_name,
+                        harness_fingerprint=request.harness_fingerprint,
+                        paired_seeds=request.paired_seeds,
+                        comparable=True,
+                        behavior_metrics={
+                            "composite_score": 0.0,
+                            "replay_divergent_turns": 0.0,
+                        },
+                        traces=tuple(stage1_rep.get("turns") or ())[:20],
+                        metadata={
+                            "stage1_replay": stage1_rep,
+                            "stage1_outcome": "rejected_zero_diff",
+                            "stage2_skipped": True,
+                            "harness_profile_path": str(arm_harness_path),
+                        },
+                    )
+
+        # Stage 2: Unified P1aRunSpec -> native RustEvalRunner (paired locked E01-E10 + rotating canary)
+        # + closed DSP & debiased THX-02 acoustic gate
+        self.stage2_invocations.append(arm_name)
+        arm_run_spec = resolve_run_spec(
+            self._base_run_spec,
+            harness_profile=(str(arm_harness_path) if arm_harness_path is not None else None),
+        )
+        champ_model_dir = Path(self._champion["merged_model_dir"])
+        champ_gates_path = Path(self._champion["gates_path"])
+        champ_aux_metrics = dict((self._champion.get("locked_blind_metrics") or {}).get("aux") or {})
+
+        arm_e01_dir = self._round_dir / f"eval_e01_e10_harness_{arm_name}"
+        arm_canary_dir = self._round_dir / f"eval_canary_harness_{arm_name}"
+
+        e01_rep = self._eval_e01_fn(
+            champ_model_dir,
+            champ_gates_path,
+            arm_e01_dir,
+            run_spec=arm_run_spec,
+            arm_name=f"R{self._round_id}_Harness_{arm_name}",
+            seed=self._locked_eval_seed,
+            eval_seeds=request.paired_seeds,
+        )
+        if self._canary_meta is None:
+            b_fn = self._build_canary_fn or _lazy_import_ml_stage("user_simulator", "build_rotating_unseen_canary")
+            self._canary_meta = b_fn(
+                self._round_dir / "rotating_canary",
+                chat_client=self._chat_client,
+                tts_client=self._tts_client,
+                round_id=self._round_id,
+                n_episodes=self._canary_episodes,
+                seed=self._canary_eval_seed,
+            )
+
+        canary_rep = self._eval_canary_fn(
+            champ_model_dir,
+            champ_gates_path,
+            self._canary_meta,
+            arm_canary_dir,
+            chat_client=self._chat_client,
+            run_spec=arm_run_spec,
+            arm_name=f"R{self._round_id}_Harness_{arm_name}_Canary",
+            seed=self._canary_eval_seed,
+            eval_seeds=self._canary_eval_seeds,
+        )
+
+        locked_blind = {
+            "e01_e10": e01_rep["metrics"],
+            "aux": champ_aux_metrics,
+            "blind_composite": compute_blind_composite(e01_rep["metrics"], champ_aux_metrics),
+        }
+        self.arm_reports[arm_name] = {
+            "e01_rep": e01_rep,
+            "canary_rep": canary_rep,
+            "locked_blind_metrics": locked_blind,
+            "harness_profile_path": str(arm_harness_path) if arm_harness_path is not None else None,
+        }
+
+        acoustic_report: Optional[Dict[str, Any]] = None
+        acoustic_source = "not_applicable_base"
+        if arm_name != "base" and request.base_probe is not None:
+            base_arm_info = self.arm_reports.get("base") or {}
+            base_blind = base_arm_info.get("locked_blind_metrics") or (request.base_probe.locked_blind_metrics or {})
+            base_canary_rep = base_arm_info.get("canary_rep") or {"metrics": request.base_probe.canary_metrics or {}}
+            cand_wav_dir, base_wav_dir, acoustic_source = _resolve_acoustic_wav_dirs(
+                self._rsi_root,
+                self._round_dir,
+                base_blind,
+                e01_rep,
+                base_canary_rep,
+                canary_rep,
+            )
+            acoustic_out = self._round_dir / f"acoustic_gate_harness_{arm_name}.json"
+            texts_by_id: Dict[str, str] = {}
+            for ep in canary_rep.get("per_episode", []) or []:
+                if isinstance(ep, Mapping) and ep.get("episode_id") and ep.get("assistant_text"):
+                    texts_by_id[str(ep["episode_id"])] = str(ep["assistant_text"])
+
+            if cand_wav_dir is None or base_wav_dir is None or _count_paired_wavs(cand_wav_dir, base_wav_dir) == 0:
+                acoustic_report = _make_unavailable_acoustic_report(
+                    f"acoustic_gate_unavailable: missing paired harness WAVs "
+                    f"(cand_dir={cand_wav_dir}, base_dir={base_wav_dir})",
+                    cand_wav_dir=cand_wav_dir,
+                    champ_wav_dir=base_wav_dir,
+                    out_path=acoustic_out,
+                )
+            else:
+                try:
+                    acoustic_report = self._eval_acoustic_fn(
+                        cand_wav_dir,
+                        base_wav_dir,
+                        texts_by_id=texts_by_id,
+                        run_thx02=True,
+                        thx02_transport=self._thx02_transport,
+                        out_path=acoustic_out,
+                    )
+                except Exception as exc:
+                    acoustic_report = _make_unavailable_acoustic_report(
+                        f"acoustic_gate_unavailable: evaluator raised {type(exc).__name__}: {exc}",
+                        cand_wav_dir=cand_wav_dir,
+                        champ_wav_dir=base_wav_dir,
+                        out_path=acoustic_out,
+                    )
+
+        replay_divergent = float((stage1_rep.get("summary") or {}).get("divergent_turns", 0)) if isinstance(stage1_rep, Mapping) else 0.0
+        return HarnessProbeResult(
+            arm_name=arm_name,
+            harness_fingerprint=request.harness_fingerprint,
+            paired_seeds=request.paired_seeds,
+            comparable=True,
+            locked_blind_metrics=locked_blind,
+            canary_metrics=canary_rep["metrics"],
+            behavior_metrics={
+                "composite_score": 0.0,
+                "replay_divergent_turns": replay_divergent,
+            },
+            acoustic_gate_report=acoustic_report,
+            traces=tuple(stage1_rep.get("turns") or ())[:20] if isinstance(stage1_rep, Mapping) else (),
+            metadata={
+                "stage1_replay": stage1_rep,
+                "stage1_outcome": "passed" if stage1_rep is not None else "skipped_no_replay_input",
+                "stage2_skipped": False,
+                "acoustic_source_suite": acoustic_source,
+                "harness_profile_path": str(arm_harness_path) if arm_harness_path is not None else None,
+            },
+        )
+
+
+def _resolve_active_base_harness(
+    champ: Optional[Mapping[str, Any]],
+    champ_run_spec: P1aRunSpec,
+    *,
+    harness_profile_override: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Load the active base `ExecutionHarness` snapshot and its file path (or built-in default)."""
+    candidate_path: Optional[Path] = None
+    if harness_profile_override is not None:
+        candidate_path = Path(harness_profile_override)
+    elif champ_run_spec.harness_profile:
+        candidate_path = Path(str(champ_run_spec.harness_profile))
+    elif champ and champ.get("harness_profile"):
+        candidate_path = Path(str(champ["harness_profile"]))
+
+    if candidate_path is not None:
+        if not candidate_path.is_file():
+            raise FileNotFoundError(f"Active harness_profile does not exist: {candidate_path}")
+        return load_harness_snapshot_from_file(candidate_path), str(candidate_path.resolve())
+    return default_execution_harness_snapshot(), None
+
+
+def _run_harness_only_round_body(
+    round_id: int,
+    *,
+    rsi_root: Path,
+    round_dir: Path,
+    t_round: float,
+    chat_client: MagpieChatClient,
+    tts_client: MagpieTtsClient,
+    requested_mode: str,
+    canary_episodes: int,
+    run_spec: Optional[P1aRunSpec],
+    precision: Optional[str],
+    audio_temperature: Optional[float],
+    text_repetition_penalty: Optional[float],
+    seed: int,
+    adapters: Optional[RsiLoopAdapters],
+    eff_budget: Optional[CostBudgetLedger],
+    flywheel_dir: Optional[Path],
+    harness_profile_override: Optional[Path],
+    harness_proposer_mode: str,
+    harness_replay_binary: Path,
+    keep_base_escalation_threshold: int,
+    simulation_failure_clusters: Optional[Sequence[Mapping[str, Any]]],
+) -> Dict[str, Any]:
+    """Execute one offline frozen-weight `--mode harness-only` round (#150).
+
+    Strictly skips all PyTorch training, targeted synthesis, and 4.33 GB `model.safetensors`
+    exports/deletions. Drives `#149` `HarnessPpcEngine` through the two-stage fast-then-heavy
+    probe (`#145` zero-GPU `replay-harness` -> `#148`/`#144` `RustEvalRunner` + `#147` acoustic
+    gate), persisting versioned Execution Harness snapshots and updating only the `harness_profile`
+    pointer in `champion.json` upon adoption.
+    """
+    ad = adapters or RsiLoopAdapters()
+    eval_e01_fn = ad.eval_e01 or evaluate_locked_e01_e10_rust
+    eval_canary_fn = ad.eval_canary or evaluate_rotating_canary_rust
+    eval_acoustic_fn = ad.eval_acoustic_gate or evaluate_acoustic_promotion_gate
+    check_disk_fn = ad.check_disk_space_fn or check_disk_space
+
+    champ = load_champion(rsi_root)
+    assert champ is not None, "Round 0 champion must be initialized first."
+
+    free_gb_start = check_disk_fn(min_free_gb=1.0, path=rsi_root)
+    champ_run_spec = (
+        resolve_run_spec(
+            run_spec,
+            precision=precision,
+            audio_temperature=audio_temperature,
+            text_rep_penalty=text_repetition_penalty,
+        )
+        if run_spec is not None
+        else resolve_champion_run_spec(
+            champ,
+            precision=precision,
+            audio_temperature=audio_temperature,
+            text_rep_penalty=text_repetition_penalty,
+        )
+    )
+    base_snapshot, base_harness_profile_path = _resolve_active_base_harness(
+        champ,
+        champ_run_spec,
+        harness_profile_override=harness_profile_override,
+    )
+    if base_harness_profile_path is not None and champ_run_spec.harness_profile != base_harness_profile_path:
+        champ_run_spec = resolve_run_spec(champ_run_spec, harness_profile=base_harness_profile_path)
+    base_fp = compute_harness_fingerprint(base_snapshot)
+
+    print(
+        f"\n==================== RSI ROUND {round_id} START (mode=harness-only, weights_frozen=True, "
+        f"champ={champ['label']}, base_harness={base_fp[:12]}, free={free_gb_start:.1f} GiB) ====================",
+        flush=True,
+    )
+
+    consumed_dir, raw_replay_input, consume_summary = _resolve_flywheel_inputs(
+        flywheel_dir,
+        round_dir,
+        consume_fn=ad.consume_flywheel,
+    )
+    if consumed_dir is None:
+        if simulation_failure_clusters:
+            consumed_dir = round_dir / "empty_flywheel"
+            consumed_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            raise ValueError(
+                "harness-only mode requires `--flywheel-dir` (or `simulation_failure_clusters`)"
+            )
+
+    digest = ingest_flywheel_pain_points(
+        consumed_dir,
+        simulation_failure_clusters=simulation_failure_clusters,
+        enforce_zero_leakage=True,
+    )
+
+    # Select proposer
+    if ad.harness_proposer is not None:
+        proposer: HarnessProposerPort = ad.harness_proposer
+    elif harness_proposer_mode == "magpie":
+        proposer = MagpieHarnessProposer(
+            chat_client,
+            fallback_proposer=DeterministicRuleHarnessProposer(),
+            fallback_on_budget_exhausted=False,
+        )
+    else:
+        proposer = DeterministicRuleHarnessProposer()
+
+    # Deterministic paired evaluation seeds
+    canary_eval_seed = int(seed + round_id * 1009)
+    canary_eval_seeds = derive_canary_eval_seeds(canary_eval_seed, 3)
+    locked_eval_seed = int(LOCKED_BLIND_EVAL_SEED)
+
+    two_stage_probe: Optional[TwoStageHarnessProbeAdapter] = None
+    if ad.harness_probe is not None:
+        probe: HarnessProbePort = ad.harness_probe
+    else:
+        two_stage_probe = TwoStageHarnessProbeAdapter(
+            round_id=round_id,
+            rsi_root=rsi_root,
+            round_dir=round_dir,
+            champion=champ,
+            base_run_spec=champ_run_spec,
+            base_snapshot=base_snapshot,
+            replay_input=raw_replay_input,
+            canary_meta=None,
+            canary_eval_seed=canary_eval_seed,
+            canary_eval_seeds=canary_eval_seeds,
+            locked_eval_seed=locked_eval_seed,
+            chat_client=chat_client,
+            eval_e01_fn=eval_e01_fn,
+            eval_canary_fn=eval_canary_fn,
+            eval_acoustic_fn=eval_acoustic_fn,
+            replay_harness_fn=ad.replay_harness,
+            replay_binary=harness_replay_binary,
+            thx02_transport=ad.thx02_transport,
+            build_canary_fn=ad.build_canary,
+            canary_episodes=canary_episodes,
+            tts_client=tts_client,
+        )
+        probe = two_stage_probe
+
+    historical_baselines = load_historical_baselines(rsi_root)
+    ppc_engine = HarnessPpcEngine(
+        probe,
+        proposer=proposer,
+        config=HarnessPpcConfig(
+            paired_seeds=PAIRED_LOCKED_EVAL_SEEDS,
+            enforce_zero_leakage=True,
+        ),
+    )
+    ppc_out_dir = round_dir / "ppc"
+    ppc_decision = ppc_engine.run(
+        digest=digest,
+        base_snapshot=base_snapshot,
+        historical_baselines=historical_baselines,
+        cost_budget=eff_budget,
+        out_dir=ppc_out_dir,
+    )
+
+    versioned_artifacts: Optional[Dict[str, Any]] = None
+    harness_profile_after = base_harness_profile_path
+    decision = DECISION_PROMOTED if ppc_decision.adopted else DECISION_KEEP_BASE
+
+    if ppc_decision.adopted:
+        versioned_artifacts = _persist_versioned_harness_snapshot(
+            rsi_root, round_id, ppc_decision, base_snapshot
+        )
+        harness_profile_after = versioned_artifacts["harness_profile_path"]
+        updated_spec = resolve_run_spec(champ_run_spec, harness_profile=harness_profile_after)
+        inf_defaults = updated_spec.to_champion_inference_defaults()
+
+        # Pull winning arm metrics if Stage 2 evaluated them, else preserve champion metrics verbatim
+        win_arm = ppc_decision.selected_track
+        win_arm_info = (two_stage_probe.arm_reports.get(win_arm) if two_stage_probe is not None else None) or {}
+        new_locked_blind = win_arm_info.get("locked_blind_metrics") or champ.get("locked_blind_metrics")
+        win_canary_rep = win_arm_info.get("canary_rep") or {}
+        new_canary_metrics = win_canary_rep.get("metrics") or champ.get("last_canary_metrics") or {}
+
+        history = list(champ.get("harness_history") or [])
+        history.append({
+            "round_id": round_id,
+            "decision": ppc_decision.decision,
+            "selected_track": ppc_decision.selected_track,
+            "base_fingerprint": ppc_decision.base_fingerprint,
+            "selected_fingerprint": ppc_decision.selected_fingerprint,
+            "changed_paths": list(ppc_decision.changed_paths),
+            "harness_profile": versioned_artifacts["harness_profile_path"],
+            "harness_overlay": versioned_artifacts["harness_overlay_path"],
+            "harness_diff": versioned_artifacts["harness_diff_path"],
+            "updated_utc": now_iso(),
+        })
+
+        # Strictly preserve model weight paths (merged_model_dir / gates_path / ckpt_dir) untouched!
+        new_champ = dict(champ)
+        new_champ.update({
+            "schema_version": champ.get("schema_version", "lfm3-duplex-rsi-champion-v1"),
+            "round_id": round_id,
+            "label": f"Round{round_id}_RSI_HarnessOnly_Promoted",
+            "mode": "harness-only",
+            "parent_champion": champ.get("label"),
+            "updated_utc": now_iso(),
+            "merged_model_dir": champ["merged_model_dir"],
+            "gates_path": champ["gates_path"],
+            "ckpt_dir": champ["ckpt_dir"],
+            "readonly_anchor": champ.get("readonly_anchor", False),
+            **inf_defaults,
+            "inference_defaults": dict(inf_defaults),
+            "harness_profile": harness_profile_after,
+            "harness_fingerprint": ppc_decision.selected_fingerprint,
+            "harness_overlay_path": versioned_artifacts["harness_overlay_path"],
+            "harness_diff_path": versioned_artifacts["harness_diff_path"],
+            "harness_history": history,
+            "locked_blind_metrics": new_locked_blind,
+            "last_canary_metrics": new_canary_metrics,
+        })
+        save_champion(new_champ, rsi_root)
+    else:
+        diff_summary = {
+            "schema_version": "lfm3-duplex-harness-diff-v1",
+            "round_id": round_id,
+            "decision": ppc_decision.decision,
+            "selected_track": "base",
+            "base_fingerprint": ppc_decision.base_fingerprint,
+            "selected_fingerprint": ppc_decision.base_fingerprint,
+            "changed_path_count": 0,
+            "changed_paths": [],
+            "diffs": [],
+        }
+        versioned_artifacts = {
+            "version_dir": None,
+            "harness_profile_path": base_harness_profile_path,
+            "harness_overlay_path": None,
+            "harness_diff_path": None,
+            "diff_summary": diff_summary,
+        }
+
+    weight_track_rec = assess_weight_track_escalation(
+        rsi_root,
+        current_ppc_decision=ppc_decision.decision,
+        current_proposals_audit=ppc_decision.proposals_audit,
+        consecutive_threshold=keep_base_escalation_threshold,
+    )
+    if weight_track_rec["recommend_weight_track"]:
+        print(
+            f"[Round {round_id} DIAGNOSTIC] Recommend switching to weight track "
+            f"(mode={weight_track_rec['recommended_mode']}): {'; '.join(weight_track_rec['reasons'])}",
+            flush=True,
+        )
+
+    print(
+        f"\n[Round {round_id} HARNESS-ONLY VERDICT] {decision} (ppc={ppc_decision.decision}, "
+        f"track={ppc_decision.selected_track}, fp={ppc_decision.base_fingerprint[:12]}->{ppc_decision.selected_fingerprint[:12]}): "
+        f"{list(ppc_decision.reasons)}",
+        flush=True,
+    )
+
+    stage1_summary: Dict[str, Any] = {}
+    if two_stage_probe is not None:
+        for arm_k, rep in two_stage_probe.stage1_reports.items():
+            s = rep.get("summary") or {}
+            stage1_summary[arm_k] = {
+                "format": rep.get("format"),
+                "turns_replayed": int(rep.get("turns_replayed", 0)),
+                "divergent_turns": int(s.get("divergent_turns", 0)),
+                "escalation_prompt_changed_turns": int(s.get("escalation_prompt_changed_turns", 0)),
+                "zero_diff_turns": int(s.get("zero_diff_turns", 0)),
+                "violation_count": int(s.get("violation_count", 0)),
+                "pronunciation_changed_turns": int(s.get("pronunciation_changed_turns", 0)),
+                "clause_split_changed_turns": int(s.get("clause_split_changed_turns", 0)),
+            }
+
+    ledger_entry: Dict[str, Any] = {
+        "round_id": round_id,
+        "label": f"Round{round_id}_HarnessOnly_{decision}",
+        "track": "harness-only",
+        "mode": "harness-only",
+        "requested_mode": requested_mode,
+        "weights_frozen": True,
+        "decision": decision,
+        "ppc_decision": ppc_decision.decision,
+        "adopted": bool(ppc_decision.adopted),
+        "selected_track": ppc_decision.selected_track,
+        "decision_reasons": list(ppc_decision.reasons),
+        "paired_eval_seeds": {
+            "locked_blind": locked_eval_seed,
+            "locked_blind_seeds": list(PAIRED_LOCKED_EVAL_SEEDS),
+            "rotating_canary": canary_eval_seed,
+            "rotating_canary_seeds": list(canary_eval_seeds),
+        },
+        "champion_before": champ["label"],
+        "champion_unchanged": not bool(ppc_decision.adopted),
+        "harness_profile_before": base_harness_profile_path,
+        "harness_profile_after": harness_profile_after,
+        "harness_fingerprint_before": ppc_decision.base_fingerprint,
+        "harness_fingerprint_after": ppc_decision.selected_fingerprint,
+        "harness_artifacts": {
+            "version_dir": versioned_artifacts["version_dir"],
+            "harness_profile_path": versioned_artifacts["harness_profile_path"],
+            "harness_overlay_path": versioned_artifacts["harness_overlay_path"],
+            "harness_diff_path": versioned_artifacts["harness_diff_path"],
+            "ppc_dir": str(ppc_out_dir.resolve()),
+        },
+        "harness_diff": versioned_artifacts["diff_summary"],
+        "flywheel_source": {
+            "flywheel_dir": str(flywheel_dir) if flywheel_dir is not None else None,
+            "consumed_dir": str(consumed_dir),
+            "replay_input": str(raw_replay_input) if raw_replay_input is not None else None,
+            "consume_summary": consume_summary,
+            "digest_fingerprint": digest.digest_fingerprint,
+            "total_signal_count": digest.total_signal_count,
+            "leakage_blocked_count": digest.leakage_blocked_count,
+        },
+        "stage1_replay_prescreen": stage1_summary,
+        "stage2_arms_evaluated": list(two_stage_probe.stage2_invocations) if two_stage_probe is not None else [],
+        "proposals_audit": ppc_decision.proposals_audit,
+        "probe_comparisons": ppc_decision.probe_comparisons,
+        "composition_audit": ppc_decision.composition_audit,
+        "ppc_step_record": ppc_decision.step_record,
+        "weight_track_recommendation": weight_track_rec,
+        "historical_regression": {
+            "checked_anchors": [str(a.get("label")) for a in historical_baselines],
+            "anchor_count": len(historical_baselines),
+        },
+        "human_signoff": {
+            "required": False,
+            "status": "NOT_REQUIRED_FROZEN_WEIGHTS",
+            "pending_package_path": None,
+            "blind_checklist_count": 0,
+        },
+        "phases_triggered": [],
+        "cleanup": {"weights_untouched": True, "deleted_merged_weights": []},
+        "cost_budget": eff_budget.snapshot() if eff_budget is not None else None,
+        "elapsed_seconds": round(time.perf_counter() - t_round, 2),
+        "free_disk_gb": round(get_free_disk_gb(rsi_root), 2),
+    }
+    append_ledger_entry(ledger_entry, rsi_root)
+    (round_dir / "round_report.json").write_text(
+        json.dumps(ledger_entry, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return ledger_entry
+
+
+def _run_harness_only_dry_run(
+    *,
+    rsi_root: Path,
+    flywheel_dir: Optional[Path],
+    harness_profile_override: Optional[Path],
+    harness_proposer_mode: str,
+    harness_replay_binary: Path,
+    planned_rounds: int,
+    free_gb: float,
+    probe_info: Mapping[str, Any],
+    chat_client: MagpieChatClient,
+    cost_budget: Optional[CostBudgetLedger],
+) -> Dict[str, Any]:
+    """Zero-GPU, side-effect-free `--mode harness-only --dry-run` validation & Stage-1 replay handshake."""
+    champ = load_champion(rsi_root)
+    champ_run_spec = resolve_champion_run_spec(champ) if champ is not None else resolve_run_spec(None)
+    base_snapshot, base_harness_path = _resolve_active_base_harness(
+        champ,
+        champ_run_spec,
+        harness_profile_override=harness_profile_override,
+    )
+    base_fp = compute_harness_fingerprint(base_snapshot)
+
+    report: Dict[str, Any] = {
+        "dry_run": True,
+        "mode": "harness-only",
+        "weights_frozen": True,
+        "free_disk_gb": round(float(free_gb), 2),
+        "magpie_chat": dict(probe_info),
+        "champion_exists": champ is not None,
+        "champion_label": champ["label"] if champ else None,
+        "base_harness_profile": base_harness_path,
+        "base_harness_fingerprint": base_fp,
+        "replay_binary": str(harness_replay_binary),
+        "replay_binary_exists": harness_replay_binary.is_file(),
+        "flywheel_dir": str(flywheel_dir) if flywheel_dir is not None else None,
+        "planned_rounds": int(planned_rounds),
+    }
+
+    if flywheel_dir is not None:
+        with tempfile.TemporaryDirectory(prefix="harness_dry_run_") as tmp:
+            work_dir = Path(tmp)
+            consumed_dir, raw_replay_input, consume_summary = _resolve_flywheel_inputs(
+                flywheel_dir, work_dir
+            )
+            assert consumed_dir is not None
+            digest = ingest_flywheel_pain_points(consumed_dir, enforce_zero_leakage=True)
+            proposer: HarnessProposerPort = (
+                MagpieHarnessProposer(
+                    chat_client,
+                    fallback_proposer=DeterministicRuleHarnessProposer(),
+                    fallback_on_budget_exhausted=False,
+                )
+                if harness_proposer_mode == "magpie"
+                else DeterministicRuleHarnessProposer()
+            )
+            batch = proposer.propose(digest, base_snapshot, cost_budget=cost_budget)
+            proposals_preview: Dict[str, Any] = {}
+            stage1_preview: Dict[str, Any] = {}
+            base_file_for_replay: Optional[Path] = Path(base_harness_path) if base_harness_path else None
+
+            for track_name, prop in (("invariant", batch.invariant), ("domain", batch.domain)):
+                if prop is None:
+                    continue
+                val = validate_harness_patch(prop.patch, base_snapshot=base_snapshot, enforce_zero_leakage=True)
+                proposals_preview[track_name] = {
+                    "proposal_id": prop.proposal_id,
+                    "valid": val.valid,
+                    "changed_paths": list(val.changed_paths),
+                    "fingerprint": val.fingerprint,
+                    "errors": list(val.errors),
+                }
+                if (
+                    val.valid
+                    and val.resolved_snapshot is not None
+                    and val.changed_paths
+                    and raw_replay_input is not None
+                    and harness_replay_binary.is_file()
+                ):
+                    cand_json = work_dir / f"cand_{track_name}.json"
+                    cand_json.write_text(
+                        json.dumps(snapshot_to_rust_overlay(val.resolved_snapshot), ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    rep = run_replay_harness_cli(
+                        raw_replay_input,
+                        cand_json,
+                        base_harness_path=base_file_for_replay,
+                        binary=harness_replay_binary,
+                    )
+                    s = rep.get("summary") or {}
+                    stage1_preview[track_name] = {
+                        "format": rep.get("format"),
+                        "turns_replayed": int(rep.get("turns_replayed", 0)),
+                        "divergent_turns": int(s.get("divergent_turns", 0)),
+                        "escalation_prompt_changed_turns": int(s.get("escalation_prompt_changed_turns", 0)),
+                        "violation_count": int(s.get("violation_count", 0)),
+                        "pronunciation_changed_turns": int(s.get("pronunciation_changed_turns", 0)),
+                        "clause_split_changed_turns": int(s.get("clause_split_changed_turns", 0)),
+                        "context_drift_turns": int(s.get("context_drift_turns", 0)),
+                        "tool_router_changed_turns": int(s.get("tool_router_changed_turns", 0)),
+                    }
+
+            report["flywheel_preview"] = {
+                "turns_assembled": digest.turns_assembled,
+                "total_signal_count": digest.total_signal_count,
+                "leakage_blocked_count": digest.leakage_blocked_count,
+                "digest_fingerprint": digest.digest_fingerprint,
+                "preference_counts": dict(digest.preference_counts),
+                "prosody_tag_counts": dict(digest.prosody_tag_counts),
+                "feedback_counts": dict(digest.feedback_counts),
+                "consume_summary_present": consume_summary is not None,
+                "replay_input": str(raw_replay_input) if raw_replay_input is not None else None,
+            }
+            report["proposals_preview"] = proposals_preview
+            report["stage1_replay_preview"] = stage1_preview
+
+    return report
 
 
 def _lazy_import_ml_stage(module_name: str, attr_name: str) -> Callable[..., Any]:
@@ -391,6 +1445,12 @@ def run_single_round(
     preview_dir: Optional[Path] = None,
     adapters: Optional[RsiLoopAdapters] = None,
     cost_budget: Optional[CostBudgetLedger] = None,
+    flywheel_dir: Optional[Path] = None,
+    harness_profile_override: Optional[Path] = None,
+    harness_proposer_mode: str = "deterministic",
+    harness_replay_binary: Path = RELEASE_BINARY,
+    keep_base_escalation_threshold: int = DEFAULT_KEEP_BASE_ESCALATION_THRESHOLD,
+    simulation_failure_clusters: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Execute one complete atomic RSI round with deterministic `CostBudget` stop-loss handling."""
     t_round = time.perf_counter()
@@ -402,6 +1462,30 @@ def run_single_round(
     round_dir = rsi_root / "rounds" / f"round_{round_id:02d}"
     round_dir.mkdir(parents=True, exist_ok=True)
     try:
+        if mode == "harness-only":
+            return _run_harness_only_round_body(
+                round_id,
+                rsi_root=rsi_root,
+                round_dir=round_dir,
+                t_round=t_round,
+                chat_client=chat_client,
+                tts_client=tts_client,
+                requested_mode=requested_mode or mode,
+                canary_episodes=canary_episodes,
+                run_spec=run_spec,
+                precision=precision,
+                audio_temperature=audio_temperature,
+                text_repetition_penalty=text_repetition_penalty,
+                seed=seed,
+                adapters=adapters,
+                eff_budget=eff_budget,
+                flywheel_dir=flywheel_dir,
+                harness_profile_override=harness_profile_override,
+                harness_proposer_mode=harness_proposer_mode,
+                harness_replay_binary=harness_replay_binary,
+                keep_base_escalation_threshold=keep_base_escalation_threshold,
+                simulation_failure_clusters=simulation_failure_clusters,
+            )
         return _run_single_round_body(
             round_id,
             rsi_root=rsi_root,
@@ -1135,9 +2219,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--rounds", type=int, default=1, help="Number of RSI rounds to run")
     parser.add_argument(
         "--mode",
-        choices=["full", "gates-only", "backbone-only", "alternating"],
+        choices=["full", "gates-only", "backbone-only", "alternating", "harness-only"],
         default="alternating",
-        help="Phase routing mode ('alternating': odd sub-round gates-only -> even sub-round tightened backbone-only)",
+        help=(
+            "Phase routing mode ('alternating': odd sub-round gates-only -> even sub-round tightened "
+            "backbone-only; 'harness-only': offline frozen-weight Propose-Probe-Compose track)"
+        ),
+    )
+    parser.add_argument(
+        "--flywheel-dir",
+        type=Path,
+        default=None,
+        help="Optional daily L1 flywheel directory (raw events.jsonl or consumed output) for --mode harness-only",
+    )
+    parser.add_argument(
+        "--harness-profile",
+        type=Path,
+        default=None,
+        help="Optional starting Execution Harness JSON profile override for --mode harness-only",
+    )
+    parser.add_argument(
+        "--harness-proposer",
+        choices=["deterministic", "magpie"],
+        default="deterministic",
+        help="Candidate patch proposer for --mode harness-only (default: deterministic zero-LLM rules)",
+    )
+    parser.add_argument(
+        "--harness-replay-binary",
+        type=Path,
+        default=RELEASE_BINARY,
+        help="Path to lfm3-duplex binary used for Stage-1 zero-GPU replay-harness pre-screening",
+    )
+    parser.add_argument(
+        "--keep-base-escalation-threshold",
+        type=int,
+        default=DEFAULT_KEEP_BASE_ESCALATION_THRESHOLD,
+        help="Consecutive harness-only KEEP_BASE rounds before emitting a weight-track escalation recommendation",
     )
     parser.add_argument(
         "--alternating-start",
@@ -1296,6 +2413,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.dry_run:
+        if args.mode == "harness-only":
+            dry_rep = _run_harness_only_dry_run(
+                rsi_root=args.rsi_root,
+                flywheel_dir=args.flywheel_dir,
+                harness_profile_override=args.harness_profile,
+                harness_proposer_mode=args.harness_proposer,
+                harness_replay_binary=args.harness_replay_binary,
+                planned_rounds=args.rounds,
+                free_gb=free_gb,
+                probe_info=probe,
+                chat_client=chat_client,
+                cost_budget=cost_budget,
+            )
+            print(json.dumps(dry_rep, ensure_ascii=False, indent=2))
+            return 0
         champ = load_champion(args.rsi_root)
         print(
             json.dumps(
@@ -1368,6 +2500,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed=args.seed,
             preview_dir=(None if args.no_preview else (args.preview_dir if offset == args.rounds - 1 else None)),
             cost_budget=cost_budget,
+            flywheel_dir=args.flywheel_dir,
+            harness_profile_override=args.harness_profile,
+            harness_proposer_mode=args.harness_proposer,
+            harness_replay_binary=args.harness_replay_binary,
+            keep_base_escalation_threshold=args.keep_base_escalation_threshold,
         )
         if res.get("decision") == "BUDGET_EXHAUSTED":
             break
