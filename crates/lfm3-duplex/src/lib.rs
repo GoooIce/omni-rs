@@ -80,10 +80,13 @@ pub use live_session::{
     P1aLiveState, PreSpeakRouteTrigger,
 };
 pub use macos_vpio::{
-    AntiAliasingResampler, BoundedPlaybackRing, BoundedUplinkChunkRing,
-    DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
-    DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, MacOsCoreAudioVpioAdapter, MacOsVpioConfig, MacOsVpioInfo,
-    VpioLoopbackDriver,
+    AUVoiceIOOtherAudioDuckingConfiguration, AntiAliasingResampler, AudioObjectPropertyAddress,
+    BoundedPlaybackRing, BoundedUplinkChunkRing, DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ,
+    DEFAULT_VPIO_PLAYBACK_BUFFER_MS, DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS,
+    K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_DEFAULT, K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MAX,
+    K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MID, K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MIN,
+    K_AU_VOICE_IO_PROPERTY_OTHER_AUDIO_DUCKING_CONFIGURATION, MacOsAecMode,
+    MacOsCoreAudioVpioAdapter, MacOsVpioConfig, MacOsVpioInfo, VpioLoopbackDriver,
 };
 pub use model_escalation::{
     ConversationContext, EscalationRequest, EscalationStreamEvent, MODEL_ESCALATION_SYSTEM_PROMPT,

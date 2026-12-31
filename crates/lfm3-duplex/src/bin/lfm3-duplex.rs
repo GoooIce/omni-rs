@@ -14,7 +14,7 @@ use lfm3_duplex::{
     DEFAULT_BACKEND_MODEL, DEFAULT_BACKEND_TIMEOUT_SECS, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
     DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, DuplexContract, ExecutionHarness, ExecutionHarnessError,
     FrontModelPolicy, FrontModelSpec, HarnessReplayOptions, LiveMicConditionerConfig,
-    LiveNativeConfig, MacOsVpioConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
+    LiveNativeConfig, MacOsAecMode, MacOsVpioConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
     R2t2SidecarBackend, live_native, load_episodes_jsonl, replay_flywheel_path, serve_p1a,
     summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
     validate_front_model_spec_with_policy,
@@ -288,13 +288,18 @@ struct LiveNativeArgs {
     /// `TurnPolicyHook` for bounded `<5 ms` pure-text route-context recall (disabled by default).
     #[arg(long)]
     voice_mem: Option<PathBuf>,
+    /// CoreAudio audio I/O backend mode: `vpio` (`VoiceProcessingIO` hardware AEC + macOS 14+
+    /// minimal ducking) or `hal` (dual independent `HALOutput` devices, 0 dB zero-ducking
+    /// recommended mode preserving music/video volume while keeping `LiveEchoGuard` active).
+    #[arg(long, value_enum, default_value_t = MacOsAecMode::Vpio)]
+    aec_mode: MacOsAecMode,
     /// Optional explicit CoreAudio device sample rate in Hz (auto-detected by default).
     #[arg(long)]
     device_sample_rate: Option<u32>,
-    /// Bypass macOS CoreAudio VoiceProcessingIO hardware AEC (default: hardware AEC enabled).
+    /// Bypass macOS CoreAudio VoiceProcessingIO hardware AEC (`--aec-mode vpio` only; default: enabled).
     #[arg(long)]
     bypass_aec: bool,
-    /// Enable macOS VoiceProcessingIO built-in AGC (default: disabled).
+    /// Enable macOS VoiceProcessingIO built-in AGC (`--aec-mode vpio` only; default: disabled).
     #[arg(long)]
     enable_vpio_agc: bool,
     /// Bounded uplink chunk ring capacity (160 ms chunks; overflow counts `dropped_before`).
@@ -867,6 +872,7 @@ fn run_live_native(args: LiveNativeArgs) -> Result<(), Box<dyn std::error::Error
         asr_sidecar_backend: args.asr_sidecar_backend,
         voice_mem: args.voice_mem,
         vpio: MacOsVpioConfig {
+            aec_mode: args.aec_mode,
             device_sample_rate_hz: args.device_sample_rate,
             enable_hardware_aec: !args.bypass_aec,
             enable_vpio_agc: args.enable_vpio_agc,
@@ -1151,6 +1157,7 @@ mod tests {
         assert!(!def.no_live_mic_conditioner);
         assert!(!def.no_tools);
         assert!(def.voice_mem.is_none());
+        assert_eq!(def.aec_mode, MacOsAecMode::Vpio);
         assert!(def.device_sample_rate.is_none());
         assert!(!def.bypass_aec);
         assert!(!def.enable_vpio_agc);
@@ -1175,6 +1182,8 @@ mod tests {
             "models/r2t2",
             "--asr-sidecar-backend",
             "cpu",
+            "--aec-mode",
+            "hal",
             "--device-sample-rate",
             "44100",
             "--bypass-aec",
@@ -1201,12 +1210,26 @@ mod tests {
         );
         assert_eq!(custom.asr_sidecar_model, Some(PathBuf::from("models/r2t2")));
         assert_eq!(custom.asr_sidecar_backend, R2t2SidecarBackend::Cpu);
+        assert_eq!(custom.aec_mode, MacOsAecMode::Hal);
         assert_eq!(custom.device_sample_rate, Some(44_100));
         assert!(custom.bypass_aec);
         assert!(custom.enable_vpio_agc);
         assert_eq!(custom.uplink_ring_chunks, 4);
         assert_eq!(custom.playback_buffer_ms, 1500);
         custom.run_spec.validate().unwrap();
+
+        let Command::LiveNative(explicit_vpio) =
+            Cli::try_parse_from(["lfm3-duplex", "live-native", "--aec-mode", "vpio"])
+                .expect("parse --aec-mode vpio")
+                .command
+        else {
+            panic!("expected LiveNative command");
+        };
+        assert_eq!(explicit_vpio.aec_mode, MacOsAecMode::Vpio);
+        assert!(
+            Cli::try_parse_from(["lfm3-duplex", "live-native", "--aec-mode", "invalid"]).is_err(),
+            "invalid --aec-mode value must be rejected"
+        );
 
         let serve_vm = Cli::try_parse_from([
             "lfm3-duplex",

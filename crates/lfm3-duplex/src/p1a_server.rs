@@ -1884,6 +1884,16 @@ where
                         capture_ts_ms,
                     } => {
                         chunks_received = chunks_received.saturating_add(1);
+                        if chunks_received == 1 || chunks_received == 10 {
+                            eprintln!(
+                                "[lfm3-duplex live-native] Audio chunk flow verified (chunks_received={}, seq={}, samples={}, capture_ts_ms={}, dropped_before={})",
+                                chunks_received,
+                                seq,
+                                pcm_16k.len(),
+                                capture_ts_ms,
+                                dropped_before,
+                            );
+                        }
                         let outgoing = shell.on_uplink_audio_chunk(
                             seq,
                             dropped_before,
@@ -2422,8 +2432,10 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
             });
 
             eprintln!(
-                "[lfm3-duplex live-native] Ready (CoreAudio VPIO device_sr={}Hz aec={} agc={} uplink_cap={} playback_cap={} samples, loop_depth={}, tools_enabled={}, tool_count={}, voice_mem={}, log_file={:?})",
+                "[lfm3-duplex live-native] Ready (CoreAudio {} in_sr={}Hz out_sr={}Hz hardware_aec={} vpio_agc={} uplink_cap={} playback_cap={} samples, loop_depth={}, tools_enabled={}, tool_count={}, voice_mem={}, log_file={:?})",
+                info.aec_mode.as_str(),
                 info.device_sample_rate_hz,
+                info.output_sample_rate_hz,
                 info.hardware_aec_enabled,
                 info.vpio_agc_enabled,
                 info.uplink_capacity_chunks,
@@ -2435,8 +2447,11 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
                 log_file_for_msg,
             );
             println!(
-                "READY native://coreaudio-vpio sr={}Hz aec={}",
-                info.device_sample_rate_hz, info.hardware_aec_enabled
+                "READY native://coreaudio-{} sr={}Hz out_sr={}Hz aec={}",
+                info.aec_mode.as_str(),
+                info.device_sample_rate_hz,
+                info.output_sample_rate_hz,
+                info.hardware_aec_enabled
             );
             let _ = std::io::stdout().flush();
 
