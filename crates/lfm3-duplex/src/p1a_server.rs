@@ -22,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
     thread,
@@ -32,19 +32,17 @@ use std::{
 use std::{net::TcpListener, sync::atomic::AtomicBool};
 
 use burn::tensor::Device;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::BufReader as TokioBufReader,
-    net::{
-        TcpListener as TokioTcpListener, TcpStream as TokioTcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
-    sync::{RwLock as TokioRwLock, mpsc as tokio_mpsc, oneshot, watch},
+    net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream},
+    sync::{mpsc as tokio_mpsc, oneshot, watch},
 };
 
 #[cfg(test)]
 use crate::http_codec::pcm_le_i16_bytes_to_f32;
+#[cfg(test)]
+use crate::p1a_event_log::EventLogger;
 #[cfg(test)]
 use crate::p1a_event_log::format_utc_iso8601;
 #[cfg(test)]
@@ -54,14 +52,14 @@ use crate::p1a_transport::{
     WsMessage, read_ws_message_async, write_ws_binary_async, write_ws_pong_async,
     write_ws_text_async, ws_accept_key,
 };
+#[cfg(test)]
+use crate::session_host::build_ready_message;
 use crate::{
     acoustic_frontend::{
         AcousticFrontEnd, CaptureProfile, LiveMicConditionerConfig, SpeakerGateConfig,
         SpeakerGateSettings,
     },
-    audio_transport::{
-        DownlinkPacket, DuplexAudioTransport, UplinkPacket, WebSocketBrowserAdapter,
-    },
+    audio_transport::{DuplexAudioTransport, WebSocketBrowserAdapter},
     background_tasks::{
         BackendDelegationConfig, PROACTIVE_ANNOUNCEMENT_IDLE_MS, SessionSummaryCoordinator,
     },
@@ -70,54 +68,51 @@ use crate::{
     execution::{ExecutionRuntime, ExecutionRuntimeConfig},
     execution_harness::ExecutionHarness,
     live_session::{LiveP1aSession, LiveSessionRuntimeStats},
-    macos_vpio::{MacOsCoreAudioVpioAdapter, MacOsVpioConfig},
+    macos_vpio::MacOsVpioConfig,
     mcp_client::McpClientManager,
     model_escalation::{EscalationStreamProvider, MagpieSseEscalationProvider},
     p1a_engine::P1aDuplexEngine,
-    p1a_event_log::{
-        DEFAULT_FLYWHEEL_AUDIO_MAX_MB, EventLogger, FlywheelAudioRecorder, resolve_flywheel_paths,
-    },
+    p1a_event_log::{DEFAULT_FLYWHEEL_AUDIO_MAX_MB, resolve_flywheel_paths},
     p1a_gate::P1aGateConfigV2,
-    p1a_protocol::{P1aHealthResponse, P1aServerMessage},
     p1a_run_spec::P1aRunSpec,
     p1a_stepper::{DirectProbGateScorer, InMemoryP1aFrontModel, P1aFrontModel, P1aGateScorer},
     p1a_transport::{
-        HttpJsonReply, send_superseded_and_close_async,
-        serve_http_or_validate_ws_upgrade_with_reload, write_service_unavailable_async,
-        write_ws_close_async, write_ws_handshake_async, write_ws_server_msg_async,
-        write_ws_with_timeout,
+        HttpJsonReply, serve_http_or_validate_ws_upgrade_with_reload,
+        write_service_unavailable_async, write_ws_handshake_async,
     },
-    p1a_turn_orchestrator::{TurnSessionShell, dispatch_shell_egress_batch},
-    protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
+    session_host::{
+        DuplexSessionHost, DuplexSessionHostHandle, HostHealthSnapshot, HostReloadError,
+        LiveNativeSessionReport, SessionAttachMeta, compute_worker_tool_defs_for_harness,
+    },
     spoken_surface::FillerAudioCache,
-    tool_router::{
-        SystemOneToolRouter, ToolRouter, ToolRouterConfig, ToolRoutingMode,
-        compact_post_arbitrate_tool_defs_with_harness, request_tool_chat_template_def_with_harness,
-    },
+    tool_router::{SystemOneToolRouter, ToolRouter, ToolRouterConfig, ToolRoutingMode},
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
-        FOREGROUND_TOOL_FILLER_GRACE_MS, ToolRegistry, ToolSpec,
+        FOREGROUND_TOOL_FILLER_GRACE_MS, ToolRegistry,
     },
     transcriber::{
         DEFAULT_SIDECAR_ASR_TIMEOUT_MS, LegacyFrontModelAsrAdapter, R2t2SidecarBackend,
         TurnTranscriberPort,
     },
     turn_core::{
-        ActiveHost, DuplexHost, ExecCommand, HostHarnessSnapshot, IdleHost, LeaveActiveOutcome,
-        MediaSlab, SessionAction, SessionFuture, SessionOutcome, SessionPort,
+        DuplexHost, HostHarnessSnapshot, IdleHost, SessionAction, SessionFuture, SessionOutcome,
+        SessionPort,
     },
     voice_mem_hook::RuntimePolicyHook,
 };
 
+#[cfg(target_os = "macos")]
+use crate::macos_vpio::MacOsCoreAudioVpioAdapter;
+
 const MAX_CONCURRENT_CONNS: usize = 32;
 
-/// Configuration for launching the live `P1aContinuous` WebSocket + Browser AEC server.
+/// Shared full-duplex runtime parameters consumed uniformly by `serve-p1a` and `live-native`
+/// (`ADR-0025 #03`), paired with thin transport-specific configs ([`WebSocketServeConfig`] or
+/// [`LiveNativeTransportConfig`]).
 #[derive(Clone, Debug)]
-pub struct P1aServerConfig {
+pub struct DuplexRuntimeConfig {
     pub model_dir: PathBuf,
     pub gates_path: PathBuf,
-    pub host: String,
-    pub port: u16,
     pub device: Device,
     pub run_spec: P1aRunSpec,
     pub live_mic_conditioner: LiveMicConditionerConfig,
@@ -145,42 +140,41 @@ pub struct P1aServerConfig {
     pub speaker_model: Option<PathBuf>,
 }
 
+/// Thin WebSocket transport bind configuration for `lfm3-duplex serve-p1a`.
+#[derive(Clone, Debug)]
+pub struct WebSocketServeConfig {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for WebSocketServeConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8765,
+        }
+    }
+}
+
+/// Thin native macOS CoreAudio transport configuration for `lfm3-duplex live-native`.
+#[derive(Clone, Debug, Default)]
+pub struct LiveNativeTransportConfig {
+    pub vpio: MacOsVpioConfig,
+}
+
+/// Configuration for launching the live `P1aContinuous` WebSocket + Browser AEC server.
+#[derive(Clone, Debug)]
+pub struct P1aServerConfig {
+    pub runtime: DuplexRuntimeConfig,
+    pub transport: WebSocketServeConfig,
+}
+
 /// Configuration for launching the native macOS CoreAudio `VoiceProcessingIO` full-duplex
 /// resident runtime (`lfm3-duplex live-native`, `#83`).
 #[derive(Clone, Debug)]
 pub struct LiveNativeConfig {
-    pub model_dir: PathBuf,
-    pub gates_path: PathBuf,
-    pub device: Device,
-    pub run_spec: P1aRunSpec,
-    pub live_mic_conditioner: LiveMicConditionerConfig,
-    pub tools_enabled: bool,
-    pub mcp_config: Option<PathBuf>,
-    pub backend_delegation: BackendDelegationConfig,
-    pub log_file: Option<PathBuf>,
-    pub dump_route_features: Option<PathBuf>,
-    pub flywheel_dir: Option<PathBuf>,
-    pub no_flywheel_audio: bool,
-    pub flywheel_audio_max_mb: u64,
-    pub asr_sidecar_model: Option<PathBuf>,
-    pub asr_sidecar_backend: R2t2SidecarBackend,
-    pub voice_mem: Option<PathBuf>,
-    pub voiceprint: Option<PathBuf>,
-    pub speaker_model: Option<PathBuf>,
-    pub vpio: MacOsVpioConfig,
-}
-
-/// Structured session summary returned when a native / transport-neutral duplex session exits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LiveNativeSessionReport {
-    pub ws_epoch: u64,
-    pub exit_reason: String,
-    pub chunks_received: u64,
-    pub uplink_dropped_chunks_total: u64,
-    pub turn_epoch: u64,
-    pub last_turn_id: u64,
-    pub flushes_executed: u64,
-    pub policy_voice_mem_enabled: bool,
+    pub runtime: DuplexRuntimeConfig,
+    pub transport: LiveNativeTransportConfig,
 }
 
 /// Non-execution host services injected alongside [`ExecutionRuntime`] into
@@ -633,257 +627,8 @@ pub struct P1aServerMetadata {
     pub tool_count: usize,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct HarnessReloadRequest {
-    path: Option<PathBuf>,
-    harness_profile: Option<PathBuf>,
-    reset_to_default: bool,
-}
-
-fn compute_worker_tool_defs_for_harness(
-    tools_enabled: bool,
-    tool_specs: &[ToolSpec],
-    tool_router_enabled: bool,
-    routing_mode: ToolRoutingMode,
-    harness: &ExecutionHarness,
-) -> Vec<Value> {
-    let unified_pre_speak_active =
-        tool_router_enabled && routing_mode == ToolRoutingMode::UnifiedPreSpeak;
-    if !tools_enabled || unified_pre_speak_active {
-        Vec::new()
-    } else if tool_router_enabled && routing_mode == ToolRoutingMode::TwoStage {
-        vec![request_tool_chat_template_def_with_harness(harness)]
-    } else if tool_router_enabled {
-        compact_post_arbitrate_tool_defs_with_harness(tool_specs, harness)
-    } else {
-        tool_specs
-            .iter()
-            .map(ToolSpec::to_chat_template_json)
-            .collect()
-    }
-}
-
-/// Host-level 2-state Typestate slot wrapping [`DuplexHost<IdleHost>`] / [`DuplexHost<ActiveHost>`].
-///
-/// Compile-time guarantee: `ActionCap<HarnessReload>` can ONLY be minted when the slot holds
-/// `HostSlot::Idle(DuplexHost<IdleHost>)`.
-enum HostSlot {
-    Idle(Box<DuplexHost<IdleHost>>),
-    Active(Box<DuplexHost<ActiveHost>>),
-    Transitioning,
-}
-
-impl HostSlot {
-    fn new(meta: &P1aServerMetadata, host_services: &P1aHostServices) -> Self {
-        Self::Idle(Box::new(DuplexHost::new(
-            Arc::clone(&host_services.harness),
-            &meta.run_spec,
-            Arc::clone(&host_services.filler_cache),
-        )))
-    }
-
-    fn snapshot(&self) -> HostHarnessSnapshot {
-        match self {
-            Self::Idle(h) => h.snapshot(),
-            Self::Active(h) => h.snapshot(),
-            Self::Transitioning => unreachable!("HostSlot::Transitioning is never observed"),
-        }
-    }
-
-    fn enter_session(&mut self) {
-        let prev = std::mem::replace(self, Self::Transitioning);
-        *self = match prev {
-            Self::Idle(idle) => Self::Active(Box::new(idle.enter_active())),
-            Self::Active(mut active) => {
-                active.enter_overlapping_session();
-                Self::Active(active)
-            }
-            Self::Transitioning => unreachable!(),
-        };
-    }
-
-    fn set_active_ws_epoch(&mut self, ws_epoch: u64) {
-        if let Self::Active(active) = self {
-            active.set_active_ws_epoch(ws_epoch);
-        }
-    }
-
-    fn leave_session(&mut self) {
-        let prev = std::mem::replace(self, Self::Transitioning);
-        *self = match prev {
-            Self::Active(active) => match active.leave_active() {
-                LeaveActiveOutcome::Idle(idle) => Self::Idle(Box::new(idle)),
-                LeaveActiveOutcome::StillActive(still_active) => {
-                    Self::Active(Box::new(still_active))
-                }
-            },
-            Self::Idle(idle) => Self::Idle(idle),
-            Self::Transitioning => unreachable!(),
-        };
-    }
-
-    fn record_reload_rejected_busy(&mut self, now_ms: u64, err: String) -> HostHarnessSnapshot {
-        match self {
-            Self::Idle(h) => {
-                let _ = h.record_reload_rejected_busy(now_ms, err);
-                h.snapshot()
-            }
-            Self::Active(h) => {
-                let _ = h.record_reload_rejected_busy(now_ms, err);
-                h.snapshot()
-            }
-            Self::Transitioning => unreachable!(),
-        }
-    }
-
-    fn record_reload_failed(&mut self, now_ms: u64, err: String) -> HostHarnessSnapshot {
-        match self {
-            Self::Idle(h) => {
-                let _ = h.record_reload_failed(now_ms, err);
-                h.snapshot()
-            }
-            Self::Active(h) => {
-                let _ = h.record_reload_failed(now_ms, err);
-                h.snapshot()
-            }
-            Self::Transitioning => unreachable!(),
-        }
-    }
-}
-
-struct HostSessionGuard {
-    slot: Arc<Mutex<HostSlot>>,
-}
-
-impl HostSessionGuard {
-    fn enter(slot: Arc<Mutex<HostSlot>>) -> Self {
-        if let Ok(mut g) = slot.lock() {
-            g.enter_session();
-        }
-        Self { slot }
-    }
-}
-
-impl Drop for HostSessionGuard {
-    fn drop(&mut self) {
-        if let Ok(mut g) = self.slot.lock() {
-            g.leave_session();
-        }
-    }
-}
-
-struct P1aServerState {
-    meta: P1aServerMetadata,
-    started_at: Instant,
-    active_ws_epoch: Arc<AtomicU64>,
-    epoch_tx: watch::Sender<u64>,
-    session_reload_gate: Arc<TokioRwLock<()>>,
-    host_slot: Arc<Mutex<HostSlot>>,
-    pending_announcements_gauge: Arc<AtomicUsize>,
-    event_logger: Arc<EventLogger>,
-    route_feature_dumper: Arc<EventLogger>,
-    flywheel_audio: Arc<FlywheelAudioRecorder>,
-    session: Arc<dyn SessionPort>,
-    exec_runtime: Arc<ExecutionRuntime>,
-    host_services: P1aHostServices,
-}
-
-impl P1aServerState {
-    fn now_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis() as u64
-    }
-
-    fn host_snapshot(&self) -> HostHarnessSnapshot {
-        self.host_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .snapshot()
-    }
-}
-
-fn build_ready_message(
-    meta: &P1aServerMetadata,
-    active_audio_temperature: f32,
-    session_epoch: u64,
-) -> P1aServerMessage {
-    P1aServerMessage::Ready {
-        protocol: "p1a_continuous".into(),
-        model: meta.model_name.clone(),
-        gates: meta.gates_name.clone(),
-        backend: meta.run_spec.resolved_backend_label().into(),
-        precision: meta.run_spec.precision.as_str().into(),
-        audio_in_hz: AUDIO_IN_SAMPLE_RATE,
-        audio_out_hz: AUDIO_OUT_SAMPLE_RATE,
-        chunk_ms: CHUNK_MS,
-        in_samples_per_chunk: AUDIO_IN_SAMPLES_PER_CHUNK,
-        audio_temperature: active_audio_temperature,
-        speak_mode: meta.run_spec.speak_mode.as_str().into(),
-        live_mic_conditioner: meta.live_mic_conditioner_enabled,
-        tau_speak: meta.tau_speak,
-        tau_bc: meta.tau_bc,
-        tau_barge: meta.tau_barge,
-        session_epoch,
-    }
-}
-
-fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
-    let stats = state.session.runtime_stats();
-    let spec = &state.meta.run_spec;
-    let h = state.host_snapshot();
-    let exec_snap = state.exec_runtime.snapshot();
-    let pending_announcements = state.pending_announcements_gauge.load(Ordering::Acquire);
-    P1aHealthResponse {
-        ok: true,
-        protocol: "p1a_continuous".into(),
-        model: state.meta.model_name.clone(),
-        gates: state.meta.gates_name.clone(),
-        backend: spec.resolved_backend_label().into(),
-        precision: spec.precision.as_str().into(),
-        loop_depth: state.meta.loop_depth,
-        barge_enc_dim: state.meta.barge_enc_dim,
-        audio_in_sample_rate: AUDIO_IN_SAMPLE_RATE,
-        audio_out_sample_rate: AUDIO_OUT_SAMPLE_RATE,
-        chunk_ms: CHUNK_MS,
-        audio_temperature: spec.audio_temperature,
-        audio_rep_penalty: spec.audio_rep_penalty,
-        audio_rep_window: spec.audio_rep_window,
-        text_rep_penalty: spec.text_rep_penalty,
-        first_clause_max_chars: h.first_clause_max_chars,
-        clause_max_chars: h.clause_max_chars,
-        speak_mode: spec.speak_mode.as_str().into(),
-        live_mic_conditioner: state.meta.live_mic_conditioner_enabled,
-        tau_speak: state.meta.tau_speak,
-        tau_bc: state.meta.tau_bc,
-        tau_barge: state.meta.tau_barge,
-        ws_path: "/ws".into(),
-        active_connections: h.active_connections,
-        session_state: stats.session_state.as_str().into(),
-        completed_turns: stats.completed_turns,
-        echo_suppressed_total: stats.echo_suppressed_total,
-        barge_in_total: stats.barge_in_total,
-        log_file: state.event_logger.path_string(),
-        tools_enabled: state.meta.tools_enabled,
-        tool_count: state.meta.tool_count,
-        mcp_server_count: state.host_services.mcp_server_count,
-        background_tasks_running: exec_snap.active_background_jobs,
-        pending_announcements,
-        tool_router_enabled: exec_snap.tool_router_enabled,
-        tool_routing_mode: exec_snap.tool_routing_mode.as_str().into(),
-        escalation_enabled: exec_snap.escalation_enabled,
-        escalation_model: exec_snap.escalation_model,
-        harness_fingerprint: h.harness.fingerprint().to_string(),
-        harness_name: h.harness.name().to_string(),
-        harness_schema_version: h.harness.schema_version(),
-        harness_profile: h.harness_profile.as_ref().map(|p| p.display().to_string()),
-        harness_reload_count: h.reload_count,
-        harness_last_reload_status: h.last_reload_status,
-        harness_last_reload_error: h.last_reload_error,
-    }
-}
-
-fn build_health_payload(state: &P1aServerState) -> Value {
-    serde_json::to_value(build_health_response(state)).unwrap_or_else(|_| json!({ "ok": false }))
+fn build_health_payload(meta: &P1aServerMetadata, snap: &HostHealthSnapshot) -> Value {
+    serde_json::to_value(snap.to_health_response(meta)).unwrap_or_else(|_| json!({ "ok": false }))
 }
 
 fn harness_reload_error_reply(
@@ -914,287 +659,59 @@ fn harness_reload_error_reply(
     }
 }
 
-async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) -> HttpJsonReply {
-    let now_ms = state.now_ms();
-    let Ok(_reload_write_guard) = state.session_reload_gate.try_write() else {
-        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.snapshot().active_connections;
-        let err_msg = format!(
-            "cannot reload execution harness while active duplex session(s) or another reload are in progress (active_connections={active})"
-        );
-        let snap = guard.record_reload_rejected_busy(now_ms, err_msg.clone());
-        return harness_reload_error_reply(
+async fn handle_harness_reload_http(host: DuplexSessionHostHandle, body: Vec<u8>) -> HttpJsonReply {
+    match host.reload_harness_from_http_body(body).await {
+        Ok(report) => HttpJsonReply {
+            status: 200,
+            reason: "OK",
+            payload: json!({
+                "ok": true,
+                "status": "reloaded",
+                "harness_fingerprint": report.snapshot.harness.fingerprint(),
+                "harness_name": report.snapshot.harness.name(),
+                "harness_schema_version": report.snapshot.harness.schema_version(),
+                "harness_profile": report.snapshot.harness_profile.as_ref().map(|p| p.display().to_string()),
+                "harness_reload_count": report.snapshot.reload_count,
+                "prefix_revision": report.prefix_revision,
+                "backchannel_clip_count": report.backchannel_clip_count,
+                "tool_filler_count": report.tool_filler_count,
+                "thinking_filler_count": report.thinking_filler_count,
+                "first_clause_max_chars": report.snapshot.first_clause_max_chars,
+                "clause_max_chars": report.snapshot.clause_max_chars,
+            }),
+        },
+        Err(HostReloadError::HostBusy {
+            active_connections,
+            message,
+            snapshot,
+        }) => harness_reload_error_reply(
             409,
             "Conflict",
             "rejected_busy",
-            err_msg,
-            Some(active),
-            &snap,
-        );
-    };
-
-    // Compile-time IdleHost check: minting ActionCap<HarnessReload> is only possible on IdleHost.
-    let current_profile = {
-        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let HostSlot::Active(ref active_host) = *guard {
-            let active = active_host.active_connections();
-            let err_msg = format!(
-                "cannot reload execution harness while active duplex session(s) exist (active_connections={active})"
-            );
-            let snap = guard.record_reload_rejected_busy(now_ms, err_msg.clone());
-            return harness_reload_error_reply(
-                409,
-                "Conflict",
-                "rejected_busy",
-                err_msg,
-                Some(active),
-                &snap,
-            );
+            message,
+            Some(active_connections),
+            &snapshot,
+        ),
+        Err(HostReloadError::BadRequest { message, snapshot }) => {
+            harness_reload_error_reply(400, "Bad Request", "failed", message, None, &snapshot)
         }
-        guard.snapshot().harness_profile
-    };
-
-    let req: HarnessReloadRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        HarnessReloadRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(err) => {
-                let err_msg = format!("invalid reload request JSON: {err}");
-                let snap = state
-                    .host_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_reload_failed(now_ms, err_msg.clone());
-                return harness_reload_error_reply(
-                    400,
-                    "Bad Request",
-                    "failed",
-                    err_msg,
-                    None,
-                    &snap,
-                );
-            }
-        }
-    };
-
-    let explicit_path = match (req.path, req.harness_profile) {
-        (Some(p1), Some(p2)) if p1 != p2 => {
-            let err_msg = format!(
-                "conflicting 'path' ({}) and 'harness_profile' ({}) in reload request",
-                p1.display(),
-                p2.display()
-            );
-            let snap = state
-                .host_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_reload_failed(now_ms, err_msg.clone());
-            return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
-        }
-        (Some(p), _) | (_, Some(p)) => Some(p),
-        (None, None) => None,
-    };
-
-    if req.reset_to_default && explicit_path.is_some() {
-        let err_msg =
-            "cannot combine 'reset_to_default: true' with 'path' or 'harness_profile'".to_string();
-        let snap = state
-            .host_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_reload_failed(now_ms, err_msg.clone());
-        return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
-    }
-
-    let (new_harness, next_profile) = if req.reset_to_default {
-        (ExecutionHarness::shared_default(), None)
-    } else {
-        let Some(target_path) = explicit_path.or(current_profile) else {
-            let err_msg = "no harness_profile configured and no 'path' provided in reload request"
-                .to_string();
-            let snap = state
-                .host_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_reload_failed(now_ms, err_msg.clone());
-            return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
-        };
-        if target_path.to_string_lossy().trim().is_empty() {
-            let err_msg = "harness reload 'path' must not be empty".to_string();
-            let snap = state
-                .host_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_reload_failed(now_ms, err_msg.clone());
-            return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
-        }
-        let load_path = target_path.clone();
-        let loaded =
-            tokio::task::spawn_blocking(move || ExecutionHarness::load_from_file(&load_path))
-                .await
-                .map_err(|e| format!("harness file loader task failed: {e}"))
-                .and_then(|res| res.map_err(|e| e.to_string()));
-        match loaded {
-            Ok(harness) => (Arc::new(harness), Some(target_path)),
-            Err(err_msg) => {
-                let snap = state
-                    .host_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_reload_failed(now_ms, err_msg.clone());
-                return harness_reload_error_reply(
-                    400,
-                    "Bad Request",
-                    "failed",
-                    err_msg,
-                    None,
-                    &snap,
-                );
-            }
-        }
-    };
-
-    let exec_snap = state.exec_runtime.snapshot();
-    let worker_tool_defs = compute_worker_tool_defs_for_harness(
-        state.meta.tools_enabled,
-        &exec_snap.tool_specs,
-        state.meta.tools_enabled && exec_snap.tool_router_enabled,
-        exec_snap.tool_routing_mode,
-        &new_harness,
-    );
-
-    // Mint linear ActionCap<HarnessReload> strictly from DuplexHost<IdleHost>.
-    let reload_cap = {
-        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            HostSlot::Idle(idle) => idle.begin_harness_reload(state.now_ms()),
-            HostSlot::Active(active) => {
-                let n = active.active_connections();
-                let err_msg = format!(
-                    "cannot reload execution harness while active duplex session(s) exist (active_connections={n})"
-                );
-                let snap = guard.record_reload_rejected_busy(state.now_ms(), err_msg.clone());
-                return harness_reload_error_reply(
-                    409,
-                    "Conflict",
-                    "rejected_busy",
-                    err_msg,
-                    Some(n),
-                    &snap,
-                );
-            }
-            HostSlot::Transitioning => unreachable!(),
-        }
-    };
-
-    let (receipt, artifacts) = match state
-        .session
-        .execute(SessionAction::ReloadHarness {
-            cap: reload_cap,
-            harness: Arc::clone(&new_harness),
-            tool_defs: Some(worker_tool_defs),
-            prewarm_tool_fillers: state.meta.tools_enabled,
-            run_spec: state.meta.run_spec.clone(),
-        })
-        .await
-    {
-        Ok(SessionOutcome::HarnessReloaded { receipt, artifacts }) => (receipt, artifacts),
-        Ok(_) => {
-            let err_msg = "unexpected session outcome for ReloadHarness".to_string();
-            let snap = state
-                .host_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_reload_failed(state.now_ms(), err_msg.clone());
-            return harness_reload_error_reply(
-                500,
-                "Internal Server Error",
-                "failed",
-                err_msg,
-                None,
-                &snap,
-            );
-        }
-        Err(err) => {
-            let err_msg = format!("execution harness worker reload failed: {err}");
-            let snap = state
-                .host_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_reload_failed(state.now_ms(), err_msg.clone());
-            return harness_reload_error_reply(
-                500,
-                "Internal Server Error",
-                "failed",
-                err_msg,
-                None,
-                &snap,
-            );
-        }
-    };
-
-    // Commit refreshed caches & harness atomically into DuplexHost<IdleHost> and ExecutionRuntime.
-    let tool_filler_count = artifacts.tool_filler_clips.len();
-    let thinking_filler_count = artifacts.thinking_filler_clips.len();
-    let new_filler_cache = Arc::new(FillerAudioCache::from_tool_and_thinking_clips_with_harness(
-        artifacts.tool_filler_clips,
-        artifacts.thinking_filler_clips,
-        &new_harness,
-    ));
-    let _ = state.exec_runtime.dispatch(ExecCommand::ReloadHarness {
-        harness: Arc::clone(&new_harness),
-    });
-    state.event_logger.set_harness(Arc::clone(&new_harness));
-
-    let (committed, audit_rec) = {
-        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            HostSlot::Idle(idle) => {
-                let rec = idle.commit_harness_reload(
-                    receipt,
-                    state.now_ms(),
-                    Arc::clone(&new_harness),
-                    next_profile,
-                    artifacts.clause_audio_cfg.first_clause_max_chars,
-                    artifacts.clause_audio_cfg.clause_max_chars,
-                    new_filler_cache,
-                    artifacts.prefix_revision,
-                    artifacts.backchannel_clip_count,
-                    tool_filler_count,
-                    thinking_filler_count,
-                );
-                (idle.snapshot(), rec)
-            }
-            _ => unreachable!("write guard prevents transitioning out of IdleHost"),
-        }
-    };
-
-    state.event_logger.persist_ledger_records(
-        &state.route_feature_dumper,
-        &state.flywheel_audio,
-        &[audit_rec],
-        &MediaSlab::default(),
-    );
-
-    HttpJsonReply {
-        status: 200,
-        reason: "OK",
-        payload: json!({
-            "ok": true,
-            "status": "reloaded",
-            "harness_fingerprint": committed.harness.fingerprint(),
-            "harness_name": committed.harness.name(),
-            "harness_schema_version": committed.harness.schema_version(),
-            "harness_profile": committed.harness_profile.as_ref().map(|p| p.display().to_string()),
-            "harness_reload_count": committed.reload_count,
-            "prefix_revision": artifacts.prefix_revision,
-            "backchannel_clip_count": artifacts.backchannel_clip_count,
-            "tool_filler_count": tool_filler_count,
-            "thinking_filler_count": thinking_filler_count,
-            "first_clause_max_chars": committed.first_clause_max_chars,
-            "clause_max_chars": committed.clause_max_chars,
-        }),
+        Err(HostReloadError::WorkerFailed { message, snapshot }) => harness_reload_error_reply(
+            500,
+            "Internal Server Error",
+            "failed",
+            message,
+            None,
+            &snapshot,
+        ),
+        Err(HostReloadError::HostClosed) => HttpJsonReply {
+            status: 503,
+            reason: "Service Unavailable",
+            payload: json!({
+                "ok": false,
+                "status": "failed",
+                "error": "duplex session host is shutting down",
+            }),
+        },
     }
 }
 
@@ -1208,229 +725,45 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-async fn handle_ws_session_async(
-    reader: TokioBufReader<OwnedReadHalf>,
-    mut writer: OwnedWriteHalf,
-    state: Arc<P1aServerState>,
-    client_key: &str,
+async fn handle_client_async(
+    stream: TokioTcpStream,
+    meta: Arc<P1aServerMetadata>,
+    host: DuplexSessionHostHandle,
 ) {
-    // Acquire shared read guard & transition DuplexHost IdleHost -> ActiveHost before handshake.
-    let _ws_reload_guard = state.session_reload_gate.read().await;
-    let _ws_host_guard = HostSessionGuard::enter(Arc::clone(&state.host_slot));
-
-    if write_ws_handshake_async(&mut writer, client_key)
-        .await
-        .is_err()
-    {
-        return;
-    }
-
-    let my_epoch = state.active_ws_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Ok(mut g) = state.host_slot.lock() {
-        g.set_active_ws_epoch(my_epoch);
-    }
-    let mut epoch_rx = state.epoch_tx.subscribe();
-    let _ = state.epoch_tx.send(my_epoch);
-    let observed_epoch = *epoch_rx.borrow_and_update();
-    if observed_epoch != my_epoch || state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-        send_superseded_and_close_async(&mut writer).await;
-        return;
-    }
-
-    // Fresh connection cleanly cancels lingering background tasks & resets live session.
-    let _ = state
-        .exec_runtime
-        .dispatch(ExecCommand::CancelAllBackground);
-    state
-        .pending_announcements_gauge
-        .store(0, Ordering::Release);
-    let _ = state.exec_runtime.dispatch(ExecCommand::ResetSummaryEpoch {
-        ws_epoch: my_epoch,
-        summary_epoch: 0,
-    });
-    let active_temp = match state
-        .session
-        .execute(SessionAction::Reset {
-            seed: Some(state.meta.run_spec.seed),
-            audio_temperature: Some(state.meta.run_spec.audio_temperature),
-        })
-        .await
-    {
-        Ok(SessionOutcome::ResetDone { audio_temperature }) => audio_temperature,
-        Ok(_) => state.meta.run_spec.audio_temperature,
-        Err(err) => {
-            let _ =
-                write_ws_server_msg_async(&mut writer, &P1aServerMessage::error(err.to_string()))
-                    .await;
-            let _ = write_ws_with_timeout(write_ws_close_async(&mut writer)).await;
-            return;
-        }
-    };
-
-    if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-        send_superseded_and_close_async(&mut writer).await;
-        return;
-    }
-
-    let ready_msg = build_ready_message(&state.meta, active_temp, my_epoch);
-    let mut transport = WebSocketBrowserAdapter::new(reader, writer);
-    if let Err(err) = transport
-        .send_downlink(DownlinkPacket::Control(ready_msg))
-        .await
-    {
-        eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason=write_ready_error:{err}");
-        state.event_logger.log(
-            my_epoch,
-            "disconnected",
-            json!({"reason": format!("write_ready_error: {err}")}),
-        );
-        return;
-    }
-
-    let host_snap = state.host_snapshot();
-    let mut session_host_services = state.host_services.clone();
-    session_host_services.filler_cache = host_snap.filler_cache;
-    session_host_services.harness = Arc::clone(&host_snap.harness);
-
-    let mut shell = TurnSessionShell::new(
-        my_epoch,
-        &state.meta,
-        active_temp,
-        Arc::clone(&state.session),
-        Arc::clone(&state.exec_runtime),
-        &session_host_services,
-        Arc::clone(&state.event_logger),
-        Arc::clone(&state.route_feature_dumper),
-        Arc::clone(&state.flywheel_audio),
-        host_snap.harness,
-        Arc::clone(&state.pending_announcements_gauge),
-    );
-
-    eprintln!(
-        "[serve-p1a ws#{my_epoch}] CONNECTED speak_mode={} live_mic_conditioner={} tau_speak={:.2} tau_barge={:.2}",
-        state.meta.run_spec.speak_mode.as_str(),
-        state.meta.live_mic_conditioner_enabled,
-        state.meta.tau_speak,
-        state.meta.tau_barge,
-    );
-    let _ = shell.on_connected(my_epoch);
-
-    let disconnect_reason;
-
-    loop {
-        if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-            let _ = transport
-                .send_downlink(DownlinkPacket::CloseSuperseded)
-                .await;
-            disconnect_reason = "superseded".to_string();
-            break;
-        }
-
-        let snap = shell.snapshot();
-        let deadline_wait = shell.next_deadline_wait();
-
-        tokio::select! {
-            biased;
-            changed = epoch_rx.changed() => {
-                if changed.is_err() || *epoch_rx.borrow_and_update() != my_epoch {
-                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
-                    disconnect_reason = "superseded".to_string();
-                    break;
-                }
-            }
-            ev_opt = shell.recv_internal_event() => {
-                if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
-                    disconnect_reason = "superseded".to_string();
-                    break;
-                }
-                if let Some(ev) = ev_opt {
-                    let outgoing = shell.on_internal_event(ev);
-                    if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
-                        disconnect_reason = format!("write_internal_event_error: {e}");
-                        break;
-                    }
-                }
-            }
-            _ = async {
-                match deadline_wait {
-                    Some(wait) => tokio::time::sleep(wait).await,
-                    None => std::future::pending::<()>().await,
-                }
-            }, if deadline_wait.is_some() => {
-                let outgoing = shell.on_tick(transport.is_uplink_empty());
-                if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
-                    disconnect_reason = format!("write_tick_error: {e}");
-                    break;
-                }
-            }
-            uplink_opt = transport.recv_uplink(), if !snap.awaiting_turn_resolution => {
-                if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
-                    disconnect_reason = "superseded".to_string();
-                    break;
-                }
-                let Some(packet) = uplink_opt else {
-                    disconnect_reason = transport
-                        .disconnect_reason()
-                        .unwrap_or("client_eof")
-                        .to_string();
-                    break;
-                };
-                match packet {
-                    UplinkPacket::Control(parsed) => {
-                        let outgoing = shell.on_control(parsed);
-                        if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
-                            disconnect_reason = format!("write_control_error: {e}");
-                            break;
-                        }
-                    }
-                    UplinkPacket::AudioChunk {
-                        seq,
-                        dropped_before,
-                        pcm_16k,
-                        media_ref_16k,
-                        capture_ts_ms,
-                    } => {
-                        let outgoing = shell.on_uplink_audio_chunk(
-                            seq,
-                            dropped_before,
-                            pcm_16k,
-                            media_ref_16k,
-                            capture_ts_ms,
-                            transport.is_uplink_empty(),
-                        );
-                        if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
-                            disconnect_reason = format!("write_chunk_output_error: {e}");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let is_active_owner = state.active_ws_epoch.load(Ordering::Acquire) == my_epoch;
-    let _ = shell.on_disconnected(my_epoch, disconnect_reason.clone(), is_active_owner);
-    drop(transport);
-    eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
-}
-
-async fn handle_client_async(stream: TokioTcpStream, state: Arc<P1aServerState>) {
     let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
 
-    let state_for_reload = Arc::clone(&state);
+    let host_for_health = host.clone();
+    let meta_for_health = Arc::clone(&meta);
+    let host_for_reload = host.clone();
     if let Some(ws_key) = serve_http_or_validate_ws_upgrade_with_reload(
         &mut reader,
         &mut write_half,
-        || build_health_payload(&state),
-        move |body| handle_harness_reload_async(state_for_reload, body),
+        move || async move {
+            match host_for_health.health_snapshot().await {
+                Ok(snap) => build_health_payload(&meta_for_health, &snap),
+                Err(_) => json!({ "ok": false, "error": "duplex session host is closed" }),
+            }
+        },
+        move |body| handle_harness_reload_http(host_for_reload, body),
     )
     .await
     {
-        handle_ws_session_async(reader, write_half, state, &ws_key).await;
+        if write_ws_handshake_async(&mut write_half, &ws_key)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let transport: Box<dyn DuplexAudioTransport> =
+            Box::new(WebSocketBrowserAdapter::new(reader, write_half));
+        if let Ok(attached) = host
+            .attach_session(transport, SessionAttachMeta::websocket())
+            .await
+        {
+            let _ = attached.wait().await;
+        }
     }
 }
 
@@ -1457,7 +790,7 @@ pub async fn serve_p1a_async(
 }
 
 /// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop with an explicit
-/// [`ExecutionRuntime`] and [`P1aHostServices`].
+/// [`ExecutionRuntime`] and [`P1aHostServices`] backed by the single-owner [`DuplexSessionHost`].
 pub async fn serve_p1a_async_with_tools(
     listener: TokioTcpListener,
     meta: P1aServerMetadata,
@@ -1467,35 +800,15 @@ pub async fn serve_p1a_async_with_tools(
     log_file: Option<PathBuf>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
-    let event_logger = Arc::new(EventLogger::open_with_harness(
-        log_file,
-        Arc::clone(&host_services.harness),
-    )?);
-    let route_feature_dumper = Arc::new(EventLogger::open(
-        host_services.dump_route_features.clone(),
-    )?);
-    let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(
-        host_services.flywheel_audio_dir.clone(),
-        host_services.flywheel_audio_max_mb,
-    )?);
-    let active_tcp_conns = Arc::new(AtomicUsize::new(0));
-    let host_slot = Arc::new(Mutex::new(HostSlot::new(&meta, &host_services)));
-    let (epoch_tx, _epoch_rx) = watch::channel(0u64);
-    let state = Arc::new(P1aServerState {
-        meta,
-        started_at: Instant::now(),
-        active_ws_epoch: Arc::new(AtomicU64::new(0)),
-        epoch_tx,
-        session_reload_gate: Arc::new(TokioRwLock::new(())),
-        host_slot,
-        pending_announcements_gauge: Arc::new(AtomicUsize::new(0)),
-        event_logger,
-        route_feature_dumper,
-        flywheel_audio,
+    let meta = Arc::new(meta);
+    let (host, host_task) = DuplexSessionHost::spawn(
+        (*meta).clone(),
         session,
         exec_runtime,
         host_services,
-    });
+        log_file,
+    )?;
+    let active_tcp_conns = Arc::new(AtomicUsize::new(0));
 
     loop {
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -1537,12 +850,16 @@ pub async fn serve_p1a_async_with_tools(
         let conn_guard = ActiveConnGuard {
             counter: Arc::clone(&active_tcp_conns),
         };
-        let state_clone = Arc::clone(&state);
+        let meta_clone = Arc::clone(&meta);
+        let host_clone = host.clone();
         tokio::spawn(async move {
             let _guard = conn_guard;
-            handle_client_async(stream, state_clone).await;
+            handle_client_async(stream, meta_clone, host_clone).await;
         });
     }
+
+    let _ = host.shutdown().await;
+    let _ = host_task.await;
     Ok(())
 }
 
@@ -1594,223 +911,60 @@ pub fn serve_p1a_listener(
 
 /// Drives a single transport-neutral full-duplex session over any [`DuplexAudioTransport`]
 /// (`MacOsCoreAudioVpioAdapter`, `InMemoryChannelTransportAdapter`, or `WebSocketBrowserAdapter`)
-/// reusing the exact same M3 [`DuplexHost`] 2-state Typestate (`IdleHost -> ActiveHost ->
-/// IdleHost`), [`crate::turn_core::TurnStateCore`], [`SessionPort`], and [`RuntimePolicyHook`].
+/// through the single-owner [`DuplexSessionHost`] actor, reusing the exact same unified
+/// `tokio::select!` pump as `serve-p1a` and returning `DuplexHost<IdleHost, RuntimePolicyHook>`.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_live_native_session_with_transport<T, F>(
+pub async fn run_live_native_session_with_transport(
     host: DuplexHost<IdleHost, RuntimePolicyHook>,
     meta: &P1aServerMetadata,
     session: Arc<dyn SessionPort>,
     exec_runtime: Arc<ExecutionRuntime>,
     host_services: P1aHostServices,
-    transport: &mut T,
-    is_uplink_empty: F,
+    transport: Box<dyn DuplexAudioTransport>,
     log_file: Option<PathBuf>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(
     DuplexHost<IdleHost, RuntimePolicyHook>,
     LiveNativeSessionReport,
-)>
-where
-    T: DuplexAudioTransport + ?Sized,
-    F: Fn(&T) -> bool,
-{
-    let event_logger = Arc::new(EventLogger::open_with_harness(
+)> {
+    let (handle, host_task) = DuplexSessionHost::spawn_with_host(
+        host,
+        meta.clone(),
+        session,
+        exec_runtime,
+        host_services,
         log_file,
-        Arc::clone(&host_services.harness),
-    )?);
-    let route_feature_dumper = Arc::new(EventLogger::open(
-        host_services.dump_route_features.clone(),
-    )?);
-    let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(
-        host_services.flywheel_audio_dir.clone(),
-        host_services.flywheel_audio_max_mb,
-    )?);
-    let pending_announcements_gauge = Arc::new(AtomicUsize::new(0));
-    let next_ws_epoch = host.active_ws_epoch().saturating_add(1);
-
-    let _ = exec_runtime.dispatch(ExecCommand::CancelAllBackground);
-    let _ = exec_runtime.dispatch(ExecCommand::ResetSummaryEpoch {
-        ws_epoch: next_ws_epoch,
-        summary_epoch: 0,
-    });
-
-    let active_temp = match session
-        .execute(SessionAction::Reset {
-            seed: Some(meta.run_spec.seed),
-            audio_temperature: Some(meta.run_spec.audio_temperature),
-        })
-        .await?
-    {
-        SessionOutcome::ResetDone { audio_temperature } => audio_temperature,
-        _ => meta.run_spec.audio_temperature,
-    };
-
-    let host_snap = host.snapshot();
-    let mut session_host_services = host_services.clone();
-    session_host_services.filler_cache = host_snap.filler_cache;
-    session_host_services.harness = Arc::clone(&host_snap.harness);
-
-    let core_cfg = TurnSessionShell::<RuntimePolicyHook>::build_core_config(
-        next_ws_epoch,
-        meta,
-        active_temp,
-        &exec_runtime,
-        &session_host_services,
-        Arc::clone(&host_snap.harness),
-    );
-    let (active_host, core) = host.open_session(core_cfg);
-    let my_epoch = active_host.active_ws_epoch();
-
-    let mut shell = TurnSessionShell::from_core(
-        my_epoch,
-        core,
-        Arc::clone(&session),
-        Arc::clone(&exec_runtime),
-        &session_host_services,
-        Arc::clone(&event_logger),
-        Arc::clone(&route_feature_dumper),
-        Arc::clone(&flywheel_audio),
-        Arc::clone(&pending_announcements_gauge),
-    );
-
-    let policy_voice_mem_enabled = host_services.policy.is_voice_mem_enabled();
-    let ready_msg = build_ready_message(meta, active_temp, my_epoch);
-    transport
-        .send_downlink(DownlinkPacket::Control(ready_msg))
+    )?;
+    let attached = handle
+        .attach_session(transport, SessionAttachMeta::live_native())
         .await?;
-
-    let mut flushes_executed = 0u64;
-    let connected_out = shell.on_connected(my_epoch);
-    flushes_executed = flushes_executed
-        .saturating_add(dispatch_shell_egress_batch(transport, &connected_out).await?);
-
-    let mut chunks_received = 0u64;
-    let exit_reason: String;
-
-    loop {
-        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
-            exit_reason = "shutdown_signal".to_string();
-            break;
+    let mut completion_rx = attached.into_completion();
+    let report = tokio::select! {
+        biased;
+        res = &mut completion_rx => {
+            let _ = handle.shutdown().await;
+            res.map_err(|_| DuplexError::Protocol("duplex session completion dropped".into()))??
         }
-
-        let snap = shell.snapshot();
-        let deadline_wait = shell.next_deadline_wait();
-
-        tokio::select! {
-            biased;
-            _ = async {
-                if let Some(rx) = shutdown.as_mut() {
-                    while !*rx.borrow_and_update() {
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                exit_reason = "shutdown_signal".to_string();
-                break;
-            }
-            ev_opt = shell.recv_internal_event() => {
-                if let Some(ev) = ev_opt {
-                    let outgoing = shell.on_internal_event(ev);
-                    match dispatch_shell_egress_batch(transport, &outgoing).await {
-                        Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
-                        Err(e) => {
-                            exit_reason = format!("write_internal_event_error: {e}");
-                            break;
-                        }
-                    }
-                }
-            }
-            _ = async {
-                match deadline_wait {
-                    Some(wait) => tokio::time::sleep(wait).await,
-                    None => std::future::pending::<()>().await,
-                }
-            }, if deadline_wait.is_some() => {
-                let outgoing = shell.on_tick(is_uplink_empty(transport));
-                match dispatch_shell_egress_batch(transport, &outgoing).await {
-                    Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
-                    Err(e) => {
-                        exit_reason = format!("write_tick_error: {e}");
+        _ = async {
+            if let Some(rx) = shutdown.as_mut() {
+                while !*rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
                         break;
                     }
                 }
+            } else {
+                std::future::pending::<()>().await;
             }
-            uplink_opt = transport.recv_uplink(), if !snap.awaiting_turn_resolution => {
-                let Some(packet) = uplink_opt else {
-                    exit_reason = "transport_closed".to_string();
-                    break;
-                };
-                match packet {
-                    UplinkPacket::Control(ctrl) => {
-                        let outgoing = shell.on_control(ctrl);
-                        match dispatch_shell_egress_batch(transport, &outgoing).await {
-                            Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
-                            Err(e) => {
-                                exit_reason = format!("write_control_error: {e}");
-                                break;
-                            }
-                        }
-                    }
-                    UplinkPacket::AudioChunk {
-                        seq,
-                        dropped_before,
-                        pcm_16k,
-                        media_ref_16k,
-                        capture_ts_ms,
-                    } => {
-                        chunks_received = chunks_received.saturating_add(1);
-                        if chunks_received == 1 || chunks_received == 10 {
-                            eprintln!(
-                                "[lfm3-duplex live-native] Audio chunk flow verified (chunks_received={}, seq={}, samples={}, media_ref={}, capture_ts_ms={}, dropped_before={})",
-                                chunks_received,
-                                seq,
-                                pcm_16k.len(),
-                                media_ref_16k.is_some(),
-                                capture_ts_ms,
-                                dropped_before,
-                            );
-                        }
-                        let outgoing = shell.on_uplink_audio_chunk(
-                            seq,
-                            dropped_before,
-                            pcm_16k,
-                            media_ref_16k,
-                            capture_ts_ms,
-                            is_uplink_empty(transport),
-                        );
-                        match dispatch_shell_egress_batch(transport, &outgoing).await {
-                            Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
-                            Err(e) => {
-                                exit_reason = format!("write_chunk_output_error: {e}");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+        } => {
+            let _ = handle.shutdown().await;
+            completion_rx
+                .await
+                .map_err(|_| DuplexError::Protocol("duplex session completion dropped".into()))??
         }
-    }
-
-    let final_snap = shell.snapshot();
-    let _ = transport.flush_playback(final_snap.turn_epoch.0.saturating_add(1));
-    flushes_executed = flushes_executed.saturating_add(1);
-    let _ = shell.on_disconnected(my_epoch, exit_reason.clone(), true);
-    let report = LiveNativeSessionReport {
-        ws_epoch: my_epoch,
-        exit_reason,
-        chunks_received,
-        uplink_dropped_chunks_total: final_snap.uplink_dropped_chunks_total,
-        turn_epoch: final_snap.turn_epoch.0,
-        last_turn_id: final_snap.last_turn_id,
-        flushes_executed,
-        policy_voice_mem_enabled,
     };
-    let idle_host = active_host.close_session(shell.into_core());
+    let idle_host = host_task
+        .await
+        .map_err(|e| DuplexError::Protocol(format!("duplex session host join failed: {e}")))?;
     Ok((idle_host, report))
 }
 
@@ -1828,29 +982,31 @@ struct BootstrappedP1aRuntime {
     ready_audio_temperature: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bootstrap_p1a_runtime(
     banner_tag: &'static str,
-    model_dir: PathBuf,
-    gates_path: PathBuf,
-    device: Device,
-    run_spec: P1aRunSpec,
     capture_profile: CaptureProfile,
-    live_mic_conditioner: LiveMicConditionerConfig,
-    voiceprint: Option<PathBuf>,
-    speaker_model: Option<PathBuf>,
-    tools_enabled: bool,
-    mcp_config: Option<PathBuf>,
-    backend_delegation: BackendDelegationConfig,
-    log_file: Option<PathBuf>,
-    dump_route_features: Option<PathBuf>,
-    flywheel_dir: Option<PathBuf>,
-    no_flywheel_audio: bool,
-    flywheel_audio_max_mb: u64,
-    asr_sidecar_model: Option<PathBuf>,
-    asr_sidecar_backend: R2t2SidecarBackend,
-    voice_mem: Option<PathBuf>,
+    config: DuplexRuntimeConfig,
 ) -> Result<BootstrappedP1aRuntime> {
+    let DuplexRuntimeConfig {
+        model_dir,
+        gates_path,
+        device,
+        run_spec,
+        live_mic_conditioner,
+        tools_enabled,
+        mcp_config,
+        backend_delegation,
+        log_file,
+        dump_route_features,
+        flywheel_dir,
+        no_flywheel_audio,
+        flywheel_audio_max_mb,
+        asr_sidecar_model,
+        asr_sidecar_backend,
+        voice_mem,
+        voiceprint,
+        speaker_model,
+    } = config;
     #[cfg(not(feature = "native"))]
     let _ = asr_sidecar_backend;
     run_spec.validate()?;
@@ -2226,36 +1382,16 @@ fn bootstrap_p1a_runtime(
 /// runs Metal/Codec warmup, prints `READY http://<host>:<port>`, and serves the real-time
 /// `tokio` WebSocket + Browser AEC voice console indefinitely.
 pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
-    let boot = bootstrap_p1a_runtime(
-        "serve-p1a",
-        config.model_dir,
-        config.gates_path,
-        config.device,
-        config.run_spec,
-        CaptureProfile::BrowserWebRtcAec,
-        config.live_mic_conditioner,
-        config.voiceprint,
-        config.speaker_model,
-        config.tools_enabled,
-        config.mcp_config,
-        config.backend_delegation,
-        config.log_file,
-        config.dump_route_features,
-        config.flywheel_dir,
-        config.no_flywheel_audio,
-        config.flywheel_audio_max_mb,
-        config.asr_sidecar_model,
-        config.asr_sidecar_backend,
-        config.voice_mem,
-    )?;
+    let P1aServerConfig { runtime, transport } = config;
+    let boot = bootstrap_p1a_runtime("serve-p1a", CaptureProfile::BrowserWebRtcAec, runtime)?;
 
-    let bind_addr = format!("{}:{}", config.host, config.port);
+    let bind_addr = format!("{}:{}", transport.host, transport.port);
     let log_file_for_msg = boot
         .effective_log_file
         .as_ref()
         .map(|p| p.display().to_string());
-    let host = config.host;
-    let port = config.port;
+    let host = transport.host;
+    let port = transport.port;
     let log_file = boot.effective_log_file;
     let mcp_server_count = boot.host_services.mcp_server_count;
     let mcp_manager = boot.mcp_manager;
@@ -2294,12 +1430,12 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
 }
 
 /// Launches the browser-free native macOS CoreAudio `VoiceProcessingIO` full-duplex resident
-/// runtime (`lfm3-duplex live-native`, `#83`), reusing the exact same `DuplexHost` +
-/// `TurnStateCore` + `SessionPort` + `MacOsCoreAudioVpioAdapter` + `VoiceMemPolicyHook` stack
-/// with graceful Ctrl+C shutdown.
+/// runtime (`lfm3-duplex live-native`, `#83`), reusing the exact same single-owner
+/// `DuplexSessionHost` + `TurnStateCore` + `SessionPort` + `MacOsCoreAudioVpioAdapter` +
+/// `VoiceMemPolicyHook` stack with graceful Ctrl+C shutdown.
 pub fn live_native(config: LiveNativeConfig) -> Result<()> {
-    config.run_spec.validate()?;
-    let _ = config.run_spec.front_model_policy()?;
+    config.runtime.run_spec.validate()?;
+    let _ = config.runtime.run_spec.front_model_policy()?;
     #[cfg(not(target_os = "macos"))]
     {
         let _ = config;
@@ -2310,31 +1446,11 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let vpio_cfg = config.vpio;
+        let LiveNativeConfig { runtime, transport } = config;
+        let vpio_cfg = transport.vpio;
         let capture_profile = CaptureProfile::from_native_aec_mode(vpio_cfg.aec_mode);
         let echo_guard_cfg = capture_profile.echo_guard_config();
-        let boot = bootstrap_p1a_runtime(
-            "live-native",
-            config.model_dir,
-            config.gates_path,
-            config.device,
-            config.run_spec,
-            capture_profile,
-            config.live_mic_conditioner,
-            config.voiceprint,
-            config.speaker_model,
-            config.tools_enabled,
-            config.mcp_config,
-            config.backend_delegation,
-            config.log_file,
-            config.dump_route_features,
-            config.flywheel_dir,
-            config.no_flywheel_audio,
-            config.flywheel_audio_max_mb,
-            config.asr_sidecar_model,
-            config.asr_sidecar_backend,
-            config.voice_mem,
-        )?;
+        let boot = bootstrap_p1a_runtime("live-native", capture_profile, runtime)?;
         let log_file_for_msg = boot
             .effective_log_file
             .as_ref()
@@ -2349,7 +1465,7 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
         );
 
         boot.rt.block_on(async move {
-            let mut transport = MacOsCoreAudioVpioAdapter::open(vpio_cfg)?;
+            let transport = MacOsCoreAudioVpioAdapter::open(vpio_cfg)?;
             let info = transport.info();
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let ctrl_c_task = tokio::spawn(async move {
@@ -2392,14 +1508,12 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
                 boot.session,
                 boot.exec_runtime,
                 boot.host_services,
-                &mut transport,
-                MacOsCoreAudioVpioAdapter::is_uplink_empty,
+                Box::new(transport),
                 log_file,
                 Some(shutdown_rx),
             )
             .await;
             ctrl_c_task.abort();
-            drop(transport);
             if let Some(mgr) = mcp_manager {
                 mgr.shutdown().await;
             }
@@ -2425,9 +1539,15 @@ mod tests {
         http_codec::{pcm_f32_to_le_i16_bytes, read_http_head_async, write_json_response_async},
         live_history::LiveHistoryEntry,
         model_escalation::{EscalationRequest, EscalationStreamEvent, ModelEscalationConfig},
-        p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
+        p1a_protocol::{
+            AsyncTaskStatus, P1aHealthResponse, P1aServerMessage, ToolExecMode, ToolSideEffect,
+        },
         p1a_run_spec::{P1aBackend, P1aPrecision},
         p1a_stepper::{ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance},
+        p1a_transport::write_ws_close_async,
+        protocol::{
+            AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS,
+        },
         tool_router::REQUEST_TOOL_TRIGGER_NAME,
         tool_runtime::CANCELLED_BARGE_IN_TOOL_RESPONSE,
     };
@@ -2437,7 +1557,10 @@ mod tests {
         net::TcpStream,
         time::{SystemTime, UNIX_EPOCH},
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::tcp::{OwnedReadHalf, OwnedWriteHalf},
+    };
 
     fn test_gate_cfg() -> P1aGateConfigV2 {
         P1aGateConfigV2 {
@@ -2826,7 +1949,6 @@ mod tests {
             outcome: out5,
         });
 
-        let (epoch_tx, _epoch_rx) = watch::channel(1u64);
         let exec_runtime = Arc::new(ExecutionRuntime::default());
         let host_services = P1aHostServices::default();
         let meta = P1aServerMetadata {
@@ -2847,27 +1969,17 @@ mod tests {
             tools_enabled: true,
             tool_count: 1,
         };
-        let mut slot = HostSlot::new(&meta, &host_services);
-        slot.enter_session();
-        slot.enter_session();
-        let state = P1aServerState {
-            meta,
-            started_at: Instant::now(),
-            active_ws_epoch: Arc::new(AtomicU64::new(1)),
-            epoch_tx,
-            session_reload_gate: Arc::new(TokioRwLock::new(())),
-            host_slot: Arc::new(Mutex::new(slot)),
-            pending_announcements_gauge: Arc::new(AtomicUsize::new(0)),
-            event_logger: logger,
-            route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
-            flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
+        let (host_handle, host_task) = DuplexSessionHost::spawn(
+            meta.clone(),
             session,
             exec_runtime,
             host_services,
-        };
-        let health = build_health_payload(&state);
+            Some(log_path.clone()),
+        )
+        .unwrap();
+        let health = build_health_payload(&meta, &host_handle.health_snapshot().await.unwrap());
         assert_eq!(health["ok"], true);
-        assert_eq!(health["active_connections"], 2);
+        assert_eq!(health["active_connections"], 0);
         assert_eq!(health["session_state"], "LISTENING");
         assert_eq!(health["completed_turns"], 1);
         assert_eq!(health["barge_in_total"], 1);
@@ -2884,11 +1996,13 @@ mod tests {
         );
         assert_eq!(health["log_file"], log_path.display().to_string());
 
+        host_handle.shutdown().await.unwrap();
+        let _ = host_task.await.unwrap();
         let _ = std::fs::remove_file(&log_path);
     }
 
-    #[test]
-    fn health_and_ready_wire_json_preserve_exact_keys_and_values() {
+    #[tokio::test]
+    async fn health_and_ready_wire_json_preserve_exact_keys_and_values() {
         let meta = P1aServerMetadata {
             model_name: "v19_merged_model".into(),
             gates_name: "gates.safetensors".into(),
@@ -2916,28 +2030,18 @@ mod tests {
             tools_enabled: true,
             tool_count: 1,
         };
-        let (epoch_tx, _epoch_rx) = watch::channel(1u64);
-        let exec_runtime = Arc::new(ExecutionRuntime::default());
-        let host_services = P1aHostServices::default();
-        let mut slot = HostSlot::new(&meta, &host_services);
-        slot.enter_session();
-        let state = P1aServerState {
-            meta: meta.clone(),
-            started_at: Instant::now(),
-            active_ws_epoch: Arc::new(AtomicU64::new(1)),
-            epoch_tx,
-            session_reload_gate: Arc::new(TokioRwLock::new(())),
-            host_slot: Arc::new(Mutex::new(slot)),
-            pending_announcements_gauge: Arc::new(AtomicUsize::new(0)),
-            event_logger: Arc::new(EventLogger::open(None).unwrap()),
-            route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
-            flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
-            session: spawn_idle_test_port(0.45),
-            exec_runtime,
-            host_services,
-        };
+        let (host_handle, host_task) = DuplexSessionHost::spawn(
+            meta.clone(),
+            spawn_idle_test_port(0.45),
+            Arc::new(ExecutionRuntime::default()),
+            P1aHostServices::default(),
+            None,
+        )
+        .unwrap();
 
-        let health = build_health_payload(&state);
+        let health = build_health_payload(&meta, &host_handle.health_snapshot().await.unwrap());
+        host_handle.shutdown().await.unwrap();
+        let _ = host_task.await.unwrap();
         let health_keys: BTreeSet<&str> = health
             .as_object()
             .unwrap()
@@ -3057,29 +2161,33 @@ mod tests {
     #[test]
     fn serve_p1a_rejects_invalid_run_spec_before_loading_model() {
         let cfg = P1aServerConfig {
-            model_dir: PathBuf::from("/nonexistent/model"),
-            gates_path: PathBuf::from("/nonexistent/gates.safetensors"),
-            host: "127.0.0.1".into(),
-            port: 0,
-            device: Device::flex(),
-            run_spec: P1aRunSpec {
-                audio_temperature: 5.0,
-                ..P1aRunSpec::default()
+            runtime: DuplexRuntimeConfig {
+                model_dir: PathBuf::from("/nonexistent/model"),
+                gates_path: PathBuf::from("/nonexistent/gates.safetensors"),
+                device: Device::flex(),
+                run_spec: P1aRunSpec {
+                    audio_temperature: 5.0,
+                    ..P1aRunSpec::default()
+                },
+                live_mic_conditioner: LiveMicConditionerConfig::default(),
+                tools_enabled: true,
+                mcp_config: None,
+                backend_delegation: BackendDelegationConfig::default(),
+                log_file: None,
+                dump_route_features: None,
+                flywheel_dir: None,
+                no_flywheel_audio: false,
+                flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
+                asr_sidecar_model: None,
+                asr_sidecar_backend: R2t2SidecarBackend::Auto,
+                voice_mem: None,
+                voiceprint: None,
+                speaker_model: None,
             },
-            live_mic_conditioner: LiveMicConditionerConfig::default(),
-            tools_enabled: true,
-            mcp_config: None,
-            backend_delegation: BackendDelegationConfig::default(),
-            log_file: None,
-            dump_route_features: None,
-            flywheel_dir: None,
-            no_flywheel_audio: false,
-            flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
-            asr_sidecar_model: None,
-            asr_sidecar_backend: R2t2SidecarBackend::Auto,
-            voice_mem: None,
-            voiceprint: None,
-            speaker_model: None,
+            transport: WebSocketServeConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+            },
         };
         let err = serve_p1a(cfg).unwrap_err();
         assert!(

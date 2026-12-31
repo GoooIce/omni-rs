@@ -21,9 +21,7 @@ pub use cap::{
     FillerPlay, HarnessReload, PermissionCommit, RunAsr, SpeakCommit, StepAudio, SummaryCommit,
     TurnEpoch,
 };
-pub use host::{
-    ActiveHost, DuplexHost, HostHarnessSnapshot, HostState, IdleHost, LeaveActiveOutcome,
-};
+pub use host::{ActiveHost, DuplexHost, HostHarnessSnapshot, HostState, IdleHost};
 pub use job_ledger::{
     ARTIFACT_FOLD_THRESHOLD_BYTES, ArtifactRef, ExecCommand, ExecEvent, ExecReject, ExecutionTier,
     JobId, JobStartSpec, MAX_TIER1_SINGLE_TOOL_BUDGET_MS, MAX_TIER1_TOOL_ROUNDS,

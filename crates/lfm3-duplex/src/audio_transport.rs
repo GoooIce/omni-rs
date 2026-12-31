@@ -150,6 +150,7 @@ pub struct WebSocketBrowserAdapter {
     min_playable_epoch: Arc<AtomicU64>,
     flush_count: u64,
     disconnect_reason: Option<String>,
+    pending_close_ack: Option<oneshot::Receiver<std::io::Result<()>>>,
     closed: bool,
 }
 
@@ -237,6 +238,7 @@ impl WebSocketBrowserAdapter {
             min_playable_epoch,
             flush_count: 0,
             disconnect_reason: None,
+            pending_close_ack: None,
             closed: false,
         }
     }
@@ -271,6 +273,13 @@ impl DuplexAudioTransport for WebSocketBrowserAdapter {
             if self.closed {
                 return None;
             }
+            if let Some(rx) = self.pending_close_ack.as_mut() {
+                let _ = rx.await;
+                self.pending_close_ack = None;
+                self.disconnect_reason = Some("client_close".to_string());
+                self.closed = true;
+                return None;
+            }
             loop {
                 let msg = match self.ws_in_rx.recv().await {
                     Some(Ok(Some(m))) => m,
@@ -289,7 +298,11 @@ impl DuplexAudioTransport for WebSocketBrowserAdapter {
                     WsMessage::Close => {
                         let (ack_tx, ack_rx) = oneshot::channel();
                         if self.ws_out_tx.send(WsOutCmd::Close { ack: ack_tx }).is_ok() {
-                            let _ = ack_rx.await;
+                            self.pending_close_ack = Some(ack_rx);
+                            if let Some(rx) = self.pending_close_ack.as_mut() {
+                                let _ = rx.await;
+                            }
+                            self.pending_close_ack = None;
                         }
                         self.disconnect_reason = Some("client_close".to_string());
                         self.closed = true;

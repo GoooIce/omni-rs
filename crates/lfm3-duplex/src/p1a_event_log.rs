@@ -16,6 +16,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::{Value, json};
 
 use crate::{
@@ -494,6 +495,7 @@ impl EventLogger {
         self.path.as_ref().map(|p| p.display().to_string())
     }
 
+    #[cfg(test)]
     pub(crate) fn log(&self, ws_epoch: u64, event: &str, data: Value) {
         let Ok(mut guard) = self.writer.lock() else {
             return;
