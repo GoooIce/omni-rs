@@ -207,7 +207,8 @@ impl ShortConv {
         };
         let input = {
             #[cfg(any(feature = "wgpu", feature = "metal"))]
-            let fused_out = if n == 1 && self.bias.is_none() && self.kernel > 1 {
+            let fused_out = if (1..=4).contains(&n) && self.bias.is_none() && self.kernel > 1 {
+                let context = self.kernel - 1;
                 if let Some(prev_state) = state.take() {
                     if let Some((out, next_state)) = crate::metal_ops::try_short_conv_decode_f16(
                         &projected,
@@ -218,6 +219,23 @@ impl ShortConv {
                         Some(out)
                     } else {
                         *state = Some(prev_state);
+                        None
+                    }
+                } else if crate::metal_ops::can_short_conv_decode_f16(
+                    &projected,
+                    &self.weight,
+                    context,
+                ) {
+                    let zeros =
+                        Tensor::zeros([1, h, context], (&projected.device(), projected.dtype()));
+                    if let Some((out, next_state)) = crate::metal_ops::try_short_conv_decode_f16(
+                        &projected,
+                        &zeros,
+                        &self.weight,
+                    ) {
+                        *state = Some(next_state);
+                        Some(out)
+                    } else {
                         None
                     }
                 } else {
@@ -519,5 +537,291 @@ impl Attention {
                 pass_ctx,
             )
         }
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    #[test]
+    fn short_conv_fused_metal_f16_matches_portable_burn_for_n_1_to_4() {
+        let cpu = Device::flex();
+        let metal = omni_r2t2::metal_device();
+        for &(h, ctx) in &[(16usize, 6usize), (256, 2), (512, 3)] {
+            let kernel = ctx + 1;
+            let weight_vals: Vec<f32> = (0..h * kernel)
+                .map(|i| ((i * 17 + 5) as f32 * 0.037).sin() * 0.4)
+                .collect();
+            let weight_cpu =
+                Tensor::<3>::from_data(TensorData::new(weight_vals.clone(), [h, 1, kernel]), &cpu);
+            let weight_metal =
+                Tensor::<3>::from_data(TensorData::new(weight_vals, [h, 1, kernel]), &metal)
+                    .cast(FloatDType::F16);
+
+            let state_vals: Vec<f32> = (0..h * ctx)
+                .map(|i| ((i * 13 + 3) as f32 * 0.051).cos() * 0.6)
+                .collect();
+
+            for n in 1..=4usize {
+                let proj_vals: Vec<f32> = (0..n * 3 * h)
+                    .map(|i| ((i * 23 + n * 41 + 7) as f32 * 0.043).sin() * 0.7)
+                    .collect();
+
+                let proj_cpu =
+                    Tensor::<3>::from_data(TensorData::new(proj_vals.clone(), [1, n, 3 * h]), &cpu);
+                let state_cpu =
+                    Tensor::<3>::from_data(TensorData::new(state_vals.clone(), [1, h, ctx]), &cpu);
+                // Portable Burn reference on CPU F32.
+                let b = proj_cpu.clone().slice([0..1, 0..n, 0..h]);
+                let c = proj_cpu.clone().slice([0..1, 0..n, h..2 * h]);
+                let v = proj_cpu.slice([0..1, 0..n, 2 * h..3 * h]);
+                let bv = (b * v).swap_dims(1, 2);
+                let joined = Tensor::cat(vec![state_cpu, bv], 2);
+                let ref_next_state = joined.clone().slice([0..1, 0..h, n..n + ctx]);
+                let ref_out = c * module::conv1d(
+                    joined,
+                    weight_cpu.clone(),
+                    None,
+                    ConvOptions::new([1], [0], [1], h),
+                )
+                .swap_dims(1, 2);
+
+                let proj_metal =
+                    Tensor::<3>::from_data(TensorData::new(proj_vals, [1, n, 3 * h]), &metal)
+                        .cast(FloatDType::F16);
+                let state_metal = Tensor::<3>::from_data(
+                    TensorData::new(state_vals.clone(), [1, h, ctx]),
+                    &metal,
+                )
+                .cast(FloatDType::F16);
+                let (act_out, act_next_state) = crate::metal_ops::try_short_conv_decode_f16(
+                    &proj_metal,
+                    &state_metal,
+                    &weight_metal,
+                )
+                .expect("fused Metal FP16 ShortConv kernel must accept n in 1..=4");
+
+                let to_vec =
+                    |t: Tensor<3>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+                let max_err = |a: &[f32], b: &[f32]| -> f32 {
+                    assert_eq!(a.len(), b.len());
+                    a.iter()
+                        .zip(b)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0_f32, f32::max)
+                };
+                let out_err = max_err(&to_vec(act_out), &to_vec(ref_out));
+                let state_err = max_err(&to_vec(act_next_state), &to_vec(ref_next_state));
+                eprintln!(
+                    "short_conv fused (h={h}, ctx={ctx}, n={n}): out_err={out_err:.6}, state_err={state_err:.6}"
+                );
+                assert!(
+                    out_err < 1e-3 && state_err < 1e-3,
+                    "short_conv mismatch h={h} ctx={ctx} n={n}: out_err={out_err}, state_err={state_err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "interleaved Metal micro-benchmark for ShortConv n=2 and COW DecodeCache"]
+    fn bench_short_conv_n2_and_cow_decode_cache_metal() {
+        use std::time::Instant;
+        let metal = omni_r2t2::metal_device();
+
+        // 1. Interleaved A/B: ShortConv n=2 (h=2048, ctx=2, LFM3-Omni production shape), 160 steps.
+        let (h, ctx, n) = (2048usize, 2usize, 2usize);
+        let kernel = ctx + 1;
+        let projected = Tensor::<3>::zeros([1, n, 3 * h], (&metal, burn::tensor::DType::F16));
+        let init_state = Tensor::<3>::zeros([1, h, ctx], (&metal, burn::tensor::DType::F16));
+        let weight = Tensor::<3>::zeros([h, 1, kernel], (&metal, burn::tensor::DType::F16));
+        let sync = |t: &Tensor<3>| {
+            let _ = t
+                .clone()
+                .slice([0..1, 0..1, 0..1])
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .unwrap();
+        };
+        let run_fused = |iters: usize| -> f64 {
+            let mut st = init_state.clone();
+            let mut last = projected.clone().slice([0..1, 0..n, 0..h]);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let (out, next) =
+                    crate::metal_ops::try_short_conv_decode_f16(&projected, &st, &weight).unwrap();
+                last = out;
+                st = next;
+            }
+            sync(&last);
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        let run_portable = |iters: usize| -> f64 {
+            let mut st = init_state.clone();
+            let mut last = projected.clone().slice([0..1, 0..n, 0..h]);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let b = projected.clone().slice([0..1, 0..n, 0..h]);
+                let c = projected.clone().slice([0..1, 0..n, h..2 * h]);
+                let v = projected.clone().slice([0..1, 0..n, 2 * h..3 * h]);
+                let bv = (b * v).swap_dims(1, 2);
+                let joined = Tensor::cat(vec![st, bv], 2);
+                st = joined.clone().slice([0..1, 0..h, n..n + ctx]);
+                let conv = module::conv1d(
+                    joined,
+                    weight.clone(),
+                    None,
+                    ConvOptions::new([1], [0], [1], h),
+                );
+                last = c * conv.swap_dims(1, 2);
+            }
+            sync(&last);
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        // Warmup
+        let _ = run_fused(16);
+        let _ = run_portable(16);
+        let iters = 160usize;
+        let mut fused_ms = Vec::new();
+        let mut port_ms = Vec::new();
+        for _ in 0..3 {
+            port_ms.push(run_portable(iters));
+            fused_ms.push(run_fused(iters));
+        }
+        eprintln!(
+            "BENCH ShortConv n=2 (h=2048, ctx=2, {iters} steps): portable_ms={port_ms:?}, fused_ms={fused_ms:?}"
+        );
+
+        // 2. Interleaved A/B: 8 paged attention layers @ L=1024+4 tokens (65 pages/layer),
+        //    snapshot + restore + 1 decode step: deep_clone vs cow_clone.
+        let layers = 8usize;
+        let kv_heads = 8usize;
+        let q_heads = 32usize;
+        let head_dim = 64usize;
+        let prefix_len = 1028usize; // 64 full pages + 4-token partial tail page
+        let q_chunk = Tensor::<4>::zeros(
+            [1, q_heads, 16, head_dim],
+            (&metal, burn::tensor::DType::F16),
+        );
+        let kv_chunk = Tensor::<4>::zeros(
+            [1, kv_heads, 16, head_dim],
+            (&metal, burn::tensor::DType::F16),
+        );
+        let q_tail = Tensor::<4>::zeros(
+            [1, q_heads, 4, head_dim],
+            (&metal, burn::tensor::DType::F16),
+        );
+        let kv_tail = Tensor::<4>::zeros(
+            [1, kv_heads, 4, head_dim],
+            (&metal, burn::tensor::DType::F16),
+        );
+        let q_dec = Tensor::<4>::zeros(
+            [1, q_heads, 1, head_dim],
+            (&metal, burn::tensor::DType::F16),
+        );
+        let kv_dec = Tensor::<4>::zeros(
+            [1, kv_heads, 1, head_dim],
+            (&metal, burn::tensor::DType::F16),
+        );
+        let build_caches = || -> Vec<DecodeCache> {
+            let mut caches: Vec<DecodeCache> =
+                (0..layers).map(|_| DecodeCache::new(true)).collect();
+            for c in &mut caches {
+                let mut pos = 0;
+                while pos + 16 <= 1024 {
+                    let _ = c.forward(
+                        q_chunk.clone(),
+                        kv_chunk.clone(),
+                        kv_chunk.clone(),
+                        AttentionOptions {
+                            causal: true,
+                            offset: pos,
+                            ..Default::default()
+                        },
+                    );
+                    pos += 16;
+                }
+                let out = c.forward(
+                    q_tail.clone(),
+                    kv_tail.clone(),
+                    kv_tail.clone(),
+                    AttentionOptions {
+                        causal: true,
+                        offset: pos,
+                        ..Default::default()
+                    },
+                );
+                let _ = out
+                    .slice([0..1, 0..1, 0..1, 0..1])
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+            }
+            caches
+        };
+        let sync4 = |t: &Tensor<4>| {
+            let _ = t
+                .clone()
+                .slice([0..1, 0..1, 0..1, 0..1])
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .unwrap();
+        };
+        let base_caches = build_caches();
+        let mut deep_ms = Vec::new();
+        let mut cow_ms = Vec::new();
+        let mut cow_copies_total = 0u64;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let snap: Vec<DecodeCache> = base_caches.iter().map(DecodeCache::deep_clone).collect();
+            let mut restored: Vec<DecodeCache> = snap.iter().map(DecodeCache::deep_clone).collect();
+            let mut last = q_dec.clone();
+            for c in &mut restored {
+                last = c.forward(
+                    q_dec.clone(),
+                    kv_dec.clone(),
+                    kv_dec.clone(),
+                    AttentionOptions {
+                        causal: true,
+                        offset: prefix_len,
+                        ..Default::default()
+                    },
+                );
+            }
+            sync4(&last);
+            deep_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let snap_cow: Vec<DecodeCache> =
+                base_caches.iter().map(DecodeCache::cow_clone).collect();
+            let mut restored_cow: Vec<DecodeCache> =
+                snap_cow.iter().map(DecodeCache::cow_clone).collect();
+            let mut last_cow = q_dec.clone();
+            let copies_before: u64 = restored_cow.iter().map(DecodeCache::cow_page_copies).sum();
+            for c in &mut restored_cow {
+                last_cow = c.forward(
+                    q_dec.clone(),
+                    kv_dec.clone(),
+                    kv_dec.clone(),
+                    AttentionOptions {
+                        causal: true,
+                        offset: prefix_len,
+                        ..Default::default()
+                    },
+                );
+            }
+            sync4(&last_cow);
+            cow_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            let copies_after: u64 = restored_cow.iter().map(DecodeCache::cow_page_copies).sum();
+            cow_copies_total = copies_after - copies_before;
+        }
+        eprintln!(
+            "BENCH DecodeCache 8L@1028tok (65 pages/L) snap+restore+1decode: deep_clone_ms={deep_ms:?} (1040 page copies), cow_clone_ms={cow_ms:?} ({cow_copies_total} tail page copies)"
+        );
     }
 }
