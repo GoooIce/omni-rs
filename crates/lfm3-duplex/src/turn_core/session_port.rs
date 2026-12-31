@@ -12,7 +12,7 @@ use crate::{
     background_tasks::PendingAnnouncement,
     error::Result,
     execution_harness::ExecutionHarness,
-    live_mic::SessionSummaryJob,
+    live_history::SessionSummaryJob,
     live_session::{
         ConversationContextSnapshot, LiveP1aChunkOutput, LiveSessionRuntimeStats,
         LiveUserTranscript,
@@ -80,6 +80,7 @@ pub enum SessionAction {
     StepChunk {
         cap: ActionCap<StepAudio>,
         pcm_16k: Vec<f32>,
+        media_ref_16k: Option<Vec<f32>>,
     },
     RunPostTurnAsr {
         cap: ActionCap<RunAsr>,

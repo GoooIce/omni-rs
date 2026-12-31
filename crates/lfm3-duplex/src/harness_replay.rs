@@ -27,7 +27,7 @@ use crate::{
     },
     error::{DuplexError, Result},
     execution_harness::ExecutionHarness,
-    live_mic::LiveHistoryEntry,
+    live_history::LiveHistoryEntry,
     model_escalation::{
         UserUtteranceSignals, build_escalation_system_prompt_with_harness,
         classify_conversation_context_with_harness,

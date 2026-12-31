@@ -1169,6 +1169,8 @@ mod tests {
             barge_in_interrupted_source: None,
             barge_in_spoken_prefix: None,
             interface_mismatch: None,
+            playback_gain: None,
+            acoustic_trace: Default::default(),
         };
         logger.log_chunk_observability_with_audio(1, &base_out, None);
 

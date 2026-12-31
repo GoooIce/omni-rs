@@ -13,6 +13,7 @@ use std::{
 };
 
 use crate::{
+    acoustic_frontend::PlaybackGainDirective,
     background_tasks::{
         CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME, MAX_BACKEND_HISTORY_TURNS,
         MAX_CONCURRENT_BACKGROUND_TASKS, PROACTIVE_ANNOUNCEMENT_IDLE_MS, PendingAnnouncement,
@@ -232,6 +233,7 @@ pub enum TransportIngress {
         seq: u64,
         dropped_before: u64,
         pcm_16k: Vec<f32>,
+        media_ref_16k: Option<Vec<f32>>,
         capture_ts_ms: u64,
         inbound_queue_empty: bool,
     },
@@ -246,6 +248,8 @@ pub enum TransportEgress {
     AudioPcm24k(Vec<f32>),
     AudioPcm24kI16(Vec<i16>),
     FlushPlayback,
+    /// Smooth playback gain ramp directive (`SoftDuck` / `Resume` / `RestoreUnity`).
+    PlaybackGain(PlaybackGainDirective),
     CloseSuperseded,
 }
 
@@ -839,12 +843,13 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 pcm_16k,
                 inbound_queue_empty,
             } => {
-                self.enqueue_uplink_audio_chunk(now_ms, pcm_16k, inbound_queue_empty, delta);
+                self.enqueue_uplink_audio_chunk(now_ms, pcm_16k, None, inbound_queue_empty, delta);
             }
             TransportIngress::UplinkAudioChunk {
                 seq,
                 dropped_before,
                 pcm_16k,
+                media_ref_16k,
                 capture_ts_ms,
                 inbound_queue_empty,
             } => {
@@ -877,7 +882,13 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                         },
                     );
                 }
-                self.enqueue_uplink_audio_chunk(now_ms, pcm_16k, inbound_queue_empty, delta);
+                self.enqueue_uplink_audio_chunk(
+                    now_ms,
+                    pcm_16k,
+                    media_ref_16k,
+                    inbound_queue_empty,
+                    delta,
+                );
             }
             TransportIngress::Control(ctrl) => {
                 self.handle_control(now_ms, ctrl, delta);
@@ -889,6 +900,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         &mut self,
         now_ms: u64,
         pcm_16k: Vec<f32>,
+        media_ref_16k: Option<Vec<f32>>,
         inbound_queue_empty: bool,
         delta: &mut TurnDelta,
     ) {
@@ -912,6 +924,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             .push(TurnEffect::Session(SessionAction::StepChunk {
                 cap,
                 pcm_16k,
+                media_ref_16k,
             }));
     }
 
@@ -1255,6 +1268,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 .push(TurnEffect::Session(SessionAction::StepChunk {
                     cap,
                     pcm_16k: vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK],
+                    media_ref_16k: None,
                 }));
         }
     }
@@ -2192,6 +2206,9 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
     fn emit_chunk_output(&mut self, now_ms: u64, out: &LiveP1aChunkOutput, delta: &mut TurnDelta) {
         if out.flush_playback {
             delta.egress.push(TransportEgress::FlushPlayback);
+        }
+        if let Some(directive) = out.playback_gain {
+            delta.egress.push(TransportEgress::PlaybackGain(directive));
         }
         delta.egress.push(TransportEgress::Control(
             P1aServerMessage::from_chunk_output(out),

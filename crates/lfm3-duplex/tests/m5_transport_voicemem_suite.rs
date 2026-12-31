@@ -329,6 +329,7 @@ fn turn_state_core_reports_uplink_dropped_before_to_events_jsonl_and_rejects_non
             seq: 1,
             dropped_before: 0,
             pcm_16k: vec![0.0; AUDIO_IN_SAMPLES_PER_CHUNK],
+            media_ref_16k: None,
             capture_ts_ms: 160,
             inbound_queue_empty: true,
         },
@@ -346,6 +347,7 @@ fn turn_state_core_reports_uplink_dropped_before_to_events_jsonl_and_rejects_non
             seq: 2,
             dropped_before: 3,
             pcm_16k: vec![0.0; AUDIO_IN_SAMPLES_PER_CHUNK],
+            media_ref_16k: None,
             capture_ts_ms: 640,
             inbound_queue_empty: true,
         },
@@ -382,6 +384,7 @@ fn turn_state_core_reports_uplink_dropped_before_to_events_jsonl_and_rejects_non
             seq: 2,
             dropped_before: 0,
             pcm_16k: vec![0.0; AUDIO_IN_SAMPLES_PER_CHUNK],
+            media_ref_16k: None,
             capture_ts_ms: 800,
             inbound_queue_empty: true,
         },
@@ -585,6 +588,8 @@ fn voicemem_policy_hook_mounts_on_turn_core_and_preserves_adr0020_zero_control_r
         barge_in_interrupted_source: None,
         barge_in_spoken_prefix: None,
         interface_mismatch: None,
+        playback_gain: None,
+        acoustic_trace: Default::default(),
     };
     out.turn_id = 1;
     let d_pre = core.reduce(TurnEvent::SessionDone {
@@ -877,6 +882,8 @@ fn live_native_rejects_invalid_run_spec_before_opening_audio_or_model() {
         asr_sidecar_model: None,
         asr_sidecar_backend: R2t2SidecarBackend::Auto,
         voice_mem: None,
+        voiceprint: None,
+        speaker_model: None,
         vpio: MacOsVpioConfig::default(),
     };
     let err = live_native(cfg).unwrap_err();

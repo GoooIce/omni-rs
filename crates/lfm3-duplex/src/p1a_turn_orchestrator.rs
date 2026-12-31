@@ -366,6 +366,7 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         seq: u64,
         dropped_before: u64,
         pcm_16k: Vec<f32>,
+        media_ref_16k: Option<Vec<f32>>,
         capture_ts_ms: u64,
         inbound_queue_empty: bool,
     ) -> Vec<ShellEgressAction> {
@@ -375,6 +376,7 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
                 seq,
                 dropped_before,
                 pcm_16k,
+                media_ref_16k,
                 capture_ts_ms,
                 inbound_queue_empty,
             },
@@ -431,6 +433,11 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
                     }
                     TransportEgress::FlushPlayback => {
                         outgoing.push(ShellEgressAction::FlushPlayback { turn_epoch });
+                    }
+                    TransportEgress::PlaybackGain(directive) => {
+                        outgoing.push(ShellEgressAction::Send(DownlinkPacket::PlaybackGain(
+                            directive,
+                        )));
                     }
                     TransportEgress::CloseSuperseded => {
                         outgoing.push(ShellEgressAction::Send(DownlinkPacket::CloseSuperseded));

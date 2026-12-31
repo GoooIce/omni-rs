@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::{
+    acoustic_frontend::PlaybackGainDirective,
     audio_transport::{DownlinkPacket, DuplexAudioTransport, TransportFuture, UplinkPacket},
     error::{DuplexError, Result},
     p1a_protocol::P1aClientControl,
@@ -499,7 +500,198 @@ impl BoundedUplinkChunkRing {
     }
 }
 
-/// Lock-free fixed-capacity SPSC downlink playback ring supporting O(1) atomic `flush_playback`.
+/// Lock-free fixed-capacity SPSC ring of 160 ms 16 kHz external system-media reference chunks
+/// fed by macOS 14.2+ CoreAudio ProcessTap (or `VpioLoopbackDriver` in cross-platform CI).
+///
+/// Real-time callback invariant: zero locks, zero heap allocations.
+pub struct BoundedMediaRefRing {
+    slots: Box<[UplinkChunkSlot]>,
+    capacity: usize,
+    head: AtomicU64,
+    tail: AtomicU64,
+    total_dropped: AtomicU64,
+}
+
+impl BoundedMediaRefRing {
+    pub fn new(capacity_chunks: usize) -> Self {
+        let cap = capacity_chunks.max(2);
+        let slots: Vec<UplinkChunkSlot> = (0..cap).map(|_| UplinkChunkSlot::new()).collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            capacity: cap,
+            head: AtomicU64::new(0),
+            tail: AtomicU64::new(0),
+            total_dropped: AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        tail.saturating_sub(head) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn total_dropped(&self) -> u64 {
+        self.total_dropped.load(Ordering::Acquire)
+    }
+
+    /// Producer-side non-blocking push (safe inside CoreAudio RT IOProc callbacks).
+    pub fn try_push_chunk(&self, pcm_16k: &[f32]) -> bool {
+        debug_assert_eq!(pcm_16k.len(), AUDIO_IN_SAMPLES_PER_CHUNK);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.saturating_sub(head) >= self.capacity as u64 {
+            self.total_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let slot = &self.slots[(tail as usize) % self.capacity];
+        for (dst, &src) in slot.samples.iter().zip(pcm_16k.iter()) {
+            dst.store(src.to_bits(), Ordering::Relaxed);
+        }
+        self.tail.store(tail + 1, Ordering::Release);
+        true
+    }
+
+    /// Consumer-side non-blocking pop of one 160 ms 16 kHz system-media reference chunk.
+    pub fn try_pop_chunk(&self) -> Option<Vec<f32>> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head >= tail {
+            return None;
+        }
+        let slot = &self.slots[(head as usize) % self.capacity];
+        let mut pcm = Vec::with_capacity(AUDIO_IN_SAMPLES_PER_CHUNK);
+        for atom in slot.samples.iter() {
+            pcm.push(f32::from_bits(atom.load(Ordering::Relaxed)));
+        }
+        self.head.store(head + 1, Ordering::Release);
+        Some(pcm)
+    }
+}
+
+/// Pure-atomic lock-free per-sample linear playback gain ramp embedded inside [`BoundedPlaybackRing`].
+///
+/// Producer (`send_downlink(DownlinkPacket::PlaybackGain)` / `flush_atomic`) publishes target
+/// linear gain + ramp length + monotonic generation; single RT render consumer interpolates
+/// smoothly sample-by-sample with zero locks and zero heap allocations.
+struct AtomicGainRamp {
+    desired_target_bits: AtomicU32,
+    desired_ramp_samples: AtomicU32,
+    desired_gen: AtomicU64,
+    // Single-consumer RT state stored atomically so `pop_render_block(&self, ...)` remains `Sync`.
+    observed_gen: AtomicU64,
+    current_gain_bits: AtomicU32,
+    target_gain_bits: AtomicU32,
+    step_per_sample_bits: AtomicU32,
+    remaining_samples: AtomicU32,
+}
+
+impl AtomicGainRamp {
+    fn new_unity() -> Self {
+        let unity = 1.0_f32.to_bits();
+        Self {
+            desired_target_bits: AtomicU32::new(unity),
+            desired_ramp_samples: AtomicU32::new(0),
+            desired_gen: AtomicU64::new(0),
+            observed_gen: AtomicU64::new(0),
+            current_gain_bits: AtomicU32::new(unity),
+            target_gain_bits: AtomicU32::new(unity),
+            step_per_sample_bits: AtomicU32::new(0.0_f32.to_bits()),
+            remaining_samples: AtomicU32::new(0),
+        }
+    }
+
+    /// Producer-side non-blocking ramp request.
+    fn request_ramp(&self, target_linear: f32, ramp_samples: u32) {
+        let clamped = if target_linear.is_finite() {
+            target_linear.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.desired_target_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        self.desired_ramp_samples
+            .store(ramp_samples, Ordering::Relaxed);
+        self.desired_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Producer-side immediate unity restoration (called atomically inside `flush_atomic`).
+    fn reset_unity_atomic(&self) {
+        self.request_ramp(1.0, 0);
+    }
+
+    fn target_gain_linear(&self) -> f32 {
+        f32::from_bits(self.desired_target_bits.load(Ordering::Acquire))
+    }
+
+    fn current_gain_linear(&self) -> f32 {
+        f32::from_bits(self.current_gain_bits.load(Ordering::Acquire))
+    }
+
+    /// Consumer-side (RT render callback) lock-free per-sample linear interpolation over `out`.
+    fn apply_in_place(&self, out: &mut [f32]) {
+        let mut cur = f32::from_bits(self.current_gain_bits.load(Ordering::Relaxed));
+        let mut target = f32::from_bits(self.target_gain_bits.load(Ordering::Relaxed));
+        let mut step = f32::from_bits(self.step_per_sample_bits.load(Ordering::Relaxed));
+        let mut rem = self.remaining_samples.load(Ordering::Relaxed);
+
+        let want_gen = self.desired_gen.load(Ordering::Acquire);
+        let seen_gen = self.observed_gen.load(Ordering::Relaxed);
+        if want_gen != seen_gen {
+            target = f32::from_bits(self.desired_target_bits.load(Ordering::Relaxed));
+            rem = self.desired_ramp_samples.load(Ordering::Relaxed);
+            if rem == 0 {
+                cur = target;
+                step = 0.0;
+            } else {
+                step = (target - cur) / (rem as f32);
+            }
+            self.observed_gen.store(want_gen, Ordering::Relaxed);
+        }
+
+        if rem == 0 && (cur - 1.0).abs() < 1e-6 {
+            self.current_gain_bits
+                .store(1.0_f32.to_bits(), Ordering::Relaxed);
+            self.target_gain_bits
+                .store(target.to_bits(), Ordering::Relaxed);
+            self.step_per_sample_bits
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.remaining_samples.store(0, Ordering::Relaxed);
+            return;
+        }
+
+        for sample in out.iter_mut() {
+            if rem > 0 {
+                cur += step;
+                rem -= 1;
+                if rem == 0 {
+                    cur = target;
+                    step = 0.0;
+                }
+            }
+            *sample *= cur;
+        }
+
+        self.current_gain_bits
+            .store(cur.to_bits(), Ordering::Release);
+        self.target_gain_bits
+            .store(target.to_bits(), Ordering::Relaxed);
+        self.step_per_sample_bits
+            .store(step.to_bits(), Ordering::Relaxed);
+        self.remaining_samples.store(rem, Ordering::Relaxed);
+    }
+}
+
+/// Lock-free fixed-capacity SPSC downlink playback ring supporting O(1) atomic `flush_playback`
+/// and lock-free RT per-sample [`AtomicGainRamp`] for Soft-Duck / Resume.
 ///
 /// Producer is the async host loop (`send_downlink` / `flush_playback`); consumer is the real-time
 /// CoreAudio render callback thread (zero locks, zero heap allocations).
@@ -512,6 +704,7 @@ pub struct BoundedPlaybackRing {
     min_playable_epoch: AtomicU64,
     flush_count: AtomicU64,
     dropped_samples: AtomicU64,
+    gain_ramp: AtomicGainRamp,
 }
 
 impl BoundedPlaybackRing {
@@ -527,6 +720,7 @@ impl BoundedPlaybackRing {
             min_playable_epoch: AtomicU64::new(0),
             flush_count: AtomicU64::new(0),
             dropped_samples: AtomicU64::new(0),
+            gain_ramp: AtomicGainRamp::new_unity(),
         }
     }
 
@@ -555,6 +749,26 @@ impl BoundedPlaybackRing {
         self.dropped_samples.load(Ordering::Acquire)
     }
 
+    /// Applies a lock-free [`PlaybackGainDirective`] scaled to `output_sample_rate_hz`.
+    pub fn apply_gain_directive(
+        &self,
+        directive: PlaybackGainDirective,
+        output_sample_rate_hz: u32,
+    ) {
+        let ramp_samples =
+            ((u64::from(output_sample_rate_hz) * u64::from(directive.ramp_ms())) / 1_000) as u32;
+        self.gain_ramp
+            .request_ramp(directive.linear_gain(), ramp_samples);
+    }
+
+    pub fn current_gain_linear(&self) -> f32 {
+        self.gain_ramp.current_gain_linear()
+    }
+
+    pub fn target_gain_linear(&self) -> f32 {
+        self.gain_ramp.target_gain_linear()
+    }
+
     /// Producer-side non-blocking push fenced by `turn_epoch >= min_playable_epoch`.
     pub fn push_for_epoch(&self, turn_epoch: u64, pcm: &[f32]) -> usize {
         if pcm.is_empty() || turn_epoch < self.min_playable_epoch.load(Ordering::Acquire) {
@@ -578,16 +792,19 @@ impl BoundedPlaybackRing {
         to_write
     }
 
-    /// Atomically empties all queued playback audio in O(1) and fences out epochs `< turn_epoch`.
+    /// Atomically empties all queued playback audio in O(1), fences out epochs `< turn_epoch`,
+    /// and atomically restores playback gain to unity `1.0`.
     pub fn flush_atomic(&self, turn_epoch: u64) {
         self.min_playable_epoch
             .fetch_max(turn_epoch, Ordering::AcqRel);
         let snap_tail = self.tail.load(Ordering::Acquire);
         self.flush_cut.store(snap_tail, Ordering::Release);
+        self.gain_ramp.reset_unity_atomic();
         self.flush_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Consumer-side (CoreAudio render callback) lock-free pop into `out`.
+    /// Consumer-side (CoreAudio render callback) lock-free pop into `out`, applying per-sample
+    /// lock-free [`AtomicGainRamp`] linear interpolation.
     ///
     /// Fills any underrun or flushed tail with `0.0` silence. Returns `true` when the entire
     /// rendered block is silence (allowing `kAudioUnitRenderAction_OutputIsSilence`).
@@ -608,8 +825,45 @@ impl BoundedPlaybackRing {
         if n < out.len() {
             out[n..].fill(0.0);
         }
+        // Always advance gain ramp even across silence so unity reset / duck transitions settle promptly.
+        self.gain_ramp.apply_in_place(out);
         self.head.store(head, Ordering::Release);
         n == 0
+    }
+}
+
+struct MediaRefCaptureStage {
+    resampler: AntiAliasingResampler,
+    chunk_buf: Box<[f32; AUDIO_IN_SAMPLES_PER_CHUNK]>,
+    chunk_len: usize,
+    media_ring: Arc<BoundedMediaRefRing>,
+}
+
+impl MediaRefCaptureStage {
+    fn new(device_sample_rate_hz: u32, media_ring: Arc<BoundedMediaRefRing>) -> Result<Self> {
+        Ok(Self {
+            resampler: AntiAliasingResampler::new(device_sample_rate_hz, AUDIO_IN_SAMPLE_RATE)?,
+            chunk_buf: Box::new([0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK]),
+            chunk_len: 0,
+            media_ring,
+        })
+    }
+
+    fn ingest_device_frames(&mut self, device_pcm: &[f32]) -> usize {
+        let mut emitted = 0usize;
+        let chunk_buf = &mut *self.chunk_buf;
+        let chunk_len = &mut self.chunk_len;
+        let ring = &self.media_ring;
+        self.resampler.process_streaming(device_pcm, |s| {
+            chunk_buf[*chunk_len] = s;
+            *chunk_len += 1;
+            if *chunk_len == AUDIO_IN_SAMPLES_PER_CHUNK {
+                let _ = ring.try_push_chunk(chunk_buf.as_slice());
+                *chunk_len = 0;
+                emitted += 1;
+            }
+        });
+        emitted
     }
 }
 
@@ -659,6 +913,7 @@ impl CaptureStage {
 /// playback ring as live CoreAudio VPIO without requiring a physical microphone or speaker.
 pub struct VpioLoopbackDriver {
     capture: CaptureStage,
+    media_capture: MediaRefCaptureStage,
     downlink_ring: Arc<BoundedPlaybackRing>,
     uplink_notify: Arc<Notify>,
     control_tx: tokio::sync::mpsc::UnboundedSender<P1aClientControl>,
@@ -677,10 +932,34 @@ impl VpioLoopbackDriver {
         produced
     }
 
+    /// Injects device-rate external system-media PCM (e.g. 48 kHz mono `f32`) exactly as the
+    /// macOS 14.2+ CoreAudio ProcessTap RT IOProc callback does.
+    pub fn push_media_ref_device_pcm(&mut self, device_pcm: &[f32]) -> usize {
+        self.media_capture.ingest_device_frames(device_pcm)
+    }
+
+    /// Injects a pre-resampled 160 ms 16 kHz system-media reference chunk directly into
+    /// [`BoundedMediaRefRing`] for deterministic hardware-free CI verification.
+    pub fn push_media_ref_16k_chunk(&mut self, pcm_16k: &[f32]) -> bool {
+        self.media_capture.media_ring.try_push_chunk(pcm_16k)
+    }
+
     /// Pulls a device-rate playback buffer (e.g. 512 frames @ 48 kHz) exactly as CoreAudio's
     /// render callback does. Returns `true` when the entire block is silence (`0.0`).
     pub fn pull_speaker_device_pcm(&self, out_device_pcm: &mut [f32]) -> bool {
         self.downlink_ring.pop_render_block(out_device_pcm)
+    }
+
+    pub fn current_playback_gain_linear(&self) -> f32 {
+        self.downlink_ring.current_gain_linear()
+    }
+
+    pub fn target_playback_gain_linear(&self) -> f32 {
+        self.downlink_ring.target_gain_linear()
+    }
+
+    pub fn media_ref_buffered_chunks(&self) -> usize {
+        self.media_capture.media_ring.len()
     }
 
     /// Sends an out-of-band control command (e.g. `Reset` or `Ping`) to the duplex session.
@@ -729,10 +1008,11 @@ mod coreaudio_ffi {
     };
 
     use super::{
-        AUVoiceIOOtherAudioDuckingConfiguration, AudioObjectPropertyAddress, BoundedPlaybackRing,
-        BoundedUplinkChunkRing, CaptureStage, DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ,
+        AUVoiceIOOtherAudioDuckingConfiguration, AudioObjectPropertyAddress, BoundedMediaRefRing,
+        BoundedPlaybackRing, BoundedUplinkChunkRing, CaptureStage,
+        DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ,
         K_AU_VOICE_IO_PROPERTY_OTHER_AUDIO_DUCKING_CONFIGURATION, MacOsAecMode, MacOsVpioConfig,
-        downmix_interleaved_to_mono, expand_mono_to_interleaved,
+        MediaRefCaptureStage, downmix_interleaved_to_mono, expand_mono_to_interleaved,
     };
     use crate::error::{DuplexError, Result};
 
@@ -895,6 +1175,468 @@ mod coreaudio_ffi {
             io_data_size: *mut u32,
             out_data: *mut c_void,
         ) -> OSStatus;
+        fn AudioHardwareCreateAggregateDevice(
+            in_description: *const c_void,
+            out_device_id: *mut AudioObjectID,
+        ) -> OSStatus;
+        fn AudioHardwareDestroyAggregateDevice(in_device_id: AudioObjectID) -> OSStatus;
+        fn AudioDeviceCreateIOProcID(
+            in_device: AudioObjectID,
+            in_proc: AudioDeviceIOProc,
+            in_client_data: *mut c_void,
+            out_io_proc_id: *mut AudioDeviceIOProcID,
+        ) -> OSStatus;
+        fn AudioDeviceDestroyIOProcID(
+            in_device: AudioObjectID,
+            in_io_proc_id: AudioDeviceIOProcID,
+        ) -> OSStatus;
+        fn AudioDeviceStart(in_device: AudioObjectID, in_proc_id: AudioDeviceIOProcID) -> OSStatus;
+        fn AudioDeviceStop(in_device: AudioObjectID, in_proc_id: AudioDeviceIOProcID) -> OSStatus;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    }
+
+    type AudioDeviceIOProcID = *mut c_void;
+    type AudioDeviceIOProc = unsafe extern "C" fn(
+        in_device: AudioObjectID,
+        in_now: *const AudioTimeStamp,
+        in_input_data: *const AudioBufferList,
+        in_input_time: *const AudioTimeStamp,
+        out_output_data: *mut AudioBufferList,
+        in_output_time: *const AudioTimeStamp,
+        in_client_data: *mut c_void,
+    ) -> OSStatus;
+
+    type CreateProcessTapFn = unsafe extern "C" fn(
+        in_description: *mut c_void,
+        out_tap_id: *mut AudioObjectID,
+    ) -> OSStatus;
+    type DestroyProcessTapFn = unsafe extern "C" fn(in_tap_id: AudioObjectID) -> OSStatus;
+
+    const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+    const K_AUDIO_TAP_PROPERTY_UID: u32 = fourcc(b"tuid");
+    const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT: u32 = fourcc(b"inpt");
+    const K_AUDIO_TAP_MUTE_BEHAVIOR_UNMUTED: i64 = 0; // CATapUnmuted (0 dB zero ducking)
+
+    struct ProcessTapCallbackContext {
+        media_capture: MediaRefCaptureStage,
+        mono_scratch: Box<[f32; MAX_RT_CALLBACK_FRAMES]>,
+        stopped: AtomicBool,
+    }
+
+    // Real-time CoreAudio ProcessTap IOProc callback: zero locks, zero heap allocations.
+    unsafe extern "C" fn process_tap_io_proc(
+        _in_device: AudioObjectID,
+        _in_now: *const AudioTimeStamp,
+        in_input_data: *const AudioBufferList,
+        _in_input_time: *const AudioTimeStamp,
+        _out_output_data: *mut AudioBufferList,
+        _in_output_time: *const AudioTimeStamp,
+        in_client_data: *mut c_void,
+    ) -> OSStatus {
+        if in_client_data.is_null() || in_input_data.is_null() {
+            return 0;
+        }
+        let ctx = unsafe { &mut *(in_client_data as *mut ProcessTapCallbackContext) };
+        if ctx.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        let abl = unsafe { &*in_input_data };
+        if abl.number_buffers == 0 {
+            return 0;
+        }
+        let buf = &abl.buffers[0];
+        if buf.data.is_null() || buf.data_byte_size == 0 {
+            return 0;
+        }
+        let ch = (buf.number_channels as usize).max(1);
+        let total_samples = (buf.data_byte_size as usize) / std::mem::size_of::<f32>();
+        let frames = (total_samples / ch).min(MAX_RT_CALLBACK_FRAMES);
+        if frames == 0 {
+            return 0;
+        }
+        let interleaved =
+            unsafe { std::slice::from_raw_parts(buf.data as *const f32, frames * ch) };
+        let written = downmix_interleaved_to_mono(interleaved, ch, &mut ctx.mono_scratch[..frames]);
+        let _ = ctx
+            .media_capture
+            .ingest_device_frames(&ctx.mono_scratch[..written]);
+        0
+    }
+
+    unsafe fn objc_send_0(obj: *mut c_void, sel_name: &std::ffi::CStr) -> *mut c_void {
+        let sel = unsafe { sel_registerName(sel_name.as_ptr()) };
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel) }
+    }
+
+    unsafe fn objc_send_1_ptr(
+        obj: *mut c_void,
+        sel_name: &std::ffi::CStr,
+        arg: *mut c_void,
+    ) -> *mut c_void {
+        let sel = unsafe { sel_registerName(sel_name.as_ptr()) };
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel, arg) }
+    }
+
+    unsafe fn objc_send_1_i32(
+        obj: *mut c_void,
+        sel_name: &std::ffi::CStr,
+        arg: i32,
+    ) -> *mut c_void {
+        let sel = unsafe { sel_registerName(sel_name.as_ptr()) };
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel, arg) }
+    }
+
+    unsafe fn objc_send_1_i64_void(obj: *mut c_void, sel_name: &std::ffi::CStr, arg: i64) {
+        let sel = unsafe { sel_registerName(sel_name.as_ptr()) };
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, i64) =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel, arg) }
+    }
+
+    unsafe fn objc_send_1_bool_void(obj: *mut c_void, sel_name: &std::ffi::CStr, arg: u8) {
+        let sel = unsafe { sel_registerName(sel_name.as_ptr()) };
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel, arg) }
+    }
+
+    unsafe fn objc_send_2_ptr_void(
+        obj: *mut c_void,
+        sel_name: &std::ffi::CStr,
+        a1: *mut c_void,
+        a2: *mut c_void,
+    ) {
+        let sel = unsafe { sel_registerName(sel_name.as_ptr()) };
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel, a1, a2) }
+    }
+
+    unsafe fn nsstring_from_cstr(s: &std::ffi::CStr) -> *mut c_void {
+        let cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+        let sel = unsafe { sel_registerName(c"stringWithUTF8String:".as_ptr()) };
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const std::ffi::c_char,
+        ) -> *mut c_void = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(cls, sel, s.as_ptr()) }
+    }
+
+    /// Optional macOS 14.2+ CoreAudio ProcessTap capturing non-self system audio (0 dB unmuted)
+    /// into [`BoundedMediaRefRing`]. Fails open (`None`) on `< macOS 14.2` or denied permissions.
+    struct LiveProcessTap {
+        tap_id: AudioObjectID,
+        agg_device_id: AudioObjectID,
+        io_proc_id: AudioDeviceIOProcID,
+        destroy_tap_fn: DestroyProcessTapFn,
+        ctx_ptr: *mut ProcessTapCallbackContext,
+        started: bool,
+    }
+
+    unsafe impl Send for LiveProcessTap {}
+
+    impl LiveProcessTap {
+        fn try_start_fail_open(media_ring: Arc<BoundedMediaRefRing>) -> Option<Self> {
+            let create_sym =
+                unsafe { dlsym(RTLD_DEFAULT, c"AudioHardwareCreateProcessTap".as_ptr()) };
+            let destroy_sym =
+                unsafe { dlsym(RTLD_DEFAULT, c"AudioHardwareDestroyProcessTap".as_ptr()) };
+            if create_sym.is_null() || destroy_sym.is_null() {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: AudioHardwareCreateProcessTap unavailable (< macOS 14.2); continuing fail-open with media_ref_16k=None"
+                );
+                return None;
+            }
+            let create_tap_fn: CreateProcessTapFn = unsafe { std::mem::transmute(create_sym) };
+            let destroy_tap_fn: DestroyProcessTapFn = unsafe { std::mem::transmute(destroy_sym) };
+
+            let tap_desc_cls = unsafe { objc_getClass(c"CATapDescription".as_ptr()) };
+            let ns_num_cls = unsafe { objc_getClass(c"NSNumber".as_ptr()) };
+            let ns_arr_cls = unsafe { objc_getClass(c"NSArray".as_ptr()) };
+            let ns_dict_cls = unsafe { objc_getClass(c"NSMutableDictionary".as_ptr()) };
+            if tap_desc_cls.is_null()
+                || ns_num_cls.is_null()
+                || ns_arr_cls.is_null()
+                || ns_dict_cls.is_null()
+            {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: CATapDescription ObjC class unavailable; continuing fail-open with media_ref_16k=None"
+                );
+                return None;
+            }
+
+            // Exclude our own PID so assistant TTS is NEVER mixed into the SystemMedia reference ring!
+            let pid = std::process::id() as i32;
+            let pid_num = unsafe { objc_send_1_i32(ns_num_cls, c"numberWithInt:", pid) };
+            let exclude_arr = unsafe { objc_send_1_ptr(ns_arr_cls, c"arrayWithObject:", pid_num) };
+            let alloc_desc = unsafe { objc_send_0(tap_desc_cls, c"alloc") };
+            let tap_desc = unsafe {
+                objc_send_1_ptr(
+                    alloc_desc,
+                    c"initStereoGlobalTapButExcludeProcesses:",
+                    exclude_arr,
+                )
+            };
+            if tap_desc.is_null() {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: CATapDescription init failed; continuing fail-open with media_ref_16k=None"
+                );
+                return None;
+            }
+            // CATapUnmuted (0): 0 dB zero system-media ducking while observing playback!
+            unsafe {
+                objc_send_1_i64_void(
+                    tap_desc,
+                    c"setMuteBehavior:",
+                    K_AUDIO_TAP_MUTE_BEHAVIOR_UNMUTED,
+                );
+                objc_send_1_bool_void(tap_desc, c"setPrivate:", 1);
+            }
+
+            let mut tap_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+            let tap_status = unsafe { create_tap_fn(tap_desc, &mut tap_id) };
+            unsafe { CFRelease(tap_desc as *const c_void) };
+            if tap_status != 0 || tap_id == K_AUDIO_OBJECT_UNKNOWN {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: AudioHardwareCreateProcessTap rejected/denied (OSStatus={tap_status}); continuing fail-open with media_ref_16k=None"
+                );
+                return None;
+            }
+
+            // Query tap UUID string (`kAudioTapPropertyUID`) to mount inside a private Aggregate Device.
+            let uid_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_TAP_PROPERTY_UID,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut tap_uid_cf: *mut c_void = ptr::null_mut();
+            let mut uid_size = std::mem::size_of::<*mut c_void>() as u32;
+            let uid_st = unsafe {
+                AudioObjectGetPropertyData(
+                    tap_id,
+                    &uid_addr,
+                    0,
+                    ptr::null(),
+                    &mut uid_size,
+                    (&mut tap_uid_cf as *mut *mut c_void).cast::<c_void>(),
+                )
+            };
+            if uid_st != 0 || tap_uid_cf.is_null() {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: query ProcessTap UID failed (OSStatus={uid_st}); continuing fail-open"
+                );
+                let _ = unsafe { destroy_tap_fn(tap_id) };
+                return None;
+            }
+
+            // Build private aggregate device dictionary wrapping the sub-tap.
+            let sub_tap_dict = unsafe { objc_send_0(ns_dict_cls, c"dictionary") };
+            let yes_num = unsafe { objc_send_1_i32(ns_num_cls, c"numberWithBool:", 1) };
+            unsafe {
+                objc_send_2_ptr_void(
+                    sub_tap_dict,
+                    c"setObject:forKey:",
+                    tap_uid_cf,
+                    nsstring_from_cstr(c"uid"),
+                );
+                objc_send_2_ptr_void(
+                    sub_tap_dict,
+                    c"setObject:forKey:",
+                    yes_num,
+                    nsstring_from_cstr(c"drift"),
+                );
+            }
+            let tap_list =
+                unsafe { objc_send_1_ptr(ns_arr_cls, c"arrayWithObject:", sub_tap_dict) };
+            let agg_dict = unsafe { objc_send_0(ns_dict_cls, c"dictionary") };
+            let agg_uid_cstr = std::ffi::CString::new(format!("lfm3-duplex-tap-{pid}")).ok()?;
+            unsafe {
+                objc_send_2_ptr_void(
+                    agg_dict,
+                    c"setObject:forKey:",
+                    nsstring_from_cstr(&agg_uid_cstr),
+                    nsstring_from_cstr(c"uid"),
+                );
+                objc_send_2_ptr_void(
+                    agg_dict,
+                    c"setObject:forKey:",
+                    nsstring_from_cstr(c"lfm3-duplex-system-media-tap"),
+                    nsstring_from_cstr(c"name"),
+                );
+                objc_send_2_ptr_void(
+                    agg_dict,
+                    c"setObject:forKey:",
+                    yes_num,
+                    nsstring_from_cstr(c"private"),
+                );
+                objc_send_2_ptr_void(
+                    agg_dict,
+                    c"setObject:forKey:",
+                    yes_num,
+                    nsstring_from_cstr(c"tapautostart"),
+                );
+                objc_send_2_ptr_void(
+                    agg_dict,
+                    c"setObject:forKey:",
+                    tap_list,
+                    nsstring_from_cstr(c"taps"),
+                );
+            }
+
+            let mut agg_dev_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+            let agg_st = unsafe {
+                AudioHardwareCreateAggregateDevice(agg_dict as *const c_void, &mut agg_dev_id)
+            };
+            unsafe { CFRelease(tap_uid_cf as *const c_void) };
+            if agg_st != 0 || agg_dev_id == K_AUDIO_OBJECT_UNKNOWN {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: AudioHardwareCreateAggregateDevice for ProcessTap failed (OSStatus={agg_st}); continuing fail-open"
+                );
+                let _ = unsafe { destroy_tap_fn(tap_id) };
+                return None;
+            }
+
+            // Query aggregate device nominal sample rate (defaults to 48 kHz).
+            let sr_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut nom_sr: f64 = f64::from(DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ);
+            let mut sr_size = std::mem::size_of::<f64>() as u32;
+            let _ = unsafe {
+                AudioObjectGetPropertyData(
+                    agg_dev_id,
+                    &sr_addr,
+                    0,
+                    ptr::null(),
+                    &mut sr_size,
+                    (&mut nom_sr as *mut f64).cast::<c_void>(),
+                )
+            };
+            let tap_sr = if nom_sr.is_finite() && nom_sr >= 8_000.0 {
+                nom_sr.round() as u32
+            } else {
+                DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ
+            };
+
+            let Ok(media_capture) = MediaRefCaptureStage::new(tap_sr, media_ring) else {
+                let _ = unsafe { AudioHardwareDestroyAggregateDevice(agg_dev_id) };
+                let _ = unsafe { destroy_tap_fn(tap_id) };
+                return None;
+            };
+            let ctx = Box::new(ProcessTapCallbackContext {
+                media_capture,
+                mono_scratch: Box::new([0.0_f32; MAX_RT_CALLBACK_FRAMES]),
+                stopped: AtomicBool::new(false),
+            });
+            let ctx_ptr = Box::into_raw(ctx);
+
+            let mut io_proc_id: AudioDeviceIOProcID = ptr::null_mut();
+            let proc_st = unsafe {
+                AudioDeviceCreateIOProcID(
+                    agg_dev_id,
+                    process_tap_io_proc,
+                    ctx_ptr.cast::<c_void>(),
+                    &mut io_proc_id,
+                )
+            };
+            if proc_st != 0 || io_proc_id.is_null() {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: ProcessTap AudioDeviceCreateIOProcID failed (OSStatus={proc_st}); continuing fail-open"
+                );
+                unsafe {
+                    drop(Box::from_raw(ctx_ptr));
+                    let _ = AudioHardwareDestroyAggregateDevice(agg_dev_id);
+                    let _ = destroy_tap_fn(tap_id);
+                }
+                return None;
+            }
+
+            let start_st = unsafe { AudioDeviceStart(agg_dev_id, io_proc_id) };
+            if start_st != 0 {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: ProcessTap AudioDeviceStart failed (OSStatus={start_st}); continuing fail-open"
+                );
+                unsafe {
+                    let _ = AudioDeviceDestroyIOProcID(agg_dev_id, io_proc_id);
+                    drop(Box::from_raw(ctx_ptr));
+                    let _ = AudioHardwareDestroyAggregateDevice(agg_dev_id);
+                    let _ = destroy_tap_fn(tap_id);
+                }
+                return None;
+            }
+
+            eprintln!(
+                "[lfm3-duplex/coreaudio] macOS 14.2+ ProcessTap active OK (exclude_pid={pid}, mute=Unmuted/0dB, sr={tap_sr}Hz, tap_id={tap_id}, agg_dev={agg_dev_id})"
+            );
+            Some(Self {
+                tap_id,
+                agg_device_id: agg_dev_id,
+                io_proc_id,
+                destroy_tap_fn,
+                ctx_ptr,
+                started: true,
+            })
+        }
+    }
+
+    impl Drop for LiveProcessTap {
+        fn drop(&mut self) {
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    (*self.ctx_ptr).stopped.store(true, Ordering::Release);
+                }
+            }
+            if self.started && !self.io_proc_id.is_null() {
+                let _ = unsafe { AudioDeviceStop(self.agg_device_id, self.io_proc_id) };
+                self.started = false;
+            }
+            if !self.io_proc_id.is_null() {
+                let _ = unsafe { AudioDeviceDestroyIOProcID(self.agg_device_id, self.io_proc_id) };
+                self.io_proc_id = ptr::null_mut();
+            }
+            if self.agg_device_id != K_AUDIO_OBJECT_UNKNOWN {
+                let _ = unsafe { AudioHardwareDestroyAggregateDevice(self.agg_device_id) };
+                self.agg_device_id = K_AUDIO_OBJECT_UNKNOWN;
+            }
+            if self.tap_id != K_AUDIO_OBJECT_UNKNOWN {
+                let _ = unsafe { (self.destroy_tap_fn)(self.tap_id) };
+                self.tap_id = K_AUDIO_OBJECT_UNKNOWN;
+            }
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
     }
 
     struct VpioCallbackContext {
@@ -1847,10 +2589,12 @@ mod coreaudio_ffi {
     }
 
     /// Dual independent `kAudioUnitSubType_HALOutput` units (input + output) supporting arbitrary
-    /// mismatched default input/output devices with 0 dB zero system-audio ducking.
+    /// mismatched default input/output devices with 0 dB zero system-audio ducking + optional
+    /// macOS 14.2+ ProcessTap zero-ducking system-media reference capture (fail-open).
     pub(super) struct LiveHalDualUnit {
         _input: LiveHalInputUnit,
         _output: LiveHalOutputUnit,
+        _process_tap: Option<LiveProcessTap>,
     }
 
     impl LiveHalDualUnit {
@@ -1858,6 +2602,7 @@ mod coreaudio_ffi {
             config: &MacOsVpioConfig,
             t0: Instant,
             uplink_ring: Arc<BoundedUplinkChunkRing>,
+            media_ref_ring: Arc<BoundedMediaRefRing>,
         ) -> Result<(Self, u32, u32, Arc<BoundedPlaybackRing>)> {
             let input_dev_id = query_default_audio_device(
                 K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
@@ -1872,15 +2617,18 @@ mod coreaudio_ffi {
                 LiveHalInputUnit::start(input_dev_id, config, t0, uplink_ring)?;
             let (output_unit, out_sr, out_ch, downlink_ring) =
                 LiveHalOutputUnit::start(output_dev_id, config)?;
+            let process_tap = LiveProcessTap::try_start_fail_open(media_ref_ring);
 
             eprintln!(
-                "[lfm3-duplex/coreaudio] HALOutput dual-device opened OK (0 dB zero-ducking, OSStatus=0): input_dev_id={input_dev_id} sr={in_sr}Hz ch={in_ch}, output_dev_id={output_dev_id} sr={out_sr}Hz ch={out_ch}"
+                "[lfm3-duplex/coreaudio] HALOutput dual-device opened OK (0 dB zero-ducking, process_tap={}, OSStatus=0): input_dev_id={input_dev_id} sr={in_sr}Hz ch={in_ch}, output_dev_id={output_dev_id} sr={out_sr}Hz ch={out_ch}",
+                process_tap.is_some(),
             );
 
             Ok((
                 Self {
                     _input: input_unit,
                     _output: output_unit,
+                    _process_tap: process_tap,
                 },
                 in_sr,
                 out_sr,
@@ -1899,6 +2647,7 @@ mod coreaudio_ffi {
             config: &MacOsVpioConfig,
             t0: Instant,
             uplink_ring: Arc<BoundedUplinkChunkRing>,
+            media_ref_ring: Arc<BoundedMediaRefRing>,
         ) -> Result<(Self, u32, u32, Arc<BoundedPlaybackRing>)> {
             match config.aec_mode {
                 MacOsAecMode::Vpio => {
@@ -1907,7 +2656,7 @@ mod coreaudio_ffi {
                 }
                 MacOsAecMode::Hal => {
                     let (unit, in_sr, out_sr, downlink_ring) =
-                        LiveHalDualUnit::start(config, t0, uplink_ring)?;
+                        LiveHalDualUnit::start(config, t0, uplink_ring, media_ref_ring)?;
                     Ok((Self::Hal { _unit: unit }, in_sr, out_sr, downlink_ring))
                 }
             }
@@ -1933,6 +2682,7 @@ mod coreaudio_ffi {
 pub struct MacOsCoreAudioVpioAdapter {
     info: MacOsVpioInfo,
     uplink_ring: Arc<BoundedUplinkChunkRing>,
+    media_ref_ring: Arc<BoundedMediaRefRing>,
     downlink_ring: Arc<BoundedPlaybackRing>,
     playback_resampler: AntiAliasingResampler,
     uplink_notify: Arc<Notify>,
@@ -1950,10 +2700,16 @@ impl MacOsCoreAudioVpioAdapter {
     pub fn open(config: MacOsVpioConfig) -> Result<Self> {
         let uplink_cap = config.uplink_capacity_chunks.max(1);
         let uplink_ring = Arc::new(BoundedUplinkChunkRing::new(uplink_cap));
+        let media_ref_ring = Arc::new(BoundedMediaRefRing::new(uplink_cap.max(4)));
         let t0 = Instant::now();
 
         let (live_unit, input_sr, output_sr, downlink_ring) =
-            coreaudio_ffi::LiveCoreAudioUnit::start(&config, t0, Arc::clone(&uplink_ring))?;
+            coreaudio_ffi::LiveCoreAudioUnit::start(
+                &config,
+                t0,
+                Arc::clone(&uplink_ring),
+                Arc::clone(&media_ref_ring),
+            )?;
         let playback_resampler = AntiAliasingResampler::new(AUDIO_OUT_SAMPLE_RATE, output_sr)?;
         let (_ctrl_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
         let is_vpio = matches!(config.aec_mode, MacOsAecMode::Vpio);
@@ -1970,6 +2726,7 @@ impl MacOsCoreAudioVpioAdapter {
         Ok(Self {
             info,
             uplink_ring,
+            media_ref_ring,
             downlink_ring,
             playback_resampler,
             uplink_notify: Arc::new(Notify::new()),
@@ -1990,7 +2747,7 @@ impl MacOsCoreAudioVpioAdapter {
     }
 
     /// Constructs a hardware-free offline loopback adapter sharing the exact same resampler,
-    /// bounded uplink ring, and atomic-flush playback ring as live CoreAudio VPIO / HALOutput.
+    /// bounded uplink ring, bounded media-reference ring, and atomic-flush/gain-ramp playback ring.
     pub fn new_offline_loopback(config: MacOsVpioConfig) -> Result<(Self, VpioLoopbackDriver)> {
         let device_sr = config
             .device_sample_rate_hz
@@ -2000,8 +2757,10 @@ impl MacOsCoreAudioVpioAdapter {
             * u64::from(config.playback_buffer_ms.max(200)))
             / 1_000) as usize;
         let uplink_ring = Arc::new(BoundedUplinkChunkRing::new(uplink_cap));
+        let media_ref_ring = Arc::new(BoundedMediaRefRing::new(uplink_cap.max(4)));
         let downlink_ring = Arc::new(BoundedPlaybackRing::new(playback_cap_samples.max(4096)));
         let capture = CaptureStage::new(device_sr, Arc::clone(&uplink_ring))?;
+        let media_capture = MediaRefCaptureStage::new(device_sr, Arc::clone(&media_ref_ring))?;
         let playback_resampler = AntiAliasingResampler::new(AUDIO_OUT_SAMPLE_RATE, device_sr)?;
         let uplink_notify = Arc::new(Notify::new());
         let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2021,6 +2780,7 @@ impl MacOsCoreAudioVpioAdapter {
         let adapter = Self {
             info,
             uplink_ring,
+            media_ref_ring,
             downlink_ring: Arc::clone(&downlink_ring),
             playback_resampler,
             uplink_notify: Arc::clone(&uplink_notify),
@@ -2032,6 +2792,7 @@ impl MacOsCoreAudioVpioAdapter {
         };
         let driver = VpioLoopbackDriver {
             capture,
+            media_capture,
             downlink_ring,
             uplink_notify,
             control_tx,
@@ -2078,11 +2839,13 @@ impl DuplexAudioTransport for MacOsCoreAudioVpioAdapter {
                 if let Some((pcm_16k, dropped_before, capture_ts_ms)) =
                     self.uplink_ring.try_pop_chunk()
                 {
+                    let media_ref_16k = self.media_ref_ring.try_pop_chunk();
                     self.next_seq = self.next_seq.saturating_add(1);
                     return Some(UplinkPacket::AudioChunk {
                         seq: self.next_seq,
                         dropped_before,
                         pcm_16k,
+                        media_ref_16k,
                         capture_ts_ms,
                     });
                 }
@@ -2131,6 +2894,11 @@ impl DuplexAudioTransport for MacOsCoreAudioVpioAdapter {
                         .collect();
                     let device_pcm = self.playback_resampler.process_vec(&pcm_f32);
                     let _ = self.downlink_ring.push_for_epoch(turn_epoch, &device_pcm);
+                    Ok(())
+                }
+                DownlinkPacket::PlaybackGain(directive) => {
+                    self.downlink_ring
+                        .apply_gain_directive(directive, self.info.output_sample_rate_hz);
                     Ok(())
                 }
                 DownlinkPacket::CloseSuperseded => {

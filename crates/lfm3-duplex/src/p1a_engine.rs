@@ -49,7 +49,7 @@ use crate::{
         summarize_latencies, write_wav_ieee_f32,
     },
     execution_harness::ExecutionHarness,
-    live_mic::LiveHistoryEntry,
+    live_history::LiveHistoryEntry,
     p1a_gate::{ACOUSTIC_FEAT_DIM_V2, BARGE_EXTRA_DIM, P1aGateConfigV2, P1aGatesV2},
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{

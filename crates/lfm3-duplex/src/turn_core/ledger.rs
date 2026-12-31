@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    acoustic_frontend::{AcousticTrace, PlaybackGainDirective},
     error::{DuplexError, Result},
     harness_replay::ReplayTurnRecord,
-    live_mic::LiveHistoryEntry,
+    live_history::LiveHistoryEntry,
     live_session::{LiveP1aChunkOutput, LiveUserTranscript},
     p1a_event_log::{InterfaceMismatchKind, TimrBucket},
     p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
@@ -385,6 +386,15 @@ pub enum DuplexEvent {
         echo_resid_rms_db: f32,
         echo_corr: f32,
     },
+    /// Soft-Duck / Resume / RestoreUnity playback gain audit event (Defense Line 2).
+    SoftDuckTransition {
+        chunk_index: u64,
+        turn_id: u64,
+        turn_epoch: u64,
+        event_kind: String,
+        directive: PlaybackGainDirective,
+        trace: AcousticTrace,
+    },
     IdleLeadReset {
         chunk_index: u64,
         rms_db: f32,
@@ -642,6 +652,7 @@ impl DuplexEvent {
             Self::BackchannelEmitted { .. } => "backchannel",
             Self::BargeInYielded { .. } => "barge_in",
             Self::EchoSuppressed { .. } => "echo_suppressed",
+            Self::SoftDuckTransition { .. } => "soft_duck_transition",
             Self::IdleLeadReset { .. } => "idle_lead_reset",
             Self::ListenGuardrailReset { .. } => "listen_guardrail_reset",
             Self::KvCompacted { .. } => "kv_compacted",
@@ -879,6 +890,21 @@ impl DuplexEvent {
                 "rms_db": rms_db,
                 "echo_resid_rms_db": echo_resid_rms_db,
                 "echo_corr": echo_corr,
+            }),
+            Self::SoftDuckTransition {
+                chunk_index,
+                turn_id,
+                turn_epoch,
+                event_kind,
+                directive,
+                trace,
+            } => json!({
+                "chunk_index": chunk_index,
+                "turn_id": turn_id,
+                "turn_epoch": turn_epoch,
+                "event_kind": event_kind,
+                "directive": directive,
+                "acoustic_trace": trace,
             }),
             Self::IdleLeadReset {
                 chunk_index,
@@ -1463,6 +1489,20 @@ impl DuplexEvent {
                 echo_resid_rms_db: f32_field("echo_resid_rms_db"),
                 echo_corr: f32_field("echo_corr"),
             },
+            "soft_duck_transition" => Self::SoftDuckTransition {
+                chunk_index: u64_field("chunk_index"),
+                turn_id: u64_field("turn_id"),
+                turn_epoch: u64_field("turn_epoch"),
+                event_kind: str_field("event_kind"),
+                directive: data
+                    .get("directive")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(PlaybackGainDirective::RestoreUnity),
+                trace: data
+                    .get("acoustic_trace")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+            },
             "idle_lead_reset" => Self::IdleLeadReset {
                 chunk_index: u64_field("chunk_index"),
                 rms_db: f32_field("rms_db"),
@@ -1849,6 +1889,21 @@ pub(crate) fn chunk_output_to_duplex_events(
             rms_db: out.rms_db,
             echo_resid_rms_db: out.echo_resid_rms_db,
             echo_corr: out.echo_corr,
+        });
+    }
+
+    if let Some(directive) = out.playback_gain {
+        let event_kind = out
+            .event
+            .clone()
+            .unwrap_or_else(|| "PLAYBACK_GAIN".to_string());
+        events.push(DuplexEvent::SoftDuckTransition {
+            chunk_index: out.chunk_index,
+            turn_id: out.turn_id,
+            turn_epoch: out.turn_epoch,
+            event_kind,
+            directive,
+            trace: out.acoustic_trace.clone(),
         });
     }
 

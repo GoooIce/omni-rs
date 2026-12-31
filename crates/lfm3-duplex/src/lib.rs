@@ -5,6 +5,7 @@
 //! `docs/adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md` (including the
 //! 2026-12-28 Path B amendment).
 
+pub mod acoustic_frontend;
 pub mod audio_transport;
 mod background_tasks;
 mod clause_audio;
@@ -14,7 +15,11 @@ pub mod execution;
 mod execution_harness;
 mod harness_replay;
 mod http_codec;
-mod live_mic;
+pub mod live_history;
+// Minimal compatibility shim preserving untouched `execution/` imports after deleting `live_mic.rs`.
+pub(crate) mod live_mic {
+    pub use crate::live_history::LiveHistoryEntry;
+}
 mod live_session;
 pub mod macos_vpio;
 mod mcp_client;
@@ -43,6 +48,18 @@ pub use audio_transport::{
     TransportFuture, UplinkPacket, UplinkPushOutcome, WebSocketBrowserAdapter,
 };
 
+pub use acoustic_frontend::{
+    ACOUSTIC_FEAT_DIM_V2, AcousticBargePlan, AcousticChunkInput, AcousticFrontEnd,
+    AcousticReplayCase, AcousticReplayCaseReport, AcousticReplaySuite, AcousticReplaySuiteReport,
+    AcousticTrace, BargeDisposition, BurnFlexSpeakerEmbedder, CaptureProfile,
+    CausalAcousticStateV2, DeterministicFixtureEmbedder, DualEchoCheckResult, DualRefEchoGuard,
+    ListenDisposition, LiveEchoGuardConfig, LiveMicConditioner, LiveMicConditionerConfig,
+    MAX_RESUME_RAMP_MS, PlaybackGainDirective, PlaybackRefUpdate, PreparedChunk,
+    SPEAKER_FBANK_MELS, SPEAKER_GATE_BARGE_RING_CAPACITY, SPEAKER_GATE_WORKER_THREAD_NAME,
+    SpeakerGateConfig, SpeakerGateSettings, SpeakerGateTimeoutPolicy, SpeakerModelTopology,
+    VOICEPRINT_SCHEMA_VERSION, VoiceprintProfile, encode_safetensors_f32, extract_log_mel_fbank_80,
+    read_wav_mono_16k, read_wav_mono_resampled, sha256_hex, write_wav_mono_i16,
+};
 pub use background_tasks::{
     BackendDelegationConfig, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
     DEFAULT_BACKEND_TIMEOUT_SECS, PendingAnnouncement,
@@ -82,17 +99,26 @@ pub use harness_replay::{
     parse_flywheel_events_jsonl, replay_flywheel_path, replay_turns_with_harnesses,
     resolve_replay_events_path,
 };
-pub use live_mic::{LiveHistoryEntry, LiveMicConditionerConfig};
+pub use live_history::{
+    LiveHistoryEntry, LiveTextHistory, MAX_HISTORY_USER_TEXT_CHARS, NEAR_WINDOW_MAX_TOKENS,
+    NEAR_WINDOW_MIN_ENTRIES, PLACEHOLDER_USER_TEXT, SESSION_SUMMARY_MAX_CHARS,
+    SESSION_SUMMARY_MAX_TOKENS, SESSION_SUMMARY_TRIGGER_ENTRIES, SESSION_SUMMARY_TRIGGER_TOKENS,
+    SessionSummaryJob, TokenCounter, estimate_entry_tokens_with, estimate_text_tokens,
+    sanitize_history_user_text, truncate_session_summary,
+};
 pub use live_session::{
-    ConversationContextSnapshot, LiveP1aChunkOutput, LiveSessionRuntimeStats, LiveUserTranscript,
+    ConversationContextSnapshot, DEFAULT_IDLE_LEAD_RESET_CHUNKS, DEFAULT_LISTEN_GUARDRAIL_CHUNKS,
+    LiveIdleLeadAction, LiveIdleLeadTracker, LiveP1aChunkOutput, LiveP1aSession,
+    LiveSessionRuntimeStats, LiveTurnAudioBuffer, LiveTurnController, LiveUserTranscript,
     P1aLiveState, PreSpeakRouteTrigger,
 };
 pub use macos_vpio::{
     AUVoiceIOOtherAudioDuckingConfiguration, AntiAliasingResampler, AudioObjectPropertyAddress,
-    BoundedPlaybackRing, BoundedUplinkChunkRing, DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ,
-    DEFAULT_VPIO_PLAYBACK_BUFFER_MS, DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS,
-    K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_DEFAULT, K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MAX,
-    K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MID, K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MIN,
+    BoundedMediaRefRing, BoundedPlaybackRing, BoundedUplinkChunkRing,
+    DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
+    DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_DEFAULT,
+    K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MAX, K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MID,
+    K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MIN,
     K_AU_VOICE_IO_PROPERTY_OTHER_AUDIO_DUCKING_CONFIGURATION, MacOsAecMode,
     MacOsCoreAudioVpioAdapter, MacOsVpioConfig, MacOsVpioInfo, VpioLoopbackDriver,
 };

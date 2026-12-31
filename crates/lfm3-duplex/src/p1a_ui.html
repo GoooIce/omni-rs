@@ -1371,6 +1371,32 @@
         this.activeSources.add(src);
         src.start(startAt);
       }
+      applyPlaybackGain(directive) {
+        if (!this.ctx || !this.masterGain || !directive) return;
+        const now = this.ctx.currentTime;
+        const param = this.masterGain.gain;
+        const cur = Math.max(0.0, Math.min(1.0, Number(param.value) || 0.0));
+        let targetLinear = 1.0;
+        let rampSec = 0.005;
+        if (directive.kind === 'soft_duck') {
+          const targetDb = Number.isFinite(directive.target_db) ? directive.target_db : -18.0;
+          targetLinear = Math.max(0.0, Math.min(1.0, Math.pow(10, targetDb / 20.0)));
+          rampSec = Math.max(0.005, Math.min(0.040, (Number(directive.ramp_ms) || 18) / 1000.0));
+        } else if (directive.kind === 'resume') {
+          targetLinear = 1.0;
+          rampSec = Math.max(0.005, Math.min(0.040, (Number(directive.ramp_ms) || 35) / 1000.0));
+        } else if (directive.kind === 'restore_unity') {
+          targetLinear = 1.0;
+          rampSec = 0.005;
+        }
+        try {
+          param.cancelScheduledValues(now);
+          param.setValueAtTime(cur, now);
+          param.linearRampToValueAtTime(targetLinear, now + rampSec);
+        } catch (_) {
+          param.value = targetLinear;
+        }
+      }
       flushImmediate() {
         if (!this.ctx || !this.masterGain) return;
         const now = this.ctx.currentTime;
@@ -1670,6 +1696,8 @@
               elTempBadge.textContent = `T=${tVal}`;
             } else if (msg.type === 'tool_call_event' || msg.type === 'background_task_event') {
               upsertTaskCard(msg);
+            } else if (msg.type === 'playback_gain') {
+              player.applyPlaybackGain(msg);
             } else if (msg.type === 'error' || msg.type === 'superseded') {
               showError(msg.message || '服务端返回错误');
             }
