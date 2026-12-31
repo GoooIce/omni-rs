@@ -16,59 +16,50 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from .p1a_run_spec import DEFAULT_TEXT_REPETITION_PENALTY
+    from .reward_pack import (
+        AUTO_PROMOTABLE_MODES,
+        DECISION_PENDING_HUMAN_SIGNOFF,
+        DECISION_PROMOTED,
+        DECISION_ROLLED_BACK,
+        DEFAULT_PARETO_THRESHOLDS,
+        ParetoThresholds,
+        PromotionPolicy,
+        PromotionVerdict,
+        REWARD_PACK_SCHEMA_VERSION,
+        RewardPack,
+        RewardPackValidationError,
+        VALID_PARETO_DECISIONS,
+        WEIGHT_CHANGE_MODES,
+        _fail_closed_verdict,
+        compute_blind_composite_from_axes,
+        evaluate_promotion,
+    )
 except ImportError:
     from p1a_run_spec import DEFAULT_TEXT_REPETITION_PENALTY
+    from reward_pack import (
+        AUTO_PROMOTABLE_MODES,
+        DECISION_PENDING_HUMAN_SIGNOFF,
+        DECISION_PROMOTED,
+        DECISION_ROLLED_BACK,
+        DEFAULT_PARETO_THRESHOLDS,
+        ParetoThresholds,
+        PromotionPolicy,
+        PromotionVerdict,
+        REWARD_PACK_SCHEMA_VERSION,
+        RewardPack,
+        RewardPackValidationError,
+        VALID_PARETO_DECISIONS,
+        WEIGHT_CHANGE_MODES,
+        _fail_closed_verdict,
+        compute_blind_composite_from_axes,
+        evaluate_promotion,
+    )
 
 BARGE_IN_SCORER_VERSION = "v2_early_eos_fair"
 PAIRED_LOCKED_EVAL_SEEDS: Tuple[int, ...] = (20261225, 20271232, 20281239)
 PAIRED_EVAL_SEED_STRIDE: int = 10007
 VOICED_HEURISTIC_FALLBACK_MAX_RATE: float = 0.10
 LOW_TIER_JUDGE_MODELS: Tuple[str, ...] = ("auto/hy4-flash-free",)
-WEIGHT_CHANGE_MODES: Tuple[str, ...] = ("full", "backbone-only")
-AUTO_PROMOTABLE_MODES: Tuple[str, ...] = ("gates-only", "harness-only")
-
-DECISION_PROMOTED: str = "PROMOTED"
-DECISION_PENDING_HUMAN_SIGNOFF: str = "PENDING_HUMAN_SIGNOFF"
-DECISION_ROLLED_BACK: str = "ROLLED_BACK"
-VALID_PARETO_DECISIONS: Tuple[str, ...] = (
-    DECISION_PROMOTED,
-    DECISION_PENDING_HUMAN_SIGNOFF,
-    DECISION_ROLLED_BACK,
-)
-
-
-@dataclass(frozen=True)
-class ParetoThresholds:
-    """Immutable threshold contract for hard guardrails, zero-regression, and Pareto promotion.
-
-    Note: `THX-02` multimodal audio thresholds are single-sourced in
-    `thx02_audio_gate.Thx02GateThresholds` and are NOT duplicated here.
-    """
-
-    # Hard guardrails (absolute ceilings/floors)
-    max_idle_wait_false_speak_rate: float = 0.01
-    max_side_talk_win_false_speak_rate: float = 0.02
-    max_barge_in_yield_ms_p95: float = 320.0
-    max_rtf_p95: float = 0.50
-    max_ttfa_first_audio_ms_p95: float = 400.0
-    min_text_qa_passed: int = 7
-    max_gibberish_count: int = 0
-
-    # Zero-regression tolerances vs champion (and historical anchors)
-    max_align_cer_regression: float = 0.02
-    max_silence_f1_regression: float = 0.01
-    max_e09_asr_cer: float = 0.20
-    max_ttfa_regression_ms: float = 50.0
-    max_historical_blind_composite_drop: float = 0.010
-
-    # Strict Pareto improvement thresholds
-    min_strict_composite_gain: float = 0.010
-    max_cross_suite_drop: float = 0.010
-    min_gates_only_timing_gain: float = 0.015
-    max_gates_only_canary_jitter: float = 0.020
-
-
-DEFAULT_PARETO_THRESHOLDS = ParetoThresholds()
 
 
 def derive_canary_eval_seeds(base_seed: int, n_seeds: int = 3) -> Tuple[int, ...]:
@@ -600,24 +591,19 @@ def aggregate_paired_canary_seed_runs(
 
 def compute_blind_composite(e01: Mapping[str, Any], aux: Mapping[str, Any]) -> float:
     """Transparent multi-axis composite on locked blind benchmarks for Pareto comparison."""
-    sil = float(e01.get("silence_f1", 0.0))
-    bc_rec = float(e01.get("bc_span_hits", 0)) / float(max(1, int(e01.get("bc_span_total", 4))))
-    e05_rec = float(e01.get("e05_legit_asst_recall", 0.0))
-    timing = 0.55 * sil + 0.25 * bc_rec + 0.20 * e05_rec
-
-    e01_cer = float(e01.get("align_cer_mean", 0.5))
-    all10_cer = float(aux.get("all10_align_cer", 0.5))
-    tts5_cer = float(aux.get("tts5_align_cer", 0.5))
-    clarity = max(0.0, 1.0 - (0.35 * e01_cer + 0.35 * all10_cer + 0.30 * tts5_cer))
-
-    e09_asr = float(aux.get("e09_asr_cer", 0.5))
-    h3_asr = float(aux.get("human3_asr_cer_mean", 0.5))
-    auditory = max(0.0, 1.0 - (0.55 * e09_asr + 0.45 * h3_asr))
-
-    sem_rule = (
-        (float(aux.get("ood7_rule_on_topic", 0)) + float(aux.get("human3_rule_on_topic", 0))) / 10.0
+    return compute_blind_composite_from_axes(
+        silence_f1=float(e01.get("silence_f1", 0.0)),
+        bc_span_hits=int(e01.get("bc_span_hits", 0)),
+        bc_span_total=int(e01.get("bc_span_total", 4)),
+        e05_legit_asst_recall=float(e01.get("e05_legit_asst_recall", 0.0)),
+        align_cer_mean=float(e01.get("align_cer_mean", 0.5)),
+        all10_align_cer=float(aux.get("all10_align_cer", 0.5)),
+        tts5_align_cer=float(aux.get("tts5_align_cer", 0.5)),
+        e09_asr_cer=float(aux.get("e09_asr_cer", 0.5)),
+        human3_asr_cer_mean=float(aux.get("human3_asr_cer_mean", 0.5)),
+        ood7_rule_on_topic=int(aux.get("ood7_rule_on_topic", 0)),
+        human3_rule_on_topic=int(aux.get("human3_rule_on_topic", 0)),
     )
-    return round(0.35 * timing + 0.30 * clarity + 0.20 * sem_rule + 0.15 * auditory, 4)
 
 
 _FLOAT_EPS = 1e-9
@@ -1038,194 +1024,40 @@ def evaluate_pareto_promotion(
     historical_baselines: Optional[Sequence[Mapping[str, Any]]] = None,
     thresholds: ParetoThresholds = DEFAULT_PARETO_THRESHOLDS,
     acoustic_gate_report: Optional[Mapping[str, Any]] = None,
+    champ_flywheel_summary: Optional[Mapping[str, Any]] = None,
+    cand_flywheel_summary: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Zero-Regression Pareto promotion gate (pure in-memory function, deterministic & zero I/O).
+    """Zero-Regression Pareto promotion gate delegating to `RewardPack` + `evaluate_promotion`.
 
-    Three-state decision contract (anti-Goodhart):
-      - `PROMOTED`: only for non-weight engineering modes (`gates-only`, `harness-only`)
-        when all automated gates pass.
-      - `PENDING_HUMAN_SIGNOFF`: for weight-changing modes (`full`, `backbone-only`, or
-        any mode outside `AUTO_PROMOTABLE_MODES`) when all automated gates pass; callers
-        MUST NOT overwrite `champion.json` or delete old champion weights before human signoff.
-      - `ROLLED_BACK`: whenever any hard guardrail, zero-regression, historical baseline,
-        acoustic DSP/`THX-02`, comparability, or strict Pareto gain check fails.
+    Preserves 100% backward compatibility for existing dict-based CLI/engine callers while
+    single-sourcing all hard guardrails, TTFA/TIMR/uplink telemetry, zero-regression,
+    historical drift guards, acoustic DSP/`THX-02` checks, and anti-Goodhart
+    `PENDING_HUMAN_SIGNOFF` enforcement inside `reward_pack.evaluate_promotion`.
     """
-    c_e01 = champ_blind["e01_e10"]
-    c_aux = champ_blind["aux"]
-    n_e01 = cand_blind["e01_e10"]
-    n_aux = cand_blind["aux"]
-
-    _validate_paired_eval_metadata(c_e01, c_aux, n_e01, n_aux, champ_canary, cand_canary)
-
-    hard_failures = check_hard_guardrails(n_e01, n_aux, c_e01, thresholds=thresholds)
-    reg_failures = check_zero_regression(c_e01, c_aux, n_e01, n_aux, thresholds=thresholds)
-    hist_failures = check_historical_regression(cand_blind, historical_baselines, thresholds=thresholds)
-    acoustic_res = check_acoustic_gate(acoustic_gate_report)
-    acoustic_failures = acoustic_res["failures"]
-
-    champ_blind_comp = compute_blind_composite(c_e01, c_aux)
-    cand_blind_comp = compute_blind_composite(n_e01, n_aux)
-    champ_can_comp = float(champ_canary.get("composite_canary", 0.0))
-    cand_can_comp = float(cand_canary.get("composite_canary", 0.0))
-
-    delta_blind = round(cand_blind_comp - champ_blind_comp, 4)
-    delta_canary = round(cand_can_comp - champ_can_comp, 4)
-    delta_canary_sem = round(
-        float(cand_canary.get("semantic_score", 0.0)) - float(champ_canary.get("semantic_score", 0.0)), 4
-    )
-    champ_can_timing = float(champ_canary.get("timing_score", 0.0))
-    cand_can_timing = float(cand_canary.get("timing_score", 0.0))
-    delta_canary_timing = round(cand_can_timing - champ_can_timing, 4)
-    champ_early = int(champ_canary.get("early_onset_count", 0))
-    cand_early = int(cand_canary.get("early_onset_count", 0))
-
-    semantic_score_comparable, judge_drift_warnings = evaluate_judge_comparability(champ_canary, cand_canary)
-
-    champ_obj_canary = round(
-        0.58 * champ_can_timing + 0.42 * max(0.0, 1.0 - float(champ_canary.get("align_cer_mean", 0.35))),
-        4,
-    )
-    cand_obj_canary = round(
-        0.58 * cand_can_timing + 0.42 * max(0.0, 1.0 - float(cand_canary.get("align_cer_mean", 0.35))),
-        4,
-    )
-    delta_canary_objective = round(cand_obj_canary - champ_obj_canary, 4)
-
-    gain = thresholds.min_strict_composite_gain
-    drop = thresholds.max_cross_suite_drop
-    if semantic_score_comparable:
-        strict_improved = (
-            (delta_canary >= gain and delta_blind >= -drop)
-            or (delta_blind >= gain and delta_canary >= -drop)
-            or (
-                mode == "gates-only"
-                and delta_canary_timing >= thresholds.min_gates_only_timing_gain
-                and cand_early <= champ_early
-                and delta_blind >= -drop
-                and delta_canary >= -thresholds.max_gates_only_canary_jitter
-            )
+    try:
+        base_pack = RewardPack.from_eval_artifacts(
+            champ_blind,
+            champ_canary,
+            flywheel_summary=champ_flywheel_summary,
+            label="champion",
+            allow_legacy_defaults=True,
         )
-    else:
-        strict_improved = (
-            (delta_blind >= gain and delta_canary_objective >= -drop)
-            or (
-                mode == "gates-only"
-                and delta_canary_timing >= thresholds.min_gates_only_timing_gain
-                and cand_early <= champ_early
-                and delta_blind >= -drop
-                and delta_canary_objective >= -drop
-            )
+        cand_pack = RewardPack.from_eval_artifacts(
+            cand_blind,
+            cand_canary,
+            acoustic_gate_report=acoustic_gate_report,
+            flywheel_summary=cand_flywheel_summary,
+            label="candidate",
+            allow_legacy_defaults=True,
         )
+    except RewardPackValidationError as exc:
+        return _fail_closed_verdict(mode, str(exc)).to_legacy_dict()
 
-    hard_ok = len(hard_failures) == 0
-    hist_ok = len(hist_failures) == 0
-    reg_ok = (len(reg_failures) == 0) and hist_ok
-    acoustic_ok = bool(acoustic_res["passed"]) and bool(acoustic_res["thx02_comparable"])
-    auto_gates_passed = hard_ok and reg_ok and acoustic_ok and strict_improved
-
-    # Anti-Goodhart iron law (ADR-0009 & ADR-0020): DSP + THX-02 may auto-reject bad
-    # candidates and auto-close non-weight engineering loops (`gates-only`, `harness-only`),
-    # but backbone/acoustic weight swaps (`full`, `backbone-only`) MUST enter
-    # `PENDING_HUMAN_SIGNOFF` and NEVER auto-promote via LLM/multimodal judges.
-    is_weight_change_mode = (str(mode) in WEIGHT_CHANGE_MODES) or (str(mode) not in AUTO_PROMOTABLE_MODES)
-    if not auto_gates_passed:
-        decision = DECISION_ROLLED_BACK
-    elif is_weight_change_mode:
-        decision = DECISION_PENDING_HUMAN_SIGNOFF
-    else:
-        decision = DECISION_PROMOTED
-
-    requires_human_blind_signoff = decision == DECISION_PENDING_HUMAN_SIGNOFF
-    human_signoff_reason: Optional[str] = (
-        f"Anti-Goodhart guardrail: mode='{mode}' modifies acoustic/backbone weights; "
-        "automated DSP + THX-02 gate passed, but final champion swap requires "
-        "8-10 item (~2 min) human A/B blind signoff."
-        if requires_human_blind_signoff
-        else None
+    verdict = evaluate_promotion(
+        base_pack,
+        cand_pack,
+        history=historical_baselines,
+        thresholds=thresholds,
+        mode=mode,
     )
-
-    reasons: List[str] = []
-    if judge_drift_warnings:
-        reasons.extend(judge_drift_warnings)
-    if decision == DECISION_PROMOTED:
-        reasons.append(
-            f"PROMOTED ({mode}): All hard guardrails & zero-regression checks passed; "
-            f"canary_timing {champ_can_timing:.4f}->{cand_can_timing:.4f} ({delta_canary_timing:+.4f}, "
-            f"early_onset {champ_early}->{cand_early}), "
-            f"canary_composite {champ_can_comp:.4f}->{cand_can_comp:.4f} ({delta_canary:+.4f}), "
-            f"blind_composite {champ_blind_comp:.4f}->{cand_blind_comp:.4f} ({delta_blind:+.4f})."
-        )
-    elif decision == DECISION_PENDING_HUMAN_SIGNOFF:
-        reasons.append(
-            f"PENDING_HUMAN_SIGNOFF ({mode}): All automated hard guardrails, zero-regression, "
-            f"and acoustic checks passed; canary_timing {champ_can_timing:.4f}->{cand_can_timing:.4f} "
-            f"({delta_canary_timing:+.4f}, early_onset {champ_early}->{cand_early}), "
-            f"canary_composite {champ_can_comp:.4f}->{cand_can_comp:.4f} ({delta_canary:+.4f}), "
-            f"blind_composite {champ_blind_comp:.4f}->{cand_blind_comp:.4f} ({delta_blind:+.4f})."
-        )
-        if human_signoff_reason:
-            reasons.append(human_signoff_reason)
-    else:
-        reasons.extend(hard_failures)
-        reasons.extend(reg_failures)
-        reasons.extend(hist_failures)
-        reasons.extend(acoustic_failures)
-        if hard_ok and reg_ok and acoustic_ok and not strict_improved:
-            if not semantic_score_comparable:
-                reasons.append(
-                    f"No objective Pareto gain under non-comparable judge ({mode}): "
-                    f"delta_blind={delta_blind:+.4f}, delta_canary_timing={delta_canary_timing:+.4f}, "
-                    f"delta_canary_objective={delta_canary_objective:+.4f} "
-                    "(non-comparable semantic_score excluded from auto-promotion)."
-                )
-            else:
-                reasons.append(
-                    f"No strict Pareto gain ({mode}): delta_canary={delta_canary:+.4f}, "
-                    f"delta_canary_timing={delta_canary_timing:+.4f}, delta_blind={delta_blind:+.4f} "
-                    f"(need >= +{gain:.3f} on canary/blind, or >= +{thresholds.min_gates_only_timing_gain:.3f} "
-                    "canary timing in gates-only without regression)."
-                )
-
-    return {
-        "decision": decision,
-        "mode": mode,
-        "hard_guardrails_passed": hard_ok,
-        "zero_regression_passed": reg_ok,
-        "historical_regression_passed": hist_ok,
-        "acoustic_gate_evaluated": bool(acoustic_res["evaluated"]),
-        "acoustic_gate_passed": acoustic_ok,
-        "acoustic_gate_comparable": bool(acoustic_res["thx02_comparable"]),
-        "strict_improvement_passed": strict_improved,
-        "requires_human_blind_signoff": requires_human_blind_signoff,
-        "human_signoff_reason": human_signoff_reason,
-        "semantic_score_comparable": semantic_score_comparable,
-        "judge_drift_warnings": judge_drift_warnings,
-        "dominant_judge_backend": {
-            "champion": champ_canary.get("dominant_judge_backend"),
-            "candidate": cand_canary.get("dominant_judge_backend"),
-        },
-        "reasons": reasons,
-        "paired_eval_seeds": {
-            "champ_canary": champ_canary.get("eval_seed"),
-            "cand_canary": cand_canary.get("eval_seed"),
-            "champ_canary_seeds": champ_canary.get("eval_seeds"),
-            "cand_canary_seeds": cand_canary.get("eval_seeds"),
-            "champ_e01": c_e01.get("eval_seed"),
-            "cand_e01": n_e01.get("eval_seed"),
-            "champ_aux_seeds": c_aux.get("eval_seeds"),
-            "cand_aux_seeds": n_aux.get("eval_seeds"),
-        },
-        "scores": {
-            "champ_blind_composite": champ_blind_comp,
-            "cand_blind_composite": cand_blind_comp,
-            "delta_blind_composite": delta_blind,
-            "champ_canary_composite": champ_can_comp,
-            "cand_canary_composite": cand_can_comp,
-            "delta_canary_composite": delta_canary,
-            "delta_canary_objective": delta_canary_objective,
-            "delta_canary_timing": delta_canary_timing,
-            "champ_canary_early_onset": champ_early,
-            "cand_canary_early_onset": cand_early,
-            "delta_canary_semantic": delta_canary_sem,
-        },
-    }
+    return verdict.to_legacy_dict()

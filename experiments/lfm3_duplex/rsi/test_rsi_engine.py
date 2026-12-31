@@ -179,6 +179,13 @@ class TestZeroLeakageGuard(unittest.TestCase):
 
 
 class TestParetoPromotionGate(unittest.TestCase):
+    """Multi-seed paired aggregation & RNG determinism tests.
+
+    (Core Pareto/guardrail/TTFA/TIMR promotion gate coverage is consolidated at the
+    immutable `RewardPack` + `PromotionPolicy` interface in `test_flywheel_deep_modules.py`
+    and `test_pareto_decision.py`.)
+    """
+
     def _base_blind(self) -> dict:
         return {
             "e01_e10": {
@@ -216,90 +223,6 @@ class TestParetoPromotionGate(unittest.TestCase):
             "align_cer_mean": 0.30,
             "composite_canary": 0.7205,
         }
-
-    def test_promotes_on_clean_pareto_gain(self) -> None:
-        ch_b = self._base_blind()
-        ca_b = json.loads(json.dumps(ch_b))
-        ca_b["e01_e10"]["align_cer_mean"] = 0.3100
-        ca_b["aux"]["all10_align_cer"] = 0.2400
-
-        ch_c = self._base_canary()
-        ca_c = dict(ch_c, semantic_score=0.78, composite_canary=0.7900)
-
-        v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
-        self.assertEqual(v["decision"], "PENDING_HUMAN_SIGNOFF")
-        self.assertTrue(v["requires_human_blind_signoff"])
-        self.assertTrue(v["hard_guardrails_passed"])
-        self.assertTrue(v["zero_regression_passed"])
-        self.assertTrue(v["strict_improvement_passed"])
-
-    def test_rolls_back_on_hard_guardrail_violation(self) -> None:
-        ch_b = self._base_blind()
-        ca_b = json.loads(json.dumps(ch_b))
-        ca_b["aux"]["text_qa_passed"] = 6  # violated 7/7
-        ch_c = self._base_canary()
-        ca_c = dict(ch_c, composite_canary=0.85)
-
-        v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
-        self.assertEqual(v["decision"], "ROLLED_BACK")
-        self.assertFalse(v["hard_guardrails_passed"])
-
-    def test_rolls_back_on_align_cer_regression(self) -> None:
-        ch_b = self._base_blind()
-        ca_b = json.loads(json.dumps(ch_b))
-        ca_b["aux"]["all10_align_cer"] = 0.2950  # > 0.2579 + 0.02
-        ch_c = self._base_canary()
-        ca_c = dict(ch_c, composite_canary=0.80)
-
-        v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
-        self.assertEqual(v["decision"], "ROLLED_BACK")
-        self.assertFalse(v["zero_regression_passed"])
-
-    def test_rolls_back_when_no_strict_improvement(self) -> None:
-        ch_b = self._base_blind()
-        ca_b = json.loads(json.dumps(ch_b))
-        ch_c = self._base_canary()
-        ca_c = dict(ch_c, composite_canary=0.7240)  # +0.0035 < 0.010 threshold
-
-        v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c)
-        self.assertEqual(v["decision"], "ROLLED_BACK")
-        self.assertFalse(v["strict_improvement_passed"])
-
-    def test_paired_canary_seed_consistency_enforced(self) -> None:
-        ch_b = self._base_blind()
-        ca_b = json.loads(json.dumps(ch_b))
-        ch_c = dict(self._base_canary(), eval_seed=20266270)
-        ca_c_ok = dict(self._base_canary(), composite_canary=0.76, eval_seed=20266270)
-        v = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c_ok)
-        self.assertEqual(v["decision"], "PENDING_HUMAN_SIGNOFF")
-        self.assertEqual(v["paired_eval_seeds"]["champ_canary"], 20266270)
-        self.assertEqual(v["paired_eval_seeds"]["cand_canary"], 20266270)
-
-        ca_c_bad = dict(ca_c_ok, eval_seed=20266271)
-        with self.assertRaises(ValueError):
-            evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c_bad)
-
-    def test_gates_only_decoupled_timing_promotion_and_guardrail_integrity(self) -> None:
-        ch_b = self._base_blind()
-        ca_b = json.loads(json.dumps(ch_b))
-        ch_c = dict(self._base_canary(), timing_score=0.93, early_onset_count=6, composite_canary=0.575)
-        ca_c = dict(self._base_canary(), timing_score=0.98, early_onset_count=1, composite_canary=0.565)
-
-        # Standard full mode rolls back because composite_canary dipped by -0.010
-        v_full = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c, mode="full")
-        self.assertEqual(v_full["decision"], "ROLLED_BACK")
-
-        # Decoupled gates-only promotes when all hard/zero-regression checks pass AND timing improves >= +0.015
-        v_gates = evaluate_pareto_promotion(ch_b, ca_b, ch_c, ca_c, mode="gates-only")
-        self.assertEqual(v_gates["decision"], "PROMOTED")
-        self.assertAlmostEqual(v_gates["scores"]["delta_canary_timing"], 0.05, places=4)
-
-        # Still strictly rolls back if any zero-regression check fails (even in gates-only!)
-        ca_b_reg = json.loads(json.dumps(ch_b))
-        ca_b_reg["e01_e10"]["silence_f1"] = 0.8800
-        v_reg = evaluate_pareto_promotion(ch_b, ca_b_reg, ch_c, ca_c, mode="gates-only")
-        self.assertEqual(v_reg["decision"], "ROLLED_BACK")
-        self.assertFalse(v_reg["zero_regression_passed"])
 
     def test_paired_aux_3seed_median_and_deterministic_rng_seeding(self) -> None:
         # 1. Per-(item_id, seed) derivation is deterministic, order-independent, and distinct across items & seeds
