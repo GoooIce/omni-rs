@@ -1,0 +1,1481 @@
+//! Native macOS CoreAudio `kAudioUnitSubType_VoiceProcessingIO` (hardware AEC) full-duplex
+//! [`DuplexAudioTransport`] adapter (`#83`), streaming windowed-sinc anti-aliasing resampler,
+//! lock-free bounded audio rings, and cross-platform offline loopback test harness.
+//!
+//! Architecture & real-time safety guarantees:
+//! - **Zero new external crates**: binds directly to Apple's `AudioToolbox.framework` via thin
+//!   `#[cfg(target_os = "macos")]` C-FFI (`AudioComponentFindNext` -> `kAudioUnitSubType_VoiceProcessingIO`).
+//! - **Cross-platform compilation**: non-macOS targets compile cleanly with a graceful
+//!   `MacOsCoreAudioVpioAdapter::open` stub while keeping the lock-free ring buffers,
+//!   anti-aliasing resampler, and `new_offline_loopback` harness 100% testable everywhere.
+//! - **Zero blocking & zero heap allocation in audio callbacks**: CoreAudio input/render callbacks
+//!   touch only pre-allocated scratch buffers, streaming FIR history, and lock-free `AtomicU32`
+//!   ring slots. When the bounded uplink ring is full, drops are counted atomically into
+//!   `dropped_before` without blocking.
+//! - **Atomic `< 10 ms` `flush_playback`**: advances a lock-free `flush_cut` barrier and raises
+//!   `min_playable_epoch`, discarding buffered playback instantaneously so the very next CoreAudio
+//!   render callback emits pure silence (`0.0`).
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use tokio::sync::Notify;
+
+use crate::{
+    audio_transport::{DownlinkPacket, DuplexAudioTransport, TransportFuture, UplinkPacket},
+    error::{DuplexError, Result},
+    p1a_protocol::P1aClientControl,
+    protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
+};
+
+/// Default hardware sample rate fallback when the CoreAudio device does not report one.
+pub const DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ: u32 = 48_000;
+/// Default fixed-capacity uplink ring depth (8 * 160 ms = 1.28 s).
+pub const DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS: usize = 8;
+/// Default downlink playback ring capacity in milliseconds.
+pub const DEFAULT_VPIO_PLAYBACK_BUFFER_MS: u32 = 2_000;
+
+/// Configuration for [`MacOsCoreAudioVpioAdapter`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacOsVpioConfig {
+    /// Optional explicit device sample rate in Hz (`None` queries CoreAudio hardware format and
+    /// defaults to 48,000 Hz).
+    pub device_sample_rate_hz: Option<u32>,
+    /// Enable macOS hardware Acoustic Echo Cancellation (`BypassVoiceProcessing = 0`).
+    pub enable_hardware_aec: bool,
+    /// Enable macOS VPIO built-in AGC (`VoiceProcessingEnableAGC`). Defaults to `false`.
+    pub enable_vpio_agc: bool,
+    /// Bounded uplink chunk ring capacity (160 ms chunks). Overflow increments `dropped_before`
+    /// without blocking the CoreAudio input callback thread.
+    pub uplink_capacity_chunks: usize,
+    /// Bounded downlink playback ring capacity in milliseconds.
+    pub playback_buffer_ms: u32,
+}
+
+impl Default for MacOsVpioConfig {
+    fn default() -> Self {
+        Self {
+            device_sample_rate_hz: None,
+            enable_hardware_aec: true,
+            enable_vpio_agc: false,
+            uplink_capacity_chunks: DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS,
+            playback_buffer_ms: DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
+        }
+    }
+}
+
+/// Snapshot of runtime hardware / ring-buffer parameters exposed by [`MacOsCoreAudioVpioAdapter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacOsVpioInfo {
+    pub device_sample_rate_hz: u32,
+    pub hardware_aec_enabled: bool,
+    pub vpio_agc_enabled: bool,
+    pub uplink_capacity_chunks: usize,
+    pub playback_capacity_samples: usize,
+    pub is_live_hardware: bool,
+}
+
+// ============================================================================
+// Streaming Blackman-Windowed Sinc Anti-Aliasing Resampler (Zero-Alloc Hot Path)
+// ============================================================================
+
+/// High-rejection streaming windowed-sinc anti-aliasing resampler supporting arbitrary
+/// `DeviceRate <-> 16 kHz / 24 kHz` conversions with zero heap allocation during audio callbacks.
+pub struct AntiAliasingResampler {
+    in_rate: u32,
+    out_rate: u32,
+    step: f64,
+    fc_norm: f64,
+    half_width: usize,
+    history: Vec<f32>,
+    valid_len: usize,
+    pos: f64,
+}
+
+impl AntiAliasingResampler {
+    /// Constructs a streaming anti-aliasing resampler between `in_rate` and `out_rate` Hz.
+    pub fn new(in_rate: u32, out_rate: u32) -> Result<Self> {
+        if in_rate == 0 || out_rate == 0 {
+            return Err(DuplexError::Protocol(format!(
+                "invalid resampler rates: in_rate={in_rate}, out_rate={out_rate}"
+            )));
+        }
+        let step = f64::from(in_rate) / f64::from(out_rate);
+        let (fc_norm, half_width) = if in_rate == out_rate {
+            (0.5, 0)
+        } else {
+            // Band-limit strictly below the lower Nyquist (0.445 * min(in_rate, out_rate))
+            // with 12 sinc zero-crossings per side under a Blackman window (>65 dB stopband
+            // attenuation for 48k -> 16k decimation).
+            let fc = if step > 1.0 { 0.445 / step } else { 0.445 };
+            let hw = ((12.0 / (2.0 * fc)).ceil() as usize).clamp(14, 48);
+            (fc, hw)
+        };
+        let cap = (half_width * 4) + 8192;
+        let mut history = vec![0.0_f32; cap];
+        let valid_len = half_width;
+        history.truncate(cap);
+        Ok(Self {
+            in_rate,
+            out_rate,
+            step,
+            fc_norm,
+            half_width,
+            history,
+            valid_len,
+            pos: half_width as f64,
+        })
+    }
+
+    pub fn in_rate(&self) -> u32 {
+        self.in_rate
+    }
+
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    /// Resets internal FIR delay history (called on `flush_playback` to prevent filter-tail bleed).
+    pub fn reset(&mut self) {
+        self.history[..self.half_width].fill(0.0);
+        self.valid_len = self.half_width;
+        self.pos = self.half_width as f64;
+    }
+
+    /// Streams `input` through the anti-aliasing resampler, invoking `on_sample` for each output
+    /// sample without allocating on the heap.
+    pub fn process_streaming<F>(&mut self, input: &[f32], mut on_sample: F)
+    where
+        F: FnMut(f32),
+    {
+        if input.is_empty() {
+            return;
+        }
+        if self.in_rate == self.out_rate {
+            for &s in input {
+                on_sample(s);
+            }
+            return;
+        }
+
+        let hw = self.half_width;
+        let max_batch = (self.history.len().saturating_sub(hw * 2 + 16)).max(64);
+        let mut offset = 0;
+
+        while offset < input.len() {
+            let take = (input.len() - offset).min(max_batch);
+            // Ensure room by compacting consumed history if needed.
+            if self.valid_len + take > self.history.len() {
+                self.compact_history();
+            }
+            let room = self.history.len().saturating_sub(self.valid_len);
+            let n = take.min(room);
+            self.history[self.valid_len..self.valid_len + n]
+                .copy_from_slice(&input[offset..offset + n]);
+            self.valid_len += n;
+            offset += n;
+
+            let limit = (self.valid_len as f64) - (hw as f64);
+            while self.pos < limit {
+                let center = self.pos.floor() as isize;
+                let start = (center - hw as isize).max(0) as usize;
+                let end = ((center + hw as isize) as usize).min(self.valid_len - 1);
+                let mut acc = 0.0_f64;
+                let mut w_sum = 0.0_f64;
+                let hw_f = hw as f64;
+                let two_fc = 2.0 * self.fc_norm;
+                for idx in start..=end {
+                    let x = (idx as f64) - self.pos;
+                    if x.abs() > hw_f {
+                        continue;
+                    }
+                    let sinc = if x.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        let arg = std::f64::consts::PI * two_fc * x;
+                        arg.sin() / arg
+                    };
+                    // Exact Blackman window over [-half_width, +half_width].
+                    let u = 0.5 * (1.0 + x / hw_f);
+                    let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * u).cos()
+                        + 0.08 * (4.0 * std::f64::consts::PI * u).cos();
+                    let coeff = two_fc * sinc * w;
+                    acc += f64::from(self.history[idx]) * coeff;
+                    w_sum += coeff;
+                }
+                let sample = if w_sum.abs() > 1e-12 {
+                    (acc / w_sum) as f32
+                } else {
+                    0.0
+                };
+                on_sample(sample);
+                self.pos += self.step;
+            }
+            self.compact_history();
+        }
+    }
+
+    /// Convenience helper collecting resampled output into a `Vec<f32>` (for non-RT callers/tests).
+    pub fn process_vec(&mut self, input: &[f32]) -> Vec<f32> {
+        let est = ((input.len() as f64) / self.step).ceil() as usize + 8;
+        let mut out = Vec::with_capacity(est);
+        self.process_streaming(input, |s| out.push(s));
+        out
+    }
+
+    fn compact_history(&mut self) {
+        let keep_from = (self.pos.floor() as isize - self.half_width as isize).max(0) as usize;
+        if keep_from > 0 && keep_from <= self.valid_len {
+            let rem = self.valid_len - keep_from;
+            self.history.copy_within(keep_from..self.valid_len, 0);
+            self.valid_len = rem;
+            self.pos -= keep_from as f64;
+        }
+    }
+}
+
+// ============================================================================
+// Lock-Free Fixed-Capacity Uplink Chunk Ring & Atomic-Flush Playback Ring
+// ============================================================================
+
+struct UplinkChunkSlot {
+    samples: Box<[AtomicU32]>,
+    dropped_before: AtomicU64,
+    capture_ts_ms: AtomicU64,
+}
+
+impl UplinkChunkSlot {
+    fn new() -> Self {
+        let samples: Vec<AtomicU32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        Self {
+            samples: samples.into_boxed_slice(),
+            dropped_before: AtomicU64::new(0),
+            capture_ts_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free, fixed-capacity SPSC ring of 160 ms 16 kHz uplink audio chunks.
+///
+/// Never blocks and never allocates on the producer (CoreAudio RT callback) thread. Any overflow
+/// increments `total_dropped` and folds the exact count into `dropped_before` on the next
+/// accepted chunk so zero frames are ever silently dropped.
+pub struct BoundedUplinkChunkRing {
+    slots: Box<[UplinkChunkSlot]>,
+    capacity: usize,
+    head: AtomicU64,
+    tail: AtomicU64,
+    producer_pending_drops: AtomicU64,
+    total_dropped: AtomicU64,
+}
+
+impl BoundedUplinkChunkRing {
+    pub fn new(capacity_chunks: usize) -> Self {
+        let cap = capacity_chunks.max(1);
+        let slots: Vec<UplinkChunkSlot> = (0..cap).map(|_| UplinkChunkSlot::new()).collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            capacity: cap,
+            head: AtomicU64::new(0),
+            tail: AtomicU64::new(0),
+            producer_pending_drops: AtomicU64::new(0),
+            total_dropped: AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        tail.saturating_sub(head) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn total_dropped(&self) -> u64 {
+        self.total_dropped.load(Ordering::Acquire)
+    }
+
+    /// Producer-side non-blocking push (safe inside CoreAudio real-time audio callbacks).
+    ///
+    /// Returns `true` if enqueued, or `false` if full (in which case `dropped_before` is
+    /// incremented atomically and will be attached to the next accepted chunk).
+    pub fn try_push_chunk(&self, pcm_16k: &[f32], capture_ts_ms: u64) -> bool {
+        debug_assert_eq!(pcm_16k.len(), AUDIO_IN_SAMPLES_PER_CHUNK);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.saturating_sub(head) >= self.capacity as u64 {
+            self.total_dropped.fetch_add(1, Ordering::Relaxed);
+            self.producer_pending_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let slot = &self.slots[(tail as usize) % self.capacity];
+        for (dst, &src) in slot.samples.iter().zip(pcm_16k.iter()) {
+            dst.store(src.to_bits(), Ordering::Relaxed);
+        }
+        let dropped_before = self.producer_pending_drops.swap(0, Ordering::Relaxed);
+        slot.dropped_before.store(dropped_before, Ordering::Relaxed);
+        slot.capture_ts_ms.store(capture_ts_ms, Ordering::Relaxed);
+        self.tail.store(tail + 1, Ordering::Release);
+        true
+    }
+
+    /// Consumer-side non-blocking pop returning `(pcm_16k, dropped_before, capture_ts_ms)`.
+    pub fn try_pop_chunk(&self) -> Option<(Vec<f32>, u64, u64)> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head >= tail {
+            return None;
+        }
+        let slot = &self.slots[(head as usize) % self.capacity];
+        let mut pcm = Vec::with_capacity(AUDIO_IN_SAMPLES_PER_CHUNK);
+        for atom in slot.samples.iter() {
+            pcm.push(f32::from_bits(atom.load(Ordering::Relaxed)));
+        }
+        let dropped_before = slot.dropped_before.load(Ordering::Relaxed);
+        let capture_ts_ms = slot.capture_ts_ms.load(Ordering::Relaxed);
+        self.head.store(head + 1, Ordering::Release);
+        Some((pcm, dropped_before, capture_ts_ms))
+    }
+}
+
+/// Lock-free fixed-capacity SPSC downlink playback ring supporting O(1) atomic `flush_playback`.
+///
+/// Producer is the async host loop (`send_downlink` / `flush_playback`); consumer is the real-time
+/// CoreAudio render callback thread (zero locks, zero heap allocations).
+pub struct BoundedPlaybackRing {
+    samples: Box<[AtomicU32]>,
+    capacity: usize,
+    head: AtomicU64,
+    tail: AtomicU64,
+    flush_cut: AtomicU64,
+    min_playable_epoch: AtomicU64,
+    flush_count: AtomicU64,
+    dropped_samples: AtomicU64,
+}
+
+impl BoundedPlaybackRing {
+    pub fn new(capacity_samples: usize) -> Self {
+        let cap = capacity_samples.max(4096);
+        let samples: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            samples: samples.into_boxed_slice(),
+            capacity: cap,
+            head: AtomicU64::new(0),
+            tail: AtomicU64::new(0),
+            flush_cut: AtomicU64::new(0),
+            min_playable_epoch: AtomicU64::new(0),
+            flush_count: AtomicU64::new(0),
+            dropped_samples: AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Number of unplayed, non-flushed samples currently queued for speaker playback.
+    pub fn buffered_samples(&self) -> usize {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        let cut = self.flush_cut.load(Ordering::Acquire);
+        let eff_head = head.max(cut);
+        tail.saturating_sub(eff_head) as usize
+    }
+
+    pub fn flush_count(&self) -> u64 {
+        self.flush_count.load(Ordering::Acquire)
+    }
+
+    pub fn min_playable_epoch(&self) -> u64 {
+        self.min_playable_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn dropped_samples(&self) -> u64 {
+        self.dropped_samples.load(Ordering::Acquire)
+    }
+
+    /// Producer-side non-blocking push fenced by `turn_epoch >= min_playable_epoch`.
+    pub fn push_for_epoch(&self, turn_epoch: u64, pcm: &[f32]) -> usize {
+        if pcm.is_empty() || turn_epoch < self.min_playable_epoch.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let used = tail.saturating_sub(head) as usize;
+        let free = self.capacity.saturating_sub(used);
+        let to_write = pcm.len().min(free);
+        if to_write < pcm.len() {
+            self.dropped_samples
+                .fetch_add((pcm.len() - to_write) as u64, Ordering::Relaxed);
+        }
+        for &s in &pcm[..to_write] {
+            let idx = (tail as usize) % self.capacity;
+            self.samples[idx].store(s.to_bits(), Ordering::Relaxed);
+            tail += 1;
+        }
+        self.tail.store(tail, Ordering::Release);
+        to_write
+    }
+
+    /// Atomically empties all queued playback audio in O(1) and fences out epochs `< turn_epoch`.
+    pub fn flush_atomic(&self, turn_epoch: u64) {
+        self.min_playable_epoch
+            .fetch_max(turn_epoch, Ordering::AcqRel);
+        let snap_tail = self.tail.load(Ordering::Acquire);
+        self.flush_cut.store(snap_tail, Ordering::Release);
+        self.flush_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Consumer-side (CoreAudio render callback) lock-free pop into `out`.
+    ///
+    /// Fills any underrun or flushed tail with `0.0` silence. Returns `true` when the entire
+    /// rendered block is silence (allowing `kAudioUnitRenderAction_OutputIsSilence`).
+    pub fn pop_render_block(&self, out: &mut [f32]) -> bool {
+        let mut head = self.head.load(Ordering::Relaxed);
+        let cut = self.flush_cut.load(Ordering::Acquire);
+        if head < cut {
+            head = cut;
+        }
+        let tail = self.tail.load(Ordering::Acquire);
+        let avail = tail.saturating_sub(head) as usize;
+        let n = avail.min(out.len());
+        for dst in out.iter_mut().take(n) {
+            let idx = (head as usize) % self.capacity;
+            *dst = f32::from_bits(self.samples[idx].load(Ordering::Relaxed));
+            head += 1;
+        }
+        if n < out.len() {
+            out[n..].fill(0.0);
+        }
+        self.head.store(head, Ordering::Release);
+        n == 0
+    }
+}
+
+// ============================================================================
+// Capture Accumulator (RT-Safe) + Offline Loopback Driver
+// ============================================================================
+
+struct CaptureStage {
+    resampler: AntiAliasingResampler,
+    chunk_buf: Box<[f32; AUDIO_IN_SAMPLES_PER_CHUNK]>,
+    chunk_len: usize,
+    uplink_ring: Arc<BoundedUplinkChunkRing>,
+}
+
+impl CaptureStage {
+    fn new(device_sample_rate_hz: u32, uplink_ring: Arc<BoundedUplinkChunkRing>) -> Result<Self> {
+        Ok(Self {
+            resampler: AntiAliasingResampler::new(device_sample_rate_hz, AUDIO_IN_SAMPLE_RATE)?,
+            chunk_buf: Box::new([0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK]),
+            chunk_len: 0,
+            uplink_ring,
+        })
+    }
+
+    /// Zero-allocation RT-safe capture ingestion (device-rate mono f32 -> 16 kHz 2,560-sample chunks).
+    fn ingest_device_frames(&mut self, device_pcm: &[f32], capture_ts_ms: u64) -> usize {
+        let mut emitted_or_dropped = 0usize;
+        let chunk_buf = &mut *self.chunk_buf;
+        let chunk_len = &mut self.chunk_len;
+        let ring = &self.uplink_ring;
+        self.resampler.process_streaming(device_pcm, |s| {
+            chunk_buf[*chunk_len] = s;
+            *chunk_len += 1;
+            if *chunk_len == AUDIO_IN_SAMPLES_PER_CHUNK {
+                let _ = ring.try_push_chunk(chunk_buf.as_slice(), capture_ts_ms);
+                *chunk_len = 0;
+                emitted_or_dropped += 1;
+            }
+        });
+        emitted_or_dropped
+    }
+}
+
+/// Offline loopback hardware driver paired with [`MacOsCoreAudioVpioAdapter::new_offline_loopback`].
+///
+/// Exercises the exact same anti-aliasing resampler, bounded uplink ring, and atomic-flush
+/// playback ring as live CoreAudio VPIO without requiring a physical microphone or speaker.
+pub struct VpioLoopbackDriver {
+    capture: CaptureStage,
+    downlink_ring: Arc<BoundedPlaybackRing>,
+    uplink_notify: Arc<Notify>,
+    control_tx: tokio::sync::mpsc::UnboundedSender<P1aClientControl>,
+    closed: Arc<AtomicBool>,
+    device_sample_rate_hz: u32,
+}
+
+impl VpioLoopbackDriver {
+    /// Injects device-rate microphone PCM (e.g. 48 kHz mono `f32`) exactly as CoreAudio's input
+    /// callback does, returning the number of 160 ms 16 kHz chunks produced (accepted or dropped).
+    pub fn push_mic_device_pcm(&mut self, device_pcm: &[f32], capture_ts_ms: u64) -> usize {
+        let produced = self.capture.ingest_device_frames(device_pcm, capture_ts_ms);
+        if produced > 0 {
+            self.uplink_notify.notify_one();
+        }
+        produced
+    }
+
+    /// Pulls a device-rate playback buffer (e.g. 512 frames @ 48 kHz) exactly as CoreAudio's
+    /// render callback does. Returns `true` when the entire block is silence (`0.0`).
+    pub fn pull_speaker_device_pcm(&self, out_device_pcm: &mut [f32]) -> bool {
+        self.downlink_ring.pop_render_block(out_device_pcm)
+    }
+
+    /// Sends an out-of-band control command (e.g. `Reset` or `Ping`) to the duplex session.
+    pub fn push_control(&self, control: P1aClientControl) {
+        let _ = self.control_tx.send(control);
+        self.uplink_notify.notify_one();
+    }
+
+    /// Signals transport shutdown once queued uplink chunks are drained.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.uplink_notify.notify_waiters();
+    }
+
+    pub fn device_sample_rate_hz(&self) -> u32 {
+        self.device_sample_rate_hz
+    }
+
+    pub fn total_uplink_dropped(&self) -> u64 {
+        self.capture.uplink_ring.total_dropped()
+    }
+
+    pub fn playback_buffered_samples(&self) -> usize {
+        self.downlink_ring.buffered_samples()
+    }
+
+    pub fn playback_flush_count(&self) -> u64 {
+        self.downlink_ring.flush_count()
+    }
+}
+
+// ============================================================================
+// macOS CoreAudio AudioUnit VoiceProcessingIO C-FFI (Zero External Crates)
+// ============================================================================
+
+#[cfg(target_os = "macos")]
+mod coreaudio_ffi {
+    use std::{
+        ffi::c_void,
+        ptr,
+        sync::{Arc, atomic::Ordering},
+        time::Instant,
+    };
+
+    use super::{
+        BoundedPlaybackRing, BoundedUplinkChunkRing, CaptureStage,
+        DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ, MacOsVpioConfig,
+    };
+    use crate::error::{DuplexError, Result};
+
+    type OSStatus = i32;
+    type AudioComponent = *mut c_void;
+    type AudioComponentInstance = *mut c_void;
+    type AudioUnit = AudioComponentInstance;
+    type AudioUnitPropertyID = u32;
+    type AudioUnitScope = u32;
+    type AudioUnitElement = u32;
+    type AudioUnitRenderActionFlags = u32;
+
+    const fn fourcc(bytes: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*bytes)
+    }
+
+    const K_AUDIO_UNIT_TYPE_OUTPUT: u32 = fourcc(b"auou");
+    const K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO: u32 = fourcc(b"vpio");
+    const K_AUDIO_UNIT_MANUFACTURER_APPLE: u32 = fourcc(b"appl");
+
+    const K_AUDIO_UNIT_SCOPE_GLOBAL: AudioUnitScope = 0;
+    const K_AUDIO_UNIT_SCOPE_INPUT: AudioUnitScope = 1;
+    const K_AUDIO_UNIT_SCOPE_OUTPUT: AudioUnitScope = 2;
+
+    const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: AudioUnitPropertyID = 8;
+    const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: AudioUnitPropertyID = 23;
+    const K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO: AudioUnitPropertyID = 2003;
+    const K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK: AudioUnitPropertyID = 2005;
+    const K_AU_VOICE_IO_PROPERTY_BYPASS_VOICE_PROCESSING: AudioUnitPropertyID = 2100;
+    const K_AU_VOICE_IO_PROPERTY_VOICE_PROCESSING_ENABLE_AGC: AudioUnitPropertyID = 2101;
+
+    const K_AUDIO_FORMAT_LINEAR_PCM: u32 = fourcc(b"lpcm");
+    const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+    const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+    const K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE: AudioUnitRenderActionFlags = 1 << 4;
+
+    const MAX_RT_CALLBACK_FRAMES: usize = 4096;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioComponentDescription {
+        component_type: u32,
+        component_sub_type: u32,
+        component_manufacturer: u32,
+        component_flags: u32,
+        component_flags_mask: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AudioStreamBasicDescription {
+        sample_rate: f64,
+        format_id: u32,
+        format_flags: u32,
+        bytes_per_packet: u32,
+        frames_per_packet: u32,
+        bytes_per_frame: u32,
+        channels_per_frame: u32,
+        bits_per_channel: u32,
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    struct AudioBuffer {
+        number_channels: u32,
+        data_byte_size: u32,
+        data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferList {
+        number_buffers: u32,
+        buffers: [AudioBuffer; 1],
+    }
+
+    #[repr(C)]
+    struct AudioTimeStamp {
+        sample_time: f64,
+        host_time: u64,
+        rate_scalar: f64,
+        word_clock_time: u64,
+        smpte_time: [u8; 24],
+        flags: u32,
+        reserved: u32,
+    }
+
+    type AURenderCallback = unsafe extern "C" fn(
+        in_ref_con: *mut c_void,
+        io_action_flags: *mut AudioUnitRenderActionFlags,
+        in_time_stamp: *const AudioTimeStamp,
+        in_bus_number: u32,
+        in_number_frames: u32,
+        io_data: *mut AudioBufferList,
+    ) -> OSStatus;
+
+    #[repr(C)]
+    struct AURenderCallbackStruct {
+        input_proc: Option<AURenderCallback>,
+        input_proc_ref_con: *mut c_void,
+    }
+
+    #[link(name = "AudioToolbox", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioComponentFindNext(
+            in_component: AudioComponent,
+            in_desc: *const AudioComponentDescription,
+        ) -> AudioComponent;
+        fn AudioComponentInstanceNew(
+            in_component: AudioComponent,
+            out_instance: *mut AudioComponentInstance,
+        ) -> OSStatus;
+        fn AudioComponentInstanceDispose(in_instance: AudioComponentInstance) -> OSStatus;
+        fn AudioUnitSetProperty(
+            in_unit: AudioUnit,
+            in_id: AudioUnitPropertyID,
+            in_scope: AudioUnitScope,
+            in_element: AudioUnitElement,
+            in_data: *const c_void,
+            in_data_size: u32,
+        ) -> OSStatus;
+        fn AudioUnitGetProperty(
+            in_unit: AudioUnit,
+            in_id: AudioUnitPropertyID,
+            in_scope: AudioUnitScope,
+            in_element: AudioUnitElement,
+            out_data: *mut c_void,
+            io_data_size: *mut u32,
+        ) -> OSStatus;
+        fn AudioUnitInitialize(in_unit: AudioUnit) -> OSStatus;
+        fn AudioUnitUninitialize(in_unit: AudioUnit) -> OSStatus;
+        fn AudioUnitRender(
+            in_unit: AudioUnit,
+            io_action_flags: *mut AudioUnitRenderActionFlags,
+            in_time_stamp: *const AudioTimeStamp,
+            in_output_bus_number: u32,
+            in_number_frames: u32,
+            io_data: *mut AudioBufferList,
+        ) -> OSStatus;
+        fn AudioOutputUnitStart(ci: AudioUnit) -> OSStatus;
+        fn AudioOutputUnitStop(ci: AudioUnit) -> OSStatus;
+    }
+
+    struct VpioCallbackContext {
+        audio_unit: AudioUnit,
+        t0: Instant,
+        capture: CaptureStage,
+        capture_scratch: Box<[f32; MAX_RT_CALLBACK_FRAMES]>,
+        downlink_ring: Arc<BoundedPlaybackRing>,
+        stopped: std::sync::atomic::AtomicBool,
+    }
+
+    // Real-time CoreAudio input callback: pulls hardware-AEC microphone PCM via `AudioUnitRender`
+    // into pre-allocated scratch memory and pushes resampled 16 kHz chunks into the lock-free ring.
+    unsafe extern "C" fn vpio_input_callback(
+        in_ref_con: *mut c_void,
+        io_action_flags: *mut AudioUnitRenderActionFlags,
+        in_time_stamp: *const AudioTimeStamp,
+        in_bus_number: u32,
+        in_number_frames: u32,
+        _io_data: *mut AudioBufferList,
+    ) -> OSStatus {
+        if in_ref_con.is_null() {
+            return -50; // paramErr
+        }
+        let ctx = unsafe { &mut *(in_ref_con as *mut VpioCallbackContext) };
+        if ctx.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        let frames = (in_number_frames as usize).min(MAX_RT_CALLBACK_FRAMES);
+        if frames == 0 {
+            return 0;
+        }
+        let mut abl = AudioBufferList {
+            number_buffers: 1,
+            buffers: [AudioBuffer {
+                number_channels: 1,
+                data_byte_size: (frames * std::mem::size_of::<f32>()) as u32,
+                data: ctx.capture_scratch.as_mut_ptr() as *mut c_void,
+            }],
+        };
+        let status = unsafe {
+            AudioUnitRender(
+                ctx.audio_unit,
+                io_action_flags,
+                in_time_stamp,
+                in_bus_number,
+                frames as u32,
+                &mut abl,
+            )
+        };
+        if status != 0 {
+            return status;
+        }
+        let capture_ts_ms = ctx.t0.elapsed().as_millis() as u64;
+        let _ = ctx
+            .capture
+            .ingest_device_frames(&ctx.capture_scratch[..frames], capture_ts_ms);
+        0
+    }
+
+    // Real-time CoreAudio render callback: pulls resampled device-rate playback samples from the
+    // lock-free ring; immediately emits pure silence after `flush_playback`.
+    unsafe extern "C" fn vpio_render_callback(
+        in_ref_con: *mut c_void,
+        io_action_flags: *mut AudioUnitRenderActionFlags,
+        _in_time_stamp: *const AudioTimeStamp,
+        _in_bus_number: u32,
+        in_number_frames: u32,
+        io_data: *mut AudioBufferList,
+    ) -> OSStatus {
+        if in_ref_con.is_null() || io_data.is_null() {
+            return -50;
+        }
+        let ctx = unsafe { &*(in_ref_con as *const VpioCallbackContext) };
+        let abl = unsafe { &mut *io_data };
+        if abl.number_buffers == 0 {
+            return 0;
+        }
+        let buf = &mut abl.buffers[0];
+        if buf.data.is_null() {
+            return 0;
+        }
+        let max_samples = (buf.data_byte_size as usize) / std::mem::size_of::<f32>();
+        let frames = (in_number_frames as usize).min(max_samples);
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(buf.data as *mut f32, frames) };
+        let is_silence = if ctx.stopped.load(Ordering::Acquire) {
+            out_slice.fill(0.0);
+            true
+        } else {
+            ctx.downlink_ring.pop_render_block(out_slice)
+        };
+        if is_silence && !io_action_flags.is_null() {
+            unsafe {
+                *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE;
+            }
+        }
+        0
+    }
+
+    fn check_status(step: &str, status: OSStatus) -> Result<()> {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(DuplexError::Protocol(format!(
+                "CoreAudio VPIO {step} failed with OSStatus={status}"
+            )))
+        }
+    }
+
+    fn mono_f32_asbd(sample_rate_hz: u32) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription {
+            sample_rate: f64::from(sample_rate_hz),
+            format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+            format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+            bytes_per_packet: 4,
+            frames_per_packet: 1,
+            bytes_per_frame: 4,
+            channels_per_frame: 1,
+            bits_per_channel: 32,
+            reserved: 0,
+        }
+    }
+
+    /// Owns a live running macOS `kAudioUnitSubType_VoiceProcessingIO` AudioUnit and its pinned
+    /// real-time callback context, guaranteeing strict stop -> uninitialize -> dispose ordering
+    /// before freeing callback state.
+    pub(super) struct LiveVpioUnit {
+        audio_unit: AudioUnit,
+        ctx_ptr: *mut VpioCallbackContext,
+        initialized: bool,
+        started: bool,
+    }
+
+    // SAFETY: `LiveVpioUnit` exclusively owns the CoreAudio AudioUnit handle and its heap-pinned
+    // `VpioCallbackContext`; moving ownership between threads is safe while the CoreAudio RT
+    // thread only accesses the pinned `ctx_ptr` until `Drop` stops & disposes the AudioUnit.
+    unsafe impl Send for LiveVpioUnit {}
+
+    impl LiveVpioUnit {
+        pub(super) fn start(
+            config: &MacOsVpioConfig,
+            t0: Instant,
+            uplink_ring: Arc<BoundedUplinkChunkRing>,
+            downlink_ring: Arc<BoundedPlaybackRing>,
+        ) -> Result<(Self, u32)> {
+            let desc = AudioComponentDescription {
+                component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
+                component_sub_type: K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO,
+                component_manufacturer: K_AUDIO_UNIT_MANUFACTURER_APPLE,
+                component_flags: 0,
+                component_flags_mask: 0,
+            };
+            let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &desc) };
+            if comp.is_null() {
+                return Err(DuplexError::Protocol(
+                    "CoreAudio kAudioUnitSubType_VoiceProcessingIO component not found".into(),
+                ));
+            }
+            let mut au: AudioUnit = ptr::null_mut();
+            check_status("AudioComponentInstanceNew", unsafe {
+                AudioComponentInstanceNew(comp, &mut au)
+            })?;
+
+            let mut guard = Self {
+                audio_unit: au,
+                ctx_ptr: ptr::null_mut(),
+                initialized: false,
+                started: false,
+            };
+
+            // Enable microphone input on bus 1 and speaker output on bus 0.
+            let enable_io: u32 = 1;
+            check_status("enable input bus 1", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_INPUT,
+                    1,
+                    (&enable_io as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            })?;
+            check_status("enable output bus 0", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_OUTPUT,
+                    0,
+                    (&enable_io as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            })?;
+
+            // Configure hardware AEC & AGC (best-effort if a virtual device rejects AGC tuning).
+            let bypass_vp: u32 = if config.enable_hardware_aec { 0 } else { 1 };
+            let _ = unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AU_VOICE_IO_PROPERTY_BYPASS_VOICE_PROCESSING,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&bypass_vp as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            let enable_agc: u32 = if config.enable_vpio_agc { 1 } else { 0 };
+            let _ = unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AU_VOICE_IO_PROPERTY_VOICE_PROCESSING_ENABLE_AGC,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&enable_agc as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+
+            // Determine native device sample rate unless explicitly overridden.
+            let device_sr = if let Some(explicit_sr) = config.device_sample_rate_hz {
+                explicit_sr
+            } else {
+                let mut hw_asbd = AudioStreamBasicDescription::default();
+                let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+                let st = unsafe {
+                    AudioUnitGetProperty(
+                        guard.audio_unit,
+                        K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                        K_AUDIO_UNIT_SCOPE_INPUT,
+                        1,
+                        (&mut hw_asbd as *mut AudioStreamBasicDescription).cast::<c_void>(),
+                        &mut size,
+                    )
+                };
+                if st == 0 && hw_asbd.sample_rate.is_finite() && hw_asbd.sample_rate >= 8_000.0 {
+                    hw_asbd.sample_rate.round() as u32
+                } else {
+                    DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ
+                }
+            };
+
+            let client_asbd = mono_f32_asbd(device_sr);
+            check_status(
+                "set capture client stream format (bus 1 output scope)",
+                unsafe {
+                    AudioUnitSetProperty(
+                        guard.audio_unit,
+                        K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                        K_AUDIO_UNIT_SCOPE_OUTPUT,
+                        1,
+                        (&client_asbd as *const AudioStreamBasicDescription).cast::<c_void>(),
+                        std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+                    )
+                },
+            )?;
+            check_status(
+                "set playback client stream format (bus 0 input scope)",
+                unsafe {
+                    AudioUnitSetProperty(
+                        guard.audio_unit,
+                        K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                        K_AUDIO_UNIT_SCOPE_INPUT,
+                        0,
+                        (&client_asbd as *const AudioStreamBasicDescription).cast::<c_void>(),
+                        std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+                    )
+                },
+            )?;
+
+            let capture_stage = CaptureStage::new(device_sr, uplink_ring)?;
+            let ctx = Box::new(VpioCallbackContext {
+                audio_unit: guard.audio_unit,
+                t0,
+                capture: capture_stage,
+                capture_scratch: Box::new([0.0_f32; MAX_RT_CALLBACK_FRAMES]),
+                downlink_ring,
+                stopped: std::sync::atomic::AtomicBool::new(false),
+            });
+            guard.ctx_ptr = Box::into_raw(ctx);
+
+            let input_cb = AURenderCallbackStruct {
+                input_proc: Some(vpio_input_callback),
+                input_proc_ref_con: guard.ctx_ptr.cast::<c_void>(),
+            };
+            check_status("set VPIO input callback", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    1,
+                    (&input_cb as *const AURenderCallbackStruct).cast::<c_void>(),
+                    std::mem::size_of::<AURenderCallbackStruct>() as u32,
+                )
+            })?;
+
+            let render_cb = AURenderCallbackStruct {
+                input_proc: Some(vpio_render_callback),
+                input_proc_ref_con: guard.ctx_ptr.cast::<c_void>(),
+            };
+            check_status("set VPIO render callback", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
+                    K_AUDIO_UNIT_SCOPE_INPUT,
+                    0,
+                    (&render_cb as *const AURenderCallbackStruct).cast::<c_void>(),
+                    std::mem::size_of::<AURenderCallbackStruct>() as u32,
+                )
+            })?;
+
+            check_status("AudioUnitInitialize", unsafe {
+                AudioUnitInitialize(guard.audio_unit)
+            })?;
+            guard.initialized = true;
+
+            check_status("AudioOutputUnitStart", unsafe {
+                AudioOutputUnitStart(guard.audio_unit)
+            })?;
+            guard.started = true;
+
+            Ok((guard, device_sr))
+        }
+    }
+
+    impl Drop for LiveVpioUnit {
+        fn drop(&mut self) {
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    (*self.ctx_ptr).stopped.store(true, Ordering::Release);
+                }
+            }
+            if self.started {
+                let _ = unsafe { AudioOutputUnitStop(self.audio_unit) };
+                self.started = false;
+            }
+            if self.initialized {
+                let _ = unsafe { AudioUnitUninitialize(self.audio_unit) };
+                self.initialized = false;
+            }
+            if !self.audio_unit.is_null() {
+                let _ = unsafe { AudioComponentInstanceDispose(self.audio_unit) };
+                self.audio_unit = ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// MacOsCoreAudioVpioAdapter (DuplexAudioTransport Implementation)
+// ============================================================================
+
+/// Native macOS CoreAudio `VoiceProcessingIO` full-duplex [`DuplexAudioTransport`] adapter.
+///
+/// - On macOS: `MacOsCoreAudioVpioAdapter::open(config)` starts a real `kAudioUnitSubType_VoiceProcessingIO`
+///   unit with hardware AEC, anti-aliasing resampling (`device_sr <-> 16k/24k`), bounded non-blocking
+///   uplink ring (`dropped_before` reporting), and atomic `< 10 ms` `flush_playback`.
+/// - On all platforms (including non-macOS CI): `MacOsCoreAudioVpioAdapter::new_offline_loopback(config)`
+///   constructs the exact same adapter backed by a deterministic [`VpioLoopbackDriver`].
+pub struct MacOsCoreAudioVpioAdapter {
+    info: MacOsVpioInfo,
+    uplink_ring: Arc<BoundedUplinkChunkRing>,
+    downlink_ring: Arc<BoundedPlaybackRing>,
+    playback_resampler: AntiAliasingResampler,
+    uplink_notify: Arc<Notify>,
+    control_rx: tokio::sync::mpsc::UnboundedReceiver<P1aClientControl>,
+    closed: Arc<AtomicBool>,
+    next_seq: u64,
+    #[cfg(target_os = "macos")]
+    _live_unit: Option<coreaudio_ffi::LiveVpioUnit>,
+}
+
+impl MacOsCoreAudioVpioAdapter {
+    /// Opens a live macOS CoreAudio `kAudioUnitSubType_VoiceProcessingIO` hardware AEC full-duplex
+    /// stream (macOS only; returns a clear error on non-macOS platforms).
+    #[cfg(target_os = "macos")]
+    pub fn open(config: MacOsVpioConfig) -> Result<Self> {
+        let uplink_cap = config.uplink_capacity_chunks.max(1);
+        let probe_sr = config
+            .device_sample_rate_hz
+            .unwrap_or(DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ);
+        let playback_cap_samples = ((u64::from(probe_sr)
+            * u64::from(config.playback_buffer_ms.max(200)))
+            / 1_000) as usize;
+        let uplink_ring = Arc::new(BoundedUplinkChunkRing::new(uplink_cap));
+        let downlink_ring = Arc::new(BoundedPlaybackRing::new(playback_cap_samples.max(4096)));
+        let t0 = Instant::now();
+
+        let (live_unit, actual_device_sr) = coreaudio_ffi::LiveVpioUnit::start(
+            &config,
+            t0,
+            Arc::clone(&uplink_ring),
+            Arc::clone(&downlink_ring),
+        )?;
+        let playback_resampler =
+            AntiAliasingResampler::new(AUDIO_OUT_SAMPLE_RATE, actual_device_sr)?;
+        let (_ctrl_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let info = MacOsVpioInfo {
+            device_sample_rate_hz: actual_device_sr,
+            hardware_aec_enabled: config.enable_hardware_aec,
+            vpio_agc_enabled: config.enable_vpio_agc,
+            uplink_capacity_chunks: uplink_cap,
+            playback_capacity_samples: downlink_ring.capacity(),
+            is_live_hardware: true,
+        };
+        Ok(Self {
+            info,
+            uplink_ring,
+            downlink_ring,
+            playback_resampler,
+            uplink_notify: Arc::new(Notify::new()),
+            control_rx,
+            closed: Arc::new(AtomicBool::new(false)),
+            next_seq: 0,
+            _live_unit: Some(live_unit),
+        })
+    }
+
+    /// Non-macOS conditional compilation stub keeping cross-platform builds clean.
+    #[cfg(not(target_os = "macos"))]
+    pub fn open(_config: MacOsVpioConfig) -> Result<Self> {
+        Err(DuplexError::Protocol(
+            "MacOsCoreAudioVpioAdapter::open requires macOS CoreAudio VoiceProcessingIO".into(),
+        ))
+    }
+
+    /// Constructs a hardware-free offline loopback adapter sharing the exact same resampler,
+    /// bounded uplink ring, and atomic-flush playback ring as live CoreAudio VPIO.
+    pub fn new_offline_loopback(config: MacOsVpioConfig) -> Result<(Self, VpioLoopbackDriver)> {
+        let device_sr = config
+            .device_sample_rate_hz
+            .unwrap_or(DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ);
+        let uplink_cap = config.uplink_capacity_chunks.max(1);
+        let playback_cap_samples = ((u64::from(device_sr)
+            * u64::from(config.playback_buffer_ms.max(200)))
+            / 1_000) as usize;
+        let uplink_ring = Arc::new(BoundedUplinkChunkRing::new(uplink_cap));
+        let downlink_ring = Arc::new(BoundedPlaybackRing::new(playback_cap_samples.max(4096)));
+        let capture = CaptureStage::new(device_sr, Arc::clone(&uplink_ring))?;
+        let playback_resampler = AntiAliasingResampler::new(AUDIO_OUT_SAMPLE_RATE, device_sr)?;
+        let uplink_notify = Arc::new(Notify::new());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let info = MacOsVpioInfo {
+            device_sample_rate_hz: device_sr,
+            hardware_aec_enabled: config.enable_hardware_aec,
+            vpio_agc_enabled: config.enable_vpio_agc,
+            uplink_capacity_chunks: uplink_cap,
+            playback_capacity_samples: downlink_ring.capacity(),
+            is_live_hardware: false,
+        };
+        let adapter = Self {
+            info,
+            uplink_ring,
+            downlink_ring: Arc::clone(&downlink_ring),
+            playback_resampler,
+            uplink_notify: Arc::clone(&uplink_notify),
+            control_rx,
+            closed: Arc::clone(&closed),
+            next_seq: 0,
+            #[cfg(target_os = "macos")]
+            _live_unit: None,
+        };
+        let driver = VpioLoopbackDriver {
+            capture,
+            downlink_ring,
+            uplink_notify,
+            control_tx,
+            closed,
+            device_sample_rate_hz: device_sr,
+        };
+        Ok((adapter, driver))
+    }
+
+    pub fn info(&self) -> MacOsVpioInfo {
+        self.info
+    }
+
+    pub fn is_uplink_empty(&self) -> bool {
+        self.uplink_ring.is_empty()
+    }
+
+    pub fn total_uplink_dropped(&self) -> u64 {
+        self.uplink_ring.total_dropped()
+    }
+
+    pub fn playback_buffered_samples(&self) -> usize {
+        self.downlink_ring.buffered_samples()
+    }
+
+    pub fn flush_count(&self) -> u64 {
+        self.downlink_ring.flush_count()
+    }
+
+    /// Marks the adapter closed so `recv_uplink` exits cleanly once buffered chunks drain.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.uplink_notify.notify_waiters();
+    }
+}
+
+impl DuplexAudioTransport for MacOsCoreAudioVpioAdapter {
+    fn recv_uplink(&mut self) -> TransportFuture<'_, Option<UplinkPacket>> {
+        Box::pin(async move {
+            loop {
+                if let Ok(ctrl) = self.control_rx.try_recv() {
+                    return Some(UplinkPacket::Control(ctrl));
+                }
+                if let Some((pcm_16k, dropped_before, capture_ts_ms)) =
+                    self.uplink_ring.try_pop_chunk()
+                {
+                    self.next_seq = self.next_seq.saturating_add(1);
+                    return Some(UplinkPacket::AudioChunk {
+                        seq: self.next_seq,
+                        dropped_before,
+                        pcm_16k,
+                        capture_ts_ms,
+                    });
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                if self.info.is_live_hardware {
+                    // Real-time CoreAudio callback never touches Tokio locks/notifiers; poll the
+                    // lock-free ring every 2 ms (1.25% of a 160 ms chunk), keeping recv_uplink
+                    // strictly cancellation-safe inside `tokio::select!`.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                } else {
+                    self.uplink_notify.notified().await;
+                }
+            }
+        })
+    }
+
+    fn send_downlink(&mut self, packet: DownlinkPacket) -> TransportFuture<'_, Result<()>> {
+        Box::pin(async move {
+            match packet {
+                DownlinkPacket::Control(_) => Ok(()),
+                DownlinkPacket::AudioPcm24k {
+                    turn_epoch,
+                    pcm_24k,
+                } => {
+                    if pcm_24k.is_empty() || turn_epoch < self.downlink_ring.min_playable_epoch() {
+                        return Ok(());
+                    }
+                    let device_pcm = self.playback_resampler.process_vec(&pcm_24k);
+                    let _ = self.downlink_ring.push_for_epoch(turn_epoch, &device_pcm);
+                    Ok(())
+                }
+                DownlinkPacket::AudioPcm24kI16 {
+                    turn_epoch,
+                    pcm_24k_i16,
+                } => {
+                    if pcm_24k_i16.is_empty()
+                        || turn_epoch < self.downlink_ring.min_playable_epoch()
+                    {
+                        return Ok(());
+                    }
+                    let pcm_f32: Vec<f32> = pcm_24k_i16
+                        .iter()
+                        .map(|&s| f32::from(s) / 32768.0)
+                        .collect();
+                    let device_pcm = self.playback_resampler.process_vec(&pcm_f32);
+                    let _ = self.downlink_ring.push_for_epoch(turn_epoch, &device_pcm);
+                    Ok(())
+                }
+                DownlinkPacket::CloseSuperseded => {
+                    self.close();
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    fn flush_playback(&mut self, turn_epoch: u64) -> Result<()> {
+        self.playback_resampler.reset();
+        self.downlink_ring.flush_atomic(turn_epoch);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rms(samples: &[f32]) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        (sum_sq / samples.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn anti_aliasing_resampler_preserves_passband_and_attenuates_aliasing_above_nyquist() {
+        // 48 kHz -> 16 kHz decimation (Nyquist = 8 kHz)
+        let mut r_pass = AntiAliasingResampler::new(48_000, 16_000).unwrap();
+        let n = 48_000; // 1.0 s
+        let pass_in: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * 1_000.0 * (i as f64) / 48_000.0).sin() as f32)
+            .collect();
+        let pass_out = r_pass.process_vec(&pass_in);
+        // Skip filter warmup/tail (first/last 200 samples).
+        let pass_rms = rms(&pass_out[200..pass_out.len() - 200]);
+        let expected_sine_rms = std::f64::consts::FRAC_1_SQRT_2;
+        let pass_err_db = 20.0 * (pass_rms / expected_sine_rms).log10();
+        assert!(
+            pass_err_db.abs() < 0.2,
+            "1 kHz passband gain error {pass_err_db:.3} dB exceeds 0.2 dB"
+        );
+
+        // Stopband aliasing probe: 14 kHz sine at 48 kHz would alias to 2 kHz without anti-aliasing.
+        let mut r_stop = AntiAliasingResampler::new(48_000, 16_000).unwrap();
+        let stop_in: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * 14_000.0 * (i as f64) / 48_000.0).sin() as f32)
+            .collect();
+        let stop_out = r_stop.process_vec(&stop_in);
+        let stop_rms = rms(&stop_out[200..stop_out.len() - 200]);
+        let rejection_db = 20.0 * (expected_sine_rms / stop_rms.max(1e-12)).log10();
+        assert!(
+            rejection_db > 55.0,
+            "14 kHz stopband rejection {rejection_db:.1} dB must exceed 55 dB"
+        );
+
+        // 24 kHz -> 48 kHz upsampling preserves 2 kHz tone cleanly.
+        let mut r_up = AntiAliasingResampler::new(24_000, 48_000).unwrap();
+        let up_in: Vec<f32> = (0..24_000)
+            .map(|i| (2.0 * std::f64::consts::PI * 2_000.0 * (i as f64) / 24_000.0).sin() as f32)
+            .collect();
+        let up_out = r_up.process_vec(&up_in);
+        let up_rms = rms(&up_out[200..up_out.len() - 200]);
+        let up_err_db = 20.0 * (up_rms / expected_sine_rms).log10();
+        assert!(
+            up_err_db.abs() < 0.2,
+            "24k->48k upsample gain error {up_err_db:.3} dB exceeds 0.2 dB"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_vpio_loopback_enforces_seq_backpressure_and_atomic_flush() {
+        let cfg = MacOsVpioConfig {
+            device_sample_rate_hz: Some(48_000),
+            enable_hardware_aec: true,
+            enable_vpio_agc: false,
+            uplink_capacity_chunks: 2,
+            playback_buffer_ms: 1_000,
+        };
+        let (mut adapter, mut driver) =
+            MacOsCoreAudioVpioAdapter::new_offline_loopback(cfg).unwrap();
+
+        // Feed 4 * 160 ms of 48 kHz audio (4 * 7,680 samples + filter warmup margin) while consumer
+        // is paused -> ring cap=2 accepts 2 chunks and drops 2 chunks non-blocking.
+        let chunk_48k = vec![0.25_f32; 7_680];
+        let mut total_produced = 0usize;
+        for idx in 0..5 {
+            total_produced += driver.push_mic_device_pcm(&chunk_48k, idx * 160);
+        }
+        assert!(total_produced >= 4);
+        let dropped_so_far = driver.total_uplink_dropped();
+        assert!(
+            dropped_so_far >= 2,
+            "expected overflow drops >= 2, got {dropped_so_far}"
+        );
+
+        // Pop 2 buffered chunks, then push 1 more chunk -> next chunk carries `dropped_before == dropped_so_far`.
+        let p1 = adapter.recv_uplink().await.unwrap();
+        let p2 = adapter.recv_uplink().await.unwrap();
+        let (seq1, drop1) = match p1 {
+            UplinkPacket::AudioChunk {
+                seq,
+                dropped_before,
+                pcm_16k,
+                ..
+            } => {
+                assert_eq!(pcm_16k.len(), AUDIO_IN_SAMPLES_PER_CHUNK);
+                (seq, dropped_before)
+            }
+            other => panic!("expected AudioChunk, got {other:?}"),
+        };
+        let (seq2, drop2) = match p2 {
+            UplinkPacket::AudioChunk {
+                seq,
+                dropped_before,
+                ..
+            } => (seq, dropped_before),
+            other => panic!("expected AudioChunk, got {other:?}"),
+        };
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 2);
+        assert_eq!(drop1, 0);
+        assert_eq!(drop2, 0);
+
+        let _ = driver.push_mic_device_pcm(&chunk_48k, 960);
+        let p3 = adapter.recv_uplink().await.unwrap();
+        match p3 {
+            UplinkPacket::AudioChunk {
+                seq,
+                dropped_before,
+                ..
+            } => {
+                assert_eq!(seq, 3);
+                assert_eq!(dropped_before, dropped_so_far);
+            }
+            other => panic!("expected AudioChunk, got {other:?}"),
+        }
+
+        // Atomic flush_playback: push 24 kHz tone, verify buffered > 0, flush, verify 0 samples & silence in <10ms.
+        adapter
+            .send_downlink(DownlinkPacket::AudioPcm24k {
+                turn_epoch: 1,
+                pcm_24k: vec![0.4_f32; 3_840],
+            })
+            .await
+            .unwrap();
+        assert!(driver.playback_buffered_samples() > 0);
+
+        let t0 = Instant::now();
+        adapter.flush_playback(2).unwrap();
+        let flush_elapsed = t0.elapsed();
+        assert!(
+            flush_elapsed < Duration::from_millis(10),
+            "flush_playback took {flush_elapsed:?}"
+        );
+        assert_eq!(driver.playback_buffered_samples(), 0);
+
+        // Next CoreAudio render pull must be pure silence (zero residue).
+        let mut speaker_block = vec![1.0_f32; 512];
+        let is_silence = driver.pull_speaker_device_pcm(&mut speaker_block);
+        assert!(is_silence);
+        assert!(speaker_block.iter().all(|&s| s == 0.0));
+
+        // Stale epoch 1 audio after flush(2) must be rejected.
+        adapter
+            .send_downlink(DownlinkPacket::AudioPcm24k {
+                turn_epoch: 1,
+                pcm_24k: vec![0.5_f32; 3_840],
+            })
+            .await
+            .unwrap();
+        assert_eq!(driver.playback_buffered_samples(), 0);
+
+        // Fresh epoch 2 audio plays cleanly.
+        adapter
+            .send_downlink(DownlinkPacket::AudioPcm24k {
+                turn_epoch: 2,
+                pcm_24k: vec![0.5_f32; 3_840],
+            })
+            .await
+            .unwrap();
+        assert!(driver.playback_buffered_samples() > 0);
+        let is_silence_after = driver.pull_speaker_device_pcm(&mut speaker_block);
+        assert!(!is_silence_after);
+    }
+}

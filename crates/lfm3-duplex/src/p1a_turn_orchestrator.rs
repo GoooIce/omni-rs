@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
 use crate::{
+    audio_transport::{DownlinkPacket, DuplexAudioTransport},
+    error::Result,
     execution_harness::ExecutionHarness,
     model_escalation::EscalationStreamEvent,
     p1a_event_log::{EventLogger, FlywheelAudioRecorder},
@@ -26,9 +28,63 @@ use crate::{
     transcriber::{TranscriptReceiver, TurnTranscriberPort},
     turn_core::{
         ExternalStreamTicket, SessionAction, SessionOutcome, SessionPort, TransportEgress,
-        TransportIngress, TurnCoreConfig, TurnEffect, TurnEvent, TurnSnapshot, TurnStateCore,
+        TransportIngress, TurnCoreConfig, TurnEffect, TurnEvent, TurnPolicyHook, TurnSnapshot,
+        TurnStateCore,
     },
+    voice_mem_hook::RuntimePolicyHook,
 };
+
+/// Transport-neutral egress action emitted by [`TurnSessionShell`] for any
+/// [`DuplexAudioTransport`] adapter (`WebSocketBrowserAdapter`, `InMemoryChannelTransportAdapter`,
+/// or `MacOsCoreAudioVpioAdapter`).
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ShellEgressAction {
+    Send(DownlinkPacket),
+    FlushPlayback { turn_epoch: u64 },
+}
+
+/// Dispatches a batch of [`ShellEgressAction`]s over any [`DuplexAudioTransport`], returning
+/// the number of atomic `flush_playback` barriers executed.
+pub(crate) async fn dispatch_shell_egress_batch<T: DuplexAudioTransport + ?Sized>(
+    transport: &mut T,
+    actions: &[ShellEgressAction],
+) -> Result<u64> {
+    let mut flushes = 0u64;
+    for action in actions {
+        match action {
+            ShellEgressAction::Send(pkt) => {
+                transport.send_downlink(pkt.clone()).await?;
+            }
+            ShellEgressAction::FlushPlayback { turn_epoch } => {
+                transport.flush_playback(*turn_epoch)?;
+                flushes = flushes.saturating_add(1);
+            }
+        }
+    }
+    Ok(flushes)
+}
+
+/// Dispatches one out-of-band [`P1aServerPush`] (e.g. background task status update) over any
+/// [`DuplexAudioTransport`].
+pub(crate) async fn dispatch_server_push<T: DuplexAudioTransport + ?Sized>(
+    transport: &mut T,
+    turn_epoch: u64,
+    push: P1aServerPush,
+) -> Result<()> {
+    let pkt = match push {
+        P1aServerPush::Message(msg) => DownlinkPacket::Control(msg),
+        P1aServerPush::AudioPcm24k(pcm_24k) => DownlinkPacket::AudioPcm24k {
+            turn_epoch,
+            pcm_24k,
+        },
+        P1aServerPush::AudioPcm24kI16(pcm_24k_i16) => DownlinkPacket::AudioPcm24kI16 {
+            turn_epoch,
+            pcm_24k_i16,
+        },
+    };
+    transport.send_downlink(pkt).await
+}
 
 struct ForegroundTaskHandle {
     abort_handle: tokio::task::AbortHandle,
@@ -37,11 +93,11 @@ struct ForegroundTaskHandle {
 
 /// Thin single-owner Tokio event-loop shell around [`TurnStateCore`].
 ///
-/// Owned exclusively by the WebSocket connection task (no internal `Mutex`), translating
+/// Owned exclusively by the active duplex session task (no internal `Mutex`), translating
 /// transport frames, timer deadlines, and async adapter results into `TurnEvent`s and executing
 /// capability-authorized `TurnEffect`s.
-pub(crate) struct TurnSessionShell {
-    core: TurnStateCore,
+pub(crate) struct TurnSessionShell<P: TurnPolicyHook = RuntimePolicyHook> {
+    core: Option<TurnStateCore<P>>,
     t0: Instant,
     session: Arc<dyn SessionPort>,
     tool_runtime: P1aToolRuntimeHandle,
@@ -58,7 +114,7 @@ pub(crate) struct TurnSessionShell {
     pending_announcements_gauge: Arc<AtomicUsize>,
 }
 
-impl TurnSessionShell {
+impl TurnSessionShell<RuntimePolicyHook> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ws_epoch: u64,
@@ -73,6 +129,66 @@ impl TurnSessionShell {
         push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
         pending_announcements_gauge: Arc<AtomicUsize>,
     ) -> Self {
+        let policy = tool_runtime.policy.clone();
+        Self::new_with_policy(
+            ws_epoch,
+            meta,
+            active_audio_temperature,
+            session,
+            tool_runtime,
+            event_logger,
+            route_feature_dumper,
+            flywheel_audio,
+            harness,
+            push_tx,
+            pending_announcements_gauge,
+            policy,
+        )
+    }
+}
+
+impl<P: TurnPolicyHook> TurnSessionShell<P> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_policy(
+        ws_epoch: u64,
+        meta: &P1aServerMetadata,
+        active_audio_temperature: f32,
+        session: Arc<dyn SessionPort>,
+        tool_runtime: P1aToolRuntimeHandle,
+        event_logger: Arc<EventLogger>,
+        route_feature_dumper: Arc<EventLogger>,
+        flywheel_audio: Arc<FlywheelAudioRecorder>,
+        harness: Arc<ExecutionHarness>,
+        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
+        pending_announcements_gauge: Arc<AtomicUsize>,
+        policy: P,
+    ) -> Self {
+        let core_cfg = Self::build_core_config(
+            ws_epoch,
+            meta,
+            active_audio_temperature,
+            &tool_runtime,
+            harness,
+        );
+        Self::from_core(
+            TurnStateCore::with_policy(core_cfg, policy),
+            session,
+            tool_runtime,
+            event_logger,
+            route_feature_dumper,
+            flywheel_audio,
+            push_tx,
+            pending_announcements_gauge,
+        )
+    }
+
+    pub(crate) fn build_core_config(
+        ws_epoch: u64,
+        meta: &P1aServerMetadata,
+        active_audio_temperature: f32,
+        tool_runtime: &P1aToolRuntimeHandle,
+        harness: Arc<ExecutionHarness>,
+    ) -> TurnCoreConfig {
         let bg_cfg = tool_runtime.background_hub.config();
         let background_delegation_enabled = !bg_cfg.base_url.trim().is_empty()
             && !bg_cfg.model.trim().is_empty()
@@ -80,7 +196,7 @@ impl TurnSessionShell {
         let esc_cfg = tool_runtime.escalation_provider.config().clone();
         let tool_specs = tool_runtime.registry.specs_for_front_model();
 
-        let core_cfg = TurnCoreConfig {
+        TurnCoreConfig {
             ws_epoch,
             tools_enabled: meta.tools_enabled,
             tool_routing_mode: tool_runtime.tool_router.routing_mode(),
@@ -110,13 +226,25 @@ impl TurnSessionShell {
             tau_speak: meta.tau_speak,
             tau_bc: meta.tau_bc,
             tau_barge: meta.tau_barge,
-        };
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_core(
+        core: TurnStateCore<P>,
+        session: Arc<dyn SessionPort>,
+        tool_runtime: P1aToolRuntimeHandle,
+        event_logger: Arc<EventLogger>,
+        route_feature_dumper: Arc<EventLogger>,
+        flywheel_audio: Arc<FlywheelAudioRecorder>,
+        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
+        pending_announcements_gauge: Arc<AtomicUsize>,
+    ) -> Self {
         let transcriber = Arc::clone(&tool_runtime.transcriber);
         let transcript_rx = transcriber.subscribe();
         let (ev_tx, ev_rx) = tokio_mpsc::unbounded_channel();
         Self {
-            core: TurnStateCore::new(core_cfg),
+            core: Some(core),
             t0: Instant::now(),
             session,
             tool_runtime,
@@ -134,13 +262,43 @@ impl TurnSessionShell {
         }
     }
 
+    /// Consumes the shell and returns the underlying [`TurnStateCore`] for `DuplexHost::close_session`.
+    pub(crate) fn into_core(mut self) -> TurnStateCore<P> {
+        for (_, h) in self.in_flight_fg.drain() {
+            if let Some(flag) = h.cancel_flag {
+                flag.store(true, Ordering::Release);
+            }
+            h.abort_handle.abort();
+        }
+        if let Some(ticket) = self.external_ticket.take() {
+            ticket.surrender();
+        }
+        self.core
+            .take()
+            .expect("TurnSessionShell core already extracted")
+    }
+
+    #[inline]
+    fn core_ref(&self) -> &TurnStateCore<P> {
+        self.core
+            .as_ref()
+            .expect("TurnSessionShell core already extracted")
+    }
+
+    #[inline]
+    fn core_mut(&mut self) -> &mut TurnStateCore<P> {
+        self.core
+            .as_mut()
+            .expect("TurnSessionShell core already extracted")
+    }
+
     #[inline]
     pub(crate) fn now_ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
     }
 
     pub(crate) fn snapshot(&self) -> TurnSnapshot {
-        self.core.snapshot()
+        self.core_ref().snapshot()
     }
 
     pub(crate) fn announcement_notify(&self) -> Arc<Notify> {
@@ -151,7 +309,7 @@ impl TurnSessionShell {
     }
 
     pub(crate) fn next_deadline_wait(&self) -> Option<Duration> {
-        let deadline = self.core.snapshot().next_deadline_ms?;
+        let deadline = self.core_ref().snapshot().next_deadline_ms?;
         let now = self.now_ms();
         Some(Duration::from_millis(deadline.saturating_sub(now)))
     }
@@ -186,7 +344,7 @@ impl TurnSessionShell {
         }
     }
 
-    pub(crate) fn on_connected(&mut self, ws_epoch: u64) -> Vec<P1aServerPush> {
+    pub(crate) fn on_connected(&mut self, ws_epoch: u64) -> Vec<ShellEgressAction> {
         self.drive(TurnEvent::Transport {
             now_ms: self.now_ms(),
             ingress: TransportIngress::Connected { ws_epoch },
@@ -198,7 +356,7 @@ impl TurnSessionShell {
         ws_epoch: u64,
         reason: String,
         is_active_owner: bool,
-    ) -> Vec<P1aServerPush> {
+    ) -> Vec<ShellEgressAction> {
         let out = self.drive(TurnEvent::Transport {
             now_ms: self.now_ms(),
             ingress: TransportIngress::Disconnected {
@@ -213,41 +371,47 @@ impl TurnSessionShell {
         out
     }
 
-    pub(crate) fn on_control(&mut self, control: P1aClientControl) -> Vec<P1aServerPush> {
+    pub(crate) fn on_control(&mut self, control: P1aClientControl) -> Vec<ShellEgressAction> {
         self.drive(TurnEvent::Transport {
             now_ms: self.now_ms(),
             ingress: TransportIngress::Control(control),
         })
     }
 
-    pub(crate) fn on_audio_chunk(
+    pub(crate) fn on_uplink_audio_chunk(
         &mut self,
+        seq: u64,
+        dropped_before: u64,
         pcm_16k: Vec<f32>,
+        capture_ts_ms: u64,
         inbound_queue_empty: bool,
-    ) -> Vec<P1aServerPush> {
+    ) -> Vec<ShellEgressAction> {
         self.drive(TurnEvent::Transport {
             now_ms: self.now_ms(),
-            ingress: TransportIngress::AudioChunk16k {
+            ingress: TransportIngress::UplinkAudioChunk {
+                seq,
+                dropped_before,
                 pcm_16k,
+                capture_ts_ms,
                 inbound_queue_empty,
             },
         })
     }
 
-    pub(crate) fn on_tick(&mut self, inbound_queue_empty: bool) -> Vec<P1aServerPush> {
+    pub(crate) fn on_tick(&mut self, inbound_queue_empty: bool) -> Vec<ShellEgressAction> {
         self.drive(TurnEvent::Tick {
             now_ms: self.now_ms(),
             inbound_queue_empty,
         })
     }
 
-    pub(crate) fn on_internal_event(&mut self, event: TurnEvent) -> Vec<P1aServerPush> {
+    pub(crate) fn on_internal_event(&mut self, event: TurnEvent) -> Vec<ShellEgressAction> {
         self.drive(event)
     }
 
     /// Drains any newly settled background announcements from `BackgroundTaskHub` into
     /// `TurnStateCore`'s exclusive single-writer FIFO queue.
-    pub(crate) fn drain_background_announcements(&mut self) -> Vec<P1aServerPush> {
+    pub(crate) fn drain_background_announcements(&mut self) -> Vec<ShellEgressAction> {
         let mut outgoing = Vec::new();
         while let Some(ann) = self.tool_runtime.background_hub.announcements().pop_front() {
             let ev = TurnEvent::BackgroundTaskSettled {
@@ -263,13 +427,14 @@ impl TurnSessionShell {
         outgoing
     }
 
-    fn drive(&mut self, initial: TurnEvent) -> Vec<P1aServerPush> {
+    fn drive(&mut self, initial: TurnEvent) -> Vec<ShellEgressAction> {
         let mut outgoing = Vec::new();
         let mut queue = VecDeque::new();
         queue.push_back(initial);
 
         while let Some(ev) = queue.pop_front() {
-            let delta = self.core.reduce(ev);
+            let delta = self.core_mut().reduce(ev);
+            let turn_epoch = self.core_ref().snapshot().turn_epoch.0;
 
             // 1. Persist strongly-typed LedgerRecord<DuplexEvent> via FlywheelJsonlProjection.
             if !delta.audit_records.is_empty() {
@@ -277,21 +442,34 @@ impl TurnSessionShell {
                     &self.route_feature_dumper,
                     &self.flywheel_audio,
                     &delta.audit_records,
-                    self.core.media_slab(),
+                    self.core_ref().media_slab(),
                 );
             }
 
-            // 2. Translate transport-neutral egress frames into WebSocket pushes.
+            // 2. Translate transport-neutral egress frames into DuplexAudioTransport actions.
             for frame in delta.egress {
                 match frame {
-                    TransportEgress::Control(msg) => outgoing.push(P1aServerPush::Message(msg)),
-                    TransportEgress::AudioPcm24k(pcm) => {
-                        outgoing.push(P1aServerPush::AudioPcm24k(pcm));
+                    TransportEgress::Control(msg) => {
+                        outgoing.push(ShellEgressAction::Send(DownlinkPacket::Control(msg)));
                     }
-                    TransportEgress::AudioPcm24kI16(pcm) => {
-                        outgoing.push(P1aServerPush::AudioPcm24kI16(pcm));
+                    TransportEgress::AudioPcm24k(pcm_24k) => {
+                        outgoing.push(ShellEgressAction::Send(DownlinkPacket::AudioPcm24k {
+                            turn_epoch,
+                            pcm_24k,
+                        }));
                     }
-                    TransportEgress::FlushPlayback | TransportEgress::CloseSuperseded => {}
+                    TransportEgress::AudioPcm24kI16(pcm_24k_i16) => {
+                        outgoing.push(ShellEgressAction::Send(DownlinkPacket::AudioPcm24kI16 {
+                            turn_epoch,
+                            pcm_24k_i16,
+                        }));
+                    }
+                    TransportEgress::FlushPlayback => {
+                        outgoing.push(ShellEgressAction::FlushPlayback { turn_epoch });
+                    }
+                    TransportEgress::CloseSuperseded => {
+                        outgoing.push(ShellEgressAction::Send(DownlinkPacket::CloseSuperseded));
+                    }
                 }
             }
 
@@ -302,7 +480,7 @@ impl TurnSessionShell {
         }
 
         self.pending_announcements_gauge.store(
-            self.core.snapshot().pending_announcements,
+            self.core_ref().snapshot().pending_announcements,
             Ordering::Release,
         );
         outgoing
@@ -611,7 +789,7 @@ impl TurnSessionShell {
     }
 }
 
-impl Drop for TurnSessionShell {
+impl<P: TurnPolicyHook> Drop for TurnSessionShell<P> {
     fn drop(&mut self) {
         for (_, h) in self.in_flight_fg.drain() {
             if let Some(flag) = h.cancel_flag {

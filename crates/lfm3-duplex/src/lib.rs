@@ -5,6 +5,7 @@
 //! `docs/adr/0020-lfm3-duplex-p1a-continuous-stream-and-v14c-pipeline.md` (including the
 //! 2026-12-28 Path B amendment).
 
+pub mod audio_transport;
 mod background_tasks;
 mod clause_audio;
 mod error;
@@ -14,6 +15,7 @@ mod harness_replay;
 mod http_codec;
 mod live_mic;
 mod live_session;
+pub mod macos_vpio;
 mod mcp_client;
 mod model_escalation;
 mod outbound_http;
@@ -32,6 +34,12 @@ mod tool_router;
 mod tool_runtime;
 pub mod transcriber;
 pub mod turn_core;
+pub mod voice_mem_hook;
+
+pub use audio_transport::{
+    DownlinkPacket, DuplexAudioTransport, InMemoryChannelTransportAdapter, InMemoryTransportPeer,
+    TransportFuture, UplinkPacket, UplinkPushOutcome, WebSocketBrowserAdapter,
+};
 
 pub use background_tasks::{
     BackendDelegationConfig, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
@@ -71,6 +79,12 @@ pub use live_session::{
     ConversationContextSnapshot, LiveP1aChunkOutput, LiveSessionRuntimeStats, LiveUserTranscript,
     P1aLiveState, PreSpeakRouteTrigger,
 };
+pub use macos_vpio::{
+    AntiAliasingResampler, BoundedPlaybackRing, BoundedUplinkChunkRing,
+    DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
+    DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, MacOsCoreAudioVpioAdapter, MacOsVpioConfig, MacOsVpioInfo,
+    VpioLoopbackDriver,
+};
 pub use model_escalation::{
     ConversationContext, EscalationRequest, EscalationStreamEvent, MODEL_ESCALATION_SYSTEM_PROMPT,
     POST_BARGE_IN_CONTINUATION_DIRECTIVE, SpokenClauseSplitter, UserUtteranceSignals,
@@ -94,7 +108,11 @@ pub use p1a_protocol::{
     ToolSideEffect,
 };
 pub use p1a_run_spec::{P1aBackend, P1aPrecision, P1aRunSpec};
-pub use p1a_server::{P1aServerConfig, WorkerSessionPort, serve_p1a};
+pub use p1a_server::{
+    LiveNativeConfig, LiveNativeSessionReport, P1aServerConfig, P1aServerMetadata,
+    P1aToolRuntimeHandle, WorkerSessionPort, live_native, run_live_native_session_with_transport,
+    serve_p1a,
+};
 pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
@@ -136,4 +154,11 @@ pub use turn_core::{
     TransportEgress, TransportIngress, TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent,
     TurnPolicyHook, TurnSnapshot, TurnStateCore, TurnTransitionEvent, fold_ledger,
     parse_flywheel_jsonl_to_records,
+};
+pub use voice_mem_hook::{
+    DEFAULT_MAX_ENTRIES_PER_HEMISPHERE, DEFAULT_VOICEMEM_MAX_TOTAL_CHARS, EntityFactEntry,
+    HEMISPHERE_LEFT_ENTITY, HEMISPHERE_RIGHT_PERSONA, MAX_VOICEMEM_SNIPPET_CHARS,
+    MAX_VOICEMEM_SNIPPETS, PersonaPreferenceEntry, RuntimePolicyHook, VOICEMEM_FILENAME,
+    VOICEMEM_SCHEMA_VERSION, VoiceMemPolicyHook, VoiceMemRecall, VoiceMemRecallConfig,
+    tokenize_bilingual,
 };

@@ -43,14 +43,21 @@ use tokio::{
     sync::{RwLock as TokioRwLock, mpsc as tokio_mpsc, oneshot, watch},
 };
 
+#[cfg(test)]
 use crate::http_codec::pcm_le_i16_bytes_to_f32;
 #[cfg(test)]
 use crate::p1a_event_log::format_utc_iso8601;
 #[cfg(test)]
+use crate::p1a_protocol::P1aClientControl;
+#[cfg(test)]
 use crate::p1a_transport::{
-    read_ws_message_async, write_ws_binary_async, write_ws_text_async, ws_accept_key,
+    WsMessage, read_ws_message_async, write_ws_binary_async, write_ws_pong_async,
+    write_ws_text_async, ws_accept_key,
 };
 use crate::{
+    audio_transport::{
+        DownlinkPacket, DuplexAudioTransport, UplinkPacket, WebSocketBrowserAdapter,
+    },
     background_tasks::{
         BackendDelegationConfig, BackgroundTaskHub, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
         SessionSummaryCoordinator,
@@ -60,6 +67,7 @@ use crate::{
     execution_harness::ExecutionHarness,
     live_mic::LiveMicConditionerConfig,
     live_session::{LiveP1aSession, LiveSessionRuntimeStats},
+    macos_vpio::{MacOsCoreAudioVpioAdapter, MacOsVpioConfig},
     mcp_client::McpClientManager,
     model_escalation::{
         EscalationStreamProvider, MagpieSseEscalationProvider, ModelEscalationConfig,
@@ -69,17 +77,16 @@ use crate::{
         DEFAULT_FLYWHEEL_AUDIO_MAX_MB, EventLogger, FlywheelAudioRecorder, resolve_flywheel_paths,
     },
     p1a_gate::P1aGateConfigV2,
-    p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage},
+    p1a_protocol::{P1aHealthResponse, P1aServerMessage},
     p1a_run_spec::P1aRunSpec,
     p1a_stepper::{DirectProbGateScorer, InMemoryP1aFrontModel, P1aFrontModel, P1aGateScorer},
     p1a_transport::{
-        HttpJsonReply, WsMessage, send_superseded_and_close_async,
-        serve_http_or_validate_ws_upgrade_with_reload, spawn_ws_reader_task,
-        write_server_push_async, write_service_unavailable_async, write_ws_close_async,
-        write_ws_handshake_async, write_ws_pong_async, write_ws_server_msg_async,
+        HttpJsonReply, send_superseded_and_close_async,
+        serve_http_or_validate_ws_upgrade_with_reload, write_service_unavailable_async,
+        write_ws_close_async, write_ws_handshake_async, write_ws_server_msg_async,
         write_ws_with_timeout,
     },
-    p1a_turn_orchestrator::TurnSessionShell,
+    p1a_turn_orchestrator::{TurnSessionShell, dispatch_server_push, dispatch_shell_egress_batch},
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     tool_router::{
         SystemOneToolRouter, ToolRouter, ToolRouterConfig, ToolRoutingMode,
@@ -97,6 +104,7 @@ use crate::{
         ActiveHost, DuplexHost, HostHarnessSnapshot, IdleHost, LeaveActiveOutcome, MediaSlab,
         SessionAction, SessionFuture, SessionOutcome, SessionPort,
     },
+    voice_mem_hook::RuntimePolicyHook,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 32;
@@ -125,9 +133,49 @@ pub struct P1aServerConfig {
     pub asr_sidecar_model: Option<PathBuf>,
     /// Compute backend selection for `--asr-sidecar-model` (`auto` prefers CPU `burn/flex`).
     pub asr_sidecar_backend: R2t2SidecarBackend,
+    /// Optional `VoiceMemStore` JSONL path (`--voice-mem <path>`) enabling bounded `< 5 ms`
+    /// pure-text memory injection via M3 `TurnPolicyHook`. Disabled by default (`None`, zero cost).
+    pub voice_mem: Option<PathBuf>,
 }
 
-/// Pluggable async tool runtime configuration injected into `serve_p1a_async_with_tools`.
+/// Configuration for launching the native macOS CoreAudio `VoiceProcessingIO` full-duplex
+/// resident runtime (`lfm3-duplex live-native`, `#83`).
+#[derive(Clone, Debug)]
+pub struct LiveNativeConfig {
+    pub model_dir: PathBuf,
+    pub gates_path: PathBuf,
+    pub device: Device,
+    pub run_spec: P1aRunSpec,
+    pub live_mic_conditioner: LiveMicConditionerConfig,
+    pub tools_enabled: bool,
+    pub mcp_config: Option<PathBuf>,
+    pub backend_delegation: BackendDelegationConfig,
+    pub log_file: Option<PathBuf>,
+    pub dump_route_features: Option<PathBuf>,
+    pub flywheel_dir: Option<PathBuf>,
+    pub no_flywheel_audio: bool,
+    pub flywheel_audio_max_mb: u64,
+    pub asr_sidecar_model: Option<PathBuf>,
+    pub asr_sidecar_backend: R2t2SidecarBackend,
+    pub voice_mem: Option<PathBuf>,
+    pub vpio: MacOsVpioConfig,
+}
+
+/// Structured session summary returned when a native / transport-neutral duplex session exits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveNativeSessionReport {
+    pub ws_epoch: u64,
+    pub exit_reason: String,
+    pub chunks_received: u64,
+    pub uplink_dropped_chunks_total: u64,
+    pub turn_epoch: u64,
+    pub last_turn_id: u64,
+    pub flushes_executed: u64,
+    pub policy_voice_mem_enabled: bool,
+}
+
+/// Pluggable async tool runtime configuration injected into `serve_p1a_async_with_tools` and
+/// `run_live_native_session_with_transport`.
 #[derive(Clone)]
 pub struct P1aToolRuntimeHandle {
     pub registry: Arc<ToolRegistry>,
@@ -147,6 +195,7 @@ pub struct P1aToolRuntimeHandle {
     pub flywheel_audio_dir: Option<PathBuf>,
     pub flywheel_audio_max_mb: u64,
     pub harness: Arc<ExecutionHarness>,
+    pub policy: RuntimePolicyHook,
 }
 
 impl Default for P1aToolRuntimeHandle {
@@ -171,6 +220,7 @@ impl Default for P1aToolRuntimeHandle {
             flywheel_audio_dir: None,
             flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
             harness: ExecutionHarness::shared_default(),
+            policy: RuntimePolicyHook::Noop,
         }
     }
 }
@@ -1218,16 +1268,6 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-async fn write_push_batch_async(
-    writer: &mut OwnedWriteHalf,
-    batch: &[P1aServerPush],
-) -> std::io::Result<()> {
-    for item in batch {
-        write_server_push_async(writer, item).await?;
-    }
-    Ok(())
-}
-
 async fn handle_ws_session_async(
     reader: TokioBufReader<OwnedReadHalf>,
     mut writer: OwnedWriteHalf,
@@ -1291,7 +1331,11 @@ async fn handle_ws_session_async(
     }
 
     let ready_msg = build_ready_message(&state.meta, active_temp, my_epoch);
-    if let Err(err) = write_ws_server_msg_async(&mut writer, &ready_msg).await {
+    let mut transport = WebSocketBrowserAdapter::new(reader, writer);
+    if let Err(err) = transport
+        .send_downlink(DownlinkPacket::Control(ready_msg))
+        .await
+    {
         eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason=write_ready_error:{err}");
         state.event_logger.log(
             my_epoch,
@@ -1330,21 +1374,22 @@ async fn handle_ws_session_async(
     );
     let _ = shell.on_connected(my_epoch);
 
-    let (mut ws_in_rx, reader_task) = spawn_ws_reader_task(reader);
     let announce_notify = shell.announcement_notify();
     let mut push_open = true;
     let disconnect_reason;
 
     loop {
         if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-            send_superseded_and_close_async(&mut writer).await;
+            let _ = transport
+                .send_downlink(DownlinkPacket::CloseSuperseded)
+                .await;
             disconnect_reason = "superseded".to_string();
             break;
         }
 
         let ann_out = shell.drain_background_announcements();
         if !ann_out.is_empty()
-            && let Err(e) = write_push_batch_async(&mut writer, &ann_out).await
+            && let Err(e) = dispatch_shell_egress_batch(&mut transport, &ann_out).await
         {
             disconnect_reason = format!("write_announcement_batch_error: {e}");
             break;
@@ -1357,20 +1402,26 @@ async fn handle_ws_session_async(
             biased;
             changed = epoch_rx.changed() => {
                 if changed.is_err() || *epoch_rx.borrow_and_update() != my_epoch {
-                    send_superseded_and_close_async(&mut writer).await;
+                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
                     disconnect_reason = "superseded".to_string();
                     break;
                 }
             }
             push_opt = push_rx.recv(), if push_open => {
                 if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-                    send_superseded_and_close_async(&mut writer).await;
+                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
                     disconnect_reason = "superseded".to_string();
                     break;
                 }
                 match push_opt {
                     Some(push) => {
-                        if let Err(e) = write_server_push_async(&mut writer, &push).await {
+                        if let Err(e) = dispatch_server_push(
+                            &mut transport,
+                            shell.snapshot().turn_epoch.0,
+                            push,
+                        )
+                        .await
+                        {
                             disconnect_reason = format!("write_push_error: {e}");
                             break;
                         }
@@ -1382,13 +1433,13 @@ async fn handle_ws_session_async(
             }
             ev_opt = shell.recv_internal_event() => {
                 if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-                    send_superseded_and_close_async(&mut writer).await;
+                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
                     disconnect_reason = "superseded".to_string();
                     break;
                 }
                 if let Some(ev) = ev_opt {
                     let outgoing = shell.on_internal_event(ev);
-                    if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                    if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
                         disconnect_reason = format!("write_internal_event_error: {e}");
                         break;
                     }
@@ -1400,8 +1451,8 @@ async fn handle_ws_session_async(
                     None => std::future::pending::<()>().await,
                 }
             }, if deadline_wait.is_some() => {
-                let outgoing = shell.on_tick(ws_in_rx.is_empty());
-                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                let outgoing = shell.on_tick(transport.is_uplink_empty());
+                if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
                     disconnect_reason = format!("write_tick_error: {e}");
                     break;
                 }
@@ -1409,86 +1460,41 @@ async fn handle_ws_session_async(
             _ = announce_notify.notified() => {
                 // Drained at top of next loop iteration into TurnStateCore's exclusive FIFO.
             }
-            ws_opt = ws_in_rx.recv(), if !snap.awaiting_turn_resolution => {
+            uplink_opt = transport.recv_uplink(), if !snap.awaiting_turn_resolution => {
                 if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-                    send_superseded_and_close_async(&mut writer).await;
+                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
                     disconnect_reason = "superseded".to_string();
                     break;
                 }
-                let msg = match ws_opt {
-                    Some(Ok(Some(m))) => m,
-                    Some(Ok(None)) | None => {
-                        disconnect_reason = "client_eof".to_string();
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        disconnect_reason = format!("read_error: {e}");
-                        break;
-                    }
+                let Some(packet) = uplink_opt else {
+                    disconnect_reason = transport
+                        .disconnect_reason()
+                        .unwrap_or("client_eof")
+                        .to_string();
+                    break;
                 };
-                match msg {
-                    WsMessage::Close => {
-                        let _ = write_ws_with_timeout(write_ws_close_async(&mut writer)).await;
-                        disconnect_reason = "client_close".to_string();
-                        break;
-                    }
-                    WsMessage::Ping(payload) => {
-                        if let Err(e) =
-                            write_ws_with_timeout(write_ws_pong_async(&mut writer, &payload)).await
-                        {
-                            disconnect_reason = format!("write_pong_error: {e}");
-                            break;
-                        }
-                    }
-                    WsMessage::Pong(_) => {}
-                    WsMessage::Text(text) => {
-                        let parsed: P1aClientControl = match serde_json::from_str(&text) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let err_msg = P1aServerMessage::error(format!("invalid control JSON: {e}"));
-                                if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
-                                    disconnect_reason = format!("write_error_msg: {we}");
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
+                match packet {
+                    UplinkPacket::Control(parsed) => {
                         let outgoing = shell.on_control(parsed);
-                        if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                        if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
                             disconnect_reason = format!("write_control_error: {e}");
                             break;
                         }
                     }
-                    WsMessage::Binary(bytes) => {
-                        let pcm_16k = match pcm_le_i16_bytes_to_f32(&bytes) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                if let Err(we) = write_ws_server_msg_async(
-                                    &mut writer,
-                                    &P1aServerMessage::error(e.to_string()),
-                                )
-                                .await
-                                {
-                                    disconnect_reason = format!("write_pcm_err_error: {we}");
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
-                        if pcm_16k.len() > AUDIO_IN_SAMPLES_PER_CHUNK * 2 {
-                            let err_msg = P1aServerMessage::error(format!(
-                                "audio frame has {} samples, expected <= {} (160 ms @ 16 kHz)",
-                                pcm_16k.len(),
-                                AUDIO_IN_SAMPLES_PER_CHUNK
-                            ));
-                            if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
-                                disconnect_reason = format!("write_frame_len_err_error: {we}");
-                                break;
-                            }
-                            continue;
-                        }
-                        let outgoing = shell.on_audio_chunk(pcm_16k, ws_in_rx.is_empty());
-                        if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                    UplinkPacket::AudioChunk {
+                        seq,
+                        dropped_before,
+                        pcm_16k,
+                        capture_ts_ms,
+                    } => {
+                        let outgoing = shell.on_uplink_audio_chunk(
+                            seq,
+                            dropped_before,
+                            pcm_16k,
+                            capture_ts_ms,
+                            transport.is_uplink_empty(),
+                        );
+                        if let Err(e) = dispatch_shell_egress_batch(&mut transport, &outgoing).await {
                             disconnect_reason = format!("write_chunk_output_error: {e}");
                             break;
                         }
@@ -1500,7 +1506,7 @@ async fn handle_ws_session_async(
 
     let is_active_owner = state.active_ws_epoch.load(Ordering::Acquire) == my_epoch;
     let _ = shell.on_disconnected(my_epoch, disconnect_reason.clone(), is_active_owner);
-    reader_task.abort();
+    drop(transport);
     eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
 }
 
@@ -1676,27 +1682,306 @@ pub fn serve_p1a_listener(
     })
 }
 
-/// Loads static-merged `V14c` + `P1aGatesV2` on a dedicated serialized blocking GPU worker thread,
-/// runs Metal/Codec warmup, prints `READY http://<host>:<port>`, and serves the real-time
-/// `tokio` WebSocket + Browser AEC voice console indefinitely.
-pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
-    config.run_spec.validate()?;
-    let worker_policy = config.run_spec.front_model_policy()?;
-    let startup_harness = config.run_spec.load_execution_harness()?;
+/// Drives a single transport-neutral full-duplex session over any [`DuplexAudioTransport`]
+/// (`MacOsCoreAudioVpioAdapter`, `InMemoryChannelTransportAdapter`, or `WebSocketBrowserAdapter`)
+/// reusing the exact same M3 [`DuplexHost`] 2-state Typestate (`IdleHost -> ActiveHost ->
+/// IdleHost`), [`crate::turn_core::TurnStateCore`], [`SessionPort`], and [`RuntimePolicyHook`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_live_native_session_with_transport<T, F>(
+    host: DuplexHost<IdleHost, RuntimePolicyHook>,
+    meta: &P1aServerMetadata,
+    session: Arc<dyn SessionPort>,
+    tool_runtime: P1aToolRuntimeHandle,
+    transport: &mut T,
+    is_uplink_empty: F,
+    log_file: Option<PathBuf>,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> Result<(
+    DuplexHost<IdleHost, RuntimePolicyHook>,
+    LiveNativeSessionReport,
+)>
+where
+    T: DuplexAudioTransport + ?Sized,
+    F: Fn(&T) -> bool,
+{
+    let event_logger = Arc::new(EventLogger::open_with_harness(
+        log_file,
+        Arc::clone(&tool_runtime.harness),
+    )?);
+    let route_feature_dumper =
+        Arc::new(EventLogger::open(tool_runtime.dump_route_features.clone())?);
+    let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(
+        tool_runtime.flywheel_audio_dir.clone(),
+        tool_runtime.flywheel_audio_max_mb,
+    )?);
+    let pending_announcements_gauge = Arc::new(AtomicUsize::new(0));
+    let next_ws_epoch = host.active_ws_epoch().saturating_add(1);
+
+    tool_runtime.background_hub.cancel_all();
+    tool_runtime
+        .summary_coordinator
+        .reset_epoch(next_ws_epoch, 0);
+
+    let active_temp = match session
+        .execute(SessionAction::Reset {
+            seed: Some(meta.run_spec.seed),
+            audio_temperature: Some(meta.run_spec.audio_temperature),
+        })
+        .await?
+    {
+        SessionOutcome::ResetDone { audio_temperature } => audio_temperature,
+        _ => meta.run_spec.audio_temperature,
+    };
+
+    let host_snap = host.snapshot();
+    let mut session_tool_runtime = tool_runtime.clone();
+    session_tool_runtime.filler_cache = host_snap.filler_cache;
+    session_tool_runtime.harness = Arc::clone(&host_snap.harness);
+
+    let core_cfg = TurnSessionShell::<RuntimePolicyHook>::build_core_config(
+        next_ws_epoch,
+        meta,
+        active_temp,
+        &session_tool_runtime,
+        Arc::clone(&host_snap.harness),
+    );
+    let (active_host, core) = host.open_session(core_cfg);
+    let my_epoch = active_host.active_ws_epoch();
+
+    let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
+    let mut shell = TurnSessionShell::from_core(
+        core,
+        Arc::clone(&session),
+        session_tool_runtime,
+        Arc::clone(&event_logger),
+        Arc::clone(&route_feature_dumper),
+        Arc::clone(&flywheel_audio),
+        push_tx,
+        Arc::clone(&pending_announcements_gauge),
+    );
+
+    let policy_voice_mem_enabled = tool_runtime.policy.is_voice_mem_enabled();
+    let ready_msg = build_ready_message(meta, active_temp, my_epoch);
+    transport
+        .send_downlink(DownlinkPacket::Control(ready_msg))
+        .await?;
+
+    let mut flushes_executed = 0u64;
+    let connected_out = shell.on_connected(my_epoch);
+    flushes_executed = flushes_executed
+        .saturating_add(dispatch_shell_egress_batch(transport, &connected_out).await?);
+
+    let announce_notify = shell.announcement_notify();
+    let mut push_open = true;
+    let mut chunks_received = 0u64;
+    let exit_reason: String;
+
+    loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            exit_reason = "shutdown_signal".to_string();
+            break;
+        }
+
+        let ann_out = shell.drain_background_announcements();
+        if !ann_out.is_empty() {
+            match dispatch_shell_egress_batch(transport, &ann_out).await {
+                Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
+                Err(e) => {
+                    exit_reason = format!("write_announcement_batch_error: {e}");
+                    break;
+                }
+            }
+        }
+
+        let snap = shell.snapshot();
+        let deadline_wait = shell.next_deadline_wait();
+
+        tokio::select! {
+            biased;
+            _ = async {
+                if let Some(rx) = shutdown.as_mut() {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                exit_reason = "shutdown_signal".to_string();
+                break;
+            }
+            push_opt = push_rx.recv(), if push_open => {
+                match push_opt {
+                    Some(push) => {
+                        if let Err(e) = dispatch_server_push(
+                            transport,
+                            shell.snapshot().turn_epoch.0,
+                            push,
+                        )
+                        .await
+                        {
+                            exit_reason = format!("write_push_error: {e}");
+                            break;
+                        }
+                    }
+                    None => {
+                        push_open = false;
+                    }
+                }
+            }
+            ev_opt = shell.recv_internal_event() => {
+                if let Some(ev) = ev_opt {
+                    let outgoing = shell.on_internal_event(ev);
+                    match dispatch_shell_egress_batch(transport, &outgoing).await {
+                        Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
+                        Err(e) => {
+                            exit_reason = format!("write_internal_event_error: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = async {
+                match deadline_wait {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if deadline_wait.is_some() => {
+                let outgoing = shell.on_tick(is_uplink_empty(transport));
+                match dispatch_shell_egress_batch(transport, &outgoing).await {
+                    Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
+                    Err(e) => {
+                        exit_reason = format!("write_tick_error: {e}");
+                        break;
+                    }
+                }
+            }
+            _ = announce_notify.notified() => {
+                // Drained at top of next loop iteration into TurnStateCore's exclusive FIFO.
+            }
+            uplink_opt = transport.recv_uplink(), if !snap.awaiting_turn_resolution => {
+                let Some(packet) = uplink_opt else {
+                    exit_reason = "transport_closed".to_string();
+                    break;
+                };
+                match packet {
+                    UplinkPacket::Control(ctrl) => {
+                        let outgoing = shell.on_control(ctrl);
+                        match dispatch_shell_egress_batch(transport, &outgoing).await {
+                            Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
+                            Err(e) => {
+                                exit_reason = format!("write_control_error: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    UplinkPacket::AudioChunk {
+                        seq,
+                        dropped_before,
+                        pcm_16k,
+                        capture_ts_ms,
+                    } => {
+                        chunks_received = chunks_received.saturating_add(1);
+                        let outgoing = shell.on_uplink_audio_chunk(
+                            seq,
+                            dropped_before,
+                            pcm_16k,
+                            capture_ts_ms,
+                            is_uplink_empty(transport),
+                        );
+                        match dispatch_shell_egress_batch(transport, &outgoing).await {
+                            Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
+                            Err(e) => {
+                                exit_reason = format!("write_chunk_output_error: {e}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_snap = shell.snapshot();
+    let _ = transport.flush_playback(final_snap.turn_epoch.0.saturating_add(1));
+    flushes_executed = flushes_executed.saturating_add(1);
+    let _ = shell.on_disconnected(my_epoch, exit_reason.clone(), true);
+    let report = LiveNativeSessionReport {
+        ws_epoch: my_epoch,
+        exit_reason,
+        chunks_received,
+        uplink_dropped_chunks_total: final_snap.uplink_dropped_chunks_total,
+        turn_epoch: final_snap.turn_epoch.0,
+        last_turn_id: final_snap.last_turn_id,
+        flushes_executed,
+        policy_voice_mem_enabled,
+    };
+    let idle_host = active_host.close_session(shell.into_core());
+    Ok((idle_host, report))
+}
+
+struct BootstrappedP1aRuntime {
+    rt: tokio::runtime::Runtime,
+    meta: P1aServerMetadata,
+    session: Arc<dyn SessionPort>,
+    tool_runtime: P1aToolRuntimeHandle,
+    effective_log_file: Option<PathBuf>,
+    mcp_manager: Option<McpClientManager>,
+    ready_loop_depth: usize,
+    ready_tools_enabled: bool,
+    ready_tool_count: usize,
+    ready_audio_temperature: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bootstrap_p1a_runtime(
+    banner_tag: &'static str,
+    model_dir: PathBuf,
+    gates_path: PathBuf,
+    device: Device,
+    run_spec: P1aRunSpec,
+    live_mic_conditioner: LiveMicConditionerConfig,
+    tools_enabled: bool,
+    mcp_config: Option<PathBuf>,
+    backend_delegation: BackendDelegationConfig,
+    log_file: Option<PathBuf>,
+    dump_route_features: Option<PathBuf>,
+    flywheel_dir: Option<PathBuf>,
+    no_flywheel_audio: bool,
+    flywheel_audio_max_mb: u64,
+    asr_sidecar_model: Option<PathBuf>,
+    asr_sidecar_backend: R2t2SidecarBackend,
+    voice_mem: Option<PathBuf>,
+) -> Result<BootstrappedP1aRuntime> {
+    run_spec.validate()?;
+    let worker_policy = run_spec.front_model_policy()?;
+    let startup_harness = run_spec.load_execution_harness()?;
+    let runtime_policy = RuntimePolicyHook::from_optional_path(voice_mem.as_deref())?;
+    if let Some((left_cnt, right_cnt)) = runtime_policy.voice_mem_counts() {
+        eprintln!(
+            "[lfm3-duplex {banner_tag}] Mounted VoiceMemPolicyHook from {} (left_entity={}, right_persona={})",
+            voice_mem
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            left_cnt,
+            right_cnt,
+        );
+    }
 
     let rt = build_p1a_tokio_runtime()?;
-    let mut tool_registry = if config.tools_enabled {
+    let mut tool_registry = if tools_enabled {
         ToolRegistry::with_builtins()
     } else {
         ToolRegistry::new()
     };
-    let mcp_manager = if config.tools_enabled
-        && let Some(ref mcp_path) = config.mcp_config
-    {
+    let mcp_manager = if tools_enabled && let Some(ref mcp_path) = mcp_config {
         let mgr = rt.block_on(McpClientManager::connect_from_path(mcp_path))?;
         let added = mgr.register_into(&mut tool_registry);
         eprintln!(
-            "[lfm3-duplex serve-p1a] Connected {} MCP server(s) from {} ({added} tool(s), total={})",
+            "[lfm3-duplex {banner_tag}] Connected {} MCP server(s) from {} ({added} tool(s), total={})",
             mgr.server_count(),
             mcp_path.display(),
             tool_registry.len(),
@@ -1710,7 +1995,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         .map_or(0, McpClientManager::server_count);
     let tool_registry = Arc::new(tool_registry);
     let background_hub = Arc::new(BackgroundTaskHub::with_harness(
-        config.backend_delegation.clone(),
+        backend_delegation.clone(),
         Arc::clone(&startup_harness),
     ));
 
@@ -1720,24 +2005,24 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerEnvelope>();
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ReadyMetadata>>(1);
 
-    let tool_router_cfg = config.run_spec.tool_router_config();
-    let tool_router_enabled = config.tools_enabled && tool_router_cfg.is_enabled();
+    let tool_router_cfg = run_spec.tool_router_config();
+    let tool_router_enabled = tools_enabled && tool_router_cfg.is_enabled();
     let unified_pre_speak_active =
         tool_router_enabled && tool_router_cfg.routing_mode == ToolRoutingMode::UnifiedPreSpeak;
-    let worker_tools_enabled = config.tools_enabled;
+    let worker_tools_enabled = tools_enabled;
     let worker_tool_defs = compute_worker_tool_defs_for_harness(
-        config.tools_enabled,
+        tools_enabled,
         &tool_registry,
         tool_router_enabled,
         tool_router_cfg.routing_mode,
         &startup_harness,
     );
 
-    let worker_model_dir = config.model_dir.clone();
-    let worker_gates_path = config.gates_path.clone();
-    let worker_device = config.device.clone();
-    let worker_run_spec = config.run_spec.clone();
-    let worker_mic_cfg = config.live_mic_conditioner;
+    let worker_model_dir = model_dir.clone();
+    let worker_gates_path = gates_path.clone();
+    let worker_device = device;
+    let worker_run_spec = run_spec.clone();
+    let worker_mic_cfg = live_mic_conditioner;
     let worker_harness = Arc::clone(&startup_harness);
 
     thread::Builder::new()
@@ -1746,7 +2031,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             let worker_precision = worker_run_spec.precision_value();
             let load_t0 = Instant::now();
             eprintln!(
-                "[lfm3-duplex serve-p1a] Loading model={} gates={} ({worker_precision:?}, device={worker_device:?}, policy={worker_policy}, tools_enabled={worker_tools_enabled}, harness={}#{})",
+                "[lfm3-duplex {banner_tag}] Loading model={} gates={} ({worker_precision:?}, device={worker_device:?}, policy={worker_policy}, tools_enabled={worker_tools_enabled}, harness={}#{})",
                 worker_model_dir.display(),
                 worker_gates_path.display(),
                 worker_harness.name(),
@@ -1781,7 +2066,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 return;
             }
             eprintln!(
-                "[lfm3-duplex serve-p1a] Loaded in {:.2}s (speak_mode={}, tools_enabled={}, kv_tools_mounted={}, unified_pre_speak={}, tool_count={}, barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, audio_rep={:.2}/{}, text_rep={:.2})",
+                "[lfm3-duplex {banner_tag}] Loaded in {:.2}s (speak_mode={}, tools_enabled={}, kv_tools_mounted={}, unified_pre_speak={}, tool_count={}, barge_enc_dim={}, tau_speak={:.2}, tau_bc={:.2}, tau_barge={:.2}, audio_rep={:.2}/{}, text_rep={:.2})",
                 load_t0.elapsed().as_secs_f64(),
                 engine.speak_mode().as_str(),
                 worker_tools_enabled,
@@ -1807,7 +2092,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 match engine.prewarm_tool_filler_clips(effective_spec.seed) {
                     Ok(clips) => {
                         eprintln!(
-                            "[lfm3-duplex serve-p1a] Pre-warmed {} memory tool filler clip(s) in pure audio mode",
+                            "[lfm3-duplex {banner_tag}] Pre-warmed {} memory tool filler clip(s) in pure audio mode",
                             clips.len()
                         );
                         clips
@@ -1825,7 +2110,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             {
                 Ok(clips) => {
                     eprintln!(
-                        "[lfm3-duplex serve-p1a] Pre-warmed {} memory thinking filler clip(s) in pure audio mode",
+                        "[lfm3-duplex {banner_tag}] Pre-warmed {} memory thinking filler clip(s) in pure audio mode",
                         clips.len()
                     );
                     clips
@@ -1836,7 +2121,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 }
             };
             eprintln!(
-                "[lfm3-duplex serve-p1a] Metal/Codec warmup complete in {:.2}s",
+                "[lfm3-duplex {banner_tag}] Metal/Codec warmup complete in {:.2}s",
                 warm_t0.elapsed().as_secs_f64()
             );
 
@@ -1881,20 +2166,18 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         DuplexError::Protocol("P1a GPU worker exited before becoming ready".into())
     })??;
 
-    let model_name = config
-        .model_dir
+    let model_name = model_dir
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| config.model_dir.display().to_string());
-    let gates_name = config
-        .gates_path
+        .unwrap_or_else(|| model_dir.display().to_string());
+    let gates_name = gates_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| config.gates_path.display().to_string());
+        .unwrap_or_else(|| gates_path.display().to_string());
 
     let mut meta_run_spec = ready.run_spec.clone();
-    meta_run_spec.first_clause_max_chars = config.run_spec.first_clause_max_chars;
-    meta_run_spec.clause_max_chars = config.run_spec.clause_max_chars;
+    meta_run_spec.first_clause_max_chars = run_spec.first_clause_max_chars;
+    meta_run_spec.clause_max_chars = run_spec.clause_max_chars;
 
     let meta = P1aServerMetadata {
         model_name,
@@ -1905,15 +2188,15 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         tau_bc: ready.tau_bc,
         tau_barge: ready.tau_barge,
         run_spec: meta_run_spec,
-        live_mic_conditioner_enabled: config.live_mic_conditioner.enabled,
+        live_mic_conditioner_enabled: live_mic_conditioner.enabled,
         tools_enabled: ready.tools_enabled,
         tool_count: tool_registry.front_model_tool_count(),
     };
     let summary_coordinator = Arc::new(SessionSummaryCoordinator::with_harness(
-        Some(config.backend_delegation.clone()),
+        Some(backend_delegation.clone()),
         Arc::clone(&startup_harness),
     ));
-    let tool_router: Arc<dyn ToolRouter> = if config.tools_enabled {
+    let tool_router: Arc<dyn ToolRouter> = if tools_enabled {
         Arc::new(SystemOneToolRouter::with_harness(
             tool_router_cfg.clone(),
             Arc::clone(&startup_harness),
@@ -1924,9 +2207,9 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             Arc::clone(&startup_harness),
         ))
     };
-    let escalation_cfg = config.run_spec.model_escalation_config(
-        &config.backend_delegation.base_url,
-        config.backend_delegation.api_key.clone(),
+    let escalation_cfg = run_spec.model_escalation_config(
+        &backend_delegation.base_url,
+        backend_delegation.api_key.clone(),
     );
     let escalation_provider: Arc<dyn EscalationStreamProvider> = Arc::new(
         MagpieSseEscalationProvider::with_harness(escalation_cfg, Arc::clone(&startup_harness)),
@@ -1934,16 +2217,16 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let (transcriber, sidecar_asr_enabled): (Arc<dyn TurnTranscriberPort>, bool) = if let Some(
         ref sidecar_dir,
     ) =
-        config.asr_sidecar_model
+        asr_sidecar_model
     {
         #[cfg(feature = "native")]
         {
             let mut r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir);
-            r2t2_cfg.backend = config.asr_sidecar_backend;
+            r2t2_cfg.backend = asr_sidecar_backend;
             let adapter = crate::transcriber::ParallelR2t2AsrAdapter::load(r2t2_cfg)?;
             let st = adapter.stats();
             eprintln!(
-                "[lfm3-duplex serve-p1a] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms)",
+                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms)",
                 sidecar_dir.display(),
                 st.backend_label,
                 st.precision,
@@ -1964,10 +2247,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     };
     let (effective_log_file, effective_route_features, effective_flywheel_audio_dir) =
         resolve_flywheel_paths(
-            config.flywheel_dir.as_deref(),
-            config.log_file,
-            config.dump_route_features,
-            config.no_flywheel_audio,
+            flywheel_dir.as_deref(),
+            log_file,
+            dump_route_features,
+            no_flywheel_audio,
         );
     let tool_runtime = P1aToolRuntimeHandle {
         registry: tool_registry,
@@ -1989,40 +2272,202 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
         dump_route_features: effective_route_features,
         flywheel_audio_dir: effective_flywheel_audio_dir,
-        flywheel_audio_max_mb: config.flywheel_audio_max_mb.max(1),
+        flywheel_audio_max_mb: flywheel_audio_max_mb.max(1),
         harness: startup_harness,
+        policy: runtime_policy,
     };
     let session: Arc<dyn SessionPort> =
         Arc::new(WorkerSessionPort::from_channel(cmd_tx, runtime_stats));
 
+    Ok(BootstrappedP1aRuntime {
+        rt,
+        meta,
+        session,
+        tool_runtime,
+        effective_log_file,
+        mcp_manager,
+        ready_loop_depth: ready.loop_depth,
+        ready_tools_enabled: ready.tools_enabled,
+        ready_tool_count: ready.tool_count,
+        ready_audio_temperature: ready.run_spec.audio_temperature,
+    })
+}
+
+/// Loads static-merged `V14c` + `P1aGatesV2` on a dedicated serialized blocking GPU worker thread,
+/// runs Metal/Codec warmup, prints `READY http://<host>:<port>`, and serves the real-time
+/// `tokio` WebSocket + Browser AEC voice console indefinitely.
+pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
+    let boot = bootstrap_p1a_runtime(
+        "serve-p1a",
+        config.model_dir,
+        config.gates_path,
+        config.device,
+        config.run_spec,
+        config.live_mic_conditioner,
+        config.tools_enabled,
+        config.mcp_config,
+        config.backend_delegation,
+        config.log_file,
+        config.dump_route_features,
+        config.flywheel_dir,
+        config.no_flywheel_audio,
+        config.flywheel_audio_max_mb,
+        config.asr_sidecar_model,
+        config.asr_sidecar_backend,
+        config.voice_mem,
+    )?;
+
     let bind_addr = format!("{}:{}", config.host, config.port);
-    let log_file_for_msg = effective_log_file.as_ref().map(|p| p.display().to_string());
+    let log_file_for_msg = boot
+        .effective_log_file
+        .as_ref()
+        .map(|p| p.display().to_string());
     let host = config.host;
     let port = config.port;
-    let log_file = effective_log_file;
-    rt.block_on(async move {
+    let log_file = boot.effective_log_file;
+    let mcp_server_count = boot.tool_runtime.mcp_server_count;
+    let mcp_manager = boot.mcp_manager;
+    boot.rt.block_on(async move {
         let listener = TokioTcpListener::bind(&bind_addr)
             .await
             .map_err(|e| DuplexError::Protocol(format!("bind {bind_addr}: {e}")))?;
         eprintln!(
-            "[lfm3-duplex serve-p1a] Ready (tokio runtime, loop_depth={}, tools_enabled={}, tool_count={}, mcp_servers={}, audio_temperature={:.2}, log_file={:?}, ws=ws://{host}:{port}/ws)",
-            ready.loop_depth,
-            ready.tools_enabled,
-            ready.tool_count,
+            "[lfm3-duplex serve-p1a] Ready (tokio runtime, loop_depth={}, tools_enabled={}, tool_count={}, mcp_servers={}, audio_temperature={:.2}, voice_mem={}, log_file={:?}, ws=ws://{host}:{port}/ws)",
+            boot.ready_loop_depth,
+            boot.ready_tools_enabled,
+            boot.ready_tool_count,
             mcp_server_count,
-            ready.run_spec.audio_temperature,
+            boot.ready_audio_temperature,
+            boot.tool_runtime.policy.is_voice_mem_enabled(),
             log_file_for_msg,
         );
         println!("READY http://{host}:{port}");
         let _ = std::io::stdout().flush();
 
-        let res =
-            serve_p1a_async_with_tools(listener, meta, session, tool_runtime, log_file, None).await;
+        let res = serve_p1a_async_with_tools(
+            listener,
+            boot.meta,
+            boot.session,
+            boot.tool_runtime,
+            log_file,
+            None,
+        )
+        .await;
         if let Some(mgr) = mcp_manager {
             mgr.shutdown().await;
         }
         res
     })
+}
+
+/// Launches the browser-free native macOS CoreAudio `VoiceProcessingIO` full-duplex resident
+/// runtime (`lfm3-duplex live-native`, `#83`), reusing the exact same `DuplexHost` +
+/// `TurnStateCore` + `SessionPort` + `MacOsCoreAudioVpioAdapter` + `VoiceMemPolicyHook` stack
+/// with graceful Ctrl+C shutdown.
+pub fn live_native(config: LiveNativeConfig) -> Result<()> {
+    config.run_spec.validate()?;
+    let _ = config.run_spec.front_model_policy()?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = config;
+        return Err(DuplexError::Protocol(
+            "lfm3-duplex live-native requires macOS CoreAudio VoiceProcessingIO".into(),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let vpio_cfg = config.vpio;
+        let boot = bootstrap_p1a_runtime(
+            "live-native",
+            config.model_dir,
+            config.gates_path,
+            config.device,
+            config.run_spec,
+            config.live_mic_conditioner,
+            config.tools_enabled,
+            config.mcp_config,
+            config.backend_delegation,
+            config.log_file,
+            config.dump_route_features,
+            config.flywheel_dir,
+            config.no_flywheel_audio,
+            config.flywheel_audio_max_mb,
+            config.asr_sidecar_model,
+            config.asr_sidecar_backend,
+            config.voice_mem,
+        )?;
+        let log_file_for_msg = boot
+            .effective_log_file
+            .as_ref()
+            .map(|p| p.display().to_string());
+        let mcp_manager = boot.mcp_manager;
+        let log_file = boot.effective_log_file;
+        let host = DuplexHost::with_policy(
+            Arc::clone(&boot.tool_runtime.harness),
+            &boot.meta.run_spec,
+            Arc::clone(&boot.tool_runtime.filler_cache),
+            boot.tool_runtime.policy.clone(),
+        );
+
+        boot.rt.block_on(async move {
+            let mut transport = MacOsCoreAudioVpioAdapter::open(vpio_cfg)?;
+            let info = transport.info();
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let ctrl_c_task = tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    eprintln!("[lfm3-duplex live-native] Ctrl+C received, shutting down cleanly...");
+                    let _ = shutdown_tx.send(true);
+                }
+            });
+
+            eprintln!(
+                "[lfm3-duplex live-native] Ready (CoreAudio VPIO device_sr={}Hz aec={} agc={} uplink_cap={} playback_cap={} samples, loop_depth={}, tools_enabled={}, tool_count={}, voice_mem={}, log_file={:?})",
+                info.device_sample_rate_hz,
+                info.hardware_aec_enabled,
+                info.vpio_agc_enabled,
+                info.uplink_capacity_chunks,
+                info.playback_capacity_samples,
+                boot.ready_loop_depth,
+                boot.ready_tools_enabled,
+                boot.ready_tool_count,
+                boot.tool_runtime.policy.is_voice_mem_enabled(),
+                log_file_for_msg,
+            );
+            println!(
+                "READY native://coreaudio-vpio sr={}Hz aec={}",
+                info.device_sample_rate_hz, info.hardware_aec_enabled
+            );
+            let _ = std::io::stdout().flush();
+
+            let res = run_live_native_session_with_transport(
+                host,
+                &boot.meta,
+                boot.session,
+                boot.tool_runtime,
+                &mut transport,
+                MacOsCoreAudioVpioAdapter::is_uplink_empty,
+                log_file,
+                Some(shutdown_rx),
+            )
+            .await;
+            ctrl_c_task.abort();
+            drop(transport);
+            if let Some(mgr) = mcp_manager {
+                mgr.shutdown().await;
+            }
+            let (_idle_host, report) = res?;
+            eprintln!(
+                "[lfm3-duplex live-native] Exited cleanly reason={} chunks={} dropped={} turns={} flushes={}",
+                report.exit_reason,
+                report.chunks_received,
+                report.uplink_dropped_chunks_total,
+                report.last_turn_id,
+                report.flushes_executed,
+            );
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2681,6 +3126,7 @@ mod tests {
             flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
             asr_sidecar_model: None,
             asr_sidecar_backend: R2t2SidecarBackend::Auto,
+            voice_mem: None,
         };
         let err = serve_p1a(cfg).unwrap_err();
         assert!(

@@ -371,6 +371,7 @@ pub(crate) async fn write_chunk_audio_async<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) async fn write_server_push_async<W: AsyncWrite + Unpin>(
     writer: &mut W,
     push: &P1aServerPush,
@@ -401,12 +402,15 @@ pub(crate) async fn send_superseded_and_close_async<W: AsyncWrite + Unpin>(write
 
 /// Spawns a cancellation-safe WS frame reader task feeding a bounded channel so `tokio::select!`
 /// never drops a partially read RFC 6455 frame when a push event or supersede fires.
-pub(crate) fn spawn_ws_reader_task(
-    mut reader: TokioBufReader<OwnedReadHalf>,
+pub(crate) fn spawn_ws_reader_task_generic<R>(
+    mut reader: R,
 ) -> (
     tokio_mpsc::Receiver<std::io::Result<Option<WsMessage>>>,
     tokio::task::JoinHandle<()>,
-) {
+)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
     let (ws_in_tx, ws_in_rx) =
         tokio_mpsc::channel::<std::io::Result<Option<WsMessage>>>(WS_INBOUND_CHANNEL_CAP);
     let reader_task = tokio::spawn(async move {
@@ -419,6 +423,16 @@ pub(crate) fn spawn_ws_reader_task(
         }
     });
     (ws_in_rx, reader_task)
+}
+
+#[allow(dead_code)]
+pub(crate) fn spawn_ws_reader_task(
+    reader: TokioBufReader<OwnedReadHalf>,
+) -> (
+    tokio_mpsc::Receiver<std::io::Result<Option<WsMessage>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    spawn_ws_reader_task_generic(reader)
 }
 
 /// Writes the HTTP `503 Service Unavailable` JSON payload when the connection cap is reached.
