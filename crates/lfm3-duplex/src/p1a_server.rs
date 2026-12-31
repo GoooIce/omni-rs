@@ -55,6 +55,10 @@ use crate::p1a_transport::{
     write_ws_text_async, ws_accept_key,
 };
 use crate::{
+    acoustic_frontend::{
+        AcousticFrontEnd, CaptureProfile, LiveMicConditionerConfig, SpeakerGateConfig,
+        SpeakerGateSettings,
+    },
     audio_transport::{
         DownlinkPacket, DuplexAudioTransport, UplinkPacket, WebSocketBrowserAdapter,
     },
@@ -65,7 +69,6 @@ use crate::{
     error::{DuplexError, Result},
     execution::{ExecutionRuntime, ExecutionRuntimeConfig},
     execution_harness::ExecutionHarness,
-    live_mic::{LiveEchoGuardConfig, LiveMicConditionerConfig},
     live_session::{LiveP1aSession, LiveSessionRuntimeStats},
     macos_vpio::{MacOsCoreAudioVpioAdapter, MacOsVpioConfig},
     mcp_client::McpClientManager,
@@ -135,6 +138,11 @@ pub struct P1aServerConfig {
     /// Optional `VoiceMemStore` JSONL path (`--voice-mem <path>`) enabling bounded `< 5 ms`
     /// pure-text memory injection via M3 `TurnPolicyHook`. Disabled by default (`None`, zero cost).
     pub voice_mem: Option<PathBuf>,
+    /// Optional enrolled owner `VoiceprintProfile` JSON (`--voiceprint <path>`) for Defense Line 2
+    /// `Soft-Duck -> Commit/Resume` `Speaker gate`. Must be paired with `speaker_model`.
+    pub voiceprint: Option<PathBuf>,
+    /// Optional Burn CPU `flex` `.safetensors` speaker encoder (`--speaker-model <path>`).
+    pub speaker_model: Option<PathBuf>,
 }
 
 /// Configuration for launching the native macOS CoreAudio `VoiceProcessingIO` full-duplex
@@ -157,6 +165,8 @@ pub struct LiveNativeConfig {
     pub asr_sidecar_model: Option<PathBuf>,
     pub asr_sidecar_backend: R2t2SidecarBackend,
     pub voice_mem: Option<PathBuf>,
+    pub voiceprint: Option<PathBuf>,
+    pub speaker_model: Option<PathBuf>,
     pub vpio: MacOsVpioConfig,
 }
 
@@ -290,12 +300,16 @@ fn run_session_worker_loop<M, G>(
                     applied: session.audio_temperature(),
                 })
             }
-            SessionAction::StepChunk { cap, pcm_16k } => {
+            SessionAction::StepChunk {
+                cap,
+                pcm_16k,
+                media_ref_16k,
+            } => {
                 refresh_stats = true;
                 let receipt = cap.consume_into_receipt();
                 let _ = session.accept_sovereign_turn_epoch(receipt.stamp().turn_epoch.0);
                 session
-                    .step_chunk(&pcm_16k)
+                    .step_chunk_with_media_ref(&pcm_16k, media_ref_16k.as_deref())
                     .map(|output| SessionOutcome::ChunkStepped { receipt, output })
             }
             SessionAction::RunPostTurnAsr { cap } => {
@@ -1375,12 +1389,14 @@ async fn handle_ws_session_async(
                         seq,
                         dropped_before,
                         pcm_16k,
+                        media_ref_16k,
                         capture_ts_ms,
                     } => {
                         let outgoing = shell.on_uplink_audio_chunk(
                             seq,
                             dropped_before,
                             pcm_16k,
+                            media_ref_16k,
                             capture_ts_ms,
                             transport.is_uplink_empty(),
                         );
@@ -1744,15 +1760,17 @@ where
                         seq,
                         dropped_before,
                         pcm_16k,
+                        media_ref_16k,
                         capture_ts_ms,
                     } => {
                         chunks_received = chunks_received.saturating_add(1);
                         if chunks_received == 1 || chunks_received == 10 {
                             eprintln!(
-                                "[lfm3-duplex live-native] Audio chunk flow verified (chunks_received={}, seq={}, samples={}, capture_ts_ms={}, dropped_before={})",
+                                "[lfm3-duplex live-native] Audio chunk flow verified (chunks_received={}, seq={}, samples={}, media_ref={}, capture_ts_ms={}, dropped_before={})",
                                 chunks_received,
                                 seq,
                                 pcm_16k.len(),
+                                media_ref_16k.is_some(),
                                 capture_ts_ms,
                                 dropped_before,
                             );
@@ -1761,6 +1779,7 @@ where
                             seq,
                             dropped_before,
                             pcm_16k,
+                            media_ref_16k,
                             capture_ts_ms,
                             is_uplink_empty(transport),
                         );
@@ -1816,8 +1835,10 @@ fn bootstrap_p1a_runtime(
     gates_path: PathBuf,
     device: Device,
     run_spec: P1aRunSpec,
+    capture_profile: CaptureProfile,
     live_mic_conditioner: LiveMicConditionerConfig,
-    live_echo_guard: LiveEchoGuardConfig,
+    voiceprint: Option<PathBuf>,
+    speaker_model: Option<PathBuf>,
     tools_enabled: bool,
     mcp_config: Option<PathBuf>,
     backend_delegation: BackendDelegationConfig,
@@ -1834,6 +1855,25 @@ fn bootstrap_p1a_runtime(
     let _ = asr_sidecar_backend;
     run_spec.validate()?;
     let worker_policy = run_spec.front_model_policy()?;
+    let speaker_gate_cfg = SpeakerGateConfig::from_optional_paths(
+        voiceprint.as_deref(),
+        speaker_model.as_deref(),
+        SpeakerGateSettings::default(),
+    )?;
+    let speaker_gate_enabled = speaker_gate_cfg.is_enabled();
+    let mut acoustic_frontend =
+        AcousticFrontEnd::with_speaker_gate(capture_profile, speaker_gate_cfg)?;
+    if !live_mic_conditioner.enabled {
+        acoustic_frontend.set_conditioner_config(LiveMicConditionerConfig::disabled());
+    }
+    let effective_conditioner_enabled = acoustic_frontend.conditioner_enabled();
+    eprintln!(
+        "[lfm3-duplex {banner_tag}] AcousticFrontEnd profile={} conditioner={} speaker_gate={} barge_ring_cap={}",
+        capture_profile.as_str(),
+        effective_conditioner_enabled,
+        speaker_gate_enabled,
+        acoustic_frontend.required_barge_ring_capacity(),
+    );
     let startup_harness = run_spec.load_execution_harness()?;
     let runtime_policy = RuntimePolicyHook::from_optional_path(voice_mem.as_deref())?;
     if let Some((left_cnt, right_cnt)) = runtime_policy.voice_mem_counts() {
@@ -1896,8 +1936,6 @@ fn bootstrap_p1a_runtime(
     let worker_gates_path = gates_path.clone();
     let worker_device = device;
     let worker_run_spec = run_spec.clone();
-    let worker_mic_cfg = live_mic_conditioner;
-    let worker_echo_guard_cfg = live_echo_guard;
     let worker_harness = Arc::clone(&startup_harness);
 
     thread::Builder::new()
@@ -2013,14 +2051,13 @@ fn bootstrap_p1a_runtime(
                 thinking_filler_clips,
             };
 
-            let session = match LiveP1aSession::new(
+            let session = match LiveP1aSession::new_with_acoustic(
                 engine,
+                acoustic_frontend,
                 effective_spec.seed,
                 effective_spec.audio_temperature,
             ) {
                 Ok(mut s) => {
-                    s.set_live_mic_conditioner_config(worker_mic_cfg);
-                    s.set_live_echo_guard_config(worker_echo_guard_cfg);
                     s.set_pre_speak_intercept(unified_pre_speak_active);
                     s
                 }
@@ -2064,7 +2101,7 @@ fn bootstrap_p1a_runtime(
         tau_bc: ready.tau_bc,
         tau_barge: ready.tau_barge,
         run_spec: meta_run_spec,
-        live_mic_conditioner_enabled: live_mic_conditioner.enabled,
+        live_mic_conditioner_enabled: effective_conditioner_enabled,
         tools_enabled: ready.tools_enabled,
         tool_count: tool_registry.front_model_tool_count(),
     };
@@ -2195,8 +2232,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         config.gates_path,
         config.device,
         config.run_spec,
+        CaptureProfile::BrowserWebRtcAec,
         config.live_mic_conditioner,
-        LiveEchoGuardConfig::default(),
+        config.voiceprint,
+        config.speaker_model,
         config.tools_enabled,
         config.mcp_config,
         config.backend_delegation,
@@ -2272,18 +2311,18 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let vpio_cfg = config.vpio;
-        let echo_guard_cfg = match vpio_cfg.aec_mode {
-            crate::macos_vpio::MacOsAecMode::Hal => LiveEchoGuardConfig::for_hal_no_aec(),
-            crate::macos_vpio::MacOsAecMode::Vpio => LiveEchoGuardConfig::default(),
-        };
+        let capture_profile = CaptureProfile::from_native_aec_mode(vpio_cfg.aec_mode);
+        let echo_guard_cfg = capture_profile.echo_guard_config();
         let boot = bootstrap_p1a_runtime(
             "live-native",
             config.model_dir,
             config.gates_path,
             config.device,
             config.run_spec,
+            capture_profile,
             config.live_mic_conditioner,
-            echo_guard_cfg,
+            config.voiceprint,
+            config.speaker_model,
             config.tools_enabled,
             config.mcp_config,
             config.backend_delegation,
@@ -2384,7 +2423,7 @@ mod tests {
     use crate::{
         background_tasks::DELEGATE_BACKGROUND_TOOL_NAME,
         http_codec::{pcm_f32_to_le_i16_bytes, read_http_head_async, write_json_response_async},
-        live_mic::LiveHistoryEntry,
+        live_history::LiveHistoryEntry,
         model_escalation::{EscalationRequest, EscalationStreamEvent, ModelEscalationConfig},
         p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
         p1a_run_spec::{P1aBackend, P1aPrecision},
@@ -3039,6 +3078,8 @@ mod tests {
             asr_sidecar_model: None,
             asr_sidecar_backend: R2t2SidecarBackend::Auto,
             voice_mem: None,
+            voiceprint: None,
+            speaker_model: None,
         };
         let err = serve_p1a(cfg).unwrap_err();
         assert!(

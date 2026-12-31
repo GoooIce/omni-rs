@@ -15,8 +15,8 @@ use lfm3_duplex::{
     DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, DuplexContract, ExecutionHarness, ExecutionHarnessError,
     FrontModelPolicy, FrontModelSpec, HarnessReplayOptions, LiveMicConditionerConfig,
     LiveNativeConfig, MacOsAecMode, MacOsVpioConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
-    R2t2SidecarBackend, live_native, load_episodes_jsonl, replay_flywheel_path, serve_p1a,
-    summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
+    R2t2SidecarBackend, VoiceprintProfile, live_native, load_episodes_jsonl, replay_flywheel_path,
+    serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
     validate_front_model_spec_with_policy,
 };
 use serde::Serialize;
@@ -77,6 +77,28 @@ enum Command {
     LiveNative(Box<LiveNativeArgs>),
     /// Zero-weight, zero-GPU, zero-network offline Execution Harness policy replay over daily flywheel traces.
     ReplayHarness(Box<ReplayHarnessArgs>),
+    /// Enroll a local owner `VoiceprintProfile` JSON from one or more WAV recordings using the
+    /// pure-Rust Burn CPU `flex` speaker encoder (`CAM++` / `WeSpeaker ECAPA-TDNN` `.safetensors`).
+    EnrollVoice(Box<EnrollVoiceArgs>),
+}
+
+#[derive(clap::Args, Debug)]
+struct EnrollVoiceArgs {
+    /// Speaker encoder `.safetensors` model file (`CAM++` / `WeSpeaker ECAPA-TDNN`).
+    #[arg(long)]
+    speaker_model: PathBuf,
+    /// One or more owner speech WAV files (PCM16 or IEEE F32; auto-resampled to 16 kHz mono).
+    #[arg(long, num_args = 1.., required = true)]
+    wav: Vec<PathBuf>,
+    /// Output `VoiceprintProfile` JSON file path.
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Cosine similarity threshold for accepting owner barge-in (default: 0.62).
+    #[arg(long, default_value_t = 0.62)]
+    threshold: f32,
+    /// Optional human-readable speaker label stored in the profile.
+    #[arg(long)]
+    label: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -222,6 +244,12 @@ struct ServeP1aArgs {
     /// `TurnPolicyHook` for bounded `<5 ms` pure-text route-context recall (disabled by default).
     #[arg(long)]
     voice_mem: Option<PathBuf>,
+    /// Optional local owner `VoiceprintProfile` JSON path enabling Defense Line 2 `Speaker gate`.
+    #[arg(long)]
+    voiceprint: Option<PathBuf>,
+    /// Optional Burn CPU `flex` speaker-encoder `.safetensors` model path (`CAM++` / `WeSpeaker`).
+    #[arg(long)]
+    speaker_model: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -288,6 +316,12 @@ struct LiveNativeArgs {
     /// `TurnPolicyHook` for bounded `<5 ms` pure-text route-context recall (disabled by default).
     #[arg(long)]
     voice_mem: Option<PathBuf>,
+    /// Optional local owner `VoiceprintProfile` JSON path enabling Defense Line 2 `Speaker gate`.
+    #[arg(long)]
+    voiceprint: Option<PathBuf>,
+    /// Optional Burn CPU `flex` speaker-encoder `.safetensors` model path (`CAM++` / `WeSpeaker`).
+    #[arg(long)]
+    speaker_model: Option<PathBuf>,
     /// CoreAudio audio I/O backend mode: `vpio` (`VoiceProcessingIO` hardware AEC + macOS 14+
     /// minimal ducking) or `hal` (dual independent `HALOutput` devices, 0 dB zero-ducking
     /// recommended mode preserving music/video volume while keeping `LiveEchoGuard` active).
@@ -566,7 +600,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::ServeP1a(args) => run_serve_p1a(*args)?,
         Command::LiveNative(args) => run_live_native(*args)?,
         Command::ReplayHarness(args) => run_replay_harness(*args)?,
+        Command::EnrollVoice(args) => run_enroll_voice(*args)?,
     }
+    Ok(())
+}
+
+fn run_enroll_voice(args: EnrollVoiceArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let profile = VoiceprintProfile::enroll_from_wav_paths(
+        &args.speaker_model,
+        &args.wav,
+        args.threshold,
+        args.label,
+    )?;
+    profile.save_to_file(&args.output)?;
+    println!(
+        "Enrolled VoiceprintProfile -> {} (dim={}, utterances={}, threshold={:.3}, model_sha256={})",
+        args.output.display(),
+        profile.embedding_dim,
+        profile.enrolled_utterances,
+        profile.cosine_threshold,
+        &profile.model_sha256[..profile.model_sha256.len().min(12)],
+    );
     Ok(())
 }
 
@@ -835,6 +889,8 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         asr_sidecar_model: args.asr_sidecar_model,
         asr_sidecar_backend: args.asr_sidecar_backend,
         voice_mem: args.voice_mem,
+        voiceprint: args.voiceprint,
+        speaker_model: args.speaker_model,
     })?;
     Ok(())
 }
@@ -871,6 +927,8 @@ fn run_live_native(args: LiveNativeArgs) -> Result<(), Box<dyn std::error::Error
         asr_sidecar_model: args.asr_sidecar_model,
         asr_sidecar_backend: args.asr_sidecar_backend,
         voice_mem: args.voice_mem,
+        voiceprint: args.voiceprint,
+        speaker_model: args.speaker_model,
         vpio: MacOsVpioConfig {
             aec_mode: args.aec_mode,
             device_sample_rate_hz: args.device_sample_rate,
@@ -1244,6 +1302,86 @@ mod tests {
         assert_eq!(
             serve_args.voice_mem,
             Some(PathBuf::from("mem/voicemem_store.jsonl"))
+        );
+    }
+
+    #[test]
+    fn speaker_gate_and_enroll_voice_cli_flags_parse_cleanly() {
+        let Command::EnrollVoice(enroll) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "enroll-voice",
+            "--speaker-model",
+            "models/campp.safetensors",
+            "--wav",
+            "utt1.wav",
+            "--wav",
+            "utt2.wav",
+            "--output",
+            "owner_voiceprint.json",
+            "--threshold",
+            "0.62",
+            "--label",
+            "owner",
+        ])
+        .expect("parse enroll-voice")
+        .command
+        else {
+            panic!("expected EnrollVoice command");
+        };
+        assert_eq!(
+            enroll.speaker_model,
+            PathBuf::from("models/campp.safetensors")
+        );
+        assert_eq!(
+            enroll.wav,
+            vec![PathBuf::from("utt1.wav"), PathBuf::from("utt2.wav")]
+        );
+        assert_eq!(enroll.output, PathBuf::from("owner_voiceprint.json"));
+        assert!((enroll.threshold - 0.62).abs() < 1e-6);
+        assert_eq!(enroll.label.as_deref(), Some("owner"));
+
+        let Command::ServeP1a(serve_vp) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "serve-p1a",
+            "--voiceprint",
+            "owner_voiceprint.json",
+            "--speaker-model",
+            "models/campp.safetensors",
+        ])
+        .expect("parse serve-p1a voiceprint flags")
+        .command
+        else {
+            panic!("expected ServeP1a command");
+        };
+        assert_eq!(
+            serve_vp.voiceprint,
+            Some(PathBuf::from("owner_voiceprint.json"))
+        );
+        assert_eq!(
+            serve_vp.speaker_model,
+            Some(PathBuf::from("models/campp.safetensors"))
+        );
+
+        let Command::LiveNative(native_vp) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "live-native",
+            "--voiceprint",
+            "owner_voiceprint.json",
+            "--speaker-model",
+            "models/campp.safetensors",
+        ])
+        .expect("parse live-native voiceprint flags")
+        .command
+        else {
+            panic!("expected LiveNative command");
+        };
+        assert_eq!(
+            native_vp.voiceprint,
+            Some(PathBuf::from("owner_voiceprint.json"))
+        );
+        assert_eq!(
+            native_vp.speaker_model,
+            Some(PathBuf::from("models/campp.safetensors"))
         );
     }
 }

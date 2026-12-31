@@ -34,6 +34,7 @@ use tokio::{
 };
 
 use crate::{
+    acoustic_frontend::PlaybackGainDirective,
     error::{DuplexError, Result},
     http_codec::pcm_le_i16_bytes_to_f32,
     p1a_protocol::{P1aClientControl, P1aServerMessage},
@@ -60,6 +61,8 @@ pub enum UplinkPacket {
         dropped_before: u64,
         /// 16 kHz mono `f32` PCM samples (typically 2,560 samples = 160 ms).
         pcm_16k: Vec<f32>,
+        /// Optional 16 kHz mono system-media reference chunk (macOS 14.2+ ProcessTap / loopback).
+        media_ref_16k: Option<Vec<f32>>,
         /// Monotonic capture timestamp in milliseconds.
         capture_ts_ms: u64,
     },
@@ -79,6 +82,8 @@ pub enum DownlinkPacket {
         turn_epoch: u64,
         pcm_24k_i16: Vec<i16>,
     },
+    /// Smooth playback gain ramp directive (`SoftDuck` / `Resume` / `RestoreUnity`).
+    PlaybackGain(PlaybackGainDirective),
     CloseSuperseded,
 }
 
@@ -328,6 +333,7 @@ impl DuplexAudioTransport for WebSocketBrowserAdapter {
                             seq: self.next_seq,
                             dropped_before: 0,
                             pcm_16k,
+                            media_ref_16k: None,
                             capture_ts_ms,
                         });
                     }
@@ -362,6 +368,10 @@ impl DuplexAudioTransport for WebSocketBrowserAdapter {
                     enqueued_flush_gen: flush_gen,
                     pcm_24k_i16,
                     ack: ack_tx,
+                },
+                DownlinkPacket::PlaybackGain(directive) => WsOutCmd::Control {
+                    msg: P1aServerMessage::playback_gain(directive),
+                    ack: Some(ack_tx),
                 },
                 DownlinkPacket::CloseSuperseded => {
                     self.closed = true;
@@ -410,6 +420,7 @@ pub struct UplinkPushOutcome {
 struct QueuedUplinkAudio {
     dropped_before: u64,
     pcm_16k: Vec<f32>,
+    media_ref_16k: Option<Vec<f32>>,
     capture_ts_ms: u64,
 }
 
@@ -423,6 +434,7 @@ struct InMemoryChannelShared {
     uplink_closed: bool,
 
     downlink_controls: VecDeque<P1aServerMessage>,
+    downlink_playback_gains: VecDeque<PlaybackGainDirective>,
     downlink_playback_pcm: VecDeque<f32>,
     downlink_audio_dropped_samples: u64,
     min_playable_epoch: u64,
@@ -470,6 +482,7 @@ impl InMemoryChannelTransportAdapter {
             total_uplink_dropped: 0,
             uplink_closed: false,
             downlink_controls: VecDeque::new(),
+            downlink_playback_gains: VecDeque::new(),
             downlink_playback_pcm: VecDeque::new(),
             downlink_audio_dropped_samples: 0,
             min_playable_epoch: 0,
@@ -524,6 +537,7 @@ impl DuplexAudioTransport for InMemoryChannelTransportAdapter {
                             seq: self.next_seq,
                             dropped_before: chunk.dropped_before,
                             pcm_16k: chunk.pcm_16k,
+                            media_ref_16k: chunk.media_ref_16k,
                             capture_ts_ms: chunk.capture_ts_ms,
                         });
                     }
@@ -562,6 +576,12 @@ impl DuplexAudioTransport for InMemoryChannelTransportAdapter {
                             .collect();
                         push_bounded_playback_samples(&mut guard, &pcm_f32);
                     }
+                }
+                DownlinkPacket::PlaybackGain(directive) => {
+                    guard.downlink_playback_gains.push_back(directive);
+                    guard
+                        .downlink_controls
+                        .push_back(P1aServerMessage::playback_gain(directive));
                 }
                 DownlinkPacket::CloseSuperseded => {
                     guard.superseded = true;
@@ -624,6 +644,15 @@ impl InMemoryTransportPeer {
     /// evicted.dropped_before` into the next surviving chunk's `dropped_before` field so
     /// `delivered + sum(dropped_before) == total_pushed` holds identically.
     pub fn push_audio_chunk(&self, pcm_16k: Vec<f32>, capture_ts_ms: u64) -> UplinkPushOutcome {
+        self.push_audio_chunk_with_media_ref(pcm_16k, None, capture_ts_ms)
+    }
+
+    pub fn push_audio_chunk_with_media_ref(
+        &self,
+        pcm_16k: Vec<f32>,
+        media_ref_16k: Option<Vec<f32>>,
+        capture_ts_ms: u64,
+    ) -> UplinkPushOutcome {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let mut evicted_oldest = false;
         if guard.uplink_audio.len() >= guard.uplink_cap {
@@ -644,6 +673,7 @@ impl InMemoryTransportPeer {
         guard.uplink_audio.push_back(QueuedUplinkAudio {
             dropped_before,
             pcm_16k,
+            media_ref_16k,
             capture_ts_ms,
         });
         let total_dropped = guard.total_uplink_dropped;
@@ -701,6 +731,11 @@ impl InMemoryTransportPeer {
     pub fn drain_controls(&self) -> Vec<P1aServerMessage> {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.downlink_controls.drain(..).collect()
+    }
+
+    pub fn drain_playback_gains(&self) -> Vec<PlaybackGainDirective> {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.downlink_playback_gains.drain(..).collect()
     }
 
     pub async fn recv_control(&self) -> Option<P1aServerMessage> {

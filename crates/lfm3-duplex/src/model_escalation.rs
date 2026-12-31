@@ -33,7 +33,7 @@ use crate::{
     background_tasks::{DEFAULT_BACKEND_BASE_URL, build_conversation_chat_messages},
     clause_audio::count_visible_chars,
     execution_harness::ExecutionHarness,
-    live_mic::LiveHistoryEntry,
+    live_history::LiveHistoryEntry,
     outbound_http::{
         JsonPostRequest, OutboundHttpClient, OutboundHttpError, normalize_chat_completions_url,
         resolve_bearer_api_key,

@@ -11,7 +11,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::live_session::{LiveP1aChunkOutput, LiveUserTranscript};
+use crate::{
+    acoustic_frontend::PlaybackGainDirective,
+    live_session::{LiveP1aChunkOutput, LiveUserTranscript},
+};
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -219,6 +222,11 @@ pub enum P1aServerMessage {
         error: Option<String>,
         queued_for_announcement: bool,
     },
+    /// Smooth playback gain ramp directive (`SoftDuck` / `Resume` / `RestoreUnity`) for Defense Line 2.
+    PlaybackGain {
+        #[serde(flatten)]
+        directive: PlaybackGainDirective,
+    },
 }
 
 impl P1aServerMessage {
@@ -284,6 +292,10 @@ impl P1aServerMessage {
         Self::Superseded {
             message: message.into(),
         }
+    }
+
+    pub fn playback_gain(directive: PlaybackGainDirective) -> Self {
+        Self::PlaybackGain { directive }
     }
 
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -479,6 +491,8 @@ mod tests {
             barge_in_interrupted_source: None,
             barge_in_spoken_prefix: None,
             interface_mismatch: None,
+            playback_gain: None,
+            acoustic_trace: Default::default(),
         };
         let tr = LiveUserTranscript {
             turn_id: 2,
@@ -556,6 +570,13 @@ mod tests {
                     queued_for_announcement: true,
                 },
             ),
+            (
+                "playback_gain",
+                P1aServerMessage::playback_gain(PlaybackGainDirective::SoftDuck {
+                    target_db: -18.0,
+                    ramp_ms: 18,
+                }),
+            ),
         ];
 
         for (expected_tag, msg) in samples {
@@ -577,6 +598,8 @@ mod tests {
             "msg.type === 'reset_ok'",
             "msg.type === 'config_ok'",
             "msg.type === 'tool_call_event' || msg.type === 'background_task_event'",
+            "msg.type === 'playback_gain'",
+            "applyPlaybackGain(",
             "msg.type === 'error' || msg.type === 'superseded'",
             "type: 'reset'",
             "type: 'config'",

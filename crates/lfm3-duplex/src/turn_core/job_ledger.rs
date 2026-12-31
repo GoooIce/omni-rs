@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     background_tasks::PendingAnnouncement,
     execution_harness::ExecutionHarness,
-    live_mic::{LiveHistoryEntry, SessionSummaryJob},
+    live_history::{LiveHistoryEntry, SessionSummaryJob},
     live_session::PreSpeakRouteTrigger,
     model_escalation::ConversationContext,
     p1a_event_log::InterfaceMismatchKind,

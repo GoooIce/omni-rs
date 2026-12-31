@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     error::{DuplexError, Result},
     execution_harness::ExecutionHarness,
-    live_mic::{
+    live_history::{
         LiveHistoryEntry, SESSION_SUMMARY_MAX_CHARS, SESSION_SUMMARY_MAX_TOKENS, SessionSummaryJob,
         truncate_session_summary,
     },
@@ -1079,7 +1079,7 @@ mod tests {
         let summary = summary_res.expect("mock HTTP summary must succeed");
         assert!(summary.contains("东京"));
         assert!(summary.chars().count() <= SESSION_SUMMARY_MAX_CHARS);
-        assert!(crate::live_mic::estimate_text_tokens(&summary) <= SESSION_SUMMARY_MAX_TOKENS);
+        assert!(crate::live_history::estimate_text_tokens(&summary) <= SESSION_SUMMARY_MAX_TOKENS);
         server_task.abort();
     }
 }

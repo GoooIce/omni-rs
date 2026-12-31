@@ -2260,7 +2260,7 @@ mod tests {
             inter_clause_pause_samples_with_harness, should_cut_clause,
             should_cut_clause_for_harness, should_cut_clause_with_harness,
         },
-        live_mic::LiveHistoryEntry,
+        live_history::LiveHistoryEntry,
         live_session::{LiveP1aChunkOutput, P1aLiveState},
         model_escalation::{
             ConversationContext, MagpieSseEscalationProvider, ModelEscalationConfig,
@@ -3234,6 +3234,8 @@ mod tests {
             barge_in_interrupted_source: None,
             barge_in_spoken_prefix: None,
             interface_mismatch: None,
+            playback_gain: None,
+            acoustic_trace: Default::default(),
         };
         logger.log_chunk_observability_with_audio(1, &chunk_out, None);
         drop(logger);

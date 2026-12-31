@@ -72,6 +72,8 @@ fn make_chunk_output(chunk_index: u64, turn_id: u64, state: P1aLiveState) -> Liv
         barge_in_interrupted_source: None,
         barge_in_spoken_prefix: None,
         interface_mismatch: None,
+        playback_gain: None,
+        acoustic_trace: Default::default(),
     }
 }
 
