@@ -34,22 +34,6 @@ _Avoid_: contrastive logits, hidden steering
 An evaluation mode that zeroes all state read from previous loop passes while keeping adapter projections active, separating true recurrent-depth gains from extra LoRA parameter capacity.
 _Avoid_: adapter ablation, zero-loop test
 
-**Memory-over-loop attention (MoLA)**:
-An encoder global-attention layer (`L2`, `L6`, `L10` in `U-LFM3-Omni`) that on feedback traversals (`r >= 2` and single-traversal `MoL` / `MoL-Hybrid` decoding) replaces prefix sequence keys and values (`j < t`) with memory keys and values projected from the normalized cut-plane representation `z_(<t)` and concatenates them with current-loop local depth keys and values at `j = t` inside one unified Softmax without a loop gate (`mola_mode = "unified"`). A legacy dual-softmax gated mode (`mola_mode = "legacy_gated"`) is retained only for historical v1–v3 checkpoints.
-_Avoid_: dual-softmax gated memory, cross-pass KV merge, loop self-attention
-
-**MoL-Hybrid decoding**:
-An inference schedule for `U-LFM3-Omni` (`mol_hybrid_1` or `mol_hybrid_2`) that runs `k in {1, 2}` parallel encoder loop passes on the prompt, freezes Loop-`k` local `ShortConv` and sliding-window states while projecting prompt memory keys and values from `z^(k)_(<P)`, and executes one recursive feedback traversal `F_t` (`MoLA` active) per generated token at `1x` decode cost and `12 KiB/tok` FP16 global KV (`3` encoder memory-KV layers + `3` decoder cross-KV layers). Setting `R = 1` with `mola_layers = ()` disables loop feedback and yields a non-looped 12/12 causal encoder-decoder (`CED-Hybrid`) rather than looped `U-MoLT`.
-_Avoid_: prompt-only loop with MoLA-off decode, multi-pass KV cache
-
-**Cross-global decoder layer**:
-A non-recurrent decoder global-attention layer (`L14`, `L18`, `L22` in `U-LFM3-Omni`) whose queries come from the decoder stream while its keys and values are projected from the encoder cut-plane representation `z^R`, optionally annealed from stock self-attention via `alpha in [0, 1]`.
-_Avoid_: decoder self-attention, encoder residual skip
-
-**Decoder tail window**:
-The exact bounded local receptive field of the `U-LFM3-Omni` decoder (`6 * 6 + 3 * 255 = 801` past positions / 802 tokens in hybrid mode, or `6 * 6 = 36` past positions / 37 tokens in strict-cross mode), allowing long-context prefill and chunked streaming to skip earlier decoder positions without numerical error on the active suffix.
-_Avoid_: approximate prefix drop, sliding-window truncation
-
 **KV cache**:
 Attention keys and values retained for already processed positions in one decoding history. Reusing a prefix is valid only while the corresponding history remains unchanged.
 

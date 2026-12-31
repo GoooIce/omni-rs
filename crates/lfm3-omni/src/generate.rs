@@ -48,7 +48,7 @@ pub fn generate_greedy(
             reason: EndReason::Cancelled,
         });
     }
-    let mut hidden = model.forward_embeddings_tail(prompt, cache, true)?;
+    let mut hidden = model.forward_embeddings(prompt, cache)?;
     for _ in 0..options.max_tokens {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(GenerationResult {

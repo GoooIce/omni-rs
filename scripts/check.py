@@ -101,6 +101,25 @@ def plan(root, profile, output):
             step["stdout"] = str(stdout)
         steps.append(step)
 
+    def join_features(*groups):
+        items = []
+        for group in groups:
+            for item in group.split(","):
+                item = item.strip()
+                if item and item not in items:
+                    items.append(item)
+        return ",".join(items)
+
+    def add_no_rsi_capture_checks():
+        for row in config.get("no_rsi_capture_checks", []):
+            manifest = row["path"]
+            name = Path(manifest).parent.name if "/" in manifest else "root"
+            add("no-rsi-capture-" + name, [
+                "cargo", "check", "--offline", "--locked", "--manifest-path", manifest,
+                "--no-default-features", "--features", row["features"],
+                "--target-dir", output_dir(manifest), *row["targets"],
+            ], 600)
+
     python = sys.executable
     add("target-layout", [python, "scripts/share-target.py", "--check"], 60)
     add("build-policy", [python, "scripts/build_policy.py"], 60)
@@ -144,16 +163,25 @@ def plan(root, profile, output):
                 "prototypes/makepad/Cargo.toml", "--no-default-features", "--features", "cpu",
                 "--target-dir", output_dir("prototypes/makepad/Cargo.toml"), "--tests",
             ], 600)
+            lfm3_omni_row = next(
+                (row for row in config["manifests"] if row["path"] == "crates/lfm3-omni/Cargo.toml"),
+                {},
+            )
+            lfm3_omni_cpu_features = join_features(
+                lfm3_omni_row.get("cpu_features", "native,cpu"),
+                lfm3_omni_row.get("test_features", ""),
+            )
             add("portable-lfm3-omni-cpu", [
                 "cargo", "test", "--offline", "--locked", "--manifest-path",
-                "crates/lfm3-omni/Cargo.toml", "--no-default-features", "--features", "native,cpu",
-                "--target-dir", output_dir("crates/lfm3-omni/Cargo.toml"), "--test", "suite",
+                "crates/lfm3-omni/Cargo.toml", "--no-default-features", "--features", lfm3_omni_cpu_features,
+                "--target-dir", output_dir("crates/lfm3-omni/Cargo.toml"), "--lib", "--test", "suite",
             ], 600)
             add("portable-lfm3-duplex-cpu", [
                 "cargo", "test", "--offline", "--locked", "--manifest-path",
                 "crates/lfm3-duplex/Cargo.toml", "--no-default-features", "--features", "native,cpu",
                 "--target-dir", output_dir("crates/lfm3-duplex/Cargo.toml"), "--lib", "--tests",
             ], 600)
+            add_no_rsi_capture_checks()
             failures = plan_failures(root, steps)
             if failures:
                 raise ValueError("\n".join(failures))
@@ -164,8 +192,9 @@ def plan(root, profile, output):
                 continue
             manifest = row["path"]
             name = Path(manifest).parent.name if "/" in manifest else "root"
+            cpu_features = join_features(row["cpu_features"], row.get("test_features", ""))
             flags = ["--locked", "--manifest-path", manifest, "--no-default-features",
-                     "--features", row["cpu_features"], "--target-dir", output_dir(row["path"])]
+                     "--features", cpu_features, "--target-dir", output_dir(row["path"])]
             targets = ["--tests"] if name == "makepad" else ["--lib", "--tests"]
             add("clippy-" + name, ["cargo", "clippy", "--no-deps", *flags, *targets] +
                 (["--", "-D", "warnings"] if row.get("strict_clippy") else []))
@@ -176,11 +205,14 @@ def plan(root, profile, output):
         if any(row["path"] == "Cargo.toml" for row in config["manifests"]):
             add("workspace-check", ["cargo", "check", "--offline", "--locked", "--workspace",
                                     "--all-targets", "--target-dir", output_dir("Cargo.toml")], 600)
+        add_no_rsi_capture_checks()
         for row in config["manifests"]:
             if not row["metal"]:
                 continue
             name = Path(row["path"]).parent.name if "/" in row["path"] else "root"
-            flags = ["--locked", "--manifest-path", row["path"], "--target-dir", output_dir(row["path"])]
+            extra_features = ["--features", row["test_features"]] if row.get("test_features") else []
+            flags = ["--locked", "--manifest-path", row["path"], *extra_features,
+                     "--target-dir", output_dir(row["path"])]
             targets = ["--tests"] if name == "makepad" else ["--lib", "--tests"]
             add("clippy-" + name, ["cargo", "clippy", "--no-deps", *flags, *targets] +
                 (["--", "-D", "warnings"] if row.get("strict_clippy") else []))

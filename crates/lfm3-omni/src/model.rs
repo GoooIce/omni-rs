@@ -105,9 +105,11 @@ pub struct OmniModel {
     eos_ids: Vec<u32>,
     codebook_embedding: Embedding,
     device: Device,
+    #[cfg(feature = "rsi-capture")]
     base_backup: Option<BaseInternalizationBackup>,
 }
 
+#[cfg(feature = "rsi-capture")]
 #[derive(Clone)]
 struct BaseInternalizationBackup {
     depth: Vec<crate::text::SwiGluBackup>,
@@ -337,16 +339,6 @@ impl OmniModel {
                 device,
             )?;
             text.install_loop_adapter(embedded)?;
-        } else if directory.join("umolt_config.json").is_file() {
-            let embedded = crate::umolt_adapter::LoadedUMoltAdapter::load_embedded(
-                directory,
-                &weights,
-                &text_config,
-                precision,
-                None,
-                device,
-            )?;
-            text.install_umolt_adapter(embedded)?;
         }
         let audio = AudioEncoder::from_weights(&weights, audio_config, precision, device)?;
         let vision = VisionEncoder::from_weights(&weights, vision_config, precision, device)?;
@@ -389,6 +381,7 @@ impl OmniModel {
             eos_ids,
             codebook_embedding,
             device: device.clone(),
+            #[cfg(feature = "rsi-capture")]
             base_backup: None,
         })
     }
@@ -741,6 +734,7 @@ impl OmniModel {
     }
     /// Teacher-force speech frames and return the preceding hidden state for
     /// each frame, ready for the speech depth decoder's training loss.
+    #[cfg(feature = "rsi-capture")]
     pub fn teacher_forced_speech_states(
         &self,
         messages: &[serde_json::Value],
@@ -750,6 +744,7 @@ impl OmniModel {
     }
 
     /// The same speech objective, with media bound through the normal prompt path.
+    #[cfg(feature = "rsi-capture")]
     pub fn teacher_forced_speech_states_with_media(
         &self,
         messages: &[serde_json::Value],
@@ -768,6 +763,7 @@ impl OmniModel {
     /// Build `[1, prompt_len + 1 + frames.len(), hidden]` speech teacher-forcing embeddings
     /// alongside `prompt_len`, enabling exact `capture_regap_pair` / `capture_route_inputs`
     /// on TTS backbone trajectories (`tts_norm`, `tts_prosody`, plain TTS protection).
+    #[cfg(feature = "rsi-capture")]
     pub fn prepare_speech_embeddings(
         &self,
         messages: &[serde_json::Value],
@@ -776,6 +772,7 @@ impl OmniModel {
         self.prepare_speech_embeddings_with_media(messages, &[], frames)
     }
 
+    #[cfg(feature = "rsi-capture")]
     pub fn prepare_speech_embeddings_with_media(
         &self,
         messages: &[serde_json::Value],
@@ -802,17 +799,6 @@ impl OmniModel {
             embeddings.push(self.speech_frame_embedding(frame)?);
         }
         Ok((Tensor::cat(embeddings, 1), prompt_len))
-    }
-
-    /// Predict answer tokens after a prompt assembled by the inference path.
-    pub fn teacher_forced_text_logits(
-        &self,
-        messages: &[serde_json::Value],
-        media: &[PreparedMedia],
-        targets: &[u32],
-    ) -> Result<Tensor<3>> {
-        let prompt = self.prepare_prompt(messages, None, media)?;
-        self.text.teacher_forced_logits(prompt.embeddings, targets)
     }
 
     /// Number of codebooks, vocabulary size, and all-codebook end marker.
@@ -932,9 +918,7 @@ impl OmniModel {
         } else {
             prompt.embeddings
         };
-        let hidden = self
-            .text
-            .forward_embeddings_tail(prompt_embeddings, cache, true)?;
+        let hidden = self.text.forward_embeddings(prompt_embeddings, cache)?;
         let [_, n, width] = hidden.dims();
         let mut hidden = hidden.slice([0..1, n - 1..n, 0..width]);
         let mut rng = StdRng::seed_from_u64(options.seed);
@@ -1150,6 +1134,7 @@ impl OmniModel {
     /// Atomically apply a 3-channel `InternalizationBundle` onto frozen `M_0`, or pass `None`
     /// to restore bit-exact frozen `M_0` across `DepthDecoder`, `ReKeyBank`, and `VisionEncoder`
     /// (`ImageConfig` & `VideoConfig`). Never stacks edits on top of a previous candidate.
+    #[cfg(feature = "rsi-capture")]
     pub fn apply_internalization(
         &mut self,
         bundle: Option<&crate::rekey::InternalizationBundle>,
@@ -1272,7 +1257,7 @@ impl OmniModel {
         let mut cache = self.new_text_cache();
         let hidden = self
             .text
-            .forward_embeddings_tail(prompt.embeddings, &mut cache, true)?;
+            .forward_embeddings(prompt.embeddings, &mut cache)?;
         let [_, n, width] = hidden.dims();
         let mut hidden = hidden.slice([0..1, n - 1..n, 0..width]);
         let mut rng = StdRng::seed_from_u64(sampling.seed);

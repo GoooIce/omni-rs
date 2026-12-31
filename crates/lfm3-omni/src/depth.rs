@@ -1,11 +1,15 @@
 //! Bidirectional speech-code depth decoder.
+#[cfg(feature = "rsi-capture")]
+use crate::text::{SwiGluBackup, SwiGluHostBase};
 use crate::{
     config::{Config, TextConfig},
     rekey::{DepthInplacePatch, DepthLayerPatch},
     sampling::AudioSampling,
-    text::{Layer, RmsNorm, SwiGluBackup, SwiGluHostBase, norm},
+    text::{Layer, RmsNorm, norm},
 };
-use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation::log_softmax};
+#[cfg(feature = "rsi-capture")]
+use burn::tensor::FloatDType;
+use burn::tensor::{Device, Int, Tensor, TensorData, activation::log_softmax};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{self, Embedding, Linear},
@@ -70,6 +74,7 @@ pub struct DepthDecoder {
     codebooks: Vec<Codebook>,
 }
 /// Captured layer trace for `DepthDecoder` BaseRSI fitting & neuron activity counting.
+#[cfg(feature = "rsi-capture")]
 #[derive(Clone, Debug)]
 pub struct DepthTraceResult {
     /// Logits `[num_codebooks, codebook_size]` in FP32.
@@ -101,9 +106,11 @@ impl DepthDecoder {
     pub fn codebook_size(&self) -> usize {
         self.config.codebook_size
     }
+    #[cfg(feature = "rsi-capture")]
     pub fn snapshot_weights(&self) -> Vec<SwiGluBackup> {
         self.layers.iter().map(Layer::snapshot_swiglu).collect()
     }
+    #[cfg(feature = "rsi-capture")]
     pub fn restore_weights(&mut self, backups: &[SwiGluBackup]) -> Result<()> {
         if backups.len() != self.layers.len() {
             return Err(Error::Config(
@@ -115,18 +122,21 @@ impl DepthDecoder {
         }
         Ok(())
     }
+    #[cfg(feature = "rsi-capture")]
     pub fn layer_w2_col_norms(&self, layer: usize) -> Result<Vec<f32>> {
         self.layers
             .get(layer)
             .ok_or_else(|| Error::Config("depth layer index out of range".into()))?
             .w2_col_norms()
     }
+    #[cfg(feature = "rsi-capture")]
     pub fn snapshot_layer_host_base(&self, layer: usize) -> Result<SwiGluHostBase> {
         self.layers
             .get(layer)
             .ok_or_else(|| Error::Config("depth layer index out of range".into()))?
             .snapshot_swiglu_host()
     }
+    #[cfg(feature = "rsi-capture")]
     pub fn apply_layer_patch_from_base(
         &mut self,
         base: &SwiGluHostBase,
@@ -168,6 +178,7 @@ impl DepthDecoder {
     }
     /// Run `DepthDecoder` on one frame while optionally capturing one layer's `(mlpin, output)`
     /// and/or counting SwiGLU neuron activity across all layers.
+    #[cfg(feature = "rsi-capture")]
     pub fn logits_with_trace(
         &self,
         hidden: Tensor<2>,
@@ -267,6 +278,7 @@ impl DepthDecoder {
     /// Batched `DepthDecoder` forward over `F` frames simultaneously (`hidden: [F, text_hidden]`),
     /// computing `log_softmax` on GPU for codebooks `book_start..num_codebooks` and optionally
     /// returning GPU-resident layer I/O and neuron activity reductions (zero per-frame syncs).
+    #[cfg(feature = "rsi-capture")]
     pub fn forward_batch_pass(
         &self,
         hidden: &Tensor<2>,
@@ -354,6 +366,7 @@ impl DepthDecoder {
 
     /// Run exact 3-pass MaskGIT `DepthDecoder` over a full batch of `F` frames (`[F, 2048]`) in
     /// only 3 GPU forward passes, returning stacked GPU FP32 log-probs `[F * 24, codebook_size]`.
+    #[cfg(feature = "rsi-capture")]
     pub fn eval_3pass_logp_gpu(&self, hidden: &Tensor<2>, codes: &[Vec<u32>]) -> Result<Tensor<2>> {
         let n = self.config.num_codebooks;
         let masks: [Vec<bool>; 3] = [
@@ -373,6 +386,7 @@ impl DepthDecoder {
 
     /// Run exact 3-pass MaskGIT `DepthDecoder` over a batch `[F, 2048]` and read back
     /// `(mlpin, layer_out)` for `layer_idx` in ONE batched GPU-to-CPU copy (skipping logit heads!).
+    #[cfg(feature = "rsi-capture")]
     pub fn capture_3pass_layer_io(
         &self,
         hidden: &Tensor<2>,
@@ -407,6 +421,7 @@ impl DepthDecoder {
 
     /// Accumulate per-layer SwiGLU neuron abs-activation sums across 3 MaskGIT passes on GPU
     /// (skipping logit heads) and return `(per_layer_sums, token_count)`.
+    #[cfg(feature = "rsi-capture")]
     pub fn count_3pass_neurons_gpu(
         &self,
         hidden: &Tensor<2>,

@@ -16,7 +16,7 @@ metal = ["wgpu", "omni-lfm3/metal", "omni-r2t2/metal", "burn/metal"]
 cpu = ["omni-lfm3/cpu", "omni-r2t2/cpu", "burn/flex"]
 
 [dependencies]
-omni-lfm3 = { path = "../lfm3-omni", default-features = false }
+omni-lfm3 = { path = "../lfm3-omni", default-features = false, features = ["rsi-capture"] }
 omni-r2t2 = { path = "../..", default-features = false, features = ["native"] }
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
 hound = "3.5"

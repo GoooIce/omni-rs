@@ -231,23 +231,10 @@ fn front_model_guard_enforces_single_pass_t1_and_rejects_loop_adapter() {
         num_hidden_layers: 24,
         loop_adapter_installed: false,
         active_loop_depth: 1,
-        umolt_adapter_installed: false,
-        umolt_is_single_pass_ced: true,
         codec_sample_rate: Some(AUDIO_OUT_SAMPLE_RATE),
         depth_codebooks: Some(CODEBOOKS_PER_FRAME),
     };
     assert!(validate_front_model_spec(&ok_spec).is_ok());
-
-    // Single-pass U-LFM3 CED-Hybrid (R=1, empty mola_layers) is permitted.
-    let mut ced_spec = ok_spec.clone();
-    ced_spec.umolt_adapter_installed = true;
-    ced_spec.umolt_is_single_pass_ced = true;
-    assert!(validate_front_model_spec(&ced_spec).is_ok());
-
-    // Multi-pass U-MoLT with MoLA is rejected.
-    let mut bad_umolt = ced_spec;
-    bad_umolt.umolt_is_single_pass_ced = false;
-    assert!(validate_front_model_spec(&bad_umolt).is_err());
 
     // Active LoopAdapter or T > 1 is rejected.
     let mut bad_loop = ok_spec.clone();
@@ -323,8 +310,6 @@ fn front_model_experimental_loop_policy_opt_in_and_bounds() {
         num_hidden_layers: 24,
         loop_adapter_installed: false,
         active_loop_depth: 1,
-        umolt_adapter_installed: false,
-        umolt_is_single_pass_ced: true,
         codec_sample_rate: Some(AUDIO_OUT_SAMPLE_RATE),
         depth_codebooks: Some(CODEBOOKS_PER_FRAME),
     };
@@ -353,8 +338,7 @@ fn front_model_experimental_loop_policy_opt_in_and_bounds() {
     assert_eq!(plain_guard.loop_depth, 1);
     assert!(!plain_guard.experimental_loop_active);
 
-    // Reject loop_depth == 0, loop_depth > max_passes, loop_depth > 1 without adapter,
-    // and incompatible multi-pass U-MoLT even under ExperimentalLoop.
+    // Reject loop_depth == 0, loop_depth > max_passes, and loop_depth > 1 without adapter.
     let mut zero_depth = ok_spec.clone();
     zero_depth.loop_adapter_installed = true;
     zero_depth.active_loop_depth = 0;
@@ -364,15 +348,10 @@ fn front_model_experimental_loop_policy_opt_in_and_bounds() {
     no_adapter_t2.active_loop_depth = 2;
     assert!(validate_front_model_spec_with_policy(&no_adapter_t2, exp_t2).is_err());
 
-    let mut too_deep = ok_spec.clone();
+    let mut too_deep = ok_spec;
     too_deep.loop_adapter_installed = true;
     too_deep.active_loop_depth = 3;
     assert!(validate_front_model_spec_with_policy(&too_deep, exp_t2).is_err());
-
-    let mut bad_umolt = ok_spec;
-    bad_umolt.umolt_adapter_installed = true;
-    bad_umolt.umolt_is_single_pass_ced = false;
-    assert!(validate_front_model_spec_with_policy(&bad_umolt, exp_t2).is_err());
 
     // Real synthetic omni_lfm3::TextModel fixture with zero_adapter (T=2 and T=3).
     let lfm3_fixtures =

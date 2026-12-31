@@ -57,7 +57,6 @@ ALLOWED_BINARY_FIXTURES = {
     "crates/lfm3-omni/tests/fixtures/loop/nonzero_adapter/adapter.bin",
     "crates/lfm3-omni/tests/fixtures/loop/zero_adapter/adapter.bin",
     "crates/lfm3-omni/tests/fixtures/text/synthetic.bin",
-    "crates/lfm3-omni/tests/fixtures/umolt/synthetic.bin",
     "crates/lfm3-omni/tests/fixtures/vision_encoder/synthetic.bin",
     "docs/figures/rsi-3d/audio/ch0.m4a",
     "docs/figures/rsi-3d/audio/ch1.m4a",
