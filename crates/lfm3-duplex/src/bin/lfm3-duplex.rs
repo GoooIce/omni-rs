@@ -12,11 +12,12 @@ use clap::{Parser, Subcommand};
 use lfm3_duplex::{
     AUDIO_OUT_SAMPLE_RATE, BackendDelegationConfig, CODEBOOKS_PER_FRAME, DEFAULT_BACKEND_BASE_URL,
     DEFAULT_BACKEND_MODEL, DEFAULT_BACKEND_TIMEOUT_SECS, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
-    DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, DuplexContract, ExecutionHarness, ExecutionHarnessError,
-    FrontModelPolicy, FrontModelSpec, HarnessReplayOptions, LiveMicConditionerConfig,
-    LiveNativeConfig, MacOsAecMode, MacOsVpioConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
-    R2t2SidecarBackend, VoiceprintProfile, live_native, load_episodes_jsonl, replay_flywheel_path,
-    serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
+    DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, DuplexContract, DuplexRuntimeConfig, ExecutionHarness,
+    ExecutionHarnessError, FrontModelPolicy, FrontModelSpec, HarnessReplayOptions,
+    LiveMicConditionerConfig, LiveNativeConfig, LiveNativeTransportConfig, MacOsAecMode,
+    MacOsVpioConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig, R2t2SidecarBackend,
+    VoiceprintProfile, WebSocketServeConfig, live_native, load_episodes_jsonl,
+    replay_flywheel_path, serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
     validate_front_model_spec_with_policy,
 };
 use serde::Serialize;
@@ -172,8 +173,9 @@ struct EvalP1aArgs {
     run_spec: P1aRunSpec,
 }
 
+/// Shared CLI runtime arguments flattened identically into `serve-p1a` and `live-native`.
 #[derive(clap::Args, Debug)]
-struct ServeP1aArgs {
+struct SharedDuplexRuntimeArgs {
     /// Static-merged `V14c` LFM3-Omni-2B checkpoint directory.
     #[arg(
         long,
@@ -186,19 +188,13 @@ struct ServeP1aArgs {
         default_value = "artifacts/lfm3_duplex/stage3_rust_metal_v14c/p1a_gates_v2_postproj.safetensors"
     )]
     gates: PathBuf,
-    /// Host interface to bind (defaults to localhost `127.0.0.1`).
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
-    /// TCP port to listen on.
-    #[arg(long, default_value_t = 8765)]
-    port: u16,
     /// Shared P1a inference, clause-audio, seed, and front-model policy options.
     #[command(flatten)]
     run_spec: P1aRunSpec,
-    /// Disable live-mic 80 Hz HPF + conservative speech-only AGC conditioning on `serve-p1a`.
+    /// Disable live-mic 80 Hz HPF + conservative speech-only AGC conditioning.
     #[arg(long)]
     no_live_mic_conditioner: bool,
-    /// Disable native XML `<tool_call>` built-in tools on `serve-p1a`.
+    /// Disable native XML `<tool_call>` built-in tools.
     #[arg(long)]
     no_tools: bool,
     /// Optional MCP `mcpServers` JSON configuration file path (`stdio` + Streamable HTTP).
@@ -252,76 +248,60 @@ struct ServeP1aArgs {
     speaker_model: Option<PathBuf>,
 }
 
+impl SharedDuplexRuntimeArgs {
+    fn into_runtime_config(self) -> Result<DuplexRuntimeConfig, Box<dyn std::error::Error>> {
+        self.run_spec.validate()?;
+        let device = self.run_spec.resolve_device()?;
+        let precision = self.run_spec.precision_value();
+        precision.validate_device(&device)?;
+        Ok(DuplexRuntimeConfig {
+            model_dir: self.model,
+            gates_path: self.gates,
+            device,
+            run_spec: self.run_spec,
+            live_mic_conditioner: LiveMicConditionerConfig {
+                enabled: !self.no_live_mic_conditioner,
+                ..LiveMicConditionerConfig::default()
+            },
+            tools_enabled: !self.no_tools,
+            mcp_config: self.mcp_config,
+            backend_delegation: BackendDelegationConfig {
+                base_url: self.backend_base_url,
+                model: self.backend_model,
+                api_key: self.backend_api_key,
+                timeout: std::time::Duration::from_secs(self.backend_timeout_secs.max(1)),
+                ..BackendDelegationConfig::default()
+            },
+            log_file: self.log_file,
+            dump_route_features: self.dump_route_features,
+            flywheel_dir: self.flywheel_dir,
+            no_flywheel_audio: self.no_flywheel_audio,
+            flywheel_audio_max_mb: self.flywheel_audio_max_mb,
+            asr_sidecar_model: self.asr_sidecar_model,
+            asr_sidecar_backend: self.asr_sidecar_backend,
+            voice_mem: self.voice_mem,
+            voiceprint: self.voiceprint,
+            speaker_model: self.speaker_model,
+        })
+    }
+}
+
+#[derive(clap::Args, Debug)]
+struct ServeP1aArgs {
+    /// Host interface to bind (defaults to localhost `127.0.0.1`).
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// TCP port to listen on.
+    #[arg(long, default_value_t = 8765)]
+    port: u16,
+    #[command(flatten)]
+    runtime: SharedDuplexRuntimeArgs,
+}
+
 #[derive(clap::Args, Debug)]
 struct LiveNativeArgs {
-    /// Static-merged `V14c` LFM3-Omni-2B checkpoint directory.
-    #[arg(
-        long,
-        default_value = "artifacts/lfm3_duplex/stage3_rust_metal_v14c/v14c_merged_model"
-    )]
-    model: PathBuf,
-    /// `p1a_gates_v2_postproj.safetensors` path (containing `DuplexListenGateV2` + `BargeInGateV2`).
-    #[arg(
-        long,
-        default_value = "artifacts/lfm3_duplex/stage3_rust_metal_v14c/p1a_gates_v2_postproj.safetensors"
-    )]
-    gates: PathBuf,
-    /// Shared P1a inference, clause-audio, seed, and front-model policy options.
     #[command(flatten)]
-    run_spec: P1aRunSpec,
-    /// Disable live-mic 80 Hz HPF + conservative speech-only AGC conditioning.
-    #[arg(long)]
-    no_live_mic_conditioner: bool,
-    /// Disable native XML `<tool_call>` built-in tools.
-    #[arg(long)]
-    no_tools: bool,
-    /// Optional MCP `mcpServers` JSON configuration file path (`stdio` + Streamable HTTP).
-    #[arg(long)]
-    mcp_config: Option<PathBuf>,
-    /// OpenAI-compatible `Capability provider` base URL for `delegate_background`.
-    #[arg(long, default_value = DEFAULT_BACKEND_BASE_URL)]
-    backend_base_url: String,
-    /// Backend model identifier sent to the `Capability provider`.
-    #[arg(long, default_value = DEFAULT_BACKEND_MODEL)]
-    backend_model: String,
-    /// Optional Bearer API key for the `Capability provider` (falls back to env vars).
-    #[arg(long)]
-    backend_api_key: Option<String>,
-    /// Per-background-task timeout in seconds for `delegate_background` and background MCP tools.
-    #[arg(long, default_value_t = DEFAULT_BACKEND_TIMEOUT_SECS)]
-    backend_timeout_secs: u64,
-    /// Optional JSONL file path to append structured timestamped lifecycle events.
-    #[arg(long)]
-    log_file: Option<PathBuf>,
-    /// Optional JSONL file path to dump full onset `h_t` feature vectors + unified route labels.
-    #[arg(long)]
-    dump_route_features: Option<PathBuf>,
-    /// Optional L1 daily telemetry flywheel directory (`events.jsonl`, `route_features.jsonl`,
-    /// and asynchronous ring-buffered `audio/*.wav` capture; disabled by default).
-    #[arg(long)]
-    flywheel_dir: Option<PathBuf>,
-    /// Disable asynchronous WAV audio capture when `--flywheel-dir` is enabled.
-    #[arg(long)]
-    no_flywheel_audio: bool,
-    /// FIFO ring-buffer storage quota (MB) for asynchronous flywheel audio capture (default: 512).
-    #[arg(long, default_value_t = 512)]
-    flywheel_audio_max_mb: u64,
-    /// Optional Confucius4-R2T2 model directory enabling the M4 parallel streaming ASR sidecar.
-    #[arg(long)]
-    asr_sidecar_model: Option<PathBuf>,
-    /// Compute backend for `--asr-sidecar-model` (`auto` prefers CPU `burn/flex`).
-    #[arg(long, value_enum, default_value_t = R2t2SidecarBackend::Auto)]
-    asr_sidecar_backend: R2t2SidecarBackend,
-    /// Optional dual-hemisphere `VoiceMemStore` JSONL path (or directory) mounted via M3
-    /// `TurnPolicyHook` for bounded `<5 ms` pure-text route-context recall (disabled by default).
-    #[arg(long)]
-    voice_mem: Option<PathBuf>,
-    /// Optional local owner `VoiceprintProfile` JSON path enabling Defense Line 2 `Speaker gate`.
-    #[arg(long)]
-    voiceprint: Option<PathBuf>,
-    /// Optional Burn CPU `flex` speaker-encoder `.safetensors` model path (`CAM++` / `WeSpeaker`).
-    #[arg(long)]
-    speaker_model: Option<PathBuf>,
+    runtime: SharedDuplexRuntimeArgs,
     /// CoreAudio audio I/O backend mode: `vpio` (`VoiceProcessingIO` hardware AEC + macOS 14+
     /// minimal ducking) or `hal` (dual independent `HALOutput` devices, 0 dB zero-ducking
     /// recommended mode preserving music/video volume while keeping `LiveEchoGuard` active).
@@ -856,86 +836,28 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
-    args.run_spec.validate()?;
-    let device = args.run_spec.resolve_device()?;
-    let precision = args.run_spec.precision_value();
-    precision.validate_device(&device)?;
-
     serve_p1a(P1aServerConfig {
-        model_dir: args.model,
-        gates_path: args.gates,
-        host: args.host,
-        port: args.port,
-        device,
-        run_spec: args.run_spec,
-        live_mic_conditioner: LiveMicConditionerConfig {
-            enabled: !args.no_live_mic_conditioner,
-            ..LiveMicConditionerConfig::default()
+        runtime: args.runtime.into_runtime_config()?,
+        transport: WebSocketServeConfig {
+            host: args.host,
+            port: args.port,
         },
-        tools_enabled: !args.no_tools,
-        mcp_config: args.mcp_config,
-        backend_delegation: BackendDelegationConfig {
-            base_url: args.backend_base_url,
-            model: args.backend_model,
-            api_key: args.backend_api_key,
-            timeout: std::time::Duration::from_secs(args.backend_timeout_secs.max(1)),
-            ..BackendDelegationConfig::default()
-        },
-        log_file: args.log_file,
-        dump_route_features: args.dump_route_features,
-        flywheel_dir: args.flywheel_dir,
-        no_flywheel_audio: args.no_flywheel_audio,
-        flywheel_audio_max_mb: args.flywheel_audio_max_mb,
-        asr_sidecar_model: args.asr_sidecar_model,
-        asr_sidecar_backend: args.asr_sidecar_backend,
-        voice_mem: args.voice_mem,
-        voiceprint: args.voiceprint,
-        speaker_model: args.speaker_model,
     })?;
     Ok(())
 }
 
 fn run_live_native(args: LiveNativeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    args.run_spec.validate()?;
-    let device = args.run_spec.resolve_device()?;
-    let precision = args.run_spec.precision_value();
-    precision.validate_device(&device)?;
-
     live_native(LiveNativeConfig {
-        model_dir: args.model,
-        gates_path: args.gates,
-        device,
-        run_spec: args.run_spec,
-        live_mic_conditioner: LiveMicConditionerConfig {
-            enabled: !args.no_live_mic_conditioner,
-            ..LiveMicConditionerConfig::default()
-        },
-        tools_enabled: !args.no_tools,
-        mcp_config: args.mcp_config,
-        backend_delegation: BackendDelegationConfig {
-            base_url: args.backend_base_url,
-            model: args.backend_model,
-            api_key: args.backend_api_key,
-            timeout: std::time::Duration::from_secs(args.backend_timeout_secs.max(1)),
-            ..BackendDelegationConfig::default()
-        },
-        log_file: args.log_file,
-        dump_route_features: args.dump_route_features,
-        flywheel_dir: args.flywheel_dir,
-        no_flywheel_audio: args.no_flywheel_audio,
-        flywheel_audio_max_mb: args.flywheel_audio_max_mb,
-        asr_sidecar_model: args.asr_sidecar_model,
-        asr_sidecar_backend: args.asr_sidecar_backend,
-        voice_mem: args.voice_mem,
-        voiceprint: args.voiceprint,
-        speaker_model: args.speaker_model,
-        vpio: MacOsVpioConfig {
-            aec_mode: args.aec_mode,
-            device_sample_rate_hz: args.device_sample_rate,
-            enable_hardware_aec: !args.bypass_aec,
-            enable_vpio_agc: args.enable_vpio_agc,
-            uplink_capacity_chunks: args.uplink_ring_chunks,
-            playback_buffer_ms: args.playback_buffer_ms,
+        runtime: args.runtime.into_runtime_config()?,
+        transport: LiveNativeTransportConfig {
+            vpio: MacOsVpioConfig {
+                aec_mode: args.aec_mode,
+                device_sample_rate_hz: args.device_sample_rate,
+                enable_hardware_aec: !args.bypass_aec,
+                enable_vpio_agc: args.enable_vpio_agc,
+                uplink_capacity_chunks: args.uplink_ring_chunks,
+                playback_buffer_ms: args.playback_buffer_ms,
+            },
         },
     })?;
     Ok(())
@@ -1060,29 +982,35 @@ mod tests {
         let Command::ServeP1a(serve_args) = serve_cli.command else {
             panic!("expected ServeP1a command");
         };
-        assert_eq!(serve_args.run_spec, P1aRunSpec::default());
+        assert_eq!(serve_args.runtime.run_spec, P1aRunSpec::default());
         assert_eq!(serve_args.host, "127.0.0.1");
         assert_eq!(serve_args.port, 8765);
-        assert!(!serve_args.no_live_mic_conditioner);
-        assert!(!serve_args.no_tools);
-        assert!(serve_args.mcp_config.is_none());
-        assert!(serve_args.flywheel_dir.is_none());
-        assert!(!serve_args.no_flywheel_audio);
-        assert_eq!(serve_args.flywheel_audio_max_mb, 512);
-        assert!(serve_args.asr_sidecar_model.is_none());
-        assert_eq!(serve_args.asr_sidecar_backend, R2t2SidecarBackend::Auto);
-        assert_eq!(serve_args.backend_base_url, DEFAULT_BACKEND_BASE_URL);
-        assert_eq!(serve_args.backend_model, DEFAULT_BACKEND_MODEL);
+        assert!(!serve_args.runtime.no_live_mic_conditioner);
+        assert!(!serve_args.runtime.no_tools);
+        assert!(serve_args.runtime.mcp_config.is_none());
+        assert!(serve_args.runtime.flywheel_dir.is_none());
+        assert!(!serve_args.runtime.no_flywheel_audio);
+        assert_eq!(serve_args.runtime.flywheel_audio_max_mb, 512);
+        assert!(serve_args.runtime.asr_sidecar_model.is_none());
         assert_eq!(
-            serve_args.backend_timeout_secs,
+            serve_args.runtime.asr_sidecar_backend,
+            R2t2SidecarBackend::Auto
+        );
+        assert_eq!(
+            serve_args.runtime.backend_base_url,
+            DEFAULT_BACKEND_BASE_URL
+        );
+        assert_eq!(serve_args.runtime.backend_model, DEFAULT_BACKEND_MODEL);
+        assert_eq!(
+            serve_args.runtime.backend_timeout_secs,
             DEFAULT_BACKEND_TIMEOUT_SECS
         );
         assert_eq!(
-            serve_args.model,
+            serve_args.runtime.model,
             PathBuf::from("artifacts/lfm3_duplex/stage3_rust_metal_v14c/v14c_merged_model")
         );
         assert_eq!(
-            serve_args.gates,
+            serve_args.runtime.gates,
             PathBuf::from(
                 "artifacts/lfm3_duplex/stage3_rust_metal_v14c/p1a_gates_v2_postproj.safetensors"
             )
@@ -1159,7 +1087,7 @@ mod tests {
             panic!("expected ServeP1a");
         };
 
-        assert_eq!(eval_args.run_spec, serve_args.run_spec);
+        assert_eq!(eval_args.run_spec, serve_args.runtime.run_spec);
         assert_eq!(eval_args.run_spec.backend, P1aBackend::Metal);
         assert_eq!(eval_args.run_spec.precision, P1aPrecision::F32);
         assert!((eval_args.run_spec.audio_temperature - 0.6).abs() < 1e-6);
@@ -1176,12 +1104,18 @@ mod tests {
             eval_args.run_spec.harness_profile,
             Some(PathBuf::from("profiles/my_harness.json"))
         );
-        assert!(serve_args.no_live_mic_conditioner);
-        assert!(serve_args.no_tools);
-        assert_eq!(serve_args.mcp_config, Some(PathBuf::from("mcp.json")));
-        assert_eq!(serve_args.backend_base_url, "http://127.0.0.1:4321/v1");
-        assert_eq!(serve_args.backend_model, "custom/model");
-        assert_eq!(serve_args.backend_timeout_secs, 45);
+        assert!(serve_args.runtime.no_live_mic_conditioner);
+        assert!(serve_args.runtime.no_tools);
+        assert_eq!(
+            serve_args.runtime.mcp_config,
+            Some(PathBuf::from("mcp.json"))
+        );
+        assert_eq!(
+            serve_args.runtime.backend_base_url,
+            "http://127.0.0.1:4321/v1"
+        );
+        assert_eq!(serve_args.runtime.backend_model, "custom/model");
+        assert_eq!(serve_args.runtime.backend_timeout_secs, 45);
         eval_args.run_spec.validate().unwrap();
 
         let Command::ServeP1a(sidecar_args) = Cli::try_parse_from([
@@ -1198,10 +1132,13 @@ mod tests {
             panic!("expected ServeP1a");
         };
         assert_eq!(
-            sidecar_args.asr_sidecar_model,
+            sidecar_args.runtime.asr_sidecar_model,
             Some(PathBuf::from("models/Confucius4-R2T2"))
         );
-        assert_eq!(sidecar_args.asr_sidecar_backend, R2t2SidecarBackend::Cpu);
+        assert_eq!(
+            sidecar_args.runtime.asr_sidecar_backend,
+            R2t2SidecarBackend::Cpu
+        );
     }
 
     #[test]
@@ -1211,17 +1148,17 @@ mod tests {
         let Command::LiveNative(def) = default_cli.command else {
             panic!("expected LiveNative command");
         };
-        assert_eq!(def.run_spec, P1aRunSpec::default());
-        assert!(!def.no_live_mic_conditioner);
-        assert!(!def.no_tools);
-        assert!(def.voice_mem.is_none());
+        assert_eq!(def.runtime.run_spec, P1aRunSpec::default());
+        assert!(!def.runtime.no_live_mic_conditioner);
+        assert!(!def.runtime.no_tools);
+        assert!(def.runtime.voice_mem.is_none());
         assert_eq!(def.aec_mode, MacOsAecMode::Vpio);
         assert!(def.device_sample_rate.is_none());
         assert!(!def.bypass_aec);
         assert!(!def.enable_vpio_agc);
         assert_eq!(def.uplink_ring_chunks, DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS);
         assert_eq!(def.playback_buffer_ms, DEFAULT_VPIO_PLAYBACK_BUFFER_MS);
-        assert_eq!(def.flywheel_audio_max_mb, 512);
+        assert_eq!(def.runtime.flywheel_audio_max_mb, 512);
 
         let custom_cli = Cli::try_parse_from([
             "lfm3-duplex",
@@ -1255,26 +1192,32 @@ mod tests {
         let Command::LiveNative(custom) = custom_cli.command else {
             panic!("expected LiveNative command");
         };
-        assert_eq!(custom.run_spec.backend, P1aBackend::Cpu);
-        assert_eq!(custom.run_spec.precision, P1aPrecision::F32);
+        assert_eq!(custom.runtime.run_spec.backend, P1aBackend::Cpu);
+        assert_eq!(custom.runtime.run_spec.precision, P1aPrecision::F32);
         assert_eq!(
-            custom.run_spec.harness_profile,
+            custom.runtime.run_spec.harness_profile,
             Some(PathBuf::from("profiles/h.json"))
         );
-        assert_eq!(custom.flywheel_dir, Some(PathBuf::from("flywheel_out")));
         assert_eq!(
-            custom.voice_mem,
+            custom.runtime.flywheel_dir,
+            Some(PathBuf::from("flywheel_out"))
+        );
+        assert_eq!(
+            custom.runtime.voice_mem,
             Some(PathBuf::from("mem/voicemem_store.jsonl"))
         );
-        assert_eq!(custom.asr_sidecar_model, Some(PathBuf::from("models/r2t2")));
-        assert_eq!(custom.asr_sidecar_backend, R2t2SidecarBackend::Cpu);
+        assert_eq!(
+            custom.runtime.asr_sidecar_model,
+            Some(PathBuf::from("models/r2t2"))
+        );
+        assert_eq!(custom.runtime.asr_sidecar_backend, R2t2SidecarBackend::Cpu);
         assert_eq!(custom.aec_mode, MacOsAecMode::Hal);
         assert_eq!(custom.device_sample_rate, Some(44_100));
         assert!(custom.bypass_aec);
         assert!(custom.enable_vpio_agc);
         assert_eq!(custom.uplink_ring_chunks, 4);
         assert_eq!(custom.playback_buffer_ms, 1500);
-        custom.run_spec.validate().unwrap();
+        custom.runtime.run_spec.validate().unwrap();
 
         let Command::LiveNative(explicit_vpio) =
             Cli::try_parse_from(["lfm3-duplex", "live-native", "--aec-mode", "vpio"])
@@ -1300,7 +1243,7 @@ mod tests {
             panic!("expected ServeP1a command");
         };
         assert_eq!(
-            serve_args.voice_mem,
+            serve_args.runtime.voice_mem,
             Some(PathBuf::from("mem/voicemem_store.jsonl"))
         );
     }
@@ -1354,11 +1297,11 @@ mod tests {
             panic!("expected ServeP1a command");
         };
         assert_eq!(
-            serve_vp.voiceprint,
+            serve_vp.runtime.voiceprint,
             Some(PathBuf::from("owner_voiceprint.json"))
         );
         assert_eq!(
-            serve_vp.speaker_model,
+            serve_vp.runtime.speaker_model,
             Some(PathBuf::from("models/campp.safetensors"))
         );
 
@@ -1376,11 +1319,11 @@ mod tests {
             panic!("expected LiveNative command");
         };
         assert_eq!(
-            native_vp.voiceprint,
+            native_vp.runtime.voiceprint,
             Some(PathBuf::from("owner_voiceprint.json"))
         );
         assert_eq!(
-            native_vp.speaker_model,
+            native_vp.runtime.speaker_model,
             Some(PathBuf::from("models/campp.safetensors"))
         );
     }

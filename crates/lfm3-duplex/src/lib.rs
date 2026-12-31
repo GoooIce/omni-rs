@@ -36,6 +36,7 @@ mod p1a_transport;
 mod p1a_turn_orchestrator;
 pub mod protocol;
 mod runtime;
+pub mod session_host;
 pub mod spoken_surface;
 mod tool_router;
 mod tool_runtime;
@@ -145,8 +146,9 @@ pub use p1a_protocol::{
 };
 pub use p1a_run_spec::{P1aBackend, P1aPrecision, P1aRunSpec};
 pub use p1a_server::{
-    LiveNativeConfig, LiveNativeSessionReport, P1aHostServices, P1aServerConfig, P1aServerMetadata,
-    WorkerSessionPort, live_native, run_live_native_session_with_transport, serve_p1a,
+    DuplexRuntimeConfig, LiveNativeConfig, LiveNativeTransportConfig, P1aHostServices,
+    P1aServerConfig, P1aServerMetadata, WebSocketServeConfig, WorkerSessionPort, live_native,
+    run_live_native_session_with_transport, serve_p1a,
 };
 pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
 pub use protocol::{
@@ -159,6 +161,11 @@ pub use runtime::{
     validate_front_model_spec, validate_front_model_spec_with_policy,
     validate_front_model_with_policy, validate_front_text_model,
     validate_front_text_model_with_policy,
+};
+pub use session_host::{
+    AttachedSession, DuplexSessionHost, DuplexSessionHostHandle, HarnessReloadReport,
+    HostHealthSnapshot, HostLifecycleState, HostReloadError, LiveNativeSessionReport,
+    SessionAttachMeta,
 };
 pub use spoken_surface::{
     FillerAudioCache, FillerKind, PronunciationHit, PronunciationTable, SpokenClauseSplitter,

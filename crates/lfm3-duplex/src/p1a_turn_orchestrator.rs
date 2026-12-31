@@ -4,17 +4,14 @@
 //! [`crate::turn_core::SessionPort`], and unified [`crate::turn_core::FlywheelJsonlProjection`]
 //! persistence (`ADR-0025`).
 //!
-//! Zero business-logic locks, zero duplicate `turn_epoch` counters, zero `push_tx` bypass,
-//! zero duplicate announcement queues, and zero foreground task maps live here: all turn
-//! invariants reside exclusively inside `turn_core`, and all execution runners reside exclusively
-//! inside `execution/`.
+//! Zero business-logic locks, zero duplicate `turn_epoch` counters, zero cross-task gauges,
+//! zero `push_tx` bypass, zero duplicate announcement queues, and zero foreground task maps live
+//! here: all turn invariants reside exclusively inside `turn_core`, all host lifecycle ownership
+//! resides in `session_host`, and all execution runners reside exclusively inside `execution/`.
 
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -68,11 +65,23 @@ pub(crate) async fn dispatch_shell_egress_batch<T: DuplexAudioTransport + ?Sized
     Ok(flushes)
 }
 
+/// Shared runtime dependencies injected into [`TurnSessionShell::from_core`] by
+/// [`crate::session_host::DuplexSessionHost`].
+pub(crate) struct TurnSessionShellDeps {
+    pub(crate) session: Arc<dyn SessionPort>,
+    pub(crate) exec_runtime: Arc<ExecutionRuntime>,
+    pub(crate) transcriber: Arc<dyn TurnTranscriberPort>,
+    pub(crate) event_logger: Arc<EventLogger>,
+    pub(crate) route_feature_dumper: Arc<EventLogger>,
+    pub(crate) flywheel_audio: Arc<FlywheelAudioRecorder>,
+}
+
 /// Thin single-owner Tokio event-loop shell around [`TurnStateCore`] and [`ExecutionRuntime`].
 ///
-/// Owned exclusively by the active duplex session task (no internal `Mutex`), translating
-/// transport frames, timer deadlines, `ExecutionRuntime` events, and `SessionPort` outcomes into
-/// `TurnEvent`s and executing capability-authorized `TurnEffect`s.
+/// Owned exclusively by the single-owner [`crate::session_host::DuplexSessionHost`] actor (zero
+/// internal `Mutex`, zero cross-task gauges), translating transport frames, timer deadlines,
+/// `ExecutionRuntime` events, and `SessionPort` outcomes into `TurnEvent`s and executing
+/// capability-authorized `TurnEffect`s.
 pub(crate) struct TurnSessionShell<P: TurnPolicyHook = RuntimePolicyHook> {
     core: Option<TurnStateCore<P>>,
     t0: Instant,
@@ -87,79 +96,9 @@ pub(crate) struct TurnSessionShell<P: TurnPolicyHook = RuntimePolicyHook> {
     transcriber: Arc<dyn TurnTranscriberPort>,
     transcript_rx: Option<TranscriptReceiver>,
     external_ticket: Option<ExternalStreamTicket>,
-    pending_announcements_gauge: Arc<AtomicUsize>,
-}
-
-impl TurnSessionShell<RuntimePolicyHook> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        ws_epoch: u64,
-        meta: &P1aServerMetadata,
-        active_audio_temperature: f32,
-        session: Arc<dyn SessionPort>,
-        exec_runtime: Arc<ExecutionRuntime>,
-        host_services: &P1aHostServices,
-        event_logger: Arc<EventLogger>,
-        route_feature_dumper: Arc<EventLogger>,
-        flywheel_audio: Arc<FlywheelAudioRecorder>,
-        harness: Arc<ExecutionHarness>,
-        pending_announcements_gauge: Arc<AtomicUsize>,
-    ) -> Self {
-        let policy = host_services.policy.clone();
-        Self::new_with_policy(
-            ws_epoch,
-            meta,
-            active_audio_temperature,
-            session,
-            exec_runtime,
-            host_services,
-            event_logger,
-            route_feature_dumper,
-            flywheel_audio,
-            harness,
-            pending_announcements_gauge,
-            policy,
-        )
-    }
 }
 
 impl<P: TurnPolicyHook> TurnSessionShell<P> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_policy(
-        ws_epoch: u64,
-        meta: &P1aServerMetadata,
-        active_audio_temperature: f32,
-        session: Arc<dyn SessionPort>,
-        exec_runtime: Arc<ExecutionRuntime>,
-        host_services: &P1aHostServices,
-        event_logger: Arc<EventLogger>,
-        route_feature_dumper: Arc<EventLogger>,
-        flywheel_audio: Arc<FlywheelAudioRecorder>,
-        harness: Arc<ExecutionHarness>,
-        pending_announcements_gauge: Arc<AtomicUsize>,
-        policy: P,
-    ) -> Self {
-        let core_cfg = Self::build_core_config(
-            ws_epoch,
-            meta,
-            active_audio_temperature,
-            &exec_runtime,
-            host_services,
-            harness,
-        );
-        Self::from_core(
-            ws_epoch,
-            TurnStateCore::with_policy(core_cfg, policy),
-            session,
-            exec_runtime,
-            host_services,
-            event_logger,
-            route_feature_dumper,
-            flywheel_audio,
-            pending_announcements_gauge,
-        )
-    }
-
     pub(crate) fn build_core_config(
         ws_epoch: u64,
         meta: &P1aServerMetadata,
@@ -205,37 +144,28 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_core(
         ws_epoch: u64,
         core: TurnStateCore<P>,
-        session: Arc<dyn SessionPort>,
-        exec_runtime: Arc<ExecutionRuntime>,
-        host_services: &P1aHostServices,
-        event_logger: Arc<EventLogger>,
-        route_feature_dumper: Arc<EventLogger>,
-        flywheel_audio: Arc<FlywheelAudioRecorder>,
-        pending_announcements_gauge: Arc<AtomicUsize>,
+        deps: TurnSessionShellDeps,
     ) -> Self {
-        let transcriber = Arc::clone(&host_services.transcriber);
-        let transcript_rx = transcriber.subscribe();
-        let exec_rx = exec_runtime.bind_session(ws_epoch);
+        let transcript_rx = deps.transcriber.subscribe();
+        let exec_rx = deps.exec_runtime.bind_session(ws_epoch);
         let (ev_tx, ev_rx) = tokio_mpsc::unbounded_channel();
         Self {
             core: Some(core),
             t0: Instant::now(),
-            session,
-            exec_runtime,
+            session: deps.session,
+            exec_runtime: deps.exec_runtime,
             exec_rx: Some(exec_rx),
-            event_logger,
-            route_feature_dumper,
-            flywheel_audio,
+            event_logger: deps.event_logger,
+            route_feature_dumper: deps.route_feature_dumper,
+            flywheel_audio: deps.flywheel_audio,
             ev_tx,
             ev_rx,
-            transcriber,
+            transcriber: deps.transcriber,
             transcript_rx: Some(transcript_rx),
             external_ticket: None,
-            pending_announcements_gauge,
         }
     }
 
@@ -340,18 +270,14 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         reason: String,
         is_active_owner: bool,
     ) -> Vec<ShellEgressAction> {
-        let out = self.drive(TurnEvent::Transport {
+        self.drive(TurnEvent::Transport {
             now_ms: self.now_ms(),
             ingress: TransportIngress::Disconnected {
                 ws_epoch,
                 reason,
                 is_active_owner,
             },
-        });
-        if is_active_owner {
-            self.pending_announcements_gauge.store(0, Ordering::Release);
-        }
-        out
+        })
     }
 
     pub(crate) fn on_control(&mut self, control: P1aClientControl) -> Vec<ShellEgressAction> {
@@ -451,39 +377,39 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
             }
         }
 
-        self.pending_announcements_gauge.store(
-            self.core_ref().snapshot().pending_announcements,
-            Ordering::Release,
-        );
         outgoing
+    }
+
+    fn spawn_session_action(&self, action: SessionAction) {
+        let fut = self.session.execute(action);
+        let tx = self.ev_tx.clone();
+        let t0 = self.t0;
+        tokio::spawn(async move {
+            let outcome = match fut.await {
+                Ok(o) => o,
+                Err(e) => SessionOutcome::Error {
+                    message: e.to_string(),
+                },
+            };
+            let _ = tx.send(TurnEvent::SessionDone {
+                now_ms: t0.elapsed().as_millis() as u64,
+                outcome,
+            });
+        });
     }
 
     fn dispatch_effect(&mut self, effect: TurnEffect) {
         match effect {
             TurnEffect::Session(action) => {
-                // If opening an external TTS stream, create the linear ExternalStreamTicket now
-                // right as BeginExternalSpeak is synchronously enqueued onto the worker FIFO.
+                // Create the linear ExternalStreamTicket right as BeginExternalSpeak is
+                // synchronously enqueued onto the worker FIFO.
                 if let SessionAction::BeginExternalSpeak { ref cap, .. } = action {
                     if let Some(prev) = self.external_ticket.take() {
                         prev.surrender();
                     }
                     self.external_ticket = Some(ExternalStreamTicket::from_stamp(cap.stamp()));
                 }
-                let fut = self.session.execute(action);
-                let tx = self.ev_tx.clone();
-                let t0 = self.t0;
-                tokio::spawn(async move {
-                    let outcome = match fut.await {
-                        Ok(o) => o,
-                        Err(e) => SessionOutcome::Error {
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = tx.send(TurnEvent::SessionDone {
-                        now_ms: t0.elapsed().as_millis() as u64,
-                        outcome,
-                    });
-                });
+                self.spawn_session_action(action);
             }
             TurnEffect::PushExternalClause {
                 turn_epoch,
@@ -493,21 +419,7 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
                     && ticket.stamp().turn_epoch == turn_epoch
                 {
                     let action = ticket.push_clause(clause_text);
-                    let fut = self.session.execute(action);
-                    let tx = self.ev_tx.clone();
-                    let t0 = self.t0;
-                    tokio::spawn(async move {
-                        let outcome = match fut.await {
-                            Ok(o) => o,
-                            Err(e) => SessionOutcome::Error {
-                                message: e.to_string(),
-                            },
-                        };
-                        let _ = tx.send(TurnEvent::SessionDone {
-                            now_ms: t0.elapsed().as_millis() as u64,
-                            outcome,
-                        });
-                    });
+                    self.spawn_session_action(action);
                 }
             }
             TurnEffect::FinishExternalStream { turn_epoch } => {
@@ -518,21 +430,7 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
                     && let Some(ticket) = self.external_ticket.take()
                 {
                     let action = ticket.finish();
-                    let fut = self.session.execute(action);
-                    let tx = self.ev_tx.clone();
-                    let t0 = self.t0;
-                    tokio::spawn(async move {
-                        let outcome = match fut.await {
-                            Ok(o) => o,
-                            Err(e) => SessionOutcome::Error {
-                                message: e.to_string(),
-                            },
-                        };
-                        let _ = tx.send(TurnEvent::SessionDone {
-                            now_ms: t0.elapsed().as_millis() as u64,
-                            outcome,
-                        });
-                    });
+                    self.spawn_session_action(action);
                 }
             }
             TurnEffect::PushTranscriberPcm {

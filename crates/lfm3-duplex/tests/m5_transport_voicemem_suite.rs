@@ -21,16 +21,17 @@ use burn::tensor::Device;
 use lfm3_duplex::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AntiAliasingResampler,
     BackendDelegationConfig, ClauseAudioConfig, DownlinkPacket, DuplexAudioTransport, DuplexEvent,
-    DuplexHost, ExecutionHarness, ExecutionRuntime, FillerAudioCache, FlywheelJsonlProjection,
-    InMemoryChannelTransportAdapter, InvariantAuditProjection, LedgerProjection,
-    LiveMicConditionerConfig, LiveNativeConfig, LiveUserTranscript, MAX_VOICEMEM_SNIPPET_CHARS,
-    MAX_VOICEMEM_SNIPPETS, MacOsCoreAudioVpioAdapter, MacOsVpioConfig, MediaSlab, P1aClientControl,
-    P1aGateConfigV2, P1aHostServices, P1aLiveState, P1aRunSpec, P1aServerMessage,
-    P1aServerMetadata, PreSpeakRouteTrigger, R2t2SidecarBackend, RouteContextAugment,
-    RouteObservation, RuntimePolicyHook, SessionAction, SessionOutcome, SessionPort, SpeakMode,
-    TranscriptSource, TransportEgress, TransportIngress, TurnCoreConfig, TurnEffect, TurnEpoch,
-    TurnEvent, TurnPolicyHook, TurnStateCore, UplinkPacket, VoiceMemPolicyHook,
-    WebSocketBrowserAdapter, WorkerSessionPort, live_native,
+    DuplexHost, DuplexRuntimeConfig, ExecutionHarness, ExecutionRuntime, FillerAudioCache,
+    FlywheelJsonlProjection, InMemoryChannelTransportAdapter, InvariantAuditProjection,
+    LedgerProjection, LiveMicConditionerConfig, LiveNativeConfig, LiveNativeTransportConfig,
+    LiveUserTranscript, MAX_VOICEMEM_SNIPPET_CHARS, MAX_VOICEMEM_SNIPPETS,
+    MacOsCoreAudioVpioAdapter, MacOsVpioConfig, MediaSlab, P1aClientControl, P1aGateConfigV2,
+    P1aHostServices, P1aLiveState, P1aRunSpec, P1aServerMessage, P1aServerMetadata,
+    PreSpeakRouteTrigger, R2t2SidecarBackend, RouteContextAugment, RouteObservation,
+    RuntimePolicyHook, SessionAction, SessionOutcome, SessionPort, SpeakMode, TranscriptSource,
+    TransportEgress, TransportIngress, TurnCoreConfig, TurnEffect, TurnEpoch, TurnEvent,
+    TurnPolicyHook, TurnStateCore, UplinkPacket, VoiceMemPolicyHook, WebSocketBrowserAdapter,
+    WorkerSessionPort, live_native,
     p1a_stepper::{
         InMemoryP1aFrontModel, ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance,
     },
@@ -752,7 +753,7 @@ async fn live_native_offline_vpio_loopback_handles_backpressure_barge_in_flush_a
         ..P1aHostServices::default()
     };
 
-    let (mut vpio_adapter, mut driver) =
+    let (vpio_adapter, mut driver) =
         MacOsCoreAudioVpioAdapter::new_offline_loopback(MacOsVpioConfig {
             device_sample_rate_hz: Some(48_000),
             enable_hardware_aec: true,
@@ -793,8 +794,7 @@ async fn live_native_offline_vpio_loopback_handles_backpressure_barge_in_flush_a
             session,
             exec_runtime,
             host_services,
-            &mut vpio_adapter,
-            MacOsCoreAudioVpioAdapter::is_uplink_empty,
+            Box::new(vpio_adapter),
             Some(log_clone),
             Some(shutdown_rx),
         )
@@ -863,28 +863,30 @@ async fn live_native_offline_vpio_loopback_handles_backpressure_barge_in_flush_a
 #[test]
 fn live_native_rejects_invalid_run_spec_before_opening_audio_or_model() {
     let cfg = LiveNativeConfig {
-        model_dir: PathBuf::from("/nonexistent/model"),
-        gates_path: PathBuf::from("/nonexistent/gates.safetensors"),
-        device: Device::flex(),
-        run_spec: P1aRunSpec {
-            audio_temperature: 9.0,
-            ..P1aRunSpec::default()
+        runtime: DuplexRuntimeConfig {
+            model_dir: PathBuf::from("/nonexistent/model"),
+            gates_path: PathBuf::from("/nonexistent/gates.safetensors"),
+            device: Device::flex(),
+            run_spec: P1aRunSpec {
+                audio_temperature: 9.0,
+                ..P1aRunSpec::default()
+            },
+            live_mic_conditioner: LiveMicConditionerConfig::default(),
+            tools_enabled: false,
+            mcp_config: None,
+            backend_delegation: BackendDelegationConfig::default(),
+            log_file: None,
+            dump_route_features: None,
+            flywheel_dir: None,
+            no_flywheel_audio: false,
+            flywheel_audio_max_mb: 64,
+            asr_sidecar_model: None,
+            asr_sidecar_backend: R2t2SidecarBackend::Auto,
+            voice_mem: None,
+            voiceprint: None,
+            speaker_model: None,
         },
-        live_mic_conditioner: LiveMicConditionerConfig::default(),
-        tools_enabled: false,
-        mcp_config: None,
-        backend_delegation: BackendDelegationConfig::default(),
-        log_file: None,
-        dump_route_features: None,
-        flywheel_dir: None,
-        no_flywheel_audio: false,
-        flywheel_audio_max_mb: 64,
-        asr_sidecar_model: None,
-        asr_sidecar_backend: R2t2SidecarBackend::Auto,
-        voice_mem: None,
-        voiceprint: None,
-        speaker_model: None,
-        vpio: MacOsVpioConfig::default(),
+        transport: LiveNativeTransportConfig::default(),
     };
     let err = live_native(cfg).unwrap_err();
     assert!(

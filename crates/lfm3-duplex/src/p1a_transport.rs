@@ -439,7 +439,7 @@ pub(crate) struct HttpJsonReply {
 /// `POST /api/harness/reload`, `OPTIONS`, and error responses (`400`, `404`, `405`, `426`)
 /// directly under [`HTTP_TIMEOUT`], or returns `Some(client_ws_key)` when the request is a
 /// valid RFC 6455 `GET /ws` upgrade.
-pub(crate) async fn serve_http_or_validate_ws_upgrade_with_reload<R, W, F, RF, RFut>(
+pub(crate) async fn serve_http_or_validate_ws_upgrade_with_reload<R, W, F, HFut, RF, RFut>(
     reader: &mut R,
     writer: &mut W,
     build_health: F,
@@ -448,7 +448,8 @@ pub(crate) async fn serve_http_or_validate_ws_upgrade_with_reload<R, W, F, RF, R
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
-    F: FnOnce() -> Value,
+    F: FnOnce() -> HFut,
+    HFut: Future<Output = Value>,
     RF: FnOnce(Vec<u8>) -> RFut,
     RFut: Future<Output = HttpJsonReply>,
 {
@@ -492,7 +493,7 @@ where
             None
         }
         ("GET", "/api/health") => {
-            let payload = build_health();
+            let payload = build_health().await;
             let _ = tokio::time::timeout(
                 HTTP_TIMEOUT,
                 write_json_response_async(writer, 200, "OK", &payload),
@@ -613,13 +614,18 @@ where
     W: AsyncWrite + Unpin,
     F: FnOnce() -> Value,
 {
-    serve_http_or_validate_ws_upgrade_with_reload(reader, writer, build_health, |_| async {
-        HttpJsonReply {
-            status: 501,
-            reason: "Not Implemented",
-            payload: json!({ "ok": false, "error": "reload handler not configured" }),
-        }
-    })
+    serve_http_or_validate_ws_upgrade_with_reload(
+        reader,
+        writer,
+        move || std::future::ready(build_health()),
+        |_| async {
+            HttpJsonReply {
+                status: 501,
+                reason: "Not Implemented",
+                payload: json!({ "ok": false, "error": "reload handler not configured" }),
+            }
+        },
+    )
     .await
 }
 

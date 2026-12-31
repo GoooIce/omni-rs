@@ -55,12 +55,6 @@ pub struct HostHarnessSnapshot {
     pub active_ws_epoch: u64,
 }
 
-/// Transition outcome when leaving an active session on [`DuplexHost<ActiveHost, P>`].
-pub enum LeaveActiveOutcome<P: TurnPolicyHook> {
-    Idle(DuplexHost<IdleHost, P>),
-    StillActive(DuplexHost<ActiveHost, P>),
-}
-
 /// Host-level 2-state Typestate owning the canonical [`ExecutionHarness`], pre-warmed filler
 /// cache, and monotonic `ws_epoch` / reload counters.
 pub struct DuplexHost<H: HostState, P: TurnPolicyHook = NoopPolicy> {
@@ -271,6 +265,7 @@ impl<P: TurnPolicyHook> DuplexHost<IdleHost, P> {
     {
         self.active_ws_epoch = self.active_ws_epoch.saturating_add(1);
         self.active_connections = 1;
+        core_config.ws_epoch = self.active_ws_epoch;
         core_config.initial_harness = Arc::clone(&self.harness);
         core_config.filler_cache = Arc::clone(&self.filler_cache);
         let policy = self.policy_factory.clone();
@@ -293,68 +288,10 @@ impl<P: TurnPolicyHook> DuplexHost<IdleHost, P> {
         };
         (active, core)
     }
-
-    /// Transitions `IdleHost -> ActiveHost` for the server connection slot (increments
-    /// `active_connections` from 0 to 1 without moving out a `TurnStateCore`).
-    pub fn enter_active(self) -> DuplexHost<ActiveHost, P> {
-        DuplexHost {
-            harness: self.harness,
-            harness_profile: self.harness_profile,
-            first_clause_max_chars: self.first_clause_max_chars,
-            clause_max_chars: self.clause_max_chars,
-            filler_cache: self.filler_cache,
-            reload_count: self.reload_count,
-            last_reload_status: self.last_reload_status,
-            last_reload_error: self.last_reload_error,
-            active_connections: 1,
-            active_ws_epoch: self.active_ws_epoch,
-            next_cap_id: self.next_cap_id,
-            next_ledger_seq: self.next_ledger_seq,
-            policy_factory: self.policy_factory,
-            _state: PhantomData,
-        }
-    }
 }
 
 impl<P: TurnPolicyHook> DuplexHost<ActiveHost, P> {
-    /// Registers an overlapping superseding WebSocket connection while the prior connection is
-    /// still winding down.
-    pub fn enter_overlapping_session(&mut self) {
-        self.active_connections = self.active_connections.saturating_add(1);
-    }
-
-    /// Records a newly assigned `ws_epoch` on the active host.
-    pub fn set_active_ws_epoch(&mut self, ws_epoch: u64) {
-        self.active_ws_epoch = self.active_ws_epoch.max(ws_epoch);
-    }
-
-    /// Leaves one active connection; transitions back to `DuplexHost<IdleHost, P>` ONLY when the
-    /// final active connection exits (`active_connections == 0`).
-    pub fn leave_active(mut self) -> LeaveActiveOutcome<P> {
-        self.active_connections = self.active_connections.saturating_sub(1);
-        if self.active_connections == 0 {
-            LeaveActiveOutcome::Idle(DuplexHost {
-                harness: self.harness,
-                harness_profile: self.harness_profile,
-                first_clause_max_chars: self.first_clause_max_chars,
-                clause_max_chars: self.clause_max_chars,
-                filler_cache: self.filler_cache,
-                reload_count: self.reload_count,
-                last_reload_status: self.last_reload_status,
-                last_reload_error: self.last_reload_error,
-                active_connections: 0,
-                active_ws_epoch: self.active_ws_epoch,
-                next_cap_id: self.next_cap_id,
-                next_ledger_seq: self.next_ledger_seq,
-                policy_factory: self.policy_factory,
-                _state: PhantomData,
-            })
-        } else {
-            LeaveActiveOutcome::StillActive(self)
-        }
-    }
-
-    /// Closes a single-session [`TurnStateCore`] and returns `DuplexHost<IdleHost, NoopPolicy>`
+    /// Closes the single active [`TurnStateCore`] and returns `DuplexHost<IdleHost, P>`
     /// so `ExecutionHarness` hot reload is unlocked at compile time.
     pub fn close_session<Q: TurnPolicyHook>(
         self,
