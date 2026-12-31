@@ -179,6 +179,15 @@ pub enum TransportIngress {
         pcm_16k: Vec<f32>,
         inbound_queue_empty: bool,
     },
+    /// Sequenced uplink audio chunk from [`crate::audio_transport::DuplexAudioTransport`]
+    /// carrying explicit backpressure drop accounting (`dropped_before`) and capture timestamp.
+    UplinkAudioChunk {
+        seq: u64,
+        dropped_before: u64,
+        pcm_16k: Vec<f32>,
+        capture_ts_ms: u64,
+        inbound_queue_empty: bool,
+    },
     Control(P1aClientControl),
 }
 
@@ -649,8 +658,9 @@ pub struct TurnStateCore<P: TurnPolicyHook = NoopPolicy> {
     last_inbound_queue_empty: bool,
     asst_turn_pcm_24k: Vec<f32>,
 
-    // PR #154 uplink backpressure telemetry.
+    // PR #154 & M5 uplink backpressure / sequence telemetry.
     uplink_dropped_chunks_total: u64,
+    last_uplink_seq: u64,
 
     // Foreground & routing in-flight state.
     step_chunk_in_flight: bool,
@@ -734,6 +744,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             last_inbound_queue_empty: true,
             asst_turn_pcm_24k: Vec::new(),
             uplink_dropped_chunks_total: 0,
+            last_uplink_seq: 0,
             step_chunk_in_flight: false,
             direct_speak_in_flight: false,
             control_action_in_flight: false,
@@ -1154,32 +1165,82 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 pcm_16k,
                 inbound_queue_empty,
             } => {
-                self.last_inbound_queue_empty = inbound_queue_empty;
-                if self.config.sidecar_asr_enabled
-                    && self.live_state == P1aLiveState::Listening
-                    && !self.proactive_speaking_active
-                {
-                    let listening_turn_id = self.last_turn_id.saturating_add(1);
-                    delta.effects.push(TurnEffect::PushTranscriberPcm {
-                        turn_id: listening_turn_id,
-                        turn_epoch: self.turn_epoch,
-                        pcm_16k: pcm_16k.clone(),
-                        is_utterance_end: false,
-                    });
+                self.enqueue_uplink_audio_chunk(now_ms, pcm_16k, inbound_queue_empty, delta);
+            }
+            TransportIngress::UplinkAudioChunk {
+                seq,
+                dropped_before,
+                pcm_16k,
+                capture_ts_ms,
+                inbound_queue_empty,
+            } => {
+                if seq <= self.last_uplink_seq {
+                    // Reject non-monotonic or duplicate sequence numbers without silently dropping
+                    // by surfacing an explicit protocol-integrity error to the caller.
+                    delta
+                        .egress
+                        .push(TransportEgress::Control(P1aServerMessage::error(format!(
+                            "non-monotonic uplink audio seq {seq} <= {}",
+                            self.last_uplink_seq
+                        ))));
+                    return;
                 }
-                self.step_chunk_in_flight = true;
-                let cap = self.mint_cap::<StepAudio>(now_ms);
-                delta
-                    .effects
-                    .push(TurnEffect::Session(SessionAction::StepChunk {
-                        cap,
-                        pcm_16k,
-                    }));
+                self.last_uplink_seq = seq;
+                if dropped_before > 0 {
+                    self.uplink_dropped_chunks_total = self
+                        .uplink_dropped_chunks_total
+                        .saturating_add(dropped_before);
+                    self.emit_audit(
+                        delta,
+                        now_ms,
+                        self.last_turn_id,
+                        self.turn_epoch.0,
+                        DuplexEvent::UplinkDroppedChunks {
+                            turn_id: self.last_turn_id,
+                            turn_epoch: self.turn_epoch.0,
+                            dropped_chunks: dropped_before,
+                            session_dropped_chunks_total: self.uplink_dropped_chunks_total,
+                            in_flight_chunks: None,
+                            client_ts_ms: Some(capture_ts_ms),
+                        },
+                    );
+                }
+                self.enqueue_uplink_audio_chunk(now_ms, pcm_16k, inbound_queue_empty, delta);
             }
             TransportIngress::Control(ctrl) => {
                 self.handle_control(now_ms, ctrl, delta);
             }
         }
+    }
+
+    fn enqueue_uplink_audio_chunk(
+        &mut self,
+        now_ms: u64,
+        pcm_16k: Vec<f32>,
+        inbound_queue_empty: bool,
+        delta: &mut TurnDelta,
+    ) {
+        self.last_inbound_queue_empty = inbound_queue_empty;
+        if self.config.sidecar_asr_enabled
+            && self.live_state == P1aLiveState::Listening
+            && !self.proactive_speaking_active
+        {
+            let listening_turn_id = self.last_turn_id.saturating_add(1);
+            delta.effects.push(TurnEffect::PushTranscriberPcm {
+                turn_id: listening_turn_id,
+                turn_epoch: self.turn_epoch,
+                pcm_16k: pcm_16k.clone(),
+                is_utterance_end: false,
+            });
+        }
+        self.step_chunk_in_flight = true;
+        let cap = self.mint_cap::<StepAudio>(now_ms);
+        delta
+            .effects
+            .push(TurnEffect::Session(SessionAction::StepChunk {
+                cap,
+                pcm_16k,
+            }));
     }
 
     fn handle_control(&mut self, now_ms: u64, ctrl: P1aClientControl, delta: &mut TurnDelta) {
@@ -2807,7 +2868,20 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 if ctx_state.route_id != route_id || turn_epoch != self.turn_epoch {
                     return;
                 }
-                let recent_history = self.build_router_history_snippets(&snapshot);
+                let mut recent_history = self.build_router_history_snippets(&snapshot);
+                let mut augment = RouteContextAugment::default();
+                self.policy.augment_route_context(
+                    &RouteObservation {
+                        turn_id: ctx_state.trigger.turn_id,
+                        turn_epoch,
+                        user_text: &ctx_state.trigger.user_text,
+                        context: ConversationContext::Casual,
+                        just_barged_in: self.last_turn_barged_in,
+                        recent_history: &recent_history,
+                    },
+                    &mut augment,
+                );
+                recent_history.extend(augment.into_snippets());
                 let req = ToolRouteRequest {
                     user_text: ctx_state.trigger.user_text.clone(),
                     recent_history,

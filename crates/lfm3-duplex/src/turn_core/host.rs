@@ -265,7 +265,7 @@ impl<P: TurnPolicyHook> DuplexHost<IdleHost, P> {
     pub fn open_session(
         mut self,
         mut core_config: TurnCoreConfig,
-    ) -> (DuplexHost<ActiveHost, NoopPolicy>, TurnStateCore<P>)
+    ) -> (DuplexHost<ActiveHost, P>, TurnStateCore<P>)
     where
         P: Clone,
     {
@@ -288,7 +288,7 @@ impl<P: TurnPolicyHook> DuplexHost<IdleHost, P> {
             active_ws_epoch: self.active_ws_epoch,
             next_cap_id: self.next_cap_id,
             next_ledger_seq: self.next_ledger_seq,
-            policy_factory: NoopPolicy,
+            policy_factory: self.policy_factory,
             _state: PhantomData,
         };
         (active, core)
