@@ -704,6 +704,7 @@ pub struct SystemOneToolRouter {
 }
 
 impl SystemOneToolRouter {
+    #[cfg(test)]
     pub fn new(config: ToolRouterConfig) -> Self {
         Self::with_harness(config, ExecutionHarness::shared_default())
     }

@@ -19,12 +19,14 @@ use crate::{
     },
     p1a_run_spec::P1aRunSpec,
     p1a_stepper::HarnessReloadArtifacts,
-    tool_runtime::{ParsedToolCall, ToolSpec},
 };
 
-use super::cap::{
-    ActionCap, AnnouncementSpeak, CapReceipt, FillerPlay, HarnessReload, RunAsr, SpeakCommit,
-    StepAudio, SummaryCommit, TurnEpoch,
+use super::{
+    cap::{
+        ActionCap, AnnouncementSpeak, CapReceipt, FillerPlay, HarnessReload, RunAsr, SpeakCommit,
+        StepAudio, SummaryCommit, TurnEpoch,
+    },
+    job_ledger::JobId,
 };
 
 /// `'static` `Send` future alias keeping [`SessionPort`] dyn-compatible (`Arc<dyn SessionPort>`).
@@ -46,7 +48,7 @@ pub trait SessionPort: Send + Sync {
 }
 
 /// Purpose tag for `FetchConversationContext` so `TurnStateCore` can correlate responses cleanly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextPurpose {
     UnifiedPreSpeakRoute {
         route_id: u64,
@@ -56,12 +58,8 @@ pub enum ContextPurpose {
         route_id: u64,
         turn_epoch: TurnEpoch,
     },
-    ForegroundEscalation {
-        cap_id: u64,
-        turn_epoch: TurnEpoch,
-    },
-    BackendDelegation {
-        cap_id: u64,
+    JobExecution {
+        job_id: JobId,
         turn_epoch: TurnEpoch,
     },
 }
@@ -137,12 +135,6 @@ pub enum SessionAction {
     FetchConversationContext {
         purpose: ContextPurpose,
         max_turns: usize,
-    },
-    ExtractSingleToolCall {
-        turn_id: u64,
-        turn_epoch: TurnEpoch,
-        tool_spec: ToolSpec,
-        user_text: String,
     },
     PollSummaryJob,
     ApplySessionSummary {
@@ -220,13 +212,6 @@ pub enum SessionOutcome {
     ConversationContextFetched {
         purpose: ContextPurpose,
         snapshot: ConversationContextSnapshot,
-    },
-    SingleToolCallExtracted {
-        turn_id: u64,
-        turn_epoch: TurnEpoch,
-        tool_name: String,
-        user_text: String,
-        result: std::result::Result<Option<ParsedToolCall>, String>,
     },
     SummaryJobPolled {
         job: Option<(u64, SessionSummaryJob)>,

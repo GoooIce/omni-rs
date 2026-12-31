@@ -7,7 +7,7 @@
 
 use crate::{
     live_session::P1aLiveState, model_escalation::ConversationContext,
-    tool_runtime::ThinkingFillerBucket,
+    spoken_surface::ThinkingFillerBucket,
 };
 
 use super::cap::TurnEpoch;

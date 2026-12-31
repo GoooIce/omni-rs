@@ -10,17 +10,17 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use lfm3_duplex::{
     AUDIO_IN_SAMPLES_PER_CHUNK, AsyncTaskStatus, ConfirmationOutcome, DuplexEvent, DuplexHost,
-    EscalationStreamEvent, ExecutionHarness, ExternalStreamTicket, FillerAudioCache,
+    ExecCommand, ExecEvent, ExecutionHarness, ExternalStreamTicket, FillerAudioCache,
     FlywheelJsonlProjection, ForegroundToolTrigger, InterfaceMismatchKind, InterfaceMismatchRecord,
-    InvariantAuditProjection, LedgerProjection, LedgerRecord, LegacyFrontModelAsrAdapter,
-    LiveP1aChunkOutput, LiveUserTranscript, MediaSlab, P1aClientControl, P1aLiveState, P1aRunSpec,
-    P1aServerMessage, ParsedToolCall, PendingAnnouncement, PreSpeakRouteTrigger,
-    ReplayTurnProjection, RouteContextAugment, RouteObservation, ScriptedTestTranscriberAdapter,
-    ScriptedTurnBehavior, SessionAction, SessionOutcome, TimrMetricsProjection, ToolExecMode,
-    ToolRouteDecision, ToolSideEffect, ToolSpec, TranscriptReadyEvent, TranscriptSource,
-    TransportEgress, TransportIngress, TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent,
-    TurnPolicyHook, TurnStateCore, TurnTranscriberPort, fold_ledger,
-    parse_flywheel_jsonl_to_records,
+    InvariantAuditProjection, JobId, JobStartSpec, LedgerProjection, LedgerRecord,
+    LegacyFrontModelAsrAdapter, LiveP1aChunkOutput, LiveUserTranscript, MediaSlab,
+    P1aClientControl, P1aLiveState, P1aRunSpec, P1aServerMessage, ParsedToolCall,
+    PendingAnnouncement, PreSpeakRouteTrigger, ReplayTurnProjection, RouteContextAugment,
+    RouteObservation, ScriptedTestTranscriberAdapter, ScriptedTurnBehavior, SessionAction,
+    SessionOutcome, TimrMetricsProjection, ToolExecMode, ToolRouteDecision, ToolSideEffect,
+    ToolSpec, TranscriptReadyEvent, TranscriptSource, TransportEgress, TransportIngress,
+    TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent, TurnPolicyHook, TurnStateCore,
+    TurnTranscriberPort, fold_ledger, parse_flywheel_jsonl_to_records,
 };
 use serde_json::{Value, json};
 
@@ -167,15 +167,7 @@ fn surrender_all_effects(effects: Vec<TurnEffect>) {
                 }
                 _ => {}
             },
-            TurnEffect::InvokeTool { cap, .. } => {
-                let _ = cap.surrender();
-            }
-            TurnEffect::StartEscalation { cap, .. } => {
-                let _ = cap.surrender();
-            }
-            TurnEffect::SubmitDelegation { cap, .. } => {
-                let _ = cap.surrender();
-            }
+            TurnEffect::Exec(cmd) => cmd.surrender_caps(),
             _ => {}
         }
     }
@@ -290,25 +282,48 @@ fn single_turn_epoch_sovereignty_and_hard_barge_in_preserves_backend_delegation(
         &mut audit,
         &mut records,
     );
-    let (bg_cap, bg_spec) = d_sub
+    let (bg_cap, bg_job_id, bg_call_id, bg_tool_name, bg_side_effect, bg_user_text, bg_xml) = d_sub
         .effects
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::SubmitDelegation { cap, spec, .. } => Some((cap, spec)),
+            TurnEffect::Exec(ExecCommand::Start {
+                cap,
+                job_id,
+                spec:
+                    JobStartSpec::Tier2aBackground {
+                        call_id,
+                        tool_name,
+                        side_effect,
+                        user_text,
+                        tool_call_xml,
+                        ..
+                    },
+            }) => Some((
+                cap,
+                job_id,
+                call_id,
+                tool_name,
+                side_effect,
+                user_text,
+                tool_call_xml,
+            )),
             _ => None,
         })
-        .expect("must mint ActionCap<DelegationSubmit>");
+        .expect("must mint ActionCap<ExecStart> for Tier2aBackground");
     let d_ack = feed_and_audit(
         &mut core,
-        TurnEvent::DelegationSubmitResult {
+        TurnEvent::Exec {
             now_ms: 180,
-            receipt: bg_cap.consume_into_receipt(),
-            call_id: bg_spec.call_id,
-            tool_name: bg_spec.tool_name,
-            side_effect: bg_spec.side_effect,
-            user_text: bg_spec.user_text,
-            tool_call_xml: bg_spec.tool_call_xml,
-            result: Ok(("bg-1".into(), "已提交后台任务 bg-1".into())),
+            event: ExecEvent::BackgroundSubmitted {
+                receipt_stamp: bg_cap.consume_into_receipt().stamp(),
+                job_id: bg_job_id,
+                call_id: bg_call_id,
+                tool_name: bg_tool_name,
+                side_effect: bg_side_effect,
+                user_text: bg_user_text,
+                tool_call_xml: bg_xml,
+                result: Ok("已提交后台任务".into()),
+            },
         },
         &mut audit,
         &mut records,
@@ -332,51 +347,55 @@ fn single_turn_epoch_sovereignty_and_hard_barge_in_preserves_backend_delegation(
     });
     let d2 = step_audio_sync(&mut core, 320, out2, &mut audit, &mut records);
     assert_eq!(core.snapshot().turn_epoch, TurnEpoch(2));
-    let fg_cap = d2
+    let (fg_cap, fg_job_id) = d2
         .effects
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::InvokeTool { cap, .. } => Some(cap),
+            TurnEffect::Exec(ExecCommand::Start {
+                cap,
+                job_id,
+                spec: JobStartSpec::Tier0Tool { .. },
+            }) => Some((cap, job_id)),
             _ => None,
         })
-        .expect("ReadOnly foreground tool mints ActionCap<ToolInvoke>");
-    let fg_cap_id = fg_cap.stamp().cap_id;
+        .expect("ReadOnly foreground tool mints ActionCap<ExecStart>");
     let fg_receipt = fg_cap.consume_into_receipt();
 
-    // Turn 3: hard barge-in while foreground tool tc-fg-2 AND background bg-1 are both running!
+    // Turn 3: hard barge-in while foreground tool tc-fg-2 AND background job-1 are both running!
     let mut out_barge = make_chunk_output(3, 2, P1aLiveState::BargeIn);
     out_barge.event = Some("YIELD_BARGE_IN".into());
     out_barge.flush_playback = true;
     let d_barge = step_audio_sync(&mut core, 480, out_barge, &mut audit, &mut records);
 
     assert_eq!(core.snapshot().turn_epoch, TurnEpoch(3));
-    assert!(
-        d_barge
-            .effects
-            .iter()
-            .any(|e| matches!(e, TurnEffect::AbortForeground { cap_id } if *cap_id == fg_cap_id))
-    );
+    assert!(d_barge.effects.iter().any(|e| matches!(
+        e,
+        TurnEffect::Exec(ExecCommand::CancelForegroundEpoch {
+            turn_epoch: TurnEpoch(2)
+        })
+    )));
     assert!(d_barge.effects.iter().any(|e| matches!(
         e,
         TurnEffect::Session(SessionAction::RecordCancelledTool { call_id, .. }) if call_id == "tc-fg-2"
     )));
     // Hard barge-in MUST NEVER cancel Backend delegation!
-    assert!(
-        !d_barge
-            .effects
-            .iter()
-            .any(|e| matches!(e, TurnEffect::CancelDelegation { .. }))
-    );
+    assert!(!d_barge.effects.iter().any(|e| matches!(
+        e,
+        TurnEffect::Exec(ExecCommand::Cancel { .. } | ExecCommand::CancelAllBackground)
+    )));
     assert_eq!(core.snapshot().active_background_tasks, 1);
 
-    // Late stale ToolFinished from epoch 2 MUST NOT mint SpeakCommit.
+    // Late stale ForegroundToolFinished from epoch 2 MUST NOT mint SpeakCommit.
     let d_stale = feed_and_audit(
         &mut core,
-        TurnEvent::ToolFinished {
+        TurnEvent::Exec {
             now_ms: 520,
-            receipt: fg_receipt,
-            call_id: "tc-fg-2".into(),
-            result: Ok("12:00".into()),
+            event: ExecEvent::ForegroundToolFinished {
+                receipt_stamp: fg_receipt.stamp(),
+                job_id: fg_job_id,
+                call_id: "tc-fg-2".into(),
+                result: Ok("12:00".into()),
+            },
         },
         &mut audit,
         &mut records,
@@ -437,21 +456,28 @@ fn side_effect_gate_single_use_confirm_replay_rejection_and_logical_timeout() {
         &mut audit,
         &mut records,
     );
-    let cap1 = d1_ok
+    let (cap1, job1) = d1_ok
         .effects
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::InvokeTool { cap, .. } => Some(cap),
+            TurnEffect::Exec(ExecCommand::Start {
+                cap,
+                job_id,
+                spec: JobStartSpec::Tier0Tool { .. },
+            }) => Some((cap, job_id)),
             _ => None,
         })
-        .expect("approved mutating tool must mint ActionCap<ToolInvoke>");
+        .expect("approved mutating tool must mint ActionCap<ExecStart>");
     let d1_fin = feed_and_audit(
         &mut core,
-        TurnEvent::ToolFinished {
+        TurnEvent::Exec {
             now_ms: 600,
-            receipt: cap1.consume_into_receipt(),
-            call_id: "tc-mut-1".into(),
-            result: Ok("已删除笔记42".into()),
+            event: ExecEvent::ForegroundToolFinished {
+                receipt_stamp: cap1.consume_into_receipt().stamp(),
+                job_id: job1,
+                call_id: "tc-mut-1".into(),
+                result: Ok("已删除笔记42".into()),
+            },
         },
         &mut audit,
         &mut records,
@@ -556,13 +582,20 @@ fn single_writer_pending_announcement_fifo_respects_1s_silence_gate() {
         };
         let _ = feed_and_audit(
             &mut core,
-            TurnEvent::BackgroundTaskSettled {
+            TurnEvent::Exec {
                 now_ms: 1_100 + (idx as u64) * 10,
-                task_id: tid.into(),
-                tool_name: Some("delegate_background".into()),
-                status: AsyncTaskStatus::Completed,
-                elapsed_ms: 200,
-                announcement: Some(ann),
+                event: ExecEvent::BackgroundSettled {
+                    job_id: JobId(tid.into()),
+                    tool_name: Some("delegate_background".into()),
+                    status: AsyncTaskStatus::Completed,
+                    elapsed_ms: 200,
+                    summary: format!("结果 {tid}"),
+                    error: None,
+                    announcement: Some(ann),
+                    reflector_retried: false,
+                    mismatch_kind: None,
+                    mismatch_detail: None,
+                },
             },
             &mut audit,
             &mut records,
@@ -903,10 +936,10 @@ fn m4_parallel_sidecar_transcript_short_circuits_gpu_asr_and_policy_hook_augment
         .effects
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::RouteTurn { req, .. } => Some(req),
+            TurnEffect::Exec(ExecCommand::RouteTurn { req, .. }) => Some(req),
             _ => None,
         })
-        .expect("must emit RouteTurn");
+        .expect("must emit ExecCommand::RouteTurn");
     assert!(
         req.recent_history
             .iter()
@@ -998,29 +1031,31 @@ fn filler_grace_250ms_and_escalation_fail_open_timeout_work_deterministically() 
         .effects
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::RouteTurn {
+            TurnEffect::Exec(ExecCommand::RouteTurn {
                 route_id,
                 turn_epoch,
                 ..
-            } => Some((route_id, turn_epoch)),
+            }) => Some((route_id, turn_epoch)),
             _ => None,
         })
         .unwrap();
 
     let d_dec = feed_and_audit(
         &mut core,
-        TurnEvent::RouteDecided {
+        TurnEvent::Exec {
             now_ms: 120,
-            route_id,
-            turn_epoch: route_ep,
-            decision: ToolRouteDecision {
-                selected_tool: None,
-                escalate_foreground: true,
-                raw_choice: "escalate_foreground".into(),
-                confidence: 0.95,
-                probabilities: BTreeMap::from([("escalate_foreground".into(), 0.95)]),
-                latency_ms: 15.0,
-                fallback_reason: None,
+            event: ExecEvent::RouteDecided {
+                route_id,
+                turn_epoch: route_ep,
+                decision: ToolRouteDecision {
+                    selected_tool: None,
+                    escalate_foreground: true,
+                    raw_choice: "escalate_foreground".into(),
+                    confidence: 0.95,
+                    probabilities: BTreeMap::from([("escalate_foreground".into(), 0.95)]),
+                    latency_ms: 15.0,
+                    fallback_reason: None,
+                },
             },
         },
         &mut audit,
@@ -1054,10 +1089,14 @@ fn filler_grace_250ms_and_escalation_fail_open_timeout_work_deterministically() 
         .effects
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::StartEscalation { cap, .. } => Some(cap),
+            TurnEffect::Exec(ExecCommand::Start {
+                cap,
+                spec: JobStartSpec::Tier1ForegroundLoop { .. },
+                ..
+            }) => Some(cap),
             _ => None,
         })
-        .expect("must mint ActionCap<EscalationStart>");
+        .expect("must mint ActionCap<ExecStart> for Tier1ForegroundLoop");
     let _esc_stamp = esc_cap.consume_into_receipt().stamp();
 
     // Advance logical clock to 370 ms -> thinking filler fires!
@@ -1241,26 +1280,28 @@ fn timr_5_interface_mismatch_kinds_and_dropped_chunks_roundtrip_all_projections(
     let (route_id_2, route_ep_2) = effs_r2
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::RouteTurn {
+            TurnEffect::Exec(ExecCommand::RouteTurn {
                 route_id,
                 turn_epoch,
                 ..
-            } => Some((route_id, turn_epoch)),
+            }) => Some((route_id, turn_epoch)),
             _ => None,
         })
         .unwrap();
-    let d_rd2 = core.reduce(TurnEvent::RouteDecided {
+    let d_rd2 = core.reduce(TurnEvent::Exec {
         now_ms: 245,
-        route_id: route_id_2,
-        turn_epoch: route_ep_2,
-        decision: ToolRouteDecision {
-            selected_tool: Some("ghost_tool_xyz".into()),
-            escalate_foreground: false,
-            raw_choice: "ghost_tool_xyz".into(),
-            confidence: 0.9,
-            probabilities: BTreeMap::new(),
-            latency_ms: 12.0,
-            fallback_reason: Some("invalid json: unexpected eof".into()),
+        event: ExecEvent::RouteDecided {
+            route_id: route_id_2,
+            turn_epoch: route_ep_2,
+            decision: ToolRouteDecision {
+                selected_tool: Some("ghost_tool_xyz".into()),
+                escalate_foreground: false,
+                raw_choice: "ghost_tool_xyz".into(),
+                confidence: 0.9,
+                probabilities: BTreeMap::new(),
+                latency_ms: 12.0,
+                fallback_reason: Some("invalid json: unexpected eof".into()),
+            },
         },
     });
     let effs_rd2 = apply_all(d_rd2, &core, &mut audit, &mut flywheel, &mut records);
@@ -1377,26 +1418,28 @@ fn timr_5_interface_mismatch_kinds_and_dropped_chunks_roundtrip_all_projections(
     let (route_id_4, route_ep_4) = effs_r4
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::RouteTurn {
+            TurnEffect::Exec(ExecCommand::RouteTurn {
                 route_id,
                 turn_epoch,
                 ..
-            } => Some((route_id, turn_epoch)),
+            }) => Some((route_id, turn_epoch)),
             _ => None,
         })
         .unwrap();
-    let d_rd4 = core.reduce(TurnEvent::RouteDecided {
+    let d_rd4 = core.reduce(TurnEvent::Exec {
         now_ms: 430,
-        route_id: route_id_4,
-        turn_epoch: route_ep_4,
-        decision: ToolRouteDecision {
-            selected_tool: None,
-            escalate_foreground: true,
-            raw_choice: "escalate_foreground".into(),
-            confidence: 0.96,
-            probabilities: BTreeMap::from([("escalate_foreground".into(), 0.96)]),
-            latency_ms: 18.0,
-            fallback_reason: None,
+        event: ExecEvent::RouteDecided {
+            route_id: route_id_4,
+            turn_epoch: route_ep_4,
+            decision: ToolRouteDecision {
+                selected_tool: None,
+                escalate_foreground: true,
+                raw_choice: "escalate_foreground".into(),
+                confidence: 0.96,
+                probabilities: BTreeMap::from([("escalate_foreground".into(), 0.96)]),
+                latency_ms: 18.0,
+                fallback_reason: None,
+            },
         },
     });
     let effs_rd4 = apply_all(d_rd4, &core, &mut audit, &mut flywheel, &mut records);
@@ -1417,17 +1460,24 @@ fn timr_5_interface_mismatch_kinds_and_dropped_chunks_roundtrip_all_projections(
         },
     });
     let effs_es = apply_all(d_esc_start, &core, &mut audit, &mut flywheel, &mut records);
-    let esc_stamp = effs_es
+    let (esc_stamp, esc_job_id) = effs_es
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::StartEscalation { cap, .. } => Some(cap.consume_into_receipt().stamp()),
+            TurnEffect::Exec(ExecCommand::Start {
+                cap,
+                job_id,
+                spec: JobStartSpec::Tier1ForegroundLoop { .. },
+            }) => Some((cap.consume_into_receipt().stamp(), job_id)),
             _ => None,
         })
         .unwrap();
-    let d_sse_err = core.reduce(TurnEvent::EscalationStream {
+    let d_sse_err = core.reduce(TurnEvent::Exec {
         now_ms: 450,
-        stamp: esc_stamp,
-        event: EscalationStreamEvent::ParseError("sse_chunk_invalid_json"),
+        event: ExecEvent::ForegroundParseError {
+            stamp: esc_stamp,
+            job_id: esc_job_id,
+            detail_code: "sse_chunk_invalid_json".to_string(),
+        },
     });
     let _ = apply_all(d_sse_err, &core, &mut audit, &mut flywheel, &mut records);
 

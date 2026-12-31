@@ -21,12 +21,12 @@ use burn::tensor::Device;
 use lfm3_duplex::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AntiAliasingResampler,
     BackendDelegationConfig, ClauseAudioConfig, DownlinkPacket, DuplexAudioTransport, DuplexEvent,
-    DuplexHost, ExecutionHarness, FillerAudioCache, FlywheelJsonlProjection,
+    DuplexHost, ExecutionHarness, ExecutionRuntime, FillerAudioCache, FlywheelJsonlProjection,
     InMemoryChannelTransportAdapter, InvariantAuditProjection, LedgerProjection,
     LiveMicConditionerConfig, LiveNativeConfig, LiveUserTranscript, MAX_VOICEMEM_SNIPPET_CHARS,
     MAX_VOICEMEM_SNIPPETS, MacOsCoreAudioVpioAdapter, MacOsVpioConfig, MediaSlab, P1aClientControl,
-    P1aGateConfigV2, P1aLiveState, P1aRunSpec, P1aServerMessage, P1aServerMetadata,
-    P1aToolRuntimeHandle, PreSpeakRouteTrigger, R2t2SidecarBackend, RouteContextAugment,
+    P1aGateConfigV2, P1aHostServices, P1aLiveState, P1aRunSpec, P1aServerMessage,
+    P1aServerMetadata, PreSpeakRouteTrigger, R2t2SidecarBackend, RouteContextAugment,
     RouteObservation, RuntimePolicyHook, SessionAction, SessionOutcome, SessionPort, SpeakMode,
     TranscriptSource, TransportEgress, TransportIngress, TurnCoreConfig, TurnEffect, TurnEpoch,
     TurnEvent, TurnPolicyHook, TurnStateCore, UplinkPacket, VoiceMemPolicyHook,
@@ -620,10 +620,10 @@ fn voicemem_policy_hook_mounts_on_turn_core_and_preserves_adr0020_zero_control_r
         .effects
         .into_iter()
         .find_map(|e| match e {
-            TurnEffect::RouteTurn { req, .. } => Some(req),
+            TurnEffect::Exec(lfm3_duplex::ExecCommand::RouteTurn { req, .. }) => Some(req),
             _ => None,
         })
-        .expect("expected RouteTurn effect");
+        .expect("expected ExecCommand::RouteTurn effect");
     assert!(
         req.recent_history
             .iter()
@@ -734,11 +734,17 @@ async fn live_native_offline_vpio_loopback_handles_backpressure_barge_in_flush_a
         tools_enabled: false,
         tool_count: 0,
     };
-    let tool_runtime = P1aToolRuntimeHandle {
+    let exec_runtime = Arc::new(
+        ExecutionRuntime::builder()
+            .harness(Arc::clone(&harness))
+            .build()
+            .unwrap(),
+    );
+    let host_services = P1aHostServices {
         harness,
         filler_cache,
         policy,
-        ..P1aToolRuntimeHandle::default()
+        ..P1aHostServices::default()
     };
 
     let (mut vpio_adapter, mut driver) =
@@ -780,7 +786,8 @@ async fn live_native_offline_vpio_loopback_handles_backpressure_barge_in_flush_a
             host,
             &meta,
             session,
-            tool_runtime,
+            exec_runtime,
+            host_services,
             &mut vpio_adapter,
             MacOsCoreAudioVpioAdapter::is_uplink_empty,
             Some(log_clone),

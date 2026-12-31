@@ -1,35 +1,38 @@
 //! Thin asynchronous Tokio effect-pump shell (`TurnSessionShell`) driving the pure Sans-I/O
-//! [`crate::turn_core::TurnStateCore`] kernel, linear [`crate::turn_core::ExternalStreamTicket`],
-//! narrow 2-entry-point [`crate::turn_core::SessionPort`], and unified
-//! [`crate::turn_core::FlywheelJsonlProjection`] persistence.
+//! [`crate::turn_core::TurnStateCore`] kernel, unified 3-entry [`crate::execution::ExecutionRuntime`],
+//! linear [`crate::turn_core::ExternalStreamTicket`], narrow 2-entry-point
+//! [`crate::turn_core::SessionPort`], and unified [`crate::turn_core::FlywheelJsonlProjection`]
+//! persistence (`ADR-0025`).
 //!
-//! Zero business-logic locks, zero duplicate `turn_epoch` counters, and zero wall-clock state
-//! machines live here: all turn invariants reside exclusively inside `turn_core`.
+//! Zero business-logic locks, zero duplicate `turn_epoch` counters, zero `push_tx` bypass,
+//! zero duplicate announcement queues, and zero foreground task maps live here: all turn
+//! invariants reside exclusively inside `turn_core`, and all execution runners reside exclusively
+//! inside `execution/`.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use tokio::sync::{Notify, mpsc as tokio_mpsc};
+use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::{
     audio_transport::{DownlinkPacket, DuplexAudioTransport},
     error::Result,
+    execution::{ExecEventStream, ExecutionRuntime},
     execution_harness::ExecutionHarness,
-    model_escalation::EscalationStreamEvent,
     p1a_event_log::{EventLogger, FlywheelAudioRecorder},
     p1a_protocol::P1aClientControl,
-    p1a_server::{P1aServerMetadata, P1aServerPush, P1aToolRuntimeHandle},
+    p1a_server::{P1aHostServices, P1aServerMetadata},
     transcriber::{TranscriptReceiver, TurnTranscriberPort},
     turn_core::{
-        ExternalStreamTicket, SessionAction, SessionOutcome, SessionPort, TransportEgress,
-        TransportIngress, TurnCoreConfig, TurnEffect, TurnEvent, TurnPolicyHook, TurnSnapshot,
-        TurnStateCore,
+        ExecCommand, ExternalStreamTicket, SessionAction, SessionOutcome, SessionPort,
+        TransportEgress, TransportIngress, TurnCoreConfig, TurnEffect, TurnEvent, TurnPolicyHook,
+        TurnSnapshot, TurnStateCore,
     },
     voice_mem_hook::RuntimePolicyHook,
 };
@@ -65,51 +68,24 @@ pub(crate) async fn dispatch_shell_egress_batch<T: DuplexAudioTransport + ?Sized
     Ok(flushes)
 }
 
-/// Dispatches one out-of-band [`P1aServerPush`] (e.g. background task status update) over any
-/// [`DuplexAudioTransport`].
-pub(crate) async fn dispatch_server_push<T: DuplexAudioTransport + ?Sized>(
-    transport: &mut T,
-    turn_epoch: u64,
-    push: P1aServerPush,
-) -> Result<()> {
-    let pkt = match push {
-        P1aServerPush::Message(msg) => DownlinkPacket::Control(msg),
-        P1aServerPush::AudioPcm24k(pcm_24k) => DownlinkPacket::AudioPcm24k {
-            turn_epoch,
-            pcm_24k,
-        },
-        P1aServerPush::AudioPcm24kI16(pcm_24k_i16) => DownlinkPacket::AudioPcm24kI16 {
-            turn_epoch,
-            pcm_24k_i16,
-        },
-    };
-    transport.send_downlink(pkt).await
-}
-
-struct ForegroundTaskHandle {
-    abort_handle: tokio::task::AbortHandle,
-    cancel_flag: Option<Arc<AtomicBool>>,
-}
-
-/// Thin single-owner Tokio event-loop shell around [`TurnStateCore`].
+/// Thin single-owner Tokio event-loop shell around [`TurnStateCore`] and [`ExecutionRuntime`].
 ///
 /// Owned exclusively by the active duplex session task (no internal `Mutex`), translating
-/// transport frames, timer deadlines, and async adapter results into `TurnEvent`s and executing
-/// capability-authorized `TurnEffect`s.
+/// transport frames, timer deadlines, `ExecutionRuntime` events, and `SessionPort` outcomes into
+/// `TurnEvent`s and executing capability-authorized `TurnEffect`s.
 pub(crate) struct TurnSessionShell<P: TurnPolicyHook = RuntimePolicyHook> {
     core: Option<TurnStateCore<P>>,
     t0: Instant,
     session: Arc<dyn SessionPort>,
-    tool_runtime: P1aToolRuntimeHandle,
+    exec_runtime: Arc<ExecutionRuntime>,
+    exec_rx: Option<ExecEventStream>,
     event_logger: Arc<EventLogger>,
     route_feature_dumper: Arc<EventLogger>,
     flywheel_audio: Arc<FlywheelAudioRecorder>,
-    push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
     ev_tx: tokio_mpsc::UnboundedSender<TurnEvent>,
     ev_rx: tokio_mpsc::UnboundedReceiver<TurnEvent>,
     transcriber: Arc<dyn TurnTranscriberPort>,
     transcript_rx: Option<TranscriptReceiver>,
-    in_flight_fg: HashMap<u64, ForegroundTaskHandle>,
     external_ticket: Option<ExternalStreamTicket>,
     pending_announcements_gauge: Arc<AtomicUsize>,
 }
@@ -121,26 +97,26 @@ impl TurnSessionShell<RuntimePolicyHook> {
         meta: &P1aServerMetadata,
         active_audio_temperature: f32,
         session: Arc<dyn SessionPort>,
-        tool_runtime: P1aToolRuntimeHandle,
+        exec_runtime: Arc<ExecutionRuntime>,
+        host_services: &P1aHostServices,
         event_logger: Arc<EventLogger>,
         route_feature_dumper: Arc<EventLogger>,
         flywheel_audio: Arc<FlywheelAudioRecorder>,
         harness: Arc<ExecutionHarness>,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
         pending_announcements_gauge: Arc<AtomicUsize>,
     ) -> Self {
-        let policy = tool_runtime.policy.clone();
+        let policy = host_services.policy.clone();
         Self::new_with_policy(
             ws_epoch,
             meta,
             active_audio_temperature,
             session,
-            tool_runtime,
+            exec_runtime,
+            host_services,
             event_logger,
             route_feature_dumper,
             flywheel_audio,
             harness,
-            push_tx,
             pending_announcements_gauge,
             policy,
         )
@@ -154,12 +130,12 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         meta: &P1aServerMetadata,
         active_audio_temperature: f32,
         session: Arc<dyn SessionPort>,
-        tool_runtime: P1aToolRuntimeHandle,
+        exec_runtime: Arc<ExecutionRuntime>,
+        host_services: &P1aHostServices,
         event_logger: Arc<EventLogger>,
         route_feature_dumper: Arc<EventLogger>,
         flywheel_audio: Arc<FlywheelAudioRecorder>,
         harness: Arc<ExecutionHarness>,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
         pending_announcements_gauge: Arc<AtomicUsize>,
         policy: P,
     ) -> Self {
@@ -167,17 +143,19 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
             ws_epoch,
             meta,
             active_audio_temperature,
-            &tool_runtime,
+            &exec_runtime,
+            host_services,
             harness,
         );
         Self::from_core(
+            ws_epoch,
             TurnStateCore::with_policy(core_cfg, policy),
             session,
-            tool_runtime,
+            exec_runtime,
+            host_services,
             event_logger,
             route_feature_dumper,
             flywheel_audio,
-            push_tx,
             pending_announcements_gauge,
         )
     }
@@ -186,40 +164,38 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         ws_epoch: u64,
         meta: &P1aServerMetadata,
         active_audio_temperature: f32,
-        tool_runtime: &P1aToolRuntimeHandle,
+        exec_runtime: &ExecutionRuntime,
+        host_services: &P1aHostServices,
         harness: Arc<ExecutionHarness>,
     ) -> TurnCoreConfig {
-        let bg_cfg = tool_runtime.background_hub.config();
-        let background_delegation_enabled = !bg_cfg.base_url.trim().is_empty()
-            && !bg_cfg.model.trim().is_empty()
-            && !bg_cfg.model.trim().eq_ignore_ascii_case("off");
-        let esc_cfg = tool_runtime.escalation_provider.config().clone();
-        let tool_specs = tool_runtime.registry.specs_for_front_model();
-
+        let snap = exec_runtime.snapshot();
         TurnCoreConfig {
             ws_epoch,
             tools_enabled: meta.tools_enabled,
-            tool_routing_mode: tool_runtime.tool_router.routing_mode(),
-            tool_router_enabled: meta.tools_enabled && tool_runtime.tool_router.is_enabled(),
-            escalation_enabled: tool_runtime.escalation_provider.is_enabled(),
-            escalation_model: esc_cfg.model,
-            escalation_max_chars: esc_cfg.max_chars,
-            escalation_filler_enabled: esc_cfg.filler_enabled,
-            escalation_filler_grace_ms: esc_cfg.filler_grace_ms,
-            escalation_first_clause_ms: esc_cfg.first_clause_timeout_ms,
-            escalation_total_ms: esc_cfg.total_timeout_ms,
-            background_delegation_enabled,
-            summary_enabled: tool_runtime.summary_coordinator.is_enabled(),
-            filler_grace_ms: tool_runtime.filler_grace_ms,
+            tool_routing_mode: snap.tool_routing_mode,
+            tool_router_enabled: meta.tools_enabled && snap.tool_router_enabled,
+            escalation_enabled: snap.escalation_enabled,
+            escalation_model: snap.escalation_model,
+            escalation_max_chars: snap.escalation_max_chars,
+            escalation_filler_enabled: snap.escalation_filler_enabled,
+            escalation_filler_grace_ms: snap.escalation_filler_grace_ms,
+            escalation_first_clause_ms: snap.escalation_first_clause_ms,
+            escalation_total_ms: snap.escalation_total_ms,
+            tier1_single_tool_budget_ms: snap.tier1_single_tool_budget_ms,
+            tier1_total_tool_budget_ms: snap.tier1_total_tool_budget_ms,
+            tier1_max_tool_rounds: snap.tier1_max_tool_rounds,
+            background_delegation_enabled: snap.background_delegation_enabled,
+            summary_enabled: snap.summary_enabled,
+            filler_grace_ms: host_services.filler_grace_ms,
             idle_asr_delay_ms: 320,
-            sidecar_asr_enabled: tool_runtime.sidecar_asr_enabled,
-            sidecar_asr_timeout_ms: tool_runtime.sidecar_asr_timeout_ms,
-            announcement_idle_ms: tool_runtime.announcement_idle_ms,
-            confirmation_timeout_ms: tool_runtime.confirmation_timeout.as_millis() as u64,
-            max_concurrent_background: bg_cfg.max_concurrent,
+            sidecar_asr_enabled: host_services.sidecar_asr_enabled,
+            sidecar_asr_timeout_ms: host_services.sidecar_asr_timeout_ms,
+            announcement_idle_ms: host_services.announcement_idle_ms,
+            confirmation_timeout_ms: host_services.confirmation_timeout.as_millis() as u64,
+            max_concurrent_background: snap.max_concurrent_background,
             initial_harness: harness,
-            filler_cache: Arc::clone(&tool_runtime.filler_cache),
-            tool_specs,
+            filler_cache: Arc::clone(&host_services.filler_cache),
+            tool_specs: snap.tool_specs,
             speak_mode: meta.run_spec.speak_mode.as_str().to_string(),
             live_mic_conditioner: meta.live_mic_conditioner_enabled,
             audio_temperature: active_audio_temperature,
@@ -231,32 +207,33 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_core(
+        ws_epoch: u64,
         core: TurnStateCore<P>,
         session: Arc<dyn SessionPort>,
-        tool_runtime: P1aToolRuntimeHandle,
+        exec_runtime: Arc<ExecutionRuntime>,
+        host_services: &P1aHostServices,
         event_logger: Arc<EventLogger>,
         route_feature_dumper: Arc<EventLogger>,
         flywheel_audio: Arc<FlywheelAudioRecorder>,
-        push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
         pending_announcements_gauge: Arc<AtomicUsize>,
     ) -> Self {
-        let transcriber = Arc::clone(&tool_runtime.transcriber);
+        let transcriber = Arc::clone(&host_services.transcriber);
         let transcript_rx = transcriber.subscribe();
+        let exec_rx = exec_runtime.bind_session(ws_epoch);
         let (ev_tx, ev_rx) = tokio_mpsc::unbounded_channel();
         Self {
             core: Some(core),
             t0: Instant::now(),
             session,
-            tool_runtime,
+            exec_runtime,
+            exec_rx: Some(exec_rx),
             event_logger,
             route_feature_dumper,
             flywheel_audio,
-            push_tx,
             ev_tx,
             ev_rx,
             transcriber,
             transcript_rx: Some(transcript_rx),
-            in_flight_fg: HashMap::new(),
             external_ticket: None,
             pending_announcements_gauge,
         }
@@ -264,12 +241,7 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
 
     /// Consumes the shell and returns the underlying [`TurnStateCore`] for `DuplexHost::close_session`.
     pub(crate) fn into_core(mut self) -> TurnStateCore<P> {
-        for (_, h) in self.in_flight_fg.drain() {
-            if let Some(flag) = h.cancel_flag {
-                flag.store(true, Ordering::Release);
-            }
-            h.abort_handle.abort();
-        }
+        let _ = self.exec_runtime.dispatch(ExecCommand::CancelAllBackground);
         if let Some(ticket) = self.external_ticket.take() {
             ticket.surrender();
         }
@@ -301,13 +273,6 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         self.core_ref().snapshot()
     }
 
-    pub(crate) fn announcement_notify(&self) -> Arc<Notify> {
-        self.tool_runtime
-            .background_hub
-            .announcements()
-            .notify_handle()
-    }
-
     pub(crate) fn next_deadline_wait(&self) -> Option<Duration> {
         let deadline = self.core_ref().snapshot().next_deadline_ms?;
         let now = self.now_ms();
@@ -319,6 +284,24 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
             tokio::select! {
                 biased;
                 ev = self.ev_rx.recv() => return ev,
+                exec_ev = async {
+                    match self.exec_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.exec_rx.is_some() => {
+                    match exec_ev {
+                        Some(event) => {
+                            return Some(TurnEvent::Exec {
+                                now_ms: self.now_ms(),
+                                event,
+                            });
+                        }
+                        None => {
+                            self.exec_rx = None;
+                        }
+                    }
+                }
                 tr = async {
                     match self.transcript_rx.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -409,24 +392,6 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         self.drive(event)
     }
 
-    /// Drains any newly settled background announcements from `BackgroundTaskHub` into
-    /// `TurnStateCore`'s exclusive single-writer FIFO queue.
-    pub(crate) fn drain_background_announcements(&mut self) -> Vec<ShellEgressAction> {
-        let mut outgoing = Vec::new();
-        while let Some(ann) = self.tool_runtime.background_hub.announcements().pop_front() {
-            let ev = TurnEvent::BackgroundTaskSettled {
-                now_ms: self.now_ms(),
-                task_id: ann.task_id.clone(),
-                tool_name: ann.tool_name.clone(),
-                status: ann.status,
-                elapsed_ms: ann.elapsed_ms,
-                announcement: Some(ann),
-            };
-            outgoing.extend(self.drive(ev));
-        }
-        outgoing
-    }
-
     fn drive(&mut self, initial: TurnEvent) -> Vec<ShellEgressAction> {
         let mut outgoing = Vec::new();
         let mut queue = VecDeque::new();
@@ -473,9 +438,9 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
                 }
             }
 
-            // 3. Execute capability-authorized effects via narrow SessionPort & async adapters.
+            // 3. Execute capability-authorized effects via SessionPort & ExecutionRuntime.
             for effect in delta.effects {
-                self.dispatch_effect(effect, &mut queue);
+                self.dispatch_effect(effect);
             }
         }
 
@@ -486,7 +451,7 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
         outgoing
     }
 
-    fn dispatch_effect(&mut self, effect: TurnEffect, sync_queue: &mut VecDeque<TurnEvent>) {
+    fn dispatch_effect(&mut self, effect: TurnEffect) {
         match effect {
             TurnEffect::Session(action) => {
                 // If opening an external TTS stream, create the linear ExternalStreamTicket now
@@ -575,215 +540,13 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
             TurnEffect::CancelTranscriberEpoch { turn_epoch } => {
                 self.transcriber.cancel_epoch(turn_epoch);
             }
-            TurnEffect::RouteTurn {
-                route_id,
-                turn_epoch,
-                harness: _,
-                req,
-            } => {
-                let router = Arc::clone(&self.tool_runtime.tool_router);
-                let tx = self.ev_tx.clone();
-                let t0 = self.t0;
-                tokio::spawn(async move {
-                    let decision = router.route(req).await;
-                    let _ = tx.send(TurnEvent::RouteDecided {
-                        now_ms: t0.elapsed().as_millis() as u64,
-                        route_id,
-                        turn_epoch,
-                        decision,
-                    });
-                });
-            }
-            TurnEffect::InvokeTool { cap, call_id, call } => {
-                let receipt = cap.consume_into_receipt();
-                let cap_id = receipt.stamp().cap_id;
-                let Some(tool) = self.tool_runtime.registry.get(&call.name) else {
-                    sync_queue.push_back(TurnEvent::ToolFinished {
-                        now_ms: self.now_ms(),
-                        receipt,
-                        call_id,
-                        result: Err(format!("unknown tool: {}", call.name)),
-                    });
-                    return;
-                };
-                let tx = self.ev_tx.clone();
-                let t0 = self.t0;
-                let handle = tokio::spawn(async move {
-                    let res = tool.invoke(call.arguments).await.map_err(|e| e.to_string());
-                    let _ = tx.send(TurnEvent::ToolFinished {
-                        now_ms: t0.elapsed().as_millis() as u64,
-                        receipt,
-                        call_id,
-                        result: res,
-                    });
-                });
-                self.in_flight_fg.insert(
-                    cap_id,
-                    ForegroundTaskHandle {
-                        abort_handle: handle.abort_handle(),
-                        cancel_flag: None,
-                    },
-                );
-            }
-            TurnEffect::StartEscalation {
-                cap,
-                harness: _,
-                req,
-            } => {
-                let stamp = cap.consume_into_receipt().stamp();
-                let cancel_flag = Arc::new(AtomicBool::new(false));
-                let cancel_task = Arc::clone(&cancel_flag);
-                let provider = Arc::clone(&self.tool_runtime.escalation_provider);
-                let tx = self.ev_tx.clone();
-                let t0 = self.t0;
-                let handle = tokio::spawn(async move {
-                    let mut rx = provider.start_stream(req, Arc::clone(&cancel_task));
-                    let mut terminal_sent = false;
-                    while let Some(ev) = rx.recv().await {
-                        if cancel_task.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if matches!(
-                            ev,
-                            EscalationStreamEvent::Done { .. } | EscalationStreamEvent::Error(_)
-                        ) {
-                            terminal_sent = true;
-                        }
-                        let _ = tx.send(TurnEvent::EscalationStream {
-                            now_ms: t0.elapsed().as_millis() as u64,
-                            stamp,
-                            event: ev,
-                        });
-                        if terminal_sent {
-                            return;
-                        }
-                    }
-                    if !terminal_sent && !cancel_task.load(Ordering::Acquire) {
-                        let _ = tx.send(TurnEvent::EscalationStream {
-                            now_ms: t0.elapsed().as_millis() as u64,
-                            stamp,
-                            event: EscalationStreamEvent::Done {
-                                total_chars: 0,
-                                truncated_at_limit: false,
-                            },
-                        });
-                    }
-                });
-                self.in_flight_fg.insert(
-                    stamp.cap_id,
-                    ForegroundTaskHandle {
-                        abort_handle: handle.abort_handle(),
-                        cancel_flag: Some(cancel_flag),
-                    },
-                );
-            }
-            TurnEffect::SubmitDelegation {
-                cap,
-                harness: _,
-                spec,
-            } => {
-                let receipt = cap.consume_into_receipt();
-                let submit_res = if spec.is_builtin_delegation {
-                    self.tool_runtime.background_hub.submit_delegation(
-                        spec.goal,
-                        spec.user_text.clone(),
-                        spec.session_summary,
-                        spec.recent_entries,
-                        self.push_tx.clone(),
-                    )
-                } else if let Some(tool) = self.tool_runtime.registry.get(&spec.tool_name) {
-                    self.tool_runtime.background_hub.submit_background_tool(
-                        tool,
-                        spec.arguments,
-                        self.push_tx.clone(),
-                    )
-                } else {
-                    Err(format!("unknown background tool: {}", spec.tool_name))
-                };
-                sync_queue.push_back(TurnEvent::DelegationSubmitResult {
-                    now_ms: self.now_ms(),
-                    receipt,
-                    call_id: spec.call_id,
-                    tool_name: spec.tool_name,
-                    side_effect: spec.side_effect,
-                    user_text: spec.user_text,
-                    tool_call_xml: spec.tool_call_xml,
-                    result: submit_res,
-                });
-            }
-            TurnEffect::CancelDelegation {
-                call_id,
-                turn_epoch,
-                user_text,
-                tool_call_xml,
-                task_id,
-                cancel_all,
-            } => {
-                if cancel_all {
-                    self.tool_runtime.background_hub.cancel_all();
-                } else {
-                    let cancelled_event = self
-                        .tool_runtime
-                        .background_hub
-                        .cancel_task(task_id.as_deref(), None);
-                    sync_queue.push_back(TurnEvent::BackgroundTaskCancelled {
-                        now_ms: self.now_ms(),
-                        call_id,
-                        turn_epoch,
-                        user_text,
-                        tool_call_xml,
-                        requested_task_id: task_id,
-                        cancelled_event,
-                    });
-                }
-            }
-            TurnEffect::AbortForeground { cap_id } => {
-                if let Some(h) = self.in_flight_fg.remove(&cap_id) {
-                    if let Some(flag) = h.cancel_flag {
-                        flag.store(true, Ordering::Release);
-                    }
-                    h.abort_handle.abort();
-                }
-                if let Some(ticket) = self.external_ticket.take() {
+            TurnEffect::Exec(cmd) => {
+                if matches!(cmd, ExecCommand::CancelForegroundEpoch { .. })
+                    && let Some(ticket) = self.external_ticket.take()
+                {
                     ticket.surrender();
                 }
-            }
-            TurnEffect::ComputeSummary {
-                ws_epoch,
-                summary_epoch,
-                harness: _,
-                job,
-            } => {
-                if self.tool_runtime.summary_coordinator.is_in_flight() {
-                    return;
-                }
-                let evicted_count = job.evicted_entries.len();
-                let pending_tokens = job.pending_tokens;
-                let tx = self.ev_tx.clone();
-                let t0 = self.t0;
-                let _ = self.tool_runtime.summary_coordinator.maybe_spawn_http(
-                    ws_epoch,
-                    summary_epoch,
-                    job,
-                    move |epoch, up_to_seq, res| async move {
-                        let _ = tx.send(TurnEvent::SummaryComputed {
-                            now_ms: t0.elapsed().as_millis() as u64,
-                            summary_epoch: epoch,
-                            up_to_seq,
-                            evicted_count,
-                            pending_tokens,
-                            result: res.map_err(|e| e.to_string()),
-                        });
-                    },
-                );
-            }
-            TurnEffect::ResetSummaryEpoch {
-                ws_epoch,
-                summary_epoch,
-            } => {
-                self.tool_runtime
-                    .summary_coordinator
-                    .reset_epoch(ws_epoch, summary_epoch);
+                let _ = self.exec_runtime.dispatch(cmd);
             }
         }
     }
@@ -791,12 +554,6 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
 
 impl<P: TurnPolicyHook> Drop for TurnSessionShell<P> {
     fn drop(&mut self) {
-        for (_, h) in self.in_flight_fg.drain() {
-            if let Some(flag) = h.cancel_flag {
-                flag.store(true, Ordering::Release);
-            }
-            h.abort_handle.abort();
-        }
         if let Some(ticket) = self.external_ticket.take() {
             ticket.surrender();
         }

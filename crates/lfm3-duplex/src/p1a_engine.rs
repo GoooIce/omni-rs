@@ -62,10 +62,10 @@ use crate::{
         AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS,
     },
     runtime::{FrontModelGuard, FrontModelPolicy, validate_front_model_with_policy},
+    spoken_surface::trim_filler_tail_pcm_with_harness,
     tool_runtime::{
         LFM3_TOOL_CALL_END_TOKEN_ID, LFM3_TOOL_CALL_START_TOKEN_ID, ParsedToolCall, ToolSpec,
         build_effective_text_only_suppress_ids, parse_lfm3_tool_call,
-        trim_filler_tail_pcm_with_harness,
     },
 };
 

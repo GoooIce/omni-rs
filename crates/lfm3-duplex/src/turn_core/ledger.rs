@@ -14,7 +14,7 @@ use crate::{
     harness_replay::ReplayTurnRecord,
     live_mic::LiveHistoryEntry,
     live_session::{LiveP1aChunkOutput, LiveUserTranscript},
-    p1a_event_log::InterfaceMismatchKind,
+    p1a_event_log::{InterfaceMismatchKind, TimrBucket},
     p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
     p1a_stepper::{KvCompactionStats, KvRebuildMode},
     protocol::AUDIO_OUT_SAMPLE_RATE,
@@ -506,6 +506,17 @@ pub enum DuplexEvent {
         tool_name: String,
         turn_epoch: u64,
     },
+    /// Tier 1 → Tier 2A/2B lossless in-place promotion preserving `JobId` (`ADR-0025`).
+    JobPromoted {
+        job_id: String,
+        turn_id: u64,
+        from_turn_epoch: u64,
+        from_tier: String,
+        to_tier: String,
+        reason: String,
+        preserved_observations: usize,
+        preserved_artifacts: usize,
+    },
     BackgroundTaskSettled {
         task_id: String,
         tool_name: Option<String>,
@@ -647,6 +658,7 @@ impl DuplexEvent {
             Self::ToolCallCancelled { .. } => "tool_call_cancelled",
             Self::CancelTaskRequested { .. } => "cancel_task",
             Self::BackgroundTaskSubmitted { .. } => "background_task_submitted",
+            Self::JobPromoted { .. } => "job_promoted",
             Self::BackgroundTaskSettled { .. } => "background_task_settled",
             Self::BackgroundAnnouncementSpeak { .. } => "background_announcement_speak",
             Self::ExternalSpeakCancelled { .. } => "external_speak_cancelled",
@@ -1110,6 +1122,25 @@ impl DuplexEvent {
                 "tool_name": tool_name,
                 "turn_epoch": turn_epoch,
             }),
+            Self::JobPromoted {
+                job_id,
+                turn_id,
+                from_turn_epoch,
+                from_tier,
+                to_tier,
+                reason,
+                preserved_observations,
+                preserved_artifacts,
+            } => json!({
+                "job_id": job_id,
+                "turn_id": turn_id,
+                "from_turn_epoch": from_turn_epoch,
+                "from_tier": from_tier,
+                "to_tier": to_tier,
+                "reason": reason,
+                "preserved_observations": preserved_observations,
+                "preserved_artifacts": preserved_artifacts,
+            }),
             Self::BackgroundTaskSettled {
                 task_id,
                 tool_name,
@@ -1520,18 +1551,11 @@ impl DuplexEvent {
                     .get("mismatch_kind")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let mismatch_kind = match kind_str {
-                    "tool_call_xml_parse_error" => InterfaceMismatchKind::ToolCallXmlParseError,
-                    "unknown_tool_name" => InterfaceMismatchKind::UnknownToolName,
-                    "tool_arg_schema_mismatch" => InterfaceMismatchKind::ToolArgSchemaMismatch,
-                    "tool_router_parse_error" => InterfaceMismatchKind::ToolRouterParseError,
-                    "magpie_sse_parse_error" => InterfaceMismatchKind::MagpieSseParseError,
-                    _ => {
-                        return Self::Custom {
-                            event: event_name.to_string(),
-                            data: data.clone(),
-                        };
-                    }
+                let Some(mismatch_kind) = InterfaceMismatchKind::from_str_opt(kind_str) else {
+                    return Self::Custom {
+                        event: event_name.to_string(),
+                        data: data.clone(),
+                    };
                 };
                 Self::InterfaceMismatch {
                     turn_id: u64_field("turn_id"),
@@ -1540,6 +1564,16 @@ impl DuplexEvent {
                     detail_code: str_field("detail_code"),
                 }
             }
+            "job_promoted" => Self::JobPromoted {
+                job_id: str_field("job_id"),
+                turn_id: u64_field("turn_id"),
+                from_turn_epoch: u64_field("from_turn_epoch"),
+                from_tier: str_field("from_tier"),
+                to_tier: str_field("to_tier"),
+                reason: str_field("reason"),
+                preserved_observations: usize_field("preserved_observations"),
+                preserved_artifacts: usize_field("preserved_artifacts"),
+            },
             "tool_call_cancelled" => Self::ToolCallCancelled {
                 call_id: str_field("call_id"),
                 tool_name: str_field("tool_name"),
@@ -1967,7 +2001,8 @@ impl LedgerProjection for FlywheelJsonlProjection {
 }
 
 /// Summary snapshot produced by [`TimrMetricsProjection`], matching `daily_flywheel.py`'s
-/// CoEvo-RSI TIMR and `uplink_dropped_chunks` definitions.
+/// CoEvo-RSI TIMR and `uplink_dropped_chunks` definitions plus 4-bucket `Execution runtime`
+/// breakdown and Tier 1 → Tier 2 promotion continuity telemetry (`ADR-0025`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimrMetricsSnapshot {
     pub total_turns: usize,
@@ -1975,18 +2010,27 @@ pub struct TimrMetricsSnapshot {
     pub interface_mismatch_events: usize,
     pub timr: f64,
     pub mismatch_kind_counts: BTreeMap<String, usize>,
+    pub bucket_mismatch_events: BTreeMap<TimrBucket, usize>,
+    pub bucket_mismatch_turns: BTreeMap<TimrBucket, usize>,
+    pub tier1_to_tier2_promotions: usize,
+    pub tier1_to_tier2_continuity_preserved: usize,
     pub uplink_dropped_chunks_total: u64,
     pub uplink_dropped_events: usize,
     pub uplink_dropped_chunks_by_session: BTreeMap<u64, u64>,
 }
 
-/// Projection 2: Online & offline CoEvo-RSI TIMR + `uplink_dropped_chunks` aggregator.
+/// Projection 2: Online & offline CoEvo-RSI TIMR (4-bucket conserving) + `uplink_dropped_chunks`
+/// aggregator.
 #[derive(Clone, Debug, Default)]
 pub struct TimrMetricsProjection {
     turns: BTreeSet<(u64, u64)>,
     mismatch_turns: BTreeSet<(u64, u64)>,
     interface_mismatch_events: usize,
     mismatch_kind_counts: BTreeMap<String, usize>,
+    bucket_mismatch_events: BTreeMap<TimrBucket, usize>,
+    bucket_turns: BTreeMap<TimrBucket, BTreeSet<(u64, u64)>>,
+    tier1_to_tier2_promotions: usize,
+    tier1_to_tier2_continuity_preserved: usize,
     uplink_dropped_chunks_total: u64,
     uplink_dropped_events: usize,
     uplink_dropped_chunks_by_session: BTreeMap<u64, u64>,
@@ -2001,12 +2045,31 @@ impl TimrMetricsProjection {
         } else {
             0.0
         };
+        let mut bucket_mismatch_events = BTreeMap::new();
+        let mut bucket_mismatch_turns = BTreeMap::new();
+        for bucket in TimrBucket::ALL {
+            bucket_mismatch_events.insert(
+                bucket,
+                self.bucket_mismatch_events
+                    .get(&bucket)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            bucket_mismatch_turns.insert(
+                bucket,
+                self.bucket_turns.get(&bucket).map_or(0, BTreeSet::len),
+            );
+        }
         TimrMetricsSnapshot {
             total_turns,
             interface_mismatch_turns,
             interface_mismatch_events: self.interface_mismatch_events,
             timr,
             mismatch_kind_counts: self.mismatch_kind_counts.clone(),
+            bucket_mismatch_events,
+            bucket_mismatch_turns,
+            tier1_to_tier2_promotions: self.tier1_to_tier2_promotions,
+            tier1_to_tier2_continuity_preserved: self.tier1_to_tier2_continuity_preserved,
             uplink_dropped_chunks_total: self.uplink_dropped_chunks_total,
             uplink_dropped_events: self.uplink_dropped_events,
             uplink_dropped_chunks_by_session: self.uplink_dropped_chunks_by_session.clone(),
@@ -2027,12 +2090,24 @@ impl LedgerProjection for TimrMetricsProjection {
                     self.turns.insert((record.ws_epoch, *turn_id));
                 }
             }
+            DuplexEvent::JobPromoted {
+                job_id, turn_id, ..
+            } => {
+                if *turn_id > 0 {
+                    self.turns.insert((record.ws_epoch, *turn_id));
+                }
+                self.tier1_to_tier2_promotions += 1;
+                if !job_id.trim().is_empty() {
+                    self.tier1_to_tier2_continuity_preserved += 1;
+                }
+            }
             DuplexEvent::InterfaceMismatch {
                 turn_id,
                 mismatch_kind,
                 ..
             } => {
                 let key = (record.ws_epoch, *turn_id);
+                let bucket = mismatch_kind.timr_bucket();
                 self.turns.insert(key);
                 self.mismatch_turns.insert(key);
                 self.interface_mismatch_events += 1;
@@ -2040,6 +2115,8 @@ impl LedgerProjection for TimrMetricsProjection {
                     .mismatch_kind_counts
                     .entry(mismatch_kind.as_str().to_string())
                     .or_insert(0) += 1;
+                *self.bucket_mismatch_events.entry(bucket).or_insert(0) += 1;
+                self.bucket_turns.entry(bucket).or_default().insert(key);
             }
             DuplexEvent::UplinkDroppedChunks { dropped_chunks, .. } => {
                 self.uplink_dropped_chunks_total = self
@@ -2315,7 +2392,11 @@ impl LedgerProjection for InvariantAuditProjection {
         }
 
         match &record.event {
-            DuplexEvent::ToolCallAwaitingConfirmation { call_id, .. }
+            DuplexEvent::ToolCallAwaitingConfirmation {
+                call_id,
+                mode: ToolExecMode::Foreground,
+                ..
+            }
             | DuplexEvent::ToolCallRunning { call_id, .. } => {
                 if self.closed_foreground_calls.contains(call_id) {
                     self.violations.push(format!(
