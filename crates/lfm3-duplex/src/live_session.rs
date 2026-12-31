@@ -1109,6 +1109,9 @@ where
     seed: u64,
     chunk_index: u64,
     turn_epoch: u64,
+    /// When `true` (set by `WorkerSessionPort`), [`crate::turn_core::TurnStateCore`] holds sole
+    /// `turn_epoch` sovereignty and this session only passively mirrors/validates stamped epochs.
+    external_epoch_sovereign: bool,
     summary_epoch: u64,
     next_tool_call_seq: u64,
 }
@@ -1179,6 +1182,7 @@ where
             seed,
             chunk_index: 0,
             turn_epoch: 0,
+            external_epoch_sovereign: false,
             summary_epoch: 0,
             next_tool_call_seq: 0,
         })
@@ -1215,6 +1219,22 @@ where
 
     pub fn turn_epoch(&self) -> u64 {
         self.turn_epoch
+    }
+
+    /// Enables passive epoch mirroring when driven by [`crate::turn_core::TurnStateCore`],
+    /// eliminating dual `turn_epoch` increments between the session and the turn state kernel.
+    pub fn set_external_epoch_sovereign(&mut self, enabled: bool) {
+        self.external_epoch_sovereign = enabled;
+    }
+
+    /// Passively accepts a sovereign `turn_epoch` from an [`crate::turn_core::ActionCap`] stamp.
+    /// Returns `false` if `turn_epoch` is strictly older than the last accepted sovereign epoch.
+    pub fn accept_sovereign_turn_epoch(&mut self, turn_epoch: u64) -> bool {
+        if turn_epoch < self.turn_epoch {
+            return false;
+        }
+        self.turn_epoch = turn_epoch;
+        true
     }
 
     pub fn bump_turn_epoch(&mut self) -> u64 {
@@ -1296,7 +1316,9 @@ where
                     .events
                     .iter()
                     .any(|e| e.get("event").and_then(Value::as_str) == Some("YIELD_BARGE_IN"));
-            if has_speak_onset || has_barge_in || has_pre_speak_onset {
+            if !self.external_epoch_sovereign
+                && (has_speak_onset || has_barge_in || has_pre_speak_onset)
+            {
                 self.turn_epoch += 1;
             }
             let turn_id = self.stepper.hooks().current_turn_id();
@@ -1572,6 +1594,27 @@ where
             .enqueue(announcement);
     }
 
+    /// Directly speaks an announcement authorized by [`crate::turn_core::TurnStateCore`]'s
+    /// single-writer FIFO and silence gate (`ActionCap<AnnouncementSpeak>`).
+    pub fn speak_pending_announcement(
+        &mut self,
+        announcement: PendingAnnouncement,
+    ) -> Result<Option<LiveP1aChunkOutput>> {
+        if !self.stepper.is_listening_ready_for_announcement() {
+            return Ok(None);
+        }
+        let c_idx = self.chunk_index;
+        let step = self
+            .stepper
+            .speak_background_announcement_step(c_idx, announcement)?;
+        self.chunk_index += 1;
+        Ok(Some(self.project_step_output(
+            step,
+            true,
+            Some("background_announcement"),
+        )))
+    }
+
     /// Attempts to dequeue and proactively speak the oldest `PendingAnnouncement` when the
     /// session is in `Listening` mode, `!is_speech`, `bc_pending_chunks_left == 0`, and
     /// continuous idle silence (chunk-accumulated or wall-clock `external_idle_ms`) is `>= 1000 ms`.
@@ -1637,7 +1680,9 @@ where
         }
         let temp = audio_temperature.unwrap_or_else(|| self.stepper.audio_temperature());
         self.chunk_index = 0;
-        if self.turn_epoch > 0 {
+        if self.external_epoch_sovereign {
+            self.turn_epoch = 0;
+        } else if self.turn_epoch > 0 {
             self.turn_epoch = self.turn_epoch.saturating_add(1);
         }
         self.summary_epoch = self.summary_epoch.saturating_add(1);

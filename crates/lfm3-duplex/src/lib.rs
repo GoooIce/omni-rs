@@ -30,10 +30,11 @@ pub mod protocol;
 mod runtime;
 mod tool_router;
 mod tool_runtime;
+pub mod turn_core;
 
 pub use background_tasks::{
     BackendDelegationConfig, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
-    DEFAULT_BACKEND_TIMEOUT_SECS,
+    DEFAULT_BACKEND_TIMEOUT_SECS, PendingAnnouncement,
 };
 pub use clause_audio::{
     ClauseAudioConfig, ClauseSplitPolicy, DEFAULT_CLAUSE_MAX_CHARS, DEFAULT_COMMA_PAUSE_MS,
@@ -67,15 +68,15 @@ pub use harness_replay::{
 pub use live_mic::{LiveHistoryEntry, LiveMicConditionerConfig};
 pub use live_session::{
     ConversationContextSnapshot, LiveP1aChunkOutput, LiveSessionRuntimeStats, LiveUserTranscript,
-    P1aLiveState,
+    P1aLiveState, PreSpeakRouteTrigger,
 };
 pub use model_escalation::{
-    ConversationContext, MODEL_ESCALATION_SYSTEM_PROMPT, POST_BARGE_IN_CONTINUATION_DIRECTIVE,
-    SpokenClauseSplitter, UserUtteranceSignals, build_escalation_chat_messages,
-    build_escalation_chat_messages_with_context, build_escalation_chat_messages_with_harness,
-    build_escalation_system_prompt, build_escalation_system_prompt_with_harness,
-    classify_conversation_context, classify_conversation_context_with_harness,
-    sanitize_spoken_escalation_text_with_harness,
+    ConversationContext, EscalationRequest, EscalationStreamEvent, MODEL_ESCALATION_SYSTEM_PROMPT,
+    POST_BARGE_IN_CONTINUATION_DIRECTIVE, SpokenClauseSplitter, UserUtteranceSignals,
+    build_escalation_chat_messages, build_escalation_chat_messages_with_context,
+    build_escalation_chat_messages_with_harness, build_escalation_system_prompt,
+    build_escalation_system_prompt_with_harness, classify_conversation_context,
+    classify_conversation_context_with_harness, sanitize_spoken_escalation_text_with_harness,
 };
 pub use p1a_engine::{
     BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES, P1aDuplexEngine,
@@ -92,9 +93,7 @@ pub use p1a_protocol::{
     ToolSideEffect,
 };
 pub use p1a_run_spec::{P1aBackend, P1aPrecision, P1aRunSpec};
-pub use p1a_server::{
-    P1aServerConfig, P1aSessionFuture, P1aSessionPort, WorkerP1aSessionPort, serve_p1a,
-};
+pub use p1a_server::{P1aServerConfig, WorkerSessionPort, serve_p1a};
 pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
@@ -107,11 +106,27 @@ pub use runtime::{
     validate_front_model_with_policy, validate_front_text_model,
     validate_front_text_model_with_policy,
 };
-pub use tool_router::classify_tool_router_interface_mismatch;
+pub use tool_router::{
+    ToolCatalogEntry, ToolRouteDecision, ToolRouteRequest, ToolRoutingMode,
+    classify_tool_router_interface_mismatch,
+};
 pub use tool_runtime::{
-    FillerAudioCache, FillerKind, PronunciationHit, PronunciationTable, THINKING_FILLER_PHRASES,
-    ThinkingFillerBucket, ToolArgValidationError, classify_tool_call_parse_error,
-    normalize_for_spoken_tts, normalize_for_spoken_tts_with_harness,
-    normalize_for_spoken_tts_with_table, trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness,
-    validate_tool_call_arguments,
+    FillerAudioCache, FillerKind, ForegroundToolTrigger, ParsedToolCall, PronunciationHit,
+    PronunciationTable, THINKING_FILLER_PHRASES, ThinkingFillerBucket, ToolArgValidationError,
+    ToolSpec, classify_tool_call_parse_error, normalize_for_spoken_tts,
+    normalize_for_spoken_tts_with_harness, normalize_for_spoken_tts_with_table,
+    trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness, validate_tool_call_arguments,
+};
+pub use turn_core::{
+    ActionCap, ActiveHost, AnnouncementSpeak, CapKind, CapReceipt, CapStamp, ChunkObservation,
+    ConfirmationOutcome, ContextPurpose, DelegationSpec, DelegationSubmit, DuplexEvent, DuplexHost,
+    EscalationStart, ExternalStreamTicket, FillerPlay, FlywheelJsonlProjection, HarnessReload,
+    HostHarnessSnapshot, HostState, IdleHost, InvariantAuditProjection, KvCompactionMeta,
+    LedgerProjection, LedgerRecord, LedgerSeq, MediaKind, MediaRef, MediaSlab, NoopPolicy,
+    ReplayTurnProjection, RouteContextAugment, RouteObservation, RunAsr, SessionAction,
+    SessionFuture, SessionOutcome, SessionPort, SpeakCommit, StepAudio, StringCopyMode,
+    SummaryCommit, TimrMetricsProjection, TimrMetricsSnapshot, ToolInvoke, TranscriptSource,
+    TransportEgress, TransportIngress, TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent,
+    TurnPolicyHook, TurnSnapshot, TurnStateCore, TurnTransitionEvent, fold_ledger,
+    parse_flywheel_jsonl_to_records,
 };

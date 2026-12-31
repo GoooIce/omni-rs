@@ -1578,6 +1578,12 @@ where
         true
     }
 
+    /// Returns `true` iff the stepper is currently `Listening` with no pending backchannel chunks
+    /// (used when `TurnStateCore` owns the single-writer announcement silence timer).
+    pub fn is_listening_ready_for_announcement(&self) -> bool {
+        self.mode == P1aCoreMode::Listening && self.bc_pending_chunks_left == 0
+    }
+
     /// Returns `true` iff the session is in `Listening` mode with no active speech, no pending
     /// backchannel chunks, and continuous idle silence `>= 1000 ms` (either chunk-accumulated or
     /// wall-clock `external_idle_ms` when mic streaming is paused).

@@ -4,9 +4,11 @@ use burn::tensor::Device;
 use lfm3_duplex::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
     AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,
-    ChunkDecisionKind, ClauseAudioConfig, DuplexContract, FrontModelPolicy, FrontModelSpec,
-    LiveHistoryEntry, P1aClientControl, P1aCoreMode, P1aCoreStepper, P1aGateConfigV2,
-    P1aServerMessage, P1aSessionPort, SpeakMode, WorkerP1aSessionPort,
+    ChunkDecisionKind, ClauseAudioConfig, ContextPurpose, DuplexContract, FrontModelPolicy,
+    FrontModelSpec, LiveHistoryEntry, P1aClientControl, P1aCoreMode, P1aCoreStepper,
+    P1aGateConfigV2, P1aServerMessage, SessionAction, SessionOutcome, SessionPort, SpeakMode,
+    TransportIngress, TurnCoreConfig, TurnEffect, TurnEpoch, TurnEvent, TurnStateCore,
+    WorkerSessionPort,
     p1a_stepper::{
         DirectProbGateScorer, InMemoryBackchannelClip, InMemoryP1aFrontModel, ScriptedChunkSignal,
         ScriptedSpeakStep, ScriptedUtterance,
@@ -573,7 +575,7 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
     let mut front = InMemoryP1aFrontModel::new(signals, [utt]);
     front.set_asr_transcripts(["你好呀"]);
 
-    let port = WorkerP1aSessionPort::spawn_in_memory(
+    let port = WorkerSessionPort::spawn_in_memory(
         front,
         gate_cfg,
         SpeakMode::ClauseAudio,
@@ -593,12 +595,19 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
         } if (t - 0.45).abs() < 1e-6
     ));
 
-    let temp = port
-        .set_audio_temperature(0.45)
+    let temp = match port
+        .execute(SessionAction::SetAudioTemperature {
+            audio_temperature: 0.45,
+        })
         .await
-        .expect("set audio temperature");
+        .expect("set audio temperature")
+    {
+        SessionOutcome::AudioTemperatureSet { applied } => applied,
+        _ => panic!("expected AudioTemperatureSet"),
+    };
     assert!((temp - 0.45).abs() < 1e-6);
 
+    let mut core = TurnStateCore::new(TurnCoreConfig::default());
     let sil = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
     let voiced: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
         .map(|i| {
@@ -607,20 +616,50 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
         })
         .collect();
 
-    for c in 0..4 {
-        let listen_out = port
-            .step_chunk(if c < 2 { sil.clone() } else { voiced.clone() })
+    let step_chunk = async |core: &mut TurnStateCore, pcm: Vec<f32>, now_ms: u64| {
+        let delta = core.reduce(TurnEvent::Transport {
+            now_ms,
+            ingress: TransportIngress::AudioChunk16k {
+                pcm_16k: pcm,
+                inbound_queue_empty: true,
+            },
+        });
+        let action = delta
+            .effects
+            .into_iter()
+            .find_map(|e| match e {
+                TurnEffect::Session(a) => Some(a),
+                _ => None,
+            })
+            .expect("expected StepChunk SessionAction");
+        let outcome = port
+            .execute(action)
             .await
-            .expect("step listening chunk through real LiveP1aSession");
+            .expect("step chunk through real LiveP1aSession");
+        let out_copy = match &outcome {
+            SessionOutcome::ChunkStepped { output, .. } => output.clone(),
+            _ => panic!("expected ChunkStepped"),
+        };
+        let post_delta = core.reduce(TurnEvent::SessionDone {
+            now_ms: now_ms + 10,
+            outcome,
+        });
+        (out_copy, post_delta)
+    };
+
+    for c in 0..4u64 {
+        let (listen_out, _) = step_chunk(
+            &mut core,
+            if c < 2 { sil.clone() } else { voiced.clone() },
+            c * 160,
+        )
+        .await;
         let listen_wire =
             serde_json::to_value(P1aServerMessage::from_chunk_output(&listen_out)).unwrap();
         assert_eq!(listen_wire["state"], "LISTENING");
     }
 
-    let speak_out = port
-        .step_chunk(sil.clone())
-        .await
-        .expect("step speaking onset through real LiveP1aSession");
+    let (speak_out, _) = step_chunk(&mut core, sil.clone(), 640).await;
     let msg = P1aServerMessage::from_chunk_output(&speak_out);
     let wire = serde_json::to_value(&msg).expect("serialize telemetry");
     assert_eq!(wire["type"], "telemetry");
@@ -629,20 +668,40 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
     assert_eq!(wire["text_delta"], "你好");
     assert_eq!(wire["audio_samples"], AUDIO_OUT_SAMPLES_PER_CHUNK);
 
-    let _ = port.step_chunk(sil.clone()).await.expect("idle chunk 1");
-    let idle2 = port.step_chunk(sil).await.expect("idle chunk 2");
+    let _ = step_chunk(&mut core, sil.clone(), 800).await;
+    let (idle2, idle2_delta) = step_chunk(&mut core, sil, 960).await;
     assert!(idle2.ready_for_idle_asr);
-    let tr = port
-        .run_post_turn_asr()
-        .await
-        .expect("run idle ASR")
-        .expect("transcript");
+    let asr_action = idle2_delta
+        .effects
+        .into_iter()
+        .find_map(|e| match e {
+            TurnEffect::Session(a @ SessionAction::RunPostTurnAsr { .. }) => Some(a),
+            _ => None,
+        })
+        .expect("TurnStateCore must mint RunPostTurnAsr on ready_for_idle_asr");
+    let tr = match port.execute(asr_action).await.expect("run idle ASR") {
+        SessionOutcome::PostTurnAsrDone {
+            transcript: Some(tr),
+            ..
+        } => tr,
+        _ => panic!("expected PostTurnAsrDone transcript"),
+    };
     assert_eq!(tr.text, "你好呀");
 
-    let ctx = port
-        .recent_conversation_context(4)
+    let ctx = match port
+        .execute(SessionAction::FetchConversationContext {
+            purpose: ContextPurpose::UnifiedPreSpeakRoute {
+                route_id: 1,
+                turn_epoch: TurnEpoch(1),
+            },
+            max_turns: 4,
+        })
         .await
-        .expect("conversation context");
+        .expect("conversation context")
+    {
+        SessionOutcome::ConversationContextFetched { snapshot, .. } => snapshot,
+        _ => panic!("expected ConversationContextFetched"),
+    };
     assert_eq!(ctx.recent_entries.len(), 1);
     assert!(matches!(
         &ctx.recent_entries[0],

@@ -38,6 +38,9 @@ use crate::{
         build_system_one_request_body_with_harness, format_recent_history_snippets_with_harness,
     },
     tool_runtime::{PronunciationHit, ToolRegistry},
+    turn_core::ledger::{
+        MediaSlab, ReplayTurnProjection, fold_ledger, parse_flywheel_jsonl_to_records,
+    },
 };
 
 /// Canonical report format identifier for offline Execution Harness replay output.
@@ -254,151 +257,14 @@ pub fn load_flywheel_turns_from_file(events_path: &Path) -> Result<(usize, Vec<R
     parse_flywheel_events_jsonl(&raw)
 }
 
-/// Parses `events.jsonl` text into chronological [`ReplayTurnRecord`]s (pure in-memory function).
+/// Parses `events.jsonl` text into chronological [`ReplayTurnRecord`]s by decoding into
+/// strongly-typed [`crate::turn_core::LedgerRecord<crate::turn_core::DuplexEvent>`] records and
+/// folding through the shared [`ReplayTurnProjection`].
 pub fn parse_flywheel_events_jsonl(raw: &str) -> Result<(usize, Vec<ReplayTurnRecord>)> {
-    let mut events_loaded = 0usize;
-    let mut turn_order: Vec<(u64, u64)> = Vec::new();
-    let mut turns_map: BTreeMap<(u64, u64), ReplayTurnRecord> = BTreeMap::new();
-    let mut last_barge_by_ws: BTreeMap<u64, bool> = BTreeMap::new();
-
-    for (line_idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rec: Value = serde_json::from_str(trimmed).map_err(|e| {
-            DuplexError::Protocol(format!(
-                "invalid JSON in events.jsonl at line {}: {e}",
-                line_idx + 1
-            ))
-        })?;
-        events_loaded += 1;
-
-        let event_name = rec.get("event").and_then(Value::as_str).unwrap_or("");
-        let ws_epoch = rec.get("ws_epoch").and_then(Value::as_u64).unwrap_or(0);
-        let data = rec.get("data").unwrap_or(&Value::Null);
-
-        let Some(turn_id) = data.get("turn_id").and_then(Value::as_u64) else {
-            continue;
-        };
-        let key = (ws_epoch, turn_id);
-        let is_new = !turns_map.contains_key(&key);
-        let entry = turns_map.entry(key).or_insert_with(|| {
-            let prior_barged = last_barge_by_ws.get(&ws_epoch).copied().unwrap_or(false);
-            ReplayTurnRecord {
-                ws_epoch,
-                turn_id,
-                just_barged_in: prior_barged,
-                ..ReplayTurnRecord::default()
-            }
-        });
-        if is_new {
-            turn_order.push(key);
-        }
-        if let Some(ep) = data.get("turn_epoch").and_then(Value::as_u64)
-            && entry.turn_epoch == 0
-        {
-            entry.turn_epoch = ep;
-        }
-
-        match event_name {
-            "user_asr" => {
-                if let Some(text) = data.get("text").and_then(Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    entry.user_text = text.to_string();
-                }
-                if let Some(ms) = data.get("audio_ms").and_then(Value::as_u64) {
-                    entry.user_audio_ms = ms;
-                }
-                if let Some(rms) = data
-                    .get("mean_rms_db")
-                    .or_else(|| data.get("rms_db"))
-                    .and_then(Value::as_f64)
-                {
-                    entry.mean_rms_db = Some(rms as f32);
-                }
-                if data
-                    .get("interrupted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    entry.just_barged_in = true;
-                }
-            }
-            "unified_route_trace" => {
-                if entry.user_text.is_empty()
-                    && let Some(text) = data.get("user_text").and_then(Value::as_str)
-                {
-                    entry.user_text = text.to_string();
-                }
-                if let Some(ctx) = data.get("context_state").and_then(Value::as_str) {
-                    entry.recorded_context_state = Some(ctx.to_string());
-                }
-                if let Some(route) = data.get("resolved_route").and_then(Value::as_str) {
-                    entry.recorded_resolved_route = Some(route.to_string());
-                }
-            }
-            "speak_onset" => {
-                if entry.mean_rms_db.is_none()
-                    && let Some(rms) = data.get("rms_db").and_then(Value::as_f64)
-                {
-                    entry.mean_rms_db = Some(rms as f32);
-                }
-                if let Some(src) = data.get("response_source").and_then(Value::as_str) {
-                    entry.response_source = Some(src.to_string());
-                }
-            }
-            "clause_emit" => {
-                if let Some(src) = data.get("response_source").and_then(Value::as_str)
-                    && entry.response_source.is_none()
-                {
-                    entry.response_source = Some(src.to_string());
-                }
-                if let Some(text) = data.get("text").and_then(Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    entry.emitted_clauses.push(text.to_string());
-                }
-            }
-            "barge_in" => {
-                last_barge_by_ws.insert(ws_epoch, true);
-                if entry.emitted_clauses.is_empty()
-                    && let Some(prefix) = data.get("spoken_prefix").and_then(Value::as_str)
-                    && !prefix.trim().is_empty()
-                {
-                    entry.emitted_clauses.push(prefix.to_string());
-                }
-            }
-            "speak_done" => {
-                last_barge_by_ws.insert(ws_epoch, false);
-                if let Some(src) = data.get("response_source").and_then(Value::as_str)
-                    && entry.response_source.is_none()
-                {
-                    entry.response_source = Some(src.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut history_by_ws: BTreeMap<u64, Vec<LiveHistoryEntry>> = BTreeMap::new();
-    let mut turns = Vec::with_capacity(turn_order.len());
-    for key in turn_order {
-        if let Some(mut turn) = turns_map.remove(&key) {
-            turn.assistant_text = turn.emitted_clauses.concat();
-            let hist = history_by_ws.entry(turn.ws_epoch).or_default();
-            turn.recent_history = hist.clone();
-            if !turn.user_text.trim().is_empty() || !turn.assistant_text.trim().is_empty() {
-                hist.push(LiveHistoryEntry::Qa {
-                    user_text: turn.user_text.clone(),
-                    assistant_text: turn.assistant_text.clone(),
-                });
-            }
-            turns.push(turn);
-        }
-    }
-
+    let records = parse_flywheel_jsonl_to_records(raw)?;
+    let events_loaded = records.len();
+    let media = MediaSlab::default();
+    let turns = fold_ledger(&records, &media, ReplayTurnProjection::default()).finish();
     Ok((events_loaded, turns))
 }
 

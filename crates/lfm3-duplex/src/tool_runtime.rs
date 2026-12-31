@@ -5,6 +5,8 @@
 //! Designed to stay 100% weight-free and zero-external-dependency (`--offline --locked`) while
 //! exposing clean async seams for Wave 3 MCP tools and `Backend delegation`.
 
+#[cfg(test)]
+use std::time::{Duration, Instant};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
@@ -14,7 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -1790,6 +1792,8 @@ fn try_parse_spoken_term_or_symbol(full: &str, idx: usize) -> Option<(usize, &'s
 }
 
 /// Pending single-use confirmation slot tracked by [`SideEffectGate`] for a `Mutating` tool.
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PendingToolConfirmation {
     pub call_id: String,
@@ -1802,6 +1806,7 @@ pub struct PendingToolConfirmation {
 }
 
 /// Hard gate decision returned by [`SideEffectGate::evaluate`].
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateDecision {
     AllowImmediate,
@@ -1813,6 +1818,8 @@ pub enum GateDecision {
 }
 
 /// Resolution returned when a `ConfirmTool` command arrives at [`SideEffectGate`].
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum ConfirmResolution {
     /// Approved once; the single-use confirmation slot has been permanently destroyed.
@@ -1835,6 +1842,7 @@ pub enum ConfirmResolution {
 
 /// Hard executor-side `Side-effect gate` enforcing single-use confirmation for `Mutating` tools
 /// and zero-friction pass-through for `ReadOnly` tools (ADR-0021).
+#[cfg(test)]
 #[derive(Debug)]
 pub struct SideEffectGate {
     pending: HashMap<String, PendingToolConfirmation>,
@@ -1842,12 +1850,15 @@ pub struct SideEffectGate {
     confirmation_timeout: Duration,
 }
 
+#[cfg(test)]
 impl Default for SideEffectGate {
     fn default() -> Self {
         Self::new(Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS))
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 impl SideEffectGate {
     pub fn new(confirmation_timeout: Duration) -> Self {
         Self {

@@ -18,12 +18,10 @@
 //!     `tool_call_event` / `background_task_event` and audio pushes even while the client is idle.
 
 use std::{
-    future::Future,
     io::Write,
     path::PathBuf,
-    pin::Pin,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
@@ -55,16 +53,13 @@ use crate::p1a_transport::{
 use crate::{
     background_tasks::{
         BackendDelegationConfig, BackgroundTaskHub, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-        PendingAnnouncementQueue, SessionSummaryCoordinator,
+        SessionSummaryCoordinator,
     },
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
     execution_harness::ExecutionHarness,
-    live_mic::{LiveMicConditionerConfig, SessionSummaryJob},
-    live_session::{
-        ConversationContextSnapshot, LiveP1aChunkOutput, LiveP1aSession, LiveSessionRuntimeStats,
-        LiveUserTranscript,
-    },
+    live_mic::LiveMicConditionerConfig,
+    live_session::{LiveP1aSession, LiveSessionRuntimeStats},
     mcp_client::McpClientManager,
     model_escalation::{
         EscalationStreamProvider, MagpieSseEscalationProvider, ModelEscalationConfig,
@@ -76,10 +71,7 @@ use crate::{
     p1a_gate::P1aGateConfigV2,
     p1a_protocol::{P1aClientControl, P1aHealthResponse, P1aServerMessage},
     p1a_run_spec::P1aRunSpec,
-    p1a_stepper::{
-        DirectProbGateScorer, HarnessReloadArtifacts, InMemoryP1aFrontModel, P1aFrontModel,
-        P1aGateScorer, resolve_effective_clause_audio_config,
-    },
+    p1a_stepper::{DirectProbGateScorer, InMemoryP1aFrontModel, P1aFrontModel, P1aGateScorer},
     p1a_transport::{
         HttpJsonReply, WsMessage, send_superseded_and_close_async,
         serve_http_or_validate_ws_upgrade_with_reload, spawn_ws_reader_task,
@@ -87,15 +79,19 @@ use crate::{
         write_ws_handshake_async, write_ws_pong_async, write_ws_server_msg_async,
         write_ws_with_timeout,
     },
-    p1a_turn_orchestrator::TurnOrchestrator,
+    p1a_turn_orchestrator::TurnSessionShell,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
     tool_router::{
         SystemOneToolRouter, ToolRouter, ToolRouterConfig, ToolRoutingMode,
         compact_post_arbitrate_tool_defs_with_harness, request_tool_chat_template_def_with_harness,
     },
     tool_runtime::{
-        DEFAULT_CONFIRMATION_TIMEOUT_SECS, FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache,
-        ParsedToolCall, ToolRegistry, ToolSpec,
+        CANCELLED_BARGE_IN_TOOL_RESPONSE, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
+        FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ToolRegistry,
+    },
+    turn_core::{
+        ActiveHost, DuplexHost, HostHarnessSnapshot, IdleHost, LeaveActiveOutcome, MediaSlab,
+        SessionAction, SessionFuture, SessionOutcome, SessionPort,
     },
 };
 
@@ -178,398 +174,160 @@ pub enum P1aServerPush {
     AudioPcm24kI16(Vec<i16>),
 }
 
-/// Boxed `Send` future alias keeping [`P1aSessionPort`] dyn-compatible (`Arc<dyn P1aSessionPort>`).
-pub type P1aSessionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Narrow async session port decoupling `tokio` RFC 6455 WebSocket & HTTP handling from the
-/// underlying inference execution model so the `tokio` executor is never blocked by Metal GPU work.
-///
-/// [`WorkerP1aSessionPort`] forwards commands asynchronously over `tokio::sync::mpsc` + `oneshot`
-/// to a dedicated blocking worker thread owning any `LiveP1aSession<M, G>` (production GPU engine
-/// or weight-free in-memory `InMemoryP1aFrontModel` + `DirectProbGateScorer`).
-pub trait P1aSessionPort: Send + Sync {
-    /// Resets the live session to listening state and returns the active `audio_temperature`.
-    fn reset<'a>(
-        &'a self,
-        seed: Option<u64>,
-        audio_temperature: Option<f32>,
-    ) -> P1aSessionFuture<'a, Result<f32>>;
-
-    /// Updates `audio_temperature` live and returns the applied clamped value.
-    fn set_audio_temperature<'a>(
-        &'a self,
-        audio_temperature: f32,
-    ) -> P1aSessionFuture<'a, Result<f32>>;
-
-    /// Processes one 160 ms 16 kHz mono PCM chunk.
-    fn step_chunk<'a>(
-        &'a self,
-        pcm_16k: Vec<f32>,
-    ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>>;
-
-    /// Runs deferred post-turn ASR and optional KV compaction when requested by `step_chunk`.
-    fn run_post_turn_asr<'a>(&'a self) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>>;
-
-    /// Injects a completed foreground tool response into `LiveP1aSession` under the `turn_epoch`
-    /// fence, rebuilds compacted `TextCache`, and immediately returns the first M3 spoken chunk
-    /// (or `Ok(None)` if `turn_epoch` is already stale due to user barge-in).
-    fn inject_tool_response_and_speak<'a>(
-        &'a self,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        tool_call_xml: String,
-        response_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        let _ = (call_id, turn_epoch, user_text, tool_call_xml, response_text);
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Fallback direct spoken reply when the post-ASR built-in tool intent guard suppresses a
-    /// misfired `<tool_call>` without emitting any tool event.
-    fn speak_direct_for_suppressed_tool<'a>(
-        &'a self,
-        turn_epoch: u64,
-        user_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        let _ = (turn_epoch, user_text);
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Idempotently records a G1 cancelled `<tool_response>` into `LiveTextHistory` when a
-    /// foreground tool is aborted on barge-in, rejected by user, or timed out.
-    fn record_cancelled_tool_response<'a>(
-        &'a self,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        tool_call_xml: String,
-        cancelled_response: String,
-    ) -> P1aSessionFuture<'a, Result<()>> {
-        let _ = (
-            call_id,
-            turn_epoch,
-            user_text,
-            tool_call_xml,
-            cancelled_response,
-        );
-        Box::pin(async { Ok(()) })
-    }
-
-    /// Advances the session's `turn_epoch` fence (e.g. on barge-in) and returns the new epoch.
-    fn bump_turn_epoch<'a>(&'a self) -> P1aSessionFuture<'a, Result<u64>> {
-        Box::pin(async { Ok(0) })
-    }
-
-    /// Attaches the shared [`PendingAnnouncementQueue`] so both streaming PCM `step_chunk` and
-    /// idle-timer polling share one atomic announcement queue without double-popping.
-    fn attach_pending_announcements(&self, _queue: PendingAnnouncementQueue) {}
-
-    /// Returns the pure-text conversation context snapshot (optional rolling `Session summary` +
-    /// up to `max_turns` near-window `LiveHistoryEntry` items) shared by `Backend delegation` and
-    /// foreground `Model escalation`.
-    fn recent_conversation_context<'a>(
-        &'a self,
-        _max_turns: usize,
-    ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
-        Box::pin(async { Ok(ConversationContextSnapshot::default()) })
-    }
-
-    /// Opens an external streaming `ClauseAudio` pure `audio` TTS turn fenced by `turn_epoch`
-    /// (used by Wave 2 foreground `Model escalation` without 2B text generation or KV pollution).
-    fn begin_external_speak<'a>(
-        &'a self,
-        _turn_epoch: u64,
-        _user_text: String,
-        _source: String,
-        _initial_clause: Option<String>,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Appends one external Chinese clause to the active external speaking turn iff `turn_epoch`
-    /// matches the live session; stale epochs return `Ok(false)`.
-    fn push_external_clause<'a>(
-        &'a self,
-        _turn_epoch: u64,
-        _clause_text: String,
-    ) -> P1aSessionFuture<'a, Result<bool>> {
-        Box::pin(async { Ok(false) })
-    }
-
-    /// Marks upstream external SSE stream EOF iff `turn_epoch` matches the active turn.
-    fn finish_external_stream<'a>(
-        &'a self,
-        _turn_epoch: u64,
-    ) -> P1aSessionFuture<'a, Result<bool>> {
-        Box::pin(async { Ok(false) })
-    }
-
-    /// Starts echo-guarded and barge-in-controlled playback of a pre-cached filler clip iff
-    /// `turn_epoch` matches and the session is `Listening`. Returns the first 160 ms `i16` chunk
-    /// to push immediately over WebSocket.
-    fn play_filler_clip<'a>(
-        &'a self,
-        _turn_epoch: u64,
-        chunks_i16: Vec<Vec<i16>>,
-    ) -> P1aSessionFuture<'a, Result<Option<Vec<i16>>>> {
-        let first = chunks_i16.into_iter().find(|c| !c.is_empty());
-        Box::pin(async move { Ok(first) })
-    }
-
-    /// Non-blocking FIFO enqueue registering a filler clip whose first chunk was already sent
-    /// while the GPU worker thread was busy (e.g. during `run_post_turn_asr`), so `LiveEchoGuard`
-    /// and `ActiveSpeakKind::Filler` activate before any subsequent `step_chunk`.
-    fn register_external_filler_playback(
-        &self,
-        _turn_epoch: u64,
-        _emitted_first_chunk_i16: Vec<i16>,
-        _remaining_chunks_i16: Vec<Vec<i16>>,
-    ) {
-    }
-
-    /// Checks whether the session is idle (`Listening && !is_speech && bc_pending == 0 &&
-    /// idle >= 1.0 s`) and, if a `PendingAnnouncement` is queued, speaks its first chunk.
-    fn poll_pending_announcement<'a>(
-        &'a self,
-        _external_idle_ms: u64,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Returns a pending asynchronous `Session summary` job paired with its `summary_epoch` once
-    /// evicted near-window turns cross the summary trigger threshold.
-    fn poll_summary_job<'a>(
-        &'a self,
-    ) -> P1aSessionFuture<'a, Result<Option<(u64, SessionSummaryJob)>>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Applies an asynchronously computed rolling `Session summary` iff `summary_epoch` matches.
-    fn apply_session_summary<'a>(
-        &'a self,
-        _summary_epoch: u64,
-        _up_to_seq: u64,
-        _summary: String,
-    ) -> P1aSessionFuture<'a, Result<bool>> {
-        Box::pin(async { Ok(false) })
-    }
-
-    /// Dynamically mounts ONLY `tool_spec` on a temporary isolated `TextCache` to extract
-    /// structured arguments for a routed parameterized tool.
-    fn extract_single_tool_call<'a>(
-        &'a self,
-        _tool_spec: ToolSpec,
-        _user_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<ParsedToolCall>>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Snapshot of runtime observability counters surfaced by `GET /api/health`.
-    fn runtime_stats(&self) -> LiveSessionRuntimeStats;
-
-    /// Atomically reloads the active [`ExecutionHarness`] on the exclusive session worker thread
-    /// at an idle boundary (`active_connections == 0`), rebuilding prefix checkpoints, side-chain
-    /// backchannel clips, and pre-warmed filler clips.
-    fn reload_execution_harness<'a>(
-        &'a self,
-        _harness: Arc<ExecutionHarness>,
-        _tool_defs: Option<Vec<Value>>,
-        _prewarm_tool_fillers: bool,
-        _run_spec: P1aRunSpec,
-    ) -> P1aSessionFuture<'a, Result<HarnessReloadArtifacts>> {
-        Box::pin(async {
-            Err(DuplexError::Protocol(
-                "execution harness reload not supported by this session port".into(),
-            ))
-        })
-    }
+struct WorkerEnvelope {
+    action: SessionAction,
+    reply: oneshot::Sender<Result<SessionOutcome>>,
 }
 
-enum WorkerCmd {
-    Reset {
-        seed: Option<u64>,
-        audio_temperature: Option<f32>,
-        reply: oneshot::Sender<Result<f32>>,
-    },
-    SetConfig {
-        audio_temperature: f32,
-        reply: oneshot::Sender<Result<f32>>,
-    },
-    StepChunk {
-        pcm_16k: Vec<f32>,
-        reply: oneshot::Sender<Result<LiveP1aChunkOutput>>,
-    },
-    RunPostTurnAsr {
-        reply: oneshot::Sender<Result<Option<LiveUserTranscript>>>,
-    },
-    InjectToolResponseAndSpeak {
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        tool_call_xml: String,
-        response_text: String,
-        reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
-    },
-    SpeakDirectForSuppressedTool {
-        turn_epoch: u64,
-        user_text: String,
-        reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
-    },
-    RecordCancelledToolResponse {
-        call_id: String,
-        user_text: String,
-        tool_call_xml: String,
-        cancelled_response: String,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    BumpTurnEpoch {
-        reply: oneshot::Sender<Result<u64>>,
-    },
-    AttachPendingAnnouncements {
-        queue: PendingAnnouncementQueue,
-    },
-    RecentConversationContext {
-        max_turns: usize,
-        reply: oneshot::Sender<Result<ConversationContextSnapshot>>,
-    },
-    BeginExternalSpeak {
-        turn_epoch: u64,
-        user_text: String,
-        source: String,
-        initial_clause: Option<String>,
-        reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
-    },
-    PushExternalClause {
-        turn_epoch: u64,
-        clause_text: String,
-        reply: oneshot::Sender<Result<bool>>,
-    },
-    FinishExternalStream {
-        turn_epoch: u64,
-        reply: oneshot::Sender<Result<bool>>,
-    },
-    PlayFillerClip {
-        turn_epoch: u64,
-        chunks_i16: Vec<Vec<i16>>,
-        reply: oneshot::Sender<Result<Option<Vec<i16>>>>,
-    },
-    RegisterExternalFillerPlayback {
-        turn_epoch: u64,
-        emitted_first_chunk_i16: Vec<i16>,
-        remaining_chunks_i16: Vec<Vec<i16>>,
-    },
-    PollPendingAnnouncement {
-        external_idle_ms: u64,
-        reply: oneshot::Sender<Result<Option<LiveP1aChunkOutput>>>,
-    },
-    PollSummaryJob {
-        reply: oneshot::Sender<Result<Option<(u64, SessionSummaryJob)>>>,
-    },
-    ApplySessionSummary {
-        summary_epoch: u64,
-        up_to_seq: u64,
-        summary: String,
-        reply: oneshot::Sender<Result<bool>>,
-    },
-    ExtractSingleToolCall {
-        tool_spec: ToolSpec,
-        user_text: String,
-        reply: oneshot::Sender<Result<Option<ParsedToolCall>>>,
-    },
-    ReloadExecutionHarness {
-        harness: Arc<ExecutionHarness>,
-        tool_defs: Option<Vec<Value>>,
-        prewarm_tool_fillers: bool,
-        run_spec: P1aRunSpec,
-        reply: oneshot::Sender<Result<HarnessReloadArtifacts>>,
-    },
+/// Explicitly surrenders any linear `ActionCap<K>` carried by an unexecuted `SessionAction`
+/// when the worker channel is already closed so debug drop assertions never fire on teardown.
+fn surrender_action_caps(action: SessionAction) {
+    match action {
+        SessionAction::StepChunk { cap, .. } => {
+            let _ = cap.surrender();
+        }
+        SessionAction::RunPostTurnAsr { cap } => {
+            let _ = cap.surrender();
+        }
+        SessionAction::InjectToolAndSpeak { cap, .. }
+        | SessionAction::SpeakDirectFallback { cap, .. }
+        | SessionAction::BeginExternalSpeak { cap, .. } => {
+            let _ = cap.surrender();
+        }
+        SessionAction::PlayFillerClip { cap, .. }
+        | SessionAction::RegisterExternalFiller { cap, .. } => {
+            let _ = cap.surrender();
+        }
+        SessionAction::SpeakAnnouncement { cap, .. } => {
+            let _ = cap.surrender();
+        }
+        SessionAction::ApplySessionSummary { cap, .. } => {
+            let _ = cap.surrender();
+        }
+        SessionAction::ReloadHarness { cap, .. } => {
+            let _ = cap.surrender();
+        }
+        SessionAction::Reset { .. }
+        | SessionAction::SetAudioTemperature { .. }
+        | SessionAction::RecordCancelledTool { .. }
+        | SessionAction::PushExternalClause { .. }
+        | SessionAction::FinishExternalStream { .. }
+        | SessionAction::FetchConversationContext { .. }
+        | SessionAction::ExtractSingleToolCall { .. }
+        | SessionAction::PollSummaryJob => {}
+    }
 }
 
 fn run_session_worker_loop<M, G>(
     mut session: LiveP1aSession<M, G>,
-    mut cmd_rx: tokio_mpsc::UnboundedReceiver<WorkerCmd>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<WorkerEnvelope>,
     worker_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
 ) where
     M: P1aFrontModel,
     G: P1aGateScorer,
 {
+    // TurnStateCore holds sole `turn_epoch` sovereignty; LiveP1aSession passively mirrors & fences.
+    session.set_external_epoch_sovereign(true);
     if let Ok(mut guard) = worker_stats.lock() {
         *guard = session.runtime_stats();
     }
-    while let Some(cmd) = cmd_rx.blocking_recv() {
-        match cmd {
-            WorkerCmd::Reset {
+    while let Some(WorkerEnvelope { action, reply }) = cmd_rx.blocking_recv() {
+        let mut refresh_stats = false;
+        let res: Result<SessionOutcome> = match action {
+            SessionAction::Reset {
                 seed,
                 audio_temperature,
-                reply,
             } => {
-                let res = session
+                refresh_stats = true;
+                session
                     .reset(seed, audio_temperature)
-                    .map(|()| session.audio_temperature());
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
-                }
-                let _ = reply.send(res);
+                    .map(|()| SessionOutcome::ResetDone {
+                        audio_temperature: session.audio_temperature(),
+                    })
             }
-            WorkerCmd::SetConfig {
-                audio_temperature,
-                reply,
-            } => {
+            SessionAction::SetAudioTemperature { audio_temperature } => {
                 session.set_audio_temperature(audio_temperature);
-                let _ = reply.send(Ok(session.audio_temperature()));
+                Ok(SessionOutcome::AudioTemperatureSet {
+                    applied: session.audio_temperature(),
+                })
             }
-            WorkerCmd::StepChunk { pcm_16k, reply } => {
-                let res = session.step_chunk(&pcm_16k);
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
-                }
-                let _ = reply.send(res);
+            SessionAction::StepChunk { cap, pcm_16k } => {
+                refresh_stats = true;
+                let receipt = cap.consume_into_receipt();
+                let _ = session.accept_sovereign_turn_epoch(receipt.stamp().turn_epoch.0);
+                session
+                    .step_chunk(&pcm_16k)
+                    .map(|output| SessionOutcome::ChunkStepped { receipt, output })
             }
-            WorkerCmd::RunPostTurnAsr { reply } => {
-                let res = session.run_post_turn_asr();
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
-                }
-                let _ = reply.send(res);
+            SessionAction::RunPostTurnAsr { cap } => {
+                refresh_stats = true;
+                let receipt = cap.consume_into_receipt();
+                session
+                    .run_post_turn_asr()
+                    .map(|transcript| SessionOutcome::PostTurnAsrDone {
+                        receipt,
+                        transcript,
+                    })
             }
-            WorkerCmd::InjectToolResponseAndSpeak {
+            SessionAction::InjectToolAndSpeak {
+                cap,
                 call_id,
-                turn_epoch,
                 user_text,
                 tool_call_xml,
                 response_text,
-                reply,
             } => {
-                let res = session.inject_tool_response_and_speak(
-                    &call_id,
-                    turn_epoch,
-                    &user_text,
-                    &tool_call_xml,
-                    &response_text,
-                );
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
+                refresh_stats = true;
+                let receipt = cap.consume_into_receipt();
+                let ep = receipt.stamp().turn_epoch.0;
+                if !session.accept_sovereign_turn_epoch(ep) {
+                    let _ = session.record_cancelled_tool_response(
+                        &call_id,
+                        &user_text,
+                        &tool_call_xml,
+                        CANCELLED_BARGE_IN_TOOL_RESPONSE,
+                    );
+                    Ok(SessionOutcome::ToolSpeakOnset {
+                        receipt,
+                        call_id,
+                        output: None,
+                    })
+                } else {
+                    session
+                        .inject_tool_response_and_speak(
+                            &call_id,
+                            ep,
+                            &user_text,
+                            &tool_call_xml,
+                            &response_text,
+                        )
+                        .map(|output| SessionOutcome::ToolSpeakOnset {
+                            receipt,
+                            call_id,
+                            output,
+                        })
                 }
-                let _ = reply.send(res);
             }
-            WorkerCmd::SpeakDirectForSuppressedTool {
-                turn_epoch,
-                user_text,
-                reply,
-            } => {
-                let res = session.speak_direct_for_suppressed_tool(turn_epoch, &user_text);
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
+            SessionAction::SpeakDirectFallback { cap, user_text } => {
+                refresh_stats = true;
+                let receipt = cap.consume_into_receipt();
+                let ep = receipt.stamp().turn_epoch.0;
+                if !session.accept_sovereign_turn_epoch(ep) {
+                    Ok(SessionOutcome::DirectSpeakOnset {
+                        receipt,
+                        output: None,
+                    })
+                } else {
+                    session
+                        .speak_direct_for_suppressed_tool(ep, &user_text)
+                        .map(|output| SessionOutcome::DirectSpeakOnset { receipt, output })
                 }
-                let _ = reply.send(res);
             }
-            WorkerCmd::RecordCancelledToolResponse {
+            SessionAction::RecordCancelledTool {
                 call_id,
+                turn_epoch: _,
                 user_text,
                 tool_call_xml,
                 cancelled_response,
-                reply,
             } => {
                 let _ = session.record_cancelled_tool_response(
                     &call_id,
@@ -577,132 +335,161 @@ fn run_session_worker_loop<M, G>(
                     &tool_call_xml,
                     &cancelled_response,
                 );
-                let _ = reply.send(Ok(()));
+                Ok(SessionOutcome::CancelledToolRecorded { call_id })
             }
-            WorkerCmd::BumpTurnEpoch { reply } => {
-                let new_epoch = session.bump_turn_epoch();
-                let _ = reply.send(Ok(new_epoch));
-            }
-            WorkerCmd::AttachPendingAnnouncements { queue } => {
-                session.attach_pending_announcements(queue);
-            }
-            WorkerCmd::RecentConversationContext { max_turns, reply } => {
-                let ctx = session.recent_conversation_context(max_turns);
-                let _ = reply.send(Ok(ctx));
-            }
-            WorkerCmd::BeginExternalSpeak {
-                turn_epoch,
+            SessionAction::BeginExternalSpeak {
+                cap,
                 user_text,
                 source,
                 initial_clause,
-                reply,
             } => {
-                let res = session.begin_external_speak(
-                    turn_epoch,
-                    &user_text,
-                    &source,
-                    initial_clause.as_deref(),
-                );
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
+                refresh_stats = true;
+                let receipt = cap.consume_into_receipt();
+                let ep = receipt.stamp().turn_epoch.0;
+                if !session.accept_sovereign_turn_epoch(ep) {
+                    Ok(SessionOutcome::ExternalSpeakOpened {
+                        receipt,
+                        output: None,
+                    })
+                } else {
+                    session
+                        .begin_external_speak(ep, &user_text, &source, initial_clause.as_deref())
+                        .map(|output| SessionOutcome::ExternalSpeakOpened { receipt, output })
                 }
-                let _ = reply.send(res);
             }
-            WorkerCmd::PushExternalClause {
+            SessionAction::PushExternalClause {
                 turn_epoch,
                 clause_text,
-                reply,
-            } => {
-                let res = session.push_external_clause(turn_epoch, &clause_text);
-                let _ = reply.send(res);
+            } => session
+                .push_external_clause(turn_epoch.0, &clause_text)
+                .map(|accepted| SessionOutcome::ExternalClausePushed {
+                    turn_epoch,
+                    accepted,
+                }),
+            SessionAction::FinishExternalStream { turn_epoch } => session
+                .finish_external_stream(turn_epoch.0)
+                .map(|accepted| SessionOutcome::ExternalStreamFinished {
+                    turn_epoch,
+                    accepted,
+                }),
+            SessionAction::PlayFillerClip { cap, chunks_i16 } => {
+                let receipt = cap.consume_into_receipt();
+                let ep = receipt.stamp().turn_epoch.0;
+                if !session.accept_sovereign_turn_epoch(ep) {
+                    Ok(SessionOutcome::FillerClipStarted {
+                        receipt,
+                        first_chunk_i16: None,
+                    })
+                } else {
+                    session.play_filler_clip(ep, chunks_i16).map(|first| {
+                        SessionOutcome::FillerClipStarted {
+                            receipt,
+                            first_chunk_i16: first,
+                        }
+                    })
+                }
             }
-            WorkerCmd::FinishExternalStream { turn_epoch, reply } => {
-                let res = session.finish_external_stream(turn_epoch);
-                let _ = reply.send(res);
-            }
-            WorkerCmd::PlayFillerClip {
-                turn_epoch,
-                chunks_i16,
-                reply,
-            } => {
-                let res = session.play_filler_clip(turn_epoch, chunks_i16);
-                let _ = reply.send(res);
-            }
-            WorkerCmd::RegisterExternalFillerPlayback {
-                turn_epoch,
+            SessionAction::RegisterExternalFiller {
+                cap,
                 emitted_first_chunk_i16,
                 remaining_chunks_i16,
             } => {
-                let _ = session.register_external_filler_playback(
-                    turn_epoch,
-                    &emitted_first_chunk_i16,
-                    remaining_chunks_i16,
-                );
+                let receipt = cap.consume_into_receipt();
+                let ep = receipt.stamp().turn_epoch.0;
+                let accepted = session.accept_sovereign_turn_epoch(ep)
+                    && session.register_external_filler_playback(
+                        ep,
+                        &emitted_first_chunk_i16,
+                        remaining_chunks_i16,
+                    );
+                Ok(SessionOutcome::ExternalFillerRegistered { receipt, accepted })
             }
-            WorkerCmd::PollPendingAnnouncement {
-                external_idle_ms,
-                reply,
-            } => {
-                let res = session.try_speak_pending_announcement(external_idle_ms);
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
-                }
-                let _ = reply.send(res);
+            SessionAction::SpeakAnnouncement { cap, announcement } => {
+                refresh_stats = true;
+                let receipt = cap.consume_into_receipt();
+                let task_id = announcement.task_id.clone();
+                session
+                    .speak_pending_announcement(announcement)
+                    .map(|output| SessionOutcome::AnnouncementSpeakOnset {
+                        receipt,
+                        task_id,
+                        output,
+                    })
             }
-            WorkerCmd::PollSummaryJob { reply } => {
-                let _ = reply.send(Ok(session.poll_pending_summary_job()));
+            SessionAction::FetchConversationContext { purpose, max_turns } => {
+                let snapshot = session.recent_conversation_context(max_turns);
+                Ok(SessionOutcome::ConversationContextFetched { purpose, snapshot })
             }
-            WorkerCmd::ApplySessionSummary {
-                summary_epoch,
-                up_to_seq,
-                summary,
-                reply,
-            } => {
-                let applied = session.apply_session_summary(summary_epoch, up_to_seq, &summary);
-                let _ = reply.send(Ok(applied));
-            }
-            WorkerCmd::ExtractSingleToolCall {
+            SessionAction::ExtractSingleToolCall {
+                turn_id,
+                turn_epoch,
                 tool_spec,
                 user_text,
-                reply,
             } => {
-                let res = session.extract_single_tool_call(&tool_spec, &user_text);
-                let _ = reply.send(res);
+                let tool_name = tool_spec.name.clone();
+                let result = session
+                    .extract_single_tool_call(&tool_spec, &user_text)
+                    .map_err(|e| e.to_string());
+                Ok(SessionOutcome::SingleToolCallExtracted {
+                    turn_id,
+                    turn_epoch,
+                    tool_name,
+                    user_text,
+                    result,
+                })
             }
-            WorkerCmd::ReloadExecutionHarness {
+            SessionAction::PollSummaryJob => Ok(SessionOutcome::SummaryJobPolled {
+                job: session.poll_pending_summary_job(),
+            }),
+            SessionAction::ApplySessionSummary {
+                cap,
+                up_to_seq,
+                summary,
+            } => {
+                let receipt = cap.consume_into_receipt();
+                let applied = session.apply_session_summary(
+                    receipt.stamp().summary_epoch,
+                    up_to_seq,
+                    &summary,
+                );
+                Ok(SessionOutcome::SessionSummaryApplied {
+                    receipt,
+                    up_to_seq,
+                    applied,
+                })
+            }
+            SessionAction::ReloadHarness {
+                cap,
                 harness,
                 tool_defs,
                 prewarm_tool_fillers,
                 run_spec,
-                reply,
             } => {
-                let res = session.reload_execution_harness(
-                    harness,
-                    tool_defs,
-                    prewarm_tool_fillers,
-                    &run_spec,
-                );
-                if let Ok(mut guard) = worker_stats.lock() {
-                    *guard = session.runtime_stats();
-                }
-                let _ = reply.send(res);
+                refresh_stats = true;
+                let receipt = cap.consume_into_receipt();
+                session
+                    .reload_execution_harness(harness, tool_defs, prewarm_tool_fillers, &run_spec)
+                    .map(|artifacts| SessionOutcome::HarnessReloaded { receipt, artifacts })
             }
+        };
+        if refresh_stats && let Ok(mut guard) = worker_stats.lock() {
+            *guard = session.runtime_stats();
         }
+        let _ = reply.send(res);
     }
 }
 
-/// [`P1aSessionPort`] adapter forwarding commands asynchronously over `tokio::sync::mpsc` +
-/// `oneshot` to a dedicated serialized blocking worker thread owning any `LiveP1aSession<M, G>`
-/// (production `OmniP1aFrontModel` + `P1aGatesV2` or weight-free `InMemoryP1aFrontModel` +
-/// `DirectProbGateScorer`).
-pub struct WorkerP1aSessionPort {
-    worker_tx: tokio_mpsc::UnboundedSender<WorkerCmd>,
+/// 2-entry-point [`SessionPort`] adapter forwarding capability-fenced [`SessionAction`]s
+/// synchronously in FIFO order to a dedicated serialized blocking worker thread owning
+/// `LiveP1aSession<M, G>`.
+pub struct WorkerSessionPort {
+    worker_tx: tokio_mpsc::UnboundedSender<WorkerEnvelope>,
     runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
 }
 
-impl WorkerP1aSessionPort {
+impl WorkerSessionPort {
     fn from_channel(
-        worker_tx: tokio_mpsc::UnboundedSender<WorkerCmd>,
+        worker_tx: tokio_mpsc::UnboundedSender<WorkerEnvelope>,
         runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
     ) -> Self {
         Self {
@@ -711,8 +498,7 @@ impl WorkerP1aSessionPort {
         }
     }
 
-    /// Spawns a dedicated serialized blocking worker thread owning `session` and returns a
-    /// [`WorkerP1aSessionPort`] driving it over the exact same command loop used by `serve_p1a`.
+    /// Spawns a dedicated serialized blocking worker thread owning `session`.
     pub fn spawn<M, G>(session: LiveP1aSession<M, G>) -> Result<Self>
     where
         M: P1aFrontModel + Send + 'static,
@@ -721,7 +507,7 @@ impl WorkerP1aSessionPort {
     {
         let runtime_stats = Arc::new(Mutex::new(session.runtime_stats()));
         let worker_stats = Arc::clone(&runtime_stats);
-        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerEnvelope>();
         thread::Builder::new()
             .name("lfm3-duplex-p1a-worker".into())
             .spawn(move || {
@@ -731,9 +517,8 @@ impl WorkerP1aSessionPort {
         Ok(Self::from_channel(cmd_tx, runtime_stats))
     }
 
-    /// Convenience constructor building a weight-free real [`LiveP1aSession`] over
-    /// [`InMemoryP1aFrontModel`] + [`DirectProbGateScorer`] and wrapping it in
-    /// [`WorkerP1aSessionPort::spawn`].
+    /// Convenience constructor building a weight-free [`LiveP1aSession`] over
+    /// [`InMemoryP1aFrontModel`] + [`DirectProbGateScorer`] wrapped in [`WorkerSessionPort::spawn`].
     pub fn spawn_in_memory(
         front: InMemoryP1aFrontModel,
         gate_cfg: P1aGateConfigV2,
@@ -756,289 +541,20 @@ impl WorkerP1aSessionPort {
         });
         Self::spawn(live)
     }
-
-    fn send_cmd(&self, cmd: WorkerCmd) -> Result<()> {
-        self.worker_tx
-            .send(cmd)
-            .map_err(|_| DuplexError::Protocol("worker_channel_closed".into()))
-    }
 }
 
-impl P1aSessionPort for WorkerP1aSessionPort {
-    fn reset<'a>(
-        &'a self,
-        seed: Option<u64>,
-        audio_temperature: Option<f32>,
-    ) -> P1aSessionFuture<'a, Result<f32>> {
+impl SessionPort for WorkerSessionPort {
+    fn execute(&self, action: SessionAction) -> SessionFuture<Result<SessionOutcome>> {
+        // Synchronously enqueue onto the worker FIFO BEFORE returning the future so spawning
+        // back-to-back actions never reorders them.
+        let (reply, rx) = oneshot::channel();
+        if let Err(tokio_mpsc::error::SendError(env)) =
+            self.worker_tx.send(WorkerEnvelope { action, reply })
+        {
+            surrender_action_caps(env.action);
+            return Box::pin(async { Err(DuplexError::Protocol("worker_channel_closed".into())) });
+        }
         Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::Reset {
-                seed,
-                audio_temperature,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn set_audio_temperature<'a>(
-        &'a self,
-        audio_temperature: f32,
-    ) -> P1aSessionFuture<'a, Result<f32>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::SetConfig {
-                audio_temperature,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn step_chunk<'a>(
-        &'a self,
-        pcm_16k: Vec<f32>,
-    ) -> P1aSessionFuture<'a, Result<LiveP1aChunkOutput>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::StepChunk { pcm_16k, reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn run_post_turn_asr<'a>(&'a self) -> P1aSessionFuture<'a, Result<Option<LiveUserTranscript>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::RunPostTurnAsr { reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn inject_tool_response_and_speak<'a>(
-        &'a self,
-        call_id: String,
-        turn_epoch: u64,
-        user_text: String,
-        tool_call_xml: String,
-        response_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::InjectToolResponseAndSpeak {
-                call_id,
-                turn_epoch,
-                user_text,
-                tool_call_xml,
-                response_text,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn speak_direct_for_suppressed_tool<'a>(
-        &'a self,
-        turn_epoch: u64,
-        user_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::SpeakDirectForSuppressedTool {
-                turn_epoch,
-                user_text,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn record_cancelled_tool_response<'a>(
-        &'a self,
-        call_id: String,
-        _turn_epoch: u64,
-        user_text: String,
-        tool_call_xml: String,
-        cancelled_response: String,
-    ) -> P1aSessionFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::RecordCancelledToolResponse {
-                call_id,
-                user_text,
-                tool_call_xml,
-                cancelled_response,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn bump_turn_epoch<'a>(&'a self) -> P1aSessionFuture<'a, Result<u64>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::BumpTurnEpoch { reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn attach_pending_announcements(&self, queue: PendingAnnouncementQueue) {
-        let _ = self.send_cmd(WorkerCmd::AttachPendingAnnouncements { queue });
-    }
-
-    fn recent_conversation_context<'a>(
-        &'a self,
-        max_turns: usize,
-    ) -> P1aSessionFuture<'a, Result<ConversationContextSnapshot>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::RecentConversationContext { max_turns, reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn begin_external_speak<'a>(
-        &'a self,
-        turn_epoch: u64,
-        user_text: String,
-        source: String,
-        initial_clause: Option<String>,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::BeginExternalSpeak {
-                turn_epoch,
-                user_text,
-                source,
-                initial_clause,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn push_external_clause<'a>(
-        &'a self,
-        turn_epoch: u64,
-        clause_text: String,
-    ) -> P1aSessionFuture<'a, Result<bool>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::PushExternalClause {
-                turn_epoch,
-                clause_text,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn finish_external_stream<'a>(&'a self, turn_epoch: u64) -> P1aSessionFuture<'a, Result<bool>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::FinishExternalStream { turn_epoch, reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn play_filler_clip<'a>(
-        &'a self,
-        turn_epoch: u64,
-        chunks_i16: Vec<Vec<i16>>,
-    ) -> P1aSessionFuture<'a, Result<Option<Vec<i16>>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::PlayFillerClip {
-                turn_epoch,
-                chunks_i16,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn register_external_filler_playback(
-        &self,
-        turn_epoch: u64,
-        emitted_first_chunk_i16: Vec<i16>,
-        remaining_chunks_i16: Vec<Vec<i16>>,
-    ) {
-        let _ = self.send_cmd(WorkerCmd::RegisterExternalFillerPlayback {
-            turn_epoch,
-            emitted_first_chunk_i16,
-            remaining_chunks_i16,
-        });
-    }
-
-    fn poll_pending_announcement<'a>(
-        &'a self,
-        external_idle_ms: u64,
-    ) -> P1aSessionFuture<'a, Result<Option<LiveP1aChunkOutput>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::PollPendingAnnouncement {
-                external_idle_ms,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn poll_summary_job<'a>(
-        &'a self,
-    ) -> P1aSessionFuture<'a, Result<Option<(u64, SessionSummaryJob)>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::PollSummaryJob { reply })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn apply_session_summary<'a>(
-        &'a self,
-        summary_epoch: u64,
-        up_to_seq: u64,
-        summary: String,
-    ) -> P1aSessionFuture<'a, Result<bool>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::ApplySessionSummary {
-                summary_epoch,
-                up_to_seq,
-                summary,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
-    }
-
-    fn extract_single_tool_call<'a>(
-        &'a self,
-        tool_spec: ToolSpec,
-        user_text: String,
-    ) -> P1aSessionFuture<'a, Result<Option<ParsedToolCall>>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::ExtractSingleToolCall {
-                tool_spec,
-                user_text,
-                reply,
-            })?;
             rx.await
                 .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
         })
@@ -1046,27 +562,6 @@ impl P1aSessionPort for WorkerP1aSessionPort {
 
     fn runtime_stats(&self) -> LiveSessionRuntimeStats {
         self.runtime_stats.lock().map(|s| *s).unwrap_or_default()
-    }
-
-    fn reload_execution_harness<'a>(
-        &'a self,
-        harness: Arc<ExecutionHarness>,
-        tool_defs: Option<Vec<Value>>,
-        prewarm_tool_fillers: bool,
-        run_spec: P1aRunSpec,
-    ) -> P1aSessionFuture<'a, Result<HarnessReloadArtifacts>> {
-        Box::pin(async move {
-            let (reply, rx) = oneshot::channel();
-            self.send_cmd(WorkerCmd::ReloadExecutionHarness {
-                harness,
-                tool_defs,
-                prewarm_tool_fillers,
-                run_spec,
-                reply,
-            })?;
-            rx.await
-                .map_err(|_| DuplexError::Protocol("worker_reply_closed".into()))?
-        })
     }
 }
 
@@ -1097,35 +592,6 @@ pub struct P1aServerMetadata {
     pub live_mic_conditioner_enabled: bool,
     pub tools_enabled: bool,
     pub tool_count: usize,
-}
-
-#[derive(Clone)]
-struct P1aServerHarnessState {
-    harness: Arc<ExecutionHarness>,
-    harness_profile: Option<PathBuf>,
-    first_clause_max_chars: usize,
-    clause_max_chars: usize,
-    filler_cache: Arc<FillerAudioCache>,
-    reload_count: u64,
-    last_reload_status: String,
-    last_reload_error: Option<String>,
-}
-
-impl P1aServerHarnessState {
-    fn initial(meta: &P1aServerMetadata, tool_runtime: &P1aToolRuntimeHandle) -> Self {
-        let effective_clause =
-            resolve_effective_clause_audio_config(&tool_runtime.harness, &meta.run_spec);
-        Self {
-            harness: Arc::clone(&tool_runtime.harness),
-            harness_profile: meta.run_spec.harness_profile.clone(),
-            first_clause_max_chars: effective_clause.first_clause_max_chars,
-            clause_max_chars: effective_clause.clause_max_chars,
-            filler_cache: Arc::clone(&tool_runtime.filler_cache),
-            reload_count: 0,
-            last_reload_status: "initial".to_string(),
-            last_reload_error: None,
-        }
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1159,18 +625,141 @@ fn compute_worker_tool_defs_for_harness(
     }
 }
 
+/// Host-level 2-state Typestate slot wrapping [`DuplexHost<IdleHost>`] / [`DuplexHost<ActiveHost>`].
+///
+/// Compile-time guarantee: `ActionCap<HarnessReload>` can ONLY be minted when the slot holds
+/// `HostSlot::Idle(DuplexHost<IdleHost>)`.
+enum HostSlot {
+    Idle(Box<DuplexHost<IdleHost>>),
+    Active(Box<DuplexHost<ActiveHost>>),
+    Transitioning,
+}
+
+impl HostSlot {
+    fn new(meta: &P1aServerMetadata, tool_runtime: &P1aToolRuntimeHandle) -> Self {
+        Self::Idle(Box::new(DuplexHost::new(
+            Arc::clone(&tool_runtime.harness),
+            &meta.run_spec,
+            Arc::clone(&tool_runtime.filler_cache),
+        )))
+    }
+
+    fn snapshot(&self) -> HostHarnessSnapshot {
+        match self {
+            Self::Idle(h) => h.snapshot(),
+            Self::Active(h) => h.snapshot(),
+            Self::Transitioning => unreachable!("HostSlot::Transitioning is never observed"),
+        }
+    }
+
+    fn enter_session(&mut self) {
+        let prev = std::mem::replace(self, Self::Transitioning);
+        *self = match prev {
+            Self::Idle(idle) => Self::Active(Box::new(idle.enter_active())),
+            Self::Active(mut active) => {
+                active.enter_overlapping_session();
+                Self::Active(active)
+            }
+            Self::Transitioning => unreachable!(),
+        };
+    }
+
+    fn set_active_ws_epoch(&mut self, ws_epoch: u64) {
+        if let Self::Active(active) = self {
+            active.set_active_ws_epoch(ws_epoch);
+        }
+    }
+
+    fn leave_session(&mut self) {
+        let prev = std::mem::replace(self, Self::Transitioning);
+        *self = match prev {
+            Self::Active(active) => match active.leave_active() {
+                LeaveActiveOutcome::Idle(idle) => Self::Idle(Box::new(idle)),
+                LeaveActiveOutcome::StillActive(still_active) => {
+                    Self::Active(Box::new(still_active))
+                }
+            },
+            Self::Idle(idle) => Self::Idle(idle),
+            Self::Transitioning => unreachable!(),
+        };
+    }
+
+    fn record_reload_rejected_busy(&mut self, now_ms: u64, err: String) -> HostHarnessSnapshot {
+        match self {
+            Self::Idle(h) => {
+                let _ = h.record_reload_rejected_busy(now_ms, err);
+                h.snapshot()
+            }
+            Self::Active(h) => {
+                let _ = h.record_reload_rejected_busy(now_ms, err);
+                h.snapshot()
+            }
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    fn record_reload_failed(&mut self, now_ms: u64, err: String) -> HostHarnessSnapshot {
+        match self {
+            Self::Idle(h) => {
+                let _ = h.record_reload_failed(now_ms, err);
+                h.snapshot()
+            }
+            Self::Active(h) => {
+                let _ = h.record_reload_failed(now_ms, err);
+                h.snapshot()
+            }
+            Self::Transitioning => unreachable!(),
+        }
+    }
+}
+
+struct HostSessionGuard {
+    slot: Arc<Mutex<HostSlot>>,
+}
+
+impl HostSessionGuard {
+    fn enter(slot: Arc<Mutex<HostSlot>>) -> Self {
+        if let Ok(mut g) = slot.lock() {
+            g.enter_session();
+        }
+        Self { slot }
+    }
+}
+
+impl Drop for HostSessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.slot.lock() {
+            g.leave_session();
+        }
+    }
+}
+
 struct P1aServerState {
     meta: P1aServerMetadata,
+    started_at: Instant,
     active_ws_epoch: Arc<AtomicU64>,
     epoch_tx: watch::Sender<u64>,
-    active_connections: Arc<AtomicUsize>,
     session_reload_gate: Arc<TokioRwLock<()>>,
-    harness_state: Arc<RwLock<P1aServerHarnessState>>,
+    host_slot: Arc<Mutex<HostSlot>>,
+    pending_announcements_gauge: Arc<AtomicUsize>,
     event_logger: Arc<EventLogger>,
     route_feature_dumper: Arc<EventLogger>,
     flywheel_audio: Arc<FlywheelAudioRecorder>,
-    session: Arc<dyn P1aSessionPort>,
+    session: Arc<dyn SessionPort>,
     tool_runtime: P1aToolRuntimeHandle,
+}
+
+impl P1aServerState {
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn host_snapshot(&self) -> HostHarnessSnapshot {
+        self.host_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
 }
 
 fn build_ready_message(
@@ -1201,11 +790,16 @@ fn build_ready_message(
 fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
     let stats = state.session.runtime_stats();
     let spec = &state.meta.run_spec;
-    let h = state
-        .harness_state
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let h = state.host_snapshot();
+    let pending_announcements = state
+        .pending_announcements_gauge
+        .load(Ordering::Acquire)
+        .max(
+            state
+                .tool_runtime
+                .background_hub
+                .pending_announcement_count(),
+        );
     P1aHealthResponse {
         ok: true,
         protocol: "p1a_continuous".into(),
@@ -1230,7 +824,7 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
         tau_bc: state.meta.tau_bc,
         tau_barge: state.meta.tau_barge,
         ws_path: "/ws".into(),
-        active_connections: state.active_connections.load(Ordering::Acquire),
+        active_connections: h.active_connections,
         session_state: stats.session_state.as_str().into(),
         completed_turns: stats.completed_turns,
         echo_suppressed_total: stats.echo_suppressed_total,
@@ -1240,10 +834,7 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
         tool_count: state.meta.tool_count,
         mcp_server_count: state.tool_runtime.mcp_server_count,
         background_tasks_running: state.tool_runtime.background_hub.running_count(),
-        pending_announcements: state
-            .tool_runtime
-            .background_hub
-            .pending_announcement_count(),
+        pending_announcements,
         tool_router_enabled: state.tool_runtime.tool_router.is_enabled(),
         tool_routing_mode: state
             .tool_runtime
@@ -1272,27 +863,13 @@ fn build_health_payload(state: &P1aServerState) -> Value {
     serde_json::to_value(build_health_response(state)).unwrap_or_else(|_| json!({ "ok": false }))
 }
 
-fn record_harness_reload_outcome(
-    state: &P1aServerState,
-    status: &str,
-    error: Option<String>,
-) -> P1aServerHarnessState {
-    let mut guard = state
-        .harness_state
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.last_reload_status = status.to_string();
-    guard.last_reload_error = error;
-    guard.clone()
-}
-
 fn harness_reload_error_reply(
     status: u16,
     reason: &'static str,
     reload_status: &str,
     err_msg: String,
     active_connections: Option<usize>,
-    snap: &P1aServerHarnessState,
+    snap: &HostHarnessSnapshot,
 ) -> HttpJsonReply {
     let mut payload = json!({
         "ok": false,
@@ -1315,13 +892,14 @@ fn harness_reload_error_reply(
 }
 
 async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) -> HttpJsonReply {
-    let active_before = state.active_connections.load(Ordering::Acquire);
+    let now_ms = state.now_ms();
     let Ok(_reload_write_guard) = state.session_reload_gate.try_write() else {
-        let active = active_before.max(state.active_connections.load(Ordering::Acquire));
+        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.snapshot().active_connections;
         let err_msg = format!(
             "cannot reload execution harness while active duplex session(s) or another reload are in progress (active_connections={active})"
         );
-        let snap = record_harness_reload_outcome(&state, "rejected_busy", Some(err_msg.clone()));
+        let snap = guard.record_reload_rejected_busy(now_ms, err_msg.clone());
         return harness_reload_error_reply(
             409,
             "Conflict",
@@ -1331,21 +909,27 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
             &snap,
         );
     };
-    let active_after = state.active_connections.load(Ordering::Acquire);
-    if active_after > 0 {
-        let err_msg = format!(
-            "cannot reload execution harness while active duplex session(s) exist (active_connections={active_after})"
-        );
-        let snap = record_harness_reload_outcome(&state, "rejected_busy", Some(err_msg.clone()));
-        return harness_reload_error_reply(
-            409,
-            "Conflict",
-            "rejected_busy",
-            err_msg,
-            Some(active_after),
-            &snap,
-        );
-    }
+
+    // Compile-time IdleHost check: minting ActionCap<HarnessReload> is only possible on IdleHost.
+    let current_profile = {
+        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let HostSlot::Active(ref active_host) = *guard {
+            let active = active_host.active_connections();
+            let err_msg = format!(
+                "cannot reload execution harness while active duplex session(s) exist (active_connections={active})"
+            );
+            let snap = guard.record_reload_rejected_busy(now_ms, err_msg.clone());
+            return harness_reload_error_reply(
+                409,
+                "Conflict",
+                "rejected_busy",
+                err_msg,
+                Some(active),
+                &snap,
+            );
+        }
+        guard.snapshot().harness_profile
+    };
 
     let req: HarnessReloadRequest = if body.iter().all(u8::is_ascii_whitespace) {
         HarnessReloadRequest::default()
@@ -1354,7 +938,11 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
             Ok(v) => v,
             Err(err) => {
                 let err_msg = format!("invalid reload request JSON: {err}");
-                let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+                let snap = state
+                    .host_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_reload_failed(now_ms, err_msg.clone());
                 return harness_reload_error_reply(
                     400,
                     "Bad Request",
@@ -1367,13 +955,6 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         }
     };
 
-    let current_profile = state
-        .harness_state
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .harness_profile
-        .clone();
-
     let explicit_path = match (req.path, req.harness_profile) {
         (Some(p1), Some(p2)) if p1 != p2 => {
             let err_msg = format!(
@@ -1381,7 +962,11 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
                 p1.display(),
                 p2.display()
             );
-            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            let snap = state
+                .host_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_reload_failed(now_ms, err_msg.clone());
             return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
         }
         (Some(p), _) | (_, Some(p)) => Some(p),
@@ -1391,7 +976,11 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
     if req.reset_to_default && explicit_path.is_some() {
         let err_msg =
             "cannot combine 'reset_to_default: true' with 'path' or 'harness_profile'".to_string();
-        let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+        let snap = state
+            .host_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_reload_failed(now_ms, err_msg.clone());
         return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
     }
 
@@ -1401,12 +990,20 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         let Some(target_path) = explicit_path.or(current_profile) else {
             let err_msg = "no harness_profile configured and no 'path' provided in reload request"
                 .to_string();
-            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            let snap = state
+                .host_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_reload_failed(now_ms, err_msg.clone());
             return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
         };
         if target_path.to_string_lossy().trim().is_empty() {
             let err_msg = "harness reload 'path' must not be empty".to_string();
-            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            let snap = state
+                .host_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_reload_failed(now_ms, err_msg.clone());
             return harness_reload_error_reply(400, "Bad Request", "failed", err_msg, None, &snap);
         }
         let load_path = target_path.clone();
@@ -1418,7 +1015,11 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         match loaded {
             Ok(harness) => (Arc::new(harness), Some(target_path)),
             Err(err_msg) => {
-                let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+                let snap = state
+                    .host_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_reload_failed(now_ms, err_msg.clone());
                 return harness_reload_error_reply(
                     400,
                     "Bad Request",
@@ -1439,20 +1040,65 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         &new_harness,
     );
 
-    let artifacts = match state
+    // Mint linear ActionCap<HarnessReload> strictly from DuplexHost<IdleHost>.
+    let reload_cap = {
+        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            HostSlot::Idle(idle) => idle.begin_harness_reload(state.now_ms()),
+            HostSlot::Active(active) => {
+                let n = active.active_connections();
+                let err_msg = format!(
+                    "cannot reload execution harness while active duplex session(s) exist (active_connections={n})"
+                );
+                let snap = guard.record_reload_rejected_busy(state.now_ms(), err_msg.clone());
+                return harness_reload_error_reply(
+                    409,
+                    "Conflict",
+                    "rejected_busy",
+                    err_msg,
+                    Some(n),
+                    &snap,
+                );
+            }
+            HostSlot::Transitioning => unreachable!(),
+        }
+    };
+
+    let (receipt, artifacts) = match state
         .session
-        .reload_execution_harness(
-            Arc::clone(&new_harness),
-            Some(worker_tool_defs),
-            state.meta.tools_enabled,
-            state.meta.run_spec.clone(),
-        )
+        .execute(SessionAction::ReloadHarness {
+            cap: reload_cap,
+            harness: Arc::clone(&new_harness),
+            tool_defs: Some(worker_tool_defs),
+            prewarm_tool_fillers: state.meta.tools_enabled,
+            run_spec: state.meta.run_spec.clone(),
+        })
         .await
     {
-        Ok(a) => a,
+        Ok(SessionOutcome::HarnessReloaded { receipt, artifacts }) => (receipt, artifacts),
+        Ok(_) => {
+            let err_msg = "unexpected session outcome for ReloadHarness".to_string();
+            let snap = state
+                .host_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_reload_failed(state.now_ms(), err_msg.clone());
+            return harness_reload_error_reply(
+                500,
+                "Internal Server Error",
+                "failed",
+                err_msg,
+                None,
+                &snap,
+            );
+        }
         Err(err) => {
             let err_msg = format!("execution harness worker reload failed: {err}");
-            let snap = record_harness_reload_outcome(&state, "failed", Some(err_msg.clone()));
+            let snap = state
+                .host_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_reload_failed(state.now_ms(), err_msg.clone());
             return harness_reload_error_reply(
                 500,
                 "Internal Server Error",
@@ -1464,7 +1110,7 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         }
     };
 
-    // Commit refreshed server-side runtime caches and harness references atomically.
+    // Commit refreshed caches & harness atomically into DuplexHost<IdleHost> and adapters.
     let tool_filler_count = artifacts.tool_filler_clips.len();
     let thinking_filler_count = artifacts.thinking_filler_clips.len();
     let new_filler_cache = Arc::new(FillerAudioCache::from_tool_and_thinking_clips_with_harness(
@@ -1490,36 +1136,34 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         .set_harness(Arc::clone(&new_harness));
     state.event_logger.set_harness(Arc::clone(&new_harness));
 
-    let committed = {
-        let mut guard = state
-            .harness_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.harness = Arc::clone(&new_harness);
-        guard.harness_profile = next_profile;
-        guard.first_clause_max_chars = artifacts.clause_audio_cfg.first_clause_max_chars;
-        guard.clause_max_chars = artifacts.clause_audio_cfg.clause_max_chars;
-        guard.filler_cache = new_filler_cache;
-        guard.reload_count = guard.reload_count.saturating_add(1);
-        guard.last_reload_status = "reloaded".to_string();
-        guard.last_reload_error = None;
-        guard.clone()
+    let (committed, audit_rec) = {
+        let mut guard = state.host_slot.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            HostSlot::Idle(idle) => {
+                let rec = idle.commit_harness_reload(
+                    receipt,
+                    state.now_ms(),
+                    Arc::clone(&new_harness),
+                    next_profile,
+                    artifacts.clause_audio_cfg.first_clause_max_chars,
+                    artifacts.clause_audio_cfg.clause_max_chars,
+                    new_filler_cache,
+                    artifacts.prefix_revision,
+                    artifacts.backchannel_clip_count,
+                    tool_filler_count,
+                    thinking_filler_count,
+                );
+                (idle.snapshot(), rec)
+            }
+            _ => unreachable!("write guard prevents transitioning out of IdleHost"),
+        }
     };
 
-    state.event_logger.log(
-        state.active_ws_epoch.load(Ordering::Acquire),
-        "harness_reloaded",
-        json!({
-            "harness_fingerprint": committed.harness.fingerprint(),
-            "harness_name": committed.harness.name(),
-            "harness_schema_version": committed.harness.schema_version(),
-            "harness_profile": committed.harness_profile.as_ref().map(|p| p.display().to_string()),
-            "harness_reload_count": committed.reload_count,
-            "prefix_revision": artifacts.prefix_revision,
-            "backchannel_clip_count": artifacts.backchannel_clip_count,
-            "tool_filler_count": tool_filler_count,
-            "thinking_filler_count": thinking_filler_count,
-        }),
+    state.event_logger.persist_ledger_records(
+        &state.route_feature_dumper,
+        &state.flywheel_audio,
+        &[audit_rec],
+        &MediaSlab::default(),
     );
 
     HttpJsonReply {
@@ -1547,13 +1191,6 @@ struct ActiveConnGuard {
     counter: Arc<AtomicUsize>,
 }
 
-impl ActiveConnGuard {
-    fn enter(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self { counter }
-    }
-}
-
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
@@ -1576,11 +1213,9 @@ async fn handle_ws_session_async(
     state: Arc<P1aServerState>,
     client_key: &str,
 ) {
-    // Acquire shared read guard BEFORE incrementing active_connections or handshaking so
-    // an idle-only reload cannot overlap with a WebSocket duplex session, and any incoming
-    // session waits cleanly for an in-flight reload to commit before starting.
+    // Acquire shared read guard & transition DuplexHost IdleHost -> ActiveHost before handshake.
     let _ws_reload_guard = state.session_reload_gate.read().await;
-    let _ws_conn_guard = ActiveConnGuard::enter(Arc::clone(&state.active_connections));
+    let _ws_host_guard = HostSessionGuard::enter(Arc::clone(&state.host_slot));
 
     if write_ws_handshake_async(&mut writer, client_key)
         .await
@@ -1590,6 +1225,9 @@ async fn handle_ws_session_async(
     }
 
     let my_epoch = state.active_ws_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut g) = state.host_slot.lock() {
+        g.set_active_ws_epoch(my_epoch);
+    }
     let mut epoch_rx = state.epoch_tx.subscribe();
     let _ = state.epoch_tx.send(my_epoch);
     let observed_epoch = *epoch_rx.borrow_and_update();
@@ -1598,22 +1236,25 @@ async fn handle_ws_session_async(
         return;
     }
 
-    // Fresh connection cleanly cancels any lingering background tasks/announcements from a prior
-    // (possibly superseded) connection and resets the live P1a session to a known listening state.
+    // Fresh connection cleanly cancels lingering background tasks & resets live session.
     state.tool_runtime.background_hub.cancel_all();
+    state
+        .pending_announcements_gauge
+        .store(0, Ordering::Release);
     state
         .tool_runtime
         .summary_coordinator
         .reset_epoch(my_epoch, 0);
     let active_temp = match state
         .session
-        .reset(
-            Some(state.meta.run_spec.seed),
-            Some(state.meta.run_spec.audio_temperature),
-        )
+        .execute(SessionAction::Reset {
+            seed: Some(state.meta.run_spec.seed),
+            audio_temperature: Some(state.meta.run_spec.audio_temperature),
+        })
         .await
     {
-        Ok(t) => t,
+        Ok(SessionOutcome::ResetDone { audio_temperature }) => audio_temperature,
+        Ok(_) => state.meta.run_spec.audio_temperature,
         Err(err) => {
             let _ =
                 write_ws_server_msg_async(&mut writer, &P1aServerMessage::error(err.to_string()))
@@ -1639,29 +1280,24 @@ async fn handle_ws_session_async(
         return;
     }
 
-    let (active_harness, active_filler_cache) = {
-        let g = state
-            .harness_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        (Arc::clone(&g.harness), Arc::clone(&g.filler_cache))
-    };
+    let host_snap = state.host_snapshot();
     let mut session_tool_runtime = state.tool_runtime.clone();
-    session_tool_runtime.filler_cache = active_filler_cache;
-    session_tool_runtime.harness = Arc::clone(&active_harness);
+    session_tool_runtime.filler_cache = host_snap.filler_cache;
+    session_tool_runtime.harness = Arc::clone(&host_snap.harness);
 
     let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
-    let orchestrator = TurnOrchestrator::new_with_harness(
+    let mut shell = TurnSessionShell::new(
         my_epoch,
-        Arc::clone(&state.active_ws_epoch),
-        state.meta.tools_enabled,
+        &state.meta,
+        active_temp,
         Arc::clone(&state.session),
         session_tool_runtime,
         Arc::clone(&state.event_logger),
         Arc::clone(&state.route_feature_dumper),
         Arc::clone(&state.flywheel_audio),
-        active_harness,
+        host_snap.harness,
         push_tx,
+        Arc::clone(&state.pending_announcements_gauge),
     );
 
     eprintln!(
@@ -1671,21 +1307,10 @@ async fn handle_ws_session_async(
         state.meta.tau_speak,
         state.meta.tau_barge,
     );
-    state.event_logger.log(
-        my_epoch,
-        "connected",
-        json!({
-            "speak_mode": state.meta.run_spec.speak_mode.as_str(),
-            "live_mic_conditioner": state.meta.live_mic_conditioner_enabled,
-            "audio_temperature": active_temp,
-            "tau_speak": state.meta.tau_speak,
-            "tau_bc": state.meta.tau_bc,
-            "tau_barge": state.meta.tau_barge,
-        }),
-    );
+    let _ = shell.on_connected(my_epoch);
 
     let (mut ws_in_rx, reader_task) = spawn_ws_reader_task(reader);
-    let announce_notify = orchestrator.announcement_notify();
+    let announce_notify = shell.announcement_notify();
     let mut push_open = true;
     let disconnect_reason;
 
@@ -1696,8 +1321,18 @@ async fn handle_ws_session_async(
             break;
         }
 
-        let timers = orchestrator.timer_state();
-        let msg = tokio::select! {
+        let ann_out = shell.drain_background_announcements();
+        if !ann_out.is_empty()
+            && let Err(e) = write_push_batch_async(&mut writer, &ann_out).await
+        {
+            disconnect_reason = format!("write_announcement_batch_error: {e}");
+            break;
+        }
+
+        let snap = shell.snapshot();
+        let deadline_wait = shell.next_deadline_wait();
+
+        tokio::select! {
             biased;
             changed = epoch_rx.changed() => {
                 if changed.is_err() || *epoch_rx.borrow_and_update() != my_epoch {
@@ -1705,7 +1340,6 @@ async fn handle_ws_session_async(
                     disconnect_reason = "superseded".to_string();
                     break;
                 }
-                continue;
             }
             push_opt = push_rx.recv(), if push_open => {
                 if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
@@ -1724,15 +1358,43 @@ async fn handle_ws_session_async(
                         push_open = false;
                     }
                 }
-                continue;
             }
-            ws_opt = ws_in_rx.recv() => {
+            ev_opt = shell.recv_internal_event() => {
                 if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
                     send_superseded_and_close_async(&mut writer).await;
                     disconnect_reason = "superseded".to_string();
                     break;
                 }
-                match ws_opt {
+                if let Some(ev) = ev_opt {
+                    let outgoing = shell.on_internal_event(ev);
+                    if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                        disconnect_reason = format!("write_internal_event_error: {e}");
+                        break;
+                    }
+                }
+            }
+            _ = async {
+                match deadline_wait {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if deadline_wait.is_some() => {
+                let outgoing = shell.on_tick(ws_in_rx.is_empty());
+                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                    disconnect_reason = format!("write_tick_error: {e}");
+                    break;
+                }
+            }
+            _ = announce_notify.notified() => {
+                // Drained at top of next loop iteration into TurnStateCore's exclusive FIFO.
+            }
+            ws_opt = ws_in_rx.recv(), if !snap.awaiting_turn_resolution => {
+                if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
+                    send_superseded_and_close_async(&mut writer).await;
+                    disconnect_reason = "superseded".to_string();
+                    break;
+                }
+                let msg = match ws_opt {
                     Some(Ok(Some(m))) => m,
                     Some(Ok(None)) | None => {
                         disconnect_reason = "client_eof".to_string();
@@ -1742,129 +1404,83 @@ async fn handle_ws_session_async(
                         disconnect_reason = format!("read_error: {e}");
                         break;
                     }
-                }
-            }
-            _ = async {
-                match timers.idle_asr_wait {
-                    Some(wait) => tokio::time::sleep(wait).await,
-                    None => std::future::pending::<()>().await,
-                }
-            }, if timers.idle_asr_wait.is_some() => {
-                let outgoing = orchestrator.on_idle_asr_timeout(ws_in_rx.is_empty()).await;
-                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
-                    disconnect_reason = format!("write_idle_user_asr_error: {e}");
-                    break;
-                }
-                continue;
-            }
-            _ = async {
-                match timers.announcement_wait {
-                    Some(wait) => tokio::time::sleep(wait).await,
-                    None => std::future::pending::<()>().await,
-                }
-            }, if timers.announcement_wait.is_some() => {
-                let outgoing = orchestrator.on_announcement_idle_timeout().await;
-                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
-                    disconnect_reason = format!("write_announcement_error: {e}");
-                    break;
-                }
-                continue;
-            }
-            _ = announce_notify.notified(),
-                if state.meta.tools_enabled && !timers.has_pending_announcement && !timers.proactive_speaking_active => {
-                continue;
-            }
-            _ = tokio::time::sleep(Duration::from_millis(u64::from(CHUNK_MS))),
-                if timers.proactive_speaking_active => {
-                let outgoing = orchestrator.on_proactive_speaking_tick().await;
-                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
-                    disconnect_reason = format!("write_proactive_cont_error: {e}");
-                    break;
-                }
-                continue;
-            }
-        };
-
-        match msg {
-            WsMessage::Close => {
-                let _ = write_ws_with_timeout(write_ws_close_async(&mut writer)).await;
-                disconnect_reason = "client_close".to_string();
-                break;
-            }
-            WsMessage::Ping(payload) => {
-                if let Err(e) =
-                    write_ws_with_timeout(write_ws_pong_async(&mut writer, &payload)).await
-                {
-                    disconnect_reason = format!("write_pong_error: {e}");
-                    break;
-                }
-            }
-            WsMessage::Pong(_) => {}
-            WsMessage::Text(text) => {
-                let parsed: P1aClientControl = match serde_json::from_str(&text) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let err_msg = P1aServerMessage::error(format!("invalid control JSON: {e}"));
-                        if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
-                            disconnect_reason = format!("write_error_msg: {we}");
-                            break;
-                        }
-                        continue;
-                    }
                 };
-                let outgoing = orchestrator.handle_control(parsed).await;
-                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
-                    disconnect_reason = format!("write_control_error: {e}");
-                    break;
-                }
-            }
-            WsMessage::Binary(bytes) => {
-                let pcm_16k = match pcm_le_i16_bytes_to_f32(&bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Err(we) = write_ws_server_msg_async(
-                            &mut writer,
-                            &P1aServerMessage::error(e.to_string()),
-                        )
-                        .await
-                        {
-                            disconnect_reason = format!("write_pcm_err_error: {we}");
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                if pcm_16k.len() > AUDIO_IN_SAMPLES_PER_CHUNK * 2 {
-                    let err_msg = P1aServerMessage::error(format!(
-                        "audio frame has {} samples, expected <= {} (160 ms @ 16 kHz)",
-                        pcm_16k.len(),
-                        AUDIO_IN_SAMPLES_PER_CHUNK
-                    ));
-                    if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
-                        disconnect_reason = format!("write_frame_len_err_error: {we}");
+                match msg {
+                    WsMessage::Close => {
+                        let _ = write_ws_with_timeout(write_ws_close_async(&mut writer)).await;
+                        disconnect_reason = "client_close".to_string();
                         break;
                     }
-                    continue;
-                }
-                let outgoing = orchestrator
-                    .handle_audio_chunk(pcm_16k, ws_in_rx.is_empty())
-                    .await;
-                if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
-                    disconnect_reason = format!("write_chunk_output_error: {e}");
-                    break;
+                    WsMessage::Ping(payload) => {
+                        if let Err(e) =
+                            write_ws_with_timeout(write_ws_pong_async(&mut writer, &payload)).await
+                        {
+                            disconnect_reason = format!("write_pong_error: {e}");
+                            break;
+                        }
+                    }
+                    WsMessage::Pong(_) => {}
+                    WsMessage::Text(text) => {
+                        let parsed: P1aClientControl = match serde_json::from_str(&text) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let err_msg = P1aServerMessage::error(format!("invalid control JSON: {e}"));
+                                if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
+                                    disconnect_reason = format!("write_error_msg: {we}");
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let outgoing = shell.on_control(parsed);
+                        if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                            disconnect_reason = format!("write_control_error: {e}");
+                            break;
+                        }
+                    }
+                    WsMessage::Binary(bytes) => {
+                        let pcm_16k = match pcm_le_i16_bytes_to_f32(&bytes) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if let Err(we) = write_ws_server_msg_async(
+                                    &mut writer,
+                                    &P1aServerMessage::error(e.to_string()),
+                                )
+                                .await
+                                {
+                                    disconnect_reason = format!("write_pcm_err_error: {we}");
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        if pcm_16k.len() > AUDIO_IN_SAMPLES_PER_CHUNK * 2 {
+                            let err_msg = P1aServerMessage::error(format!(
+                                "audio frame has {} samples, expected <= {} (160 ms @ 16 kHz)",
+                                pcm_16k.len(),
+                                AUDIO_IN_SAMPLES_PER_CHUNK
+                            ));
+                            if let Err(we) = write_ws_server_msg_async(&mut writer, &err_msg).await {
+                                disconnect_reason = format!("write_frame_len_err_error: {we}");
+                                break;
+                            }
+                            continue;
+                        }
+                        let outgoing = shell.on_audio_chunk(pcm_16k, ws_in_rx.is_empty());
+                        if let Err(e) = write_push_batch_async(&mut writer, &outgoing).await {
+                            disconnect_reason = format!("write_chunk_output_error: {e}");
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
 
-    orchestrator.shutdown();
+    let is_active_owner = state.active_ws_epoch.load(Ordering::Acquire) == my_epoch;
+    let _ = shell.on_disconnected(my_epoch, disconnect_reason.clone(), is_active_owner);
     reader_task.abort();
     eprintln!("[serve-p1a ws#{my_epoch}] DISCONNECTED reason={disconnect_reason}");
-    state.event_logger.log(
-        my_epoch,
-        "disconnected",
-        json!({"reason": disconnect_reason}),
-    );
 }
 
 async fn handle_client_async(stream: TokioTcpStream, state: Arc<P1aServerState>) {
@@ -1886,12 +1502,12 @@ async fn handle_client_async(stream: TokioTcpStream, state: Arc<P1aServerState>)
 }
 
 /// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop on a bound `tokio::net::TcpListener`
-/// over any async [`P1aSessionPort`] implementation (production GPU worker or in-memory test adapter).
+/// over any 2-entry-point [`SessionPort`] implementation.
 #[cfg(test)]
 pub async fn serve_p1a_async(
     listener: TokioTcpListener,
     meta: P1aServerMetadata,
-    session: Arc<dyn P1aSessionPort>,
+    session: Arc<dyn SessionPort>,
     log_file: Option<PathBuf>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
@@ -1907,16 +1523,15 @@ pub async fn serve_p1a_async(
 }
 
 /// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop with an explicit
-/// [`P1aToolRuntimeHandle`] (custom `ToolRegistry`, pre-warmed `FillerAudioCache`, and timers).
+/// [`P1aToolRuntimeHandle`].
 pub async fn serve_p1a_async_with_tools(
     listener: TokioTcpListener,
     meta: P1aServerMetadata,
-    session: Arc<dyn P1aSessionPort>,
+    session: Arc<dyn SessionPort>,
     tool_runtime: P1aToolRuntimeHandle,
     log_file: Option<PathBuf>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
-    session.attach_pending_announcements(tool_runtime.background_hub.announcements().clone());
     let event_logger = Arc::new(EventLogger::open_with_harness(
         log_file,
         Arc::clone(&tool_runtime.harness),
@@ -1928,19 +1543,16 @@ pub async fn serve_p1a_async_with_tools(
         tool_runtime.flywheel_audio_max_mb,
     )?);
     let active_tcp_conns = Arc::new(AtomicUsize::new(0));
-    let active_ws_conns = Arc::new(AtomicUsize::new(0));
-    let harness_state = Arc::new(RwLock::new(P1aServerHarnessState::initial(
-        &meta,
-        &tool_runtime,
-    )));
+    let host_slot = Arc::new(Mutex::new(HostSlot::new(&meta, &tool_runtime)));
     let (epoch_tx, _epoch_rx) = watch::channel(0u64);
     let state = Arc::new(P1aServerState {
         meta,
+        started_at: Instant::now(),
         active_ws_epoch: Arc::new(AtomicU64::new(0)),
         epoch_tx,
-        active_connections: active_ws_conns,
         session_reload_gate: Arc::new(TokioRwLock::new(())),
-        harness_state,
+        host_slot,
+        pending_announcements_gauge: Arc::new(AtomicUsize::new(0)),
         event_logger,
         route_feature_dumper,
         flywheel_audio,
@@ -2006,12 +1618,12 @@ fn build_p1a_tokio_runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 /// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop on a standard `std::net::TcpListener`
-/// over any [`P1aSessionPort`] implementation (production GPU worker or in-memory test adapter).
+/// over any [`SessionPort`] implementation.
 #[cfg(test)]
 pub fn serve_p1a_listener(
     listener: TcpListener,
     meta: P1aServerMetadata,
-    session: Arc<dyn P1aSessionPort>,
+    session: Arc<dyn SessionPort>,
     log_file: Option<PathBuf>,
     shutdown: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
@@ -2080,12 +1692,11 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         config.backend_delegation.clone(),
         Arc::clone(&startup_harness),
     ));
-    let worker_announcements = background_hub.announcements().clone();
 
     let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
     let worker_stats = Arc::clone(&runtime_stats);
 
-    let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerCmd>();
+    let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerEnvelope>();
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ReadyMetadata>>(1);
 
     let tool_router_cfg = config.run_spec.tool_router_config();
@@ -2093,8 +1704,6 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let unified_pre_speak_active =
         tool_router_enabled && tool_router_cfg.routing_mode == ToolRoutingMode::UnifiedPreSpeak;
     let worker_tools_enabled = config.tools_enabled;
-    // In `UnifiedPreSpeak` mode, 2B main KV completely removes `<tools>` (clean 36-tok no-tool
-    // system prompt) so 2B never hallucinates `<tool_call>` XML; routing happens before speaking.
     let worker_tool_defs = compute_worker_tool_defs_for_harness(
         config.tools_enabled,
         &tool_registry,
@@ -2231,7 +1840,6 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
                 Ok(mut s) => {
                     s.set_live_mic_conditioner_config(worker_mic_cfg);
                     s.set_pre_speak_intercept(unified_pre_speak_active);
-                    s.attach_pending_announcements(worker_announcements);
                     s
                 }
                 Err(err) => {
@@ -2263,9 +1871,6 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.gates_path.display().to_string());
 
-    // Preserve CLI-supplied clause budgets in `meta.run_spec` so subsequent idle reloads can
-    // distinguish explicit CLI overrides from startup harness defaults; active clause limits are
-    // tracked in `P1aServerHarnessState` and surfaced via `/api/health`.
     let mut meta_run_spec = ready.run_spec.clone();
     meta_run_spec.first_clause_max_chars = config.run_spec.first_clause_max_chars;
     meta_run_spec.clause_max_chars = config.run_spec.clause_max_chars;
@@ -2332,8 +1937,8 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         flywheel_audio_max_mb: config.flywheel_audio_max_mb.max(1),
         harness: startup_harness,
     };
-    let session: Arc<dyn P1aSessionPort> =
-        Arc::new(WorkerP1aSessionPort::from_channel(cmd_tx, runtime_stats));
+    let session: Arc<dyn SessionPort> =
+        Arc::new(WorkerSessionPort::from_channel(cmd_tx, runtime_stats));
 
     let bind_addr = format!("{}:{}", config.host, config.port);
     let log_file_for_msg = effective_log_file.as_ref().map(|p| p.display().to_string());
@@ -2438,7 +2043,7 @@ mod tests {
         front: InMemoryP1aFrontModel,
         pre_speak_intercept: bool,
         audio_temperature: f32,
-    ) -> Arc<WorkerP1aSessionPort> {
+    ) -> Arc<WorkerSessionPort> {
         let mut live = LiveP1aSession::with_parts(
             front,
             DirectProbGateScorer::new(test_gate_cfg()),
@@ -2453,10 +2058,47 @@ mod tests {
             ..LiveMicConditionerConfig::default()
         });
         live.set_pre_speak_intercept(pre_speak_intercept);
-        Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn real worker"))
+        Arc::new(WorkerSessionPort::spawn(live).expect("spawn real worker"))
     }
 
-    fn spawn_idle_test_port(audio_temperature: f32) -> Arc<WorkerP1aSessionPort> {
+    async fn fetch_ctx_test(
+        port: &WorkerSessionPort,
+        max_turns: usize,
+    ) -> crate::live_session::ConversationContextSnapshot {
+        match port
+            .execute(SessionAction::FetchConversationContext {
+                purpose: crate::turn_core::ContextPurpose::UnifiedPreSpeakRoute {
+                    route_id: 0,
+                    turn_epoch: crate::turn_core::TurnEpoch(0),
+                },
+                max_turns,
+            })
+            .await
+            .expect("fetch conversation context")
+        {
+            SessionOutcome::ConversationContextFetched { snapshot, .. } => snapshot,
+            _ => panic!("expected ConversationContextFetched"),
+        }
+    }
+
+    async fn speak_direct_seed_test(
+        port: &WorkerSessionPort,
+        user_text: String,
+    ) -> Option<crate::live_session::LiveP1aChunkOutput> {
+        let mut core =
+            crate::turn_core::TurnStateCore::new(crate::turn_core::TurnCoreConfig::default());
+        let cap = core.mint_speak_cap_at_current_epoch_for_test(0);
+        match port
+            .execute(SessionAction::SpeakDirectFallback { cap, user_text })
+            .await
+            .expect("speak direct")
+        {
+            SessionOutcome::DirectSpeakOnset { output, .. } => output,
+            _ => panic!("expected DirectSpeakOnset"),
+        }
+    }
+
+    fn spawn_idle_test_port(audio_temperature: f32) -> Arc<WorkerSessionPort> {
         spawn_real_test_port(InMemoryP1aFrontModel::new([], []), false, audio_temperature)
     }
 
@@ -2682,19 +2324,60 @@ mod tests {
         ]);
         let front = InMemoryP1aFrontModel::new(signals, [utt]);
         let session = spawn_real_test_port(front, false, 0.4);
+        let mut core =
+            crate::turn_core::TurnStateCore::new(crate::turn_core::TurnCoreConfig::default());
         let sil = test_sil_f32();
         let voiced = test_voiced_f32();
-        for c in 0..4 {
-            let _ = session
-                .step_chunk(if c < 2 { sil.clone() } else { voiced.clone() })
-                .await
-                .unwrap();
+        let step_via_core =
+            |core: &mut crate::turn_core::TurnStateCore, pcm: Vec<f32>, now_ms: u64| {
+                let d = core.reduce(crate::turn_core::TurnEvent::Transport {
+                    now_ms,
+                    ingress: crate::turn_core::TransportIngress::AudioChunk16k {
+                        pcm_16k: pcm,
+                        inbound_queue_empty: true,
+                    },
+                });
+                match d.effects.into_iter().next().unwrap() {
+                    crate::turn_core::TurnEffect::Session(act) => act,
+                    _ => panic!("expected SessionAction::StepChunk"),
+                }
+            };
+        for c in 0..4u64 {
+            let act = step_via_core(
+                &mut core,
+                if c < 2 { sil.clone() } else { voiced.clone() },
+                c * 160,
+            );
+            let outcome = session.execute(act).await.unwrap();
+            let _ = core.reduce(crate::turn_core::TurnEvent::SessionDone {
+                now_ms: c * 160 + 10,
+                outcome,
+            });
         }
         // Chunk 4: SPEAK_ONSET (enters SPEAKING); chunk 5: YIELD_BARGE_IN (completed_turns=1, barge_in_total=1).
-        let onset = session.step_chunk(sil).await.unwrap();
-        assert_eq!(onset.event.as_deref(), Some("SPEAK_ONSET"));
-        let barge = session.step_chunk(voiced).await.unwrap();
-        assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
+        let act4 = step_via_core(&mut core, sil, 640);
+        let out4 = session.execute(act4).await.unwrap();
+        let onset_ev = match &out4 {
+            SessionOutcome::ChunkStepped { output, .. } => output.event.clone(),
+            _ => None,
+        };
+        assert_eq!(onset_ev.as_deref(), Some("SPEAK_ONSET"));
+        let _ = core.reduce(crate::turn_core::TurnEvent::SessionDone {
+            now_ms: 650,
+            outcome: out4,
+        });
+
+        let act5 = step_via_core(&mut core, voiced, 800);
+        let out5 = session.execute(act5).await.unwrap();
+        let barge_ev = match &out5 {
+            SessionOutcome::ChunkStepped { output, .. } => output.event.clone(),
+            _ => None,
+        };
+        assert_eq!(barge_ev.as_deref(), Some("YIELD_BARGE_IN"));
+        let _ = core.reduce(crate::turn_core::TurnEvent::SessionDone {
+            now_ms: 810,
+            outcome: out5,
+        });
 
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
         let tool_runtime = P1aToolRuntimeHandle::default();
@@ -2716,17 +2399,17 @@ mod tests {
             tools_enabled: true,
             tool_count: 1,
         };
-        let harness_state = Arc::new(RwLock::new(P1aServerHarnessState::initial(
-            &meta,
-            &tool_runtime,
-        )));
+        let mut slot = HostSlot::new(&meta, &tool_runtime);
+        slot.enter_session();
+        slot.enter_session();
         let state = P1aServerState {
             meta,
+            started_at: Instant::now(),
             active_ws_epoch: Arc::new(AtomicU64::new(1)),
             epoch_tx,
-            active_connections: Arc::new(AtomicUsize::new(2)),
             session_reload_gate: Arc::new(TokioRwLock::new(())),
-            harness_state,
+            host_slot: Arc::new(Mutex::new(slot)),
+            pending_announcements_gauge: Arc::new(AtomicUsize::new(0)),
             event_logger: logger,
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
@@ -2786,17 +2469,16 @@ mod tests {
         };
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
         let tool_runtime = P1aToolRuntimeHandle::default();
-        let harness_state = Arc::new(RwLock::new(P1aServerHarnessState::initial(
-            &meta,
-            &tool_runtime,
-        )));
+        let mut slot = HostSlot::new(&meta, &tool_runtime);
+        slot.enter_session();
         let state = P1aServerState {
             meta: meta.clone(),
+            started_at: Instant::now(),
             active_ws_epoch: Arc::new(AtomicU64::new(1)),
             epoch_tx,
-            active_connections: Arc::new(AtomicUsize::new(1)),
             session_reload_gate: Arc::new(TokioRwLock::new(())),
-            harness_state,
+            host_slot: Arc::new(Mutex::new(slot)),
+            pending_announcements_gauge: Arc::new(AtomicUsize::new(0)),
             event_logger: Arc::new(EventLogger::open(None).unwrap()),
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
@@ -2978,7 +2660,7 @@ mod tests {
     }
 
     impl LoopbackServer {
-        fn start(session: Arc<dyn P1aSessionPort>) -> Self {
+        fn start(session: Arc<dyn SessionPort>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback 127.0.0.1:0");
             let addr = listener.local_addr().expect("local_addr");
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -3118,7 +2800,7 @@ mod tests {
         front.set_asr_transcripts(["请问今天天气"]);
         let port = spawn_real_test_port(front, false, 0.4);
 
-        let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>);
+        let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn SessionPort>);
 
         // 1. Verify GET /api/health returns typed P1aHealthResponse.
         {
@@ -3261,7 +2943,7 @@ mod tests {
     #[test]
     fn loopback_ws_new_connection_supersedes_previous_session_with_superseded_frame() {
         let port = spawn_idle_test_port(0.4);
-        let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>);
+        let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn SessionPort>);
 
         let mut client1 = TestWsClient::connect(server.addr, "AAAAAAAAAAAAAAAAAAAAAA==");
         match client1.recv_server_msg() {
@@ -3301,7 +2983,7 @@ mod tests {
         let mut front = InMemoryP1aFrontModel::new([], []);
         front.set_next_encode_error("simulated gpu fault");
         let port = spawn_real_test_port(front, false, 0.4);
-        let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>);
+        let server = LoopbackServer::start(Arc::clone(&port) as Arc<dyn SessionPort>);
 
         let mut ws = TestWsClient::connect(server.addr, "CCCCCCCCCCCCCCCCCCCCCC==");
         assert!(matches!(
@@ -3374,12 +3056,12 @@ mod tests {
     }
 
     impl AsyncLoopbackServer {
-        async fn start(session: Arc<dyn P1aSessionPort>) -> Self {
+        async fn start(session: Arc<dyn SessionPort>) -> Self {
             Self::start_with_tools(session, P1aToolRuntimeHandle::default()).await
         }
 
         async fn start_with_tools(
-            session: Arc<dyn P1aSessionPort>,
+            session: Arc<dyn SessionPort>,
             tool_runtime: P1aToolRuntimeHandle,
         ) -> Self {
             let mut meta = test_metadata();
@@ -3388,7 +3070,7 @@ mod tests {
         }
 
         async fn start_with_meta_and_tools(
-            session: Arc<dyn P1aSessionPort>,
+            session: Arc<dyn SessionPort>,
             meta: P1aServerMetadata,
             tool_runtime: P1aToolRuntimeHandle,
             log_file: Option<PathBuf>,
@@ -3572,7 +3254,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -3643,7 +3325,7 @@ mod tests {
     #[tokio::test]
     async fn async_loopback_new_connection_immediately_supersedes_idle_previous_client() {
         let port = spawn_idle_test_port(0.4);
-        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
+        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn SessionPort>).await;
 
         let mut client1 = AsyncTestWsClient::connect(server.addr, "EEEEEEEEEEEEEEEEEEEEEE==").await;
         assert!(matches!(
@@ -3687,7 +3369,7 @@ mod tests {
     #[tokio::test]
     async fn async_loopback_cancel_task_and_confirm_tool_controls_roundtrip_and_dispatch() {
         let port = spawn_idle_test_port(0.4);
-        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn P1aSessionPort>).await;
+        let server = AsyncLoopbackServer::start(Arc::clone(&port) as Arc<dyn SessionPort>).await;
 
         let mut ws = AsyncTestWsClient::connect(server.addr, "GGGGGGGGGGGGGGGGGGGGGG==").await;
         assert!(matches!(
@@ -3771,7 +3453,7 @@ mod tests {
     async fn async_loopback_full_legacy_protocol_and_worker_thread_isolation_work_end_to_end() {
         use crate::p1a_stepper::{ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance};
 
-        // Verify generalized WorkerP1aSessionPort::spawn_in_memory bridges tokio async calls to a
+        // Verify generalized WorkerSessionPort::spawn_in_memory bridges tokio async calls to a
         // dedicated blocking std::thread owning a real LiveP1aSession<InMemoryP1aFrontModel, DirectProbGateScorer>.
         let gate_cfg = P1aGateConfigV2 {
             speak_confirm_chunks: 1,
@@ -3796,7 +3478,7 @@ mod tests {
         front.set_asr_transcripts(["现在几点了"]);
 
         let worker_port = Arc::new(
-            WorkerP1aSessionPort::spawn_in_memory(
+            WorkerSessionPort::spawn_in_memory(
                 front,
                 gate_cfg,
                 SpeakMode::ClauseAudio,
@@ -3807,7 +3489,7 @@ mod tests {
             .expect("spawn in-memory worker"),
         );
         let server =
-            AsyncLoopbackServer::start(Arc::clone(&worker_port) as Arc<dyn P1aSessionPort>).await;
+            AsyncLoopbackServer::start(Arc::clone(&worker_port) as Arc<dyn SessionPort>).await;
 
         let mut ws = AsyncTestWsClient::connect(server.addr, "HHHHHHHHHHHHHHHHHHHHHH==").await;
         assert!(matches!(
@@ -3941,7 +3623,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -4028,7 +3710,7 @@ mod tests {
             other => panic!("expected second-round binary audio, got {other:?}"),
         }
 
-        let ctx = port.recent_conversation_context(8).await.unwrap();
+        let ctx = fetch_ctx_test(&port, 8).await;
         assert!(ctx.recent_entries.iter().any(|e| matches!(
             e,
             LiveHistoryEntry::ToolInteraction {
@@ -4102,7 +3784,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -4231,7 +3913,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -4298,7 +3980,7 @@ mod tests {
         );
 
         // Verify G1 cancelled <tool_response> was written into real LiveTextHistory with no spoken reply.
-        let ctx = port.recent_conversation_context(8).await.unwrap();
+        let ctx = fetch_ctx_test(&port, 8).await;
         assert!(ctx.recent_entries.iter().any(|e| matches!(
             e,
             LiveHistoryEntry::ToolInteraction {
@@ -4369,7 +4051,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -4426,7 +4108,7 @@ mod tests {
             other => panic!("expected Cancelled on reject, got {other:?}"),
         }
         assert_eq!(exec_count.load(Ordering::Acquire), 0);
-        let ctx_after_reject = port.recent_conversation_context(8).await.unwrap();
+        let ctx_after_reject = fetch_ctx_test(&port, 8).await;
         assert!(ctx_after_reject.recent_entries.iter().any(|e| matches!(
             e,
             LiveHistoryEntry::ToolInteraction {
@@ -4618,7 +4300,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -4631,10 +4313,7 @@ mod tests {
         // Seed 6 real QA turns into LiveTextHistory after initial WS connect reset so we verify
         // only the last 5 turns are sent to Capability provider (with zero audio).
         for i in 1..=6 {
-            let out = port
-                .speak_direct_for_suppressed_tool(0, format!("历史问{i}"))
-                .await
-                .unwrap();
+            let out = speak_direct_seed_test(&port, format!("历史问{i}")).await;
             assert!(out.is_some());
         }
 
@@ -4847,7 +4526,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -5027,7 +4706,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -5159,7 +4838,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             tool_runtime,
         )
         .await;
@@ -5201,11 +4880,7 @@ mod tests {
             }
         ));
         assert!(
-            port.recent_conversation_context(8)
-                .await
-                .unwrap()
-                .recent_entries
-                .is_empty(),
+            fetch_ctx_test(&port, 8).await.recent_entries.is_empty(),
             "ws#2 connect must reset LiveP1aSession history"
         );
         assert_eq!(bg_hub.running_count(), 0);
@@ -5270,7 +4945,7 @@ mod tests {
         let port = spawn_real_test_port(front, false, 0.4);
 
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             P1aToolRuntimeHandle::default(),
         )
         .await;
@@ -5305,7 +4980,7 @@ mod tests {
             }
         }
         assert!(matches!(ws.recv_raw().await, Some(WsMessage::Binary(_))));
-        let ctx = port.recent_conversation_context(8).await.unwrap();
+        let ctx = fetch_ctx_test(&port, 8).await;
         assert_eq!(ctx.recent_entries.len(), 1);
         assert!(matches!(
             &ctx.recent_entries[0],
@@ -5361,7 +5036,7 @@ mod tests {
         let mut meta = test_metadata();
         meta.tools_enabled = false;
         let log_for_server = log_path.clone();
-        let port_for_server = Arc::clone(&port) as Arc<dyn P1aSessionPort>;
+        let port_for_server = Arc::clone(&port) as Arc<dyn SessionPort>;
         let handle = tokio::spawn(async move {
             serve_p1a_async_with_tools(
                 listener,
@@ -5526,7 +5201,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server_ts = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             runtime_ts,
         )
         .await;
@@ -5631,7 +5306,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server_pa = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port_pa) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port_pa) as Arc<dyn SessionPort>,
             runtime_pa,
         )
         .await;
@@ -5765,7 +5440,7 @@ mod tests {
         let mut meta = test_metadata();
         meta.tools_enabled = false;
         let log_for_server = log_path.clone();
-        let port_for_server = Arc::clone(&port) as Arc<dyn P1aSessionPort>;
+        let port_for_server = Arc::clone(&port) as Arc<dyn SessionPort>;
         let server_task = tokio::spawn(async move {
             serve_p1a_async_with_tools(
                 listener,
@@ -5810,13 +5485,13 @@ mod tests {
         }
 
         // Wait up to 1s for rolling Session summary backfill to land in LiveTextHistory.
-        let mut ctx = port.recent_conversation_context(8).await.unwrap();
+        let mut ctx = fetch_ctx_test(&port, 8).await;
         for _ in 0..20 {
             if ctx.session_summary.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
-            ctx = port.recent_conversation_context(8).await.unwrap();
+            ctx = fetch_ctx_test(&port, 8).await;
         }
         assert!(
             ctx.session_summary
@@ -5962,7 +5637,7 @@ mod tests {
         let server_task = tokio::spawn(serve_p1a_async_with_tools(
             listener,
             test_metadata(),
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             runtime,
             Some(log_path.clone()),
             Some(shutdown_rx),
@@ -6236,7 +5911,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             runtime,
         )
         .await;
@@ -6457,7 +6132,7 @@ mod tests {
         });
         live.set_pre_speak_intercept(true);
 
-        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn real worker"));
+        let port = Arc::new(WorkerSessionPort::spawn(live).expect("spawn real worker"));
         let captured_cancel = Arc::new(Mutex::new(None));
         let provider = Arc::new(HangingSecondClauseProvider {
             cfg: ModelEscalationConfig {
@@ -6485,7 +6160,7 @@ mod tests {
             ..P1aToolRuntimeHandle::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             runtime,
         )
         .await;
@@ -6570,7 +6245,7 @@ mod tests {
         );
 
         // LiveTextHistory MUST contain ONLY the spoken clause 1 prefix — NEVER queued clause 2!
-        let ctx = port.recent_conversation_context(8).await.unwrap();
+        let ctx = fetch_ctx_test(&port, 8).await;
         let qa_turns: Vec<(String, String)> = ctx
             .recent_entries
             .into_iter()
@@ -6664,7 +6339,7 @@ mod tests {
         let _ = std::fs::remove_file(&log_path);
 
         let port = Arc::new(
-            WorkerP1aSessionPort::spawn_in_memory(
+            WorkerSessionPort::spawn_in_memory(
                 InMemoryP1aFrontModel::new(vec![ScriptedChunkSignal::default(); 4], []),
                 P1aGateConfigV2::default(),
                 SpeakMode::ClauseAudio,
@@ -6675,7 +6350,7 @@ mod tests {
             .unwrap(),
         );
         let server = AsyncLoopbackServer::start_with_meta_and_tools(
-            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            Arc::clone(&port) as Arc<dyn SessionPort>,
             test_metadata(),
             P1aToolRuntimeHandle::default(),
             Some(log_path.clone()),
@@ -6866,7 +6541,7 @@ mod tests {
             enabled: false,
             ..LiveMicConditionerConfig::default()
         });
-        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn real worker"));
+        let port = Arc::new(WorkerSessionPort::spawn(live).expect("spawn real worker"));
 
         let router = Arc::new(SystemOneToolRouter::with_harness(
             ToolRouterConfig::disabled(),
@@ -7064,7 +6739,7 @@ mod tests {
             enabled: false,
             ..LiveMicConditionerConfig::default()
         });
-        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn worker"));
+        let port = Arc::new(WorkerSessionPort::spawn(live).expect("spawn worker"));
         let tool_runtime = P1aToolRuntimeHandle {
             harness: Arc::clone(&h1),
             ..P1aToolRuntimeHandle::default()
@@ -7182,7 +6857,7 @@ mod tests {
             enabled: false,
             ..LiveMicConditionerConfig::default()
         });
-        let port = Arc::new(WorkerP1aSessionPort::spawn(live).expect("spawn worker"));
+        let port = Arc::new(WorkerSessionPort::spawn(live).expect("spawn worker"));
         let router = Arc::new(SystemOneToolRouter::with_harness(
             ToolRouterConfig::disabled(),
             Arc::clone(&h1),
