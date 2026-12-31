@@ -1,10 +1,10 @@
-//! Request-owned incremental language cache and deep-copied conversation checkpoints.
+//! Request-owned incremental language cache and O(1) COW conversation checkpoints.
 use super::ops::LayerState;
 use burn::tensor::Tensor;
 use omni_r2t2::{Error, Result};
 
 impl LayerState {
-    pub(super) fn deep_clone(&self) -> Self {
+    pub(super) fn cow_clone(&self) -> Self {
         match self {
             Self::Conv(history) => Self::Conv(history.as_ref().map(|t| {
                 let [b, h, ctx] = t.dims();
@@ -15,20 +15,19 @@ impl LayerState {
                         .slice_assign([0..b, 0..h, 0..ctx], t.clone())
                 }
             })),
-            Self::PagedAttention(history) => Self::PagedAttention(history.deep_clone()),
-            Self::WindowedAttention(history) => {
-                Self::WindowedAttention(history.copy_range(0, history.len()))
-            }
+            Self::PagedAttention(history) => Self::PagedAttention(history.cow_clone()),
+            Self::WindowedAttention(history) => Self::WindowedAttention(history.clone()),
         }
     }
 }
 
-/// Self-contained deep-copied snapshot of a linear `TextCache`
+/// Self-contained copy-on-write snapshot of a linear `TextCache`
 /// (`Conversation checkpoint`, ADR-0022).
 ///
-/// Restoring from a snapshot performs another deep copy so the snapshot
-/// remains immutable and reusable across multiple restores without sharing
-/// mutable paged-KV buffers.
+/// Immutable paged-KV prefixes are shared in O(1) via `Arc` page tables with
+/// per-page reference counts; only a shared page actually modified by a later
+/// write is copy-on-written on demand, while small convolution states remain
+/// eagerly write-isolated.
 pub struct TextCacheSnapshot {
     model_id: u64,
     length: usize,
@@ -41,6 +40,28 @@ impl TextCacheSnapshot {
     }
     pub fn is_empty(&self) -> bool {
         self.length == 0
+    }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
+    /// Total GPU copy-on-write page copies accumulated across paged-KV pools in this snapshot.
+    pub fn paged_cow_page_copies(&self) -> u64 {
+        self.layers
+            .iter()
+            .filter_map(|layer| match layer {
+                LayerState::PagedAttention(dc) => Some(dc.cow_page_copies()),
+                _ => None,
+            })
+            .sum()
+    }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
+    /// Number of paged-attention layers whose underlying page pool is currently shared (`strong_count > 1`).
+    pub fn paged_shared_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|layer| match layer {
+                LayerState::PagedAttention(dc) => dc.paged_pool_refcount() > 1,
+                _ => false,
+            })
+            .count()
     }
 }
 
@@ -67,6 +88,36 @@ impl TextCache {
 
     pub fn is_empty(&self) -> bool {
         self.length == 0
+    }
+
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
+    /// Total GPU copy-on-write page copies accumulated across paged-KV pools in this cache.
+    pub fn paged_cow_page_copies(&self) -> u64 {
+        let CacheStorage::Linear(layers) = &self.storage else {
+            return 0;
+        };
+        layers
+            .iter()
+            .filter_map(|layer| match layer {
+                LayerState::PagedAttention(dc) => Some(dc.cow_page_copies()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
+    /// Number of paged-attention layers whose underlying page pool is currently shared (`strong_count > 1`).
+    pub fn paged_shared_layer_count(&self) -> usize {
+        let CacheStorage::Linear(layers) = &self.storage else {
+            return 0;
+        };
+        layers
+            .iter()
+            .filter(|layer| match layer {
+                LayerState::PagedAttention(dc) => dc.paged_pool_refcount() > 1,
+                _ => false,
+            })
+            .count()
     }
 
     fn clear_states(states: &mut [LayerState]) {
@@ -98,7 +149,7 @@ impl TextCache {
         self.length = 0;
     }
 
-    /// Capture an immutable deep-copied `Conversation checkpoint` of a linear cache.
+    /// Capture an immutable O(1) COW `Conversation checkpoint` of a linear cache.
     ///
     /// Returns an error when called on non-`Linear` (`Looped`) cache storage.
     pub fn snapshot(&self) -> Result<TextCacheSnapshot> {
@@ -110,14 +161,15 @@ impl TextCache {
         Ok(TextCacheSnapshot {
             model_id: self.model_id,
             length: self.length,
-            layers: layers.iter().map(LayerState::deep_clone).collect(),
+            layers: layers.iter().map(LayerState::cow_clone).collect(),
         })
     }
 
-    /// Restore this linear cache from a previously captured `TextCacheSnapshot`.
+    /// Restore this linear cache from a previously captured `TextCacheSnapshot` in O(1).
     ///
-    /// Deep-copies all layer states so `snapshot` can be restored repeatedly
-    /// without cross-talk or mutable paged-KV aliasing.
+    /// Releasing this cache's previous pages first returns any diverged pages to the
+    /// shared pool; subsequent writes copy-on-write only modified shared pages so
+    /// `snapshot` remains immutable and reusable across arbitrary restores.
     pub fn restore_from(&mut self, snapshot: &TextCacheSnapshot) -> Result<()> {
         if self.model_id != snapshot.model_id {
             return Err(Error::Inference(
@@ -134,7 +186,8 @@ impl TextCache {
                 "TextCache::restore_from layer count mismatch".into(),
             ));
         }
-        *layers = snapshot.layers.iter().map(LayerState::deep_clone).collect();
+        layers.clear();
+        layers.extend(snapshot.layers.iter().map(LayerState::cow_clone));
         self.length = snapshot.length;
         Ok(())
     }

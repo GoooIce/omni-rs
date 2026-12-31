@@ -33,6 +33,10 @@ use std::{
 pub(super) static NEXT_MODEL: AtomicU64 = AtomicU64::new(1);
 pub(super) const PREFIX: &str = "model.language_model";
 
+/// Maximum sequence length processed in a single GPU dispatch so Apple Metal
+/// attention kernels stay strictly within the 32 KiB threadgroup shared-memory limit.
+pub const METAL_SAFE_PREFILL_CHUNK: usize = 24;
+
 /// The official text backbone, also used to accept projected media embeddings.
 pub struct TextModel {
     id: u64,
@@ -156,23 +160,24 @@ impl TextModel {
         self.forward_embeddings(self.embed_tokens(ids)?, cache)
     }
 
-    pub fn forward_embeddings(&self, mut x: Tensor<3>, cache: &mut TextCache) -> Result<Tensor<3>> {
-        let [batch, n, width] = x.dims();
-        if cache.model_id != self.id {
-            return Err(Error::Inference(
-                "text cache belongs to a different model".into(),
-            ));
-        }
-        if batch != 1 || n == 0 || width != self.config.hidden_size {
-            return Err(Error::Inference("invalid text embedding shape".into()));
-        }
-        if n > self
-            .config
-            .max_position_embeddings
-            .saturating_sub(cache.length)
+    fn should_chunk_prefill(&self, x: &Tensor<3>, n: usize) -> bool {
+        #[cfg(any(feature = "wgpu", feature = "metal"))]
         {
-            return Err(Error::Inference("LFM3 context limit exceeded".into()));
+            n > METAL_SAFE_PREFILL_CHUNK && omni_kernel::device(&x.device()).is_some()
         }
+        #[cfg(not(any(feature = "wgpu", feature = "metal")))]
+        {
+            let _ = (x, n);
+            false
+        }
+    }
+
+    fn forward_embeddings_chunk(
+        &self,
+        mut x: Tensor<3>,
+        cache: &mut TextCache,
+    ) -> Result<Tensor<3>> {
+        let [_, n, _] = x.dims();
         if let Some(adapter) = &self.loop_adapter {
             return self.forward_looped(adapter, x, cache);
         }
@@ -199,6 +204,43 @@ impl TextModel {
         cache.length += n;
         let dtype = tensor::dtype(&x);
         Ok(self.final_norm.forward(x, dtype))
+    }
+
+    pub fn forward_embeddings(&self, x: Tensor<3>, cache: &mut TextCache) -> Result<Tensor<3>> {
+        let [batch, n, width] = x.dims();
+        if cache.model_id != self.id {
+            return Err(Error::Inference(
+                "text cache belongs to a different model".into(),
+            ));
+        }
+        if batch != 1 || n == 0 || width != self.config.hidden_size {
+            return Err(Error::Inference("invalid text embedding shape".into()));
+        }
+        if n > self
+            .config
+            .max_position_embeddings
+            .saturating_sub(cache.length)
+        {
+            return Err(Error::Inference("LFM3 context limit exceeded".into()));
+        }
+        if self.should_chunk_prefill(&x, n) {
+            let mut chunks = Vec::with_capacity(n.div_ceil(METAL_SAFE_PREFILL_CHUNK));
+            let mut pos = 0;
+            while pos < n {
+                let end = (pos + METAL_SAFE_PREFILL_CHUNK).min(n);
+                let slice = x.clone().slice([0..1, pos..end, 0..width]);
+                chunks.push(self.forward_embeddings_chunk(slice, cache)?);
+                pos = end;
+            }
+            return Ok(Tensor::cat(chunks, 1));
+        }
+        self.forward_embeddings_chunk(x, cache)
+    }
+
+    /// Prefill arbitrary-length embeddings into `cache`, transparently slicing
+    /// sequences longer than `METAL_SAFE_PREFILL_CHUNK` on GPU backends.
+    pub fn prefill_embeddings(&self, x: Tensor<3>, cache: &mut TextCache) -> Result<Tensor<3>> {
+        self.forward_embeddings(x, cache)
     }
 
     pub fn logits(&self, hidden: Tensor<3>) -> Tensor<3> {

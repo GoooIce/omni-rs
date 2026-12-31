@@ -584,7 +584,7 @@ pub(crate) fn try_rope_bnhd_f16(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Fused Single-Token ShortConv Decode (n == 1, no bias): 1 dispatch -> (out, next_state)
+// 5. Fused ShortConv Step (n in 1..=4, no bias): 1 dispatch -> (out, next_state)
 // ---------------------------------------------------------------------------
 
 #[cube(launch_unchecked)]
@@ -623,6 +623,62 @@ fn short_conv_decode_f16_kernel(
     }
 }
 
+#[cube(launch_unchecked)]
+fn short_conv_step_f16_kernel(
+    projected: &Tensor<f16>,
+    state: &Tensor<f16>,
+    weight: &Tensor<f16>,
+    out: &mut Tensor<f16>,
+    next_state: &mut Tensor<f16>,
+    #[comptime] n: usize,
+    #[comptime] h: usize,
+    #[comptime] ctx: usize,
+) {
+    let ch = ABSOLUTE_POS;
+    if ch < h {
+        let kernel = comptime!(ctx + 1usize);
+        let seq_len = comptime!(ctx + n);
+        let s_base = ch * ctx;
+        let w_base = ch * kernel;
+
+        let mut seq = Array::<f16>::new(seq_len);
+        let mut w = Array::<f32>::new(kernel);
+        #[unroll]
+        for k in 0..ctx {
+            seq[k] = state[s_base + k];
+        }
+        #[unroll]
+        for k in 0..kernel {
+            w[k] = f32::cast_from(weight[w_base + k]);
+        }
+
+        let mut c_vals = Array::<f16>::new(n);
+        #[unroll]
+        for t in 0..n {
+            let p_base = t * (3usize * h);
+            let b_val = projected[p_base + ch];
+            c_vals[t] = projected[p_base + h + ch];
+            let v_val = projected[p_base + 2usize * h + ch];
+            seq[ctx + t] = b_val * v_val;
+        }
+
+        #[unroll]
+        for t in 0..n {
+            let mut acc = 0.0f32;
+            #[unroll]
+            for k in 0..kernel {
+                acc += f32::cast_from(seq[t + k]) * w[k];
+            }
+            out[t * h + ch] = c_vals[t] * f16::cast_from(acc);
+        }
+
+        #[unroll]
+        for j in 0..ctx {
+            next_state[s_base + j] = seq[n + j];
+        }
+    }
+}
+
 fn raw_short_conv_decode_f16(
     projected: CubeTensor,
     state: CubeTensor,
@@ -631,13 +687,14 @@ fn raw_short_conv_decode_f16(
     let projected = burn_cubecl::kernel::into_contiguous(projected);
     let state = burn_cubecl::kernel::into_contiguous(state);
     let weight = burn_cubecl::kernel::into_contiguous(weight);
+    let n = projected.meta.shape()[1];
     let h = state.meta.shape()[1];
     let ctx = state.meta.shape()[2];
     let out = CubeTensor::new_contiguous(
         projected.client.clone(),
         projected.device.clone(),
-        Shape::new([1, 1, h]),
-        projected.client.empty(h * 2),
+        Shape::new([1, n, h]),
+        projected.client.empty(n * h * 2),
         DType::F16,
     );
     let next_state = CubeTensor::new_contiguous(
@@ -647,22 +704,63 @@ fn raw_short_conv_decode_f16(
         projected.client.empty(h * ctx * 2),
         DType::F16,
     );
-    // SAFETY: validated F16 projected [1, 1, 3*h], state [1, h, ctx], weight [h, 1, ctx+1], ctx >= 1.
+    // SAFETY: validated F16 projected [1, n, 3*h] (n in 1..=4), state [1, h, ctx],
+    // weight [h, 1, ctx+1], ctx in 1..=16, and h.div_ceil(256) <= 65_535.
     unsafe {
-        short_conv_decode_f16_kernel::launch_unchecked(
-            &projected.client,
-            CubeCount::Static(h.div_ceil(256) as u32, 1, 1),
-            CubeDim::new_1d(256),
-            projected.clone().into_tensor_arg(),
-            state.into_tensor_arg(),
-            weight.into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            next_state.clone().into_tensor_arg(),
-            h,
-            ctx,
-        );
+        if n == 1 {
+            short_conv_decode_f16_kernel::launch_unchecked(
+                &projected.client,
+                CubeCount::Static(h.div_ceil(256) as u32, 1, 1),
+                CubeDim::new_1d(256),
+                projected.clone().into_tensor_arg(),
+                state.into_tensor_arg(),
+                weight.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                next_state.clone().into_tensor_arg(),
+                h,
+                ctx,
+            );
+        } else {
+            short_conv_step_f16_kernel::launch_unchecked(
+                &projected.client,
+                CubeCount::Static(h.div_ceil(256) as u32, 1, 1),
+                CubeDim::new_1d(256),
+                projected.clone().into_tensor_arg(),
+                state.into_tensor_arg(),
+                weight.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                next_state.clone().into_tensor_arg(),
+                n,
+                h,
+                ctx,
+            );
+        }
     }
     [out, next_state]
+}
+
+pub(crate) fn can_short_conv_decode_f16(
+    projected: &BurnTensor<3>,
+    weight: &BurnTensor<3>,
+    ctx: usize,
+) -> bool {
+    if omni_kernel::device(&projected.device()).is_none()
+        || projected.device() != weight.device()
+        || projected.dtype() != DType::F16
+        || weight.dtype() != DType::F16
+    {
+        return false;
+    }
+    let [bp, np, w3] = projected.dims();
+    let [wh, wg, wk] = weight.dims();
+    bp == 1
+        && (1..=4).contains(&np)
+        && wh > 0
+        && wh.div_ceil(256) <= 65_535
+        && w3 == 3 * wh
+        && (1..=16).contains(&ctx)
+        && wg == 1
+        && wk == ctx + 1
 }
 
 pub(crate) fn try_short_conv_decode_f16(
@@ -670,29 +768,16 @@ pub(crate) fn try_short_conv_decode_f16(
     state: &BurnTensor<3>,
     weight: &BurnTensor<3>,
 ) -> Option<(BurnTensor<3>, BurnTensor<3>)> {
-    if omni_kernel::device(&projected.device()).is_none()
-        || projected.dtype() != DType::F16
-        || state.dtype() != DType::F16
-        || weight.dtype() != DType::F16
-    {
-        return None;
-    }
-    let [bp, np, w3] = projected.dims();
     let [bs, h, ctx] = state.dims();
-    let [wh, wg, wk] = weight.dims();
-    if bp != 1
-        || np != 1
+    if !can_short_conv_decode_f16(projected, weight, ctx)
+        || state.device() != projected.device()
+        || state.dtype() != DType::F16
         || bs != 1
-        || h == 0
-        || w3 != 3 * h
-        || ctx == 0
-        || ctx > 16
-        || wh != h
-        || wg != 1
-        || wk != ctx + 1
+        || h != weight.dims()[0]
     {
         return None;
     }
+    let np = projected.dims()[1];
     let [out, next_state] = omni_kernel::dispatch2(
         "lfm3_short_conv_decode_f16",
         [
@@ -700,7 +785,7 @@ pub(crate) fn try_short_conv_decode_f16(
             state.clone().into_dispatch(),
             weight.clone().into_dispatch(),
         ],
-        [Shape::new([1, 1, h]), Shape::new([1, h, ctx])],
+        [Shape::new([1, np, h]), Shape::new([1, h, ctx])],
         [DType::F16, DType::F16],
         |[p, s, w]| raw_short_conv_decode_f16(p, s, w),
     )?;

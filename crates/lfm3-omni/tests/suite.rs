@@ -31,6 +31,7 @@ mod speech_native_queue;
 mod stable_metal;
 mod stable_text;
 mod stop_barrier;
+mod text_hotpath;
 mod text_reference;
 mod video_reference;
 mod vision_encoder_reference;
