@@ -44,7 +44,7 @@ use crate::{
         MAX_ESCALATION_HISTORY_TURNS, UserUtteranceSignals,
         classify_conversation_context_with_harness,
     },
-    p1a_event_log::{EventLogger, FlywheelAudioRecorder},
+    p1a_event_log::{EventLogger, FlywheelAudioRecorder, InterfaceMismatchKind},
     p1a_protocol::{
         AsyncTaskStatus, P1aClientControl, P1aServerMessage, ToolExecMode, ToolSideEffect,
     },
@@ -52,14 +52,14 @@ use crate::{
     protocol::{AUDIO_IN_SAMPLES_PER_CHUNK, CHUNK_MS},
     tool_router::{
         REQUEST_TOOL_TRIGGER_NAME, ToolCatalogEntry, ToolRouteDecision, ToolRouteRequest,
-        ToolRoutingMode, UnifiedRouteTarget, format_lfm3_tool_call_xml,
-        format_recent_history_snippets_with_harness, is_empty_or_punctuation_only, l2_norm_f32,
-        tool_spec_requires_arguments,
+        ToolRoutingMode, UnifiedRouteTarget, classify_tool_router_interface_mismatch,
+        format_lfm3_tool_call_xml, format_recent_history_snippets_with_harness,
+        is_empty_or_punctuation_only, l2_norm_f32, tool_spec_requires_arguments,
     },
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, ConfirmResolution, FillerKind, ForegroundToolTrigger,
         GateDecision, ParsedToolCall, SideEffectGate, ToolExecutor,
-        builtin_tool_matches_user_intent, trim_tool_response,
+        builtin_tool_matches_user_intent, trim_tool_response, validate_tool_call_arguments,
     },
 };
 
@@ -129,6 +129,7 @@ pub(crate) struct TurnOrchestrator {
     active_ws_epoch: Arc<AtomicU64>,
     tools_enabled: bool,
     current_turn_epoch: AtomicU64,
+    uplink_dropped_chunks_total: AtomicU64,
     active_tool: Mutex<Option<ActiveForegroundTool>>,
     active_escalation: Mutex<Option<ActiveForegroundEscalation>>,
     side_effect_gate: Mutex<SideEffectGate>,
@@ -189,6 +190,7 @@ impl TurnOrchestrator {
             active_ws_epoch,
             tools_enabled,
             current_turn_epoch: AtomicU64::new(0),
+            uplink_dropped_chunks_total: AtomicU64::new(0),
             active_tool: Mutex::new(None),
             active_escalation: Mutex::new(None),
             side_effect_gate: Mutex::new(SideEffectGate::new(confirmation_timeout)),
@@ -298,6 +300,7 @@ impl TurnOrchestrator {
                 self.tool_runtime
                     .summary_coordinator
                     .reset_epoch(self.ws_epoch, u64::MAX);
+                self.uplink_dropped_chunks_total.store(0, Ordering::Release);
                 self.event_logger.log(
                     self.ws_epoch,
                     "session_reset",
@@ -356,6 +359,30 @@ impl TurnOrchestrator {
                     Some(msg) => vec![P1aServerPush::Message(msg)],
                     None => Vec::new(),
                 }
+            }
+            P1aClientControl::ClientTelemetry {
+                dropped_chunks,
+                in_flight_chunks,
+                client_ts_ms,
+            } => {
+                if dropped_chunks > 0 {
+                    let total = self
+                        .uplink_dropped_chunks_total
+                        .fetch_add(dropped_chunks, Ordering::AcqRel)
+                        .saturating_add(dropped_chunks);
+                    let turn_epoch = self.current_turn_epoch.load(Ordering::Acquire);
+                    let turn_id = self.clock.lock().map(|c| c.last_turn_id).unwrap_or(0);
+                    self.event_logger.log_uplink_dropped_chunks(
+                        self.ws_epoch,
+                        turn_id,
+                        turn_epoch,
+                        dropped_chunks,
+                        total,
+                        in_flight_chunks,
+                        client_ts_ms,
+                    );
+                }
+                Vec::new()
             }
         }
     }
@@ -1013,6 +1040,15 @@ impl TurnOrchestrator {
                 h_t_l2_norm,
                 &pre.onset_h_t,
             );
+            if let Some(detail_code) = classify_tool_router_interface_mismatch(&decision) {
+                self.event_logger.log_interface_mismatch(
+                    self.ws_epoch,
+                    pre.turn_id,
+                    pre.turn_epoch,
+                    InterfaceMismatchKind::ToolRouterParseError,
+                    detail_code,
+                );
+            }
 
             match target {
                 UnifiedRouteTarget::EscalateForeground
@@ -1031,7 +1067,12 @@ impl TurnOrchestrator {
                         && self.tool_runtime.registry.get(&selected_name).is_some() =>
                 {
                     let call = self
-                        .build_routed_tool_call(&selected_name, &user_text)
+                        .build_routed_tool_call(
+                            &selected_name,
+                            &user_text,
+                            pre.turn_id,
+                            pre.turn_epoch,
+                        )
                         .await;
                     RoutedTurnAction::ExecuteTool {
                         trigger: ForegroundToolTrigger {
@@ -1041,6 +1082,20 @@ impl TurnOrchestrator {
                             user_text,
                             call,
                         },
+                    }
+                }
+                UnifiedRouteTarget::Tool(_) if self.tools_enabled => {
+                    self.event_logger.log_interface_mismatch(
+                        self.ws_epoch,
+                        pre.turn_id,
+                        pre.turn_epoch,
+                        InterfaceMismatchKind::UnknownToolName,
+                        "routed_tool_unregistered",
+                    );
+                    RoutedTurnAction::FallbackDirectSpeak {
+                        turn_epoch: pre.turn_epoch,
+                        user_text,
+                        trigger_label: "unified_pre_speak_front_direct",
                     }
                 }
                 UnifiedRouteTarget::FrontDirect
@@ -1123,13 +1178,35 @@ impl TurnOrchestrator {
                 &trigger.user_text,
                 &decision,
             );
+            if let Some(detail_code) = classify_tool_router_interface_mismatch(&decision) {
+                self.event_logger.log_interface_mismatch(
+                    self.ws_epoch,
+                    trigger.turn_id,
+                    trigger.turn_epoch,
+                    InterfaceMismatchKind::ToolRouterParseError,
+                    detail_code,
+                );
+            }
             if let Some(selected_name) = decision.selected_tool {
-                if selected_name != trigger.call.name
-                    && self.tool_runtime.registry.get(&selected_name).is_some()
-                {
-                    trigger.call = self
-                        .build_routed_tool_call(&selected_name, &trigger.user_text)
-                        .await;
+                if selected_name != trigger.call.name {
+                    if self.tool_runtime.registry.get(&selected_name).is_some() {
+                        trigger.call = self
+                            .build_routed_tool_call(
+                                &selected_name,
+                                &trigger.user_text,
+                                trigger.turn_id,
+                                trigger.turn_epoch,
+                            )
+                            .await;
+                    } else {
+                        self.event_logger.log_interface_mismatch(
+                            self.ws_epoch,
+                            trigger.turn_id,
+                            trigger.turn_epoch,
+                            InterfaceMismatchKind::UnknownToolName,
+                            "routed_tool_unregistered",
+                        );
+                    }
                 }
             } else if decision.is_fail_open()
                 && routing_mode == ToolRoutingMode::PostArbitrate
@@ -1218,7 +1295,13 @@ impl TurnOrchestrator {
         }
     }
 
-    async fn build_routed_tool_call(&self, selected_name: &str, user_text: &str) -> ParsedToolCall {
+    async fn build_routed_tool_call(
+        &self,
+        selected_name: &str,
+        user_text: &str,
+        turn_id: u64,
+        turn_epoch: u64,
+    ) -> ParsedToolCall {
         let spec_opt = self
             .tool_runtime
             .registry
@@ -1250,7 +1333,22 @@ impl TurnOrchestrator {
                 .await
             {
                 Ok(Some(extracted)) => extracted,
-                _ => {
+                Ok(None) => {
+                    let args = BTreeMap::new();
+                    ParsedToolCall {
+                        raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
+                        name: selected_name.to_string(),
+                        arguments: args,
+                    }
+                }
+                Err(_) => {
+                    self.event_logger.log_interface_mismatch(
+                        self.ws_epoch,
+                        turn_id,
+                        turn_epoch,
+                        InterfaceMismatchKind::ToolArgSchemaMismatch,
+                        "arg_extraction_error",
+                    );
                     let args = BTreeMap::new();
                     ParsedToolCall {
                         raw_xml: format_lfm3_tool_call_xml(selected_name, &args),
@@ -1277,6 +1375,13 @@ impl TurnOrchestrator {
         self.sync_turn_epoch_for_new_turn(trigger.turn_epoch, false);
 
         let Some(tool) = self.tool_runtime.registry.get(&trigger.call.name) else {
+            self.event_logger.log_interface_mismatch(
+                self.ws_epoch,
+                trigger.turn_id,
+                trigger.turn_epoch,
+                InterfaceMismatchKind::UnknownToolName,
+                "unregistered_tool",
+            );
             let err_text = format!("unknown tool: {}", trigger.call.name);
             let _ = self
                 .push_tx
@@ -1307,6 +1412,15 @@ impl TurnOrchestrator {
         };
 
         let spec = tool.spec().clone();
+        if let Err(arg_err) = validate_tool_call_arguments(&spec, &trigger.call.arguments) {
+            self.event_logger.log_interface_mismatch(
+                self.ws_epoch,
+                trigger.turn_id,
+                trigger.turn_epoch,
+                InterfaceMismatchKind::ToolArgSchemaMismatch,
+                arg_err.detail_code(),
+            );
+        }
         let decision = self
             .side_effect_gate
             .lock()
@@ -1457,6 +1571,14 @@ impl TurnOrchestrator {
                     .await;
                     None
                 } else {
+                    let turn_id = self.clock.lock().map(|c| c.last_turn_id).unwrap_or(0);
+                    self.event_logger.log_interface_mismatch(
+                        self.ws_epoch,
+                        turn_id,
+                        pending.turn_epoch,
+                        InterfaceMismatchKind::UnknownToolName,
+                        "confirmed_tool_unregistered",
+                    );
                     Some(P1aServerMessage::error(format!(
                         "confirmed tool {:?} is no longer registered",
                         pending.tool_spec.name
@@ -2013,11 +2135,29 @@ impl TurnOrchestrator {
                                     break;
                                 }
                             }
+                            Some(EscalationStreamEvent::ParseError(detail_code)) => {
+                                orch.event_logger.log_interface_mismatch(
+                                    orch.ws_epoch,
+                                    turn_id,
+                                    turn_epoch,
+                                    InterfaceMismatchKind::MagpieSseParseError,
+                                    detail_code,
+                                );
+                            }
                             Some(EscalationStreamEvent::Done { .. }) | None => {
                                 fallback_reason = Some("empty_stream".into());
                                 break;
                             }
                             Some(EscalationStreamEvent::Error(err)) => {
+                                if is_escalation_sse_parse_error(&err) {
+                                    orch.event_logger.log_interface_mismatch(
+                                        orch.ws_epoch,
+                                        turn_id,
+                                        turn_epoch,
+                                        InterfaceMismatchKind::MagpieSseParseError,
+                                        "stream_decode_error",
+                                    );
+                                }
                                 fallback_reason = Some(err);
                                 break;
                             }
@@ -2204,6 +2344,15 @@ impl TurnOrchestrator {
                                     }
                                 }
                             }
+                            Some(EscalationStreamEvent::ParseError(detail_code)) => {
+                                orch.event_logger.log_interface_mismatch(
+                                    orch.ws_epoch,
+                                    turn_id,
+                                    turn_epoch,
+                                    InterfaceMismatchKind::MagpieSseParseError,
+                                    detail_code,
+                                );
+                            }
                             Some(EscalationStreamEvent::Done { total_chars: tc, truncated_at_limit: trunc }) => {
                                 total_chars = total_chars.max(tc);
                                 truncated_at_limit = trunc;
@@ -2215,6 +2364,15 @@ impl TurnOrchestrator {
                                 break;
                             }
                             Some(EscalationStreamEvent::Error(err)) => {
+                                if is_escalation_sse_parse_error(&err) {
+                                    orch.event_logger.log_interface_mismatch(
+                                        orch.ws_epoch,
+                                        turn_id,
+                                        turn_epoch,
+                                        InterfaceMismatchKind::MagpieSseParseError,
+                                        "stream_decode_error",
+                                    );
+                                }
                                 orch.event_logger.log(
                                     orch.ws_epoch,
                                     "escalation_stream_error_after_onset",
@@ -2406,6 +2564,14 @@ impl TurnOrchestrator {
             },
         );
     }
+}
+
+fn is_escalation_sse_parse_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid json")
+        || lower.contains("invalidjson")
+        || lower.contains("parse")
+        || lower.contains("escalation_stream_read_error")
 }
 
 fn push_chunk_output(outgoing: &mut Vec<P1aServerPush>, out: &LiveP1aChunkOutput) {
@@ -3545,6 +3711,290 @@ mod tests {
             .find(|e| e["event"] == "filler_emit")
             .expect("filler_emit");
         assert_eq!(filler_ev["data"]["phrase_text"], "定制思考一");
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[tokio::test]
+    async fn client_telemetry_and_timr_interface_mismatches_log_structured_privacy_safe_events() {
+        let log_path = std::env::temp_dir().join(format!(
+            "lfm3_orch_wave0c_timr_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+        let event_logger = Arc::new(EventLogger::open(Some(log_path.clone())).unwrap());
+        let route_dumper = Arc::new(EventLogger::open(None).unwrap());
+        let flywheel_audio = Arc::new(FlywheelAudioRecorder::disabled());
+
+        // Scripted front model with 3 turns:
+        // Turn 1: UnifiedPreSpeak router returns invalid JSON fallback -> ToolRouterParseError
+        // Turn 2: UnifiedPreSpeak escalates to Magpie SSE emitting ParseError + valid clause -> MagpieSseParseError
+        // Turn 3: UnifiedPreSpeak routes to unregistered tool -> UnknownToolName
+        let mut signals = vec![ScriptedChunkSignal::default(); 24];
+        for idx in [1, 5, 9] {
+            signals[idx] = ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.92,
+                p_barge: 0.0,
+            };
+        }
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("兜底回复一。", 2, true)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("兜底回复二。", 2, true)]),
+                ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("兜底回复三。", 2, true)]),
+            ],
+        );
+        front.set_asr_transcripts([
+            "秘密口令ALPHA路由测试",
+            "秘密口令BETA升级流测试",
+            "秘密口令GAMMA未知工具",
+        ]);
+        let mut live = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(orch_gate_cfg()),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            42,
+            0.4,
+        )
+        .unwrap();
+        live.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+        live.set_pre_speak_intercept(true);
+        let port = Arc::new(WorkerP1aSessionPort::spawn(live).unwrap());
+        let (push_tx, _push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
+
+        let call_seq = Arc::new(AtomicU64::new(0));
+        let call_seq_r = Arc::clone(&call_seq);
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            move |_req| {
+                let n = call_seq_r.fetch_add(1, Ordering::AcqRel);
+                match n {
+                    0 => ToolRouteDecision {
+                        selected_tool: None,
+                        escalate_foreground: false,
+                        raw_choice: "fail_open".into(),
+                        confidence: 0.0,
+                        probabilities: BTreeMap::new(),
+                        latency_ms: 4.0,
+                        fallback_reason: Some(
+                            "systemone response missing answers.tool_choice".into(),
+                        ),
+                    },
+                    1 => ToolRouteDecision {
+                        selected_tool: None,
+                        escalate_foreground: true,
+                        raw_choice: ESCALATE_FOREGROUND_CHOICE.into(),
+                        confidence: 0.95,
+                        probabilities: BTreeMap::new(),
+                        latency_ms: 5.0,
+                        fallback_reason: None,
+                    },
+                    _ => ToolRouteDecision {
+                        selected_tool: Some("ghost_unregistered_tool".into()),
+                        escalate_foreground: false,
+                        raw_choice: "ghost_unregistered_tool".into(),
+                        confidence: 0.92,
+                        probabilities: BTreeMap::new(),
+                        latency_ms: 4.0,
+                        fallback_reason: None,
+                    },
+                }
+            },
+        ));
+
+        struct MalformedSseProvider {
+            cfg: ModelEscalationConfig,
+        }
+        impl EscalationStreamProvider for MalformedSseProvider {
+            fn config(&self) -> &ModelEscalationConfig {
+                &self.cfg
+            }
+            fn start_stream(
+                &self,
+                _request: EscalationRequest,
+                _cancel_flag: Arc<AtomicBool>,
+            ) -> tokio_mpsc::UnboundedReceiver<EscalationStreamEvent> {
+                let (tx, rx) = tokio_mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    let _ = tx.send(EscalationStreamEvent::ParseError("sse_invalid_json"));
+                    let _ = tx.send(EscalationStreamEvent::Clause("恢复后的回答。".into()));
+                    let _ = tx.send(EscalationStreamEvent::Done {
+                        total_chars: 7,
+                        truncated_at_limit: false,
+                    });
+                });
+                rx
+            }
+        }
+
+        let mut reg = ToolRegistry::with_builtins();
+        reg.register(Arc::new(AsyncToolExecutor::new(
+            ToolSpec {
+                name: "strict_weather".into(),
+                description: "weather".into(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string" },
+                        "days": { "type": "integer" }
+                    },
+                    "required": ["city"]
+                }),
+                side_effect: ToolSideEffect::ReadOnly,
+                mode: ToolExecMode::Foreground,
+            },
+            |_args| async { Ok(r#"{"ok":true}"#.to_string()) },
+        )));
+
+        let tool_runtime = P1aToolRuntimeHandle {
+            registry: Arc::new(reg),
+            tool_router: router,
+            escalation_provider: Arc::new(MalformedSseProvider {
+                cfg: ModelEscalationConfig {
+                    model: "auto/deepseek-flash".into(),
+                    filler_enabled: false,
+                    first_clause_timeout_ms: 2_000,
+                    total_timeout_ms: 5_000,
+                    ..ModelEscalationConfig::default()
+                },
+            }),
+            ..P1aToolRuntimeHandle::default()
+        };
+
+        let orch = TurnOrchestrator::new(
+            7,
+            Arc::new(AtomicU64::new(7)),
+            true,
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            tool_runtime,
+            Arc::clone(&event_logger),
+            Arc::clone(&route_dumper),
+            Arc::clone(&flywheel_audio),
+            push_tx,
+        );
+
+        // 1. Report dropped chunks via backward-compatible ClientTelemetry control frame
+        let out_ctrl = orch
+            .handle_control(P1aClientControl::ClientTelemetry {
+                dropped_chunks: 3,
+                in_flight_chunks: Some(3),
+                client_ts_ms: Some(1_735_000_000_500),
+            })
+            .await;
+        assert!(out_ctrl.is_empty());
+
+        // 2. Drive Turn 1 (ToolRouterParseError)
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
+
+        // 3. Drive Turn 2 (MagpieSseParseError)
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
+
+        // 4. Drive Turn 3 (UnknownToolName from router)
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
+        let _ = orch.handle_audio_chunk(voiced_pcm(), true).await;
+        let _ = orch.handle_audio_chunk(sil_pcm(), true).await;
+
+        // 5. Direct execute_tool_trigger with schema mismatch (missing required `city`) + unknown tool
+        orch.execute_tool_trigger(ForegroundToolTrigger {
+            call_id: "tc-schema-1".into(),
+            turn_epoch: orch.current_turn_epoch() + 1,
+            turn_id: 99,
+            user_text: "秘密口令DELTA".into(),
+            call: ParsedToolCall {
+                name: "strict_weather".into(),
+                arguments: BTreeMap::from([("days".into(), "not_an_int".into())]),
+                raw_xml: "<tool_call><function=strict_weather></function></tool_call>".into(),
+            },
+        })
+        .await;
+        orch.execute_tool_trigger(ForegroundToolTrigger {
+            call_id: "tc-unknown-1".into(),
+            turn_epoch: orch.current_turn_epoch() + 1,
+            turn_id: 100,
+            user_text: "秘密口令EPSILON".into(),
+            call: ParsedToolCall {
+                name: "nonexistent_tool".into(),
+                arguments: BTreeMap::new(),
+                raw_xml: "<tool_call><function=nonexistent_tool></function></tool_call>".into(),
+            },
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        orch.shutdown();
+
+        let raw = std::fs::read_to_string(&log_path).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect();
+
+        let drop_ev = events
+            .iter()
+            .find(|e| e["event"] == "uplink_dropped_chunks")
+            .expect("uplink_dropped_chunks event");
+        assert_eq!(drop_ev["ws_epoch"], 7);
+        assert_eq!(drop_ev["data"]["dropped_chunks"], 3);
+        assert_eq!(drop_ev["data"]["session_dropped_chunks_total"], 3);
+
+        let mm_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["event"] == "interface_mismatch")
+            .collect();
+        let kinds_and_codes: Vec<(&str, &str)> = mm_events
+            .iter()
+            .map(|e| {
+                (
+                    e["data"]["mismatch_kind"].as_str().unwrap(),
+                    e["data"]["detail_code"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            kinds_and_codes.contains(&("tool_router_parse_error", "missing_tool_choice")),
+            "missing tool_router_parse_error: {kinds_and_codes:?}"
+        );
+        assert!(
+            kinds_and_codes.contains(&("magpie_sse_parse_error", "sse_invalid_json")),
+            "missing magpie_sse_parse_error: {kinds_and_codes:?}"
+        );
+        assert!(
+            kinds_and_codes.contains(&("unknown_tool_name", "routed_tool_unregistered")),
+            "missing routed unknown_tool_name: {kinds_and_codes:?}"
+        );
+        assert!(
+            kinds_and_codes.contains(&("tool_arg_schema_mismatch", "missing_required_param")),
+            "missing tool_arg_schema_mismatch: {kinds_and_codes:?}"
+        );
+        assert!(
+            kinds_and_codes.contains(&("unknown_tool_name", "unregistered_tool")),
+            "missing direct unknown_tool_name: {kinds_and_codes:?}"
+        );
+
+        // Privacy check: none of the interface_mismatch lines may leak raw user secrets/XML.
+        for mm in &mm_events {
+            let line = mm.to_string();
+            for forbidden in ["秘密口令", "<tool_call>", "nonexistent_tool", "not_an_int"] {
+                assert!(
+                    !line.contains(forbidden),
+                    "interface_mismatch leaked {forbidden:?}: {line}"
+                );
+            }
+            assert!(mm["data"]["turn_id"].is_u64());
+            assert!(mm["data"]["turn_epoch"].is_u64());
+        }
+
         let _ = std::fs::remove_file(&log_path);
     }
 }

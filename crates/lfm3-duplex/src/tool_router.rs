@@ -673,6 +673,29 @@ pub fn parse_system_one_choice_response(
     })
 }
 
+/// Classifies a System One [`ToolRouteDecision`] fallback into a privacy-safe TIMR `detail_code`
+/// when the failure stems from an upstream response schema / JSON / unknown-choice mismatch
+/// (returns `None` for normal routing decisions, disabled router, or confidence thresholding).
+pub fn classify_tool_router_interface_mismatch(
+    decision: &ToolRouteDecision,
+) -> Option<&'static str> {
+    let reason = decision.fallback_reason.as_deref()?;
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("missing answers.tool_choice") {
+        Some("missing_tool_choice")
+    } else if lower.contains("missing tool_choice.choice") {
+        Some("missing_choice_field")
+    } else if lower.starts_with("unknown_choice:") {
+        Some("unknown_choice")
+    } else if lower.contains("invalid json") || lower.contains("invalidjson") {
+        Some("invalid_json")
+    } else if lower.contains("parse") {
+        Some("response_parse_error")
+    } else {
+        None
+    }
+}
+
 /// Production HTTP [`ToolRouter`] calling local Magpie System One via `ureq` inside
 /// `tokio::task::spawn_blocking` with strict fail-open semantics.
 pub struct SystemOneToolRouter {
@@ -1232,5 +1255,49 @@ mod tests {
             dec_bg.unified_target(),
             UnifiedRouteTarget::Tool("delegate_background".into())
         );
+    }
+
+    #[test]
+    fn classify_tool_router_interface_mismatch_distinguishes_parse_errors_from_normal_fallbacks() {
+        let mk = |reason: Option<&str>| ToolRouteDecision {
+            selected_tool: None,
+            escalate_foreground: false,
+            raw_choice: "fail_open".into(),
+            confidence: 0.0,
+            probabilities: BTreeMap::new(),
+            latency_ms: 1.0,
+            fallback_reason: reason.map(ToString::to_string),
+        };
+        assert_eq!(
+            classify_tool_router_interface_mismatch(&mk(Some(
+                "protocol error: systemone response missing answers.tool_choice"
+            ))),
+            Some("missing_tool_choice")
+        );
+        assert_eq!(
+            classify_tool_router_interface_mismatch(&mk(Some(
+                "protocol error: systemone response missing tool_choice.choice"
+            ))),
+            Some("missing_choice_field")
+        );
+        assert_eq!(
+            classify_tool_router_interface_mismatch(&mk(Some("unknown_choice:hallucinated_tool"))),
+            Some("unknown_choice")
+        );
+        assert_eq!(
+            classify_tool_router_interface_mismatch(&mk(Some("systemone invalid json: EOF"))),
+            Some("invalid_json")
+        );
+        assert_eq!(
+            classify_tool_router_interface_mismatch(&mk(Some(
+                "below_confidence_threshold:0.420<0.55"
+            ))),
+            None
+        );
+        assert_eq!(
+            classify_tool_router_interface_mismatch(&mk(Some("router_disabled"))),
+            None
+        );
+        assert_eq!(classify_tool_router_interface_mismatch(&mk(None)), None);
     }
 }

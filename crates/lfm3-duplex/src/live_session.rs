@@ -32,6 +32,7 @@ use crate::{
         DEFAULT_ASR_MAX_TOKENS, EngineGateScorer, INTERRUPTED_ASR_MAX_TOKENS, OmniP1aFrontModel,
         P1aDuplexEngine,
     },
+    p1a_event_log::{InterfaceMismatchKind, InterfaceMismatchRecord},
     p1a_gate::CausalAcousticStateV2,
     p1a_run_spec::P1aRunSpec,
     p1a_stepper::{
@@ -44,7 +45,7 @@ use crate::{
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, ForegroundToolTrigger, ParsedToolCall, ToolSpec,
-        parse_lfm3_tool_call, trim_tool_response,
+        classify_tool_call_parse_error, parse_lfm3_tool_call, trim_tool_response,
     },
 };
 
@@ -274,6 +275,9 @@ pub struct LiveP1aChunkOutput {
     pub barge_in_interrupted_source: Option<&'static str>,
     /// Safely truncated assistant spoken prefix captured before clearing state on `YIELD_BARGE_IN`.
     pub barge_in_spoken_prefix: Option<String>,
+    /// Privacy-safe structured CoEvo-RSI TIMR interface mismatch record (e.g. `<tool_call>` XML
+    /// parse failure) emitted on this step.
+    pub interface_mismatch: Option<InterfaceMismatchRecord>,
 }
 
 const MAX_INTERRUPTED_SPOKEN_PREFIX_CHARS: usize = 120;
@@ -1257,6 +1261,7 @@ where
 
         let mut tool_trigger: Option<ForegroundToolTrigger> = None;
         let mut pre_speak_trigger: Option<PreSpeakRouteTrigger> = None;
+        let mut interface_mismatch: Option<InterfaceMismatchRecord> = None;
 
         let (live_state, health_state) = if is_speaking_entry {
             let live_state = if step.mode_after == P1aCoreMode::Speaking
@@ -1323,10 +1328,15 @@ where
                         });
                     }
                     Err(err) => {
+                        let detail_code = classify_tool_call_parse_error(&err);
                         eprintln!(
-                            "[lfm3-duplex/live] WARN: failed to parse <tool_call> XML: {err} | raw={raw_xml:?}"
+                            "[lfm3-duplex/live] WARN: failed to parse <tool_call> XML: code={detail_code}"
                         );
                         event = Some("TOOL_CALL_PARSE_ERROR".to_string());
+                        interface_mismatch = Some(InterfaceMismatchRecord {
+                            mismatch_kind: InterfaceMismatchKind::ToolCallXmlParseError,
+                            detail_code: detail_code.to_string(),
+                        });
                     }
                 }
             }
@@ -1427,6 +1437,7 @@ where
             barge_in_flushed_samples: step.barge_in_flushed_samples,
             barge_in_interrupted_source: step.barge_in_interrupted_source,
             barge_in_spoken_prefix: step.barge_in_spoken_prefix,
+            interface_mismatch,
         }
     }
 
@@ -3823,5 +3834,59 @@ mod tests {
             Some("这是被用户打断前已经说出的前半句，")
         );
         assert!(barge.turn_audio_ms >= 160);
+    }
+
+    #[test]
+    fn live_session_malformed_tool_call_xml_emits_privacy_safe_interface_mismatch() {
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.95,
+                p_barge: 0.0,
+            },
+        ];
+        let utt = ScriptedUtterance::from_steps([ScriptedSpeakStep::tool_call(
+            "<tool_call><function=secret_fn><parameter=token>SECRET_123</parameter></function>",
+        )]);
+        let front = InMemoryP1aFrontModel::new(signals, [utt]);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            17,
+            0.4,
+        )
+        .unwrap();
+        session.set_live_mic_conditioner_config(LiveMicConditionerConfig {
+            enabled: false,
+            ..LiveMicConditionerConfig::default()
+        });
+
+        let spk = voiced_16k_chunk(0.25, 300.0, 600.0, 0.1);
+        let sil = silence_chunk();
+        let _ = session.step_chunk(&spk).unwrap();
+        let _ = session.step_chunk(&spk).unwrap();
+        let out = session.step_chunk(&sil).unwrap();
+        assert_eq!(out.event.as_deref(), Some("TOOL_CALL_PARSE_ERROR"));
+        assert!(out.tool_trigger.is_none());
+        let mm = out
+            .interface_mismatch
+            .as_ref()
+            .expect("interface_mismatch populated");
+        assert_eq!(
+            mm.mismatch_kind,
+            InterfaceMismatchKind::ToolCallXmlParseError
+        );
+        assert_eq!(mm.detail_code, "missing_close_tag");
+        assert!(!mm.detail_code.contains("SECRET_123"));
+        assert!(!mm.detail_code.contains("secret_fn"));
     }
 }

@@ -982,6 +982,143 @@ pub fn parse_lfm3_tool_call(raw: &str) -> Result<ParsedToolCall> {
     })
 }
 
+/// Classifies a `<tool_call>` XML parse error into a bounded, privacy-safe snake_case
+/// `detail_code` for structured TIMR telemetry (never leaks raw XML or user prompts).
+pub fn classify_tool_call_parse_error(err: &DuplexError) -> &'static str {
+    let msg = err.to_string();
+    if msg.contains("missing <tool_call>") {
+        "missing_open_tag"
+    } else if msg.contains("missing </tool_call>") {
+        "missing_close_tag"
+    } else if msg.contains("missing <function=") {
+        "missing_function_tag"
+    } else if msg.contains("unterminated <function=") {
+        "unterminated_function_tag"
+    } else if msg.contains("invalid function name") {
+        "invalid_function_name"
+    } else if msg.contains("missing </function>") {
+        "missing_function_close_tag"
+    } else if msg.contains("unexpected trailing content") {
+        "unexpected_trailing_content"
+    } else if msg.contains("expected <parameter=") {
+        "missing_parameter_tag"
+    } else if msg.contains("unterminated <parameter=") {
+        "unterminated_parameter_tag"
+    } else if msg.contains("invalid parameter key") {
+        "invalid_parameter_key"
+    } else if msg.contains("missing </parameter>") {
+        "missing_parameter_close_tag"
+    } else {
+        "malformed_xml"
+    }
+}
+
+/// Privacy-safe structured failure category returned by [`validate_tool_call_arguments`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolArgValidationError {
+    MissingRequiredParam,
+    UnexpectedParam,
+    InvalidParamTypeInteger,
+    InvalidParamTypeNumber,
+    InvalidParamTypeBoolean,
+    InvalidParamTypeArray,
+    InvalidParamTypeObject,
+    InvalidParamEnum,
+}
+
+impl ToolArgValidationError {
+    pub fn detail_code(self) -> &'static str {
+        match self {
+            Self::MissingRequiredParam => "missing_required_param",
+            Self::UnexpectedParam => "unexpected_param",
+            Self::InvalidParamTypeInteger => "invalid_param_type_integer",
+            Self::InvalidParamTypeNumber => "invalid_param_type_number",
+            Self::InvalidParamTypeBoolean => "invalid_param_type_boolean",
+            Self::InvalidParamTypeArray => "invalid_param_type_array",
+            Self::InvalidParamTypeObject => "invalid_param_type_object",
+            Self::InvalidParamEnum => "invalid_param_enum",
+        }
+    }
+}
+
+/// Validates extracted tool arguments against `spec.parameters_schema` (`required`,
+/// `additionalProperties: false`, primitive/JSON `type`, and `enum`).
+pub fn validate_tool_call_arguments(
+    spec: &ToolSpec,
+    arguments: &BTreeMap<String, String>,
+) -> std::result::Result<(), ToolArgValidationError> {
+    let Some(schema_obj) = spec.parameters_schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+        for req_key in required.iter().filter_map(Value::as_str) {
+            let present = arguments.get(req_key).is_some_and(|v| !v.trim().is_empty());
+            if !present {
+                return Err(ToolArgValidationError::MissingRequiredParam);
+            }
+        }
+    }
+
+    let props = schema_obj.get("properties").and_then(Value::as_object);
+    let forbid_additional = schema_obj
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        == Some(false);
+
+    for (key, raw_val) in arguments {
+        let trimmed = raw_val.trim();
+        let Some(prop_schema) = props.and_then(|p| p.get(key)) else {
+            if forbid_additional {
+                return Err(ToolArgValidationError::UnexpectedParam);
+            }
+            continue;
+        };
+
+        let expected_type = prop_schema.get("type").and_then(Value::as_str);
+        let coerced = match expected_type {
+            Some("integer") => {
+                let parsed = trimmed
+                    .parse::<i64>()
+                    .map_err(|_| ToolArgValidationError::InvalidParamTypeInteger)?;
+                Value::Number(parsed.into())
+            }
+            Some("number") => {
+                let parsed = trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or(ToolArgValidationError::InvalidParamTypeNumber)?;
+                serde_json::Number::from_f64(parsed)
+                    .map(Value::Number)
+                    .ok_or(ToolArgValidationError::InvalidParamTypeNumber)?
+            }
+            Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => return Err(ToolArgValidationError::InvalidParamTypeBoolean),
+            },
+            Some("array") => match serde_json::from_str::<Value>(trimmed) {
+                Ok(v @ Value::Array(_)) => v,
+                _ => return Err(ToolArgValidationError::InvalidParamTypeArray),
+            },
+            Some("object") => match serde_json::from_str::<Value>(trimmed) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => return Err(ToolArgValidationError::InvalidParamTypeObject),
+            },
+            _ => Value::String(trimmed.to_string()),
+        };
+
+        if let Some(allowed) = prop_schema.get("enum").and_then(Value::as_array)
+            && !allowed.is_empty()
+            && !allowed.contains(&coerced)
+        {
+            return Err(ToolArgValidationError::InvalidParamEnum);
+        }
+    }
+
+    Ok(())
+}
+
 fn strip_single_edge_newline(s: &str) -> &str {
     let s = s
         .strip_prefix("\r\n")
@@ -2619,5 +2756,107 @@ mod tests {
         );
         assert!(trimmed[0].abs() < 1e-4);
         assert!(trimmed[trimmed.len() - 1].abs() < 1e-4);
+    }
+
+    #[test]
+    fn classify_tool_call_parse_error_and_validate_arguments_return_privacy_safe_codes() {
+        let missing_close = parse_lfm3_tool_call("<tool_call><function=get_time>").unwrap_err();
+        assert_eq!(
+            classify_tool_call_parse_error(&missing_close),
+            "missing_close_tag"
+        );
+        let bad_fn = parse_lfm3_tool_call("<tool_call><function=bad name></function></tool_call>")
+            .unwrap_err();
+        assert_eq!(
+            classify_tool_call_parse_error(&bad_fn),
+            "invalid_function_name"
+        );
+
+        let spec = ToolSpec {
+            name: "search_docs".into(),
+            description: "search".into(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "threshold": { "type": "number" },
+                    "strict": { "type": "boolean" },
+                    "mode": { "type": "string", "enum": ["fast", "deep"] }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            side_effect: ToolSideEffect::ReadOnly,
+            mode: ToolExecMode::Foreground,
+        };
+
+        assert_eq!(
+            validate_tool_call_arguments(&spec, &BTreeMap::new()),
+            Err(ToolArgValidationError::MissingRequiredParam)
+        );
+        assert_eq!(
+            validate_tool_call_arguments(
+                &spec,
+                &BTreeMap::from([
+                    ("query".into(), "rust".into()),
+                    ("limit".into(), "abc".into())
+                ])
+            ),
+            Err(ToolArgValidationError::InvalidParamTypeInteger)
+        );
+        assert_eq!(
+            validate_tool_call_arguments(
+                &spec,
+                &BTreeMap::from([
+                    ("query".into(), "rust".into()),
+                    ("threshold".into(), "NaN".into())
+                ])
+            ),
+            Err(ToolArgValidationError::InvalidParamTypeNumber)
+        );
+        assert_eq!(
+            validate_tool_call_arguments(
+                &spec,
+                &BTreeMap::from([
+                    ("query".into(), "rust".into()),
+                    ("strict".into(), "maybe".into())
+                ])
+            ),
+            Err(ToolArgValidationError::InvalidParamTypeBoolean)
+        );
+        assert_eq!(
+            validate_tool_call_arguments(
+                &spec,
+                &BTreeMap::from([
+                    ("query".into(), "rust".into()),
+                    ("mode".into(), "turbo".into())
+                ])
+            ),
+            Err(ToolArgValidationError::InvalidParamEnum)
+        );
+        assert_eq!(
+            validate_tool_call_arguments(
+                &spec,
+                &BTreeMap::from([
+                    ("query".into(), "rust".into()),
+                    ("extra".into(), "1".into())
+                ])
+            ),
+            Err(ToolArgValidationError::UnexpectedParam)
+        );
+        assert_eq!(
+            validate_tool_call_arguments(
+                &spec,
+                &BTreeMap::from([
+                    ("query".into(), "rust".into()),
+                    ("limit".into(), "5".into()),
+                    ("threshold".into(), "0.75".into()),
+                    ("strict".into(), "true".into()),
+                    ("mode".into(), "deep".into())
+                ])
+            ),
+            Ok(())
+        );
     }
 }

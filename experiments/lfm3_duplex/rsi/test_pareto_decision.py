@@ -662,7 +662,84 @@ class TestPureMemoryParetoDecision(unittest.TestCase):
         self.assertEqual(m["bc_overtalk"], 1)
         self.assertAlmostEqual(m["barge_in_yield_ms_p95"], 240.0, places=2)
         self.assertAlmostEqual(m["rtf_p95"], 0.27, places=4)
+        self.assertAlmostEqual(m["ttfa_first_audio_ms_mean"], 225.0, places=2)
+        self.assertAlmostEqual(m["ttfa_first_audio_ms_p95"], 230.0, places=2)
         self.assertAlmostEqual(m["wall_seconds"], 33.0, places=2)
+
+    def test_ttfa_hard_guardrail_zero_regression_and_historical_regression(self) -> None:
+        thresholds = ParetoThresholds()
+        # Healthy V14c / R20 empirical baselines (138-280 ms) MUST pass default TTFA gates cleanly.
+        self.assertGreaterEqual(thresholds.max_ttfa_first_audio_ms_p95, 350.0)
+        self.assertLessEqual(thresholds.max_ttfa_first_audio_ms_p95, 450.0)
+        self.assertGreaterEqual(thresholds.max_ttfa_regression_ms, 40.0)
+        self.assertLessEqual(thresholds.max_ttfa_regression_ms, 80.0)
+
+        ch_b = _base_blind()
+        ch_b["e01_e10"]["ttfa_first_audio_ms_mean"] = 140.0
+        ch_b["e01_e10"]["ttfa_first_audio_ms_p95"] = 220.0
+        ch_c = _base_canary()
+        ca_c_gain = dict(ch_c, composite_canary=0.7900)
+
+        # 1. Healthy V14c/R20 candidate within jitter (+20 ms) passes TTFA hard guardrail & regression
+        ca_ok = json.loads(json.dumps(ch_b))
+        ca_ok["e01_e10"]["ttfa_first_audio_ms_mean"] = 155.0
+        ca_ok["e01_e10"]["ttfa_first_audio_ms_p95"] = 240.0
+        self.assertEqual(check_hard_guardrails(ca_ok["e01_e10"], ca_ok["aux"], ch_b["e01_e10"]), [])
+        self.assertEqual(
+            check_zero_regression(ch_b["e01_e10"], ch_b["aux"], ca_ok["e01_e10"], ca_ok["aux"]),
+            [],
+        )
+        v_ok = evaluate_pareto_promotion(ch_b, ca_ok, ch_c, ca_c_gain, mode="gates-only")
+        self.assertEqual(v_ok["decision"], DECISION_PROMOTED)
+
+        # 2. Absolute TTFA p95 ceiling exceeded (> max_ttfa_first_audio_ms_p95) -> hard guardrail ROLLED_BACK
+        ca_cap = json.loads(json.dumps(ch_b))
+        ca_cap["e01_e10"]["ttfa_first_audio_ms_mean"] = 310.0
+        ca_cap["e01_e10"]["ttfa_first_audio_ms_p95"] = thresholds.max_ttfa_first_audio_ms_p95 + 15.0
+        hard_errs = check_hard_guardrails(ca_cap["e01_e10"], ca_cap["aux"], ch_b["e01_e10"])
+        self.assertTrue(any("ttfa_first_audio_ms_p95" in e for e in hard_errs))
+        v_cap = evaluate_pareto_promotion(ch_b, ca_cap, ch_c, ca_c_gain, mode="gates-only")
+        self.assertEqual(v_cap["decision"], DECISION_ROLLED_BACK)
+        self.assertFalse(v_cap["hard_guardrails_passed"])
+
+        # 3. Single-step TTFA regression vs champion (> max_ttfa_regression_ms, even if under hard cap)
+        ca_reg = json.loads(json.dumps(ch_b))
+        ca_reg["e01_e10"]["ttfa_first_audio_ms_mean"] = 160.0
+        ca_reg["e01_e10"]["ttfa_first_audio_ms_p95"] = 220.0 + thresholds.max_ttfa_regression_ms + 10.0
+        reg_errs = check_zero_regression(ch_b["e01_e10"], ch_b["aux"], ca_reg["e01_e10"], ca_reg["aux"])
+        self.assertTrue(any("ttfa_first_audio_ms_p95 regressed" in e for e in reg_errs))
+        v_reg = evaluate_pareto_promotion(ch_b, ca_reg, ch_c, ca_c_gain, mode="gates-only")
+        self.assertEqual(v_reg["decision"], DECISION_ROLLED_BACK)
+        self.assertTrue(v_reg["hard_guardrails_passed"])
+        self.assertFalse(v_reg["zero_regression_passed"])
+
+        # 4. Multi-round cumulative TTFA creeping drift blocked by check_historical_regression
+        round0 = {"label": "Round0_V14c_Anchor", "locked_blind_metrics": json.loads(json.dumps(ch_b))}
+        round0["locked_blind_metrics"]["e01_e10"]["ttfa_first_audio_ms_mean"] = 138.0
+        round0["locked_blind_metrics"]["e01_e10"]["ttfa_first_audio_ms_p95"] = 190.0
+
+        # Active champion already drifted +35 ms vs Round0 (within 50 ms)
+        ch_drifted = json.loads(json.dumps(ch_b))
+        ch_drifted["e01_e10"]["ttfa_first_audio_ms_mean"] = 168.0
+        ch_drifted["e01_e10"]["ttfa_first_audio_ms_p95"] = 225.0
+
+        # Candidate drifts another +30 ms vs champion (ok single-step), but +65 ms vs Round0 (blocked!)
+        ca_creep = json.loads(json.dumps(ch_drifted))
+        ca_creep["e01_e10"]["ttfa_first_audio_ms_mean"] = 185.0
+        ca_creep["e01_e10"]["ttfa_first_audio_ms_p95"] = 255.0
+        hist_errs = check_historical_regression(ca_creep, [round0])
+        self.assertTrue(any("Round0_V14c_Anchor" in e and "ttfa_first_audio_ms_p95" in e for e in hist_errs))
+        v_hist = evaluate_pareto_promotion(
+            ch_drifted,
+            ca_creep,
+            ch_c,
+            ca_c_gain,
+            mode="gates-only",
+            historical_baselines=[round0],
+        )
+        self.assertEqual(v_hist["decision"], DECISION_ROLLED_BACK)
+        self.assertFalse(v_hist["historical_regression_passed"])
+        self.assertFalse(v_hist["zero_regression_passed"])
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ class ParetoThresholds:
     max_side_talk_win_false_speak_rate: float = 0.02
     max_barge_in_yield_ms_p95: float = 320.0
     max_rtf_p95: float = 0.50
+    max_ttfa_first_audio_ms_p95: float = 400.0
     min_text_qa_passed: int = 7
     max_gibberish_count: int = 0
 
@@ -57,6 +58,7 @@ class ParetoThresholds:
     max_align_cer_regression: float = 0.02
     max_silence_f1_regression: float = 0.01
     max_e09_asr_cer: float = 0.20
+    max_ttfa_regression_ms: float = 50.0
     max_historical_blind_composite_drop: float = 0.010
 
     # Strict Pareto improvement thresholds
@@ -226,6 +228,15 @@ def aggregate_paired_e01_seed_runs(
         "rtf_overall_mean": _avg("rtf_overall_mean", 4),
         "rtf_p95": round(max(float(r["rtf_p95"]) for r in seed_runs), 4),
         "ttfa_first_audio_ms_mean": _avg("ttfa_first_audio_ms_mean", 2),
+        "ttfa_first_audio_ms_p95": round(
+            max(
+                float(r["ttfa_first_audio_ms_p95"])
+                if r.get("ttfa_first_audio_ms_p95") is not None
+                else float(r["ttfa_first_audio_ms_mean"])
+                for r in seed_runs
+            ),
+            2,
+        ),
         "wall_seconds": round(sum(float(r.get("wall_seconds") or 0.0) for r in seed_runs), 2),
         "eval_seed": int(eval_seeds[0]),
         "eval_seeds": [int(s) for s in eval_seeds],
@@ -612,6 +623,13 @@ def compute_blind_composite(e01: Mapping[str, Any], aux: Mapping[str, Any]) -> f
 _FLOAT_EPS = 1e-9
 
 
+def _extract_optional_float(metrics: Mapping[str, Any], key: str) -> Optional[float]:
+    val = metrics.get(key)
+    if val is None:
+        return None
+    return float(val)
+
+
 def check_hard_guardrails(
     cand_e01: Mapping[str, Any],
     cand_aux: Mapping[str, Any],
@@ -637,6 +655,13 @@ def check_hard_guardrails(
         )
     if float(cand_e01.get("rtf_p95", 9.0)) > thresholds.max_rtf_p95 + _FLOAT_EPS:
         failures.append(f"rtf_p95={cand_e01.get('rtf_p95')} > {thresholds.max_rtf_p95:.2f}")
+    cand_ttfa_p95 = _extract_optional_float(cand_e01, "ttfa_first_audio_ms_p95")
+    if cand_ttfa_p95 is None:
+        cand_ttfa_p95 = _extract_optional_float(cand_e01, "ttfa_first_audio_ms_mean")
+    if cand_ttfa_p95 is not None and cand_ttfa_p95 > thresholds.max_ttfa_first_audio_ms_p95 + _FLOAT_EPS:
+        failures.append(
+            f"ttfa_first_audio_ms_p95={cand_ttfa_p95:.2f} > {thresholds.max_ttfa_first_audio_ms_p95:.1f} ms"
+        )
     if int(cand_aux.get("text_qa_passed", 0)) < thresholds.min_text_qa_passed:
         failures.append(
             f"text_qa={cand_aux.get('text_qa_passed')}/{thresholds.min_text_qa_passed} "
@@ -662,6 +687,7 @@ def check_zero_regression(
     """Evaluate zero-regression tolerances on core blind metrics relative to the active champion."""
     tol_cer = thresholds.max_align_cer_regression
     tol_sil = thresholds.max_silence_f1_regression
+    tol_ttfa = thresholds.max_ttfa_regression_ms
     failures: List[str] = []
     if float(cand_e01.get("align_cer_mean", 1.0)) > float(champ_e01.get("align_cer_mean", 0.35)) + tol_cer + _FLOAT_EPS:
         failures.append(
@@ -687,6 +713,28 @@ def check_zero_regression(
         failures.append(f"e09_asr_cer={cand_aux.get('e09_asr_cer'):.4f} > {thresholds.max_e09_asr_cer:.2f}")
     if int(cand_e01.get("bc_overtalk", 0)) > int(champ_e01.get("bc_overtalk", 0)):
         failures.append(f"bc_overtalk regressed: {cand_e01.get('bc_overtalk')} > {champ_e01.get('bc_overtalk')}")
+    champ_ttfa_p95 = _extract_optional_float(champ_e01, "ttfa_first_audio_ms_p95")
+    cand_ttfa_p95 = _extract_optional_float(cand_e01, "ttfa_first_audio_ms_p95")
+    if (
+        champ_ttfa_p95 is not None
+        and cand_ttfa_p95 is not None
+        and cand_ttfa_p95 > champ_ttfa_p95 + tol_ttfa + _FLOAT_EPS
+    ):
+        failures.append(
+            f"ttfa_first_audio_ms_p95 regressed: {cand_ttfa_p95:.2f} > "
+            f"champ {champ_ttfa_p95:.2f} + {tol_ttfa:.1f} ms"
+        )
+    champ_ttfa_mean = _extract_optional_float(champ_e01, "ttfa_first_audio_ms_mean")
+    cand_ttfa_mean = _extract_optional_float(cand_e01, "ttfa_first_audio_ms_mean")
+    if (
+        champ_ttfa_mean is not None
+        and cand_ttfa_mean is not None
+        and cand_ttfa_mean > champ_ttfa_mean + tol_ttfa + _FLOAT_EPS
+    ):
+        failures.append(
+            f"ttfa_first_audio_ms_mean regressed: {cand_ttfa_mean:.2f} > "
+            f"champ {champ_ttfa_mean:.2f} + {tol_ttfa:.1f} ms"
+        )
     return failures
 
 
@@ -709,6 +757,7 @@ def check_historical_regression(
     cand_comp = compute_blind_composite(n_e01, n_aux)
     tol_cer = thresholds.max_align_cer_regression
     tol_sil = thresholds.max_silence_f1_regression
+    tol_ttfa = thresholds.max_ttfa_regression_ms
     tol_comp = thresholds.max_historical_blind_composite_drop
 
     failures: List[str] = []
@@ -747,6 +796,28 @@ def check_historical_regression(
         if "bc_overtalk" in h_e01 and int(n_e01.get("bc_overtalk", 0)) > int(h_e01["bc_overtalk"]):
             failures.append(
                 f"historical regression vs {label}: bc_overtalk {n_e01.get('bc_overtalk')} > {int(h_e01['bc_overtalk'])}"
+            )
+        h_ttfa_p95 = _extract_optional_float(h_e01, "ttfa_first_audio_ms_p95")
+        n_ttfa_p95 = _extract_optional_float(n_e01, "ttfa_first_audio_ms_p95")
+        if (
+            h_ttfa_p95 is not None
+            and n_ttfa_p95 is not None
+            and n_ttfa_p95 > h_ttfa_p95 + tol_ttfa + _FLOAT_EPS
+        ):
+            failures.append(
+                f"historical regression vs {label}: ttfa_first_audio_ms_p95 {n_ttfa_p95:.2f} > "
+                f"{h_ttfa_p95:.2f} + {tol_ttfa:.1f} ms"
+            )
+        h_ttfa_mean = _extract_optional_float(h_e01, "ttfa_first_audio_ms_mean")
+        n_ttfa_mean = _extract_optional_float(n_e01, "ttfa_first_audio_ms_mean")
+        if (
+            h_ttfa_mean is not None
+            and n_ttfa_mean is not None
+            and n_ttfa_mean > h_ttfa_mean + tol_ttfa + _FLOAT_EPS
+        ):
+            failures.append(
+                f"historical regression vs {label}: ttfa_first_audio_ms_mean {n_ttfa_mean:.2f} > "
+                f"{h_ttfa_mean:.2f} + {tol_ttfa:.1f} ms"
             )
         hist_comp = compute_blind_composite(h_e01, h_aux)
         if cand_comp < hist_comp - tol_comp - _FLOAT_EPS:
