@@ -35,8 +35,8 @@ use crate::{
     execution_harness::ExecutionHarness,
     live_mic::{LiveHistoryEntry, SessionSummaryJob},
     live_session::{
-        ConversationContextSnapshot, LiveP1aChunkOutput, LiveUserTranscript, P1aLiveState,
-        PreSpeakRouteTrigger,
+        ConversationContextSnapshot, IDLE_ASR_MIN_SILENT_CHUNKS, LiveP1aChunkOutput,
+        LiveUserTranscript, P1aLiveState, PreSpeakRouteTrigger,
     },
     model_escalation::{
         ConversationContext, EscalationRequest, EscalationStreamEvent,
@@ -61,6 +61,7 @@ use crate::{
         ParsedToolCall, ToolSpec, builtin_tool_matches_user_intent, trim_tool_response,
         validate_tool_call_arguments,
     },
+    transcriber::DEFAULT_SIDECAR_ASR_TIMEOUT_MS,
 };
 
 use super::{
@@ -102,6 +103,8 @@ pub struct TurnCoreConfig {
     pub summary_enabled: bool,
     pub filler_grace_ms: u64,
     pub idle_asr_delay_ms: u64,
+    pub sidecar_asr_enabled: bool,
+    pub sidecar_asr_timeout_ms: u64,
     pub announcement_idle_ms: u64,
     pub confirmation_timeout_ms: u64,
     pub max_concurrent_background: usize,
@@ -134,6 +137,8 @@ impl Default for TurnCoreConfig {
             summary_enabled: false,
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             idle_asr_delay_ms: IDLE_ASR_DELAY_MS,
+            sidecar_asr_enabled: false,
+            sidecar_asr_timeout_ms: DEFAULT_SIDECAR_ASR_TIMEOUT_MS,
             announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
             confirmation_timeout_ms: DEFAULT_CONFIRMATION_TIMEOUT_SECS * 1_000,
             max_concurrent_background: MAX_CONCURRENT_BACKGROUND_TASKS,
@@ -223,6 +228,7 @@ pub enum TurnEvent {
     TranscriptReady {
         now_ms: u64,
         turn_id: u64,
+        turn_epoch: TurnEpoch,
         source: TranscriptSource,
         transcript: LiveUserTranscript,
     },
@@ -285,6 +291,17 @@ pub enum TurnEvent {
 #[allow(clippy::large_enum_variant)]
 pub enum TurnEffect {
     Session(SessionAction),
+    /// M4 parallel ASR sidecar: feed 16 kHz user PCM during `LISTENING` or finalize at turn onset.
+    PushTranscriberPcm {
+        turn_id: u64,
+        turn_epoch: TurnEpoch,
+        pcm_16k: Vec<f32>,
+        is_utterance_end: bool,
+    },
+    /// M4 parallel ASR sidecar: cancel queued/in-flight transcription work at or before `turn_epoch`.
+    CancelTranscriberEpoch {
+        turn_epoch: TurnEpoch,
+    },
     RouteTurn {
         route_id: u64,
         turn_epoch: TurnEpoch,
@@ -484,6 +501,9 @@ impl LogicalSideEffectGate {
 struct PendingPreSpeakState {
     trigger: PreSpeakRouteTrigger,
     fallback_rms_db: f32,
+    /// When `Some(deadline_ms)`, awaiting M4 parallel sidecar final transcript before failing
+    /// open to front-model `SessionAction::RunPostTurnAsr`.
+    sidecar_deadline_ms: Option<u64>,
 }
 
 struct PendingPreSpeakContextState {
@@ -514,6 +534,22 @@ struct PendingPostToolAsrState {
     trigger: ForegroundToolTrigger,
     grace_started_at_ms: u64,
     filler_sent: bool,
+    /// When `Some(deadline_ms)`, awaiting M4 parallel sidecar final transcript before failing
+    /// open to front-model `SessionAction::RunPostTurnAsr`.
+    sidecar_deadline_ms: Option<u64>,
+}
+
+/// Pure single-owner idle post-turn ASR schedule absorbed inside [`TurnStateCore`], replacing
+/// leaked `LiveP1aChunkOutput` flags and raw timer fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IdleAsrSchedule {
+    #[default]
+    None,
+    Armed {
+        turn_id: u64,
+        silent_chunks: usize,
+        quiet_since_ms: Option<u64>,
+    },
 }
 
 struct PendingPostToolContextState {
@@ -602,7 +638,8 @@ pub struct TurnStateCore<P: TurnPolicyHook = NoopPolicy> {
     last_is_speech: bool,
     bc_pending_chunks: usize,
     idle_since_ms: Option<u64>,
-    pending_idle_asr_since_ms: Option<u64>,
+    idle_asr_schedule: IdleAsrSchedule,
+    active_speak_origin_has_user_text: bool,
     proactive_speaking_active: bool,
     proactive_next_tick_ms: Option<u64>,
     user_speech_chunks: u64,
@@ -639,9 +676,10 @@ pub struct TurnStateCore<P: TurnPolicyHook = NoopPolicy> {
     announcement_in_flight: Option<(String, u64)>,
     active_background_tasks: BTreeSet<String>,
 
-    // Native M4 parallel ASR transcript cache & deduplication.
-    m4_final_transcripts: BTreeMap<u64, LiveUserTranscript>,
+    // Native M4 parallel ASR transcript cache, epoch cancellation fence & deduplication.
+    m4_final_transcripts: BTreeMap<u64, (TurnEpoch, LiveUserTranscript)>,
     m4_turn_order: VecDeque<u64>,
+    cancelled_transcriber_through_epoch: Option<TurnEpoch>,
     emitted_asr_turns: BTreeSet<u64>,
 
     // Summary in-flight guard.
@@ -685,7 +723,8 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             last_is_speech: false,
             bc_pending_chunks: 0,
             idle_since_ms: Some(0),
-            pending_idle_asr_since_ms: None,
+            idle_asr_schedule: IdleAsrSchedule::None,
+            active_speak_origin_has_user_text: false,
             proactive_speaking_active: false,
             proactive_next_tick_ms: None,
             user_speech_chunks: 0,
@@ -715,6 +754,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             active_background_tasks: BTreeSet::new(),
             m4_final_transcripts: BTreeMap::new(),
             m4_turn_order: VecDeque::new(),
+            cancelled_transcriber_through_epoch: None,
             emitted_asr_turns: BTreeSet::new(),
             summary_in_flight: false,
             media_slab: MediaSlab::default(),
@@ -779,10 +819,13 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             TurnEvent::TranscriptReady {
                 now_ms,
                 turn_id,
+                turn_epoch,
                 source,
                 transcript,
             } => {
-                self.handle_transcript_ready(now_ms, turn_id, source, transcript, &mut delta);
+                self.handle_transcript_ready(
+                    now_ms, turn_id, turn_epoch, source, transcript, &mut delta,
+                );
             }
             TurnEvent::RouteDecided {
                 now_ms,
@@ -972,13 +1015,17 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
 
         consider(self.side_effect_gate.earliest_expiry_ms());
 
-        if let Some(ref p) = self.pending_post_tool_asr
-            && !p.filler_sent
-        {
-            consider(Some(
-                p.grace_started_at_ms
-                    .saturating_add(self.config.filler_grace_ms),
-            ));
+        if let Some(ref p) = self.pending_pre_speak {
+            consider(p.sidecar_deadline_ms);
+        }
+        if let Some(ref p) = self.pending_post_tool_asr {
+            consider(p.sidecar_deadline_ms);
+            if !p.filler_sent {
+                consider(Some(
+                    p.grace_started_at_ms
+                        .saturating_add(self.config.filler_grace_ms),
+                ));
+            }
         }
         if let Some(ref p) = self.pending_post_tool_route
             && !p.filler_sent
@@ -1004,7 +1051,10 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         }
 
         if !self.proactive_speaking_active
-            && let Some(since) = self.pending_idle_asr_since_ms
+            && let IdleAsrSchedule::Armed {
+                quiet_since_ms: Some(since),
+                ..
+            } = self.idle_asr_schedule
         {
             consider(Some(since.saturating_add(self.config.idle_asr_delay_ms)));
         }
@@ -1064,6 +1114,12 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             } => {
                 self.connected = false;
                 self.cancel_all_foreground_silent(delta);
+                if self.config.sidecar_asr_enabled {
+                    self.record_transcriber_cancel(self.turn_epoch);
+                    delta.effects.push(TurnEffect::CancelTranscriberEpoch {
+                        turn_epoch: self.turn_epoch,
+                    });
+                }
                 if is_active_owner && ws_epoch == self.ws_epoch {
                     self.active_background_tasks.clear();
                     self.pending_announcements.clear();
@@ -1099,6 +1155,18 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 inbound_queue_empty,
             } => {
                 self.last_inbound_queue_empty = inbound_queue_empty;
+                if self.config.sidecar_asr_enabled
+                    && self.live_state == P1aLiveState::Listening
+                    && !self.proactive_speaking_active
+                {
+                    let listening_turn_id = self.last_turn_id.saturating_add(1);
+                    delta.effects.push(TurnEffect::PushTranscriberPcm {
+                        turn_id: listening_turn_id,
+                        turn_epoch: self.turn_epoch,
+                        pcm_16k: pcm_16k.clone(),
+                        is_utterance_end: false,
+                    });
+                }
                 self.step_chunk_in_flight = true;
                 let cap = self.mint_cap::<StepAudio>(now_ms);
                 delta
@@ -1125,8 +1193,15 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 seed,
                 audio_temperature,
             } => {
+                let prior_epoch = self.turn_epoch;
                 self.cancel_all_foreground_silent(delta);
-                if self.turn_epoch.0 > 0 {
+                if self.config.sidecar_asr_enabled {
+                    self.record_transcriber_cancel(prior_epoch);
+                    delta.effects.push(TurnEffect::CancelTranscriberEpoch {
+                        turn_epoch: prior_epoch,
+                    });
+                    self.turn_epoch = self.turn_epoch.next();
+                } else if self.turn_epoch.0 > 0 {
                     self.turn_epoch = self.turn_epoch.next();
                 }
                 self.summary_epoch = self.summary_epoch.saturating_add(1);
@@ -1139,7 +1214,8 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 self.m4_turn_order.clear();
                 self.emitted_asr_turns.clear();
                 self.idle_since_ms = Some(now_ms);
-                self.pending_idle_asr_since_ms = None;
+                self.idle_asr_schedule = IdleAsrSchedule::None;
+                self.active_speak_origin_has_user_text = false;
                 self.proactive_speaking_active = false;
                 self.proactive_next_tick_ms = None;
                 self.user_speech_chunks = 0;
@@ -1307,6 +1383,26 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 pending.call.raw_xml,
                 CANCELLED_TIMEOUT_TOOL_RESPONSE,
             );
+        }
+
+        // 1b. M4 parallel sidecar fail-open timeout fallback to GPU RunPostTurnAsr.
+        if let Some(ref mut p) = self.pending_pre_speak
+            && p.sidecar_deadline_ms.is_some_and(|dl| now_ms >= dl)
+        {
+            p.sidecar_deadline_ms = None;
+            let cap = self.mint_cap::<RunAsr>(now_ms);
+            delta
+                .effects
+                .push(TurnEffect::Session(SessionAction::RunPostTurnAsr { cap }));
+        }
+        if let Some(ref mut p) = self.pending_post_tool_asr
+            && p.sidecar_deadline_ms.is_some_and(|dl| now_ms >= dl)
+        {
+            p.sidecar_deadline_ms = None;
+            let cap = self.mint_cap::<RunAsr>(now_ms);
+            delta
+                .effects
+                .push(TurnEffect::Session(SessionAction::RunPostTurnAsr { cap }));
         }
 
         // 2. 250 ms filler grace while worker is busy on PostToolAsr (bypass chunk 0 + RegisterExternalFiller).
@@ -1505,13 +1601,25 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             }
         }
 
-        // 6. Preemptible >= 320 ms idle post_turn_asr.
+        // 6. Preemptible >= 320 ms idle post_turn_asr (short-circuited if M4 sidecar already finished).
         if !self.proactive_speaking_active
-            && let Some(since) = self.pending_idle_asr_since_ms
+            && let IdleAsrSchedule::Armed {
+                turn_id,
+                quiet_since_ms: Some(since),
+                ..
+            } = self.idle_asr_schedule
             && now_ms >= since.saturating_add(self.config.idle_asr_delay_ms)
         {
-            self.pending_idle_asr_since_ms = None;
-            if inbound_queue_empty {
+            self.idle_asr_schedule = IdleAsrSchedule::None;
+            if let Some(cached) = self.take_valid_m4_transcript(turn_id) {
+                delta.effects.push(TurnEffect::Session(
+                    SessionAction::CommitExternalTranscript {
+                        turn_id,
+                        text: cached.text.clone(),
+                    },
+                ));
+                self.emit_user_transcript(now_ms, &cached, delta);
+            } else if !self.emitted_asr_turns.contains(&turn_id) && inbound_queue_empty {
                 let cap = self.mint_cap::<RunAsr>(now_ms);
                 delta
                     .effects
@@ -1641,11 +1749,12 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 receipt,
                 transcript,
             } => {
-                let _ = receipt.stamp();
+                let turn_epoch = receipt.stamp().turn_epoch;
                 if let Some(tr) = transcript {
                     self.handle_transcript_ready(
                         now_ms,
                         tr.turn_id,
+                        turn_epoch,
                         TranscriptSource::PostTurnGpuAsr,
                         tr,
                         delta,
@@ -1662,6 +1771,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                     );
                 }
             }
+            SessionOutcome::ExternalTranscriptCommitted { .. } => {}
             SessionOutcome::ToolSpeakOnset {
                 receipt,
                 call_id: _,
@@ -1672,6 +1782,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 }
                 if let Some(mut out) = output {
                     out.turn_epoch = self.turn_epoch.0;
+                    self.update_speak_origin_flag(&out, true);
                     self.emit_chunk_output(now_ms, &out, delta);
                 }
             }
@@ -1682,6 +1793,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 }
                 if let Some(mut out) = output {
                     out.turn_epoch = self.turn_epoch.0;
+                    self.update_speak_origin_flag(&out, true);
                     self.emit_chunk_output(now_ms, &out, delta);
                 }
             }
@@ -1692,6 +1804,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 }
                 if let Some(mut out) = output {
                     out.turn_epoch = self.turn_epoch.0;
+                    self.update_speak_origin_flag(&out, true);
                     self.emit_chunk_output(now_ms, &out, delta);
                 }
             }
@@ -1735,6 +1848,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                     .unwrap_or(self.config.announcement_idle_ms);
                 if let Some(mut out) = output {
                     out.turn_epoch = self.turn_epoch.0;
+                    self.update_speak_origin_flag(&out, true);
                     self.emit_chunk_output(now_ms, &out, delta);
                     self.emit_audit(
                         delta,
@@ -1934,16 +2048,36 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
 
         // Branch 1: UnifiedPreSpeak interception.
         if let Some(pre) = out.pre_speak_trigger {
-            self.pending_idle_asr_since_ms = None;
+            self.idle_asr_schedule = IdleAsrSchedule::None;
+            self.active_speak_origin_has_user_text = false;
             self.cancel_foreground_for_new_turn(delta, true);
+            let turn_id = pre.turn_id;
             let pending = PendingPreSpeakState {
                 trigger: pre,
                 fallback_rms_db: out.rms_db,
+                sidecar_deadline_ms: None,
             };
             // Native M4 seam: if parallel sidecar final transcript already arrived for this
             // turn_id, short-circuit GPU RunPostTurnAsr immediately!
-            if let Some(cached) = self.m4_final_transcripts.remove(&pending.trigger.turn_id) {
+            if let Some(cached) = self.take_valid_m4_transcript(turn_id) {
+                delta.effects.push(TurnEffect::Session(
+                    SessionAction::CommitExternalTranscript {
+                        turn_id,
+                        text: cached.text.clone(),
+                    },
+                ));
                 self.begin_unified_pre_speak_after_asr(now_ms, pending, Some(cached), delta);
+            } else if self.config.sidecar_asr_enabled {
+                delta.effects.push(TurnEffect::PushTranscriberPcm {
+                    turn_id,
+                    turn_epoch: self.turn_epoch,
+                    pcm_16k: Vec::new(),
+                    is_utterance_end: true,
+                });
+                let mut waiting = pending;
+                waiting.sidecar_deadline_ms =
+                    Some(now_ms.saturating_add(self.config.sidecar_asr_timeout_ms));
+                self.pending_pre_speak = Some(waiting);
             } else {
                 self.pending_pre_speak = Some(pending);
                 let cap = self.mint_cap::<RunAsr>(now_ms);
@@ -1958,21 +2092,43 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         if self.config.tools_enabled
             && let Some(trigger) = out.tool_trigger
         {
-            self.pending_idle_asr_since_ms = None;
+            self.idle_asr_schedule = IdleAsrSchedule::None;
+            self.active_speak_origin_has_user_text = false;
             self.cancel_foreground_for_new_turn(delta, false);
-            if out.needs_post_turn_asr {
-                if let Some(cached) = self.m4_final_transcripts.remove(&trigger.turn_id) {
+            if trigger.user_text.trim().is_empty() {
+                let turn_id = trigger.turn_id;
+                if let Some(cached) = self.take_valid_m4_transcript(turn_id) {
                     let mut trig = trigger;
-                    if trig.user_text.trim().is_empty() {
-                        trig.user_text = cached.text.clone();
-                    }
+                    trig.user_text = cached.text.clone();
+                    delta.effects.push(TurnEffect::Session(
+                        SessionAction::CommitExternalTranscript {
+                            turn_id,
+                            text: cached.text.clone(),
+                        },
+                    ));
                     self.emit_user_transcript(now_ms, &cached, delta);
                     self.begin_post_tool_routing(now_ms, trig, now_ms, false, delta);
+                } else if self.config.sidecar_asr_enabled {
+                    delta.effects.push(TurnEffect::PushTranscriberPcm {
+                        turn_id,
+                        turn_epoch: self.turn_epoch,
+                        pcm_16k: Vec::new(),
+                        is_utterance_end: true,
+                    });
+                    self.pending_post_tool_asr = Some(PendingPostToolAsrState {
+                        trigger,
+                        grace_started_at_ms: now_ms,
+                        filler_sent: false,
+                        sidecar_deadline_ms: Some(
+                            now_ms.saturating_add(self.config.sidecar_asr_timeout_ms),
+                        ),
+                    });
                 } else {
                     self.pending_post_tool_asr = Some(PendingPostToolAsrState {
                         trigger,
                         grace_started_at_ms: now_ms,
                         filler_sent: false,
+                        sidecar_deadline_ms: None,
                     });
                     let cap = self.mint_cap::<RunAsr>(now_ms);
                     delta
@@ -1987,35 +2143,171 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
 
         // Branch 3: Hard barge-in / speak-onset foreground revocation (NEVER touches Backend delegation).
         if has_barge_in || has_speak_onset {
+            if has_barge_in && self.config.sidecar_asr_enabled {
+                self.record_transcriber_cancel(prior_epoch);
+                delta.effects.push(TurnEffect::CancelTranscriberEpoch {
+                    turn_epoch: prior_epoch,
+                });
+            }
+            if has_speak_onset
+                && self.config.sidecar_asr_enabled
+                && out.turn_id > 0
+                && !self.m4_final_transcripts.contains_key(&out.turn_id)
+                && !self.emitted_asr_turns.contains(&out.turn_id)
+            {
+                delta.effects.push(TurnEffect::PushTranscriberPcm {
+                    turn_id: out.turn_id,
+                    turn_epoch: self.turn_epoch,
+                    pcm_16k: Vec::new(),
+                    is_utterance_end: true,
+                });
+            }
             self.revoke_foreground_for_barge_in(now_ms, prior_epoch, delta);
         }
 
-        // Branch 4: Idle post_turn_asr scheduling.
-        if out.ready_for_idle_asr && self.last_inbound_queue_empty {
-            self.pending_idle_asr_since_ms = None;
-            let cap = self.mint_cap::<RunAsr>(now_ms);
-            delta
-                .effects
-                .push(TurnEffect::Session(SessionAction::RunPostTurnAsr { cap }));
-        } else if out.has_pending_idle_asr
-            || (out.needs_post_turn_asr && out.tool_trigger.is_none())
-        {
-            let can_arm = (out.needs_post_turn_asr && out.tool_trigger.is_none())
-                || (out.state == P1aLiveState::Listening && !out.is_speech)
-                || matches!(
-                    out.event.as_deref(),
-                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
-                );
-            if can_arm {
-                if self.pending_idle_asr_since_ms.is_none() {
-                    self.pending_idle_asr_since_ms = Some(now_ms);
-                }
-            } else {
-                self.pending_idle_asr_since_ms = None;
-            }
-        } else {
-            self.pending_idle_asr_since_ms = None;
+        // Branch 4: Pure TurnStateCore-owned idle post-turn ASR scheduling (zero leaked session flags).
+        let ev_str = out.event.as_deref();
+        let is_turn_end_event = matches!(
+            ev_str,
+            Some(
+                "UTTERANCE_EOS"
+                    | "UTTERANCE_MAXLEN_STOP"
+                    | "YIELD_BARGE_IN"
+                    | "TOOL_CALL_TRIGGERED"
+                    | "TOOL_CALL_PARSE_ERROR"
+                    | "PRE_SPEAK_ROUTE_ONSET"
+            )
+        );
+        if has_speak_onset {
+            self.active_speak_origin_has_user_text = false;
         }
+        if matches!(ev_str, Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")) {
+            let was_model_turn = !self.active_speak_origin_has_user_text
+                && out.turn_id > 0
+                && matches!(out.response_source.as_deref(), Some("front_2b") | None);
+            self.active_speak_origin_has_user_text = false;
+            if was_model_turn {
+                if let Some(cached) = self.take_valid_m4_transcript(out.turn_id) {
+                    delta.effects.push(TurnEffect::Session(
+                        SessionAction::CommitExternalTranscript {
+                            turn_id: out.turn_id,
+                            text: cached.text.clone(),
+                        },
+                    ));
+                    self.emit_user_transcript(now_ms, &cached, delta);
+                    self.idle_asr_schedule = IdleAsrSchedule::None;
+                } else if self.emitted_asr_turns.contains(&out.turn_id) {
+                    self.idle_asr_schedule = IdleAsrSchedule::None;
+                } else {
+                    if self.config.sidecar_asr_enabled && !has_speak_onset {
+                        delta.effects.push(TurnEffect::PushTranscriberPcm {
+                            turn_id: out.turn_id,
+                            turn_epoch: self.turn_epoch,
+                            pcm_16k: Vec::new(),
+                            is_utterance_end: true,
+                        });
+                    }
+                    self.idle_asr_schedule = IdleAsrSchedule::Armed {
+                        turn_id: out.turn_id,
+                        silent_chunks: 0,
+                        quiet_since_ms: Some(now_ms),
+                    };
+                }
+            }
+        } else if has_barge_in {
+            let was_interrupted_model_turn = !self.active_speak_origin_has_user_text
+                && out.turn_id > 0
+                && matches!(out.barge_in_interrupted_source, Some("model"));
+            self.active_speak_origin_has_user_text = false;
+            if was_interrupted_model_turn && !self.emitted_asr_turns.contains(&out.turn_id) {
+                self.idle_asr_schedule = IdleAsrSchedule::Armed {
+                    turn_id: out.turn_id,
+                    silent_chunks: 0,
+                    quiet_since_ms: None,
+                };
+            }
+        } else if ev_str == Some("TOOL_CALL_PARSE_ERROR") {
+            self.active_speak_origin_has_user_text = false;
+            if out.turn_id > 0 && !self.emitted_asr_turns.contains(&out.turn_id) {
+                self.idle_asr_schedule = IdleAsrSchedule::Armed {
+                    turn_id: out.turn_id,
+                    silent_chunks: 0,
+                    quiet_since_ms: Some(now_ms),
+                };
+            }
+        } else if let IdleAsrSchedule::Armed {
+            turn_id,
+            silent_chunks,
+            quiet_since_ms,
+        } = self.idle_asr_schedule
+        {
+            if let Some(cached) = self.take_valid_m4_transcript(turn_id) {
+                self.idle_asr_schedule = IdleAsrSchedule::None;
+                delta.effects.push(TurnEffect::Session(
+                    SessionAction::CommitExternalTranscript {
+                        turn_id,
+                        text: cached.text.clone(),
+                    },
+                ));
+                self.emit_user_transcript(now_ms, &cached, delta);
+            } else if self.emitted_asr_turns.contains(&turn_id) {
+                self.idle_asr_schedule = IdleAsrSchedule::None;
+            } else if out.state == P1aLiveState::Listening && !out.is_speech && !is_turn_end_event {
+                let next_silent = silent_chunks.saturating_add(1);
+                let next_since = quiet_since_ms.or(Some(now_ms));
+                if next_silent >= IDLE_ASR_MIN_SILENT_CHUNKS && self.last_inbound_queue_empty {
+                    self.idle_asr_schedule = IdleAsrSchedule::None;
+                    let cap = self.mint_cap::<RunAsr>(now_ms);
+                    delta
+                        .effects
+                        .push(TurnEffect::Session(SessionAction::RunPostTurnAsr { cap }));
+                } else {
+                    self.idle_asr_schedule = IdleAsrSchedule::Armed {
+                        turn_id,
+                        silent_chunks: next_silent,
+                        quiet_since_ms: next_since,
+                    };
+                }
+            } else if out.is_speech || out.state == P1aLiveState::Speaking {
+                self.idle_asr_schedule = IdleAsrSchedule::Armed {
+                    turn_id,
+                    silent_chunks: 0,
+                    quiet_since_ms: None,
+                };
+            }
+        }
+    }
+
+    fn update_speak_origin_flag(&mut self, out: &LiveP1aChunkOutput, has_user_text: bool) {
+        let still_speaking = out.state == P1aLiveState::Speaking
+            && !matches!(
+                out.event.as_deref(),
+                Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+            );
+        self.active_speak_origin_has_user_text = has_user_text && still_speaking;
+    }
+
+    fn record_transcriber_cancel(&mut self, epoch: TurnEpoch) {
+        self.cancelled_transcriber_through_epoch = Some(
+            self.cancelled_transcriber_through_epoch
+                .map_or(epoch, |prev| prev.max(epoch)),
+        );
+        self.m4_final_transcripts
+            .retain(|_, (cached_ep, _)| *cached_ep > epoch);
+        self.m4_turn_order
+            .retain(|tid| self.m4_final_transcripts.contains_key(tid));
+    }
+
+    fn take_valid_m4_transcript(&mut self, turn_id: u64) -> Option<LiveUserTranscript> {
+        let (ep, tr) = self.m4_final_transcripts.remove(&turn_id)?;
+        self.m4_turn_order.retain(|id| *id != turn_id);
+        if self
+            .cancelled_transcriber_through_epoch
+            .is_some_and(|cancelled| ep <= cancelled)
+        {
+            return None;
+        }
+        Some(tr)
     }
 
     fn emit_chunk_output(&mut self, now_ms: u64, out: &LiveP1aChunkOutput, delta: &mut TurnDelta) {
@@ -2130,23 +2422,38 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         &mut self,
         now_ms: u64,
         turn_id: u64,
+        turn_epoch: TurnEpoch,
         source: TranscriptSource,
         transcript: LiveUserTranscript,
         delta: &mut TurnDelta,
     ) {
         match source {
             TranscriptSource::ParallelSidecarAsr { is_final } => {
+                // Hard epoch isolation: discard any late sidecar emission from a cancelled epoch.
+                if self
+                    .cancelled_transcriber_through_epoch
+                    .is_some_and(|cancelled| turn_epoch <= cancelled)
+                {
+                    return;
+                }
                 if !is_final {
                     // Partial sidecar transcripts are observed non-destructively without committing.
                     return;
                 }
-                // If PreSpeak is actively awaiting ASR for this turn_id, resolve immediately.
+                // If PreSpeak is actively awaiting ASR for this turn_id, resolve immediately and
+                // short-circuit any fallback GPU RunPostTurnAsr.
                 if self
                     .pending_pre_speak
                     .as_ref()
                     .is_some_and(|p| p.trigger.turn_id == turn_id)
                 {
                     let pending = self.pending_pre_speak.take().unwrap();
+                    delta.effects.push(TurnEffect::Session(
+                        SessionAction::CommitExternalTranscript {
+                            turn_id,
+                            text: transcript.text.clone(),
+                        },
+                    ));
                     self.begin_unified_pre_speak_after_asr(
                         now_ms,
                         pending,
@@ -2165,6 +2472,12 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                     if pending.trigger.user_text.trim().is_empty() {
                         pending.trigger.user_text = transcript.text.clone();
                     }
+                    delta.effects.push(TurnEffect::Session(
+                        SessionAction::CommitExternalTranscript {
+                            turn_id,
+                            text: transcript.text.clone(),
+                        },
+                    ));
                     self.emit_user_transcript(now_ms, &transcript, delta);
                     self.begin_post_tool_routing(
                         now_ms,
@@ -2175,13 +2488,32 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                     );
                     return;
                 }
-                // Otherwise cache for upcoming PreSpeakOnset on the same turn_id (bounded FIFO).
+                // If an idle ModelTurn ASR slot is armed for this turn_id, commit and disarm now!
+                if matches!(
+                    self.idle_asr_schedule,
+                    IdleAsrSchedule::Armed {
+                        turn_id: armed_id,
+                        ..
+                    } if armed_id == turn_id
+                ) {
+                    self.idle_asr_schedule = IdleAsrSchedule::None;
+                    delta.effects.push(TurnEffect::Session(
+                        SessionAction::CommitExternalTranscript {
+                            turn_id,
+                            text: transcript.text.clone(),
+                        },
+                    ));
+                    self.emit_user_transcript(now_ms, &transcript, delta);
+                    return;
+                }
+                // Otherwise cache for upcoming PreSpeakOnset / ModelTurn EOS on the same turn_id.
                 if self.m4_final_transcripts.len() >= MAX_M4_TRANSCRIPT_CACHE
                     && let Some(oldest) = self.m4_turn_order.pop_front()
                 {
                     self.m4_final_transcripts.remove(&oldest);
                 }
-                self.m4_final_transcripts.insert(turn_id, transcript);
+                self.m4_final_transcripts
+                    .insert(turn_id, (turn_epoch, transcript));
                 self.m4_turn_order.push_back(turn_id);
             }
             TranscriptSource::PostTurnGpuAsr => {

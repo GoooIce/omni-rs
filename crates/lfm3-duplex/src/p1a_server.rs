@@ -89,6 +89,10 @@ use crate::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
         FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ToolRegistry,
     },
+    transcriber::{
+        DEFAULT_SIDECAR_ASR_TIMEOUT_MS, LegacyFrontModelAsrAdapter, R2t2SidecarBackend,
+        TurnTranscriberPort,
+    },
     turn_core::{
         ActiveHost, DuplexHost, HostHarnessSnapshot, IdleHost, LeaveActiveOutcome, MediaSlab,
         SessionAction, SessionFuture, SessionOutcome, SessionPort,
@@ -115,6 +119,12 @@ pub struct P1aServerConfig {
     pub flywheel_dir: Option<PathBuf>,
     pub no_flywheel_audio: bool,
     pub flywheel_audio_max_mb: u64,
+    /// Optional Confucius4-R2T2 model directory enabling the M4 parallel streaming ASR sidecar
+    /// on a dedicated background OS thread (`lfm3-duplex-r2t2-asr`). When `None`, falls back to
+    /// `LegacyFrontModelAsrAdapter` with zero breaking changes.
+    pub asr_sidecar_model: Option<PathBuf>,
+    /// Compute backend selection for `--asr-sidecar-model` (`auto` prefers CPU `burn/flex`).
+    pub asr_sidecar_backend: R2t2SidecarBackend,
 }
 
 /// Pluggable async tool runtime configuration injected into `serve_p1a_async_with_tools`.
@@ -123,6 +133,9 @@ pub struct P1aToolRuntimeHandle {
     pub registry: Arc<ToolRegistry>,
     pub tool_router: Arc<dyn ToolRouter>,
     pub escalation_provider: Arc<dyn EscalationStreamProvider>,
+    pub transcriber: Arc<dyn TurnTranscriberPort>,
+    pub sidecar_asr_enabled: bool,
+    pub sidecar_asr_timeout_ms: u64,
     pub filler_cache: Arc<FillerAudioCache>,
     pub filler_grace_ms: u64,
     pub confirmation_timeout: Duration,
@@ -144,6 +157,9 @@ impl Default for P1aToolRuntimeHandle {
             escalation_provider: Arc::new(MagpieSseEscalationProvider::new(
                 ModelEscalationConfig::disabled(),
             )),
+            transcriber: Arc::new(LegacyFrontModelAsrAdapter::new()),
+            sidecar_asr_enabled: false,
+            sidecar_asr_timeout_ms: DEFAULT_SIDECAR_ASR_TIMEOUT_MS,
             filler_cache: Arc::new(FillerAudioCache::default()),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
@@ -209,6 +225,7 @@ fn surrender_action_caps(action: SessionAction) {
         }
         SessionAction::Reset { .. }
         | SessionAction::SetAudioTemperature { .. }
+        | SessionAction::CommitExternalTranscript { .. }
         | SessionAction::RecordCancelledTool { .. }
         | SessionAction::PushExternalClause { .. }
         | SessionAction::FinishExternalStream { .. }
@@ -268,6 +285,10 @@ fn run_session_worker_loop<M, G>(
                         receipt,
                         transcript,
                     })
+            }
+            SessionAction::CommitExternalTranscript { turn_id, text } => {
+                session.commit_external_transcript(turn_id, &text);
+                Ok(SessionOutcome::ExternalTranscriptCommitted { turn_id })
             }
             SessionAction::InjectToolAndSpeak {
                 cap,
@@ -1910,6 +1931,37 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let escalation_provider: Arc<dyn EscalationStreamProvider> = Arc::new(
         MagpieSseEscalationProvider::with_harness(escalation_cfg, Arc::clone(&startup_harness)),
     );
+    let (transcriber, sidecar_asr_enabled): (Arc<dyn TurnTranscriberPort>, bool) = if let Some(
+        ref sidecar_dir,
+    ) =
+        config.asr_sidecar_model
+    {
+        #[cfg(feature = "native")]
+        {
+            let mut r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir);
+            r2t2_cfg.backend = config.asr_sidecar_backend;
+            let adapter = crate::transcriber::ParallelR2t2AsrAdapter::load(r2t2_cfg)?;
+            let st = adapter.stats();
+            eprintln!(
+                "[lfm3-duplex serve-p1a] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms)",
+                sidecar_dir.display(),
+                st.backend_label,
+                st.precision,
+                st.worker_thread_name,
+                st.load_ms,
+            );
+            (Arc::new(adapter), true)
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            return Err(DuplexError::Protocol(format!(
+                "--asr-sidecar-model {} requires the `native` feature",
+                sidecar_dir.display()
+            )));
+        }
+    } else {
+        (Arc::new(LegacyFrontModelAsrAdapter::new()), false)
+    };
     let (effective_log_file, effective_route_features, effective_flywheel_audio_dir) =
         resolve_flywheel_paths(
             config.flywheel_dir.as_deref(),
@@ -1921,6 +1973,9 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         registry: tool_registry,
         tool_router,
         escalation_provider,
+        transcriber,
+        sidecar_asr_enabled,
+        sidecar_asr_timeout_ms: DEFAULT_SIDECAR_ASR_TIMEOUT_MS,
         filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips_with_harness(
             ready.filler_clips,
             ready.thinking_filler_clips,
@@ -2624,6 +2679,8 @@ mod tests {
             flywheel_dir: None,
             no_flywheel_audio: false,
             flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
+            asr_sidecar_model: None,
+            asr_sidecar_backend: R2t2SidecarBackend::Auto,
         };
         let err = serve_p1a(cfg).unwrap_err();
         assert!(
@@ -6953,5 +7010,117 @@ mod tests {
         for p in [valid_v1, corrupt_json, invalid_param, valid_v2] {
             let _ = std::fs::remove_dir_all(p.parent().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn m4_ws_parallel_sidecar_transcriber_streams_listening_pcm_and_short_circuits_gpu_asr() {
+        use crate::tool_router::{StaticToolRouter, ToolRouteDecision};
+        use crate::transcriber::{ScriptedTestTranscriberAdapter, ScriptedTurnBehavior};
+
+        let mut signals = Vec::new();
+        push_turn_onset_signals(&mut signals, true); // Turn 1 PRE_SPEAK_ROUTE_ONSET
+        signals.push(ScriptedChunkSignal::default());
+
+        let mut front = InMemoryP1aFrontModel::new(
+            signals,
+            [ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk(
+                "旁路转写直答回复。",
+                2,
+                true,
+            )])],
+        );
+        // Distinct sentinel GPU ASR text: if GPU RunPostTurnAsr were ever called, it would emit this!
+        front.set_asr_transcripts(["SHOULD_NEVER_RUN_GPU_ASR"]);
+
+        let port = spawn_real_test_port(front, true, 0.4);
+        let transcriber = Arc::new(ScriptedTestTranscriberAdapter::new());
+        transcriber.script_turn(
+            1,
+            ScriptedTurnBehavior::streaming(["你好", "你好听得到"], "你好听得到吗"),
+        );
+
+        let router = Arc::new(StaticToolRouter::new(
+            ToolRoutingMode::UnifiedPreSpeak,
+            |_| ToolRouteDecision {
+                selected_tool: None,
+                escalate_foreground: false,
+                raw_choice: "front_direct".into(),
+                confidence: 0.99,
+                probabilities: BTreeMap::from([("front_direct".into(), 0.99)]),
+                latency_ms: 2.0,
+                fallback_reason: None,
+            },
+        ));
+        let tool_runtime = P1aToolRuntimeHandle {
+            tool_router: router,
+            transcriber: Arc::clone(&transcriber) as Arc<dyn TurnTranscriberPort>,
+            sidecar_asr_enabled: true,
+            sidecar_asr_timeout_ms: 250,
+            ..P1aToolRuntimeHandle::default()
+        };
+
+        let server = AsyncLoopbackServer::start_with_meta_and_tools(
+            port,
+            test_metadata(),
+            tool_runtime,
+            None,
+        )
+        .await;
+        let mut ws = AsyncTestWsClient::connect(server.addr, "MMMMMMMMMMMMMMMMMMMMMM==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        send_turn_onset_ws(&mut ws, true).await;
+
+        let mut saw_user_transcript = None;
+        let mut saw_direct_reply = None;
+        for _ in 0..8 {
+            match ws.recv_raw().await {
+                Some(WsMessage::Text(txt)) => {
+                    let msg: P1aServerMessage = serde_json::from_str(&txt).unwrap();
+                    match msg {
+                        P1aServerMessage::UserTranscript { turn_id, text, .. } => {
+                            saw_user_transcript = Some((turn_id, text));
+                        }
+                        P1aServerMessage::Telemetry {
+                            text_delta,
+                            event: Some(ev),
+                            ..
+                        } if ev == "UTTERANCE_EOS" && !text_delta.is_empty() => {
+                            saw_direct_reply = Some(text_delta);
+                        }
+                        _ => {}
+                    }
+                    if saw_user_transcript.is_some() && saw_direct_reply.is_some() {
+                        break;
+                    }
+                }
+                Some(WsMessage::Binary(_)) => {}
+                other => panic!("unexpected WS message: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            saw_user_transcript,
+            Some((1, "你好听得到吗".to_string())),
+            "WebSocket must emit M4 parallel sidecar transcript and never fall back to GPU sentinel"
+        );
+        assert_eq!(saw_direct_reply.as_deref(), Some("旁路转写直答回复。"));
+        assert!(
+            transcriber.pushed_samples_for_turn(1) >= AUDIO_IN_SAMPLES_PER_CHUNK * 4,
+            "LISTENING PCM chunks must be streamed to TurnTranscriberPort before onset"
+        );
+        assert!(
+            transcriber
+                .recorded_pushes()
+                .iter()
+                .any(|p| p.turn_id == 1 && p.is_utterance_end),
+            "PRE_SPEAK_ROUTE_ONSET must finalize the utterance on TurnTranscriberPort"
+        );
+
+        ws.send_close().await;
+        server.stop().await;
     }
 }

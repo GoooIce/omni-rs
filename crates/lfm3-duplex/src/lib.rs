@@ -30,6 +30,7 @@ pub mod protocol;
 mod runtime;
 mod tool_router;
 mod tool_runtime;
+pub mod transcriber;
 pub mod turn_core;
 
 pub use background_tasks::{
@@ -116,6 +117,12 @@ pub use tool_runtime::{
     ToolSpec, classify_tool_call_parse_error, normalize_for_spoken_tts,
     normalize_for_spoken_tts_with_harness, normalize_for_spoken_tts_with_table,
     trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness, validate_tool_call_arguments,
+};
+pub use transcriber::{
+    DEFAULT_SIDECAR_ASR_TIMEOUT_MS, LegacyFrontModelAsrAdapter, ParallelR2t2AsrAdapter,
+    R2T2_ASR_WORKER_THREAD_NAME, R2t2SidecarBackend, R2t2SidecarConfig, R2t2SidecarStats,
+    RecordedPcmPush, ScriptedTestTranscriberAdapter, ScriptedTurnBehavior, TranscriptReadyEvent,
+    TranscriptReceiver, TurnTranscriberPort, default_r2t2_sidecar_stream_config,
 };
 pub use turn_core::{
     ActionCap, ActiveHost, AnnouncementSpeak, CapKind, CapReceipt, CapStamp, ChunkObservation,

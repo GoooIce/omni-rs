@@ -243,14 +243,6 @@ pub struct LiveP1aChunkOutput {
     pub echo_corr: f32,
     pub echo_resid_rms_db: f32,
     pub echo_suppressed: bool,
-    /// True ONLY when immediate ASR is required for tool routing (`TOOL_CALL_TRIGGERED`) or
-    /// `UnifiedPreSpeak` pre-speak routing (`PRE_SPEAK_ROUTE_ONSET`).
-    pub needs_post_turn_asr: bool,
-    /// True when the single-slot preemptible idle ASR holds a completed/interrupted turn.
-    pub has_pending_idle_asr: bool,
-    /// True once `>= IDLE_ASR_MIN_SILENT_CHUNKS` (`>= 320 ms`) of continuous silent `LISTENING`
-    /// have elapsed with a pending idle ASR slot ready to run.
-    pub ready_for_idle_asr: bool,
     /// Any prior idle ASR turns cleanly marked skipped when overwritten by a newer turn.
     pub skipped_user_transcripts: Vec<LiveUserTranscript>,
     pub kv_compacted: bool,
@@ -329,9 +321,6 @@ enum ActiveLiveSpeakOrigin {
 struct LiveStepHookSnapshot {
     turn_id: u64,
     turn_audio_ms: u64,
-    needs_post_turn_asr: bool,
-    has_pending_idle_asr: bool,
-    ready_for_idle_asr: bool,
     skipped_user_transcripts: Vec<LiveUserTranscript>,
     response_source: Option<String>,
 }
@@ -349,9 +338,8 @@ pub struct LiveP1aStepHooks {
     pending_asr_turn: Option<(u64, Vec<f32>)>,
     pending_tool_asr: Option<PendingPostTurnAsr>,
     pending_idle_asr: Option<PendingPostTurnAsr>,
+    external_turn_transcripts: std::collections::BTreeMap<u64, String>,
     skipped_user_transcripts: Vec<LiveUserTranscript>,
-    idle_asr_silent_chunks: usize,
-    last_chunk_voice_active: bool,
     current_turn_id: u64,
     current_turn_asst_text: String,
     active_speak_origin: ActiveLiveSpeakOrigin,
@@ -380,9 +368,8 @@ impl LiveP1aStepHooks {
             pending_asr_turn: None,
             pending_tool_asr: None,
             pending_idle_asr: None,
+            external_turn_transcripts: std::collections::BTreeMap::new(),
             skipped_user_transcripts: Vec::new(),
-            idle_asr_silent_chunks: 0,
-            last_chunk_voice_active: false,
             current_turn_id: 0,
             current_turn_asst_text: String::new(),
             active_speak_origin: ActiveLiveSpeakOrigin::None,
@@ -474,28 +461,46 @@ impl LiveP1aStepHooks {
         self.pending_tool_asr.is_some()
     }
 
-    pub fn has_pending_idle_asr(&self) -> bool {
-        self.pending_idle_asr.is_some()
-    }
-
-    pub fn idle_asr_silent_chunks(&self) -> usize {
-        self.idle_asr_silent_chunks
-    }
-
-    pub fn is_ready_for_idle_asr(&self) -> bool {
-        self.pending_idle_asr.is_some() && self.idle_asr_silent_chunks >= IDLE_ASR_MIN_SILENT_CHUNKS
-    }
-
-    pub fn last_chunk_voice_active(&self) -> bool {
-        self.last_chunk_voice_active
-    }
-
     fn set_pending_idle_asr(&mut self, next: PendingPostTurnAsr) {
         if let Some(old) = self.pending_idle_asr.replace(next) {
             self.skipped_user_transcripts
                 .push(LiveUserTranscript::skipped(old.turn_id, old.interrupted));
         }
-        self.idle_asr_silent_chunks = 0;
+    }
+
+    /// Commits a user transcript delivered by the M4 parallel ASR sidecar (`TurnTranscriberPort`),
+    /// discarding any queued fallback GPU ASR slot for `turn_id` and backfilling `LiveTextHistory`
+    /// without touching the front-model GPU worker.
+    pub fn commit_external_transcript(&mut self, turn_id: u64, text: &str) {
+        if self
+            .pending_tool_asr
+            .as_ref()
+            .is_some_and(|p| p.turn_id == turn_id)
+            && let Some(pending) = self.pending_tool_asr.take()
+        {
+            self.commit_post_turn_asr_result(&pending, text);
+            return;
+        }
+        if self
+            .pending_idle_asr
+            .as_ref()
+            .is_some_and(|p| p.turn_id == turn_id)
+            && let Some(pending) = self.pending_idle_asr.take()
+        {
+            self.commit_post_turn_asr_result(&pending, text);
+            return;
+        }
+        if turn_id > 0 && !text.trim().is_empty() {
+            while self.external_turn_transcripts.len() >= 16 {
+                if let Some((&oldest, _)) = self.external_turn_transcripts.iter().next() {
+                    self.external_turn_transcripts.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.external_turn_transcripts
+                .insert(turn_id, text.trim().to_string());
+        }
     }
 
     pub fn turn_audio_ms(&self) -> u64 {
@@ -506,11 +511,7 @@ impl LiveP1aStepHooks {
         if let Some(tool) = self.pending_tool_asr.take() {
             return Some(tool);
         }
-        let idle = self.pending_idle_asr.take();
-        if idle.is_some() {
-            self.idle_asr_silent_chunks = 0;
-        }
-        idle
+        self.pending_idle_asr.take()
     }
 
     fn commit_post_turn_asr_result(&mut self, pending: &PendingPostTurnAsr, text: &str) {
@@ -579,45 +580,10 @@ impl LiveP1aStepHooks {
 
     fn finish_step_projection(
         &mut self,
-        mode_after: P1aCoreMode,
         live_state: P1aLiveState,
         event: Option<&str>,
-        is_speech: bool,
-        track_idle_asr: bool,
         response_source_override: Option<&str>,
     ) -> LiveStepHookSnapshot {
-        if track_idle_asr && self.pending_idle_asr.is_some() {
-            let is_turn_end_event = matches!(
-                event,
-                Some(
-                    "UTTERANCE_EOS"
-                        | "UTTERANCE_MAXLEN_STOP"
-                        | "YIELD_BARGE_IN"
-                        | "TOOL_CALL_TRIGGERED"
-                        | "TOOL_CALL_PARSE_ERROR"
-                        | "PRE_SPEAK_ROUTE_ONSET"
-                )
-            );
-            if mode_after == P1aCoreMode::Listening
-                && live_state == P1aLiveState::Listening
-                && !is_speech
-                && !self.last_chunk_voice_active
-                && !is_turn_end_event
-            {
-                self.idle_asr_silent_chunks = self.idle_asr_silent_chunks.saturating_add(1);
-            } else if is_speech
-                || self.last_chunk_voice_active
-                || mode_after == P1aCoreMode::Speaking
-            {
-                self.idle_asr_silent_chunks = 0;
-            }
-        }
-        let needs_post_turn_asr = track_idle_asr && self.pending_tool_asr.is_some();
-        let has_pending_idle_asr = self.pending_idle_asr.is_some();
-        let ready_for_idle_asr = track_idle_asr
-            && self.is_ready_for_idle_asr()
-            && mode_after == P1aCoreMode::Listening
-            && live_state == P1aLiveState::Listening;
         let response_source = if let Some(src) = response_source_override {
             Some(src.to_string())
         } else if live_state == P1aLiveState::Speaking
@@ -641,9 +607,6 @@ impl LiveP1aStepHooks {
         LiveStepHookSnapshot {
             turn_id: self.current_turn_id,
             turn_audio_ms: self.turn_audio_ms(),
-            needs_post_turn_asr,
-            has_pending_idle_asr,
-            ready_for_idle_asr,
             skipped_user_transcripts: std::mem::take(&mut self.skipped_user_transcripts),
             response_source,
         }
@@ -660,9 +623,8 @@ impl P1aStepHooks for LiveP1aStepHooks {
         self.pending_asr_turn = None;
         self.pending_tool_asr = None;
         self.pending_idle_asr = None;
+        self.external_turn_transcripts.clear();
         self.skipped_user_transcripts.clear();
-        self.idle_asr_silent_chunks = 0;
-        self.last_chunk_voice_active = false;
         self.current_turn_id = 0;
         self.current_turn_asst_text.clear();
         self.active_speak_origin = ActiveLiveSpeakOrigin::None;
@@ -708,10 +670,6 @@ impl P1aStepHooks for LiveP1aStepHooks {
             bc_pending_chunks_left == 0,
         );
         let voice_active = is_speech || (rms_db > -46.0 && snr_db > 6.0);
-        self.last_chunk_voice_active = voice_active;
-        if voice_active {
-            self.idle_asr_silent_chunks = 0;
-        }
         self.turn_audio_buf
             .push_listening_chunk(pcm_16k, voice_active);
 
@@ -773,6 +731,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
             SpeakStartContext::ExternalStream {
                 user_text, source, ..
             } => {
+                self.pending_tool_asr = None;
                 self.idle_tracker.reset_turn();
                 self.active_speak_origin = ActiveLiveSpeakOrigin::ExternalStream {
                     user_text: user_text.to_string(),
@@ -798,6 +757,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 tool_call_xml,
                 trimmed_response,
             } => {
+                self.pending_tool_asr = None;
                 self.idle_tracker.reset_turn();
                 let _ = self.live_text_history.push_tool_interaction(
                     call_id,
@@ -812,6 +772,7 @@ impl P1aStepHooks for LiveP1aStepHooks {
                 self.current_response_source = Some("tool".to_string());
             }
             SpeakStartContext::DirectUserText { user_text } => {
+                self.pending_tool_asr = None;
                 self.idle_tracker.reset_turn();
                 self.active_speak_origin = ActiveLiveSpeakOrigin::DirectUserText {
                     user_text: user_text.to_string(),
@@ -866,7 +827,6 @@ impl P1aStepHooks for LiveP1aStepHooks {
             self.skipped_user_transcripts
                 .push(LiveUserTranscript::skipped(old.turn_id, old.interrupted));
         }
-        self.idle_asr_silent_chunks = 0;
         let turn_pcm = self.turn_audio_buf.take_turn_pcm();
         self.pending_tool_asr = Some(PendingPostTurnAsr {
             turn_id: self.current_turn_id,
@@ -908,19 +868,24 @@ impl P1aStepHooks for LiveP1aStepHooks {
             }
             ActiveLiveSpeakOrigin::ModelTurn | ActiveLiveSpeakOrigin::None => {
                 if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-                    self.live_text_history.push_turn_with_id(
-                        turn_id,
-                        PLACEHOLDER_USER_TEXT,
-                        &spoken,
-                    );
-                    self.set_pending_idle_asr(PendingPostTurnAsr {
-                        turn_id,
-                        pcm_16k,
-                        interrupted: false,
-                        interrupted_spoken_prefix: None,
-                        tool_call_id: None,
-                        is_pre_speak_route: false,
-                    });
+                    if let Some(ext_text) = self.external_turn_transcripts.remove(&turn_id) {
+                        self.live_text_history
+                            .push_turn_with_id(turn_id, &ext_text, &spoken);
+                    } else {
+                        self.live_text_history.push_turn_with_id(
+                            turn_id,
+                            PLACEHOLDER_USER_TEXT,
+                            &spoken,
+                        );
+                        self.set_pending_idle_asr(PendingPostTurnAsr {
+                            turn_id,
+                            pcm_16k,
+                            interrupted: false,
+                            interrupted_spoken_prefix: None,
+                            tool_call_id: None,
+                            is_pre_speak_route: false,
+                        });
+                    }
                 }
             }
         }
@@ -939,7 +904,6 @@ impl P1aStepHooks for LiveP1aStepHooks {
             self.skipped_user_transcripts
                 .push(LiveUserTranscript::skipped(old.turn_id, old.interrupted));
         }
-        self.idle_asr_silent_chunks = 0;
         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
             self.pending_tool_asr = Some(PendingPostTurnAsr {
                 turn_id,
@@ -1034,15 +998,23 @@ impl P1aStepHooks for LiveP1aStepHooks {
                     }
                     ActiveLiveSpeakOrigin::ModelTurn => {
                         if let Some((turn_id, pcm_16k)) = self.pending_asr_turn.take() {
-                            self.set_pending_idle_asr(PendingPostTurnAsr {
-                                turn_id,
-                                pcm_16k,
-                                interrupted: true,
-                                interrupted_spoken_prefix: (!prefix.is_empty())
-                                    .then(|| prefix.clone()),
-                                tool_call_id: None,
-                                is_pre_speak_route: false,
-                            });
+                            if let Some(ext_text) = self.external_turn_transcripts.remove(&turn_id)
+                            {
+                                if !prefix.is_empty() && !ext_text.trim().is_empty() {
+                                    self.live_text_history
+                                        .push_turn_with_id(turn_id, &ext_text, &prefix);
+                                }
+                            } else {
+                                self.set_pending_idle_asr(PendingPostTurnAsr {
+                                    turn_id,
+                                    pcm_16k,
+                                    interrupted: true,
+                                    interrupted_spoken_prefix: (!prefix.is_empty())
+                                        .then(|| prefix.clone()),
+                                    tool_call_id: None,
+                                    is_pre_speak_route: false,
+                                });
+                            }
                         }
                         "model"
                     }
@@ -1410,11 +1382,8 @@ where
 
         let clause_index = self.stepper.clause_index();
         let hook_snap = self.stepper.hooks_mut().finish_step_projection(
-            step.mode_after,
             live_state,
             event.as_deref(),
-            step.is_speech,
-            !is_speaking_entry,
             response_source_override,
         );
 
@@ -1444,9 +1413,6 @@ where
             echo_corr: step.echo_corr,
             echo_resid_rms_db: step.echo_resid_rms_db,
             echo_suppressed: step.echo_suppressed,
-            needs_post_turn_asr: hook_snap.needs_post_turn_asr,
-            has_pending_idle_asr: hook_snap.has_pending_idle_asr,
-            ready_for_idle_asr: hook_snap.ready_for_idle_asr,
             skipped_user_transcripts: hook_snap.skipped_user_transcripts,
             kv_compacted: step.kv_compacted,
             kv_compaction: step.kv_compaction,
@@ -1690,6 +1656,15 @@ where
         self.runtime_stats.reset();
         self.stepper.reset(self.seed, temp)?;
         self.stepper.sync_device()
+    }
+
+    /// Commits a user transcript delivered by the M4 parallel ASR sidecar (`TurnTranscriberPort`),
+    /// discarding any pending fallback GPU ASR slot for `turn_id` and backfilling `LiveTextHistory`
+    /// with zero GPU compute.
+    pub fn commit_external_transcript(&mut self, turn_id: u64, text: &str) {
+        self.stepper
+            .hooks_mut()
+            .commit_external_transcript(turn_id, text);
     }
 
     /// Runs deferred post-turn isolated Chinese ASR (either immediate tool-call ASR or the
@@ -1992,8 +1967,6 @@ mod tests {
         }
         let eos = session.step_chunk(&sil).unwrap();
         assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
-        assert!(!eos.needs_post_turn_asr);
-        assert!(eos.has_pending_idle_asr);
         assert!(eos.kv_compacted);
         let tr = session.run_post_turn_asr().unwrap().unwrap();
         assert_eq!(tr.text, "你好");
@@ -2191,8 +2164,6 @@ mod tests {
             }
             let eos = session.step_chunk(&sil).unwrap();
             assert_eq!(eos.event.as_deref(), Some("UTTERANCE_EOS"));
-            assert!(!eos.needs_post_turn_asr);
-            assert!(eos.has_pending_idle_asr);
             assert!(eos.kv_compacted);
             let tr = session.run_post_turn_asr().unwrap().unwrap();
             assert!(!tr.interrupted);
@@ -2325,8 +2296,6 @@ mod tests {
         assert_eq!(barge.event.as_deref(), Some("YIELD_BARGE_IN"));
         assert!(barge.flush_playback);
         assert!(barge.kv_compacted);
-        assert!(!barge.needs_post_turn_asr);
-        assert!(barge.has_pending_idle_asr);
         assert_eq!(barge.barge_in_interrupted_source, Some("model"));
         assert_eq!(
             barge.barge_in_spoken_prefix.as_deref(),
@@ -2377,8 +2346,6 @@ mod tests {
         let eos2 = session.step_chunk(&sil).unwrap();
         assert_eq!(eos2.turn_id, 2);
         assert_eq!(eos2.event.as_deref(), Some("UTTERANCE_EOS"));
-        assert!(!eos2.needs_post_turn_asr);
-        assert!(eos2.has_pending_idle_asr);
         assert!(eos2.kv_compacted);
 
         let tr2 = session.run_post_turn_asr().unwrap().unwrap();
@@ -3070,17 +3037,14 @@ mod tests {
     }
 
     #[test]
-    fn wave3_preemptible_idle_asr_fast_speech_yields_single_slot_overwrites_and_320ms_gap_backfills()
+    fn single_slot_idle_asr_overwrites_untranscribed_turn_and_external_sidecar_commit_skips_gpu_asr()
      {
         let cfg = P1aGateConfigV2 {
             speak_confirm_chunks: 1,
             speak_min_speech_chunks: 2,
             ..P1aGateConfigV2::default()
         };
-        // Turn 1: 2 sil + 2 spk + 1 SPEAK_ONSET/EOS (chunks 0..=4)
-        // Fast reply within < 320 ms: only 1 silent chunk (chunk 5), then immediate user speech
-        // (chunks 6..=7) -> Turn 2 SPEAK_ONSET/EOS (chunk 8) -> 2 silent chunks (chunks 9..=10).
-        let mut signals = vec![ScriptedChunkSignal::default(); 12];
+        let mut signals = vec![ScriptedChunkSignal::default(); 16];
         signals[4] = ScriptedChunkSignal {
             p_bc: 0.0,
             p_spk: 0.92,
@@ -3091,12 +3055,19 @@ mod tests {
             p_spk: 0.94,
             p_barge: 0.0,
         };
+        signals[12] = ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.95,
+            p_barge: 0.0,
+        };
         let utt1 =
             ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第一轮回复。", 2, true)]);
         let utt2 =
             ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第二轮回复。", 2, true)]);
+        let utt3 =
+            ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("第三轮回复。", 2, true)]);
 
-        let mut front = InMemoryP1aFrontModel::new(signals, [utt1, utt2]);
+        let mut front = InMemoryP1aFrontModel::new(signals, [utt1, utt2, utt3]);
         front.set_asr_transcripts(["第二轮的真实问题"]);
 
         let mut session = LiveP1aSession::with_parts(
@@ -3112,57 +3083,27 @@ mod tests {
         let sil = silence_chunk();
         let spk = voiced_16k_chunk(0.22, 240.0, 480.0, 0.0);
 
-        // Turn 1 completes: immediately compacts with placeholder, arms single-slot PendingIdleAsr.
+        // Turn 1 completes: immediately compacts with placeholder, single-slot holds Turn 1.
         for c in 0..4usize {
             let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
         }
         let eos1 = session.step_chunk(&sil).unwrap();
         assert_eq!(eos1.event.as_deref(), Some("UTTERANCE_EOS"));
-        assert!(!eos1.needs_post_turn_asr);
-        assert!(eos1.has_pending_idle_asr);
-        assert!(!eos1.ready_for_idle_asr);
         assert!(eos1.kv_compacted);
         assert!(eos1.skipped_user_transcripts.is_empty());
         assert_eq!(session.text_history().turns()[0].0, PLACEHOLDER_USER_TEXT);
 
-        // Only 1 silent chunk (160 ms < 320 ms): NOT ready for idle ASR yet.
-        let gap1 = session.step_chunk(&sil).unwrap();
-        assert!(gap1.has_pending_idle_asr);
-        assert!(!gap1.ready_for_idle_asr);
-        assert!(session.stepper().front().asr_calls.is_empty());
-
-        // User immediately starts speaking (chunk 6 & 7): preempts idle ASR with zero blocking!
-        let preempt1 = session.step_chunk(&spk).unwrap();
-        assert!(!preempt1.ready_for_idle_asr);
-        assert_eq!(session.stepper().hooks().idle_asr_silent_chunks(), 0);
-        let preempt2 = session.step_chunk(&spk).unwrap();
-        assert!(!preempt2.ready_for_idle_asr);
-        assert!(
-            session.stepper().front().asr_calls.is_empty(),
-            "fast speech within 320 ms must never trigger blocking ASR"
-        );
-
-        // Turn 2 completes: single-slot overwrites Turn 1 and emits a clean skipped transcript!
+        // User immediately speaks again -> Turn 2 overwrites Turn 1 and emits a skipped transcript.
+        let _ = session.step_chunk(&sil).unwrap();
+        let _ = session.step_chunk(&spk).unwrap();
+        let _ = session.step_chunk(&spk).unwrap();
         let eos2 = session.step_chunk(&sil).unwrap();
         assert_eq!(eos2.event.as_deref(), Some("UTTERANCE_EOS"));
-        assert!(eos2.has_pending_idle_asr);
-        assert!(!eos2.ready_for_idle_asr);
         assert_eq!(eos2.skipped_user_transcripts.len(), 1);
         assert_eq!(eos2.skipped_user_transcripts[0].turn_id, 1);
         assert!(eos2.skipped_user_transcripts[0].skipped);
 
-        // Now user pauses >= 320 ms (2 silent chunks):
-        let idle1 = session.step_chunk(&sil).unwrap();
-        assert!(idle1.has_pending_idle_asr);
-        assert!(!idle1.ready_for_idle_asr);
-
-        let idle2 = session.step_chunk(&sil).unwrap();
-        assert!(idle2.has_pending_idle_asr);
-        assert!(
-            idle2.ready_for_idle_asr,
-            "2 consecutive silent chunks (320 ms) must arm idle ASR execution"
-        );
-
+        // Backfilling Turn 2 via legacy fallback runs exactly 1 GPU ASR call.
         let rev_before = session.text_history().history_revision();
         let tr2 = session
             .run_post_turn_asr()
@@ -3171,23 +3112,20 @@ mod tests {
         assert_eq!(tr2.turn_id, 2);
         assert_eq!(tr2.text, "第二轮的真实问题");
         assert!(!tr2.skipped);
-        assert!(tr2.audio_ms > 0);
-        assert!(tr2.decode_steps > 0);
-        assert_eq!(
-            session.stepper().front().asr_calls.len(),
-            1,
-            "single-slot overwrite ensures Turn 1 never queued behind Turn 2"
-        );
-        assert_eq!(
-            session.stepper().front().asr_calls[0].1,
-            DEFAULT_ASR_MAX_TOKENS
-        );
-        assert!(
-            session.text_history().history_revision() > rev_before,
-            "backfilling Turn 2 ASR must bump history_revision for Wave 2 checkpoint refresh"
-        );
+        assert_eq!(session.stepper().front().asr_calls.len(), 1);
+        assert!(session.text_history().history_revision() > rev_before);
         assert_eq!(session.text_history().turns()[1].0, "第二轮的真实问题");
-        assert!(!session.stepper().hooks().has_pending_idle_asr());
+
+        // Turn 3: M4 parallel sidecar commits external transcript -> backfills history with 0 GPU ASR.
+        let _ = session.step_chunk(&sil).unwrap();
+        let _ = session.step_chunk(&spk).unwrap();
+        let _ = session.step_chunk(&spk).unwrap();
+        let eos3 = session.step_chunk(&sil).unwrap();
+        assert_eq!(eos3.turn_id, 3);
+        session.commit_external_transcript(3, "第三轮旁路转写");
+        assert_eq!(session.text_history().turns()[2].0, "第三轮旁路转写");
+        assert!(session.run_post_turn_asr().unwrap().is_none());
+        assert_eq!(session.stepper().front().asr_calls.len(), 1);
     }
 
     #[test]
@@ -3658,7 +3596,6 @@ mod tests {
         let intercepted = session.step_chunk(&sil).unwrap();
         assert_eq!(intercepted.state, P1aLiveState::Listening);
         assert_eq!(intercepted.event.as_deref(), Some("PRE_SPEAK_ROUTE_ONSET"));
-        assert!(intercepted.needs_post_turn_asr);
         assert_eq!(session.stepper().front().speaking_turns_opened, 0);
         assert_eq!(session.stepper().front().pre_speak_stash_count, 1);
 
@@ -3683,8 +3620,6 @@ mod tests {
         assert_eq!(direct.text_delta, "你好，我在呢。");
         assert_eq!(direct.event.as_deref(), Some("UTTERANCE_EOS"));
         // Zero duplicate idle ASR scheduled after direct speak finishes!
-        assert!(!direct.has_pending_idle_asr);
-        assert!(!direct.needs_post_turn_asr);
         assert_eq!(
             session.text_history().turns(),
             vec![("你好听得到吗".to_string(), "你好，我在呢。".to_string())]

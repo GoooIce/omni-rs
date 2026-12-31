@@ -1,0 +1,1091 @@
+//! Wave 2B M4 parallel streaming ASR sidecar deep module (`TurnTranscriberPort`).
+//!
+//! Narrow 3-entry-point port isolating real-time user speech transcription from the 2B
+//! `lfm3-duplex-p1a-gpu` front-model worker thread:
+//! 1. [`TurnTranscriberPort::push_user_pcm`] — stream 16 kHz mono PCM during `LISTENING` and
+//!    finalize at `SPEAK_ONSET` / `PRE_SPEAK_ROUTE_ONSET` (`is_utterance_end = true`).
+//! 2. [`TurnTranscriberPort::cancel_epoch`] — immediately drop/interrupt any in-flight or queued
+//!    work at or before `turn_epoch` on hard barge-in or session reset.
+//! 3. [`TurnTranscriberPort::subscribe`] — subscribe to partial and final
+//!    [`TranscriptReadyEvent`] notifications routed into [`crate::turn_core::TurnStateCore`].
+//!
+//! Three production/test adapters implement this seam:
+//! - [`ParallelR2t2AsrAdapter`]: runs `omni-r2t2` (Confucius4-R2T2) on a dedicated background
+//!   OS thread (`lfm3-duplex-r2t2-asr`) using CPU (`burn/flex`, zero Metal GPU contention) or an
+//!   independent compiled backend, never touching `lfm3-duplex-p1a-gpu`.
+//! - [`LegacyFrontModelAsrAdapter`]: zero-configuration fallback keeping existing
+//!   `SessionAction::RunPostTurnAsr` behavior with zero overhead.
+//! - [`ScriptedTestTranscriberAdapter`]: deterministic in-memory adapter supporting both
+//!   synchronous (`try_recv`) and asynchronous (`recv().await`) contract tests with identical
+//!   epoch-cancellation semantics.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc as std_mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+use burn::tensor::Device;
+use omni_r2t2::{
+    Model as R2t2Model, Precision as R2t2Precision, Session as R2t2Session, StreamConfig,
+    TextPostprocess,
+};
+use tokio::sync::mpsc as tokio_mpsc;
+
+use crate::{
+    error::{DuplexError, Result},
+    live_session::LiveUserTranscript,
+    protocol::AUDIO_IN_SAMPLE_RATE,
+    turn_core::{TranscriptSource, TurnEpoch},
+};
+
+/// Dedicated background OS thread name for [`ParallelR2t2AsrAdapter`].
+/// Strictly distinct from `lfm3-duplex-p1a-gpu` so R2T2 never blocks the 2B GPU loop.
+pub const R2T2_ASR_WORKER_THREAD_NAME: &str = "lfm3-duplex-r2t2-asr";
+
+/// Default bounded wait (ms) before [`crate::turn_core::TurnStateCore`] fails open from the
+/// parallel ASR sidecar back to front-model `RunPostTurnAsr`.
+pub const DEFAULT_SIDECAR_ASR_TIMEOUT_MS: u64 = 250;
+
+/// Receiver type returned by [`TurnTranscriberPort::subscribe`].
+///
+/// Supports both async `.recv().await` inside `tokio::select!` and synchronous `.try_recv()`
+/// inside deterministic `TurnStateCore` tests without losing bursts to ring-buffer lag.
+pub type TranscriptReceiver = tokio_mpsc::UnboundedReceiver<TranscriptReadyEvent>;
+
+/// Streaming partial or final user transcript event emitted by a [`TurnTranscriberPort`].
+#[derive(Clone, Debug)]
+pub struct TranscriptReadyEvent {
+    pub turn_id: u64,
+    pub turn_epoch: TurnEpoch,
+    pub source: TranscriptSource,
+    pub transcript: LiveUserTranscript,
+}
+
+/// Narrow 3-entry-point seam for parallel user speech transcription.
+pub trait TurnTranscriberPort: Send + Sync {
+    /// Entry point 1: Feeds 16 kHz mono PCM samples for `(turn_id, turn_epoch)` during
+    /// `LISTENING`. Setting `is_utterance_end = true` finalizes the current utterance and
+    /// triggers emission of a final [`TranscriptReadyEvent`].
+    fn push_user_pcm(
+        &self,
+        turn_id: u64,
+        turn_epoch: TurnEpoch,
+        pcm_16k: &[f32],
+        is_utterance_end: bool,
+    );
+
+    /// Entry point 2: Cancels all queued or in-flight transcription work with epoch
+    /// `<= turn_epoch` (hard barge-in and session reset isolation).
+    fn cancel_epoch(&self, turn_epoch: TurnEpoch);
+
+    /// Entry point 3: Subscribes to [`TranscriptReadyEvent`] emissions.
+    fn subscribe(&self) -> TranscriptReceiver;
+}
+
+/// Shared subscriber fan-out helper pruning closed session receivers automatically.
+#[derive(Default)]
+struct SubscriberHub {
+    senders: Mutex<Vec<tokio_mpsc::UnboundedSender<TranscriptReadyEvent>>>,
+}
+
+impl SubscriberHub {
+    fn subscribe(&self) -> TranscriptReceiver {
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        if let Ok(mut guard) = self.senders.lock() {
+            guard.retain(|s| !s.is_closed());
+            guard.push(tx);
+        }
+        rx
+    }
+
+    fn publish(&self, event: TranscriptReadyEvent) {
+        if let Ok(mut guard) = self.senders.lock() {
+            guard.retain(|tx| tx.send(event.clone()).is_ok());
+        }
+    }
+}
+
+/// Monotonic atomic epoch cancellation watermark (`0` = no epoch cancelled; `k` = epochs `< k`
+/// i.e. `<= k - 1` are cancelled).
+#[derive(Default)]
+struct EpochCancelWatermark {
+    /// Stores `cancelled_through_epoch + 1`, or `0` when nothing has been cancelled yet.
+    exclusive_floor: AtomicU64,
+}
+
+impl EpochCancelWatermark {
+    fn cancel_through(&self, epoch: TurnEpoch) {
+        let next_floor = epoch.0.saturating_add(1);
+        self.exclusive_floor.fetch_max(next_floor, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn is_cancelled(&self, epoch: TurnEpoch) -> bool {
+        let floor = self.exclusive_floor.load(Ordering::Acquire);
+        floor > 0 && epoch.0 < floor
+    }
+
+    #[inline]
+    fn cancelled_through(&self) -> Option<TurnEpoch> {
+        let floor = self.exclusive_floor.load(Ordering::Acquire);
+        floor.checked_sub(1).map(TurnEpoch)
+    }
+}
+
+// ============================================================================
+// Adapter (a): ParallelR2t2AsrAdapter (Confucius4-R2T2 dedicated worker thread)
+// ============================================================================
+
+/// Compute backend selection for [`ParallelR2t2AsrAdapter`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "native", derive(clap::ValueEnum))]
+pub enum R2t2SidecarBackend {
+    /// Prefers CPU (`burn/flex`) whenever compiled so R2T2 never contends with the 2B Metal GPU
+    /// queue; falls back to the compiled GPU backend on its own independent OS worker thread.
+    #[default]
+    Auto,
+    Cpu,
+    Metal,
+    Wgpu,
+}
+
+impl R2t2SidecarBackend {
+    /// Resolves `(device, default_precision, backend_label)` for the compiled feature set.
+    pub fn resolve(self) -> Result<(Device, R2t2Precision, &'static str)> {
+        match self {
+            Self::Auto => {
+                #[cfg(feature = "cpu")]
+                {
+                    Ok((Device::flex(), R2t2Precision::F32, "cpu"))
+                }
+                #[cfg(all(not(feature = "cpu"), feature = "metal"))]
+                {
+                    Ok((omni_r2t2::metal_device(), R2t2Precision::F16, "metal"))
+                }
+                #[cfg(all(not(feature = "cpu"), not(feature = "metal"), feature = "wgpu"))]
+                {
+                    Ok((Device::wgpu(Default::default()), R2t2Precision::F16, "wgpu"))
+                }
+                #[cfg(all(not(feature = "cpu"), not(feature = "metal"), not(feature = "wgpu")))]
+                {
+                    Err(DuplexError::Protocol(
+                        "no compute backend compiled for ParallelR2t2AsrAdapter".into(),
+                    ))
+                }
+            }
+            Self::Cpu => {
+                #[cfg(feature = "cpu")]
+                {
+                    Ok((Device::flex(), R2t2Precision::F32, "cpu"))
+                }
+                #[cfg(not(feature = "cpu"))]
+                {
+                    Err(DuplexError::Protocol(
+                        "R2T2 CPU sidecar requires the `cpu` feature (burn/flex)".into(),
+                    ))
+                }
+            }
+            Self::Metal => {
+                #[cfg(feature = "metal")]
+                {
+                    Ok((omni_r2t2::metal_device(), R2t2Precision::F16, "metal"))
+                }
+                #[cfg(not(feature = "metal"))]
+                {
+                    Err(DuplexError::Protocol(
+                        "R2T2 Metal sidecar requires the `metal` feature".into(),
+                    ))
+                }
+            }
+            Self::Wgpu => {
+                #[cfg(any(feature = "wgpu", feature = "metal"))]
+                {
+                    Ok((Device::wgpu(Default::default()), R2t2Precision::F16, "wgpu"))
+                }
+                #[cfg(not(any(feature = "wgpu", feature = "metal")))]
+                {
+                    Err(DuplexError::Protocol(
+                        "R2T2 WGPU sidecar requires the `wgpu` feature".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Configuration for loading [`ParallelR2t2AsrAdapter`] from a local Confucius4-R2T2 directory.
+#[derive(Clone, Debug)]
+pub struct R2t2SidecarConfig {
+    pub model_dir: PathBuf,
+    pub backend: R2t2SidecarBackend,
+    pub precision: Option<R2t2Precision>,
+    pub stream_config: StreamConfig,
+}
+
+impl R2t2SidecarConfig {
+    /// Builds a low-latency 160 ms Chinese/English streaming configuration aligned with
+    /// `lfm3-duplex`'s 160 ms chunk cadence.
+    pub fn new(model_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            model_dir: model_dir.into(),
+            backend: R2t2SidecarBackend::Auto,
+            precision: None,
+            stream_config: default_r2t2_sidecar_stream_config(),
+        }
+    }
+}
+
+/// Default streaming parameters for Confucius4-R2T2 parallel sidecar transcription.
+///
+/// Uses `language: Some("Chinese")` (aligned with `omni_r2t2::StreamConfig::default()`, supporting
+/// Chinese/English code-switching without false non-Chinese language drift), `chunk_ms: 160`,
+/// `lookahead_ms: 160`, `TextPostprocess::Official`, and `final_padding_ms: 160` for crisp
+/// end-of-utterance finalization.
+pub fn default_r2t2_sidecar_stream_config() -> StreamConfig {
+    StreamConfig {
+        chunk_ms: 160,
+        lookahead_ms: 160,
+        language: Some("Chinese".into()),
+        context: String::new(),
+        unfixed_tokens: 1,
+        max_new_tokens: 4,
+        final_max_tokens: 96,
+        window_seconds: 16,
+        max_context_tokens: 4096,
+        reuse_cache: true,
+        paged_attention: false,
+        text_postprocess: TextPostprocess::Official,
+        stable_tail_ms: 0,
+        final_padding_ms: 160,
+    }
+}
+
+/// Startup and observability metadata for [`ParallelR2t2AsrAdapter`].
+#[derive(Clone, Debug)]
+pub struct R2t2SidecarStats {
+    pub backend_label: &'static str,
+    pub precision: R2t2Precision,
+    pub load_ms: f64,
+    pub worker_thread_name: &'static str,
+}
+
+enum R2t2WorkerCmd {
+    Push {
+        turn_id: u64,
+        turn_epoch: TurnEpoch,
+        pcm_16k: Vec<f32>,
+        is_utterance_end: bool,
+    },
+    CancelEpoch {
+        turn_epoch: TurnEpoch,
+    },
+    Shutdown,
+}
+
+struct ActiveR2t2Turn {
+    turn_id: u64,
+    turn_epoch: TurnEpoch,
+    session: R2t2Session,
+    total_samples: usize,
+    total_compute_ms: f64,
+    total_generated_tokens: usize,
+    captured_pcm_16k: Vec<f32>,
+    last_partial_text: String,
+    started_at: Instant,
+}
+
+type ActiveStopSlot = Arc<Mutex<Option<(TurnEpoch, Arc<AtomicBool>)>>>;
+
+/// Production parallel streaming ASR adapter running `omni-r2t2` (Confucius4-R2T2) on a
+/// dedicated background OS thread (`lfm3-duplex-r2t2-asr`) strictly isolated from
+/// `lfm3-duplex-p1a-gpu`.
+pub struct ParallelR2t2AsrAdapter {
+    cmd_tx: Mutex<Option<std_mpsc::Sender<R2t2WorkerCmd>>>,
+    hub: Arc<SubscriberHub>,
+    cancel_watermark: Arc<EpochCancelWatermark>,
+    active_stop_handle: ActiveStopSlot,
+    stats: R2t2SidecarStats,
+    worker_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ParallelR2t2AsrAdapter {
+    /// Loads Confucius4-R2T2 weights from `config.model_dir` on the dedicated background OS
+    /// thread (`lfm3-duplex-r2t2-asr`) using CPU (`burn/flex`) or the selected independent
+    /// backend, returning once weights are initialized and ready to stream.
+    #[cfg(feature = "native")]
+    pub fn load(config: R2t2SidecarConfig) -> Result<Self> {
+        let (device, default_precision, backend_label) = config.backend.resolve()?;
+        let precision = match backend_label {
+            "cpu" => R2t2Precision::F32,
+            _ => config.precision.unwrap_or(default_precision),
+        };
+        precision
+            .validate_device(&device)
+            .map_err(|e| DuplexError::Protocol(format!("R2T2 sidecar device validation: {e}")))?;
+
+        let model_dir = config.model_dir.clone();
+        let stream_config = config.stream_config.clone();
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<f64>>(1);
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<R2t2WorkerCmd>();
+        let hub = Arc::new(SubscriberHub::default());
+        let cancel_watermark = Arc::new(EpochCancelWatermark::default());
+        let active_stop_handle = Arc::new(Mutex::new(None));
+
+        let worker_hub = Arc::clone(&hub);
+        let worker_watermark = Arc::clone(&cancel_watermark);
+        let worker_stop = Arc::clone(&active_stop_handle);
+
+        let handle = thread::Builder::new()
+            .name(R2T2_ASR_WORKER_THREAD_NAME.into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let loaded = match R2t2Model::from_directory(&model_dir, precision, &device) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
+                            "load Confucius4-R2T2 from {}: {e}",
+                            model_dir.display()
+                        ))));
+                        return;
+                    }
+                };
+                if let Err(e) = device.sync() {
+                    let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
+                        "sync Confucius4-R2T2 device: {e:?}"
+                    ))));
+                    return;
+                }
+                if let Err(e) = stream_config.validate(loaded.config()) {
+                    let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
+                        "invalid R2T2 stream config: {e}"
+                    ))));
+                    return;
+                }
+                let load_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                if ready_tx.send(Ok(load_ms)).is_err() {
+                    return;
+                }
+                run_r2t2_worker_loop(
+                    Arc::new(loaded),
+                    stream_config,
+                    cmd_rx,
+                    worker_hub,
+                    worker_watermark,
+                    worker_stop,
+                );
+            })
+            .map_err(|e| {
+                DuplexError::Protocol(format!(
+                    "spawn {R2T2_ASR_WORKER_THREAD_NAME} thread failed: {e}"
+                ))
+            })?;
+
+        let load_ms = ready_rx.recv().map_err(|_| {
+            DuplexError::Protocol(format!(
+                "{R2T2_ASR_WORKER_THREAD_NAME} exited before completing model load"
+            ))
+        })??;
+
+        Ok(Self {
+            cmd_tx: Mutex::new(Some(cmd_tx)),
+            hub,
+            cancel_watermark,
+            active_stop_handle,
+            stats: R2t2SidecarStats {
+                backend_label,
+                precision,
+                load_ms,
+                worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
+            },
+            worker_thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    /// Spawns the dedicated `lfm3-duplex-r2t2-asr` worker thread around an already-loaded
+    /// `Arc<omni_r2t2::Model>`.
+    pub fn from_model(
+        model: Arc<R2t2Model>,
+        stream_config: StreamConfig,
+        backend_label: &'static str,
+    ) -> Result<Self> {
+        stream_config
+            .validate(model.config())
+            .map_err(|e| DuplexError::Protocol(format!("invalid R2T2 stream config: {e}")))?;
+        let precision = model.precision();
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<R2t2WorkerCmd>();
+        let hub = Arc::new(SubscriberHub::default());
+        let cancel_watermark = Arc::new(EpochCancelWatermark::default());
+        let active_stop_handle = Arc::new(Mutex::new(None));
+
+        let worker_hub = Arc::clone(&hub);
+        let worker_watermark = Arc::clone(&cancel_watermark);
+        let worker_stop = Arc::clone(&active_stop_handle);
+
+        let handle = thread::Builder::new()
+            .name(R2T2_ASR_WORKER_THREAD_NAME.into())
+            .spawn(move || {
+                run_r2t2_worker_loop(
+                    model,
+                    stream_config,
+                    cmd_rx,
+                    worker_hub,
+                    worker_watermark,
+                    worker_stop,
+                );
+            })
+            .map_err(|e| {
+                DuplexError::Protocol(format!(
+                    "spawn {R2T2_ASR_WORKER_THREAD_NAME} thread failed: {e}"
+                ))
+            })?;
+
+        Ok(Self {
+            cmd_tx: Mutex::new(Some(cmd_tx)),
+            hub,
+            cancel_watermark,
+            active_stop_handle,
+            stats: R2t2SidecarStats {
+                backend_label,
+                precision,
+                load_ms: 0.0,
+                worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
+            },
+            worker_thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn stats(&self) -> &R2t2SidecarStats {
+        &self.stats
+    }
+}
+
+impl TurnTranscriberPort for ParallelR2t2AsrAdapter {
+    fn push_user_pcm(
+        &self,
+        turn_id: u64,
+        turn_epoch: TurnEpoch,
+        pcm_16k: &[f32],
+        is_utterance_end: bool,
+    ) {
+        if self.cancel_watermark.is_cancelled(turn_epoch) {
+            return;
+        }
+        if let Ok(guard) = self.cmd_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(R2t2WorkerCmd::Push {
+                turn_id,
+                turn_epoch,
+                pcm_16k: pcm_16k.to_vec(),
+                is_utterance_end,
+            });
+        }
+    }
+
+    fn cancel_epoch(&self, turn_epoch: TurnEpoch) {
+        self.cancel_watermark.cancel_through(turn_epoch);
+        // Immediately trip the active R2T2 Session stop handle so an in-progress decode
+        // interrupts cooperatively without waiting for the command channel to drain.
+        if let Ok(guard) = self.active_stop_handle.lock()
+            && let Some((active_ep, ref stop)) = *guard
+            && active_ep <= turn_epoch
+        {
+            stop.store(true, Ordering::Release);
+        }
+        if let Ok(guard) = self.cmd_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(R2t2WorkerCmd::CancelEpoch { turn_epoch });
+        }
+    }
+
+    fn subscribe(&self) -> TranscriptReceiver {
+        self.hub.subscribe()
+    }
+}
+
+impl Drop for ParallelR2t2AsrAdapter {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.active_stop_handle.lock()
+            && let Some((_, ref stop)) = *guard
+        {
+            stop.store(true, Ordering::Release);
+        }
+        if let Ok(mut tx_guard) = self.cmd_tx.lock()
+            && let Some(tx) = tx_guard.take()
+        {
+            let _ = tx.send(R2t2WorkerCmd::Shutdown);
+        }
+        if let Ok(mut handle_guard) = self.worker_thread.lock()
+            && let Some(handle) = handle_guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn build_sidecar_transcript(
+    turn_id: u64,
+    text: String,
+    compute_ms: f64,
+    decode_steps: usize,
+    total_samples: usize,
+    captured_pcm_16k: Option<Vec<f32>>,
+) -> LiveUserTranscript {
+    let audio_ms = ((total_samples as u64) * 1000) / u64::from(AUDIO_IN_SAMPLE_RATE);
+    LiveUserTranscript {
+        turn_id,
+        text,
+        asr_ms: round1(compute_ms),
+        interrupted: false,
+        skipped: false,
+        prepare_audio_ms: 0.0,
+        prefill_ms: 0.0,
+        decode_ms: round1(compute_ms),
+        decode_steps,
+        audio_ms,
+        kv_compacted: false,
+        kv_compaction: None,
+        captured_pcm_16k,
+    }
+}
+
+fn run_r2t2_worker_loop(
+    model: Arc<R2t2Model>,
+    stream_config: StreamConfig,
+    cmd_rx: std_mpsc::Receiver<R2t2WorkerCmd>,
+    hub: Arc<SubscriberHub>,
+    cancel_watermark: Arc<EpochCancelWatermark>,
+    active_stop_handle: ActiveStopSlot,
+) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    else {
+        return;
+    };
+
+    let mut active: Option<ActiveR2t2Turn> = None;
+
+    let clear_active = |active: &mut Option<ActiveR2t2Turn>, stop_slot: &ActiveStopSlot| {
+        if let Some(mut old) = active.take() {
+            let _ = old.session.interrupt();
+        }
+        if let Ok(mut g) = stop_slot.lock() {
+            *g = None;
+        }
+    };
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            R2t2WorkerCmd::Shutdown => {
+                clear_active(&mut active, &active_stop_handle);
+                break;
+            }
+            R2t2WorkerCmd::CancelEpoch { turn_epoch } => {
+                if active
+                    .as_ref()
+                    .is_some_and(|cur| cur.turn_epoch <= turn_epoch)
+                {
+                    clear_active(&mut active, &active_stop_handle);
+                }
+            }
+            R2t2WorkerCmd::Push {
+                turn_id,
+                turn_epoch,
+                pcm_16k,
+                is_utterance_end,
+            } => {
+                if cancel_watermark.is_cancelled(turn_epoch) {
+                    continue;
+                }
+
+                // Switch streaming session if a newer turn started.
+                if active.as_ref().is_some_and(|cur| cur.turn_id != turn_id) {
+                    clear_active(&mut active, &active_stop_handle);
+                }
+
+                // If `is_utterance_end` arrived with zero prior audio and empty PCM, emit an
+                // empty final transcript immediately without spinning up encoder/decoder caches.
+                if active.is_none() && pcm_16k.is_empty() && is_utterance_end {
+                    let tr = build_sidecar_transcript(turn_id, String::new(), 0.0, 0, 0, None);
+                    hub.publish(TranscriptReadyEvent {
+                        turn_id,
+                        turn_epoch,
+                        source: TranscriptSource::ParallelSidecarAsr { is_final: true },
+                        transcript: tr,
+                    });
+                    continue;
+                }
+
+                if active.is_none() {
+                    let Ok(session) = R2t2Session::new(Arc::clone(&model), stream_config.clone())
+                    else {
+                        continue;
+                    };
+                    let stop = session.stop_handle();
+                    if let Ok(mut g) = active_stop_handle.lock() {
+                        *g = Some((turn_epoch, stop));
+                    }
+                    active = Some(ActiveR2t2Turn {
+                        turn_id,
+                        turn_epoch,
+                        session,
+                        total_samples: 0,
+                        total_compute_ms: 0.0,
+                        total_generated_tokens: 0,
+                        captured_pcm_16k: Vec::new(),
+                        last_partial_text: String::new(),
+                        started_at: Instant::now(),
+                    });
+                }
+
+                let Some(cur) = active.as_mut() else {
+                    continue;
+                };
+                if turn_epoch > cur.turn_epoch {
+                    cur.turn_epoch = turn_epoch;
+                    if let Ok(mut g) = active_stop_handle.lock()
+                        && let Some((ref mut ep, _)) = *g
+                    {
+                        *ep = turn_epoch;
+                    }
+                }
+
+                if !pcm_16k.is_empty() {
+                    cur.total_samples = cur.total_samples.saturating_add(pcm_16k.len());
+                    // Bound captured PCM to <= 30 s @ 16 kHz for flywheel audit hygiene.
+                    const MAX_CAPTURED_SAMPLES: usize = 16_000 * 30;
+                    if cur.captured_pcm_16k.len() < MAX_CAPTURED_SAMPLES {
+                        let remain = MAX_CAPTURED_SAMPLES - cur.captured_pcm_16k.len();
+                        let take = remain.min(pcm_16k.len());
+                        cur.captured_pcm_16k.extend_from_slice(&pcm_16k[..take]);
+                    }
+                    match rt.block_on(cur.session.push(&pcm_16k)) {
+                        Ok(events) => {
+                            for ev in events {
+                                cur.total_compute_ms += ev.compute_ms;
+                                cur.total_generated_tokens = cur
+                                    .total_generated_tokens
+                                    .saturating_add(ev.generated_tokens);
+                                let text = ev.text.trim().to_string();
+                                if !cancel_watermark.is_cancelled(cur.turn_epoch)
+                                    && !text.is_empty()
+                                    && text != cur.last_partial_text
+                                {
+                                    cur.last_partial_text = text.clone();
+                                    let tr = build_sidecar_transcript(
+                                        cur.turn_id,
+                                        text,
+                                        cur.total_compute_ms,
+                                        cur.total_generated_tokens,
+                                        cur.total_samples,
+                                        None,
+                                    );
+                                    hub.publish(TranscriptReadyEvent {
+                                        turn_id: cur.turn_id,
+                                        turn_epoch: cur.turn_epoch,
+                                        source: TranscriptSource::ParallelSidecarAsr {
+                                            is_final: false,
+                                        },
+                                        transcript: tr,
+                                    });
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            clear_active(&mut active, &active_stop_handle);
+                            continue;
+                        }
+                    }
+                }
+
+                if is_utterance_end {
+                    let Some(mut finishing) = active.take() else {
+                        continue;
+                    };
+                    if cancel_watermark.is_cancelled(finishing.turn_epoch) {
+                        let _ = finishing.session.interrupt();
+                        if let Ok(mut g) = active_stop_handle.lock() {
+                            *g = None;
+                        }
+                        continue;
+                    }
+                    let final_res = rt.block_on(finishing.session.finish());
+                    if let Ok(mut g) = active_stop_handle.lock() {
+                        *g = None;
+                    }
+                    if cancel_watermark.is_cancelled(finishing.turn_epoch) {
+                        continue;
+                    }
+                    if let Ok(ev) = final_res {
+                        finishing.total_compute_ms += ev.compute_ms;
+                        finishing.total_generated_tokens = finishing
+                            .total_generated_tokens
+                            .saturating_add(ev.generated_tokens);
+                        let wall_ms = finishing.started_at.elapsed().as_secs_f64() * 1000.0;
+                        let report_ms = if finishing.total_compute_ms > 0.0 {
+                            finishing.total_compute_ms
+                        } else {
+                            wall_ms
+                        };
+                        let captured = (!finishing.captured_pcm_16k.is_empty())
+                            .then_some(finishing.captured_pcm_16k);
+                        let tr = build_sidecar_transcript(
+                            finishing.turn_id,
+                            ev.text.trim().to_string(),
+                            report_ms,
+                            finishing.total_generated_tokens,
+                            finishing.total_samples,
+                            captured,
+                        );
+                        hub.publish(TranscriptReadyEvent {
+                            turn_id: finishing.turn_id,
+                            turn_epoch: finishing.turn_epoch,
+                            source: TranscriptSource::ParallelSidecarAsr { is_final: true },
+                            transcript: tr,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Adapter (b): LegacyFrontModelAsrAdapter (zero-config fallback)
+// ============================================================================
+
+/// Zero-configuration fallback adapter delegating transcription back to the existing
+/// front-model `SessionAction::RunPostTurnAsr` path with zero background threads or overhead.
+#[derive(Default)]
+pub struct LegacyFrontModelAsrAdapter {
+    hub: SubscriberHub,
+    cancel_watermark: EpochCancelWatermark,
+    pushed_chunks: AtomicU64,
+}
+
+impl LegacyFrontModelAsrAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pushed_chunks(&self) -> u64 {
+        self.pushed_chunks.load(Ordering::Acquire)
+    }
+
+    pub fn cancelled_through(&self) -> Option<TurnEpoch> {
+        self.cancel_watermark.cancelled_through()
+    }
+}
+
+impl TurnTranscriberPort for LegacyFrontModelAsrAdapter {
+    fn push_user_pcm(
+        &self,
+        _turn_id: u64,
+        turn_epoch: TurnEpoch,
+        _pcm_16k: &[f32],
+        _is_utterance_end: bool,
+    ) {
+        if !self.cancel_watermark.is_cancelled(turn_epoch) {
+            self.pushed_chunks.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn cancel_epoch(&self, turn_epoch: TurnEpoch) {
+        self.cancel_watermark.cancel_through(turn_epoch);
+    }
+
+    fn subscribe(&self) -> TranscriptReceiver {
+        self.hub.subscribe()
+    }
+}
+
+// ============================================================================
+// Adapter (c): ScriptedTestTranscriberAdapter (deterministic contract tests)
+// ============================================================================
+
+/// Recorded call to [`TurnTranscriberPort::push_user_pcm`] captured by
+/// [`ScriptedTestTranscriberAdapter`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedPcmPush {
+    pub turn_id: u64,
+    pub turn_epoch: TurnEpoch,
+    pub sample_count: usize,
+    pub is_utterance_end: bool,
+}
+
+/// Deterministic scripted behavior for one `turn_id` in [`ScriptedTestTranscriberAdapter`].
+#[derive(Clone, Debug, Default)]
+pub struct ScriptedTurnBehavior {
+    /// Partial texts emitted sequentially on each non-empty listening chunk push.
+    pub partials: VecDeque<String>,
+    /// Final text emitted automatically when `is_utterance_end = true` arrives (set `None` to
+    /// simulate a stalled/timed-out sidecar for fail-open fallback tests).
+    pub final_text: Option<String>,
+    /// Simulated ASR compute latency (ms) recorded on emitted transcripts.
+    pub asr_ms: f64,
+}
+
+impl ScriptedTurnBehavior {
+    /// Emits `partials` incrementally on listening chunks and `final_text` on utterance end.
+    pub fn streaming<I, S>(partials: I, final_text: impl Into<String>) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            partials: partials.into_iter().map(Into::into).collect(),
+            final_text: Some(final_text.into()),
+            asr_ms: 8.5,
+        }
+    }
+
+    /// Emits only `final_text` on utterance end.
+    pub fn final_only(final_text: impl Into<String>) -> Self {
+        Self {
+            partials: VecDeque::new(),
+            final_text: Some(final_text.into()),
+            asr_ms: 6.0,
+        }
+    }
+
+    /// Never emits a final transcript on utterance end (used to verify fail-open timeout fallback).
+    pub fn stall_final() -> Self {
+        Self {
+            partials: VecDeque::new(),
+            final_text: None,
+            asr_ms: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScriptedState {
+    turns: BTreeMap<u64, ScriptedTurnBehavior>,
+    samples_by_turn: BTreeMap<u64, usize>,
+    pushes: Vec<RecordedPcmPush>,
+    cancelled_epochs: Vec<TurnEpoch>,
+}
+
+/// Deterministic in-memory [`TurnTranscriberPort`] adapter for synchronous and asynchronous
+/// [`crate::turn_core::TurnStateCore`] contract tests.
+///
+/// Enforces the exact same monotonic `cancel_epoch` watermark as [`ParallelR2t2AsrAdapter`].
+#[derive(Default)]
+pub struct ScriptedTestTranscriberAdapter {
+    hub: SubscriberHub,
+    cancel_watermark: EpochCancelWatermark,
+    state: Mutex<ScriptedState>,
+}
+
+impl ScriptedTestTranscriberAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers scripted streaming/final behavior for `turn_id`.
+    pub fn script_turn(&self, turn_id: u64, behavior: ScriptedTurnBehavior) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.turns.insert(turn_id, behavior);
+        }
+    }
+
+    /// Directly injects an event onto all subscribers (unless suppressed by `cancel_epoch`).
+    /// Pass `bypass_cancel_check = true` to simulate an in-flight race arriving late at
+    /// `TurnStateCore::reduce` so core-side epoch fencing can also be exercised.
+    pub fn inject_event(&self, event: TranscriptReadyEvent, bypass_cancel_check: bool) {
+        if !bypass_cancel_check && self.cancel_watermark.is_cancelled(event.turn_epoch) {
+            return;
+        }
+        self.hub.publish(event);
+    }
+
+    /// Returns all recorded [`TurnTranscriberPort::push_user_pcm`] invocations.
+    pub fn recorded_pushes(&self) -> Vec<RecordedPcmPush> {
+        self.state
+            .lock()
+            .map(|g| g.pushes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns all recorded [`TurnTranscriberPort::cancel_epoch`] invocations.
+    pub fn recorded_cancellations(&self) -> Vec<TurnEpoch> {
+        self.state
+            .lock()
+            .map(|g| g.cancelled_epochs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns total 16 kHz samples pushed for `turn_id`.
+    pub fn pushed_samples_for_turn(&self, turn_id: u64) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.samples_by_turn.get(&turn_id).copied())
+            .unwrap_or(0)
+    }
+}
+
+impl TurnTranscriberPort for ScriptedTestTranscriberAdapter {
+    fn push_user_pcm(
+        &self,
+        turn_id: u64,
+        turn_epoch: TurnEpoch,
+        pcm_16k: &[f32],
+        is_utterance_end: bool,
+    ) {
+        let mut to_emit = Vec::new();
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            guard.pushes.push(RecordedPcmPush {
+                turn_id,
+                turn_epoch,
+                sample_count: pcm_16k.len(),
+                is_utterance_end,
+            });
+            if self.cancel_watermark.is_cancelled(turn_epoch) {
+                return;
+            }
+            let total_samples = {
+                let entry = guard.samples_by_turn.entry(turn_id).or_insert(0);
+                *entry = entry.saturating_add(pcm_16k.len());
+                *entry
+            };
+            if let Some(script) = guard.turns.get_mut(&turn_id) {
+                if !pcm_16k.is_empty()
+                    && let Some(partial_text) = script.partials.pop_front()
+                {
+                    let tr = build_sidecar_transcript(
+                        turn_id,
+                        partial_text,
+                        script.asr_ms,
+                        1,
+                        total_samples,
+                        None,
+                    );
+                    to_emit.push(TranscriptReadyEvent {
+                        turn_id,
+                        turn_epoch,
+                        source: TranscriptSource::ParallelSidecarAsr { is_final: false },
+                        transcript: tr,
+                    });
+                }
+                if is_utterance_end && let Some(final_text) = script.final_text.take() {
+                    let decode_steps = final_text.chars().count().max(1);
+                    let tr = build_sidecar_transcript(
+                        turn_id,
+                        final_text,
+                        script.asr_ms,
+                        decode_steps,
+                        total_samples,
+                        None,
+                    );
+                    to_emit.push(TranscriptReadyEvent {
+                        turn_id,
+                        turn_epoch,
+                        source: TranscriptSource::ParallelSidecarAsr { is_final: true },
+                        transcript: tr,
+                    });
+                }
+            }
+        }
+        for ev in to_emit {
+            self.hub.publish(ev);
+        }
+    }
+
+    fn cancel_epoch(&self, turn_epoch: TurnEpoch) {
+        self.cancel_watermark.cancel_through(turn_epoch);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cancelled_epochs.push(turn_epoch);
+        }
+    }
+
+    fn subscribe(&self) -> TranscriptReceiver {
+        self.hub.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_adapter_tracks_pushes_and_epoch_cancellation_without_emitting() {
+        let adapter = LegacyFrontModelAsrAdapter::new();
+        let mut rx = adapter.subscribe();
+
+        adapter.push_user_pcm(1, TurnEpoch(0), &[0.1; 160], false);
+        assert_eq!(adapter.pushed_chunks(), 1);
+        assert!(rx.try_recv().is_err());
+
+        adapter.cancel_epoch(TurnEpoch(1));
+        assert_eq!(adapter.cancelled_through(), Some(TurnEpoch(1)));
+        // Cancelled epoch push is ignored.
+        adapter.push_user_pcm(1, TurnEpoch(1), &[0.1; 160], true);
+        assert_eq!(adapter.pushed_chunks(), 1);
+        // Newer epoch push is accepted.
+        adapter.push_user_pcm(2, TurnEpoch(2), &[0.1; 160], false);
+        assert_eq!(adapter.pushed_chunks(), 2);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn scripted_adapter_streams_partials_finals_and_enforces_epoch_isolation() {
+        let adapter = ScriptedTestTranscriberAdapter::new();
+        adapter.script_turn(
+            1,
+            ScriptedTurnBehavior::streaming(["你好", "你好今天"], "你好今天天气怎么样"),
+        );
+        adapter.script_turn(2, ScriptedTurnBehavior::final_only("第二轮问题"));
+        let mut rx = adapter.subscribe();
+
+        // Streaming partial 1 & 2 during LISTENING.
+        adapter.push_user_pcm(1, TurnEpoch(0), &[0.2; 2560], false);
+        adapter.push_user_pcm(1, TurnEpoch(0), &[0.2; 2560], false);
+        let p1 = rx.try_recv().expect("partial 1");
+        let p2 = rx.try_recv().expect("partial 2");
+        assert_eq!(
+            p1.source,
+            TranscriptSource::ParallelSidecarAsr { is_final: false }
+        );
+        assert_eq!(p1.transcript.text, "你好");
+        assert_eq!(p2.transcript.text, "你好今天");
+        assert_eq!(p2.transcript.audio_ms, 320);
+
+        // Cancel epoch 0 before utterance end -> final for epoch 0 is suppressed!
+        adapter.cancel_epoch(TurnEpoch(0));
+        adapter.push_user_pcm(1, TurnEpoch(0), &[], true);
+        assert!(
+            rx.try_recv().is_err(),
+            "cancelled epoch must not emit final transcript"
+        );
+
+        // Turn 2 at epoch 1 succeeds cleanly.
+        adapter.push_user_pcm(2, TurnEpoch(1), &[0.1; 2560], false);
+        adapter.push_user_pcm(2, TurnEpoch(1), &[], true);
+        let f2 = rx.try_recv().expect("final turn 2");
+        assert_eq!(f2.turn_id, 2);
+        assert_eq!(f2.turn_epoch, TurnEpoch(1));
+        assert_eq!(
+            f2.source,
+            TranscriptSource::ParallelSidecarAsr { is_final: true }
+        );
+        assert_eq!(f2.transcript.text, "第二轮问题");
+        assert_eq!(adapter.recorded_cancellations(), vec![TurnEpoch(0)]);
+    }
+}
