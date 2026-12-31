@@ -233,6 +233,21 @@ class PolicyCheckResult:
     error: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class HarnessProfileCheckResult:
+    """Result of validating an `ExecutionHarness` JSON profile against `lfm3-duplex check-policy --profile --json`."""
+
+    valid: bool
+    source: str  # "rust_cli" | "rust_cli_missing" | "python_fallback" | "in_memory_fake" | "zero_leakage_guard" | "structural_guard"
+    profile: str = ""
+    schema_version: Optional[int] = None
+    name: Optional[str] = None
+    fingerprint: Optional[str] = None
+    short_fingerprint: Optional[str] = None
+    pronunciation_entries: Optional[int] = None
+    errors: Tuple[Dict[str, str], ...] = ()
+
+
 class HarnessValidatorPort(Protocol):
     """Port for authoritative ExecutionHarness & FrontModelPolicy validation."""
 
@@ -257,12 +272,13 @@ class HarnessValidatorPort(Protocol):
 
 
 class RustCliValidatorAdapter:
-    """Single-source validator delegating to `lfm3-duplex check-policy` & `replay-harness`.
+    """Single-source validator delegating to `lfm3-duplex check-policy` (`--profile`) & `replay-harness`.
 
     Invokes the Rust binary via an injectable `CommandExecutor` so Rust remains the single
-    authoritative parser/validator for `RawExecutionHarnessOverlay` and `FrontModelPolicy`.
-    Falls back to minimal Python structural validation (`harness_ppc.validate_harness_patch`)
-    ONLY when no Rust binary exists on disk and `allow_python_fallback=True`.
+    authoritative parser/validator for `RawExecutionHarnessOverlay`, `PronunciationTable`,
+    and `FrontModelPolicy`. Falls back to minimal Python structural validation
+    (`harness_ppc.validate_harness_patch`) ONLY when no Rust binary exists on disk and
+    `allow_python_fallback=True`.
     """
 
     def __init__(
@@ -362,6 +378,217 @@ class RustCliValidatorAdapter:
             policy=str(payload.get("policy") or ""),
             loop_depth=int(payload.get("loop_depth", loop_depth)),
             experimental_loop_active=bool(payload.get("experimental_loop_active", False)),
+        )
+
+    def validate_harness_profile(
+        self,
+        profile: Union[Path, str, Mapping[str, Any]],
+        *,
+        base_snapshot: Optional[Mapping[str, Any]] = None,
+        base_dir: Optional[Path] = None,
+        enforce_zero_leakage: bool = True,
+    ) -> HarnessProfileCheckResult:
+        """Validate an `ExecutionHarness` JSON profile file or overlay mapping via
+        `lfm3-duplex check-policy --profile <path> --json` (zero weights, zero GPU).
+        """
+        is_mapping = isinstance(profile, Mapping)
+        if not is_mapping and not isinstance(profile, (Path, str)):
+            self.last_validation_source = "structural_guard"
+            return HarnessProfileCheckResult(
+                valid=False,
+                source="structural_guard",
+                errors=({"kind": "validation", "field": "$", "message": "profile must be a file path or JSON object"},),
+            )
+
+        parsed_for_guard: Optional[Mapping[str, Any]] = None
+        profile_label = "<in-memory>"
+        if is_mapping:
+            parsed_for_guard = profile
+        else:
+            profile_path_obj = Path(profile)
+            profile_label = str(profile_path_obj)
+            if profile_path_obj.is_file():
+                try:
+                    raw_obj = json.loads(profile_path_obj.read_text(encoding="utf-8"))
+                    if isinstance(raw_obj, Mapping):
+                        parsed_for_guard = raw_obj
+                except (OSError, json.JSONDecodeError):
+                    parsed_for_guard = None
+
+        if enforce_zero_leakage and parsed_for_guard is not None:
+            leak_errors: List[Dict[str, str]] = []
+            for field_path, text_val in _collect_patch_strings(parsed_for_guard):
+                try:
+                    assert_zero_leakage(
+                        [{"text": text_val, "id": text_val}],
+                        context=f"rust_cli_profile_validator:{field_path}",
+                    )
+                except LeakageError as exc:
+                    leak_errors.append(
+                        {"kind": "leakage_detected", "field": field_path, "message": str(exc)}
+                    )
+            if leak_errors:
+                self.last_validation_source = "zero_leakage_guard"
+                return HarnessProfileCheckResult(
+                    valid=False,
+                    source="zero_leakage_guard",
+                    profile=profile_label,
+                    errors=tuple(leak_errors),
+                )
+
+        if not self._can_run_rust():
+            if not self._allow_python_fallback:
+                self.last_validation_source = "rust_cli_missing"
+                return HarnessProfileCheckResult(
+                    valid=False,
+                    source="rust_cli_missing",
+                    profile=profile_label,
+                    errors=(
+                        {
+                            "kind": "io",
+                            "field": "profile",
+                            "message": f"lfm3-duplex binary not found: {self._binary}",
+                        },
+                    ),
+                )
+            self.last_validation_source = "python_fallback"
+            if is_mapping:
+                fallback_payload = dict(profile)
+            else:
+                try:
+                    raw_loaded = json.loads(Path(profile).read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    return HarnessProfileCheckResult(
+                        valid=False,
+                        source="python_fallback",
+                        profile=profile_label,
+                        errors=({"kind": "json_parse", "field": "profile", "message": str(exc)},),
+                    )
+                if not isinstance(raw_loaded, Mapping):
+                    return HarnessProfileCheckResult(
+                        valid=False,
+                        source="python_fallback",
+                        profile=profile_label,
+                        errors=({"kind": "validation", "field": "$", "message": "profile must be a JSON object"},),
+                    )
+                fallback_payload = dict(raw_loaded)
+            py_res = validate_harness_patch(
+                fallback_payload,
+                base_snapshot=base_snapshot,
+                base_dir=base_dir,
+                enforce_zero_leakage=enforce_zero_leakage,
+            )
+            if not py_res.valid:
+                return HarnessProfileCheckResult(
+                    valid=False,
+                    source="python_fallback",
+                    profile=profile_label,
+                    errors=tuple(
+                        {
+                            "kind": str(e.get("code") or "validation"),
+                            "field": str(e.get("field") or "$"),
+                            "message": str(e.get("reason") or e),
+                        }
+                        for e in py_res.errors
+                    ),
+                )
+            snap = py_res.resolved_snapshot or default_execution_harness_snapshot()
+            pron_entries = snap.get("pronunciation") if isinstance(snap.get("pronunciation"), Mapping) else {}
+            fp = py_res.fingerprint or compute_harness_fingerprint(snap)
+            return HarnessProfileCheckResult(
+                valid=True,
+                source="python_fallback",
+                profile=profile_label,
+                schema_version=int(snap.get("schema_version", EXECUTION_HARNESS_SCHEMA_VERSION)),
+                name=str(snap.get("name") or ""),
+                fingerprint=fp,
+                short_fingerprint=fp[:12] if fp else None,
+                pronunciation_entries=len(pron_entries),
+                errors=(),
+            )
+
+        self.last_validation_source = "rust_cli"
+        if is_mapping:
+            overlay_payload: Dict[str, Any] = copy.deepcopy(dict(profile))
+            overlay_payload.setdefault("schema_version", EXECUTION_HARNESS_SCHEMA_VERSION)
+            with tempfile.TemporaryDirectory(prefix="lfm3_check_policy_profile_") as td:
+                cand_path = Path(td) / "candidate_profile.json"
+                cand_path.write_text(
+                    json.dumps(overlay_payload, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                cmd = [
+                    str(self._binary),
+                    "check-policy",
+                    "--profile",
+                    str(cand_path),
+                    "--json",
+                ]
+                res = self._exec(cmd)
+        else:
+            cmd = [
+                str(self._binary),
+                "check-policy",
+                "--profile",
+                str(Path(profile)),
+                "--json",
+            ]
+            res = self._exec(cmd)
+
+        payload: Optional[Mapping[str, Any]] = None
+        if res.stdout and res.stdout.strip():
+            try:
+                decoded = json.loads(res.stdout)
+                if isinstance(decoded, Mapping):
+                    payload = decoded
+            except json.JSONDecodeError:
+                payload = None
+
+        if payload is None:
+            err_msg = (
+                res.stderr
+                or res.stdout
+                or f"check-policy --profile exited with rc={res.returncode}"
+            ).strip()
+            return HarnessProfileCheckResult(
+                valid=False,
+                source="rust_cli",
+                profile=profile_label,
+                errors=({"kind": "cli_error", "field": "profile", "message": err_msg[:500]},),
+            )
+
+        raw_errors = payload.get("errors") or []
+        parsed_errors = tuple(
+            {
+                "kind": str(e.get("kind") or "validation"),
+                "field": str(e.get("field") or "$"),
+                "message": str(e.get("message") or e),
+            }
+            for e in raw_errors
+            if isinstance(e, Mapping)
+        )
+        is_valid = bool(payload.get("valid", False)) and res.returncode == 0 and not parsed_errors
+        if not is_valid and not parsed_errors:
+            fallback_msg = (
+                res.stderr
+                or f"check-policy --profile returned valid={payload.get('valid')} rc={res.returncode}"
+            ).strip()
+            parsed_errors = ({"kind": "validation", "field": "profile", "message": fallback_msg[:500]},)
+
+        raw_sv = payload.get("schema_version")
+        raw_pe = payload.get("pronunciation_entries")
+        fp_str = str(payload.get("fingerprint") or "").strip() or None
+        short_fp_str = str(payload.get("short_fingerprint") or "").strip() or (fp_str[:12] if fp_str else None)
+        return HarnessProfileCheckResult(
+            valid=is_valid,
+            source="rust_cli",
+            profile=str(payload.get("profile") or profile_label),
+            schema_version=int(raw_sv) if raw_sv is not None else None,
+            name=str(payload["name"]) if payload.get("name") is not None else None,
+            fingerprint=fp_str,
+            short_fingerprint=short_fp_str,
+            pronunciation_entries=int(raw_pe) if raw_pe is not None else None,
+            errors=parsed_errors,
         )
 
     def validate_patch(
@@ -599,6 +826,71 @@ class InMemoryValidatorFakeAdapter:
             policy="ExperimentalLoop" if allow_experimental_loop else "SinglePassOnly",
             loop_depth=int(loop_depth),
             experimental_loop_active=bool(allow_experimental_loop and loop_depth > 1),
+        )
+
+    def validate_harness_profile(
+        self,
+        profile: Union[Path, str, Mapping[str, Any]],
+        *,
+        base_snapshot: Optional[Mapping[str, Any]] = None,
+        base_dir: Optional[Path] = None,
+        enforce_zero_leakage: bool = True,
+    ) -> HarnessProfileCheckResult:
+        if isinstance(profile, Mapping):
+            payload = dict(profile)
+            label = "<in-memory>"
+        else:
+            label = str(profile)
+            try:
+                loaded = json.loads(Path(profile).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                return HarnessProfileCheckResult(
+                    valid=False,
+                    source="in_memory_fake",
+                    profile=label,
+                    errors=({"kind": "json_parse", "field": "profile", "message": str(exc)},),
+                )
+            if not isinstance(loaded, Mapping):
+                return HarnessProfileCheckResult(
+                    valid=False,
+                    source="in_memory_fake",
+                    profile=label,
+                    errors=({"kind": "validation", "field": "$", "message": "profile must be a JSON object"},),
+                )
+            payload = dict(loaded)
+        res = self.validate_patch(
+            payload,
+            base_snapshot=base_snapshot,
+            base_dir=base_dir,
+            enforce_zero_leakage=enforce_zero_leakage,
+        )
+        if not res.valid:
+            return HarnessProfileCheckResult(
+                valid=False,
+                source="in_memory_fake",
+                profile=label,
+                errors=tuple(
+                    {
+                        "kind": str(e.get("code") or "validation"),
+                        "field": str(e.get("field") or "$"),
+                        "message": str(e.get("reason") or e),
+                    }
+                    for e in res.errors
+                ),
+            )
+        snap = res.resolved_snapshot or default_execution_harness_snapshot()
+        pron_entries = snap.get("pronunciation") if isinstance(snap.get("pronunciation"), Mapping) else {}
+        fp = res.fingerprint or compute_harness_fingerprint(snap)
+        return HarnessProfileCheckResult(
+            valid=True,
+            source="in_memory_fake",
+            profile=label,
+            schema_version=int(snap.get("schema_version", EXECUTION_HARNESS_SCHEMA_VERSION)),
+            name=str(snap.get("name") or ""),
+            fingerprint=fp,
+            short_fingerprint=fp[:12] if fp else None,
+            pronunciation_entries=len(pron_entries),
+            errors=(),
         )
 
     def validate_patch(

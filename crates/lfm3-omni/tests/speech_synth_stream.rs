@@ -1,11 +1,12 @@
 use burn::tensor::{Device, Tensor, TensorData};
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+use omni_lfm3::speech_synth::{gpu_readback_counter, reset_gpu_readback_counter};
 use omni_lfm3::{
     Error, PcmMode, Precision, SpeechSynthStream, SynthStreamConfig,
     codec::{Codec, CodecConfig},
     config::{RopeConfig, TextConfig},
     depth::{DepthConfig, DepthDecoder},
     sampling::AudioSampling,
-    speech_synth::{gpu_readback_counter, reset_gpu_readback_counter},
 };
 use omni_r2t2::{Result, tensor::Embedding, weights::WeightSource};
 use std::collections::HashMap;

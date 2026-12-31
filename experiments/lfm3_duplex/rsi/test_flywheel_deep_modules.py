@@ -46,6 +46,7 @@ from flywheel_engine import (
     HARNESS_REPLAY_FORMAT,
     DeterministicRuleProposerAdapter,
     FlywheelEvolutionEngine,
+    HarnessProfileCheckResult,
     InMemoryStoreAdapter,
     InMemoryValidatorFakeAdapter,
     JsonlStoreAdapter,
@@ -724,6 +725,119 @@ class TestFlywheelEvolutionEngineAndAdapters(unittest.TestCase):
         self.assertEqual(fallback_ad.last_validation_source, "python_fallback")
         strict_ad = RustCliValidatorAdapter(binary=Path("/nonexistent/lfm3-duplex"), allow_python_fallback=False)
         self.assertFalse(strict_ad.validate_patch({"pronunciation": {"entries": {"Rust": "拉斯特"}}}).valid)
+
+    def test_rust_cli_validator_adapter_check_policy_profile_json_contract(self) -> None:
+        recorded_cmds: List[List[str]] = []
+
+        def fake_exec(cmd: Sequence[str]) -> CommandResult:
+            recorded_cmds.append(list(cmd))
+            if "check-policy" in cmd and "--profile" in cmd and "--json" in cmd:
+                profile_path = Path(cmd[cmd.index("--profile") + 1])
+                raw = json.loads(profile_path.read_text(encoding="utf-8"))
+                if raw.get("clause_audio", {}).get("max_pause_ms", 0) > 600:
+                    return CommandResult(
+                        returncode=1,
+                        stdout=json.dumps(
+                            {
+                                "valid": False,
+                                "ok": False,
+                                "profile": str(profile_path),
+                                "schema_version": None,
+                                "name": None,
+                                "fingerprint": None,
+                                "short_fingerprint": None,
+                                "pronunciation_entries": None,
+                                "errors": [
+                                    {
+                                        "kind": "validation",
+                                        "field": "clause_audio.max_pause_ms",
+                                        "message": "invalid value 9999: expected value in [1, 600]",
+                                    }
+                                ],
+                            }
+                        ),
+                    )
+                pron = raw.get("pronunciation", {}).get("entries", {})
+                return CommandResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "valid": True,
+                            "ok": True,
+                            "profile": str(profile_path),
+                            "schema_version": raw.get("schema_version", 1),
+                            "name": "default",
+                            "fingerprint": "c" * 64,
+                            "short_fingerprint": "c" * 12,
+                            "pronunciation_entries": len(pron),
+                            "errors": [],
+                        }
+                    ),
+                )
+            return CommandResult(returncode=1, stderr="unexpected command")
+
+        adapter = RustCliValidatorAdapter(binary=Path("/fake/lfm3-duplex"), executor=fake_exec)
+
+        # 1. Valid overlay mapping invokes `check-policy --profile <tmp> --json`
+        ok_map = adapter.validate_harness_profile({"pronunciation": {"entries": {"Rust": "拉斯特"}}})
+        self.assertIsInstance(ok_map, HarnessProfileCheckResult)
+        self.assertTrue(ok_map.valid)
+        self.assertEqual(ok_map.source, "rust_cli")
+        self.assertEqual(ok_map.fingerprint, "c" * 64)
+        self.assertEqual(ok_map.short_fingerprint, "c" * 12)
+        self.assertEqual(ok_map.pronunciation_entries, 1)
+        self.assertEqual(ok_map.errors, ())
+        self.assertIn("check-policy", recorded_cmds[-1])
+        self.assertIn("--profile", recorded_cmds[-1])
+        self.assertIn("--json", recorded_cmds[-1])
+
+        # 2. Valid JSON file path passes exact path to `--profile`
+        with tempfile.TemporaryDirectory() as td:
+            prof_file = Path(td) / "valid_profile.json"
+            prof_file.write_text(
+                json.dumps({"schema_version": 1, "clause_audio": {"comma_pause_ms": 95}}),
+                encoding="utf-8",
+            )
+            ok_file = adapter.validate_harness_profile(prof_file)
+            self.assertTrue(ok_file.valid)
+            self.assertEqual(recorded_cmds[-1][recorded_cmds[-1].index("--profile") + 1], str(prof_file))
+
+            # 3. Invalid profile preserves structured Rust JSON errors even on rc=1
+            bad_file = Path(td) / "invalid_profile.json"
+            bad_file.write_text(
+                json.dumps({"schema_version": 1, "clause_audio": {"max_pause_ms": 9999}}),
+                encoding="utf-8",
+            )
+            bad_res = adapter.validate_harness_profile(bad_file)
+            self.assertFalse(bad_res.valid)
+            self.assertEqual(bad_res.source, "rust_cli")
+            self.assertEqual(bad_res.errors[0]["kind"], "validation")
+            self.assertEqual(bad_res.errors[0]["field"], "clause_audio.max_pause_ms")
+
+            # 4. Blind-benchmark leakage is blocked BEFORE invoking Rust CLI
+            n_before = len(recorded_cmds)
+            leak_res = adapter.validate_harness_profile(
+                {"dialogue": {"qa_system_prompt": "请回答成都飞深圳早班机"}}
+            )
+            self.assertFalse(leak_res.valid)
+            self.assertEqual(leak_res.source, "zero_leakage_guard")
+            self.assertEqual(leak_res.errors[0]["kind"], "leakage_detected")
+            self.assertEqual(len(recorded_cmds), n_before)
+
+        # 5. Absent Rust binary fallback vs strict fail-closed + fake adapter parity
+        fallback_ad = RustCliValidatorAdapter(binary=Path("/nonexistent/lfm3-duplex"), allow_python_fallback=True)
+        fb_ok = fallback_ad.validate_harness_profile({"pronunciation": {"entries": {"Rust": "拉斯特"}}})
+        self.assertTrue(fb_ok.valid)
+        self.assertEqual(fb_ok.source, "python_fallback")
+        strict_ad = RustCliValidatorAdapter(binary=Path("/nonexistent/lfm3-duplex"), allow_python_fallback=False)
+        st_bad = strict_ad.validate_harness_profile({"pronunciation": {"entries": {"Rust": "拉斯特"}}})
+        self.assertFalse(st_bad.valid)
+        self.assertEqual(st_bad.source, "rust_cli_missing")
+
+        fake_ad = InMemoryValidatorFakeAdapter()
+        fk_ok = fake_ad.validate_harness_profile({"pronunciation": {"entries": {"Rust": "拉斯特"}}})
+        self.assertTrue(fk_ok.valid)
+        self.assertEqual(fk_ok.source, "in_memory_fake")
 
     def test_three_entry_lifecycle_compose_reflect_reharness_and_all_ports(self) -> None:
         with tempfile.TemporaryDirectory() as td:

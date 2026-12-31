@@ -192,7 +192,9 @@ struct CodecInner {
     final_norm: RmsNorm,
     spectrogram: Linear,
     window: Vec<f32>,
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     window_sq: Tensor<1>,
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     idft_basis: Option<Tensor<2>>,
     inverse_fft: Arc<dyn Fft<f32>>,
 }
@@ -542,11 +544,14 @@ impl Codec {
         if window.iter().any(|v| !v.is_finite()) {
             return Err(Error::Checkpoint("non-finite codec window".into()));
         }
-        let window_sq_host: Vec<f32> = window.iter().map(|&v| v * v).collect();
-        let window_sq =
+        #[cfg(any(feature = "wgpu", feature = "metal"))]
+        let window_sq = {
+            let window_sq_host: Vec<f32> = window.iter().map(|&v| v * v).collect();
             Tensor::<1>::from_data(TensorData::new(window_sq_host, [p.stft_win_length]), device)
-                .cast(FloatDType::F32);
+                .cast(FloatDType::F32)
+        };
         // Precompute windowed inverse DFT matrix [2 * bins, n_fft] at load time for GPU GEMM iDFT.
+        #[cfg(any(feature = "wgpu", feature = "metal"))]
         let idft_basis = if p.stft_n_fft <= 4096 {
             let n_fft = p.stft_n_fft;
             let bins = n_fft / 2 + 1;
@@ -590,7 +595,9 @@ impl Codec {
                 final_norm,
                 spectrogram,
                 window,
+                #[cfg(any(feature = "wgpu", feature = "metal"))]
                 window_sq,
+                #[cfg(any(feature = "wgpu", feature = "metal"))]
                 idft_basis,
                 inverse_fft,
             }),
@@ -604,6 +611,7 @@ impl Codec {
     pub fn sample_rate(&self) -> u32 {
         self.inner.config.params.sampling_rate
     }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn fsq_levels(&self) -> &[usize] {
         &self.inner.config.params.fsq_levels
     }
@@ -613,6 +621,7 @@ impl Codec {
     pub(crate) fn codebook_size(&self) -> usize {
         self.inner.config.params.fsq_levels.iter().product()
     }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn stft_params(&self) -> (usize, usize, usize, usize) {
         let p = &self.inner.config.params;
         (
@@ -622,15 +631,18 @@ impl Codec {
             p.stft_frame_stack,
         )
     }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn precision(&self) -> Precision {
         self.inner.precision
     }
     pub(crate) fn device(&self) -> &Device {
         &self.inner.device
     }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn idft_basis(&self) -> Option<&Tensor<2>> {
         self.inner.idft_basis.as_ref()
     }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn window_sq(&self) -> &Tensor<1> {
         &self.inner.window_sq
     }

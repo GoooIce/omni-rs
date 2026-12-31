@@ -7,7 +7,9 @@ use crate::{
     sampling::AudioSampling,
     text::{Layer, RmsNorm, norm},
 };
-use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation::log_softmax};
+#[cfg(any(feature = "wgpu", feature = "metal", feature = "rsi-capture"))]
+use burn::tensor::FloatDType;
+use burn::tensor::{Device, Int, Tensor, TensorData, activation::log_softmax};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{self, Embedding, Linear},
@@ -128,11 +130,13 @@ impl DepthDecoder {
     pub(crate) fn text_hidden_size(&self) -> usize {
         self.read_inner().config.text_config.hidden_size
     }
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn mask_embedding(&self) -> Tensor<1> {
         self.read_inner().mask.clone()
     }
     /// Packs all `num_codebooks` depth embedding tables into `[num_codebooks, codebook_size, h]`
     /// once so GPU MaskGIT passes can gather unmasked codebook embeddings with zero CPU sync.
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn pack_codebook_embeddings(&self) -> Tensor<3> {
         let inner = self.read_inner();
         let n = inner.config.num_codebooks;
@@ -160,6 +164,7 @@ impl DepthDecoder {
     }
     /// Runs all depth layers + final norm and projects ONLY `reveal_books` (e.g. 4/12),
     /// returning `[reveal_books.len(), codebook_size]` in F32.
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     pub(crate) fn forward_selected_logits(
         &self,
         mut x: Tensor<3>,

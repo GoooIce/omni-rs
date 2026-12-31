@@ -1,12 +1,15 @@
 //! Deep 3-entry-point speech synthesis stream (`push_hidden` / `flush` / `reset`)
 //! hiding `DepthDecoder` 3-pass MaskGIT and `LiquidCodec` iDFT/OLA behind one seam.
+#[cfg(any(feature = "wgpu", feature = "metal"))]
+use crate::text::LayerState;
 use crate::{
     codec::{Codec, CodecStream},
     depth::DepthDecoder,
     sampling::AudioSampling,
-    text::LayerState,
 };
-use burn::tensor::{Device, FloatDType, Tensor, TensorData};
+use burn::tensor::{Device, Tensor};
+#[cfg(any(feature = "wgpu", feature = "metal"))]
+use burn::tensor::{FloatDType, TensorData};
 use omni_r2t2::{Error, Result, tensor::Embedding};
 use std::{cell::Cell, collections::VecDeque, sync::Arc};
 
@@ -140,6 +143,7 @@ pub(crate) struct SpeechSynthCore {
     audio_eos_code: u32,
     max_valid_codec_code: u32,
     text_hidden_size: usize,
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
     device: Device,
     #[cfg(any(feature = "wgpu", feature = "metal"))]
     packed_depth_embs: Option<Tensor<3>>,
@@ -192,6 +196,9 @@ impl SpeechSynthCore {
             None
         };
 
+        #[cfg(not(any(feature = "wgpu", feature = "metal")))]
+        let _ = &device;
+
         Ok(Self {
             depth: depth.clone_handle(),
             codec: codec.clone_handle(),
@@ -202,6 +209,7 @@ impl SpeechSynthCore {
             audio_eos_code,
             max_valid_codec_code,
             text_hidden_size,
+            #[cfg(any(feature = "wgpu", feature = "metal"))]
             device,
             #[cfg(any(feature = "wgpu", feature = "metal"))]
             packed_depth_embs,
@@ -570,8 +578,10 @@ impl SpeechSynthStream {
 
     fn flush_cpu(&mut self, finalize: bool) -> Result<SynthChunk> {
         let sample_rate = self.core.codec.sample_rate();
-        let AdapterState::Cpu(cpu) = &mut self.adapter else {
-            unreachable!("flush_cpu called on non-CPU adapter");
+        let cpu = match &mut self.adapter {
+            AdapterState::Cpu(cpu) => cpu,
+            #[cfg(any(feature = "wgpu", feature = "metal"))]
+            AdapterState::Gpu(_) => unreachable!("flush_cpu called on non-CPU adapter"),
         };
         let hit_eos = cpu.eos_latched;
         let frames = std::mem::take(&mut cpu.pending_frames);
