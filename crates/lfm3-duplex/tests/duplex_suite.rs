@@ -569,7 +569,7 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
             p_barge: 0.0,
         }, // 4: SPEAK_ONSET + UTTERANCE_EOS
         ScriptedChunkSignal::default(), // 5: silent listening 1
-        ScriptedChunkSignal::default(), // 6: silent listening 2 -> ready_for_idle_asr
+        ScriptedChunkSignal::default(), // 6: silent listening 2 -> TurnStateCore arms idle ASR
     ];
     let utt = ScriptedUtterance::from_steps([ScriptedSpeakStep::chunk("你好", 2, true)]);
     let mut front = InMemoryP1aFrontModel::new(signals, [utt]);
@@ -669,8 +669,7 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
     assert_eq!(wire["audio_samples"], AUDIO_OUT_SAMPLES_PER_CHUNK);
 
     let _ = step_chunk(&mut core, sil.clone(), 800).await;
-    let (idle2, idle2_delta) = step_chunk(&mut core, sil, 960).await;
-    assert!(idle2.ready_for_idle_asr);
+    let (_idle2, idle2_delta) = step_chunk(&mut core, sil, 960).await;
     let asr_action = idle2_delta
         .effects
         .into_iter()
@@ -678,7 +677,7 @@ async fn p1a_session_port_and_protocol_work_via_narrowed_crate_root() {
             TurnEffect::Session(a @ SessionAction::RunPostTurnAsr { .. }) => Some(a),
             _ => None,
         })
-        .expect("TurnStateCore must mint RunPostTurnAsr on ready_for_idle_asr");
+        .expect("TurnStateCore must mint RunPostTurnAsr after 2 silent listening chunks");
     let tr = match port.execute(asr_action).await.expect("run idle ASR") {
         SessionOutcome::PostTurnAsrDone {
             transcript: Some(tr),
@@ -909,4 +908,309 @@ fn replay_harness_cli_end_to_end_self_zero_diff_candidate_diffs_and_readonly_fly
     assert_eq!(entries, vec!["events.jsonl".to_string()]);
 
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn check_policy_profile_cli_validates_execution_harness_and_pronunciation_table_zero_gpu() {
+    use std::process::Command;
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "lfm3_duplex_check_policy_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&work_dir).expect("create temp dir");
+
+    let bin = env!("CARGO_BIN_EXE_lfm3-duplex");
+
+    // 1. Valid ExecutionHarness overlay + PronunciationTable -> exit 0 + structured JSON.
+    let valid_path = work_dir.join("valid_profile.json");
+    std::fs::write(
+        &valid_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "wave3a-valid-candidate",
+            "clause_audio": {
+                "first_clause_max_chars": 16,
+                "clause_max_chars": 24
+            },
+            "pronunciation": {
+                "entries": {
+                    "LFM3": "艾尔三",
+                    "omni-rs": "奥姆尼拉斯特"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("write valid profile");
+
+    let ok_out = Command::new(bin)
+        .args([
+            "check-policy",
+            "--profile",
+            valid_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run check-policy valid");
+    assert!(
+        ok_out.status.success(),
+        "valid profile must exit 0, stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_out.stdout).expect("parse valid check-policy JSON");
+    assert_eq!(ok_json["valid"], true);
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["name"], "wave3a-valid-candidate");
+    assert_eq!(ok_json["schema_version"], 1);
+    assert_eq!(ok_json["pronunciation_entries"], 2);
+    assert_eq!(
+        ok_json["fingerprint"].as_str().map(str::len),
+        Some(64),
+        "expected 64-hex SHA-256 fingerprint"
+    );
+    assert_eq!(ok_json["errors"], serde_json::json!([]));
+
+    // 2. Invalid field constraint (first_clause_max_chars > clause_max_chars) -> exit 1 + field path.
+    let bad_range_path = work_dir.join("bad_range.json");
+    std::fs::write(
+        &bad_range_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "clause_audio": {
+                "first_clause_max_chars": 30,
+                "clause_max_chars": 20
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("write bad range profile");
+
+    let bad_range_out = Command::new(bin)
+        .args([
+            "check-policy",
+            "--profile",
+            bad_range_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run check-policy bad range");
+    assert!(
+        !bad_range_out.status.success(),
+        "invalid range must exit non-zero"
+    );
+    let bad_range_json: serde_json::Value =
+        serde_json::from_slice(&bad_range_out.stdout).expect("parse bad range JSON");
+    assert_eq!(bad_range_json["valid"], false);
+    assert_eq!(bad_range_json["errors"][0]["kind"], "validation");
+    assert_eq!(
+        bad_range_json["errors"][0]["field"],
+        "clause_audio.first_clause_max_chars"
+    );
+
+    // 3. Unknown field (deny_unknown_fields) -> exit 1 + unknown field name.
+    let bad_unknown_path = work_dir.join("bad_unknown.json");
+    std::fs::write(&bad_unknown_path, r#"{"bogus_knob": 123}"#).expect("write bad unknown profile");
+
+    let bad_unknown_out = Command::new(bin)
+        .args([
+            "check-policy",
+            "--profile",
+            bad_unknown_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run check-policy unknown field");
+    assert!(!bad_unknown_out.status.success());
+    let bad_unknown_json: serde_json::Value =
+        serde_json::from_slice(&bad_unknown_out.stdout).expect("parse unknown field JSON");
+    assert_eq!(bad_unknown_json["valid"], false);
+    assert_eq!(bad_unknown_json["errors"][0]["kind"], "json_parse");
+    assert_eq!(bad_unknown_json["errors"][0]["field"], "bogus_knob");
+
+    // 4. Path traversal rejection -> exit 1 + field path.
+    let bad_traversal_path = work_dir.join("bad_traversal.json");
+    std::fs::write(
+        &bad_traversal_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "pronunciation": {
+                "entries_file": "../escape.json"
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("write path traversal profile");
+
+    let bad_trav_out = Command::new(bin)
+        .args([
+            "check-policy",
+            "--profile",
+            bad_traversal_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run check-policy path traversal");
+    assert!(!bad_trav_out.status.success());
+    let bad_trav_json: serde_json::Value =
+        serde_json::from_slice(&bad_trav_out.stdout).expect("parse path traversal JSON");
+    assert_eq!(bad_trav_json["valid"], false);
+    assert_eq!(bad_trav_json["errors"][0]["kind"], "path_traversal");
+    assert_eq!(
+        bad_trav_json["errors"][0]["field"],
+        "pronunciation.entries_file"
+    );
+
+    // 5. Invalid PronunciationTable control character -> exit 1 + field path.
+    let bad_pron_path = work_dir.join("bad_pron.json");
+    std::fs::write(
+        &bad_pron_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "pronunciation": {
+                "entries": {
+                    "GPU": "吉皮\u{0007}优"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("write bad pronunciation profile");
+
+    let bad_pron_out = Command::new(bin)
+        .args([
+            "check-policy",
+            "--profile",
+            bad_pron_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run check-policy bad pronunciation");
+    assert!(!bad_pron_out.status.success());
+    let bad_pron_json: serde_json::Value =
+        serde_json::from_slice(&bad_pron_out.stdout).expect("parse bad pronunciation JSON");
+    assert_eq!(bad_pron_json["valid"], false);
+    assert_eq!(bad_pron_json["errors"][0]["kind"], "validation");
+    assert_eq!(
+        bad_pron_json["errors"][0]["field"],
+        "pronunciation.entries.GPU"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[cfg(all(feature = "native", feature = "cpu"))]
+#[tokio::test]
+#[ignore = "requires local Confucius4-R2T2 weights under R2T2_MODEL_DIR and 16k WAV under R2T2_BENCH_WAV"]
+async fn parallel_r2t2_cpu_sidecar_streams_real_wav_and_reports_rtf() {
+    use lfm3_duplex::{
+        ParallelR2t2AsrAdapter, R2T2_ASR_WORKER_THREAD_NAME, R2t2SidecarBackend, R2t2SidecarConfig,
+        TranscriptSource, TurnTranscriberPort,
+    };
+
+    let model_dir =
+        std::env::var("R2T2_MODEL_DIR").unwrap_or_else(|_| "models/Confucius4-R2T2".to_string());
+    let wav_path =
+        std::env::var("R2T2_BENCH_WAV").expect("set R2T2_BENCH_WAV to a 16 kHz mono WAV file");
+    let max_secs: f64 = std::env::var("R2T2_BENCH_MAX_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6.0);
+
+    let mut cfg = R2t2SidecarConfig::new(&model_dir);
+    cfg.backend = R2t2SidecarBackend::Cpu;
+    let adapter = ParallelR2t2AsrAdapter::load(cfg).expect("load Confucius4-R2T2 on CPU");
+    let stats = adapter.stats().clone();
+    assert_eq!(stats.backend_label, "cpu");
+    assert_eq!(stats.worker_thread_name, R2T2_ASR_WORKER_THREAD_NAME);
+
+    let raw_bytes = std::fs::read(&wav_path).expect("read WAV");
+    assert!(raw_bytes.len() > 44, "WAV file too short");
+    // Locate `fmt ` and `data` subchunks supporting both PCM-16 (tag 1) and IEEE float32 (tag 3).
+    let mut offset = 12usize;
+    let mut fmt_tag = 1u16;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: &[u8] = &[];
+    while offset + 8 <= raw_bytes.len() {
+        let id = &raw_bytes[offset..offset + 4];
+        let size =
+            u32::from_le_bytes(raw_bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        offset += 8;
+        let end = (offset + size).min(raw_bytes.len());
+        if id == b"fmt " && end - offset >= 16 {
+            fmt_tag = u16::from_le_bytes([raw_bytes[offset], raw_bytes[offset + 1]]);
+            bits_per_sample = u16::from_le_bytes([raw_bytes[offset + 14], raw_bytes[offset + 15]]);
+        } else if id == b"data" {
+            data_slice = &raw_bytes[offset..end];
+        }
+        offset = offset.saturating_add(size + (size % 2));
+    }
+    let max_samples =
+        ((max_secs * (AUDIO_IN_SAMPLE_RATE as f64)) as usize).max(AUDIO_IN_SAMPLES_PER_CHUNK);
+    let pcm_16k: Vec<f32> = match (fmt_tag, bits_per_sample) {
+        (3, 32) => data_slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(max_samples)
+            .map(|&b| f32::from_le_bytes(b))
+            .collect(),
+        (1, 16) => data_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_samples)
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32_768.0)
+            .collect(),
+        other => panic!("unsupported WAV format (fmt_tag, bits_per_sample) = {other:?}"),
+    };
+    let audio_secs = pcm_16k.len() as f64 / f64::from(AUDIO_IN_SAMPLE_RATE);
+
+    let mut rx = adapter.subscribe();
+    let t_stream = std::time::Instant::now();
+    for chunk in pcm_16k.chunks(AUDIO_IN_SAMPLES_PER_CHUNK) {
+        adapter.push_user_pcm(1, TurnEpoch(0), chunk, false);
+    }
+    let t_eos = std::time::Instant::now();
+    adapter.push_user_pcm(1, TurnEpoch(1), &[], true);
+
+    let mut partials = 0usize;
+    let mut final_ev = None;
+    while let Some(ev) = rx.recv().await {
+        match ev.source {
+            TranscriptSource::ParallelSidecarAsr { is_final: false } => {
+                partials += 1;
+            }
+            TranscriptSource::ParallelSidecarAsr { is_final: true } => {
+                final_ev = Some(ev);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let total_wall_s = t_stream.elapsed().as_secs_f64();
+    let tail_after_eos_ms = t_eos.elapsed().as_secs_f64() * 1000.0;
+    let final_ev = final_ev.expect("must emit final sidecar transcript");
+    let rtf = total_wall_s / audio_secs.max(1e-6);
+
+    println!(
+        "R2T2_CPU_BENCH backend={} precision={:?} thread={} load_ms={:.1} audio_s={:.2} wall_s={:.3} rtf={:.3} asr_compute_ms={:.1} tail_after_eos_ms={:.1} partials={} text={:?}",
+        stats.backend_label,
+        stats.precision,
+        stats.worker_thread_name,
+        stats.load_ms,
+        audio_secs,
+        total_wall_s,
+        rtf,
+        final_ev.transcript.asr_ms,
+        tail_after_eos_ms,
+        partials,
+        final_ev.transcript.text,
+    );
+    assert!(
+        !final_ev.transcript.text.trim().is_empty(),
+        "expected non-empty Chinese/English transcript from real WAV"
+    );
 }

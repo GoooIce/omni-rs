@@ -12,13 +12,15 @@ use lfm3_duplex::{
     AUDIO_IN_SAMPLES_PER_CHUNK, AsyncTaskStatus, ConfirmationOutcome, DuplexEvent, DuplexHost,
     EscalationStreamEvent, ExecutionHarness, ExternalStreamTicket, FillerAudioCache,
     FlywheelJsonlProjection, ForegroundToolTrigger, InterfaceMismatchKind, InterfaceMismatchRecord,
-    InvariantAuditProjection, LedgerProjection, LedgerRecord, LiveP1aChunkOutput,
-    LiveUserTranscript, MediaSlab, P1aClientControl, P1aLiveState, P1aRunSpec, P1aServerMessage,
-    ParsedToolCall, PendingAnnouncement, PreSpeakRouteTrigger, ReplayTurnProjection,
-    RouteContextAugment, RouteObservation, SessionAction, SessionOutcome, TimrMetricsProjection,
-    ToolExecMode, ToolRouteDecision, ToolSideEffect, ToolSpec, TranscriptSource, TransportEgress,
-    TransportIngress, TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent, TurnPolicyHook,
-    TurnStateCore, fold_ledger, parse_flywheel_jsonl_to_records,
+    InvariantAuditProjection, LedgerProjection, LedgerRecord, LegacyFrontModelAsrAdapter,
+    LiveP1aChunkOutput, LiveUserTranscript, MediaSlab, P1aClientControl, P1aLiveState, P1aRunSpec,
+    P1aServerMessage, ParsedToolCall, PendingAnnouncement, PreSpeakRouteTrigger,
+    ReplayTurnProjection, RouteContextAugment, RouteObservation, ScriptedTestTranscriberAdapter,
+    ScriptedTurnBehavior, SessionAction, SessionOutcome, TimrMetricsProjection, ToolExecMode,
+    ToolRouteDecision, ToolSideEffect, ToolSpec, TranscriptReadyEvent, TranscriptSource,
+    TransportEgress, TransportIngress, TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent,
+    TurnPolicyHook, TurnStateCore, TurnTranscriberPort, fold_ledger,
+    parse_flywheel_jsonl_to_records,
 };
 use serde_json::{Value, json};
 
@@ -49,9 +51,6 @@ fn make_chunk_output(chunk_index: u64, turn_id: u64, state: P1aLiveState) -> Liv
         echo_corr: 0.0,
         echo_resid_rms_db: -90.0,
         echo_suppressed: false,
-        needs_post_turn_asr: false,
-        has_pending_idle_asr: false,
-        ready_for_idle_asr: false,
         skipped_user_transcripts: Vec::new(),
         kv_compacted: false,
         kv_compaction: None,
@@ -832,6 +831,7 @@ fn m4_parallel_sidecar_transcript_short_circuits_gpu_asr_and_policy_hook_augment
         TurnEvent::TranscriptReady {
             now_ms: 80,
             turn_id: 1,
+            turn_epoch: TurnEpoch(0),
             source: TranscriptSource::ParallelSidecarAsr { is_final: false },
             transcript: make_transcript(1, "上次"),
         },
@@ -846,6 +846,7 @@ fn m4_parallel_sidecar_transcript_short_circuits_gpu_asr_and_policy_hook_augment
         TurnEvent::TranscriptReady {
             now_ms: 110,
             turn_id: 1,
+            turn_epoch: TurnEpoch(0),
             source: TranscriptSource::ParallelSidecarAsr { is_final: true },
             transcript: make_transcript(1, "上次说的方案能展开吗"),
         },
@@ -924,6 +925,7 @@ fn m4_parallel_sidecar_transcript_short_circuits_gpu_asr_and_policy_hook_augment
         TurnEvent::TranscriptReady {
             now_ms: 200,
             turn_id: 1,
+            turn_epoch: TurnEpoch(1),
             source: TranscriptSource::PostTurnGpuAsr,
             transcript: make_transcript(1, "上次说的方案能展开吗"),
         },
@@ -952,6 +954,7 @@ fn filler_grace_250ms_and_escalation_fail_open_timeout_work_deterministically() 
         TurnEvent::TranscriptReady {
             now_ms: 50,
             turn_id: 1,
+            turn_epoch: TurnEpoch(0),
             source: TranscriptSource::ParallelSidecarAsr { is_final: true },
             transcript: make_transcript(1, "为什么 Rust 的生命周期借用检查器能防止数据竞争"),
         },
@@ -1178,6 +1181,7 @@ fn timr_5_interface_mismatch_kinds_and_dropped_chunks_roundtrip_all_projections(
     let d_m4 = core.reduce(TurnEvent::TranscriptReady {
         now_ms: 200,
         turn_id: 2,
+        turn_epoch: TurnEpoch(0),
         source: TranscriptSource::ParallelSidecarAsr { is_final: true },
         transcript: make_transcript(2, "帮我查一下不存在的工具"),
     });
@@ -1313,6 +1317,7 @@ fn timr_5_interface_mismatch_kinds_and_dropped_chunks_roundtrip_all_projections(
     let d_m4_esc = core.reduce(TurnEvent::TranscriptReady {
         now_ms: 400,
         turn_id: 4,
+        turn_epoch: TurnEpoch(1),
         source: TranscriptSource::ParallelSidecarAsr { is_final: true },
         transcript: make_transcript(4, "详细推导一下微积分基本定理"),
     });
@@ -1501,4 +1506,527 @@ fn linear_action_cap_debug_assert_catches_silent_leak() {
     });
     // Intentionally drop delta without consuming or surrendering ActionCap<StepAudio>!
     drop(delta);
+}
+
+// ============================================================================
+// Wave 2B M4: TurnTranscriberPort + TurnStateCore::reduce Interface Contracts
+// ============================================================================
+
+/// Helper dispatching `TurnEffect::PushTranscriberPcm` & `CancelTranscriberEpoch` onto any
+/// [`TurnTranscriberPort`] while collecting remaining effects for assertions.
+fn dispatch_transcriber_effects(
+    effects: Vec<TurnEffect>,
+    transcriber: &dyn TurnTranscriberPort,
+) -> Vec<TurnEffect> {
+    let mut rest = Vec::new();
+    for eff in effects {
+        match eff {
+            TurnEffect::PushTranscriberPcm {
+                turn_id,
+                turn_epoch,
+                pcm_16k,
+                is_utterance_end,
+            } => {
+                transcriber.push_user_pcm(turn_id, turn_epoch, &pcm_16k, is_utterance_end);
+            }
+            TurnEffect::CancelTranscriberEpoch { turn_epoch } => {
+                transcriber.cancel_epoch(turn_epoch);
+            }
+            other => rest.push(other),
+        }
+    }
+    rest
+}
+
+#[test]
+fn m4_transcriber_port_parallel_incremental_streaming_short_circuits_gpu_post_turn_asr() {
+    let mut cfg = build_config_with_tools(true, true);
+    cfg.sidecar_asr_enabled = true;
+    cfg.sidecar_asr_timeout_ms = 250;
+    let mut core = TurnStateCore::new(cfg);
+    let mut audit = InvariantAuditProjection::default();
+    let mut records = Vec::new();
+
+    let transcriber = ScriptedTestTranscriberAdapter::new();
+    transcriber.script_turn(
+        1,
+        ScriptedTurnBehavior::streaming(["现在", "现在几点"], "现在几点了"),
+    );
+    let mut rx = transcriber.subscribe();
+
+    // 1. Two 160 ms LISTENING audio chunks stream PCM into TurnTranscriberPort in parallel.
+    for (idx, now_ms) in [(0u64, 0u64), (1u64, 160u64)] {
+        let d_in = feed_and_audit(
+            &mut core,
+            TurnEvent::Transport {
+                now_ms,
+                ingress: TransportIngress::AudioChunk16k {
+                    pcm_16k: vec![0.15; AUDIO_IN_SAMPLES_PER_CHUNK],
+                    inbound_queue_empty: true,
+                },
+            },
+            &mut audit,
+            &mut records,
+        );
+        let rest = dispatch_transcriber_effects(d_in.effects, &transcriber);
+        let step_cap = rest
+            .into_iter()
+            .find_map(|e| match e {
+                TurnEffect::Session(SessionAction::StepChunk { cap, .. }) => Some(cap),
+                _ => None,
+            })
+            .expect("expected StepChunk");
+        let mut listen_out = make_chunk_output(idx, 0, P1aLiveState::Listening);
+        listen_out.is_speech = true;
+        let d_step = feed_and_audit(
+            &mut core,
+            TurnEvent::SessionDone {
+                now_ms: now_ms + 12,
+                outcome: SessionOutcome::ChunkStepped {
+                    receipt: step_cap.consume_into_receipt(),
+                    output: listen_out,
+                },
+            },
+            &mut audit,
+            &mut records,
+        );
+        surrender_all_effects(d_step.effects);
+
+        // Drain incremental partial event emitted during LISTENING.
+        let part = rx.try_recv().expect("expected streaming partial");
+        assert_eq!(
+            part.source,
+            TranscriptSource::ParallelSidecarAsr { is_final: false }
+        );
+        let d_part = feed_and_audit(
+            &mut core,
+            TurnEvent::TranscriptReady {
+                now_ms: now_ms + 20,
+                turn_id: part.turn_id,
+                turn_epoch: part.turn_epoch,
+                source: part.source,
+                transcript: part.transcript,
+            },
+            &mut audit,
+            &mut records,
+        );
+        assert!(d_part.effects.is_empty());
+        assert_eq!(core.snapshot().cached_m4_transcripts, 0);
+    }
+    assert_eq!(
+        transcriber.pushed_samples_for_turn(1),
+        AUDIO_IN_SAMPLES_PER_CHUNK * 2
+    );
+
+    // 2. PRE_SPEAK_ROUTE_ONSET arrives -> TurnStateCore finalizes sidecar (is_utterance_end=true)
+    //    WITHOUT minting GPU RunPostTurnAsr!
+    let d_in2 = feed_and_audit(
+        &mut core,
+        TurnEvent::Transport {
+            now_ms: 320,
+            ingress: TransportIngress::AudioChunk16k {
+                pcm_16k: vec![0.0; AUDIO_IN_SAMPLES_PER_CHUNK],
+                inbound_queue_empty: true,
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    let rest2 = dispatch_transcriber_effects(d_in2.effects, &transcriber);
+    let step_cap2 = rest2
+        .into_iter()
+        .find_map(|e| match e {
+            TurnEffect::Session(SessionAction::StepChunk { cap, .. }) => Some(cap),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut pre_out = make_chunk_output(2, 1, P1aLiveState::Listening);
+    pre_out.event = Some("PRE_SPEAK_ROUTE_ONSET".into());
+    pre_out.pre_speak_trigger = Some(PreSpeakRouteTrigger {
+        turn_epoch: 0,
+        turn_id: 1,
+        chunk_index: 2,
+        p_spk: 0.94,
+        p_bc: 0.02,
+        onset_h_t: vec![0.5, 0.5],
+    });
+    let d_pre = feed_and_audit(
+        &mut core,
+        TurnEvent::SessionDone {
+            now_ms: 332,
+            outcome: SessionOutcome::ChunkStepped {
+                receipt: step_cap2.consume_into_receipt(),
+                output: pre_out,
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    let rest_pre = dispatch_transcriber_effects(d_pre.effects, &transcriber);
+    assert!(
+        !rest_pre
+            .iter()
+            .any(|e| matches!(e, TurnEffect::Session(SessionAction::RunPostTurnAsr { .. }))),
+        "M4 sidecar enabled must NOT mint GPU RunPostTurnAsr before sidecar deadline"
+    );
+    assert!(
+        transcriber
+            .recorded_pushes()
+            .iter()
+            .any(|p| p.turn_id == 1 && p.is_utterance_end),
+        "TurnStateCore must finalize utterance on TurnTranscriberPort"
+    );
+
+    // 3. Final transcript arrives from TurnTranscriberPort -> immediately commits external
+    //    transcript and starts UnifiedPreSpeak routing with ZERO GPU RunPostTurnAsr!
+    let final_ev = rx.try_recv().expect("expected final sidecar transcript");
+    assert_eq!(
+        final_ev.source,
+        TranscriptSource::ParallelSidecarAsr { is_final: true }
+    );
+    assert_eq!(final_ev.transcript.text, "现在几点了");
+    let d_final = feed_and_audit(
+        &mut core,
+        TurnEvent::TranscriptReady {
+            now_ms: 340,
+            turn_id: final_ev.turn_id,
+            turn_epoch: final_ev.turn_epoch,
+            source: final_ev.source,
+            transcript: final_ev.transcript,
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(
+        d_final.effects.iter().any(|e| matches!(
+            e,
+            TurnEffect::Session(SessionAction::CommitExternalTranscript { turn_id: 1, text })
+                if text == "现在几点了"
+        )),
+        "must commit sidecar transcript to session to clear fallback slot"
+    );
+    assert!(
+        d_final.effects.iter().any(|e| matches!(
+            e,
+            TurnEffect::Session(SessionAction::FetchConversationContext { .. })
+        )),
+        "must immediately advance to UnifiedPreSpeak routing"
+    );
+    assert!(
+        !d_final
+            .effects
+            .iter()
+            .any(|e| matches!(e, TurnEffect::Session(SessionAction::RunPostTurnAsr { .. }))),
+        "GPU RunPostTurnAsr must be completely short-circuited"
+    );
+    surrender_all_effects(d_final.effects);
+    audit.assert_all_ok();
+}
+
+#[test]
+fn m4_transcriber_port_epoch_cancellation_isolates_barge_in_and_late_events() {
+    let mut cfg = build_config_with_tools(true, true);
+    cfg.sidecar_asr_enabled = true;
+    let mut core = TurnStateCore::new(cfg);
+    let mut audit = InvariantAuditProjection::default();
+    let mut records = Vec::new();
+
+    let transcriber = ScriptedTestTranscriberAdapter::new();
+    transcriber.script_turn(1, ScriptedTurnBehavior::final_only("被打断的旧问题"));
+    transcriber.script_turn(2, ScriptedTurnBehavior::final_only("打断后的新问题"));
+    let mut rx = transcriber.subscribe();
+
+    // User speaks in epoch 0 -> assistant starts speaking (epoch 1) -> hard barge-in (epoch 2).
+    let mut onset1 = make_chunk_output(1, 1, P1aLiveState::Speaking);
+    onset1.event = Some("SPEAK_ONSET".into());
+    onset1.response_source = Some("front_2b".into());
+    let d_onset1 = step_audio_sync(&mut core, 160, onset1, &mut audit, &mut records);
+    let rest1 = dispatch_transcriber_effects(d_onset1.effects, &transcriber);
+    surrender_all_effects(rest1);
+    let stale_ev = rx.try_recv().expect("turn 1 final emitted at epoch 1");
+    assert_eq!(stale_ev.turn_epoch, TurnEpoch(1));
+
+    // Hard barge-in occurs BEFORE turn 1 transcript is delivered to core -> cancels epoch 1!
+    let mut barge = make_chunk_output(2, 1, P1aLiveState::BargeIn);
+    barge.event = Some("YIELD_BARGE_IN".into());
+    barge.flush_playback = true;
+    barge.barge_in_interrupted_source = Some("model");
+    let d_barge = step_audio_sync(&mut core, 320, barge, &mut audit, &mut records);
+    let rest_barge = dispatch_transcriber_effects(d_barge.effects, &transcriber);
+    surrender_all_effects(rest_barge);
+    assert_eq!(transcriber.recorded_cancellations(), vec![TurnEpoch(1)]);
+
+    // Late arrival of stale epoch 1 transcript MUST be dropped by TurnStateCore's epoch fence!
+    let d_late = feed_and_audit(
+        &mut core,
+        TurnEvent::TranscriptReady {
+            now_ms: 340,
+            turn_id: stale_ev.turn_id,
+            turn_epoch: stale_ev.turn_epoch,
+            source: stale_ev.source,
+            transcript: stale_ev.transcript,
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(d_late.effects.is_empty());
+    assert!(d_late.egress.is_empty());
+    assert_eq!(core.snapshot().cached_m4_transcripts, 0);
+
+    // Also test Reset epoch isolation: even a late forced injection from epoch 2 is rejected!
+    let d_reset = feed_and_audit(
+        &mut core,
+        TurnEvent::Transport {
+            now_ms: 400,
+            ingress: TransportIngress::Control(P1aClientControl::Reset {
+                seed: None,
+                audio_temperature: None,
+            }),
+        },
+        &mut audit,
+        &mut records,
+    );
+    let rest_reset = dispatch_transcriber_effects(d_reset.effects, &transcriber);
+    surrender_all_effects(rest_reset);
+    assert_eq!(
+        transcriber.recorded_cancellations(),
+        vec![TurnEpoch(1), TurnEpoch(2)]
+    );
+
+    transcriber.inject_event(
+        TranscriptReadyEvent {
+            turn_id: 2,
+            turn_epoch: TurnEpoch(2),
+            source: TranscriptSource::ParallelSidecarAsr { is_final: true },
+            transcript: make_transcript(2, "重置前的陈旧转写"),
+        },
+        true,
+    );
+    let forced_stale = rx.try_recv().expect("bypassed late race event");
+    let d_after_reset = feed_and_audit(
+        &mut core,
+        TurnEvent::TranscriptReady {
+            now_ms: 420,
+            turn_id: forced_stale.turn_id,
+            turn_epoch: forced_stale.turn_epoch,
+            source: forced_stale.source,
+            transcript: forced_stale.transcript,
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(d_after_reset.effects.is_empty());
+    assert_eq!(core.snapshot().cached_m4_transcripts, 0);
+    audit.assert_all_ok();
+}
+
+#[test]
+fn m4_transcriber_port_fail_open_timeout_falls_back_to_gpu_post_turn_asr() {
+    let mut cfg = build_config_with_tools(true, true);
+    cfg.sidecar_asr_enabled = true;
+    cfg.sidecar_asr_timeout_ms = 200;
+    let mut core = TurnStateCore::new(cfg);
+    let mut audit = InvariantAuditProjection::default();
+    let mut records = Vec::new();
+
+    // Script sidecar to stall on utterance end (simulating slow/hung CPU sidecar).
+    let transcriber = ScriptedTestTranscriberAdapter::new();
+    transcriber.script_turn(1, ScriptedTurnBehavior::stall_final());
+    let mut rx = transcriber.subscribe();
+
+    let mut pre = make_chunk_output(1, 1, P1aLiveState::Listening);
+    pre.event = Some("PRE_SPEAK_ROUTE_ONSET".into());
+    pre.pre_speak_trigger = Some(PreSpeakRouteTrigger {
+        turn_epoch: 0,
+        turn_id: 1,
+        chunk_index: 1,
+        p_spk: 0.93,
+        p_bc: 0.01,
+        onset_h_t: vec![0.2, 0.8],
+    });
+    let d_pre = step_audio_sync(&mut core, 1_000, pre, &mut audit, &mut records);
+    let rest_pre = dispatch_transcriber_effects(d_pre.effects, &transcriber);
+    assert!(
+        !rest_pre
+            .iter()
+            .any(|e| matches!(e, TurnEffect::Session(SessionAction::RunPostTurnAsr { .. }))),
+        "must wait bounded sidecar_asr_timeout_ms before falling back"
+    );
+    assert!(rx.try_recv().is_err(), "stalled sidecar emitted nothing");
+    assert_eq!(core.snapshot().next_deadline_ms, Some(1_205));
+
+    // Before timeout (1_150 ms): still waiting, no GPU fallback yet.
+    let d_early = feed_and_audit(
+        &mut core,
+        TurnEvent::Tick {
+            now_ms: 1_150,
+            inbound_queue_empty: true,
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(d_early.effects.is_empty());
+
+    // At timeout (1_205 ms): FAIL-OPEN automatically mints GPU SessionAction::RunPostTurnAsr!
+    let d_timeout = feed_and_audit(
+        &mut core,
+        TurnEvent::Tick {
+            now_ms: 1_205,
+            inbound_queue_empty: true,
+        },
+        &mut audit,
+        &mut records,
+    );
+    let asr_cap = d_timeout
+        .effects
+        .into_iter()
+        .find_map(|e| match e {
+            TurnEffect::Session(SessionAction::RunPostTurnAsr { cap }) => Some(cap),
+            _ => None,
+        })
+        .expect("fail-open timeout must mint GPU RunPostTurnAsr fallback");
+
+    // Completing GPU fallback resolves UnifiedPreSpeak cleanly.
+    let d_gpu = feed_and_audit(
+        &mut core,
+        TurnEvent::SessionDone {
+            now_ms: 1_280,
+            outcome: SessionOutcome::PostTurnAsrDone {
+                receipt: asr_cap.consume_into_receipt(),
+                transcript: Some(make_transcript(1, "兜底转写成功")),
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(
+        d_gpu.effects.iter().any(|e| matches!(
+            e,
+            TurnEffect::Session(SessionAction::FetchConversationContext { .. })
+        )),
+        "GPU fallback must resume UnifiedPreSpeak routing cleanly"
+    );
+    surrender_all_effects(d_gpu.effects);
+    audit.assert_all_ok();
+}
+
+#[tokio::test]
+async fn m4_transcriber_port_async_contract_short_circuits_idle_model_turn_asr_and_legacy_fallback_runs_gpu_asr()
+ {
+    // Part A: Parallel sidecar short-circuits idle ModelTurn post_turn_asr asynchronously.
+    let cfg_sidecar = TurnCoreConfig {
+        sidecar_asr_enabled: true,
+        ..TurnCoreConfig::default()
+    };
+    let mut core_m4 = TurnStateCore::new(cfg_sidecar);
+    let mut audit_m4 = InvariantAuditProjection::default();
+    let mut records_m4 = Vec::new();
+
+    let scripted = Arc::new(ScriptedTestTranscriberAdapter::new());
+    scripted.script_turn(1, ScriptedTurnBehavior::final_only("旁路直出空闲轮转写"));
+    let mut rx_m4 = scripted.subscribe();
+
+    let mut eos = make_chunk_output(4, 1, P1aLiveState::Speaking);
+    eos.event = Some("UTTERANCE_EOS".into());
+    eos.response_source = Some("front_2b".into());
+    let d_eos = step_audio_sync(&mut core_m4, 640, eos, &mut audit_m4, &mut records_m4);
+    let rest = dispatch_transcriber_effects(d_eos.effects, scripted.as_ref());
+    surrender_all_effects(rest);
+
+    let ev = rx_m4.recv().await.expect("async recv final transcript");
+    let d_tr = feed_and_audit(
+        &mut core_m4,
+        TurnEvent::TranscriptReady {
+            now_ms: 660,
+            turn_id: ev.turn_id,
+            turn_epoch: ev.turn_epoch,
+            source: ev.source,
+            transcript: ev.transcript,
+        },
+        &mut audit_m4,
+        &mut records_m4,
+    );
+    assert!(d_tr.effects.iter().any(|e| matches!(
+        e,
+        TurnEffect::Session(SessionAction::CommitExternalTranscript { turn_id: 1, text })
+            if text == "旁路直出空闲轮转写"
+    )));
+    surrender_all_effects(d_tr.effects);
+
+    // 2 silent listening chunks + idle timer tick -> ZERO GPU RunPostTurnAsr minted!
+    for (idx, now_ms) in [(5u64, 800u64), (6u64, 960u64)] {
+        let d_sil = step_audio_sync(
+            &mut core_m4,
+            now_ms,
+            make_chunk_output(idx, 1, P1aLiveState::Listening),
+            &mut audit_m4,
+            &mut records_m4,
+        );
+        assert!(
+            !d_sil
+                .effects
+                .iter()
+                .any(|e| matches!(e, TurnEffect::Session(SessionAction::RunPostTurnAsr { .. }))),
+            "M4 committed idle transcript must skip GPU RunPostTurnAsr"
+        );
+        surrender_all_effects(d_sil.effects);
+    }
+    let d_tick = feed_and_audit(
+        &mut core_m4,
+        TurnEvent::Tick {
+            now_ms: 2_000,
+            inbound_queue_empty: true,
+        },
+        &mut audit_m4,
+        &mut records_m4,
+    );
+    assert!(d_tick.effects.is_empty());
+    audit_m4.assert_all_ok();
+
+    // Part B: LegacyFrontModelAsrAdapter (default sidecar_asr_enabled=false) mints GPU RunPostTurnAsr
+    // purely from TurnStateCore's absorbed IdleAsrSchedule (zero leaked chunk flags).
+    let legacy = LegacyFrontModelAsrAdapter::new();
+    let _legacy_rx = legacy.subscribe();
+    let mut core_legacy = TurnStateCore::new(TurnCoreConfig::default());
+    let mut audit_leg = InvariantAuditProjection::default();
+    let mut records_leg = Vec::new();
+
+    let mut eos_leg = make_chunk_output(4, 1, P1aLiveState::Speaking);
+    eos_leg.event = Some("UTTERANCE_EOS".into());
+    eos_leg.response_source = Some("front_2b".into());
+    let d_e = step_audio_sync(
+        &mut core_legacy,
+        640,
+        eos_leg,
+        &mut audit_leg,
+        &mut records_leg,
+    );
+    assert!(d_e.effects.is_empty());
+    let d_s1 = step_audio_sync(
+        &mut core_legacy,
+        800,
+        make_chunk_output(5, 1, P1aLiveState::Listening),
+        &mut audit_leg,
+        &mut records_leg,
+    );
+    assert!(
+        d_s1.effects.is_empty(),
+        "1 silent chunk (160ms) not ready yet"
+    );
+    let d_s2 = step_audio_sync(
+        &mut core_legacy,
+        960,
+        make_chunk_output(6, 1, P1aLiveState::Listening),
+        &mut audit_leg,
+        &mut records_leg,
+    );
+    assert!(
+        d_s2.effects
+            .iter()
+            .any(|e| matches!(e, TurnEffect::Session(SessionAction::RunPostTurnAsr { .. }))),
+        "Legacy fallback must mint GPU RunPostTurnAsr after 2 silent listening chunks"
+    );
+    surrender_all_effects(d_s2.effects);
+    audit_leg.assert_all_ok();
 }

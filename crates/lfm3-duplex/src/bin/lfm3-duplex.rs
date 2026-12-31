@@ -11,11 +11,13 @@ use std::{
 use clap::{Parser, Subcommand};
 use lfm3_duplex::{
     AUDIO_OUT_SAMPLE_RATE, BackendDelegationConfig, CODEBOOKS_PER_FRAME, DEFAULT_BACKEND_BASE_URL,
-    DEFAULT_BACKEND_MODEL, DEFAULT_BACKEND_TIMEOUT_SECS, DuplexContract, FrontModelPolicy,
-    FrontModelSpec, HarnessReplayOptions, LiveMicConditionerConfig, P1aDuplexEngine, P1aRunSpec,
-    P1aServerConfig, load_episodes_jsonl, replay_flywheel_path, serve_p1a, summarize_p1a_outputs,
+    DEFAULT_BACKEND_MODEL, DEFAULT_BACKEND_TIMEOUT_SECS, DuplexContract, ExecutionHarness,
+    ExecutionHarnessError, FrontModelPolicy, FrontModelSpec, HarnessReplayOptions,
+    LiveMicConditionerConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig, R2t2SidecarBackend,
+    load_episodes_jsonl, replay_flywheel_path, serve_p1a, summarize_p1a_outputs,
     transcribe_24k_batch_with_stock_lfm3, validate_front_model_spec_with_policy,
 };
+use serde::Serialize;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -41,8 +43,13 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Inspect and validate a candidate front-model configuration against `FrontModelPolicy`.
+    /// Inspect and validate a candidate front-model configuration against `FrontModelPolicy`,
+    /// or validate an `ExecutionHarness` JSON profile + `PronunciationTable` (`--profile <path>`,
+    /// zero weights, zero GPU).
     CheckPolicy {
+        /// Optional `ExecutionHarness` JSON profile path to validate without loading weights or GPU.
+        #[arg(long)]
+        profile: Option<PathBuf>,
         /// Opt in to the experimental LoopAdapter front-model policy (ADR-0017 A/B arm).
         #[arg(long)]
         allow_experimental_loop: bool,
@@ -199,6 +206,161 @@ struct ServeP1aArgs {
     /// FIFO ring-buffer storage quota (MB) for asynchronous flywheel audio capture (default: 512).
     #[arg(long, default_value_t = 512)]
     flywheel_audio_max_mb: u64,
+    /// Optional Confucius4-R2T2 model directory enabling the M4 parallel streaming ASR sidecar on
+    /// a dedicated background thread (`lfm3-duplex-r2t2-asr`; omitted = legacy fallback).
+    #[arg(long)]
+    asr_sidecar_model: Option<PathBuf>,
+    /// Compute backend for `--asr-sidecar-model` (`auto` prefers CPU `burn/flex`).
+    #[arg(long, value_enum, default_value_t = R2t2SidecarBackend::Auto)]
+    asr_sidecar_backend: R2t2SidecarBackend,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct PolicyFieldError {
+    kind: &'static str,
+    field: String,
+    message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct ProfilePolicyCheckReport {
+    valid: bool,
+    ok: bool,
+    profile: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pronunciation_entries: Option<usize>,
+    errors: Vec<PolicyFieldError>,
+}
+
+fn extract_json_error_field(message: &str) -> String {
+    if let Some(idx) = message.find("unknown field `") {
+        let rest = &message[idx + "unknown field `".len()..];
+        if let Some(end) = rest.find('`') {
+            return rest[..end].to_string();
+        }
+    }
+    if let Some(idx) = message.find("missing field `") {
+        let rest = &message[idx + "missing field `".len()..];
+        if let Some(end) = rest.find('`') {
+            return rest[..end].to_string();
+        }
+    }
+    "$".to_string()
+}
+
+fn validate_pronunciation_table(harness: &ExecutionHarness) -> Vec<PolicyFieldError> {
+    let mut errors = Vec::new();
+    let entries = &harness.snapshot().pronunciation;
+    for (key, spoken) in entries {
+        if key.chars().any(char::is_control) {
+            errors.push(PolicyFieldError {
+                kind: "validation",
+                field: format!("pronunciation.entries.{key}"),
+                message: "pronunciation source key must not contain control characters".to_string(),
+            });
+        }
+        if spoken.chars().any(char::is_control) {
+            errors.push(PolicyFieldError {
+                kind: "validation",
+                field: format!("pronunciation.entries.{key}"),
+                message: "pronunciation spoken replacement must not contain control characters"
+                    .to_string(),
+            });
+        }
+    }
+    if harness.pronunciation_table().len() != entries.len() {
+        errors.push(PolicyFieldError {
+            kind: "validation",
+            field: "pronunciation.entries".to_string(),
+            message: format!(
+                "compiled PronunciationTable entry count ({}) does not match resolved pronunciation map ({})",
+                harness.pronunciation_table().len(),
+                entries.len()
+            ),
+        });
+    }
+    errors
+}
+
+fn check_harness_profile(profile: &Path) -> ProfilePolicyCheckReport {
+    let profile_str = profile.display().to_string();
+    match ExecutionHarness::load_from_file(profile) {
+        Ok(harness) => {
+            let pron_errors = validate_pronunciation_table(&harness);
+            if pron_errors.is_empty() {
+                ProfilePolicyCheckReport {
+                    valid: true,
+                    ok: true,
+                    profile: profile_str,
+                    schema_version: Some(harness.schema_version()),
+                    name: Some(harness.name().to_string()),
+                    fingerprint: Some(harness.fingerprint().to_string()),
+                    short_fingerprint: Some(harness.short_fingerprint().to_string()),
+                    pronunciation_entries: Some(harness.pronunciation_table().len()),
+                    errors: Vec::new(),
+                }
+            } else {
+                ProfilePolicyCheckReport {
+                    valid: false,
+                    ok: false,
+                    profile: profile_str,
+                    schema_version: Some(harness.schema_version()),
+                    name: Some(harness.name().to_string()),
+                    fingerprint: None,
+                    short_fingerprint: None,
+                    pronunciation_entries: Some(harness.pronunciation_table().len()),
+                    errors: pron_errors,
+                }
+            }
+        }
+        Err(err) => {
+            let field_error = match err {
+                ExecutionHarnessError::Validation { field, reason } => PolicyFieldError {
+                    kind: "validation",
+                    field,
+                    message: reason,
+                },
+                ExecutionHarnessError::PathTraversal {
+                    field,
+                    path,
+                    reason,
+                } => PolicyFieldError {
+                    kind: "path_traversal",
+                    field,
+                    message: format!("{reason} ({path})"),
+                },
+                ExecutionHarnessError::JsonParse { message } => PolicyFieldError {
+                    kind: "json_parse",
+                    field: extract_json_error_field(&message),
+                    message,
+                },
+                ExecutionHarnessError::Io { path, message } => PolicyFieldError {
+                    kind: "io",
+                    field: "profile".to_string(),
+                    message: format!("{}: {message}", path.display()),
+                },
+            };
+            ProfilePolicyCheckReport {
+                valid: false,
+                ok: false,
+                profile: profile_str,
+                schema_version: None,
+                name: None,
+                fingerprint: None,
+                short_fingerprint: None,
+                pronunciation_entries: None,
+                errors: vec![field_error],
+            }
+        }
+    }
 }
 
 fn resolve_front_model_policy(
@@ -255,28 +417,54 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::CheckPolicy {
+            profile,
             allow_experimental_loop,
             max_loop_passes,
             loop_depth,
             loop_adapter_installed,
             json,
         } => {
-            let policy = resolve_front_model_policy(allow_experimental_loop, max_loop_passes)?;
-            let spec = FrontModelSpec {
-                num_hidden_layers: 24,
-                loop_adapter_installed,
-                active_loop_depth: loop_depth,
-                codec_sample_rate: Some(AUDIO_OUT_SAMPLE_RATE),
-                depth_codebooks: Some(CODEBOOKS_PER_FRAME),
-            };
-            let guard = validate_front_model_spec_with_policy(&spec, policy)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&guard)?);
+            if let Some(profile_path) = profile {
+                let report = check_harness_profile(&profile_path);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else if report.valid {
+                    println!(
+                        "ExecutionHarness OK: {} (schema_version={}, fingerprint={}, pronunciation_entries={})",
+                        report.name.as_deref().unwrap_or("unknown"),
+                        report.schema_version.unwrap_or(0),
+                        report.short_fingerprint.as_deref().unwrap_or("none"),
+                        report.pronunciation_entries.unwrap_or(0),
+                    );
+                } else {
+                    for err in &report.errors {
+                        eprintln!(
+                            "ExecutionHarness INVALID [{}] {}: {}",
+                            err.kind, err.field, err.message
+                        );
+                    }
+                }
+                if !report.valid {
+                    std::process::exit(1);
+                }
             } else {
-                println!(
-                    "FrontModelPolicy: {} | loop_depth={} | experimental_loop_active={}",
-                    guard.policy, guard.loop_depth, guard.experimental_loop_active
-                );
+                let policy = resolve_front_model_policy(allow_experimental_loop, max_loop_passes)?;
+                let spec = FrontModelSpec {
+                    num_hidden_layers: 24,
+                    loop_adapter_installed,
+                    active_loop_depth: loop_depth,
+                    codec_sample_rate: Some(AUDIO_OUT_SAMPLE_RATE),
+                    depth_codebooks: Some(CODEBOOKS_PER_FRAME),
+                };
+                let guard = validate_front_model_spec_with_policy(&spec, policy)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&guard)?);
+                } else {
+                    println!(
+                        "FrontModelPolicy: {} | loop_depth={} | experimental_loop_active={}",
+                        guard.policy, guard.loop_depth, guard.experimental_loop_active
+                    );
+                }
             }
         }
         Command::EvalP1a(args) => run_eval_p1a(*args)?,
@@ -548,6 +736,8 @@ fn run_serve_p1a(args: ServeP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         flywheel_dir: args.flywheel_dir,
         no_flywheel_audio: args.no_flywheel_audio,
         flywheel_audio_max_mb: args.flywheel_audio_max_mb,
+        asr_sidecar_model: args.asr_sidecar_model,
+        asr_sidecar_backend: args.asr_sidecar_backend,
     })?;
     Ok(())
 }
@@ -592,7 +782,27 @@ mod tests {
             Cli::try_parse_from(["lfm3-duplex", "check-policy", "--json"])
                 .expect("parse check-policy")
                 .command,
-            Command::CheckPolicy { json: true, .. }
+            Command::CheckPolicy {
+                profile: None,
+                json: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "lfm3-duplex",
+                "check-policy",
+                "--profile",
+                "profiles/candidate.json",
+                "--json"
+            ])
+            .expect("parse check-policy --profile")
+            .command,
+            Command::CheckPolicy {
+                profile: Some(_),
+                json: true,
+                ..
+            }
         ));
         assert!(matches!(
             Cli::try_parse_from([
@@ -660,6 +870,8 @@ mod tests {
         assert!(serve_args.flywheel_dir.is_none());
         assert!(!serve_args.no_flywheel_audio);
         assert_eq!(serve_args.flywheel_audio_max_mb, 512);
+        assert!(serve_args.asr_sidecar_model.is_none());
+        assert_eq!(serve_args.asr_sidecar_backend, R2t2SidecarBackend::Auto);
         assert_eq!(serve_args.backend_base_url, DEFAULT_BACKEND_BASE_URL);
         assert_eq!(serve_args.backend_model, DEFAULT_BACKEND_MODEL);
         assert_eq!(
@@ -772,5 +984,24 @@ mod tests {
         assert_eq!(serve_args.backend_model, "custom/model");
         assert_eq!(serve_args.backend_timeout_secs, 45);
         eval_args.run_spec.validate().unwrap();
+
+        let Command::ServeP1a(sidecar_args) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "serve-p1a",
+            "--asr-sidecar-model",
+            "models/Confucius4-R2T2",
+            "--asr-sidecar-backend",
+            "cpu",
+        ])
+        .expect("parse serve-p1a --asr-sidecar-model")
+        .command
+        else {
+            panic!("expected ServeP1a");
+        };
+        assert_eq!(
+            sidecar_args.asr_sidecar_model,
+            Some(PathBuf::from("models/Confucius4-R2T2"))
+        );
+        assert_eq!(sidecar_args.asr_sidecar_backend, R2t2SidecarBackend::Cpu);
     }
 }

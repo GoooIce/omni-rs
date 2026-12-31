@@ -23,6 +23,7 @@ use crate::{
     p1a_event_log::{EventLogger, FlywheelAudioRecorder},
     p1a_protocol::P1aClientControl,
     p1a_server::{P1aServerMetadata, P1aServerPush, P1aToolRuntimeHandle},
+    transcriber::{TranscriptReceiver, TurnTranscriberPort},
     turn_core::{
         ExternalStreamTicket, SessionAction, SessionOutcome, SessionPort, TransportEgress,
         TransportIngress, TurnCoreConfig, TurnEffect, TurnEvent, TurnSnapshot, TurnStateCore,
@@ -50,6 +51,8 @@ pub(crate) struct TurnSessionShell {
     push_tx: tokio_mpsc::UnboundedSender<P1aServerPush>,
     ev_tx: tokio_mpsc::UnboundedSender<TurnEvent>,
     ev_rx: tokio_mpsc::UnboundedReceiver<TurnEvent>,
+    transcriber: Arc<dyn TurnTranscriberPort>,
+    transcript_rx: Option<TranscriptReceiver>,
     in_flight_fg: HashMap<u64, ForegroundTaskHandle>,
     external_ticket: Option<ExternalStreamTicket>,
     pending_announcements_gauge: Arc<AtomicUsize>,
@@ -93,6 +96,8 @@ impl TurnSessionShell {
             summary_enabled: tool_runtime.summary_coordinator.is_enabled(),
             filler_grace_ms: tool_runtime.filler_grace_ms,
             idle_asr_delay_ms: 320,
+            sidecar_asr_enabled: tool_runtime.sidecar_asr_enabled,
+            sidecar_asr_timeout_ms: tool_runtime.sidecar_asr_timeout_ms,
             announcement_idle_ms: tool_runtime.announcement_idle_ms,
             confirmation_timeout_ms: tool_runtime.confirmation_timeout.as_millis() as u64,
             max_concurrent_background: bg_cfg.max_concurrent,
@@ -107,6 +112,8 @@ impl TurnSessionShell {
             tau_barge: meta.tau_barge,
         };
 
+        let transcriber = Arc::clone(&tool_runtime.transcriber);
+        let transcript_rx = transcriber.subscribe();
         let (ev_tx, ev_rx) = tokio_mpsc::unbounded_channel();
         Self {
             core: TurnStateCore::new(core_cfg),
@@ -119,6 +126,8 @@ impl TurnSessionShell {
             push_tx,
             ev_tx,
             ev_rx,
+            transcriber,
+            transcript_rx: Some(transcript_rx),
             in_flight_fg: HashMap::new(),
             external_ticket: None,
             pending_announcements_gauge,
@@ -148,7 +157,33 @@ impl TurnSessionShell {
     }
 
     pub(crate) async fn recv_internal_event(&mut self) -> Option<TurnEvent> {
-        self.ev_rx.recv().await
+        loop {
+            tokio::select! {
+                biased;
+                ev = self.ev_rx.recv() => return ev,
+                tr = async {
+                    match self.transcript_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.transcript_rx.is_some() => {
+                    match tr {
+                        Some(ev) => {
+                            return Some(TurnEvent::TranscriptReady {
+                                now_ms: self.now_ms(),
+                                turn_id: ev.turn_id,
+                                turn_epoch: ev.turn_epoch,
+                                source: ev.source,
+                                transcript: ev.transcript,
+                            });
+                        }
+                        None => {
+                            self.transcript_rx = None;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn on_connected(&mut self, ws_epoch: u64) -> Vec<P1aServerPush> {
@@ -349,6 +384,18 @@ impl TurnSessionShell {
                         });
                     });
                 }
+            }
+            TurnEffect::PushTranscriberPcm {
+                turn_id,
+                turn_epoch,
+                pcm_16k,
+                is_utterance_end,
+            } => {
+                self.transcriber
+                    .push_user_pcm(turn_id, turn_epoch, &pcm_16k, is_utterance_end);
+            }
+            TurnEffect::CancelTranscriberEpoch { turn_epoch } => {
+                self.transcriber.cancel_epoch(turn_epoch);
             }
             TurnEffect::RouteTurn {
                 route_id,

@@ -86,6 +86,10 @@ pub enum SessionAction {
     RunPostTurnAsr {
         cap: ActionCap<RunAsr>,
     },
+    CommitExternalTranscript {
+        turn_id: u64,
+        text: String,
+    },
     InjectToolAndSpeak {
         cap: ActionCap<SpeakCommit>,
         call_id: String,
@@ -172,6 +176,9 @@ pub enum SessionOutcome {
     PostTurnAsrDone {
         receipt: CapReceipt<RunAsr>,
         transcript: Option<LiveUserTranscript>,
+    },
+    ExternalTranscriptCommitted {
+        turn_id: u64,
     },
     ToolSpeakOnset {
         receipt: CapReceipt<SpeakCommit>,
