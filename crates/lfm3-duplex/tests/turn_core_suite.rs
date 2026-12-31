@@ -42,6 +42,7 @@ fn make_chunk_output(chunk_index: u64, turn_id: u64, state: P1aLiveState) -> Liv
         snr_db: 0.0,
         is_speech: false,
         latency_ms: 1.0,
+        stage_timings: Default::default(),
         gate_ms: 0.1,
         ttfa_mixed_ms: None,
         ttfa_first_audio_ms: None,

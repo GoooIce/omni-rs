@@ -5981,14 +5981,18 @@ mod tests {
             "p1a_ui.html must implement 40 ms soft crossfade from filler to first reply clause"
         );
         assert!(
-            html.contains("pendingDroppedChunks += 1")
+            html.contains("const MAX_IN_FLIGHT_CHUNKS = 12;")
+                && html.contains("if (inFlightChunks >= MAX_IN_FLIGHT_CHUNKS)")
+                && !html.contains("if (inFlightChunks >= 3)")
+                && html.contains("pendingDroppedChunks += 1")
                 && html.contains("totalDroppedChunks += 1")
                 && html.contains("flushDroppedChunksTelemetry()")
                 && html.contains("type: 'client_telemetry'")
                 && html.contains("dropped_chunks: delta")
+                && html.contains("in_flight_chunks: inFlightChunks")
                 && html.contains("id=\"stat-dropped\"")
                 && html.contains("id=\"drop-badge\""),
-            "p1a_ui.html must explicitly count, report, and surface backpressure dropped chunks"
+            "p1a_ui.html must use MAX_IN_FLIGHT_CHUNKS = 12 and explicitly count, report, and surface backpressure dropped chunks"
         );
     }
 

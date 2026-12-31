@@ -3212,6 +3212,7 @@ mod tests {
             snr_db: 12.0,
             is_speech: false,
             latency_ms: 12.0,
+            stage_timings: Default::default(),
             gate_ms: 0.05,
             ttfa_mixed_ms: None,
             ttfa_first_audio_ms: None,

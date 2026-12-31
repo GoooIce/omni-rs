@@ -33,10 +33,11 @@ use serde_json::{Value, json};
 
 use crate::{
     clause_audio::{
-        ClauseAudioConfig, ClauseSourceItem, DEFAULT_CLAUSE_MAX_CHARS,
-        DEFAULT_FIRST_CLAUSE_MAX_CHARS, DuplexClauseSpeaker, DuplexClauseStepConfig, SpeakMode,
-        apply_cosine_fade_in, apply_cosine_fade_out, count_visible_chars,
-        should_cut_clause_with_harness, trim_leading_silence, trim_trailing_silence,
+        CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES, ClauseAudioConfig, ClauseSourceItem,
+        DEFAULT_CLAUSE_MAX_CHARS, DEFAULT_FIRST_CLAUSE_MAX_CHARS, DuplexClauseSpeaker,
+        DuplexClauseStep, DuplexClauseStepConfig, SpeakMode, apply_cosine_fade_in,
+        apply_cosine_fade_out, count_visible_chars, should_cut_clause_with_harness,
+        trim_leading_silence, trim_trailing_silence,
     },
     error::{DuplexError, Result},
     eval_io::round3,
@@ -56,10 +57,10 @@ use crate::{
     },
     p1a_run_spec::{P1aPrecision, P1aRunSpec},
     p1a_stepper::{
-        AsrTranscriptionOutput, BackchannelClipRef, CompactedHistoryPayload, CompletedClauseStats,
-        EncodedAudioChunk, ExternalStreamInput, FrontCheckpointOp, HarnessReloadArtifacts,
-        KvCompactionStats, KvRebuildMode, P1aFrontModel, P1aTurnTtfa, SpeakAdvanceRequest,
-        SpeakEndDisposition, SpeakEndKvAction, SpeakEndOutcome, SpeakStepResult, SpeakTurnRequest,
+        AsrTranscriptionOutput, BackchannelClipRef, CompactedHistoryPayload, EncodedAudioChunk,
+        ExternalStreamInput, FrontCheckpointOp, HarnessReloadArtifacts, KvCompactionStats,
+        KvRebuildMode, P1aFrontModel, P1aTurnTtfa, SpeakAdvanceRequest, SpeakEndDisposition,
+        SpeakEndKvAction, SpeakEndOutcome, SpeakStepResult, SpeakTurnRequest,
         resolve_effective_clause_audio_config,
     },
     protocol::{
@@ -116,16 +117,6 @@ impl ClauseSpeakState {
         self.speaker.flush_barge_in()
     }
 }
-
-type ClauseStepOutput = (
-    String,
-    Vec<f32>,
-    usize,
-    bool,
-    Option<P1aTurnTtfa>,
-    Option<String>,
-    Vec<CompletedClauseStats>,
-);
 
 enum ClauseGenOutcome {
     Clause(String),
@@ -1669,10 +1660,10 @@ impl P1aDuplexEngine {
         h_asst_last: &mut Tensor<3>,
         cst: &mut ClauseSpeakState,
         rng: &mut SplitMix64,
-        max_frames_left: usize,
+        soft_max_turn_frames: usize,
         audio_temperature: f32,
         measure_ttfa_t0: Option<Instant>,
-    ) -> Result<ClauseStepOutput> {
+    ) -> Result<DuplexClauseStep> {
         let base_cfg = SynthStreamConfig {
             sampling: AudioSampling {
                 temperature: Some(audio_temperature),
@@ -1687,12 +1678,12 @@ impl P1aDuplexEngine {
         };
         let step_cfg = DuplexClauseStepConfig {
             clause_cfg: self.clause_audio_cfg,
-            max_turn_frames_left: Some(max_frames_left),
+            soft_max_turn_frames: Some(soft_max_turn_frames),
             pad_underrun_comfort_noise: false,
             measure_ttfa_t0,
         };
         let text_gen = &mut cst.text_gen;
-        let step = cst.speaker.advance_chunk(
+        cst.speaker.advance_chunk(
             step_cfg,
             |queue, clauses_started, _| {
                 let clause = match self.generate_next_clause_text(
@@ -1734,16 +1725,7 @@ impl P1aDuplexEngine {
             },
             |emb, cache| self.step_lm_last(emb, cache),
             || self.sync_device(),
-        )?;
-        Ok((
-            step.text,
-            step.pcm_24k,
-            step.frames_this_chunk,
-            step.turn_done,
-            step.ttfa,
-            step.tool_call_xml,
-            step.completed_clauses,
-        ))
+        )
     }
 
     pub(crate) fn advance_external_clause_audio_chunk(
@@ -1753,7 +1735,7 @@ impl P1aDuplexEngine {
         rng: &mut SplitMix64,
         audio_temperature: f32,
         measure_ttfa_t0: Option<Instant>,
-    ) -> Result<ClauseStepOutput> {
+    ) -> Result<DuplexClauseStep> {
         let base_cfg = SynthStreamConfig {
             sampling: AudioSampling {
                 temperature: Some(audio_temperature),
@@ -1768,11 +1750,11 @@ impl P1aDuplexEngine {
         };
         let step_cfg = DuplexClauseStepConfig {
             clause_cfg,
-            max_turn_frames_left: None,
+            soft_max_turn_frames: None,
             pad_underrun_comfort_noise: true,
             measure_ttfa_t0,
         };
-        let step = cst.speaker.advance_chunk(
+        cst.speaker.advance_chunk(
             step_cfg,
             |queue, clauses_started, _| {
                 let Some(clause) = queue.pop_clause_text() else {
@@ -1800,16 +1782,7 @@ impl P1aDuplexEngine {
             },
             |emb, cache| self.step_lm_last(emb, cache),
             || self.sync_device(),
-        )?;
-        Ok((
-            step.text,
-            step.pcm_24k,
-            step.frames_this_chunk,
-            step.turn_done,
-            step.ttfa,
-            step.tool_call_xml,
-            step.completed_clauses,
-        ))
+        )
     }
 }
 
@@ -2089,7 +2062,7 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
         payload: &CompactedHistoryPayload,
         update_committed: bool,
         use_tools_prefix: bool,
-    ) -> Result<(KvRebuildMode, usize)> {
+    ) -> Result<(KvRebuildMode, usize, f64, f64, f64)> {
         let eng = self.engine.read_guard();
         let prefix_ckpt = if use_tools_prefix {
             eng.prefix_checkpoint_with_tools.as_ref()
@@ -2107,68 +2080,101 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
             use_tools_prefix,
         );
 
-        let (rebuild_mode, prefill_tokens, need_new_snapshot) = match plan {
+        let (rebuild_mode, prefill_tokens, need_new_snapshot, restore_ms, prefill_ms) = match plan {
             CheckpointPlan::RestoreCommitted => {
                 let ckpt = self
                     .committed_history_checkpoint
                     .as_ref()
                     .expect("RestoreCommitted requires committed checkpoint");
+                let t_restore = Instant::now();
                 self.cache.restore_from(&ckpt.snapshot)?;
-                (KvRebuildMode::CheckpointRestore, 0usize, false)
+                let restore_ms = round3(t_restore.elapsed().as_secs_f64() * 1000.0);
+                (
+                    KvRebuildMode::CheckpointRestore,
+                    0usize,
+                    false,
+                    restore_ms,
+                    0.0,
+                )
             }
             CheckpointPlan::IncrementalFromCommitted { delta_start } => {
                 let ckpt = self
                     .committed_history_checkpoint
                     .as_ref()
                     .expect("IncrementalFromCommitted requires committed checkpoint");
+                let t_restore = Instant::now();
                 self.cache.restore_from(&ckpt.snapshot)?;
+                let restore_ms = round3(t_restore.elapsed().as_secs_f64() * 1000.0);
                 let delta = &full_ids[delta_start..];
+                let t_prefill = Instant::now();
                 if !delta.is_empty() {
                     let _ = eng.prefill_token_ids(delta, &mut self.cache)?;
                 }
-                (KvRebuildMode::Incremental, delta.len(), true)
+                let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
+                (
+                    KvRebuildMode::Incremental,
+                    delta.len(),
+                    true,
+                    restore_ms,
+                    prefill_ms,
+                )
             }
             CheckpointPlan::RebuildFromPrefix { body_start } => {
                 let prefix = prefix_ckpt.expect("RebuildFromPrefix requires prefix checkpoint");
+                let t_restore = Instant::now();
                 self.cache.restore_from(&prefix.snapshot)?;
+                let restore_ms = round3(t_restore.elapsed().as_secs_f64() * 1000.0);
                 let body = &full_ids[body_start..];
+                let t_prefill = Instant::now();
                 if !body.is_empty() {
                     let _ = eng.prefill_token_ids(body, &mut self.cache)?;
                 }
+                let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
                 let mode = if body.is_empty() {
                     KvRebuildMode::CheckpointRestore
                 } else {
                     KvRebuildMode::PrefixRebuild
                 };
-                (mode, body.len(), true)
+                (mode, body.len(), true, restore_ms, prefill_ms)
             }
             CheckpointPlan::FullFromScratch => {
                 self.cache = eng.model.new_text_cache();
+                let t_prefill = Instant::now();
                 if !full_ids.is_empty() {
                     let _ = eng.prefill_token_ids(full_ids, &mut self.cache)?;
                 }
-                (KvRebuildMode::Full, full_ids.len(), true)
+                let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
+                (KvRebuildMode::Full, full_ids.len(), true, 0.0, prefill_ms)
             }
         };
 
-        if update_committed
-            && need_new_snapshot
-            && let Ok(snapshot) = self.cache.snapshot()
-        {
-            self.committed_history_checkpoint = Some(CommittedHistoryCheckpoint {
-                snapshot,
-                meta: CheckpointMeta {
-                    token_ids: full_ids.to_vec(),
-                    prefix_revision: eng.prefix_revision,
-                    history_revision: payload.history_revision,
-                    committed_entry_count: payload.entries.len(),
-                    summary_revision: payload.summary_revision,
-                    tools_enabled: use_tools_prefix,
-                },
-            });
-        }
+        let snapshot_ms = if update_committed && need_new_snapshot {
+            let t_snap = Instant::now();
+            if let Ok(snapshot) = self.cache.snapshot() {
+                self.committed_history_checkpoint = Some(CommittedHistoryCheckpoint {
+                    snapshot,
+                    meta: CheckpointMeta {
+                        token_ids: full_ids.to_vec(),
+                        prefix_revision: eng.prefix_revision,
+                        history_revision: payload.history_revision,
+                        committed_entry_count: payload.entries.len(),
+                        summary_revision: payload.summary_revision,
+                        tools_enabled: use_tools_prefix,
+                    },
+                });
+            }
+            round3(t_snap.elapsed().as_secs_f64() * 1000.0)
+        } else {
+            0.0
+        };
 
-        Ok((rebuild_mode, prefill_tokens))
+        Ok((
+            rebuild_mode,
+            prefill_tokens,
+            restore_ms,
+            prefill_ms,
+            snapshot_ms,
+        ))
     }
 
     fn apply_history_base_checkpoint(
@@ -2176,7 +2182,7 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
         full_ids: &[u32],
         payload: &CompactedHistoryPayload,
         update_committed: bool,
-    ) -> Result<(KvRebuildMode, usize)> {
+    ) -> Result<(KvRebuildMode, usize, f64, f64, f64)> {
         let use_tools_prefix = self.engine.read_guard().tools_enabled;
         self.apply_history_base_checkpoint_for_mode(
             full_ids,
@@ -2193,36 +2199,56 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
         let t0 = Instant::now();
         let eng = self.engine.read_guard();
         if let Some(prefix) = eng.active_prefix_checkpoint() {
+            let t_restore = Instant::now();
             self.cache.restore_from(&prefix.snapshot)?;
-            if reset_committed && let Ok(snapshot) = self.cache.snapshot() {
-                self.committed_history_checkpoint = Some(CommittedHistoryCheckpoint {
-                    snapshot,
-                    meta: CheckpointMeta {
-                        token_ids: prefix.meta.token_ids.clone(),
-                        prefix_revision: eng.prefix_revision,
-                        history_revision: 0,
-                        committed_entry_count: 0,
-                        summary_revision: 0,
-                        tools_enabled: eng.tools_enabled,
-                    },
-                });
-            }
+            let restore_ms = round3(t_restore.elapsed().as_secs_f64() * 1000.0);
+            let snapshot_ms = if reset_committed {
+                let t_snap = Instant::now();
+                if let Ok(snapshot) = self.cache.snapshot() {
+                    self.committed_history_checkpoint = Some(CommittedHistoryCheckpoint {
+                        snapshot,
+                        meta: CheckpointMeta {
+                            token_ids: prefix.meta.token_ids.clone(),
+                            prefix_revision: eng.prefix_revision,
+                            history_revision: 0,
+                            committed_entry_count: 0,
+                            summary_revision: 0,
+                            tools_enabled: eng.tools_enabled,
+                        },
+                    });
+                }
+                round3(t_snap.elapsed().as_secs_f64() * 1000.0)
+            } else {
+                0.0
+            };
+            let t_prefill = Instant::now();
             let _ = eng.prefill_embeddings(&eng.reopen_user_after_nl_emb, &mut self.cache)?;
+            let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
             Ok(KvCompactionStats {
                 rebuild_mode: KvRebuildMode::CheckpointRestore,
                 prefill_tokens: eng.tids.reopen_user_after_nl_ids.len(),
                 rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+                restore_ms: Some(restore_ms),
+                prefill_ms: Some(prefill_ms),
+                snapshot_ms: Some(snapshot_ms),
+                reprime_ms: Some(0.0),
             })
         } else {
             if reset_committed {
                 self.committed_history_checkpoint = None;
             }
             self.cache = eng.model.new_text_cache();
+            let t_prefill = Instant::now();
             let _ = eng.prefill_embeddings(&eng.prefill_emb, &mut self.cache)?;
+            let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
             Ok(KvCompactionStats {
                 rebuild_mode: KvRebuildMode::Full,
                 prefill_tokens: eng.prefill_emb.dims()[1],
                 rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+                restore_ms: Some(0.0),
+                prefill_ms: Some(prefill_ms),
+                snapshot_ms: Some(0.0),
+                reprime_ms: Some(0.0),
             })
         }
     }
@@ -2270,13 +2296,9 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
         } else {
             self.engine.read_guard().tools_enabled
         };
-        let (rebuild_mode, base_prefill_tokens) = self.apply_history_base_checkpoint_for_mode(
-            &full_ids,
-            payload,
-            true,
-            use_tools_prefix,
-        )?;
-        {
+        let (rebuild_mode, base_prefill_tokens, restore_ms, base_prefill_ms, snapshot_ms) = self
+            .apply_history_base_checkpoint_for_mode(&full_ids, payload, true, use_tools_prefix)?;
+        let reopen_prefill_ms = {
             let eng = self.engine.read_guard();
             let reopen_emb = if use_trailing_tools {
                 eng.trailing_tools_reopen_emb
@@ -2285,19 +2307,30 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
             } else {
                 &eng.reopen_user_after_nl_emb
             };
+            let t_reopen = Instant::now();
             let _ = eng.prefill_embeddings(reopen_emb, &mut self.cache)?;
-        }
+            round3(t_reopen.elapsed().as_secs_f64() * 1000.0)
+        };
         self.last_compacted_ended_with_qa = post_qa_boost;
+        let rebuild_ms = round3(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let reprime_ms = if reprime_audio_encoder {
+            let t_reprime = Instant::now();
+            self.prime_audio_encoder_80ms()?;
+            self.turn_audio_embeds.clear();
+            round3(t_reprime.elapsed().as_secs_f64() * 1000.0)
+        } else {
+            0.0
+        };
         let stats = KvCompactionStats {
             rebuild_mode,
             prefill_tokens: base_prefill_tokens + reopen_len,
-            rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+            rebuild_ms,
+            restore_ms: Some(restore_ms),
+            prefill_ms: Some(round3(base_prefill_ms + reopen_prefill_ms)),
+            snapshot_ms: Some(snapshot_ms),
+            reprime_ms: Some(reprime_ms),
         };
-
-        if reprime_audio_encoder {
-            self.prime_audio_encoder_80ms()?;
-            self.turn_audio_embeds.clear();
-        }
         Ok(stats)
     }
 
@@ -2511,16 +2544,21 @@ impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
                     (ids, eng.tids.open_assistant_after_nl_ids.len())
                 };
 
-                let (rebuild_mode, base_prefill_tokens) =
+                let (rebuild_mode, base_prefill_tokens, restore_ms, base_prefill_ms, snapshot_ms) =
                     self.apply_history_base_checkpoint(&full_ids, payload, true)?;
-                let (il_n_text, h_open) = {
+                let (il_n_text, h_open, open_prefill_ms) = {
                     let eng = self.engine.read_guard();
+                    let t_open = Instant::now();
                     let h_open = eng
                         .prefill_embeddings(&eng.open_assistant_after_nl_emb, &mut self.cache)?
                         .ok_or_else(|| {
                             DuplexError::Protocol("empty tool-response open embeddings".into())
                         })?;
-                    (eng.tids.interleaved_n_text, h_open)
+                    (
+                        eng.tids.interleaved_n_text,
+                        h_open,
+                        round3(t_open.elapsed().as_secs_f64() * 1000.0),
+                    )
                 };
                 self.reset_interleaved_synth(None)?;
                 self.init_speaking_turn_state(il_n_text, h_open, true, false);
@@ -2528,6 +2566,10 @@ impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
                     rebuild_mode,
                     prefill_tokens: base_prefill_tokens + open_len,
                     rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+                    restore_ms: Some(restore_ms),
+                    prefill_ms: Some(round3(base_prefill_ms + open_prefill_ms)),
+                    snapshot_ms: Some(snapshot_ms),
+                    reprime_ms: Some(0.0),
                 }))
             }
             SpeakTurnRequest::DirectText {
@@ -2544,38 +2586,60 @@ impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
                 )?;
                 let full_ids = eng.model.tokenizer.encode(&base_rendered)?;
 
-                let (rebuild_mode, base_prefill_tokens) = if let Some(ref ckpt) =
-                    self.committed_history_checkpoint
-                    && !ckpt.meta.tools_enabled
-                    && ckpt.meta.prefix_revision == eng.prefix_revision
-                    && full_ids.starts_with(&ckpt.meta.token_ids)
-                {
-                    self.cache.restore_from(&ckpt.snapshot)?;
-                    let delta = &full_ids[ckpt.meta.token_ids.len()..];
-                    if !delta.is_empty() {
-                        let _ = eng.prefill_token_ids(delta, &mut self.cache)?;
-                    }
-                    (KvRebuildMode::Incremental, delta.len())
-                } else if let Some(ref prefix) = eng.prefix_checkpoint_no_tools
-                    && full_ids.starts_with(&prefix.meta.token_ids)
-                {
-                    self.cache.restore_from(&prefix.snapshot)?;
-                    let body = &full_ids[prefix.meta.token_ids.len()..];
-                    if !body.is_empty() {
-                        let _ = eng.prefill_token_ids(body, &mut self.cache)?;
-                    }
-                    (KvRebuildMode::PrefixRebuild, body.len())
-                } else {
-                    self.cache = eng.model.new_text_cache();
-                    let _ = eng.prefill_token_ids(&full_ids, &mut self.cache)?;
-                    (KvRebuildMode::Full, full_ids.len())
-                };
+                let (rebuild_mode, base_prefill_tokens, restore_ms, base_prefill_ms) =
+                    if let Some(ref ckpt) = self.committed_history_checkpoint
+                        && !ckpt.meta.tools_enabled
+                        && ckpt.meta.prefix_revision == eng.prefix_revision
+                        && full_ids.starts_with(&ckpt.meta.token_ids)
+                    {
+                        let t_restore = Instant::now();
+                        self.cache.restore_from(&ckpt.snapshot)?;
+                        let restore_ms = round3(t_restore.elapsed().as_secs_f64() * 1000.0);
+                        let delta = &full_ids[ckpt.meta.token_ids.len()..];
+                        let t_prefill = Instant::now();
+                        if !delta.is_empty() {
+                            let _ = eng.prefill_token_ids(delta, &mut self.cache)?;
+                        }
+                        let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
+                        (
+                            KvRebuildMode::Incremental,
+                            delta.len(),
+                            restore_ms,
+                            prefill_ms,
+                        )
+                    } else if let Some(ref prefix) = eng.prefix_checkpoint_no_tools
+                        && full_ids.starts_with(&prefix.meta.token_ids)
+                    {
+                        let t_restore = Instant::now();
+                        self.cache.restore_from(&prefix.snapshot)?;
+                        let restore_ms = round3(t_restore.elapsed().as_secs_f64() * 1000.0);
+                        let body = &full_ids[prefix.meta.token_ids.len()..];
+                        let t_prefill = Instant::now();
+                        if !body.is_empty() {
+                            let _ = eng.prefill_token_ids(body, &mut self.cache)?;
+                        }
+                        let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
+                        (
+                            KvRebuildMode::PrefixRebuild,
+                            body.len(),
+                            restore_ms,
+                            prefill_ms,
+                        )
+                    } else {
+                        self.cache = eng.model.new_text_cache();
+                        let t_prefill = Instant::now();
+                        let _ = eng.prefill_token_ids(&full_ids, &mut self.cache)?;
+                        let prefill_ms = round3(t_prefill.elapsed().as_secs_f64() * 1000.0);
+                        (KvRebuildMode::Full, full_ids.len(), 0.0, prefill_ms)
+                    };
 
+                let t_open = Instant::now();
                 let h_open = eng
                     .prefill_embeddings(&eng.open_assistant_after_nl_emb, &mut self.cache)?
                     .ok_or_else(|| {
                         DuplexError::Protocol("empty direct-speak open embeddings".into())
                     })?;
+                let open_prefill_ms = round3(t_open.elapsed().as_secs_f64() * 1000.0);
                 let il_n_text = eng.tids.interleaved_n_text;
                 let open_len = eng.tids.open_assistant_after_nl_ids.len();
                 drop(eng);
@@ -2586,6 +2650,10 @@ impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
                     rebuild_mode,
                     prefill_tokens: base_prefill_tokens + open_len,
                     rebuild_ms: round3(t0.elapsed().as_secs_f64() * 1000.0),
+                    restore_ms: Some(restore_ms),
+                    prefill_ms: Some(round3(base_prefill_ms + open_prefill_ms)),
+                    snapshot_ms: Some(0.0),
+                    reprime_ms: Some(0.0),
                 }))
             }
             SpeakTurnRequest::ExternalStream { initial_clause, .. } => {
@@ -2640,29 +2708,28 @@ impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
 
         if self.active_turn_kind == Some(ActiveFrontTurnKind::ExternalStream) {
             let eng = self.engine.read_guard();
-            let (txt, pcm_out, fr_cnt, td, ttfa_opt, _, completed_clauses) = eng
-                .advance_external_clause_audio_chunk(
-                    &mut self.clause_state,
-                    request.clause_cfg,
-                    &mut self.rng,
-                    request.audio_temperature,
-                    request.measure_ttfa_t0,
-                )?;
-            if !txt.is_empty() {
-                self.active_spoken_text.push_str(&txt);
+            let step = eng.advance_external_clause_audio_chunk(
+                &mut self.clause_state,
+                request.clause_cfg,
+                &mut self.rng,
+                request.audio_temperature,
+                request.measure_ttfa_t0,
+            )?;
+            if !step.text.is_empty() {
+                self.active_spoken_text.push_str(&step.text);
             }
             return Ok(SpeakStepResult {
-                text: txt,
-                pcm_24k: (!pcm_out.is_empty()).then_some(pcm_out),
+                text: step.text,
+                pcm_24k: (!step.pcm_24k.is_empty()).then_some(step.pcm_24k),
                 audio_frames: Vec::new(),
-                audio_frame_count: fr_cnt,
+                audio_frame_count: step.frames_this_chunk,
                 turn_audio_frames: self.clause_state.speaker.turn_audio_frames,
-                turn_done: td,
-                hit_max_frames: false,
+                turn_done: step.turn_done,
+                hit_max_frames: step.hit_max_frames,
                 close_with_reopen: false,
-                ttfa: ttfa_opt,
+                ttfa: step.ttfa,
                 tool_call_xml: None,
-                completed_clauses,
+                completed_clauses: step.completed_clauses,
                 is_clause_audio_chunk: true,
                 clause_index: self.clause_state.speaker.clauses_started,
             });
@@ -2676,37 +2743,33 @@ impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
                         "missing h_asst_last in OmniP1aFrontModel Speaking mode".into(),
                     )
                 })?;
-                let max_frames_left = request
-                    .max_asst_audio_frames_per_turn
-                    .saturating_sub(self.clause_state.speaker.turn_audio_frames);
-                let (txt, pcm_out, fr_cnt, td, ttfa_opt, tool_call_xml, completed_clauses) = eng
-                    .advance_clause_audio_chunk(
-                        &mut self.cache,
-                        h_ref,
-                        &mut self.clause_state,
-                        &mut self.rng,
-                        max_frames_left,
-                        request.audio_temperature,
-                        request.measure_ttfa_t0,
-                    )?;
-                if !txt.is_empty() {
-                    self.active_spoken_text.push_str(&txt);
+                // Local 2B `ClauseAudio` uses a generous sentence-end soft turn cap (`600` frames
+                // = 48.0 s) rather than the legacy 220-frame `Interleaved` hard cutoff.
+                let soft_max_turn_frames = CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES;
+                let step = eng.advance_clause_audio_chunk(
+                    &mut self.cache,
+                    h_ref,
+                    &mut self.clause_state,
+                    &mut self.rng,
+                    soft_max_turn_frames,
+                    request.audio_temperature,
+                    request.measure_ttfa_t0,
+                )?;
+                if !step.text.is_empty() {
+                    self.active_spoken_text.push_str(&step.text);
                 }
-                let hit_max_frames = self.clause_state.speaker.turn_audio_frames
-                    >= request.max_asst_audio_frames_per_turn
-                    && self.clause_state.speaker.queue.queued_samples() == 0;
                 Ok(SpeakStepResult {
-                    text: txt,
-                    pcm_24k: (!pcm_out.is_empty()).then_some(pcm_out),
+                    text: step.text,
+                    pcm_24k: (!step.pcm_24k.is_empty()).then_some(step.pcm_24k),
                     audio_frames: Vec::new(),
-                    audio_frame_count: fr_cnt,
+                    audio_frame_count: step.frames_this_chunk,
                     turn_audio_frames: self.clause_state.speaker.turn_audio_frames,
-                    turn_done: td,
-                    hit_max_frames,
+                    turn_done: step.turn_done,
+                    hit_max_frames: step.hit_max_frames,
                     close_with_reopen: self.clause_state.text_gen.hit_im_end,
-                    ttfa: ttfa_opt,
-                    tool_call_xml,
-                    completed_clauses,
+                    ttfa: step.ttfa,
+                    tool_call_xml: step.tool_call_xml,
+                    completed_clauses: step.completed_clauses,
                     is_clause_audio_chunk: true,
                     clause_index: self.clause_state.speaker.clauses_started,
                 })

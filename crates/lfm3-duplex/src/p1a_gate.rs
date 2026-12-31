@@ -108,6 +108,10 @@ pub struct P1aGateConfigV2 {
     pub text_repetition_penalty: f32,
     #[serde(default = "default_text_rep_window")]
     pub text_repetition_window: usize,
+    /// Hard per-turn assistant audio frame cap for legacy `SpeakMode::Interleaved` (`220` frames
+    /// = `17.6 s` at `12.5 Hz` Mimi). Retained for backward compatibility and offline gate
+    /// baselines; `SpeakMode::ClauseAudio` uses `CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES` (`600`) with
+    /// sentence-end soft closeout instead.
     #[serde(default = "default_max_asst_frames")]
     pub max_asst_audio_frames_per_turn: usize,
     #[serde(default = "default_idle_compact_chunks")]

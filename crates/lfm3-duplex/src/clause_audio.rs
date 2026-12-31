@@ -39,6 +39,11 @@ pub const MAX_CLAUSE_MAX_CHARS: usize = 256;
 pub const DEFAULT_COMMA_PAUSE_MS: usize = 105;
 /// Default natural sentence-ending breath pause (`240–280 ms`).
 pub const DEFAULT_SENTENCE_PAUSE_MS: usize = 260;
+/// Generous soft per-turn audio frame budget for local 2B `SpeakMode::ClauseAudio`
+/// (`600` frames = `48.0 s` at `12.5 Hz` Mimi). When cumulative frames reach this soft budget
+/// during an active clause, synthesis finishes the current clause naturally (acoustic EOS, or
+/// single-clause `max_frames_per_clause` safety cap) before ending the turn at the clause boundary.
+pub const CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES: usize = 600;
 /// Configurable upper safety cap for inter-clause pauses (`ms`).
 pub const MAX_INTER_CLAUSE_PAUSE_MS: usize = 600;
 /// Default raised-cosine crossfade duration (`ms`) when handing off filler audio into first reply clause.
@@ -382,13 +387,64 @@ fn is_safe_soft_cap_prefix(
     !starts_new_cjk_word
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PairedDelimiterTracker {
+    zh_paren: usize,
+    ascii_paren: usize,
+    book_title: usize,
+    zh_dquote: usize,
+    corner_quote: usize,
+}
+
+impl PairedDelimiterTracker {
+    #[inline]
+    fn push(&mut self, ch: char) {
+        match ch {
+            '（' => self.zh_paren = self.zh_paren.saturating_add(1),
+            '）' => self.zh_paren = self.zh_paren.saturating_sub(1),
+            '(' => self.ascii_paren = self.ascii_paren.saturating_add(1),
+            ')' => self.ascii_paren = self.ascii_paren.saturating_sub(1),
+            '《' => self.book_title = self.book_title.saturating_add(1),
+            '》' => self.book_title = self.book_title.saturating_sub(1),
+            '“' => self.zh_dquote = self.zh_dquote.saturating_add(1),
+            '”' => self.zh_dquote = self.zh_dquote.saturating_sub(1),
+            '「' => self.corner_quote = self.corner_quote.saturating_add(1),
+            '」' => self.corner_quote = self.corner_quote.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn has_unclosed(self) -> bool {
+        self.zh_paren > 0
+            || self.ascii_paren > 0
+            || self.book_title > 0
+            || self.zh_dquote > 0
+            || self.corner_quote > 0
+    }
+}
+
+#[inline]
+fn is_closing_paired_delimiter(ch: char) -> bool {
+    matches!(ch, '）' | ')' | '》' | '”' | '」')
+}
+
+fn has_unclosed_paired_delimiter(text: &str) -> bool {
+    let mut tracker = PairedDelimiterTracker::default();
+    for ch in text.chars() {
+        tracker.push(ch);
+    }
+    tracker.has_unclosed()
+}
+
 /// Shared pure-function streaming split finder used by `SpokenClauseSplitter` (and aligned with
 /// `should_cut_clause`). Returns the byte offset of the earliest clean clause boundary in `text`,
 /// respecting:
 /// - Compact first clause (`first_clause_max_chars`, no `< 4`-char micro-cuts on strong punct);
 /// - Prosodic phrase merging on subsequent clauses (delaying comma cuts until half the phrase budget);
 /// - Hard bans on splitting Chinese function words/conjunctions, English/code-switching tokens,
-///   number+unit pairs, and unclosed inline Markdown/LaTeX markup.
+///   number+unit pairs, unclosed paired delimiters (`（...）`/`(...)`/`《...》`/`“...”`/`「...」`),
+///   and unclosed inline Markdown/LaTeX markup.
 pub fn find_clause_split_byte(
     text: &str,
     is_first_clause: bool,
@@ -436,6 +492,7 @@ pub fn find_clause_split_byte_with_harness(
     let mut last_safe_cjk_break: Option<usize> = None;
     let mut dollar_count = 0usize;
     let mut open_bracket = false;
+    let mut delim_tracker = PairedDelimiterTracker::default();
     let mut prev_char: Option<char> = None;
 
     let mut iter = text.char_indices().peekable();
@@ -450,17 +507,22 @@ pub fn find_clause_split_byte_with_harness(
         } else if ch == ')' && open_bracket {
             open_bracket = false;
         }
+        delim_tracker.push(ch);
         let inside_unclosed_markup = (dollar_count % 2 == 1) || open_bracket;
+        let inside_unclosed_delim = delim_tracker.has_unclosed();
 
         if is_cjk(ch) || ch.is_ascii_alphanumeric() {
             visible += 1;
         }
 
-        if !inside_unclosed_markup {
+        if !inside_unclosed_markup && !inside_unclosed_delim {
             let is_strong = is_zh_strong_punct(ch)
                 || matches!(ch, '!' | '?' | ';')
                 || (ch == '.' && prev_char.is_some_and(is_cjk))
-                || (policy.allow_newline_strong_break && ch == '\n');
+                || (policy.allow_newline_strong_break && ch == '\n')
+                || (is_closing_paired_delimiter(ch)
+                    && prev_char
+                        .is_some_and(|p| is_zh_strong_punct(p) || matches!(p, '!' | '?' | ';')));
             if is_strong && visible >= min_strong {
                 return Some(end_idx);
             }
@@ -503,13 +565,13 @@ pub fn find_clause_split_byte_with_harness(
         }
 
         if visible >= soft_max {
-            if let Some(sb) = last_soft_break {
-                return Some(sb);
-            }
-            if let Some(sp) = last_space_break {
-                return Some(sp);
-            }
-            if !inside_unclosed_markup {
+            if !inside_unclosed_markup && !inside_unclosed_delim {
+                if let Some(sb) = last_soft_break {
+                    return Some(sb);
+                }
+                if let Some(sp) = last_space_break {
+                    return Some(sp);
+                }
                 let prefix = text[..end_idx].trim_end();
                 if is_safe_soft_cap_prefix(prefix, next_char, harness) {
                     return Some(end_idx);
@@ -532,7 +594,7 @@ pub fn find_clause_split_byte_with_harness(
 
 /// Returns `true` when `accumulated` has reached a bilingual-safe clause boundary
 /// without splitting Chinese function words/conjunctions, English words, numbers+units,
-/// versions, file paths, or `host:port`.
+/// versions, file paths, unclosed paired delimiters, or `host:port`.
 pub fn should_cut_clause(accumulated: &str, is_first_clause: bool, cfg: ClauseAudioConfig) -> bool {
     should_cut_clause_with_harness(
         accumulated,
@@ -568,6 +630,7 @@ pub fn should_cut_clause_with_harness(
         return false;
     };
     let prev = chars.next();
+    let unclosed_delim = has_unclosed_paired_delimiter(trimmed);
 
     let min_strong = if is_first_clause {
         policy.min_first_clause_chars
@@ -581,18 +644,23 @@ pub fn should_cut_clause_with_harness(
     };
 
     // 1. Natural strong sentence punctuation once minimum visible length is reached.
-    if vis >= min_strong {
+    if !unclosed_delim && vis >= min_strong {
         if is_zh_strong_punct(last) || matches!(last, '!' | '?' | ';') {
             return true;
         }
         if last == '.' && prev.is_some_and(is_cjk) {
             return true;
         }
+        if is_closing_paired_delimiter(last)
+            && prev.is_some_and(|p| is_zh_strong_punct(p) || matches!(p, '!' | '?' | ';'))
+        {
+            return true;
+        }
     }
 
     // 2. Soft comma/colon breaks: fast on first clause for TTFA, merged into full prosodic
     //    phrases on subsequent clauses (`vis >= clause_max_chars / 2`).
-    if vis >= min_soft {
+    if !unclosed_delim && vis >= min_soft {
         if is_zh_soft_punct(last) {
             return true;
         }
@@ -605,14 +673,16 @@ pub fn should_cut_clause_with_harness(
     }
 
     // 3. Soft character cap — prefer clean whitespace boundaries near the cap while respecting
-    //    prohibited Chinese function-word endings, ASCII tokens, and number+unit boundaries.
+    //    prohibited Chinese function-word endings, ASCII tokens, number+unit boundaries, and
+    //    unclosed paired delimiters (`（...）`/`(...)`/`《...》`/`“...”`/`「...」`).
     let soft_cap = if is_first_clause {
         policy.first_clause_max_chars
     } else {
         policy.clause_max_chars
     };
     let ends_with_ws = accumulated.chars().last().is_some_and(char::is_whitespace);
-    if ends_with_ws
+    if !unclosed_delim
+        && ends_with_ws
         && vis >= policy.min_first_clause_chars
         && vis >= soft_cap.saturating_sub(3)
         && !harness.ends_with_prohibited_zh_boundary(trimmed)
@@ -621,6 +691,11 @@ pub fn should_cut_clause_with_harness(
         return true;
     }
     if vis >= soft_cap {
+        if unclosed_delim {
+            // Delay cut until the paired delimiter closes, with a hard overflow safety valve
+            // so an unclosed bracket/quote cannot buffer indefinitely.
+            return vis >= soft_cap.saturating_add(16);
+        }
         if ends_with_ws
             && !harness.ends_with_prohibited_zh_boundary(trimmed)
             && !last.is_ascii_digit()
@@ -1232,11 +1307,25 @@ impl ClausePlaybackQueue {
     }
 }
 
-/// Active isolated side-chain clause synthesis state driven by `omni_lfm3::SpeechSynthStream`.
-pub(crate) struct ActiveClauseStream {
+/// Single chunk synthesis output returned by a clause TTS stream (`omni_lfm3::SpeechSynthStream`
+/// in production, or deterministic in-memory stub in unit tests).
+pub(crate) struct ClauseSynthChunk {
+    pub(crate) content_frames: usize,
+    pub(crate) hit_eos: bool,
+    pub(crate) pcm_24k: Vec<f32>,
+}
+
+/// Active GPU-backed isolated `audio` mode synthesis handles.
+pub(crate) struct LiveClauseSynth {
     pub(crate) cache: TextCache,
     pub(crate) h_last: Tensor<3>,
     pub(crate) synth: SpeechSynthStream,
+}
+
+/// Active isolated side-chain clause synthesis state driven by `omni_lfm3::SpeechSynthStream`
+/// (or a weight-free test stub).
+pub(crate) struct ActiveClauseStream<S = LiveClauseSynth> {
+    pub(crate) backend: S,
     pub(crate) frames_emitted: usize,
     pub(crate) clause_index: usize,
     pub(crate) raw_text: String,
@@ -1262,8 +1351,13 @@ pub(crate) enum ClauseSourceItem {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DuplexClauseStepConfig {
     pub(crate) clause_cfg: ClauseAudioConfig,
-    /// Remaining turn-wide frame budget (`Some(n)` for local 2B ClauseAudio; `None` for external).
-    pub(crate) max_turn_frames_left: Option<usize>,
+    /// Soft turn-wide frame budget (`Some(soft_max)` for local 2B `ClauseAudio`, e.g.
+    /// [`CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES`]; `None` for external escalation streams).
+    ///
+    /// When cumulative `turn_audio_frames` reaches `soft_max` during an active clause, synthesis
+    /// finishes the active clause naturally (acoustic EOS or single-clause `max_frames_per_clause`)
+    /// before closing the turn at the clause boundary — never truncating mid-clause.
+    pub(crate) soft_max_turn_frames: Option<usize>,
     /// When `true` and upstream has not finished, pads short chunks with `-60 dBFS` comfort noise.
     pub(crate) pad_underrun_comfort_noise: bool,
     pub(crate) measure_ttfa_t0: Option<Instant>,
@@ -1275,6 +1369,12 @@ pub(crate) struct DuplexClauseStep {
     pub(crate) pcm_24k: Vec<f32>,
     pub(crate) frames_this_chunk: usize,
     pub(crate) turn_done: bool,
+    /// True only when the turn has drained AND at least one clause was forcibly truncated by
+    /// single-clause `max_frames_per_clause` (distinct from soft-cap natural sentence-end closeout).
+    pub(crate) hit_max_frames: bool,
+    /// True once cumulative frames reached `soft_max_turn_frames` and closed cleanly at clause end.
+    #[allow(dead_code)]
+    pub(crate) soft_turn_cap_reached: bool,
     pub(crate) ttfa: Option<P1aTurnTtfa>,
     pub(crate) tool_call_xml: Option<String>,
     pub(crate) completed_clauses: Vec<CompletedClauseStats>,
@@ -1285,22 +1385,39 @@ pub(crate) struct DuplexClauseStep {
 /// clause queueing, `SpeechSynthStream` 2-frame batched GPU push + single-sync flush,
 /// `-42 dBFS` edge-silence trimming, per-clause `±3.0 dB` RMS smoothing, 15 ms cosine fades,
 /// `-62/-60 dBFS` comfort-noise bed & pauses, and cap/EOS auto-tail drainage.
-#[derive(Default)]
-pub(crate) struct DuplexClauseSpeaker {
+pub(crate) struct DuplexClauseSpeaker<S = LiveClauseSynth> {
     pub(crate) queue: ClausePlaybackQueue,
-    pub(crate) active_tts: Option<ActiveClauseStream>,
+    pub(crate) active_tts: Option<ActiveClauseStream<S>>,
     pub(crate) rms_smoother: ClauseRmsSmoother,
     pub(crate) turn_audio_frames: usize,
     pub(crate) clauses_started: usize,
+    pub(crate) any_clause_hit_max_frames: bool,
+    pub(crate) soft_turn_cap_reached: bool,
 }
 
-impl DuplexClauseSpeaker {
+impl<S> Default for DuplexClauseSpeaker<S> {
+    fn default() -> Self {
+        Self {
+            queue: ClausePlaybackQueue::new(),
+            active_tts: None,
+            rms_smoother: ClauseRmsSmoother::default(),
+            turn_audio_frames: 0,
+            clauses_started: 0,
+            any_clause_hit_max_frames: false,
+            soft_turn_cap_reached: false,
+        }
+    }
+}
+
+impl<S> DuplexClauseSpeaker<S> {
     pub(crate) fn reset(&mut self) {
         self.queue = ClausePlaybackQueue::new();
         self.active_tts = None;
         self.rms_smoother.reset();
         self.turn_audio_frames = 0;
         self.clauses_started = 0;
+        self.any_clause_hit_max_frames = false;
+        self.soft_turn_cap_reached = false;
     }
 
     pub(crate) fn flush_barge_in(&mut self) -> usize {
@@ -1308,21 +1425,20 @@ impl DuplexClauseSpeaker {
         self.queue.clear_on_barge_in()
     }
 
-    pub(crate) fn advance_chunk<FPull, FOpen, FStep, FSync>(
+    pub(crate) fn advance_chunk_generic<FPull, FOpen, FSynth, FSync>(
         &mut self,
         cfg: DuplexClauseStepConfig,
         mut pull_clause: FPull,
         mut open_clause: FOpen,
-        mut step_lm_last: FStep,
+        mut step_synth: FSynth,
         mut sync_device: FSync,
     ) -> Result<DuplexClauseStep>
     where
         FPull: FnMut(&mut ClausePlaybackQueue, usize, usize) -> Result<ClauseSourceItem>,
-        FOpen: FnMut(&str) -> Result<(TextCache, Tensor<3>, SpeechSynthStream, f64)>,
-        FStep: FnMut(Tensor<3>, &mut TextCache) -> Result<Tensor<3>>,
+        FOpen: FnMut(&str) -> Result<(S, f64)>,
+        FSynth: FnMut(&mut S, usize, bool) -> Result<ClauseSynthChunk>,
         FSync: FnMut() -> Result<()>,
     {
-        let max_frames_left = cfg.max_turn_frames_left.unwrap_or(usize::MAX);
         let mut emitted_texts: Vec<String> = Vec::new();
         let mut completed_clauses: Vec<CompletedClauseStats> = Vec::new();
         let mut frames_this_chunk = 0usize;
@@ -1333,11 +1449,15 @@ impl DuplexClauseSpeaker {
             && !self.queue.is_turn_drained()
         {
             if self.active_tts.is_none() {
-                if cfg.max_turn_frames_left.is_some()
-                    && (self.queue.text_turn_done || frames_this_chunk >= max_frames_left)
-                {
-                    self.queue.text_turn_done = true;
-                    break;
+                if let Some(soft_max) = cfg.soft_max_turn_frames {
+                    if self.turn_audio_frames >= soft_max {
+                        self.soft_turn_cap_reached = true;
+                        self.queue.text_turn_done = true;
+                        break;
+                    }
+                    if self.queue.text_turn_done {
+                        break;
+                    }
                 }
                 match pull_clause(&mut self.queue, self.clauses_started, frames_this_chunk)? {
                     ClauseSourceItem::ToolCallXml(raw_xml) => {
@@ -1346,6 +1466,8 @@ impl DuplexClauseSpeaker {
                             pcm_24k: Vec::new(),
                             frames_this_chunk: 0,
                             turn_done: true,
+                            hit_max_frames: false,
+                            soft_turn_cap_reached: self.soft_turn_cap_reached,
                             ttfa: None,
                             tool_call_xml: Some(raw_xml),
                             completed_clauses: Vec::new(),
@@ -1371,11 +1493,9 @@ impl DuplexClauseSpeaker {
                         }
                         self.clauses_started += 1;
                         emitted_texts.push(raw_text.clone());
-                        let (cache, h_last, synth, open_ms) = open_clause(&tts_text)?;
+                        let (backend, open_ms) = open_clause(&tts_text)?;
                         self.active_tts = Some(ActiveClauseStream {
-                            cache,
-                            h_last,
-                            synth,
+                            backend,
                             frames_emitted: 0,
                             clause_index: self.clauses_started,
                             raw_text,
@@ -1395,23 +1515,14 @@ impl DuplexClauseSpeaker {
                     .clause_cfg
                     .max_frames_per_clause
                     .saturating_sub(tts.frames_emitted);
-                let turn_rem = max_frames_left.saturating_sub(frames_this_chunk);
-                let budget = AUDIO_OUT_FRAMES_PER_CHUNK.min(clause_rem).min(turn_rem);
+                // Soft turn cap never cuts an active clause mid-sentence; only the single-clause
+                // `max_frames_per_clause` safety limit forces a mid-clause flush.
+                let budget = AUDIO_OUT_FRAMES_PER_CHUNK.min(clause_rem);
+                let will_hit_clause_max =
+                    tts.frames_emitted + budget >= cfg.clause_cfg.max_frames_per_clause;
+                let hit_cap = will_hit_clause_max;
 
-                let will_hit_turn_cap = cfg.max_turn_frames_left.is_some()
-                    && frames_this_chunk + budget >= max_frames_left;
-                let will_hit_clause_max = !will_hit_turn_cap
-                    && tts.frames_emitted + budget >= cfg.clause_cfg.max_frames_per_clause;
-                let hit_cap = will_hit_turn_cap || will_hit_clause_max;
-
-                // Push `budget` frames continuously on GPU with 0 GPU->CPU syncs.
-                for _ in 0..budget {
-                    let next_emb = tts.synth.push_hidden(tts.h_last.clone())?;
-                    tts.h_last = step_lm_last(next_emb, &mut tts.cache)?;
-                }
-
-                // Single GPU->CPU sync for the entire 160 ms chunk (auto-drains OLA tail on EOS/cap).
-                let chunk = tts.synth.flush(hit_cap)?;
+                let chunk = step_synth(&mut tts.backend, budget, hit_cap)?;
                 tts.frames_emitted += chunk.content_frames;
                 frames_this_chunk += chunk.content_frames;
                 self.turn_audio_frames += chunk.content_frames;
@@ -1425,7 +1536,6 @@ impl DuplexClauseSpeaker {
                 }
 
                 let hit_clause_max = !chunk.hit_eos && will_hit_clause_max;
-                let turn_cap_hit = !chunk.hit_eos && will_hit_turn_cap;
                 let clause_finished = chunk.hit_eos || hit_cap;
                 let mut pcm_piece = chunk.pcm_24k;
 
@@ -1483,8 +1593,19 @@ impl DuplexClauseSpeaker {
                     let finished_gen_ms = (tts.tts_gen_ms * 10.0).round() / 10.0;
                     self.active_tts = None;
                     self.queue.active_clause_open = false;
-                    let pause_after_ms = if turn_cap_hit {
+
+                    if hit_clause_max {
+                        self.any_clause_hit_max_frames = true;
+                    }
+                    let reached_soft_turn_cap = cfg
+                        .soft_max_turn_frames
+                        .is_some_and(|soft_max| self.turn_audio_frames >= soft_max);
+                    if reached_soft_turn_cap {
+                        self.soft_turn_cap_reached = true;
                         self.queue.text_turn_done = true;
+                    }
+
+                    let pause_after_ms = if reached_soft_turn_cap {
                         0
                     } else if !self.queue.text_turn_done || self.queue.has_pending_clauses() {
                         let pause = inter_clause_pause_samples(
@@ -1503,7 +1624,7 @@ impl DuplexClauseSpeaker {
                         normalized_text: finished_text,
                         clause_frames: finished_frames,
                         clause_total_audio_ms: finished_total_ms,
-                        hit_max_frames: hit_clause_max || turn_cap_hit,
+                        hit_max_frames: hit_clause_max,
                         tts_gen_ms: finished_gen_ms,
                         pause_after_ms,
                     });
@@ -1513,6 +1634,7 @@ impl DuplexClauseSpeaker {
 
         let mut pcm_out = self.queue.pop_chunk(AUDIO_OUT_SAMPLES_PER_CHUNK);
         let turn_done = self.queue.is_turn_drained();
+        let hit_max_frames = turn_done && self.any_clause_hit_max_frames;
         if cfg.pad_underrun_comfort_noise
             && !turn_done
             && pcm_out.len() < AUDIO_OUT_SAMPLES_PER_CHUNK
@@ -1534,10 +1656,60 @@ impl DuplexClauseSpeaker {
             pcm_24k: pcm_out,
             frames_this_chunk,
             turn_done,
+            hit_max_frames,
+            soft_turn_cap_reached: self.soft_turn_cap_reached,
             ttfa,
             tool_call_xml: None,
             completed_clauses,
         })
+    }
+}
+
+impl DuplexClauseSpeaker<LiveClauseSynth> {
+    pub(crate) fn advance_chunk<FPull, FOpen, FStep, FSync>(
+        &mut self,
+        cfg: DuplexClauseStepConfig,
+        pull_clause: FPull,
+        mut open_clause: FOpen,
+        mut step_lm_last: FStep,
+        sync_device: FSync,
+    ) -> Result<DuplexClauseStep>
+    where
+        FPull: FnMut(&mut ClausePlaybackQueue, usize, usize) -> Result<ClauseSourceItem>,
+        FOpen: FnMut(&str) -> Result<(TextCache, Tensor<3>, SpeechSynthStream, f64)>,
+        FStep: FnMut(Tensor<3>, &mut TextCache) -> Result<Tensor<3>>,
+        FSync: FnMut() -> Result<()>,
+    {
+        self.advance_chunk_generic(
+            cfg,
+            pull_clause,
+            |tts_text| {
+                let (cache, h_last, synth, open_ms) = open_clause(tts_text)?;
+                Ok((
+                    LiveClauseSynth {
+                        cache,
+                        h_last,
+                        synth,
+                    },
+                    open_ms,
+                ))
+            },
+            |backend, budget, hit_cap| {
+                // Push `budget` frames continuously on GPU with 0 GPU->CPU syncs.
+                for _ in 0..budget {
+                    let next_emb = backend.synth.push_hidden(backend.h_last.clone())?;
+                    backend.h_last = step_lm_last(next_emb, &mut backend.cache)?;
+                }
+                // Single GPU->CPU sync for the entire 160 ms chunk (auto-drains OLA tail on EOS/cap).
+                let chunk = backend.synth.flush(hit_cap)?;
+                Ok(ClauseSynthChunk {
+                    content_frames: chunk.content_frames,
+                    hit_eos: chunk.hit_eos,
+                    pcm_24k: chunk.pcm_24k,
+                })
+            },
+            sync_device,
+        )
     }
 }
 
@@ -1972,6 +2144,300 @@ mod tests {
         assert!(
             max_zero_run < 720,
             "PCM16 quantized stream still had a {max_zero_run}-sample zero gap"
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockClauseSynth {
+        frames_until_eos: Option<usize>,
+        emitted: usize,
+        saw_forced_cap: bool,
+    }
+
+    fn run_mock_clause_turn(
+        clauses: Vec<(&'static str, Option<usize>)>,
+        soft_max_turn_frames: Option<usize>,
+        clause_cfg: ClauseAudioConfig,
+    ) -> (usize, usize, bool, bool, bool, Vec<CompletedClauseStats>) {
+        let mut speaker: DuplexClauseSpeaker<MockClauseSynth> = DuplexClauseSpeaker::default();
+        let eos_by_text: std::collections::HashMap<&'static str, Option<usize>> =
+            clauses.iter().copied().collect();
+        let mut pending: VecDeque<&'static str> = clauses.into_iter().map(|(t, _)| t).collect();
+        let mut completed = Vec::new();
+        let mut saw_forced_cap = false;
+        let mut final_hit_max_frames = false;
+        let mut final_soft_cap_reached = false;
+
+        for _ in 0..2_000 {
+            let step = speaker
+                .advance_chunk_generic(
+                    DuplexClauseStepConfig {
+                        clause_cfg,
+                        soft_max_turn_frames,
+                        pad_underrun_comfort_noise: false,
+                        measure_ttfa_t0: None,
+                    },
+                    |queue, _clauses_started, _frames| {
+                        if let Some(text) = pending.pop_front() {
+                            if pending.is_empty() {
+                                queue.text_turn_done = true;
+                            }
+                            Ok(ClauseSourceItem::Ready {
+                                raw_text: text.to_string(),
+                                tts_text: text.to_string(),
+                            })
+                        } else {
+                            queue.text_turn_done = true;
+                            Ok(ClauseSourceItem::NoneAvailable)
+                        }
+                    },
+                    |tts_text| {
+                        let eos_len = eos_by_text.get(tts_text).copied().flatten();
+                        Ok((
+                            MockClauseSynth {
+                                frames_until_eos: eos_len,
+                                emitted: 0,
+                                saw_forced_cap: false,
+                            },
+                            1.0,
+                        ))
+                    },
+                    |synth, budget, hit_cap| {
+                        if hit_cap {
+                            synth.saw_forced_cap = true;
+                            saw_forced_cap = true;
+                        }
+                        let (produced, hit_eos) = match synth.frames_until_eos {
+                            Some(target) => {
+                                let rem = target.saturating_sub(synth.emitted);
+                                if budget >= rem {
+                                    (rem, true)
+                                } else {
+                                    (budget, false)
+                                }
+                            }
+                            None => (budget, false),
+                        };
+                        synth.emitted += produced;
+                        let pcm_len =
+                            produced * (AUDIO_OUT_SAMPLES_PER_CHUNK / AUDIO_OUT_FRAMES_PER_CHUNK);
+                        Ok(ClauseSynthChunk {
+                            content_frames: produced,
+                            hit_eos,
+                            pcm_24k: vec![0.15_f32; pcm_len],
+                        })
+                    },
+                    || Ok(()),
+                )
+                .expect("mock advance_chunk_generic");
+            completed.extend(step.completed_clauses);
+            if step.turn_done {
+                final_hit_max_frames = step.hit_max_frames;
+                final_soft_cap_reached = step.soft_turn_cap_reached;
+                break;
+            }
+        }
+        assert!(
+            speaker.queue.is_turn_drained(),
+            "mock turn must finish cleanly within step bound"
+        );
+        (
+            speaker.turn_audio_frames,
+            speaker.clauses_started,
+            final_hit_max_frames,
+            final_soft_cap_reached,
+            saw_forced_cap,
+            completed,
+        )
+    }
+
+    #[test]
+    fn clause_audio_soft_turn_cap_exceeds_220_frames_and_closes_cleanly_at_600_clause_end() {
+        let cfg = ClauseAudioConfig::default();
+
+        // 1. Multi-clause local 2B reply > 220 frames (260 frames across 5 clauses):
+        //    must finish completely with zero forced truncation and `hit_max_frames == false`.
+        let clauses_260 = vec![
+            ("第一句五十帧左右，", Some(52)),
+            ("第二句继续讲细节，", Some(52)),
+            ("第三句补充排查步骤，", Some(52)),
+            ("第四句给出备用方案，", Some(52)),
+            ("第五句完整收尾。", Some(52)),
+        ];
+        let (frames_260, started_260, hit_max_260, soft_hit_260, forced_260, done_260) =
+            run_mock_clause_turn(clauses_260, Some(CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES), cfg);
+        assert_eq!(frames_260, 260);
+        assert_eq!(started_260, 5);
+        assert!(
+            !hit_max_260,
+            "260-frame ClauseAudio turn must not hit max frames"
+        );
+        assert!(!soft_hit_260, "260-frame turn is below 600-frame soft cap");
+        assert!(!forced_260, "must never force-flush mid-clause");
+        assert_eq!(done_260.len(), 5);
+        assert!(done_260.iter().all(|c| !c.hit_max_frames));
+
+        // 2. Crossing the 600-frame soft cap mid-clause (570 + 60 = 630 frames):
+        //    clause 7 finishes naturally to acoustic EOS (no mid-clause flush), then turn closes
+        //    at clause end without starting clause 8, with `hit_max_frames == false`.
+        let clauses_over_600 = vec![
+            ("第一句，", Some(95)),
+            ("第二句，", Some(95)),
+            ("第三句，", Some(95)),
+            ("第四句，", Some(95)),
+            ("第五句，", Some(95)),
+            ("第六句，", Some(95)),
+            ("第七句跨越六百帧软上限但必须自然说完。", Some(60)),
+            ("第八句不应再启动。", Some(40)),
+        ];
+        let (frames_630, started_630, hit_max_630, soft_hit_630, forced_630, done_630) =
+            run_mock_clause_turn(
+                clauses_over_600,
+                Some(CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES),
+                cfg,
+            );
+        assert_eq!(
+            frames_630, 630,
+            "active clause crossing 600 must finish its full 60 frames naturally"
+        );
+        assert_eq!(
+            started_630, 7,
+            "clause 8 must not start once clause 7 closed past the 600-frame soft cap"
+        );
+        assert!(
+            soft_hit_630,
+            "soft_turn_cap_reached must distinguish soft closeout"
+        );
+        assert!(
+            !hit_max_630,
+            "natural sentence-end soft closeout must keep hit_max_frames == false"
+        );
+        assert!(
+            !forced_630,
+            "soft turn cap must never force-flush an active clause mid-sentence"
+        );
+        assert_eq!(done_630.len(), 7);
+        assert!(done_630.iter().all(|c| !c.hit_max_frames));
+        assert_eq!(
+            done_630.last().unwrap().pause_after_ms,
+            0,
+            "soft-cap terminal clause should not append an inter-clause pause"
+        );
+
+        // 3. Single-clause runaway hitting `max_frames_per_clause = 150`:
+        //    must still force-flush and surface `hit_max_frames == true` unambiguously.
+        let runaway = vec![("永不结束的单句测试。", None)];
+        let (frames_runaway, started_runaway, hit_max_runaway, _, forced_runaway, done_runaway) =
+            run_mock_clause_turn(runaway, Some(CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES), cfg);
+        assert_eq!(frames_runaway, cfg.max_frames_per_clause);
+        assert_eq!(started_runaway, 1);
+        assert!(forced_runaway);
+        assert!(hit_max_runaway);
+        assert_eq!(done_runaway.len(), 1);
+        assert!(done_runaway[0].hit_max_frames);
+    }
+
+    #[test]
+    fn clause_splitter_protects_unclosed_paired_delimiters_and_caps_runaway_overflow() {
+        let harness = ExecutionHarness::shared_default();
+        let cfg = ClauseAudioConfig {
+            first_clause_max_chars: 16,
+            clause_max_chars: 24,
+            ..ClauseAudioConfig::default()
+        };
+        let policy = ClauseSplitPolicy::from_clause_audio_config(cfg);
+
+        // 1. Exact Turn 3 live regression case: 24 visible chars right inside unclosed `（`.
+        let half_paren = "如果还是问题，告诉我具体是哪个环节（比如上传按钮、视频";
+        assert_eq!(count_visible_chars(half_paren), 24);
+        assert!(
+            !should_cut_clause_with_harness(half_paren, false, cfg, &harness),
+            "must not cut inside unclosed Chinese parenthesis at soft_cap=24"
+        );
+        assert!(
+            find_clause_split_byte_with_harness(half_paren, false, policy, &harness).is_none(),
+            "streaming split finder must defer cutting while Chinese parenthesis is unclosed"
+        );
+
+        let full_paren = "如果还是问题，告诉我具体是哪个环节（比如上传按钮、视频播放等）";
+        assert!(
+            should_cut_clause_with_harness(full_paren, false, cfg, &harness),
+            "must allow cut immediately once matching closing `）` arrives"
+        );
+        let streamed_clauses = split_text_into_clauses_with_harness(
+            &format!("前面先确认一下。{full_paren}然后再告诉我结果。"),
+            cfg,
+            &harness,
+        );
+        for c in &streamed_clauses {
+            assert!(
+                !has_unclosed_paired_delimiter(c),
+                "no emitted clause may contain an unclosed paired delimiter: {streamed_clauses:?}"
+            );
+        }
+
+        // 2. All 5 paired delimiters are protected at `soft_cap = 24`.
+        for (label, open_sample, closed_sample) in [
+            (
+                "ascii_paren",
+                "排查一下前端页面上的核心交互流程(比如登录按钮点击和跳转",
+                "排查一下前端页面上的核心交互流程(比如登录按钮点击和跳转等)",
+            ),
+            (
+                "book_title",
+                "建议你可以先翻一下我们刚刚整理好的《全双工实时语音系统设计",
+                "建议你可以先翻一下我们刚刚整理好的《全双工实时语音系统设计指南》",
+            ),
+            (
+                "zh_dquote",
+                "刚才界面顶部突然弹出来一行提示写着“当前网络链路存在明显抖动",
+                "刚才界面顶部突然弹出来一行提示写着“当前网络链路存在明显抖动请稍候”",
+            ),
+            (
+                "corner_quote",
+                "接下来我们把调试开关切换到一个名叫「低延迟流式语音合成调试",
+                "接下来我们把调试开关切换到一个名叫「低延迟流式语音合成调试模式」",
+            ),
+        ] {
+            assert!(
+                count_visible_chars(open_sample) >= 24,
+                "{label} sample must reach soft_cap=24"
+            );
+            assert!(
+                !should_cut_clause_with_harness(open_sample, false, cfg, &harness),
+                "{label}: must not cut while delimiter is unclosed"
+            );
+            assert!(
+                should_cut_clause_with_harness(closed_sample, false, cfg, &harness),
+                "{label}: must cut cleanly once paired delimiter closes"
+            );
+        }
+
+        // 3. Hard overflow safety valve at `soft_cap + 16 = 40` prevents infinite buffering.
+        let runaway_unclosed =
+            "这是一段故意不闭合括号的测试文本（一二三四五六七八九十一二三四五六七八九十一二三四五";
+        assert!(count_visible_chars(runaway_unclosed) > 40);
+        let mut prefix = String::new();
+        let mut cut_at_vis = None;
+        for ch in runaway_unclosed.chars() {
+            prefix.push(ch);
+            if should_cut_clause_with_harness(&prefix, false, cfg, &harness) {
+                cut_at_vis = Some(count_visible_chars(&prefix));
+                break;
+            }
+        }
+        assert_eq!(
+            cut_at_vis,
+            Some(24 + 16),
+            "unclosed delimiter must trip hard overflow valve cleanly at soft_cap + 16"
+        );
+        let split_byte =
+            find_clause_split_byte_with_harness(runaway_unclosed, false, policy, &harness)
+                .expect("find_clause_split_byte_with_harness must cut runaway unclosed delimiter");
+        assert_eq!(
+            count_visible_chars(&runaway_unclosed[..split_byte]),
+            24 + 16,
+            "streaming split finder must trip hard overflow valve cleanly at soft_cap + 16"
         );
     }
 }

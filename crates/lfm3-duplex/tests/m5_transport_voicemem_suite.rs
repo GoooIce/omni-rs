@@ -560,6 +560,7 @@ fn voicemem_policy_hook_mounts_on_turn_core_and_preserves_adr0020_zero_control_r
         snr_db: 15.0,
         is_speech: false,
         latency_ms: 1.0,
+        stage_timings: Default::default(),
         gate_ms: 0.1,
         ttfa_mixed_ms: None,
         ttfa_first_audio_ms: None,
