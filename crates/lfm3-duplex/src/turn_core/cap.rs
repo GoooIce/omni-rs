@@ -9,8 +9,12 @@
 
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 /// Monotonic foreground turn epoch owned solely by [`crate::turn_core::TurnStateCore`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct TurnEpoch(pub u64);
 
 impl TurnEpoch {
@@ -59,9 +63,8 @@ define_cap_kind!(
     RunAsr => "Authorized isolated post-turn Chinese ASR pass.",
     SpeakCommit => "Epoch-fenced speaking write-back (direct reply, tool reply, or external TTS onset).",
     FillerPlay => "Epoch-fenced pre-cached filler playback (in-worker or worker-busy bypass).",
-    ToolInvoke => "Side-effect-gate-authorized foreground tool execution (ReadOnly or single-use Approved Mutating).",
-    EscalationStart => "Epoch-fenced foreground Model escalation SSE stream start.",
-    DelegationSubmit => "Concurrency-checked Backend delegation submission (isolated from foreground turn_epoch).",
+    ExecStart => "Authorized unified Execution runtime job start (Tier 0 / Tier 1 / Tier 2A / Tier 2B).",
+    PermissionCommit => "Single-use Side-effect gate permission resolution commit (approved or rejected/timed-out).",
     AnnouncementSpeak => "Idle-gated (>= 1 s silence) FIFO Pending announcement playback.",
     SummaryCommit => "Summary-epoch-fenced rolling Session summary write-back.",
     HarnessReload => "Idle-only (active_connections == 0) ExecutionHarness hot reload.",

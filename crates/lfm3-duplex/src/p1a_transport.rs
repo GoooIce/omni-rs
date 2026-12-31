@@ -27,7 +27,6 @@ use crate::{
         write_http_response_async, write_json_response_async,
     },
     p1a_protocol::P1aServerMessage,
-    p1a_server::P1aServerPush,
 };
 
 const P1A_UI_HTML: &str = include_str!("p1a_ui.html");
@@ -369,26 +368,6 @@ pub(crate) async fn write_chunk_audio_async<W: AsyncWrite + Unpin>(
         write_ws_with_timeout(write_ws_binary_async(writer, &raw)).await?;
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-pub(crate) async fn write_server_push_async<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    push: &P1aServerPush,
-) -> std::io::Result<()> {
-    match push {
-        P1aServerPush::Message(msg) => write_ws_server_msg_async(writer, msg).await,
-        P1aServerPush::AudioPcm24k(pcm_24k) => {
-            write_chunk_audio_async(writer, Some(pcm_24k.as_slice())).await
-        }
-        P1aServerPush::AudioPcm24kI16(pcm_i16) => {
-            if pcm_i16.is_empty() {
-                return Ok(());
-            }
-            let raw = pcm_i16_to_le_bytes(pcm_i16);
-            write_ws_with_timeout(write_ws_binary_async(writer, &raw)).await
-        }
-    }
 }
 
 /// Sends the standard `superseded` control frame followed by a normal WebSocket close frame.

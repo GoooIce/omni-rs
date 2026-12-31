@@ -59,19 +59,17 @@ use crate::{
         DownlinkPacket, DuplexAudioTransport, UplinkPacket, WebSocketBrowserAdapter,
     },
     background_tasks::{
-        BackendDelegationConfig, BackgroundTaskHub, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-        SessionSummaryCoordinator,
+        BackendDelegationConfig, PROACTIVE_ANNOUNCEMENT_IDLE_MS, SessionSummaryCoordinator,
     },
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
+    execution::{ExecutionRuntime, ExecutionRuntimeConfig},
     execution_harness::ExecutionHarness,
     live_mic::{LiveEchoGuardConfig, LiveMicConditionerConfig},
     live_session::{LiveP1aSession, LiveSessionRuntimeStats},
     macos_vpio::{MacOsCoreAudioVpioAdapter, MacOsVpioConfig},
     mcp_client::McpClientManager,
-    model_escalation::{
-        EscalationStreamProvider, MagpieSseEscalationProvider, ModelEscalationConfig,
-    },
+    model_escalation::{EscalationStreamProvider, MagpieSseEscalationProvider},
     p1a_engine::P1aDuplexEngine,
     p1a_event_log::{
         DEFAULT_FLYWHEEL_AUDIO_MAX_MB, EventLogger, FlywheelAudioRecorder, resolve_flywheel_paths,
@@ -86,23 +84,24 @@ use crate::{
         write_ws_close_async, write_ws_handshake_async, write_ws_server_msg_async,
         write_ws_with_timeout,
     },
-    p1a_turn_orchestrator::{TurnSessionShell, dispatch_server_push, dispatch_shell_egress_batch},
+    p1a_turn_orchestrator::{TurnSessionShell, dispatch_shell_egress_batch},
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE, CHUNK_MS},
+    spoken_surface::FillerAudioCache,
     tool_router::{
         SystemOneToolRouter, ToolRouter, ToolRouterConfig, ToolRoutingMode,
         compact_post_arbitrate_tool_defs_with_harness, request_tool_chat_template_def_with_harness,
     },
     tool_runtime::{
         CANCELLED_BARGE_IN_TOOL_RESPONSE, DEFAULT_CONFIRMATION_TIMEOUT_SECS,
-        FOREGROUND_TOOL_FILLER_GRACE_MS, FillerAudioCache, ToolRegistry,
+        FOREGROUND_TOOL_FILLER_GRACE_MS, ToolRegistry, ToolSpec,
     },
     transcriber::{
         DEFAULT_SIDECAR_ASR_TIMEOUT_MS, LegacyFrontModelAsrAdapter, R2t2SidecarBackend,
         TurnTranscriberPort,
     },
     turn_core::{
-        ActiveHost, DuplexHost, HostHarnessSnapshot, IdleHost, LeaveActiveOutcome, MediaSlab,
-        SessionAction, SessionFuture, SessionOutcome, SessionPort,
+        ActiveHost, DuplexHost, ExecCommand, HostHarnessSnapshot, IdleHost, LeaveActiveOutcome,
+        MediaSlab, SessionAction, SessionFuture, SessionOutcome, SessionPort,
     },
     voice_mem_hook::RuntimePolicyHook,
 };
@@ -174,21 +173,17 @@ pub struct LiveNativeSessionReport {
     pub policy_voice_mem_enabled: bool,
 }
 
-/// Pluggable async tool runtime configuration injected into `serve_p1a_async_with_tools` and
-/// `run_live_native_session_with_transport`.
+/// Non-execution host services injected alongside [`ExecutionRuntime`] into
+/// `serve_p1a_async_with_tools` and `run_live_native_session_with_transport` (ASR transcriber,
+/// spoken-surface filler cache, flywheel logging, and read-only policy hook).
 #[derive(Clone)]
-pub struct P1aToolRuntimeHandle {
-    pub registry: Arc<ToolRegistry>,
-    pub tool_router: Arc<dyn ToolRouter>,
-    pub escalation_provider: Arc<dyn EscalationStreamProvider>,
+pub struct P1aHostServices {
     pub transcriber: Arc<dyn TurnTranscriberPort>,
     pub sidecar_asr_enabled: bool,
     pub sidecar_asr_timeout_ms: u64,
     pub filler_cache: Arc<FillerAudioCache>,
     pub filler_grace_ms: u64,
     pub confirmation_timeout: Duration,
-    pub background_hub: Arc<BackgroundTaskHub>,
-    pub summary_coordinator: Arc<SessionSummaryCoordinator>,
     pub mcp_server_count: usize,
     pub announcement_idle_ms: u64,
     pub dump_route_features: Option<PathBuf>,
@@ -198,22 +193,15 @@ pub struct P1aToolRuntimeHandle {
     pub policy: RuntimePolicyHook,
 }
 
-impl Default for P1aToolRuntimeHandle {
+impl Default for P1aHostServices {
     fn default() -> Self {
         Self {
-            registry: Arc::new(ToolRegistry::with_builtins()),
-            tool_router: Arc::new(SystemOneToolRouter::new(ToolRouterConfig::disabled())),
-            escalation_provider: Arc::new(MagpieSseEscalationProvider::new(
-                ModelEscalationConfig::disabled(),
-            )),
             transcriber: Arc::new(LegacyFrontModelAsrAdapter::new()),
             sidecar_asr_enabled: false,
             sidecar_asr_timeout_ms: DEFAULT_SIDECAR_ASR_TIMEOUT_MS,
             filler_cache: Arc::new(FillerAudioCache::default()),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
-            background_hub: Arc::new(BackgroundTaskHub::default()),
-            summary_coordinator: Arc::new(SessionSummaryCoordinator::disabled()),
             mcp_server_count: 0,
             announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
             dump_route_features: None,
@@ -223,21 +211,6 @@ impl Default for P1aToolRuntimeHandle {
             policy: RuntimePolicyHook::Noop,
         }
     }
-}
-
-/// Asynchronous server-initiated WebSocket push event (tool status, background task updates,
-/// or proactive announcement audio) delivered via `tokio::select!` even while the client is idle.
-#[derive(Clone, Debug, PartialEq)]
-#[allow(clippy::large_enum_variant)]
-pub enum P1aServerPush {
-    /// Structured JSON downlink message (e.g. `ToolCallEvent`, `BackgroundTaskEvent`,
-    /// or proactive `Telemetry`).
-    Message(P1aServerMessage),
-    /// Synthesized 24 kHz mono `f32` PCM audio encoded as a binary i16 LE frame.
-    AudioPcm24k(Vec<f32>),
-    /// Pre-cached 24 kHz mono `i16` PCM audio (e.g. startup-warmed filler clip) encoded
-    /// directly as a binary i16 LE frame with zero GPU overhead.
-    AudioPcm24kI16(Vec<i16>),
 }
 
 struct WorkerEnvelope {
@@ -280,7 +253,6 @@ fn surrender_action_caps(action: SessionAction) {
         | SessionAction::PushExternalClause { .. }
         | SessionAction::FinishExternalStream { .. }
         | SessionAction::FetchConversationContext { .. }
-        | SessionAction::ExtractSingleToolCall { .. }
         | SessionAction::PollSummaryJob => {}
     }
 }
@@ -491,24 +463,6 @@ fn run_session_worker_loop<M, G>(
                 let snapshot = session.recent_conversation_context(max_turns);
                 Ok(SessionOutcome::ConversationContextFetched { purpose, snapshot })
             }
-            SessionAction::ExtractSingleToolCall {
-                turn_id,
-                turn_epoch,
-                tool_spec,
-                user_text,
-            } => {
-                let tool_name = tool_spec.name.clone();
-                let result = session
-                    .extract_single_tool_call(&tool_spec, &user_text)
-                    .map_err(|e| e.to_string());
-                Ok(SessionOutcome::SingleToolCallExtracted {
-                    turn_id,
-                    turn_epoch,
-                    tool_name,
-                    user_text,
-                    result,
-                })
-            }
             SessionAction::PollSummaryJob => Ok(SessionOutcome::SummaryJobPolled {
                 job: session.poll_pending_summary_job(),
             }),
@@ -675,7 +629,7 @@ struct HarnessReloadRequest {
 
 fn compute_worker_tool_defs_for_harness(
     tools_enabled: bool,
-    tool_registry: &ToolRegistry,
+    tool_specs: &[ToolSpec],
     tool_router_enabled: bool,
     routing_mode: ToolRoutingMode,
     harness: &ExecutionHarness,
@@ -687,12 +641,12 @@ fn compute_worker_tool_defs_for_harness(
     } else if tool_router_enabled && routing_mode == ToolRoutingMode::TwoStage {
         vec![request_tool_chat_template_def_with_harness(harness)]
     } else if tool_router_enabled {
-        compact_post_arbitrate_tool_defs_with_harness(
-            &tool_registry.specs_for_front_model(),
-            harness,
-        )
+        compact_post_arbitrate_tool_defs_with_harness(tool_specs, harness)
     } else {
-        tool_registry.chat_template_tools()
+        tool_specs
+            .iter()
+            .map(ToolSpec::to_chat_template_json)
+            .collect()
     }
 }
 
@@ -707,11 +661,11 @@ enum HostSlot {
 }
 
 impl HostSlot {
-    fn new(meta: &P1aServerMetadata, tool_runtime: &P1aToolRuntimeHandle) -> Self {
+    fn new(meta: &P1aServerMetadata, host_services: &P1aHostServices) -> Self {
         Self::Idle(Box::new(DuplexHost::new(
-            Arc::clone(&tool_runtime.harness),
+            Arc::clone(&host_services.harness),
             &meta.run_spec,
-            Arc::clone(&tool_runtime.filler_cache),
+            Arc::clone(&host_services.filler_cache),
         )))
     }
 
@@ -817,7 +771,8 @@ struct P1aServerState {
     route_feature_dumper: Arc<EventLogger>,
     flywheel_audio: Arc<FlywheelAudioRecorder>,
     session: Arc<dyn SessionPort>,
-    tool_runtime: P1aToolRuntimeHandle,
+    exec_runtime: Arc<ExecutionRuntime>,
+    host_services: P1aHostServices,
 }
 
 impl P1aServerState {
@@ -862,15 +817,8 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
     let stats = state.session.runtime_stats();
     let spec = &state.meta.run_spec;
     let h = state.host_snapshot();
-    let pending_announcements = state
-        .pending_announcements_gauge
-        .load(Ordering::Acquire)
-        .max(
-            state
-                .tool_runtime
-                .background_hub
-                .pending_announcement_count(),
-        );
+    let exec_snap = state.exec_runtime.snapshot();
+    let pending_announcements = state.pending_announcements_gauge.load(Ordering::Acquire);
     P1aHealthResponse {
         ok: true,
         protocol: "p1a_continuous".into(),
@@ -903,23 +851,13 @@ fn build_health_response(state: &P1aServerState) -> P1aHealthResponse {
         log_file: state.event_logger.path_string(),
         tools_enabled: state.meta.tools_enabled,
         tool_count: state.meta.tool_count,
-        mcp_server_count: state.tool_runtime.mcp_server_count,
-        background_tasks_running: state.tool_runtime.background_hub.running_count(),
+        mcp_server_count: state.host_services.mcp_server_count,
+        background_tasks_running: exec_snap.active_background_jobs,
         pending_announcements,
-        tool_router_enabled: state.tool_runtime.tool_router.is_enabled(),
-        tool_routing_mode: state
-            .tool_runtime
-            .tool_router
-            .routing_mode()
-            .as_str()
-            .into(),
-        escalation_enabled: state.tool_runtime.escalation_provider.is_enabled(),
-        escalation_model: state
-            .tool_runtime
-            .escalation_provider
-            .config()
-            .model
-            .clone(),
+        tool_router_enabled: exec_snap.tool_router_enabled,
+        tool_routing_mode: exec_snap.tool_routing_mode.as_str().into(),
+        escalation_enabled: exec_snap.escalation_enabled,
+        escalation_model: exec_snap.escalation_model,
         harness_fingerprint: h.harness.fingerprint().to_string(),
         harness_name: h.harness.name().to_string(),
         harness_schema_version: h.harness.schema_version(),
@@ -1103,11 +1041,12 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         }
     };
 
+    let exec_snap = state.exec_runtime.snapshot();
     let worker_tool_defs = compute_worker_tool_defs_for_harness(
         state.meta.tools_enabled,
-        &state.tool_runtime.registry,
-        state.meta.tools_enabled && state.tool_runtime.tool_router.is_enabled(),
-        state.tool_runtime.tool_router.routing_mode(),
+        &exec_snap.tool_specs,
+        state.meta.tools_enabled && exec_snap.tool_router_enabled,
+        exec_snap.tool_routing_mode,
         &new_harness,
     );
 
@@ -1181,7 +1120,7 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         }
     };
 
-    // Commit refreshed caches & harness atomically into DuplexHost<IdleHost> and adapters.
+    // Commit refreshed caches & harness atomically into DuplexHost<IdleHost> and ExecutionRuntime.
     let tool_filler_count = artifacts.tool_filler_clips.len();
     let thinking_filler_count = artifacts.thinking_filler_clips.len();
     let new_filler_cache = Arc::new(FillerAudioCache::from_tool_and_thinking_clips_with_harness(
@@ -1189,22 +1128,9 @@ async fn handle_harness_reload_async(state: Arc<P1aServerState>, body: Vec<u8>) 
         artifacts.thinking_filler_clips,
         &new_harness,
     ));
-    state
-        .tool_runtime
-        .tool_router
-        .update_harness(Arc::clone(&new_harness));
-    state
-        .tool_runtime
-        .escalation_provider
-        .update_harness(Arc::clone(&new_harness));
-    state
-        .tool_runtime
-        .background_hub
-        .set_harness(Arc::clone(&new_harness));
-    state
-        .tool_runtime
-        .summary_coordinator
-        .set_harness(Arc::clone(&new_harness));
+    let _ = state.exec_runtime.dispatch(ExecCommand::ReloadHarness {
+        harness: Arc::clone(&new_harness),
+    });
     state.event_logger.set_harness(Arc::clone(&new_harness));
 
     let (committed, audit_rec) = {
@@ -1298,14 +1224,16 @@ async fn handle_ws_session_async(
     }
 
     // Fresh connection cleanly cancels lingering background tasks & resets live session.
-    state.tool_runtime.background_hub.cancel_all();
+    let _ = state
+        .exec_runtime
+        .dispatch(ExecCommand::CancelAllBackground);
     state
         .pending_announcements_gauge
         .store(0, Ordering::Release);
-    state
-        .tool_runtime
-        .summary_coordinator
-        .reset_epoch(my_epoch, 0);
+    let _ = state.exec_runtime.dispatch(ExecCommand::ResetSummaryEpoch {
+        ws_epoch: my_epoch,
+        summary_epoch: 0,
+    });
     let active_temp = match state
         .session
         .execute(SessionAction::Reset {
@@ -1346,22 +1274,21 @@ async fn handle_ws_session_async(
     }
 
     let host_snap = state.host_snapshot();
-    let mut session_tool_runtime = state.tool_runtime.clone();
-    session_tool_runtime.filler_cache = host_snap.filler_cache;
-    session_tool_runtime.harness = Arc::clone(&host_snap.harness);
+    let mut session_host_services = state.host_services.clone();
+    session_host_services.filler_cache = host_snap.filler_cache;
+    session_host_services.harness = Arc::clone(&host_snap.harness);
 
-    let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
     let mut shell = TurnSessionShell::new(
         my_epoch,
         &state.meta,
         active_temp,
         Arc::clone(&state.session),
-        session_tool_runtime,
+        Arc::clone(&state.exec_runtime),
+        &session_host_services,
         Arc::clone(&state.event_logger),
         Arc::clone(&state.route_feature_dumper),
         Arc::clone(&state.flywheel_audio),
         host_snap.harness,
-        push_tx,
         Arc::clone(&state.pending_announcements_gauge),
     );
 
@@ -1374,8 +1301,6 @@ async fn handle_ws_session_async(
     );
     let _ = shell.on_connected(my_epoch);
 
-    let announce_notify = shell.announcement_notify();
-    let mut push_open = true;
     let disconnect_reason;
 
     loop {
@@ -1384,14 +1309,6 @@ async fn handle_ws_session_async(
                 .send_downlink(DownlinkPacket::CloseSuperseded)
                 .await;
             disconnect_reason = "superseded".to_string();
-            break;
-        }
-
-        let ann_out = shell.drain_background_announcements();
-        if !ann_out.is_empty()
-            && let Err(e) = dispatch_shell_egress_batch(&mut transport, &ann_out).await
-        {
-            disconnect_reason = format!("write_announcement_batch_error: {e}");
             break;
         }
 
@@ -1405,30 +1322,6 @@ async fn handle_ws_session_async(
                     let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
                     disconnect_reason = "superseded".to_string();
                     break;
-                }
-            }
-            push_opt = push_rx.recv(), if push_open => {
-                if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
-                    let _ = transport.send_downlink(DownlinkPacket::CloseSuperseded).await;
-                    disconnect_reason = "superseded".to_string();
-                    break;
-                }
-                match push_opt {
-                    Some(push) => {
-                        if let Err(e) = dispatch_server_push(
-                            &mut transport,
-                            shell.snapshot().turn_epoch.0,
-                            push,
-                        )
-                        .await
-                        {
-                            disconnect_reason = format!("write_push_error: {e}");
-                            break;
-                        }
-                    }
-                    None => {
-                        push_open = false;
-                    }
                 }
             }
             ev_opt = shell.recv_internal_event() => {
@@ -1456,9 +1349,6 @@ async fn handle_ws_session_async(
                     disconnect_reason = format!("write_tick_error: {e}");
                     break;
                 }
-            }
-            _ = announce_notify.notified() => {
-                // Drained at top of next loop iteration into TurnStateCore's exclusive FIFO.
             }
             uplink_opt = transport.recv_uplink(), if !snap.awaiting_turn_resolution => {
                 if state.active_ws_epoch.load(Ordering::Acquire) != my_epoch {
@@ -1542,7 +1432,8 @@ pub async fn serve_p1a_async(
         listener,
         meta,
         session,
-        P1aToolRuntimeHandle::default(),
+        Arc::new(ExecutionRuntime::default()),
+        P1aHostServices::default(),
         log_file,
         shutdown,
     )
@@ -1550,27 +1441,29 @@ pub async fn serve_p1a_async(
 }
 
 /// Runs the `tokio` HTTP/1.1 + RFC 6455 WebSocket accept loop with an explicit
-/// [`P1aToolRuntimeHandle`].
+/// [`ExecutionRuntime`] and [`P1aHostServices`].
 pub async fn serve_p1a_async_with_tools(
     listener: TokioTcpListener,
     meta: P1aServerMetadata,
     session: Arc<dyn SessionPort>,
-    tool_runtime: P1aToolRuntimeHandle,
+    exec_runtime: Arc<ExecutionRuntime>,
+    host_services: P1aHostServices,
     log_file: Option<PathBuf>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
     let event_logger = Arc::new(EventLogger::open_with_harness(
         log_file,
-        Arc::clone(&tool_runtime.harness),
+        Arc::clone(&host_services.harness),
     )?);
-    let route_feature_dumper =
-        Arc::new(EventLogger::open(tool_runtime.dump_route_features.clone())?);
+    let route_feature_dumper = Arc::new(EventLogger::open(
+        host_services.dump_route_features.clone(),
+    )?);
     let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(
-        tool_runtime.flywheel_audio_dir.clone(),
-        tool_runtime.flywheel_audio_max_mb,
+        host_services.flywheel_audio_dir.clone(),
+        host_services.flywheel_audio_max_mb,
     )?);
     let active_tcp_conns = Arc::new(AtomicUsize::new(0));
-    let host_slot = Arc::new(Mutex::new(HostSlot::new(&meta, &tool_runtime)));
+    let host_slot = Arc::new(Mutex::new(HostSlot::new(&meta, &host_services)));
     let (epoch_tx, _epoch_rx) = watch::channel(0u64);
     let state = Arc::new(P1aServerState {
         meta,
@@ -1584,7 +1477,8 @@ pub async fn serve_p1a_async_with_tools(
         route_feature_dumper,
         flywheel_audio,
         session,
-        tool_runtime,
+        exec_runtime,
+        host_services,
     });
 
     loop {
@@ -1691,7 +1585,8 @@ pub async fn run_live_native_session_with_transport<T, F>(
     host: DuplexHost<IdleHost, RuntimePolicyHook>,
     meta: &P1aServerMetadata,
     session: Arc<dyn SessionPort>,
-    tool_runtime: P1aToolRuntimeHandle,
+    exec_runtime: Arc<ExecutionRuntime>,
+    host_services: P1aHostServices,
     transport: &mut T,
     is_uplink_empty: F,
     log_file: Option<PathBuf>,
@@ -1706,21 +1601,23 @@ where
 {
     let event_logger = Arc::new(EventLogger::open_with_harness(
         log_file,
-        Arc::clone(&tool_runtime.harness),
+        Arc::clone(&host_services.harness),
     )?);
-    let route_feature_dumper =
-        Arc::new(EventLogger::open(tool_runtime.dump_route_features.clone())?);
+    let route_feature_dumper = Arc::new(EventLogger::open(
+        host_services.dump_route_features.clone(),
+    )?);
     let flywheel_audio = Arc::new(FlywheelAudioRecorder::open(
-        tool_runtime.flywheel_audio_dir.clone(),
-        tool_runtime.flywheel_audio_max_mb,
+        host_services.flywheel_audio_dir.clone(),
+        host_services.flywheel_audio_max_mb,
     )?);
     let pending_announcements_gauge = Arc::new(AtomicUsize::new(0));
     let next_ws_epoch = host.active_ws_epoch().saturating_add(1);
 
-    tool_runtime.background_hub.cancel_all();
-    tool_runtime
-        .summary_coordinator
-        .reset_epoch(next_ws_epoch, 0);
+    let _ = exec_runtime.dispatch(ExecCommand::CancelAllBackground);
+    let _ = exec_runtime.dispatch(ExecCommand::ResetSummaryEpoch {
+        ws_epoch: next_ws_epoch,
+        summary_epoch: 0,
+    });
 
     let active_temp = match session
         .execute(SessionAction::Reset {
@@ -1734,33 +1631,34 @@ where
     };
 
     let host_snap = host.snapshot();
-    let mut session_tool_runtime = tool_runtime.clone();
-    session_tool_runtime.filler_cache = host_snap.filler_cache;
-    session_tool_runtime.harness = Arc::clone(&host_snap.harness);
+    let mut session_host_services = host_services.clone();
+    session_host_services.filler_cache = host_snap.filler_cache;
+    session_host_services.harness = Arc::clone(&host_snap.harness);
 
     let core_cfg = TurnSessionShell::<RuntimePolicyHook>::build_core_config(
         next_ws_epoch,
         meta,
         active_temp,
-        &session_tool_runtime,
+        &exec_runtime,
+        &session_host_services,
         Arc::clone(&host_snap.harness),
     );
     let (active_host, core) = host.open_session(core_cfg);
     let my_epoch = active_host.active_ws_epoch();
 
-    let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<P1aServerPush>();
     let mut shell = TurnSessionShell::from_core(
+        my_epoch,
         core,
         Arc::clone(&session),
-        session_tool_runtime,
+        Arc::clone(&exec_runtime),
+        &session_host_services,
         Arc::clone(&event_logger),
         Arc::clone(&route_feature_dumper),
         Arc::clone(&flywheel_audio),
-        push_tx,
         Arc::clone(&pending_announcements_gauge),
     );
 
-    let policy_voice_mem_enabled = tool_runtime.policy.is_voice_mem_enabled();
+    let policy_voice_mem_enabled = host_services.policy.is_voice_mem_enabled();
     let ready_msg = build_ready_message(meta, active_temp, my_epoch);
     transport
         .send_downlink(DownlinkPacket::Control(ready_msg))
@@ -1771,8 +1669,6 @@ where
     flushes_executed = flushes_executed
         .saturating_add(dispatch_shell_egress_batch(transport, &connected_out).await?);
 
-    let announce_notify = shell.announcement_notify();
-    let mut push_open = true;
     let mut chunks_received = 0u64;
     let exit_reason: String;
 
@@ -1780,17 +1676,6 @@ where
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
             exit_reason = "shutdown_signal".to_string();
             break;
-        }
-
-        let ann_out = shell.drain_background_announcements();
-        if !ann_out.is_empty() {
-            match dispatch_shell_egress_batch(transport, &ann_out).await {
-                Ok(f) => flushes_executed = flushes_executed.saturating_add(f),
-                Err(e) => {
-                    exit_reason = format!("write_announcement_batch_error: {e}");
-                    break;
-                }
-            }
         }
 
         let snap = shell.snapshot();
@@ -1811,25 +1696,6 @@ where
             } => {
                 exit_reason = "shutdown_signal".to_string();
                 break;
-            }
-            push_opt = push_rx.recv(), if push_open => {
-                match push_opt {
-                    Some(push) => {
-                        if let Err(e) = dispatch_server_push(
-                            transport,
-                            shell.snapshot().turn_epoch.0,
-                            push,
-                        )
-                        .await
-                        {
-                            exit_reason = format!("write_push_error: {e}");
-                            break;
-                        }
-                    }
-                    None => {
-                        push_open = false;
-                    }
-                }
             }
             ev_opt = shell.recv_internal_event() => {
                 if let Some(ev) = ev_opt {
@@ -1857,9 +1723,6 @@ where
                         break;
                     }
                 }
-            }
-            _ = announce_notify.notified() => {
-                // Drained at top of next loop iteration into TurnStateCore's exclusive FIFO.
             }
             uplink_opt = transport.recv_uplink(), if !snap.awaiting_turn_resolution => {
                 let Some(packet) = uplink_opt else {
@@ -1936,7 +1799,8 @@ struct BootstrappedP1aRuntime {
     rt: tokio::runtime::Runtime,
     meta: P1aServerMetadata,
     session: Arc<dyn SessionPort>,
-    tool_runtime: P1aToolRuntimeHandle,
+    exec_runtime: Arc<ExecutionRuntime>,
+    host_services: P1aHostServices,
     effective_log_file: Option<PathBuf>,
     mcp_manager: Option<McpClientManager>,
     ready_loop_depth: usize,
@@ -1966,6 +1830,8 @@ fn bootstrap_p1a_runtime(
     asr_sidecar_backend: R2t2SidecarBackend,
     voice_mem: Option<PathBuf>,
 ) -> Result<BootstrappedP1aRuntime> {
+    #[cfg(not(feature = "native"))]
+    let _ = asr_sidecar_backend;
     run_spec.validate()?;
     let worker_policy = run_spec.front_model_policy()?;
     let startup_harness = run_spec.load_execution_harness()?;
@@ -2005,10 +1871,6 @@ fn bootstrap_p1a_runtime(
         .as_ref()
         .map_or(0, McpClientManager::server_count);
     let tool_registry = Arc::new(tool_registry);
-    let background_hub = Arc::new(BackgroundTaskHub::with_harness(
-        backend_delegation.clone(),
-        Arc::clone(&startup_harness),
-    ));
 
     let runtime_stats = Arc::new(Mutex::new(LiveSessionRuntimeStats::default()));
     let worker_stats = Arc::clone(&runtime_stats);
@@ -2021,9 +1883,10 @@ fn bootstrap_p1a_runtime(
     let unified_pre_speak_active =
         tool_router_enabled && tool_router_cfg.routing_mode == ToolRoutingMode::UnifiedPreSpeak;
     let worker_tools_enabled = tools_enabled;
+    let worker_tool_specs = tool_registry.specs_for_front_model();
     let worker_tool_defs = compute_worker_tool_defs_for_harness(
         tools_enabled,
-        &tool_registry,
+        &worker_tool_specs,
         tool_router_enabled,
         tool_router_cfg.routing_mode,
         &startup_harness,
@@ -2224,8 +2087,28 @@ fn bootstrap_p1a_runtime(
         &backend_delegation.base_url,
         backend_delegation.api_key.clone(),
     );
-    let escalation_provider: Arc<dyn EscalationStreamProvider> = Arc::new(
-        MagpieSseEscalationProvider::with_harness(escalation_cfg, Arc::clone(&startup_harness)),
+    let escalation_provider: Arc<dyn EscalationStreamProvider> =
+        Arc::new(MagpieSseEscalationProvider::with_harness(
+            escalation_cfg.clone(),
+            Arc::clone(&startup_harness),
+        ));
+    let exec_cfg = ExecutionRuntimeConfig {
+        tools_enabled,
+        escalation: escalation_cfg,
+        delegation: backend_delegation,
+        summary_enabled: summary_coordinator.is_enabled(),
+        ..ExecutionRuntimeConfig::default()
+    }
+    .with_consistent_tier1_budgets();
+    let exec_runtime = Arc::new(
+        ExecutionRuntime::builder()
+            .config(exec_cfg)
+            .harness(Arc::clone(&startup_harness))
+            .registry(tool_registry)
+            .tool_router(tool_router)
+            .escalation_provider(escalation_provider)
+            .summary_coordinator(summary_coordinator)
+            .build()?,
     );
     let (transcriber, sidecar_asr_enabled): (Arc<dyn TurnTranscriberPort>, bool) = if let Some(
         ref sidecar_dir,
@@ -2265,10 +2148,7 @@ fn bootstrap_p1a_runtime(
             dump_route_features,
             no_flywheel_audio,
         );
-    let tool_runtime = P1aToolRuntimeHandle {
-        registry: tool_registry,
-        tool_router,
-        escalation_provider,
+    let host_services = P1aHostServices {
         transcriber,
         sidecar_asr_enabled,
         sidecar_asr_timeout_ms: DEFAULT_SIDECAR_ASR_TIMEOUT_MS,
@@ -2279,8 +2159,6 @@ fn bootstrap_p1a_runtime(
         )),
         filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
         confirmation_timeout: Duration::from_secs(DEFAULT_CONFIRMATION_TIMEOUT_SECS),
-        background_hub,
-        summary_coordinator,
         mcp_server_count,
         announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
         dump_route_features: effective_route_features,
@@ -2296,7 +2174,8 @@ fn bootstrap_p1a_runtime(
         rt,
         meta,
         session,
-        tool_runtime,
+        exec_runtime,
+        host_services,
         effective_log_file,
         mcp_manager,
         ready_loop_depth: ready.loop_depth,
@@ -2339,7 +2218,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
     let host = config.host;
     let port = config.port;
     let log_file = boot.effective_log_file;
-    let mcp_server_count = boot.tool_runtime.mcp_server_count;
+    let mcp_server_count = boot.host_services.mcp_server_count;
     let mcp_manager = boot.mcp_manager;
     boot.rt.block_on(async move {
         let listener = TokioTcpListener::bind(&bind_addr)
@@ -2352,7 +2231,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             boot.ready_tool_count,
             mcp_server_count,
             boot.ready_audio_temperature,
-            boot.tool_runtime.policy.is_voice_mem_enabled(),
+            boot.host_services.policy.is_voice_mem_enabled(),
             log_file_for_msg,
         );
         println!("READY http://{host}:{port}");
@@ -2362,7 +2241,8 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             listener,
             boot.meta,
             boot.session,
-            boot.tool_runtime,
+            boot.exec_runtime,
+            boot.host_services,
             log_file,
             None,
         )
@@ -2423,10 +2303,10 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
         let mcp_manager = boot.mcp_manager;
         let log_file = boot.effective_log_file;
         let host = DuplexHost::with_policy(
-            Arc::clone(&boot.tool_runtime.harness),
+            Arc::clone(&boot.host_services.harness),
             &boot.meta.run_spec,
-            Arc::clone(&boot.tool_runtime.filler_cache),
-            boot.tool_runtime.policy.clone(),
+            Arc::clone(&boot.host_services.filler_cache),
+            boot.host_services.policy.clone(),
         );
 
         boot.rt.block_on(async move {
@@ -2455,7 +2335,7 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
                 boot.ready_loop_depth,
                 boot.ready_tools_enabled,
                 boot.ready_tool_count,
-                boot.tool_runtime.policy.is_voice_mem_enabled(),
+                boot.host_services.policy.is_voice_mem_enabled(),
                 log_file_for_msg,
             );
             println!(
@@ -2471,7 +2351,8 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
                 host,
                 &boot.meta,
                 boot.session,
-                boot.tool_runtime,
+                boot.exec_runtime,
+                boot.host_services,
                 &mut transport,
                 MacOsCoreAudioVpioAdapter::is_uplink_empty,
                 log_file,
@@ -2504,7 +2385,7 @@ mod tests {
         background_tasks::DELEGATE_BACKGROUND_TOOL_NAME,
         http_codec::{pcm_f32_to_le_i16_bytes, read_http_head_async, write_json_response_async},
         live_mic::LiveHistoryEntry,
-        model_escalation::{EscalationRequest, EscalationStreamEvent},
+        model_escalation::{EscalationRequest, EscalationStreamEvent, ModelEscalationConfig},
         p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
         p1a_run_spec::{P1aBackend, P1aPrecision},
         p1a_stepper::{ScriptedChunkSignal, ScriptedSpeakStep, ScriptedUtterance},
@@ -2907,7 +2788,8 @@ mod tests {
         });
 
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
-        let tool_runtime = P1aToolRuntimeHandle::default();
+        let exec_runtime = Arc::new(ExecutionRuntime::default());
+        let host_services = P1aHostServices::default();
         let meta = P1aServerMetadata {
             model_name: "v19_merged_model".into(),
             gates_name: "gates.safetensors".into(),
@@ -2926,7 +2808,7 @@ mod tests {
             tools_enabled: true,
             tool_count: 1,
         };
-        let mut slot = HostSlot::new(&meta, &tool_runtime);
+        let mut slot = HostSlot::new(&meta, &host_services);
         slot.enter_session();
         slot.enter_session();
         let state = P1aServerState {
@@ -2941,7 +2823,8 @@ mod tests {
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
             session,
-            tool_runtime,
+            exec_runtime,
+            host_services,
         };
         let health = build_health_payload(&state);
         assert_eq!(health["ok"], true);
@@ -2995,8 +2878,9 @@ mod tests {
             tool_count: 1,
         };
         let (epoch_tx, _epoch_rx) = watch::channel(1u64);
-        let tool_runtime = P1aToolRuntimeHandle::default();
-        let mut slot = HostSlot::new(&meta, &tool_runtime);
+        let exec_runtime = Arc::new(ExecutionRuntime::default());
+        let host_services = P1aHostServices::default();
+        let mut slot = HostSlot::new(&meta, &host_services);
         slot.enter_session();
         let state = P1aServerState {
             meta: meta.clone(),
@@ -3010,7 +2894,8 @@ mod tests {
             route_feature_dumper: Arc::new(EventLogger::open(None).unwrap()),
             flywheel_audio: Arc::new(FlywheelAudioRecorder::disabled()),
             session: spawn_idle_test_port(0.45),
-            tool_runtime,
+            exec_runtime,
+            host_services,
         };
 
         let health = build_health_payload(&state);
@@ -3587,22 +3472,29 @@ mod tests {
 
     impl AsyncLoopbackServer {
         async fn start(session: Arc<dyn SessionPort>) -> Self {
-            Self::start_with_tools(session, P1aToolRuntimeHandle::default()).await
+            Self::start_with_tools(
+                session,
+                Arc::new(ExecutionRuntime::default()),
+                P1aHostServices::default(),
+            )
+            .await
         }
 
         async fn start_with_tools(
             session: Arc<dyn SessionPort>,
-            tool_runtime: P1aToolRuntimeHandle,
+            exec_runtime: Arc<ExecutionRuntime>,
+            host_services: P1aHostServices,
         ) -> Self {
             let mut meta = test_metadata();
-            meta.tool_count = tool_runtime.registry.front_model_tool_count();
-            Self::start_with_meta_and_tools(session, meta, tool_runtime, None).await
+            meta.tool_count = exec_runtime.snapshot().tool_specs.len();
+            Self::start_with_meta_and_tools(session, meta, exec_runtime, host_services, None).await
         }
 
         async fn start_with_meta_and_tools(
             session: Arc<dyn SessionPort>,
             meta: P1aServerMetadata,
-            tool_runtime: P1aToolRuntimeHandle,
+            exec_runtime: Arc<ExecutionRuntime>,
+            host_services: P1aHostServices,
             log_file: Option<PathBuf>,
         ) -> Self {
             let listener = TokioTcpListener::bind("127.0.0.1:0")
@@ -3615,7 +3507,8 @@ mod tests {
                     listener,
                     meta,
                     session,
-                    tool_runtime,
+                    exec_runtime,
+                    host_services,
                     log_file,
                     Some(shutdown_rx),
                 )
@@ -3777,15 +3670,20 @@ mod tests {
         front.set_asr_transcripts(["帮我在后台整理报告"]);
         let port = spawn_real_test_port(front, false, 0.4);
 
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(registry),
-            background_hub: Arc::new(BackgroundTaskHub::default()),
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .registry(Arc::new(registry))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            exec_runtime,
+            host_services,
         )
         .await;
 
@@ -3820,7 +3718,7 @@ mod tests {
                             summary,
                             queued_for_announcement: true,
                             ..
-                        } if task_id == "bg-1" && summary.as_deref() == Some("报告已整理完成") =>
+                        } if task_id == "job-1" && summary.as_deref() == Some("报告已整理完成") =>
                         {
                             saw_bg_completed = true;
                         }
@@ -4145,16 +4043,22 @@ mod tests {
 
         // Inject a pre-warmed filler clip — fast < 250 ms tool must NEVER emit it.
         let filler_clip = vec![12_345i16; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK];
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(ToolRegistry::with_builtins()),
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .registry(Arc::new(ToolRegistry::with_builtins()))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![filler_clip])),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(30),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            exec_runtime,
+            host_services,
         )
         .await;
 
@@ -4306,16 +4210,22 @@ mod tests {
 
         let filler_marker: i16 = 7_777;
         let filler_clip = vec![filler_marker; 640];
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(registry),
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .registry(Arc::new(registry))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![filler_clip])),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(30),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            exec_runtime,
+            host_services,
         )
         .await;
 
@@ -4435,16 +4345,22 @@ mod tests {
 
         // 2-chunk filler clip keeps `ActiveSpeakKind::Filler` active so barge-in fires `YIELD_BARGE_IN`.
         let filler_clip = vec![999i16; crate::protocol::AUDIO_OUT_SAMPLES_PER_CHUNK * 2];
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(registry),
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .registry(Arc::new(registry))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             filler_cache: Arc::new(FillerAudioCache::from_i16_clips(vec![filler_clip])),
             filler_grace_ms: 40,
             confirmation_timeout: Duration::from_secs(30),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            exec_runtime,
+            host_services,
         )
         .await;
 
@@ -4573,16 +4489,22 @@ mod tests {
             },
         )));
 
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(registry),
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .registry(Arc::new(registry))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             filler_cache: Arc::new(FillerAudioCache::default()),
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             confirmation_timeout: Duration::from_secs(30),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            exec_runtime,
+            host_services,
         )
         .await;
 
@@ -4816,22 +4738,30 @@ mod tests {
         front.set_asr_transcripts(["帮我后台调研一下"]);
         let port = spawn_real_test_port(front, false, 0.4);
 
-        let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig {
-            base_url: format!("http://{llm_addr}/v1"),
-            model: "group/never-stuck".into(),
-            api_key: None,
-            timeout: Duration::from_secs(5),
-            max_concurrent: 2,
-        }));
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(ToolRegistry::with_builtins()),
-            background_hub: Arc::clone(&bg_hub),
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .config(ExecutionRuntimeConfig {
+                    delegation: BackendDelegationConfig {
+                        base_url: format!("http://{llm_addr}/v1"),
+                        model: "group/never-stuck".into(),
+                        api_key: None,
+                        timeout: Duration::from_secs(5),
+                        max_concurrent: 2,
+                    },
+                    ..ExecutionRuntimeConfig::default()
+                })
+                .registry(Arc::new(ToolRegistry::with_builtins()))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             announcement_idle_ms: PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            Arc::clone(&exec_runtime),
+            host_services,
         )
         .await;
 
@@ -4863,13 +4793,13 @@ mod tests {
                             task_id,
                             status: AsyncTaskStatus::Running,
                             ..
-                        } if task_id == "bg-1" => saw_bg_running = true,
+                        } if task_id == "job-1" => saw_bg_running = true,
                         P1aServerMessage::ToolCallEvent {
                             mode: ToolExecMode::Background,
                             task_id: Some(ref tid),
                             status: AsyncTaskStatus::Completed,
                             ..
-                        } if tid == "bg-1" => saw_tool_bg_done = true,
+                        } if tid == "job-1" => saw_tool_bg_done = true,
                         P1aServerMessage::Telemetry {
                             state, text_delta, ..
                         } if state == "SPEAKING" && text_delta.contains("bg-1") => {
@@ -4886,7 +4816,7 @@ mod tests {
         assert!(saw_tool_bg_done);
         assert!(saw_immediate_speak);
 
-        // User hard barges in during immediate ack while bg-1 is STILL running!
+        // User hard barges in during immediate ack while job-1 is STILL running!
         ws.send_binary(&test_voiced_bytes()).await;
         assert!(matches!(
             ws.recv_server_msg().await,
@@ -4897,12 +4827,12 @@ mod tests {
             }
         ));
         assert_eq!(
-            bg_hub.running_count(),
+            exec_runtime.snapshot().active_background_jobs,
             1,
-            "bg-1 MUST survive ordinary chat and turn_epoch barge-in!"
+            "job-1 MUST survive ordinary chat and turn_epoch barge-in!"
         );
 
-        // Wait for bg-1 to complete while user is STILL active (last chunk had is_speech=true).
+        // Wait for job-1 to complete while user is STILL active (last chunk had is_speech=true).
         // Server immediately pushes BackgroundTaskEvent(Completed, queued_for_announcement=true)
         // WITHOUT interrupting the user!
         match ws.recv_server_msg().await {
@@ -4913,7 +4843,7 @@ mod tests {
                 queued_for_announcement,
                 ..
             } => {
-                assert_eq!(task_id, "bg-1");
+                assert_eq!(task_id, "job-1");
                 assert_eq!(status, AsyncTaskStatus::Completed);
                 assert!(queued_for_announcement);
                 assert!(summary.unwrap().contains("双生命周期异步架构"));
@@ -5010,15 +4940,24 @@ mod tests {
             },
         )));
 
-        let bg_hub = Arc::new(BackgroundTaskHub::new(BackendDelegationConfig {
-            timeout: Duration::from_secs(30),
-            max_concurrent: 2,
-            ..BackendDelegationConfig::default()
-        }));
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .config(ExecutionRuntimeConfig {
+                    delegation: BackendDelegationConfig {
+                        timeout: Duration::from_secs(30),
+                        max_concurrent: 2,
+                        ..BackendDelegationConfig::default()
+                    },
+                    ..ExecutionRuntimeConfig::default()
+                })
+                .registry(Arc::new(registry))
+                .build()
+                .unwrap(),
+        );
 
         let mut signals = Vec::new();
-        push_turn_onset_signals(&mut signals, true); // Turn 1: bg-1
-        push_turn_onset_signals(&mut signals, false); // Turn 2: bg-2
+        push_turn_onset_signals(&mut signals, true); // Turn 1: job-1
+        push_turn_onset_signals(&mut signals, false); // Turn 2: job-2
         push_turn_onset_signals(&mut signals, false); // Turn 3: blocked by cap=2
         push_turn_onset_signals(&mut signals, false); // Turn 4: voice cancel_background_task
 
@@ -5049,15 +4988,14 @@ mod tests {
         ]);
         let port = spawn_real_test_port(front, false, 0.4);
 
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(registry),
-            background_hub: Arc::clone(&bg_hub),
+        let host_services = P1aHostServices {
             mcp_server_count: 1,
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            Arc::clone(&exec_runtime),
+            host_services,
         )
         .await;
 
@@ -5067,8 +5005,8 @@ mod tests {
             P1aServerMessage::Ready { .. }
         ));
 
-        // Submit bg-1 and bg-2.
-        for (idx, expected_tid) in ["bg-1", "bg-2"].iter().enumerate() {
+        // Submit job-1 and job-2.
+        for (idx, expected_tid) in ["job-1", "job-2"].iter().enumerate() {
             send_turn_onset_ws(&mut ws, idx == 0).await;
             let mut saw_tid = false;
             for _ in 0..10 {
@@ -5090,7 +5028,7 @@ mod tests {
             }
             assert!(saw_tid, "expected {expected_tid} Running");
         }
-        assert_eq!(bg_hub.running_count(), 2);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 2);
 
         // Verify /api/health reports mcp_server_count=1 and background_tasks_running=2!
         {
@@ -5132,9 +5070,9 @@ mod tests {
             saw_cap_error,
             "3rd background task must be rejected by cap=2"
         );
-        assert_eq!(bg_hub.running_count(), 2);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 2);
 
-        // 1. Voice cancel_background_task (no task_id -> cancels most recent bg-2).
+        // 1. Voice cancel_background_task (no task_id -> cancels most recent job-2).
         send_turn_onset_ws(&mut ws, false).await;
         let mut saw_voice_cancel = false;
         for _ in 0..10 {
@@ -5145,7 +5083,7 @@ mod tests {
                         status: AsyncTaskStatus::Cancelled,
                         ..
                     }) = serde_json::from_str::<P1aServerMessage>(&txt)
-                        && task_id == "bg-2"
+                        && task_id == "job-2"
                     {
                         saw_voice_cancel = true;
                     }
@@ -5154,24 +5092,24 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_voice_cancel, "voice cancel must abort bg-2");
-        assert_eq!(bg_hub.running_count(), 1);
+        assert!(saw_voice_cancel, "voice cancel must abort job-2");
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 1);
 
-        // 2. UI CancelTask control cancels remaining bg-1 through the exact same hub entry point.
+        // 2. UI CancelTask control cancels remaining job-1 through the exact same runtime entry point.
         ws.send_control(&P1aClientControl::CancelTask {
-            task_id: "bg-1".into(),
+            task_id: "job-1".into(),
         })
         .await;
         match ws.recv_server_msg().await {
             P1aServerMessage::BackgroundTaskEvent {
                 task_id, status, ..
             } => {
-                assert_eq!(task_id, "bg-1");
+                assert_eq!(task_id, "job-1");
                 assert_eq!(status, AsyncTaskStatus::Cancelled);
             }
-            other => panic!("expected UI cancel BackgroundTaskEvent for bg-1, got {other:?}"),
+            other => panic!("expected UI cancel BackgroundTaskEvent for job-1, got {other:?}"),
         }
-        assert_eq!(bg_hub.running_count(), 0);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 0);
 
         ws.send_close().await;
         let mut saw_close = false;
@@ -5229,15 +5167,16 @@ mod tests {
         front.set_asr_transcripts(["帮我部署到预发环境"]);
         let port = spawn_real_test_port(front, false, 0.4);
 
-        let bg_hub = Arc::new(BackgroundTaskHub::default());
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(registry),
-            background_hub: Arc::clone(&bg_hub),
-            ..P1aToolRuntimeHandle::default()
-        };
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .registry(Arc::new(registry))
+                .build()
+                .unwrap(),
+        );
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            Arc::clone(&exec_runtime),
+            P1aHostServices::default(),
         )
         .await;
 
@@ -5274,9 +5213,9 @@ mod tests {
             other => panic!("expected AwaitingConfirmation, got {other:?}"),
         };
         assert_eq!(ran.load(Ordering::Acquire), 0);
-        assert_eq!(bg_hub.running_count(), 0);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 0);
 
-        // Approve once -> submits to BackgroundTaskHub and completes with queued announcement.
+        // Approve once -> submits to ExecutionRuntime and completes with queued announcement.
         ws.send_control(&P1aClientControl::ConfirmTool {
             call_id,
             approved: true,
@@ -5295,7 +5234,7 @@ mod tests {
                     ..
                 }) = serde_json::from_str::<P1aServerMessage>(&txt)
             {
-                assert_eq!(task_id, "bg-1");
+                assert_eq!(task_id, "job-1");
                 assert_eq!(name, "mcp_deploy_staging");
                 assert_eq!(sum, "部署完成：staging");
                 saw_bg_completed = true;
@@ -5361,15 +5300,16 @@ mod tests {
         front.set_asr_transcripts(["帮我放后台慢慢查", "新会话后台任务"]);
         let port = spawn_real_test_port(front, false, 0.4);
 
-        let bg_hub = Arc::new(BackgroundTaskHub::default());
-        let tool_runtime = P1aToolRuntimeHandle {
-            registry: Arc::new(registry),
-            background_hub: Arc::clone(&bg_hub),
-            ..P1aToolRuntimeHandle::default()
-        };
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .registry(Arc::new(registry))
+                .build()
+                .unwrap(),
+        );
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            tool_runtime,
+            Arc::clone(&exec_runtime),
+            P1aHostServices::default(),
         )
         .await;
 
@@ -5391,16 +5331,16 @@ mod tests {
                     ..
                 }) = serde_json::from_str::<P1aServerMessage>(&txt)
             {
-                assert_eq!(task_id, "bg-1");
+                assert_eq!(task_id, "job-1");
                 ws1_started_bg1 = true;
                 break;
             }
         }
         assert!(ws1_started_bg1);
-        assert_eq!(bg_hub.running_count(), 1);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 1);
 
-        // Supersede ws#1 with ws#2 without closing ws#1 first: ws#2 must cancel ws#1's bg-1,
-        // reset the real LiveP1aSession (clearing history), and reset task numbering back to bg-1.
+        // Supersede ws#1 with ws#2 without closing ws#1 first: ws#2 must cancel ws#1's job-1,
+        // reset the real LiveP1aSession (clearing history), and reset job numbering back to job-1.
         let mut ws2 = AsyncTestWsClient::connect(server.addr, "QQQQQQQQQQQQQQQQQQQQQQ==").await;
         assert!(matches!(
             ws2.recv_server_msg().await,
@@ -5413,8 +5353,7 @@ mod tests {
             fetch_ctx_test(&port, 8).await.recent_entries.is_empty(),
             "ws#2 connect must reset LiveP1aSession history"
         );
-        assert_eq!(bg_hub.running_count(), 0);
-        assert_eq!(bg_hub.pending_announcement_count(), 0);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 0);
 
         // Start a fresh background task on ws#2; ws#1's superseded teardown must NOT cancel it.
         send_turn_onset_ws(&mut ws2, true).await;
@@ -5427,7 +5366,7 @@ mod tests {
                     ..
                 }) = serde_json::from_str::<P1aServerMessage>(&txt)
             {
-                assert_eq!(task_id, "bg-1", "task_id must restart at bg-1 after reset");
+                assert_eq!(task_id, "job-1", "job_id must restart at job-1 after reset");
                 ws2_started_bg1 = true;
                 break;
             }
@@ -5436,7 +5375,7 @@ mod tests {
         // Drain ws#1 superseded notice and confirm ws#2's task stays alive.
         let _ = ws1.recv_raw().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(bg_hub.running_count(), 1);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 1);
 
         // Clean client_close on ws#2 must cancel its own background task.
         ws2.send_close().await;
@@ -5449,7 +5388,7 @@ mod tests {
         }
         assert!(saw_close, "expected WS Close frame on ws2");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(bg_hub.running_count(), 0);
+        assert_eq!(exec_runtime.snapshot().active_background_jobs, 0);
         server.stop().await;
     }
 
@@ -5476,7 +5415,8 @@ mod tests {
 
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            P1aToolRuntimeHandle::default(),
+            Arc::new(ExecutionRuntime::default()),
+            P1aHostServices::default(),
         )
         .await;
 
@@ -5572,7 +5512,8 @@ mod tests {
                 listener,
                 meta,
                 port_for_server,
-                P1aToolRuntimeHandle::default(),
+                Arc::new(ExecutionRuntime::default()),
+                P1aHostServices::default(),
                 Some(log_for_server),
                 Some(shutdown_rx),
             )
@@ -5726,13 +5667,16 @@ mod tests {
                 }
             }
         }));
-        let runtime_ts = P1aToolRuntimeHandle {
-            tool_router: router_ts,
-            ..P1aToolRuntimeHandle::default()
-        };
+        let exec_ts = Arc::new(
+            ExecutionRuntime::builder()
+                .tool_router(router_ts)
+                .build()
+                .unwrap(),
+        );
         let server_ts = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            runtime_ts,
+            exec_ts,
+            P1aHostServices::default(),
         )
         .await;
 
@@ -5831,13 +5775,16 @@ mod tests {
                 }
             },
         ));
-        let runtime_pa = P1aToolRuntimeHandle {
-            tool_router: router_pa,
-            ..P1aToolRuntimeHandle::default()
-        };
+        let exec_pa = Arc::new(
+            ExecutionRuntime::builder()
+                .tool_router(router_pa)
+                .build()
+                .unwrap(),
+        );
         let server_pa = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port_pa) as Arc<dyn SessionPort>,
-            runtime_pa,
+            exec_pa,
+            P1aHostServices::default(),
         )
         .await;
 
@@ -5959,10 +5906,16 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_concurrent: 2,
         };
-        let tool_runtime = P1aToolRuntimeHandle {
-            summary_coordinator: Arc::new(SessionSummaryCoordinator::new(Some(summary_cfg))),
-            ..P1aToolRuntimeHandle::default()
-        };
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .config(ExecutionRuntimeConfig {
+                    summary_enabled: true,
+                    ..ExecutionRuntimeConfig::default()
+                })
+                .summary_coordinator(Arc::new(SessionSummaryCoordinator::new(Some(summary_cfg))))
+                .build()
+                .unwrap(),
+        );
 
         let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5976,7 +5929,8 @@ mod tests {
                 listener,
                 meta,
                 port_for_server,
-                tool_runtime,
+                exec_runtime,
+                P1aHostServices::default(),
                 Some(log_for_server),
                 Some(shutdown_rx),
             )
@@ -6156,10 +6110,15 @@ mod tests {
             },
         ));
 
-        let runtime = P1aToolRuntimeHandle {
-            tool_router: router,
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .tool_router(router)
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             dump_route_features: Some(feat_path.clone()),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6168,7 +6127,8 @@ mod tests {
             listener,
             test_metadata(),
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            runtime,
+            exec_runtime,
+            host_services,
             Some(log_path.clone()),
             Some(shutdown_rx),
         ));
@@ -6431,18 +6391,31 @@ mod tests {
                 }
             },
         ));
-        let runtime = P1aToolRuntimeHandle {
-            tool_router: router,
-            escalation_provider: Arc::clone(&provider) as Arc<dyn EscalationStreamProvider>,
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .config(
+                    ExecutionRuntimeConfig {
+                        escalation: provider.config().clone(),
+                        ..ExecutionRuntimeConfig::default()
+                    }
+                    .with_consistent_tier1_budgets(),
+                )
+                .tool_router(router)
+                .escalation_provider(Arc::clone(&provider) as Arc<dyn EscalationStreamProvider>)
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             filler_cache: Arc::new(FillerAudioCache::from_tool_and_thinking_clips(
                 vec![vec![111i16; 320]],
                 vec![vec![777i16; 320]],
             )),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            runtime,
+            exec_runtime,
+            host_services,
         )
         .await;
 
@@ -6684,14 +6657,24 @@ mod tests {
                 fallback_reason: None,
             },
         ));
-        let runtime = P1aToolRuntimeHandle {
-            tool_router: router,
-            escalation_provider: provider,
-            ..P1aToolRuntimeHandle::default()
-        };
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .config(
+                    ExecutionRuntimeConfig {
+                        escalation: provider.config().clone(),
+                        ..ExecutionRuntimeConfig::default()
+                    }
+                    .with_consistent_tier1_budgets(),
+                )
+                .tool_router(router)
+                .escalation_provider(provider)
+                .build()
+                .unwrap(),
+        );
         let server = AsyncLoopbackServer::start_with_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
-            runtime,
+            exec_runtime,
+            P1aHostServices::default(),
         )
         .await;
 
@@ -6882,7 +6865,8 @@ mod tests {
         let server = AsyncLoopbackServer::start_with_meta_and_tools(
             Arc::clone(&port) as Arc<dyn SessionPort>,
             test_metadata(),
-            P1aToolRuntimeHandle::default(),
+            Arc::new(ExecutionRuntime::default()),
+            P1aHostServices::default(),
             Some(log_path.clone()),
         )
         .await;
@@ -7078,24 +7062,25 @@ mod tests {
             Arc::clone(&h1),
         ));
         let escalation = Arc::new(MagpieSseEscalationProvider::with_harness(
-            ModelEscalationConfig::disabled(),
-            Arc::clone(&h1),
-        ));
-        let bg_hub = Arc::new(BackgroundTaskHub::with_harness(
-            BackendDelegationConfig::default(),
+            crate::model_escalation::ModelEscalationConfig::disabled(),
             Arc::clone(&h1),
         ));
         let summary_coord = Arc::new(SessionSummaryCoordinator::with_harness(
             None,
             Arc::clone(&h1),
         ));
-        let tool_runtime = P1aToolRuntimeHandle {
-            tool_router: Arc::clone(&router) as Arc<dyn ToolRouter>,
-            escalation_provider: Arc::clone(&escalation) as Arc<dyn EscalationStreamProvider>,
-            background_hub: Arc::clone(&bg_hub),
-            summary_coordinator: Arc::clone(&summary_coord),
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .harness(Arc::clone(&h1))
+                .tool_router(Arc::clone(&router) as Arc<dyn ToolRouter>)
+                .escalation_provider(Arc::clone(&escalation) as Arc<dyn EscalationStreamProvider>)
+                .summary_coordinator(Arc::clone(&summary_coord))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             harness: Arc::clone(&h1),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let mut meta = test_metadata();
         meta.run_spec.harness_profile = Some(profile_v1.clone());
@@ -7104,7 +7089,8 @@ mod tests {
         let server = AsyncLoopbackServer::start_with_meta_and_tools(
             port,
             meta,
-            tool_runtime,
+            Arc::clone(&exec_runtime),
+            host_services,
             Some(log_path.clone()),
         )
         .await;
@@ -7138,10 +7124,13 @@ mod tests {
         assert_eq!(reload1["tool_filler_count"], 2);
         assert_eq!(reload1["thinking_filler_count"], 4);
 
-        // Router, escalation provider, background hub, summary coordinator, and /api/health all updated.
+        // Router, escalation provider, ExecutionRuntime, summary coordinator, and /api/health all updated.
         assert_eq!(router.harness().fingerprint(), h2.fingerprint());
         assert_eq!(escalation.harness().fingerprint(), h2.fingerprint());
-        assert_eq!(bg_hub.harness().fingerprint(), h2.fingerprint());
+        assert_eq!(
+            exec_runtime.snapshot().harness_fingerprint,
+            h2.fingerprint()
+        );
         assert_eq!(summary_coord.harness().fingerprint(), h2.fingerprint());
         let (st2, health1) = http_json_request(server.addr, "GET", "/api/health", None).await;
         assert_eq!(st2, 200);
@@ -7270,15 +7259,27 @@ mod tests {
             ..LiveMicConditionerConfig::default()
         });
         let port = Arc::new(WorkerSessionPort::spawn(live).expect("spawn worker"));
-        let tool_runtime = P1aToolRuntimeHandle {
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .harness(Arc::clone(&h1))
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             harness: Arc::clone(&h1),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let mut meta = test_metadata();
         meta.run_spec.harness_profile = Some(profile_v1.clone());
 
-        let server =
-            AsyncLoopbackServer::start_with_meta_and_tools(port, meta, tool_runtime, None).await;
+        let server = AsyncLoopbackServer::start_with_meta_and_tools(
+            port,
+            meta,
+            exec_runtime,
+            host_services,
+            None,
+        )
+        .await;
 
         // Open an active WebSocket duplex session.
         let mut ws = AsyncTestWsClient::connect(server.addr, "BUSYWSKEY0000000000001==").await;
@@ -7392,16 +7393,28 @@ mod tests {
             ToolRouterConfig::disabled(),
             Arc::clone(&h1),
         ));
-        let tool_runtime = P1aToolRuntimeHandle {
-            tool_router: Arc::clone(&router) as Arc<dyn ToolRouter>,
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .harness(Arc::clone(&h1))
+                .tool_router(Arc::clone(&router) as Arc<dyn ToolRouter>)
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             harness: Arc::clone(&h1),
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
         let mut meta = test_metadata();
         meta.run_spec.harness_profile = Some(valid_v1.clone());
 
-        let server =
-            AsyncLoopbackServer::start_with_meta_and_tools(port, meta, tool_runtime, None).await;
+        let server = AsyncLoopbackServer::start_with_meta_and_tools(
+            port,
+            meta,
+            exec_runtime,
+            host_services,
+            None,
+        )
+        .await;
 
         // 1. Corrupted JSON file -> 400 Bad Request, v1 untouched.
         let (st_corrupt, resp_corrupt) = http_json_request(
@@ -7524,18 +7537,24 @@ mod tests {
                 fallback_reason: None,
             },
         ));
-        let tool_runtime = P1aToolRuntimeHandle {
-            tool_router: router,
+        let exec_runtime = Arc::new(
+            ExecutionRuntime::builder()
+                .tool_router(router)
+                .build()
+                .unwrap(),
+        );
+        let host_services = P1aHostServices {
             transcriber: Arc::clone(&transcriber) as Arc<dyn TurnTranscriberPort>,
             sidecar_asr_enabled: true,
             sidecar_asr_timeout_ms: 250,
-            ..P1aToolRuntimeHandle::default()
+            ..P1aHostServices::default()
         };
 
         let server = AsyncLoopbackServer::start_with_meta_and_tools(
             port,
             test_metadata(),
-            tool_runtime,
+            exec_runtime,
+            host_services,
             None,
         )
         .await;

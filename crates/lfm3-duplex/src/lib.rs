@@ -10,6 +10,7 @@ mod background_tasks;
 mod clause_audio;
 mod error;
 mod eval_io;
+pub mod execution;
 mod execution_harness;
 mod harness_replay;
 mod http_codec;
@@ -30,6 +31,7 @@ mod p1a_transport;
 mod p1a_turn_orchestrator;
 pub mod protocol;
 mod runtime;
+pub mod spoken_surface;
 mod tool_router;
 mod tool_runtime;
 pub mod transcriber;
@@ -59,6 +61,12 @@ pub use error::{DuplexError, Result};
 pub use eval_io::{
     ChunkDecisionKind, EpisodePrediction, EpisodeRecord, load_episodes_jsonl, percentile,
     transcribe_24k_batch_with_stock_lfm3,
+};
+pub use execution::{
+    AcpConfig, AcpStreamConnection, AcpTransport, ExecEventStream, ExecutionRuntime,
+    ExecutionRuntimeBuilder, ExecutionRuntimeConfig, ExecutionRuntimeSnapshot,
+    InMemoryAcpScriptAdapter, LlmToolCall, LlmTransport, LlmTurnRequest, LlmTurnResponse,
+    ScriptedLlmAdapter,
 };
 pub use execution_harness::{
     BackchannelPolicy, BackendPolicy, ClauseAudioPolicy, ContextClassifierPolicy,
@@ -90,18 +98,17 @@ pub use macos_vpio::{
 };
 pub use model_escalation::{
     ConversationContext, EscalationRequest, EscalationStreamEvent, MODEL_ESCALATION_SYSTEM_PROMPT,
-    POST_BARGE_IN_CONTINUATION_DIRECTIVE, SpokenClauseSplitter, UserUtteranceSignals,
-    build_escalation_chat_messages, build_escalation_chat_messages_with_context,
-    build_escalation_chat_messages_with_harness, build_escalation_system_prompt,
-    build_escalation_system_prompt_with_harness, classify_conversation_context,
-    classify_conversation_context_with_harness, sanitize_spoken_escalation_text_with_harness,
+    POST_BARGE_IN_CONTINUATION_DIRECTIVE, UserUtteranceSignals, build_escalation_chat_messages,
+    build_escalation_chat_messages_with_context, build_escalation_chat_messages_with_harness,
+    build_escalation_system_prompt, build_escalation_system_prompt_with_harness,
+    classify_conversation_context, classify_conversation_context_with_harness,
 };
 pub use p1a_engine::{
     BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES, P1aDuplexEngine,
     P1aEpisodeOutput, P1aEvalSummary, backchannel_gain_linear, postprocess_backchannel_pcm,
     postprocess_backchannel_pcm_with_harness, summarize_p1a_outputs,
 };
-pub use p1a_event_log::{InterfaceMismatchKind, InterfaceMismatchRecord};
+pub use p1a_event_log::{InterfaceMismatchKind, InterfaceMismatchRecord, TimrBucket};
 pub use p1a_gate::{
     DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS,
     P1aGateConfigV2, P1aGatesV2,
@@ -112,9 +119,8 @@ pub use p1a_protocol::{
 };
 pub use p1a_run_spec::{P1aBackend, P1aPrecision, P1aRunSpec};
 pub use p1a_server::{
-    LiveNativeConfig, LiveNativeSessionReport, P1aServerConfig, P1aServerMetadata,
-    P1aToolRuntimeHandle, WorkerSessionPort, live_native, run_live_native_session_with_transport,
-    serve_p1a,
+    LiveNativeConfig, LiveNativeSessionReport, P1aHostServices, P1aServerConfig, P1aServerMetadata,
+    WorkerSessionPort, live_native, run_live_native_session_with_transport, serve_p1a,
 };
 pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
 pub use protocol::{
@@ -128,16 +134,21 @@ pub use runtime::{
     validate_front_model_with_policy, validate_front_text_model,
     validate_front_text_model_with_policy,
 };
+pub use spoken_surface::{
+    FillerAudioCache, FillerKind, PronunciationHit, PronunciationTable, SpokenClauseSplitter,
+    THINKING_FILLER_PHRASES, TOOL_FILLER_PHRASES, ThinkingFillerBucket, normalize_for_spoken_tts,
+    normalize_for_spoken_tts_with_harness, normalize_for_spoken_tts_with_table,
+    sanitize_spoken_escalation_text_with_harness, trim_filler_tail_pcm,
+    trim_filler_tail_pcm_with_harness,
+};
 pub use tool_router::{
     ToolCatalogEntry, ToolRouteDecision, ToolRouteRequest, ToolRoutingMode,
     classify_tool_router_interface_mismatch,
 };
 pub use tool_runtime::{
-    FillerAudioCache, FillerKind, ForegroundToolTrigger, ParsedToolCall, PronunciationHit,
-    PronunciationTable, THINKING_FILLER_PHRASES, ThinkingFillerBucket, ToolArgValidationError,
-    ToolSpec, classify_tool_call_parse_error, normalize_for_spoken_tts,
-    normalize_for_spoken_tts_with_harness, normalize_for_spoken_tts_with_table,
-    trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness, validate_tool_call_arguments,
+    AsyncToolExecutor, ForegroundToolTrigger, ParsedToolCall, SyncToolExecutor,
+    ToolArgValidationError, ToolRegistry, ToolSpec, classify_tool_call_parse_error,
+    validate_tool_call_arguments,
 };
 pub use transcriber::{
     DEFAULT_SIDECAR_ASR_TIMEOUT_MS, LegacyFrontModelAsrAdapter, ParallelR2t2AsrAdapter,
@@ -146,17 +157,19 @@ pub use transcriber::{
     TranscriptReceiver, TurnTranscriberPort, default_r2t2_sidecar_stream_config,
 };
 pub use turn_core::{
-    ActionCap, ActiveHost, AnnouncementSpeak, CapKind, CapReceipt, CapStamp, ChunkObservation,
-    ConfirmationOutcome, ContextPurpose, DelegationSpec, DelegationSubmit, DuplexEvent, DuplexHost,
-    EscalationStart, ExternalStreamTicket, FillerPlay, FlywheelJsonlProjection, HarnessReload,
-    HostHarnessSnapshot, HostState, IdleHost, InvariantAuditProjection, KvCompactionMeta,
-    LedgerProjection, LedgerRecord, LedgerSeq, MediaKind, MediaRef, MediaSlab, NoopPolicy,
-    ReplayTurnProjection, RouteContextAugment, RouteObservation, RunAsr, SessionAction,
-    SessionFuture, SessionOutcome, SessionPort, SpeakCommit, StepAudio, StringCopyMode,
-    SummaryCommit, TimrMetricsProjection, TimrMetricsSnapshot, ToolInvoke, TranscriptSource,
-    TransportEgress, TransportIngress, TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent,
-    TurnPolicyHook, TurnSnapshot, TurnStateCore, TurnTransitionEvent, fold_ledger,
-    parse_flywheel_jsonl_to_records,
+    ARTIFACT_FOLD_THRESHOLD_BYTES, ActionCap, ActiveHost, AnnouncementSpeak, ArtifactRef, CapKind,
+    CapReceipt, CapStamp, ChunkObservation, ConfirmationOutcome, ContextPurpose, DuplexEvent,
+    DuplexHost, ExecCommand, ExecEvent, ExecReject, ExecStart, ExecutionTier, ExternalStreamTicket,
+    FillerPlay, FlywheelJsonlProjection, HarnessReload, HostHarnessSnapshot, HostState, IdleHost,
+    InvariantAuditProjection, JobId, JobStartSpec, KvCompactionMeta, LedgerProjection,
+    LedgerRecord, LedgerSeq, MAX_TIER1_SINGLE_TOOL_BUDGET_MS, MAX_TIER1_TOOL_ROUNDS,
+    MAX_TIER1_TOTAL_TOOL_BUDGET_MS, MediaKind, MediaRef, MediaSlab, NoopPolicy, PermissionCommit,
+    PermissionOrigin, PermissionScope, PromotionReason, ReplayTurnProjection, RouteContextAugment,
+    RouteObservation, RunAsr, SessionAction, SessionFuture, SessionOutcome, SessionPort,
+    SpeakCommit, StepAudio, StringCopyMode, SummaryCommit, TimrMetricsProjection,
+    TimrMetricsSnapshot, ToolObservation, TranscriptSource, TransportEgress, TransportIngress,
+    TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent, TurnPolicyHook, TurnSnapshot,
+    TurnStateCore, TurnTransitionEvent, fold_ledger, parse_flywheel_jsonl_to_records,
 };
 pub use voice_mem_hook::{
     DEFAULT_MAX_ENTRIES_PER_HEMISPHERE, DEFAULT_VOICEMEM_MAX_TOTAL_CHARS, EntityFactEntry,

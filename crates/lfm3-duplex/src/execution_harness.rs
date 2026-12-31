@@ -61,14 +61,15 @@ use crate::{
         BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES,
         P1A_QA_SYSTEM_PROMPT, P1A_QA_TOOLS_SYSTEM_PROMPT,
     },
+    spoken_surface::{
+        PronunciationTable, THINKING_FILLER_PHRASES, TOOL_FILLER_PHRASES,
+        normalize_for_spoken_tts_with_table,
+    },
     tool_router::{
         MAX_CRITERION_CHARS, MAX_HISTORY_SNIPPET_CHARS, MAX_HISTORY_SNIPPETS,
         MAX_USER_UTTERANCE_CHARS,
     },
-    tool_runtime::{
-        GetCurrentTimeTool, PronunciationTable, THINKING_FILLER_PHRASES, TOOL_FILLER_PHRASES,
-        normalize_for_spoken_tts_with_table,
-    },
+    tool_runtime::GetCurrentTimeTool,
 };
 
 /// Current Execution Harness JSON schema version.
@@ -2248,9 +2249,9 @@ mod tests {
 
     use crate::{
         background_tasks::{
-            BackendDelegationConfig, BackgroundTaskHub, SessionSummaryCoordinator,
-            build_backend_chat_messages, build_backend_chat_messages_with_harness,
-            build_session_summary_messages, build_session_summary_messages_with_harness,
+            BackendDelegationConfig, SessionSummaryCoordinator, build_backend_chat_messages,
+            build_backend_chat_messages_with_harness, build_session_summary_messages,
+            build_session_summary_messages_with_harness,
         },
         clause_audio::{
             ClauseAudioConfig, ClauseSplitPolicy, ends_with_prohibited_zh_boundary,
@@ -2263,12 +2264,10 @@ mod tests {
         live_session::{LiveP1aChunkOutput, P1aLiveState},
         model_escalation::{
             ConversationContext, MagpieSseEscalationProvider, ModelEscalationConfig,
-            SpokenClauseSplitter, UserUtteranceSignals,
-            build_escalation_chat_messages_with_context,
+            UserUtteranceSignals, build_escalation_chat_messages_with_context,
             build_escalation_chat_messages_with_harness, build_escalation_system_prompt,
             build_escalation_system_prompt_with_harness, classify_conversation_context,
-            classify_conversation_context_with_harness, sanitize_spoken_escalation_text,
-            sanitize_spoken_escalation_text_with_harness,
+            classify_conversation_context_with_harness,
         },
         p1a_engine::{
             backchannel_gain_linear, normalize_external_clause_for_tts,
@@ -2277,6 +2276,12 @@ mod tests {
         },
         p1a_event_log::EventLogger,
         protocol::AUDIO_OUT_SAMPLE_RATE,
+        spoken_surface::{
+            FillerAudioCache, FillerKind, SpokenClauseSplitter, ThinkingFillerBucket,
+            normalize_for_spoken_tts, normalize_for_spoken_tts_with_harness,
+            sanitize_spoken_escalation_text, sanitize_spoken_escalation_text_with_harness,
+            trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness,
+        },
         tool_router::{
             DEFAULT_DECISION_MODEL, SystemOneToolRouter, ToolCatalogEntry, ToolRouteRequest,
             ToolRouterConfig, build_system_one_request_body,
@@ -2285,11 +2290,7 @@ mod tests {
             format_recent_history_snippets_with_harness, request_tool_chat_template_def,
             request_tool_chat_template_def_with_harness,
         },
-        tool_runtime::{
-            FillerAudioCache, FillerKind, ThinkingFillerBucket, ToolRegistry,
-            normalize_for_spoken_tts, normalize_for_spoken_tts_with_harness, trim_filler_tail_pcm,
-            trim_filler_tail_pcm_with_harness,
-        },
+        tool_runtime::ToolRegistry,
     };
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -3110,11 +3111,25 @@ mod tests {
             Arc::clone(&custom),
         );
         assert_eq!(esc_provider.harness().fingerprint(), custom.fingerprint());
-        let bg_hub = BackgroundTaskHub::with_harness(
-            BackendDelegationConfig::default(),
-            Arc::clone(&custom),
+        let exec_rt = crate::execution::ExecutionRuntime::builder()
+            .config(crate::execution::ExecutionRuntimeConfig {
+                delegation: BackendDelegationConfig::default(),
+                ..crate::execution::ExecutionRuntimeConfig::default()
+            })
+            .harness(Arc::clone(&custom))
+            .build()
+            .expect("build ExecutionRuntime with custom harness");
+        assert_eq!(exec_rt.snapshot().harness_fingerprint, custom.fingerprint());
+        let default_h = ExecutionHarness::shared_default();
+        exec_rt
+            .dispatch(crate::turn_core::ExecCommand::ReloadHarness {
+                harness: Arc::clone(&default_h),
+            })
+            .expect("reload harness via ExecCommand::ReloadHarness");
+        assert_eq!(
+            exec_rt.snapshot().harness_fingerprint,
+            default_h.fingerprint()
         );
-        assert_eq!(bg_hub.harness().fingerprint(), custom.fingerprint());
         let sum_coord = SessionSummaryCoordinator::with_harness(None, Arc::clone(&custom));
         assert_eq!(sum_coord.harness().fingerprint(), custom.fingerprint());
     }

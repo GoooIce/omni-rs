@@ -33,6 +33,36 @@ use crate::{live_session::LiveP1aChunkOutput, p1a_stepper::KvCompactionStats};
 pub(crate) const DEFAULT_FLYWHEEL_AUDIO_MAX_MB: u64 = 512;
 const FLYWHEEL_AUDIO_QUEUE_CAPACITY: usize = 64;
 
+/// Canonical 4-bucket CoEvo-RSI TIMR taxonomy aligned with the 4-tier `Execution runtime`
+/// (`ADR-0025`). Every [`InterfaceMismatchKind`] maps exhaustively at compile time to one bucket
+/// so bucket counts strictly conserve total `interface_mismatch` events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimrBucket {
+    RoutingAndTier0,
+    Tier1Foreground,
+    Tier2aBuiltin,
+    Tier2bAcpAndGate,
+}
+
+impl TimrBucket {
+    pub const ALL: [Self; 4] = [
+        Self::RoutingAndTier0,
+        Self::Tier1Foreground,
+        Self::Tier2aBuiltin,
+        Self::Tier2bAcpAndGate,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RoutingAndTier0 => "routing_and_tier0",
+            Self::Tier1Foreground => "tier1_foreground",
+            Self::Tier2aBuiltin => "tier2a_builtin",
+            Self::Tier2bAcpAndGate => "tier2b_acp_and_gate",
+        }
+    }
+}
+
 /// Canonical turn-level interface mismatch categories for CoEvo-RSI TIMR telemetry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,16 +72,51 @@ pub enum InterfaceMismatchKind {
     ToolArgSchemaMismatch,
     ToolRouterParseError,
     MagpieSseParseError,
+    Tier2aReflectorMismatch,
+    Tier2bAcpProtocolError,
+    SideEffectGateViolation,
 }
 
 impl InterfaceMismatchKind {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ToolCallXmlParseError => "tool_call_xml_parse_error",
             Self::UnknownToolName => "unknown_tool_name",
             Self::ToolArgSchemaMismatch => "tool_arg_schema_mismatch",
             Self::ToolRouterParseError => "tool_router_parse_error",
             Self::MagpieSseParseError => "magpie_sse_parse_error",
+            Self::Tier2aReflectorMismatch => "tier2a_reflector_mismatch",
+            Self::Tier2bAcpProtocolError => "tier2b_acp_protocol_error",
+            Self::SideEffectGateViolation => "side_effect_gate_violation",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "tool_call_xml_parse_error" => Some(Self::ToolCallXmlParseError),
+            "unknown_tool_name" => Some(Self::UnknownToolName),
+            "tool_arg_schema_mismatch" => Some(Self::ToolArgSchemaMismatch),
+            "tool_router_parse_error" => Some(Self::ToolRouterParseError),
+            "magpie_sse_parse_error" => Some(Self::MagpieSseParseError),
+            "tier2a_reflector_mismatch" => Some(Self::Tier2aReflectorMismatch),
+            "tier2b_acp_protocol_error" => Some(Self::Tier2bAcpProtocolError),
+            "side_effect_gate_violation" => Some(Self::SideEffectGateViolation),
+            _ => None,
+        }
+    }
+
+    /// Compile-time exhaustive mapping into the 4-bucket TIMR taxonomy (`ADR-0025`).
+    pub const fn timr_bucket(self) -> TimrBucket {
+        match self {
+            Self::ToolCallXmlParseError
+            | Self::UnknownToolName
+            | Self::ToolArgSchemaMismatch
+            | Self::ToolRouterParseError => TimrBucket::RoutingAndTier0,
+            Self::MagpieSseParseError => TimrBucket::Tier1Foreground,
+            Self::Tier2aReflectorMismatch => TimrBucket::Tier2aBuiltin,
+            Self::Tier2bAcpProtocolError | Self::SideEffectGateViolation => {
+                TimrBucket::Tier2bAcpAndGate
+            }
         }
     }
 }

@@ -9,7 +9,7 @@ use std::{marker::PhantomData, path::PathBuf, sync::Arc};
 
 use crate::{
     execution_harness::ExecutionHarness, p1a_run_spec::P1aRunSpec,
-    p1a_stepper::resolve_effective_clause_audio_config, tool_runtime::FillerAudioCache,
+    p1a_stepper::resolve_effective_clause_audio_config, spoken_surface::FillerAudioCache,
 };
 
 use super::{

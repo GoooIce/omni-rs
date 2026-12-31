@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    background_tasks::{PendingAnnouncement, PendingAnnouncementQueue},
+    background_tasks::PendingAnnouncement,
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::Result,
     eval_io::round3,
@@ -44,8 +44,8 @@ use crate::{
     },
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_SAMPLE_RATE},
     tool_runtime::{
-        CANCELLED_BARGE_IN_TOOL_RESPONSE, ForegroundToolTrigger, ParsedToolCall, ToolSpec,
-        classify_tool_call_parse_error, parse_lfm3_tool_call, trim_tool_response,
+        CANCELLED_BARGE_IN_TOOL_RESPONSE, ForegroundToolTrigger, classify_tool_call_parse_error,
+        parse_lfm3_tool_call, trim_tool_response,
     },
 };
 
@@ -344,7 +344,7 @@ pub struct LiveP1aStepHooks {
     current_turn_asst_text: String,
     active_speak_origin: ActiveLiveSpeakOrigin,
     current_response_source: Option<String>,
-    pending_announcements: PendingAnnouncementQueue,
+    pending_announcements: VecDeque<PendingAnnouncement>,
     live_text_history: LiveTextHistory,
     completed_turns: usize,
     turn_audio_samples_emitted: usize,
@@ -374,7 +374,7 @@ impl LiveP1aStepHooks {
             current_turn_asst_text: String::new(),
             active_speak_origin: ActiveLiveSpeakOrigin::None,
             current_response_source: None,
-            pending_announcements: PendingAnnouncementQueue::new(),
+            pending_announcements: VecDeque::new(),
             live_text_history: LiveTextHistory::default(),
             completed_turns: 0,
             turn_audio_samples_emitted: 0,
@@ -441,11 +441,7 @@ impl LiveP1aStepHooks {
         &self.live_text_history
     }
 
-    pub fn set_pending_announcements(&mut self, queue: PendingAnnouncementQueue) {
-        self.pending_announcements = queue;
-    }
-
-    pub fn pending_announcements(&self) -> &PendingAnnouncementQueue {
+    pub fn pending_announcements(&self) -> &VecDeque<PendingAnnouncement> {
         &self.pending_announcements
     }
 
@@ -1550,15 +1546,12 @@ where
             .register_already_emitted_filler(turn_epoch, &first_f32, rem_f32)
     }
 
-    pub fn attach_pending_announcements(&mut self, queue: PendingAnnouncementQueue) {
-        self.stepper.hooks_mut().set_pending_announcements(queue);
-    }
-
+    #[cfg(test)]
     pub fn enqueue_pending_announcement(&mut self, announcement: PendingAnnouncement) {
         self.stepper
-            .hooks()
-            .pending_announcements()
-            .enqueue(announcement);
+            .hooks_mut()
+            .pending_announcements
+            .push_back(announcement);
     }
 
     /// Directly speaks an announcement authorized by [`crate::turn_core::TurnStateCore`]'s
@@ -1783,16 +1776,6 @@ where
         self.chunk_index += 1;
         let step = self.stepper.speak_direct_user_text_step(c_idx, user_text)?;
         Ok(Some(self.project_step_output(step, true, Some("front_2b"))))
-    }
-
-    /// Dynamically mounts ONLY `tool_spec` on a temporary isolated `TextCache` to extract
-    /// structured arguments for a routed parameterized tool without polluting main KV-cache.
-    pub fn extract_single_tool_call(
-        &mut self,
-        tool_spec: &ToolSpec,
-        user_text: &str,
-    ) -> Result<Option<ParsedToolCall>> {
-        self.stepper.extract_single_tool_call(tool_spec, user_text)
     }
 
     /// Atomically reloads the active [`ExecutionHarness`] on this idle session, rebuilding

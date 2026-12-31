@@ -29,15 +29,16 @@ use crate::{
     execution_harness::ExecutionHarness,
     live_mic::LiveHistoryEntry,
     model_escalation::{
-        SpokenClauseSplitter, UserUtteranceSignals, build_escalation_system_prompt_with_harness,
+        UserUtteranceSignals, build_escalation_system_prompt_with_harness,
         classify_conversation_context_with_harness,
     },
     protocol::AUDIO_OUT_SAMPLE_RATE,
+    spoken_surface::{PronunciationHit, SpokenClauseSplitter},
     tool_router::{
         DEFAULT_DECISION_MODEL, ToolCatalogEntry, ToolRouteRequest,
         build_system_one_request_body_with_harness, format_recent_history_snippets_with_harness,
     },
-    tool_runtime::{PronunciationHit, ToolRegistry},
+    tool_runtime::ToolRegistry,
     turn_core::ledger::{
         MediaSlab, ReplayTurnProjection, fold_ledger, parse_flywheel_jsonl_to_records,
     },
