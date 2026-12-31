@@ -748,6 +748,7 @@ async fn live_native_offline_vpio_loopback_handles_backpressure_barge_in_flush_a
             enable_vpio_agc: false,
             uplink_capacity_chunks: 2,
             playback_buffer_ms: 1_000,
+            ..MacOsVpioConfig::default()
         })
         .unwrap();
 

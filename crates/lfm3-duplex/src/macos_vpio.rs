@@ -1,13 +1,22 @@
-//! Native macOS CoreAudio `kAudioUnitSubType_VoiceProcessingIO` (hardware AEC) full-duplex
-//! [`DuplexAudioTransport`] adapter (`#83`), streaming windowed-sinc anti-aliasing resampler,
-//! lock-free bounded audio rings, and cross-platform offline loopback test harness.
+//! Native macOS CoreAudio full-duplex [`DuplexAudioTransport`] adapter (`#83`) supporting both:
+//! - `MacOsAecMode::Vpio` (`kAudioUnitSubType_VoiceProcessingIO`): hardware AEC + macOS 14+
+//!   minimal other-audio ducking (`kAUVoiceIOProperty_OtherAudioDuckingConfiguration`,
+//!   `mEnableAdvancedDucking = true`, `mDuckingLevel = Min (10)`).
+//! - `MacOsAecMode::Hal` (dual independent `kAudioUnitSubType_HALOutput`): separate input-only
+//!   (`kAudioHardwarePropertyDefaultInputDevice`) and output-only
+//!   (`kAudioHardwarePropertyDefaultOutputDevice`) AudioUnits for 0 dB zero ducking and arbitrary
+//!   input/output device combinations, preserving `LiveEchoGuard` far-end playback reference.
+//!
+//! Includes a streaming Blackman-windowed sinc anti-aliasing resampler, lock-free bounded audio
+//! rings, and cross-platform offline loopback test harness.
 //!
 //! Architecture & real-time safety guarantees:
-//! - **Zero new external crates**: binds directly to Apple's `AudioToolbox.framework` via thin
-//!   `#[cfg(target_os = "macos")]` C-FFI (`AudioComponentFindNext` -> `kAudioUnitSubType_VoiceProcessingIO`).
+//! - **Zero new external crates**: binds directly to Apple's `AudioToolbox.framework` and
+//!   `CoreAudio.framework` via thin `#[cfg(target_os = "macos")]` C-FFI.
 //! - **Cross-platform compilation**: non-macOS targets compile cleanly with a graceful
 //!   `MacOsCoreAudioVpioAdapter::open` stub while keeping the lock-free ring buffers,
-//!   anti-aliasing resampler, and `new_offline_loopback` harness 100% testable everywhere.
+//!   anti-aliasing resampler, C ABI layout structs, and `new_offline_loopback` harness 100%
+//!   testable everywhere.
 //! - **Zero blocking & zero heap allocation in audio callbacks**: CoreAudio input/render callbacks
 //!   touch only pre-allocated scratch buffers, streaming FIR history, and lock-free `AtomicU32`
 //!   ring slots. When the bounded uplink ring is full, drops are counted atomically into
@@ -17,6 +26,7 @@
 //!   render callback emits pure silence (`0.0`).
 
 use std::{
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -24,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::{
@@ -35,20 +46,101 @@ use crate::{
 
 /// Default hardware sample rate fallback when the CoreAudio device does not report one.
 pub const DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ: u32 = 48_000;
-/// Default fixed-capacity uplink ring depth (8 * 160 ms = 1.28 s).
-pub const DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS: usize = 8;
+/// Default fixed-capacity uplink ring depth (16 * 160 ms = 2.56 s) so ~1.0 s clause TTS spikes
+/// do not overflow the lock-free capture ring.
+pub const DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS: usize = 16;
 /// Default downlink playback ring capacity in milliseconds.
 pub const DEFAULT_VPIO_PLAYBACK_BUFFER_MS: u32 = 2_000;
+
+// Verified against macOS SDK `AudioToolbox.framework/Headers/AudioUnitProperties.h`.
+/// `kAUVoiceIOProperty_OtherAudioDuckingConfiguration` (macOS 14.0+, iOS 17.0+).
+pub const K_AU_VOICE_IO_PROPERTY_OTHER_AUDIO_DUCKING_CONFIGURATION: u32 = 2108;
+/// `kAUVoiceIOOtherAudioDuckingLevelDefault`.
+pub const K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_DEFAULT: u32 = 0;
+/// `kAUVoiceIOOtherAudioDuckingLevelMin`.
+pub const K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MIN: u32 = 10;
+/// `kAUVoiceIOOtherAudioDuckingLevelMid`.
+pub const K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MID: u32 = 20;
+/// `kAUVoiceIOOtherAudioDuckingLevelMax`.
+pub const K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MAX: u32 = 30;
+
+/// Exact C ABI layout of Apple's `AUVoiceIOOtherAudioDuckingConfiguration`
+/// (`AudioToolbox.framework/Headers/AudioUnitProperties.h`, macOS 14.0+):
+/// `Boolean` (`unsigned char`, 1 byte at offset 0) + 3 bytes alignment padding +
+/// `AUVoiceIOOtherAudioDuckingLevel` (`UInt32`, 4 bytes at offset 4); `sizeof == 8`, `alignof == 4`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AUVoiceIOOtherAudioDuckingConfiguration {
+    /// `Boolean` (`unsigned char` in `MacTypes.h`): `1` enables advanced voice-activity ducking.
+    pub m_enable_advanced_ducking: u8,
+    /// `AUVoiceIOOtherAudioDuckingLevel` (`UInt32`).
+    pub m_ducking_level: u32,
+}
+
+impl AUVoiceIOOtherAudioDuckingConfiguration {
+    /// Minimum other-audio ducking configuration (`mEnableAdvancedDucking = true`,
+    /// `mDuckingLevel = kAUVoiceIOOtherAudioDuckingLevelMin (10)`).
+    pub const fn minimal_ducking() -> Self {
+        Self {
+            m_enable_advanced_ducking: 1,
+            m_ducking_level: K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MIN,
+        }
+    }
+}
+
+/// Exact C ABI layout of Apple's `AudioObjectPropertyAddress`
+/// (`CoreAudio.framework/Headers/AudioHardwareBase.h`): `sizeof == 12`, `alignof == 4`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioObjectPropertyAddress {
+    pub m_selector: u32,
+    pub m_scope: u32,
+    pub m_element: u32,
+}
+
+/// macOS CoreAudio audio I/O backend mode for `live-native`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(clap::ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum MacOsAecMode {
+    /// `kAudioUnitSubType_VoiceProcessingIO`: hardware AEC + macOS 14+ minimal other-audio
+    /// ducking (`mEnableAdvancedDucking=true, mDuckingLevel=Min`).
+    #[default]
+    Vpio,
+    /// Dual independent `kAudioUnitSubType_HALOutput` units (default input + default output
+    /// devices): 0 dB zero ducking of system music/video playback and zero audio-quality
+    /// degradation; relies on `LiveEchoGuard` far-end playback reference (recommended zero-ducking
+    /// mode).
+    Hal,
+}
+
+impl MacOsAecMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vpio => "vpio",
+            Self::Hal => "hal",
+        }
+    }
+}
+
+impl fmt::Display for MacOsAecMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Configuration for [`MacOsCoreAudioVpioAdapter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MacOsVpioConfig {
+    /// CoreAudio I/O backend (`Vpio` for hardware AEC + minimal ducking, `Hal` for dual-device
+    /// 0 dB zero-ducking `HALOutput`).
+    pub aec_mode: MacOsAecMode,
     /// Optional explicit device sample rate in Hz (`None` queries CoreAudio hardware format and
     /// defaults to 48,000 Hz).
     pub device_sample_rate_hz: Option<u32>,
-    /// Enable macOS hardware Acoustic Echo Cancellation (`BypassVoiceProcessing = 0`).
+    /// Enable macOS hardware Acoustic Echo Cancellation (`BypassVoiceProcessing = 0`, VPIO only).
     pub enable_hardware_aec: bool,
-    /// Enable macOS VPIO built-in AGC (`VoiceProcessingEnableAGC`). Defaults to `false`.
+    /// Enable macOS VPIO built-in AGC (`VoiceProcessingEnableAGC`, VPIO only). Defaults to `false`.
     pub enable_vpio_agc: bool,
     /// Bounded uplink chunk ring capacity (160 ms chunks). Overflow increments `dropped_before`
     /// without blocking the CoreAudio input callback thread.
@@ -60,6 +152,7 @@ pub struct MacOsVpioConfig {
 impl Default for MacOsVpioConfig {
     fn default() -> Self {
         Self {
+            aec_mode: MacOsAecMode::Vpio,
             device_sample_rate_hz: None,
             enable_hardware_aec: true,
             enable_vpio_agc: false,
@@ -72,12 +165,67 @@ impl Default for MacOsVpioConfig {
 /// Snapshot of runtime hardware / ring-buffer parameters exposed by [`MacOsCoreAudioVpioAdapter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacOsVpioInfo {
+    pub aec_mode: MacOsAecMode,
+    /// Capture (input) device sample rate in Hz.
     pub device_sample_rate_hz: u32,
+    /// Playback (output) device sample rate in Hz (independent of input SR in `Hal` mode).
+    pub output_sample_rate_hz: u32,
     pub hardware_aec_enabled: bool,
     pub vpio_agc_enabled: bool,
     pub uplink_capacity_chunks: usize,
     pub playback_capacity_samples: usize,
     pub is_live_hardware: bool,
+}
+
+/// Zero-allocation RT-safe downmix from interleaved multi-channel PCM into mono (`out_mono`).
+/// Returns the number of mono frames written.
+pub(crate) fn downmix_interleaved_to_mono(
+    interleaved: &[f32],
+    channels: usize,
+    out_mono: &mut [f32],
+) -> usize {
+    if channels == 0 || out_mono.is_empty() {
+        return 0;
+    }
+    let frames = (interleaved.len() / channels).min(out_mono.len());
+    if channels == 1 {
+        out_mono[..frames].copy_from_slice(&interleaved[..frames]);
+        return frames;
+    }
+    let inv = 1.0_f32 / (channels as f32);
+    for (frame_idx, dst) in out_mono.iter_mut().take(frames).enumerate() {
+        let base = frame_idx * channels;
+        let mut sum = 0.0_f32;
+        for ch in 0..channels {
+            sum += interleaved[base + ch];
+        }
+        *dst = sum * inv;
+    }
+    frames
+}
+
+/// Zero-allocation RT-safe mono expansion into interleaved multi-channel PCM (e.g. stereo L+R).
+/// Returns the number of mono frames expanded.
+pub(crate) fn expand_mono_to_interleaved(
+    mono: &[f32],
+    channels: usize,
+    out_interleaved: &mut [f32],
+) -> usize {
+    if channels == 0 || mono.is_empty() {
+        return 0;
+    }
+    let frames = mono.len().min(out_interleaved.len() / channels);
+    if channels == 1 {
+        out_interleaved[..frames].copy_from_slice(&mono[..frames]);
+        return frames;
+    }
+    for (frame_idx, &sample) in mono.iter().take(frames).enumerate() {
+        let base = frame_idx * channels;
+        for ch in 0..channels {
+            out_interleaved[base + ch] = sample;
+        }
+    }
+    frames
 }
 
 // ============================================================================
@@ -565,7 +713,7 @@ impl VpioLoopbackDriver {
 }
 
 // ============================================================================
-// macOS CoreAudio AudioUnit VoiceProcessingIO C-FFI (Zero External Crates)
+// macOS CoreAudio VoiceProcessingIO + Dual-HALOutput C-FFI (Zero External Crates)
 // ============================================================================
 
 #[cfg(target_os = "macos")]
@@ -573,17 +721,23 @@ mod coreaudio_ffi {
     use std::{
         ffi::c_void,
         ptr,
-        sync::{Arc, atomic::Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Instant,
     };
 
     use super::{
-        BoundedPlaybackRing, BoundedUplinkChunkRing, CaptureStage,
-        DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ, MacOsVpioConfig,
+        AUVoiceIOOtherAudioDuckingConfiguration, AudioObjectPropertyAddress, BoundedPlaybackRing,
+        BoundedUplinkChunkRing, CaptureStage, DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ,
+        K_AU_VOICE_IO_PROPERTY_OTHER_AUDIO_DUCKING_CONFIGURATION, MacOsAecMode, MacOsVpioConfig,
+        downmix_interleaved_to_mono, expand_mono_to_interleaved,
     };
     use crate::error::{DuplexError, Result};
 
     type OSStatus = i32;
+    type AudioObjectID = u32;
     type AudioComponent = *mut c_void;
     type AudioComponentInstance = *mut c_void;
     type AudioUnit = AudioComponentInstance;
@@ -597,6 +751,7 @@ mod coreaudio_ffi {
     }
 
     const K_AUDIO_UNIT_TYPE_OUTPUT: u32 = fourcc(b"auou");
+    const K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT: u32 = fourcc(b"ahal");
     const K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO: u32 = fourcc(b"vpio");
     const K_AUDIO_UNIT_MANUFACTURER_APPLE: u32 = fourcc(b"appl");
 
@@ -606,10 +761,18 @@ mod coreaudio_ffi {
 
     const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: AudioUnitPropertyID = 8;
     const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: AudioUnitPropertyID = 23;
+    const K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE: AudioUnitPropertyID = 2000;
     const K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO: AudioUnitPropertyID = 2003;
     const K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK: AudioUnitPropertyID = 2005;
     const K_AU_VOICE_IO_PROPERTY_BYPASS_VOICE_PROCESSING: AudioUnitPropertyID = 2100;
     const K_AU_VOICE_IO_PROPERTY_VOICE_PROCESSING_ENABLE_AGC: AudioUnitPropertyID = 2101;
+
+    const K_AUDIO_OBJECT_UNKNOWN: AudioObjectID = 0;
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectID = 1;
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = fourcc(b"glob");
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 = fourcc(b"dIn ");
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = fourcc(b"dOut");
 
     const K_AUDIO_FORMAT_LINEAR_PCM: u32 = fourcc(b"lpcm");
     const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
@@ -722,17 +885,47 @@ mod coreaudio_ffi {
         fn AudioOutputUnitStop(ci: AudioUnit) -> OSStatus;
     }
 
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            in_object_id: AudioObjectID,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> OSStatus;
+    }
+
     struct VpioCallbackContext {
         audio_unit: AudioUnit,
         t0: Instant,
         capture: CaptureStage,
         capture_scratch: Box<[f32; MAX_RT_CALLBACK_FRAMES]>,
         downlink_ring: Arc<BoundedPlaybackRing>,
-        stopped: std::sync::atomic::AtomicBool,
+        stopped: AtomicBool,
     }
 
-    // Real-time CoreAudio input callback: pulls hardware-AEC microphone PCM via `AudioUnitRender`
-    // into pre-allocated scratch memory and pushes resampled 16 kHz chunks into the lock-free ring.
+    struct HalInputCallbackContext {
+        audio_unit: AudioUnit,
+        t0: Instant,
+        capture: CaptureStage,
+        input_channels: u32,
+        capture_scratch: Box<[f32]>,
+        mono_scratch: Box<[f32; MAX_RT_CALLBACK_FRAMES]>,
+        stopped: AtomicBool,
+    }
+
+    struct HalOutputCallbackContext {
+        downlink_ring: Arc<BoundedPlaybackRing>,
+        output_channels: u32,
+        render_scratch: Box<[f32; MAX_RT_CALLBACK_FRAMES]>,
+        stopped: AtomicBool,
+    }
+
+    // Real-time CoreAudio VPIO input callback: pulls hardware-AEC microphone PCM via
+    // `AudioUnitRender` into pre-allocated scratch memory and pushes resampled 16 kHz chunks into
+    // the lock-free ring.
     unsafe extern "C" fn vpio_input_callback(
         in_ref_con: *mut c_void,
         io_action_flags: *mut AudioUnitRenderActionFlags,
@@ -780,8 +973,8 @@ mod coreaudio_ffi {
         0
     }
 
-    // Real-time CoreAudio render callback: pulls resampled device-rate playback samples from the
-    // lock-free ring; immediately emits pure silence after `flush_playback`.
+    // Real-time CoreAudio VPIO render callback: pulls resampled device-rate playback samples from
+    // the lock-free ring; immediately emits pure silence after `flush_playback`.
     unsafe extern "C" fn vpio_render_callback(
         in_ref_con: *mut c_void,
         io_action_flags: *mut AudioUnitRenderActionFlags,
@@ -819,28 +1012,225 @@ mod coreaudio_ffi {
         0
     }
 
-    fn check_status(step: &str, status: OSStatus) -> Result<()> {
+    // Real-time CoreAudio HALOutput input callback: pulls raw microphone PCM from the dedicated
+    // default-input AUHAL unit (zero voice processing, zero system audio ducking), downmixes to
+    // mono if needed, and feeds the Blackman-sinc anti-aliasing resampler + lock-free uplink ring.
+    unsafe extern "C" fn hal_input_callback(
+        in_ref_con: *mut c_void,
+        io_action_flags: *mut AudioUnitRenderActionFlags,
+        in_time_stamp: *const AudioTimeStamp,
+        in_bus_number: u32,
+        in_number_frames: u32,
+        _io_data: *mut AudioBufferList,
+    ) -> OSStatus {
+        if in_ref_con.is_null() {
+            return -50;
+        }
+        let ctx = unsafe { &mut *(in_ref_con as *mut HalInputCallbackContext) };
+        if ctx.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        let ch = (ctx.input_channels as usize).max(1);
+        let max_frames = (ctx.capture_scratch.len() / ch).min(MAX_RT_CALLBACK_FRAMES);
+        let frames = (in_number_frames as usize).min(max_frames);
+        if frames == 0 {
+            return 0;
+        }
+        let total_samples = frames * ch;
+        let mut abl = AudioBufferList {
+            number_buffers: 1,
+            buffers: [AudioBuffer {
+                number_channels: ctx.input_channels,
+                data_byte_size: (total_samples * std::mem::size_of::<f32>()) as u32,
+                data: ctx.capture_scratch.as_mut_ptr() as *mut c_void,
+            }],
+        };
+        let status = unsafe {
+            AudioUnitRender(
+                ctx.audio_unit,
+                io_action_flags,
+                in_time_stamp,
+                in_bus_number,
+                frames as u32,
+                &mut abl,
+            )
+        };
+        if status != 0 {
+            return status;
+        }
+        let capture_ts_ms = ctx.t0.elapsed().as_millis() as u64;
+        if ch == 1 {
+            let _ = ctx
+                .capture
+                .ingest_device_frames(&ctx.capture_scratch[..frames], capture_ts_ms);
+        } else {
+            let written = downmix_interleaved_to_mono(
+                &ctx.capture_scratch[..total_samples],
+                ch,
+                &mut ctx.mono_scratch[..frames],
+            );
+            let _ = ctx
+                .capture
+                .ingest_device_frames(&ctx.mono_scratch[..written], capture_ts_ms);
+        }
+        0
+    }
+
+    // Real-time CoreAudio HALOutput render callback: pulls mono playback samples from the
+    // lock-free ring and expands them across all output channels (e.g. L+R stereo) with zero
+    // heap allocation; emits pure silence immediately after `flush_playback`.
+    unsafe extern "C" fn hal_render_callback(
+        in_ref_con: *mut c_void,
+        io_action_flags: *mut AudioUnitRenderActionFlags,
+        _in_time_stamp: *const AudioTimeStamp,
+        _in_bus_number: u32,
+        in_number_frames: u32,
+        io_data: *mut AudioBufferList,
+    ) -> OSStatus {
+        if in_ref_con.is_null() || io_data.is_null() {
+            return -50;
+        }
+        let ctx = unsafe { &mut *(in_ref_con as *mut HalOutputCallbackContext) };
+        let abl = unsafe { &mut *io_data };
+        if abl.number_buffers == 0 {
+            return 0;
+        }
+        let buf = &mut abl.buffers[0];
+        if buf.data.is_null() {
+            return 0;
+        }
+        let ch = (ctx.output_channels as usize).max(1);
+        let max_frames = (buf.data_byte_size as usize) / (std::mem::size_of::<f32>() * ch);
+        let frames = (in_number_frames as usize).min(max_frames);
+        let out_slice =
+            unsafe { std::slice::from_raw_parts_mut(buf.data as *mut f32, frames * ch) };
+        let is_silence = if ctx.stopped.load(Ordering::Acquire) {
+            out_slice.fill(0.0);
+            true
+        } else if ch == 1 {
+            ctx.downlink_ring.pop_render_block(out_slice)
+        } else {
+            let mut all_silence = true;
+            let mut offset = 0usize;
+            while offset < frames {
+                let batch = (frames - offset).min(MAX_RT_CALLBACK_FRAMES);
+                let batch_sil = ctx
+                    .downlink_ring
+                    .pop_render_block(&mut ctx.render_scratch[..batch]);
+                if !batch_sil {
+                    all_silence = false;
+                }
+                let _ = expand_mono_to_interleaved(
+                    &ctx.render_scratch[..batch],
+                    ch,
+                    &mut out_slice[offset * ch..(offset + batch) * ch],
+                );
+                offset += batch;
+            }
+            all_silence
+        };
+        if is_silence && !io_action_flags.is_null() {
+            unsafe {
+                *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE;
+            }
+        }
+        0
+    }
+
+    fn check_status(backend: &str, step: &str, status: OSStatus) -> Result<()> {
         if status == 0 {
             Ok(())
         } else {
             Err(DuplexError::Protocol(format!(
-                "CoreAudio VPIO {step} failed with OSStatus={status}"
+                "CoreAudio {backend} {step} failed with OSStatus={status}"
             )))
         }
     }
 
-    fn mono_f32_asbd(sample_rate_hz: u32) -> AudioStreamBasicDescription {
+    fn interleaved_f32_asbd(sample_rate_hz: u32, channels: u32) -> AudioStreamBasicDescription {
+        let ch = channels.max(1);
+        let bpf = 4 * ch;
         AudioStreamBasicDescription {
             sample_rate: f64::from(sample_rate_hz),
             format_id: K_AUDIO_FORMAT_LINEAR_PCM,
             format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
-            bytes_per_packet: 4,
+            bytes_per_packet: bpf,
             frames_per_packet: 1,
-            bytes_per_frame: 4,
-            channels_per_frame: 1,
+            bytes_per_frame: bpf,
+            channels_per_frame: ch,
             bits_per_channel: 32,
             reserved: 0,
         }
+    }
+
+    fn mono_f32_asbd(sample_rate_hz: u32) -> AudioStreamBasicDescription {
+        interleaved_f32_asbd(sample_rate_hz, 1)
+    }
+
+    fn playback_ring_for_rate(
+        output_sr_hz: u32,
+        playback_buffer_ms: u32,
+    ) -> Arc<BoundedPlaybackRing> {
+        let cap =
+            ((u64::from(output_sr_hz) * u64::from(playback_buffer_ms.max(200))) / 1_000) as usize;
+        Arc::new(BoundedPlaybackRing::new(cap.max(4096)))
+    }
+
+    fn query_default_audio_device(selector: u32, role: &str) -> Result<AudioObjectID> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: selector,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut dev_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+        let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                ptr::null(),
+                &mut size,
+                (&mut dev_id as *mut AudioObjectID).cast::<c_void>(),
+            )
+        };
+        check_status("HALOutput", &format!("query default {role} device"), status)?;
+        if dev_id == K_AUDIO_OBJECT_UNKNOWN {
+            return Err(DuplexError::Protocol(format!(
+                "CoreAudio HALOutput no default {role} device available (AudioObjectID=0)"
+            )));
+        }
+        Ok(dev_id)
+    }
+
+    fn query_hw_stream_format(
+        au: AudioUnit,
+        scope: AudioUnitScope,
+        bus: AudioUnitElement,
+    ) -> (u32, u32) {
+        let mut hw_asbd = AudioStreamBasicDescription::default();
+        let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+        let st = unsafe {
+            AudioUnitGetProperty(
+                au,
+                K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                scope,
+                bus,
+                (&mut hw_asbd as *mut AudioStreamBasicDescription).cast::<c_void>(),
+                &mut size,
+            )
+        };
+        let sr = if st == 0 && hw_asbd.sample_rate.is_finite() && hw_asbd.sample_rate >= 8_000.0 {
+            hw_asbd.sample_rate.round() as u32
+        } else {
+            DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ
+        };
+        let ch = if st == 0 && hw_asbd.channels_per_frame >= 1 {
+            hw_asbd.channels_per_frame
+        } else {
+            1
+        };
+        (sr, ch)
     }
 
     /// Owns a live running macOS `kAudioUnitSubType_VoiceProcessingIO` AudioUnit and its pinned
@@ -859,12 +1249,11 @@ mod coreaudio_ffi {
     unsafe impl Send for LiveVpioUnit {}
 
     impl LiveVpioUnit {
-        pub(super) fn start(
+        fn start(
             config: &MacOsVpioConfig,
             t0: Instant,
             uplink_ring: Arc<BoundedUplinkChunkRing>,
-            downlink_ring: Arc<BoundedPlaybackRing>,
-        ) -> Result<(Self, u32)> {
+        ) -> Result<(Self, u32, Arc<BoundedPlaybackRing>)> {
             let desc = AudioComponentDescription {
                 component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
                 component_sub_type: K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO,
@@ -879,7 +1268,7 @@ mod coreaudio_ffi {
                 ));
             }
             let mut au: AudioUnit = ptr::null_mut();
-            check_status("AudioComponentInstanceNew", unsafe {
+            check_status("VPIO", "AudioComponentInstanceNew", unsafe {
                 AudioComponentInstanceNew(comp, &mut au)
             })?;
 
@@ -892,7 +1281,7 @@ mod coreaudio_ffi {
 
             // Enable microphone input on bus 1 and speaker output on bus 0.
             let enable_io: u32 = 1;
-            check_status("enable input bus 1", unsafe {
+            check_status("VPIO", "enable input bus 1", unsafe {
                 AudioUnitSetProperty(
                     guard.audio_unit,
                     K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
@@ -902,7 +1291,7 @@ mod coreaudio_ffi {
                     std::mem::size_of::<u32>() as u32,
                 )
             })?;
-            check_status("enable output bus 0", unsafe {
+            check_status("VPIO", "enable output bus 0", unsafe {
                 AudioUnitSetProperty(
                     guard.audio_unit,
                     K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
@@ -941,27 +1330,12 @@ mod coreaudio_ffi {
             let device_sr = if let Some(explicit_sr) = config.device_sample_rate_hz {
                 explicit_sr
             } else {
-                let mut hw_asbd = AudioStreamBasicDescription::default();
-                let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
-                let st = unsafe {
-                    AudioUnitGetProperty(
-                        guard.audio_unit,
-                        K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
-                        K_AUDIO_UNIT_SCOPE_INPUT,
-                        1,
-                        (&mut hw_asbd as *mut AudioStreamBasicDescription).cast::<c_void>(),
-                        &mut size,
-                    )
-                };
-                if st == 0 && hw_asbd.sample_rate.is_finite() && hw_asbd.sample_rate >= 8_000.0 {
-                    hw_asbd.sample_rate.round() as u32
-                } else {
-                    DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ
-                }
+                query_hw_stream_format(guard.audio_unit, K_AUDIO_UNIT_SCOPE_INPUT, 1).0
             };
 
             let client_asbd = mono_f32_asbd(device_sr);
             check_status(
+                "VPIO",
                 "set capture client stream format (bus 1 output scope)",
                 unsafe {
                     AudioUnitSetProperty(
@@ -975,6 +1349,7 @@ mod coreaudio_ffi {
                 },
             )?;
             check_status(
+                "VPIO",
                 "set playback client stream format (bus 0 input scope)",
                 unsafe {
                     AudioUnitSetProperty(
@@ -988,14 +1363,15 @@ mod coreaudio_ffi {
                 },
             )?;
 
+            let downlink_ring = playback_ring_for_rate(device_sr, config.playback_buffer_ms);
             let capture_stage = CaptureStage::new(device_sr, uplink_ring)?;
             let ctx = Box::new(VpioCallbackContext {
                 audio_unit: guard.audio_unit,
                 t0,
                 capture: capture_stage,
                 capture_scratch: Box::new([0.0_f32; MAX_RT_CALLBACK_FRAMES]),
-                downlink_ring,
-                stopped: std::sync::atomic::AtomicBool::new(false),
+                downlink_ring: Arc::clone(&downlink_ring),
+                stopped: AtomicBool::new(false),
             });
             guard.ctx_ptr = Box::into_raw(ctx);
 
@@ -1003,7 +1379,7 @@ mod coreaudio_ffi {
                 input_proc: Some(vpio_input_callback),
                 input_proc_ref_con: guard.ctx_ptr.cast::<c_void>(),
             };
-            check_status("set VPIO input callback", unsafe {
+            check_status("VPIO", "set VPIO input callback", unsafe {
                 AudioUnitSetProperty(
                     guard.audio_unit,
                     K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK,
@@ -1018,7 +1394,7 @@ mod coreaudio_ffi {
                 input_proc: Some(vpio_render_callback),
                 input_proc_ref_con: guard.ctx_ptr.cast::<c_void>(),
             };
-            check_status("set VPIO render callback", unsafe {
+            check_status("VPIO", "set VPIO render callback", unsafe {
                 AudioUnitSetProperty(
                     guard.audio_unit,
                     K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
@@ -1029,17 +1405,41 @@ mod coreaudio_ffi {
                 )
             })?;
 
-            check_status("AudioUnitInitialize", unsafe {
+            check_status("VPIO", "AudioUnitInitialize", unsafe {
                 AudioUnitInitialize(guard.audio_unit)
             })?;
             guard.initialized = true;
 
-            check_status("AudioOutputUnitStart", unsafe {
+            // macOS 14+ minimal other-audio ducking (fail-open on older macOS / unsupported units).
+            let ducking_cfg = AUVoiceIOOtherAudioDuckingConfiguration::minimal_ducking();
+            let ducking_status = unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AU_VOICE_IO_PROPERTY_OTHER_AUDIO_DUCKING_CONFIGURATION,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&ducking_cfg as *const AUVoiceIOOtherAudioDuckingConfiguration)
+                        .cast::<c_void>(),
+                    std::mem::size_of::<AUVoiceIOOtherAudioDuckingConfiguration>() as u32,
+                )
+            };
+            if ducking_status == 0 {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] VPIO OtherAudioDuckingConfiguration set OK (mEnableAdvancedDucking=true, mDuckingLevel=Min/{}, OSStatus=0)",
+                    ducking_cfg.m_ducking_level
+                );
+            } else {
+                eprintln!(
+                    "[lfm3-duplex/coreaudio] WARN: VPIO OtherAudioDuckingConfiguration rejected/unsupported (OSStatus={ducking_status}); continuing fail-open with system default ducking"
+                );
+            }
+
+            check_status("VPIO", "AudioOutputUnitStart", unsafe {
                 AudioOutputUnitStart(guard.audio_unit)
             })?;
             guard.started = true;
 
-            Ok((guard, device_sr))
+            Ok((guard, device_sr, downlink_ring))
         }
     }
 
@@ -1070,16 +1470,463 @@ mod coreaudio_ffi {
             }
         }
     }
+
+    /// Owns an input-only `kAudioUnitSubType_HALOutput` AudioUnit bound to
+    /// `kAudioHardwarePropertyDefaultInputDevice`.
+    struct LiveHalInputUnit {
+        audio_unit: AudioUnit,
+        ctx_ptr: *mut HalInputCallbackContext,
+        initialized: bool,
+        started: bool,
+    }
+
+    // SAFETY: `LiveHalInputUnit` exclusively owns its AudioUnit and heap-pinned callback context;
+    // `Drop` enforces stop -> uninitialize -> dispose before freeing `ctx_ptr`.
+    unsafe impl Send for LiveHalInputUnit {}
+
+    impl LiveHalInputUnit {
+        fn start(
+            input_dev_id: AudioObjectID,
+            config: &MacOsVpioConfig,
+            t0: Instant,
+            uplink_ring: Arc<BoundedUplinkChunkRing>,
+        ) -> Result<(Self, u32, u32)> {
+            let desc = AudioComponentDescription {
+                component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
+                component_sub_type: K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT,
+                component_manufacturer: K_AUDIO_UNIT_MANUFACTURER_APPLE,
+                component_flags: 0,
+                component_flags_mask: 0,
+            };
+            let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &desc) };
+            if comp.is_null() {
+                return Err(DuplexError::Protocol(
+                    "CoreAudio kAudioUnitSubType_HALOutput component not found (input)".into(),
+                ));
+            }
+            let mut au: AudioUnit = ptr::null_mut();
+            check_status("HALOutput-input", "AudioComponentInstanceNew", unsafe {
+                AudioComponentInstanceNew(comp, &mut au)
+            })?;
+
+            let mut guard = Self {
+                audio_unit: au,
+                ctx_ptr: ptr::null_mut(),
+                initialized: false,
+                started: false,
+            };
+
+            // Must enable input bus 1 and disable output bus 0 BEFORE binding an input-only device.
+            let enable: u32 = 1;
+            let disable: u32 = 0;
+            check_status("HALOutput-input", "enable input bus 1", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_INPUT,
+                    1,
+                    (&enable as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            })?;
+            check_status("HALOutput-input", "disable output bus 0", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_OUTPUT,
+                    0,
+                    (&disable as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            })?;
+            check_status("HALOutput-input", "bind default input device", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&input_dev_id as *const AudioObjectID).cast::<c_void>(),
+                    std::mem::size_of::<AudioObjectID>() as u32,
+                )
+            })?;
+
+            let (hw_in_sr, hw_in_ch) =
+                query_hw_stream_format(guard.audio_unit, K_AUDIO_UNIT_SCOPE_INPUT, 1);
+            let target_sr = config.device_sample_rate_hz.unwrap_or(hw_in_sr);
+
+            // AUHAL input bus 1 prefers matching hardware sample rate; try requested SR mono first,
+            // fall back cleanly to native hardware SR / native channel count if rejected.
+            let (actual_sr, actual_ch) = {
+                let try_set = |sr: u32, ch: u32| -> OSStatus {
+                    let asbd = interleaved_f32_asbd(sr, ch);
+                    unsafe {
+                        AudioUnitSetProperty(
+                            guard.audio_unit,
+                            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                            K_AUDIO_UNIT_SCOPE_OUTPUT,
+                            1,
+                            (&asbd as *const AudioStreamBasicDescription).cast::<c_void>(),
+                            std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+                        )
+                    }
+                };
+                let mut st = try_set(target_sr, 1);
+                let mut chosen = (target_sr, 1u32);
+                if st != 0 && target_sr != hw_in_sr {
+                    eprintln!(
+                        "[lfm3-duplex/coreaudio] WARN: HALOutput input rejected explicit sr={target_sr}Hz (OSStatus={st}); falling back to hardware sr={hw_in_sr}Hz"
+                    );
+                    st = try_set(hw_in_sr, 1);
+                    chosen = (hw_in_sr, 1);
+                }
+                if st != 0 && hw_in_ch > 1 {
+                    st = try_set(chosen.0, hw_in_ch);
+                    chosen.1 = hw_in_ch;
+                }
+                check_status(
+                    "HALOutput-input",
+                    "set capture client stream format (bus 1 output scope)",
+                    st,
+                )?;
+                chosen
+            };
+
+            let capture_stage = CaptureStage::new(actual_sr, uplink_ring)?;
+            let scratch_len = MAX_RT_CALLBACK_FRAMES * (actual_ch as usize).max(1);
+            let ctx = Box::new(HalInputCallbackContext {
+                audio_unit: guard.audio_unit,
+                t0,
+                capture: capture_stage,
+                input_channels: actual_ch,
+                capture_scratch: vec![0.0_f32; scratch_len].into_boxed_slice(),
+                mono_scratch: Box::new([0.0_f32; MAX_RT_CALLBACK_FRAMES]),
+                stopped: AtomicBool::new(false),
+            });
+            guard.ctx_ptr = Box::into_raw(ctx);
+
+            let input_cb = AURenderCallbackStruct {
+                input_proc: Some(hal_input_callback),
+                input_proc_ref_con: guard.ctx_ptr.cast::<c_void>(),
+            };
+            check_status("HALOutput-input", "set input callback", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&input_cb as *const AURenderCallbackStruct).cast::<c_void>(),
+                    std::mem::size_of::<AURenderCallbackStruct>() as u32,
+                )
+            })?;
+
+            check_status("HALOutput-input", "AudioUnitInitialize", unsafe {
+                AudioUnitInitialize(guard.audio_unit)
+            })?;
+            guard.initialized = true;
+
+            check_status("HALOutput-input", "AudioOutputUnitStart", unsafe {
+                AudioOutputUnitStart(guard.audio_unit)
+            })?;
+            guard.started = true;
+
+            Ok((guard, actual_sr, actual_ch))
+        }
+    }
+
+    impl Drop for LiveHalInputUnit {
+        fn drop(&mut self) {
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    (*self.ctx_ptr).stopped.store(true, Ordering::Release);
+                }
+            }
+            if self.started {
+                let _ = unsafe { AudioOutputUnitStop(self.audio_unit) };
+                self.started = false;
+            }
+            if self.initialized {
+                let _ = unsafe { AudioUnitUninitialize(self.audio_unit) };
+                self.initialized = false;
+            }
+            if !self.audio_unit.is_null() {
+                let _ = unsafe { AudioComponentInstanceDispose(self.audio_unit) };
+                self.audio_unit = ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Owns an output-only `kAudioUnitSubType_HALOutput` AudioUnit bound to
+    /// `kAudioHardwarePropertyDefaultOutputDevice`.
+    struct LiveHalOutputUnit {
+        audio_unit: AudioUnit,
+        ctx_ptr: *mut HalOutputCallbackContext,
+        initialized: bool,
+        started: bool,
+    }
+
+    // SAFETY: `LiveHalOutputUnit` exclusively owns its AudioUnit and heap-pinned callback context;
+    // `Drop` enforces stop -> uninitialize -> dispose before freeing `ctx_ptr`.
+    unsafe impl Send for LiveHalOutputUnit {}
+
+    impl LiveHalOutputUnit {
+        fn start(
+            output_dev_id: AudioObjectID,
+            config: &MacOsVpioConfig,
+        ) -> Result<(Self, u32, u32, Arc<BoundedPlaybackRing>)> {
+            let desc = AudioComponentDescription {
+                component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
+                component_sub_type: K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT,
+                component_manufacturer: K_AUDIO_UNIT_MANUFACTURER_APPLE,
+                component_flags: 0,
+                component_flags_mask: 0,
+            };
+            let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &desc) };
+            if comp.is_null() {
+                return Err(DuplexError::Protocol(
+                    "CoreAudio kAudioUnitSubType_HALOutput component not found (output)".into(),
+                ));
+            }
+            let mut au: AudioUnit = ptr::null_mut();
+            check_status("HALOutput-output", "AudioComponentInstanceNew", unsafe {
+                AudioComponentInstanceNew(comp, &mut au)
+            })?;
+
+            let mut guard = Self {
+                audio_unit: au,
+                ctx_ptr: ptr::null_mut(),
+                initialized: false,
+                started: false,
+            };
+
+            // Enable output bus 0 and disable input bus 1 BEFORE binding an output-only device.
+            let enable: u32 = 1;
+            let disable: u32 = 0;
+            check_status("HALOutput-output", "enable output bus 0", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_OUTPUT,
+                    0,
+                    (&enable as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            })?;
+            check_status("HALOutput-output", "disable input bus 1", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_INPUT,
+                    1,
+                    (&disable as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            })?;
+            check_status("HALOutput-output", "bind default output device", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&output_dev_id as *const AudioObjectID).cast::<c_void>(),
+                    std::mem::size_of::<AudioObjectID>() as u32,
+                )
+            })?;
+
+            let (hw_out_sr, hw_out_ch) =
+                query_hw_stream_format(guard.audio_unit, K_AUDIO_UNIT_SCOPE_OUTPUT, 0);
+            let target_sr = config.device_sample_rate_hz.unwrap_or(hw_out_sr);
+            // Prefer 2-channel stereo interleaved on >=2ch output devices so mono assistant voice
+            // plays evenly across both Left and Right channels.
+            let preferred_ch = if hw_out_ch >= 2 { 2 } else { 1 };
+
+            let (actual_sr, actual_ch) = {
+                let try_set = |sr: u32, ch: u32| -> OSStatus {
+                    let asbd = interleaved_f32_asbd(sr, ch);
+                    unsafe {
+                        AudioUnitSetProperty(
+                            guard.audio_unit,
+                            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                            K_AUDIO_UNIT_SCOPE_INPUT,
+                            0,
+                            (&asbd as *const AudioStreamBasicDescription).cast::<c_void>(),
+                            std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+                        )
+                    }
+                };
+                let mut st = try_set(target_sr, preferred_ch);
+                let mut chosen = (target_sr, preferred_ch);
+                if st != 0 && target_sr != hw_out_sr {
+                    eprintln!(
+                        "[lfm3-duplex/coreaudio] WARN: HALOutput output rejected explicit sr={target_sr}Hz (OSStatus={st}); falling back to hardware sr={hw_out_sr}Hz"
+                    );
+                    st = try_set(hw_out_sr, preferred_ch);
+                    chosen = (hw_out_sr, preferred_ch);
+                }
+                if st != 0 && preferred_ch != 1 {
+                    st = try_set(chosen.0, 1);
+                    chosen.1 = 1;
+                }
+                check_status(
+                    "HALOutput-output",
+                    "set playback client stream format (bus 0 input scope)",
+                    st,
+                )?;
+                chosen
+            };
+
+            let downlink_ring = playback_ring_for_rate(actual_sr, config.playback_buffer_ms);
+            let ctx = Box::new(HalOutputCallbackContext {
+                downlink_ring: Arc::clone(&downlink_ring),
+                output_channels: actual_ch,
+                render_scratch: Box::new([0.0_f32; MAX_RT_CALLBACK_FRAMES]),
+                stopped: AtomicBool::new(false),
+            });
+            guard.ctx_ptr = Box::into_raw(ctx);
+
+            let render_cb = AURenderCallbackStruct {
+                input_proc: Some(hal_render_callback),
+                input_proc_ref_con: guard.ctx_ptr.cast::<c_void>(),
+            };
+            check_status("HALOutput-output", "set render callback", unsafe {
+                AudioUnitSetProperty(
+                    guard.audio_unit,
+                    K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
+                    K_AUDIO_UNIT_SCOPE_INPUT,
+                    0,
+                    (&render_cb as *const AURenderCallbackStruct).cast::<c_void>(),
+                    std::mem::size_of::<AURenderCallbackStruct>() as u32,
+                )
+            })?;
+
+            check_status("HALOutput-output", "AudioUnitInitialize", unsafe {
+                AudioUnitInitialize(guard.audio_unit)
+            })?;
+            guard.initialized = true;
+
+            check_status("HALOutput-output", "AudioOutputUnitStart", unsafe {
+                AudioOutputUnitStart(guard.audio_unit)
+            })?;
+            guard.started = true;
+
+            Ok((guard, actual_sr, actual_ch, downlink_ring))
+        }
+    }
+
+    impl Drop for LiveHalOutputUnit {
+        fn drop(&mut self) {
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    (*self.ctx_ptr).stopped.store(true, Ordering::Release);
+                }
+            }
+            if self.started {
+                let _ = unsafe { AudioOutputUnitStop(self.audio_unit) };
+                self.started = false;
+            }
+            if self.initialized {
+                let _ = unsafe { AudioUnitUninitialize(self.audio_unit) };
+                self.initialized = false;
+            }
+            if !self.audio_unit.is_null() {
+                let _ = unsafe { AudioComponentInstanceDispose(self.audio_unit) };
+                self.audio_unit = ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Dual independent `kAudioUnitSubType_HALOutput` units (input + output) supporting arbitrary
+    /// mismatched default input/output devices with 0 dB zero system-audio ducking.
+    pub(super) struct LiveHalDualUnit {
+        _input: LiveHalInputUnit,
+        _output: LiveHalOutputUnit,
+    }
+
+    impl LiveHalDualUnit {
+        fn start(
+            config: &MacOsVpioConfig,
+            t0: Instant,
+            uplink_ring: Arc<BoundedUplinkChunkRing>,
+        ) -> Result<(Self, u32, u32, Arc<BoundedPlaybackRing>)> {
+            let input_dev_id = query_default_audio_device(
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+                "input",
+            )?;
+            let output_dev_id = query_default_audio_device(
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                "output",
+            )?;
+
+            let (input_unit, in_sr, in_ch) =
+                LiveHalInputUnit::start(input_dev_id, config, t0, uplink_ring)?;
+            let (output_unit, out_sr, out_ch, downlink_ring) =
+                LiveHalOutputUnit::start(output_dev_id, config)?;
+
+            eprintln!(
+                "[lfm3-duplex/coreaudio] HALOutput dual-device opened OK (0 dB zero-ducking, OSStatus=0): input_dev_id={input_dev_id} sr={in_sr}Hz ch={in_ch}, output_dev_id={output_dev_id} sr={out_sr}Hz ch={out_ch}"
+            );
+
+            Ok((
+                Self {
+                    _input: input_unit,
+                    _output: output_unit,
+                },
+                in_sr,
+                out_sr,
+                downlink_ring,
+            ))
+        }
+    }
+
+    pub(super) enum LiveCoreAudioUnit {
+        Vpio { _unit: LiveVpioUnit },
+        Hal { _unit: LiveHalDualUnit },
+    }
+
+    impl LiveCoreAudioUnit {
+        pub(super) fn start(
+            config: &MacOsVpioConfig,
+            t0: Instant,
+            uplink_ring: Arc<BoundedUplinkChunkRing>,
+        ) -> Result<(Self, u32, u32, Arc<BoundedPlaybackRing>)> {
+            match config.aec_mode {
+                MacOsAecMode::Vpio => {
+                    let (unit, sr, downlink_ring) = LiveVpioUnit::start(config, t0, uplink_ring)?;
+                    Ok((Self::Vpio { _unit: unit }, sr, sr, downlink_ring))
+                }
+                MacOsAecMode::Hal => {
+                    let (unit, in_sr, out_sr, downlink_ring) =
+                        LiveHalDualUnit::start(config, t0, uplink_ring)?;
+                    Ok((Self::Hal { _unit: unit }, in_sr, out_sr, downlink_ring))
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
 // MacOsCoreAudioVpioAdapter (DuplexAudioTransport Implementation)
 // ============================================================================
 
-/// Native macOS CoreAudio `VoiceProcessingIO` full-duplex [`DuplexAudioTransport`] adapter.
+/// Native macOS CoreAudio full-duplex [`DuplexAudioTransport`] adapter supporting both
+/// `VoiceProcessingIO` (`MacOsAecMode::Vpio`) and dual-device zero-ducking `HALOutput`
+/// (`MacOsAecMode::Hal`).
 ///
-/// - On macOS: `MacOsCoreAudioVpioAdapter::open(config)` starts a real `kAudioUnitSubType_VoiceProcessingIO`
-///   unit with hardware AEC, anti-aliasing resampling (`device_sr <-> 16k/24k`), bounded non-blocking
+/// - On macOS: `MacOsCoreAudioVpioAdapter::open(config)` starts either a
+///   `kAudioUnitSubType_VoiceProcessingIO` unit (with macOS 14+ minimal other-audio ducking) or
+///   two independent `kAudioUnitSubType_HALOutput` units (default input + default output devices,
+///   0 dB zero ducking), sharing the Blackman-sinc anti-aliasing resampler, bounded non-blocking
 ///   uplink ring (`dropped_before` reporting), and atomic `< 10 ms` `flush_playback`.
 /// - On all platforms (including non-macOS CI): `MacOsCoreAudioVpioAdapter::new_offline_loopback(config)`
 ///   constructs the exact same adapter backed by a deterministic [`VpioLoopbackDriver`].
@@ -1093,38 +1940,29 @@ pub struct MacOsCoreAudioVpioAdapter {
     closed: Arc<AtomicBool>,
     next_seq: u64,
     #[cfg(target_os = "macos")]
-    _live_unit: Option<coreaudio_ffi::LiveVpioUnit>,
+    _live_unit: Option<coreaudio_ffi::LiveCoreAudioUnit>,
 }
 
 impl MacOsCoreAudioVpioAdapter {
-    /// Opens a live macOS CoreAudio `kAudioUnitSubType_VoiceProcessingIO` hardware AEC full-duplex
-    /// stream (macOS only; returns a clear error on non-macOS platforms).
+    /// Opens a live macOS CoreAudio full-duplex stream (`Vpio` or dual-device `Hal`; macOS only,
+    /// returns a clear error on non-macOS platforms).
     #[cfg(target_os = "macos")]
     pub fn open(config: MacOsVpioConfig) -> Result<Self> {
         let uplink_cap = config.uplink_capacity_chunks.max(1);
-        let probe_sr = config
-            .device_sample_rate_hz
-            .unwrap_or(DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ);
-        let playback_cap_samples = ((u64::from(probe_sr)
-            * u64::from(config.playback_buffer_ms.max(200)))
-            / 1_000) as usize;
         let uplink_ring = Arc::new(BoundedUplinkChunkRing::new(uplink_cap));
-        let downlink_ring = Arc::new(BoundedPlaybackRing::new(playback_cap_samples.max(4096)));
         let t0 = Instant::now();
 
-        let (live_unit, actual_device_sr) = coreaudio_ffi::LiveVpioUnit::start(
-            &config,
-            t0,
-            Arc::clone(&uplink_ring),
-            Arc::clone(&downlink_ring),
-        )?;
-        let playback_resampler =
-            AntiAliasingResampler::new(AUDIO_OUT_SAMPLE_RATE, actual_device_sr)?;
+        let (live_unit, input_sr, output_sr, downlink_ring) =
+            coreaudio_ffi::LiveCoreAudioUnit::start(&config, t0, Arc::clone(&uplink_ring))?;
+        let playback_resampler = AntiAliasingResampler::new(AUDIO_OUT_SAMPLE_RATE, output_sr)?;
         let (_ctrl_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let is_vpio = matches!(config.aec_mode, MacOsAecMode::Vpio);
         let info = MacOsVpioInfo {
-            device_sample_rate_hz: actual_device_sr,
-            hardware_aec_enabled: config.enable_hardware_aec,
-            vpio_agc_enabled: config.enable_vpio_agc,
+            aec_mode: config.aec_mode,
+            device_sample_rate_hz: input_sr,
+            output_sample_rate_hz: output_sr,
+            hardware_aec_enabled: is_vpio && config.enable_hardware_aec,
+            vpio_agc_enabled: is_vpio && config.enable_vpio_agc,
             uplink_capacity_chunks: uplink_cap,
             playback_capacity_samples: downlink_ring.capacity(),
             is_live_hardware: true,
@@ -1144,14 +1982,15 @@ impl MacOsCoreAudioVpioAdapter {
 
     /// Non-macOS conditional compilation stub keeping cross-platform builds clean.
     #[cfg(not(target_os = "macos"))]
-    pub fn open(_config: MacOsVpioConfig) -> Result<Self> {
-        Err(DuplexError::Protocol(
-            "MacOsCoreAudioVpioAdapter::open requires macOS CoreAudio VoiceProcessingIO".into(),
-        ))
+    pub fn open(config: MacOsVpioConfig) -> Result<Self> {
+        Err(DuplexError::Protocol(format!(
+            "MacOsCoreAudioVpioAdapter::open (--aec-mode {}) requires macOS CoreAudio",
+            config.aec_mode.as_str()
+        )))
     }
 
     /// Constructs a hardware-free offline loopback adapter sharing the exact same resampler,
-    /// bounded uplink ring, and atomic-flush playback ring as live CoreAudio VPIO.
+    /// bounded uplink ring, and atomic-flush playback ring as live CoreAudio VPIO / HALOutput.
     pub fn new_offline_loopback(config: MacOsVpioConfig) -> Result<(Self, VpioLoopbackDriver)> {
         let device_sr = config
             .device_sample_rate_hz
@@ -1167,11 +2006,14 @@ impl MacOsCoreAudioVpioAdapter {
         let uplink_notify = Arc::new(Notify::new());
         let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
+        let is_vpio = matches!(config.aec_mode, MacOsAecMode::Vpio);
 
         let info = MacOsVpioInfo {
+            aec_mode: config.aec_mode,
             device_sample_rate_hz: device_sr,
-            hardware_aec_enabled: config.enable_hardware_aec,
-            vpio_agc_enabled: config.enable_vpio_agc,
+            output_sample_rate_hz: device_sr,
+            hardware_aec_enabled: is_vpio && config.enable_hardware_aec,
+            vpio_agc_enabled: is_vpio && config.enable_vpio_agc,
             uplink_capacity_chunks: uplink_cap,
             playback_capacity_samples: downlink_ring.capacity(),
             is_live_hardware: false,
@@ -1363,9 +2205,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn au_voice_io_other_audio_ducking_configuration_matches_macos_sdk_c_abi() {
+        // Verified against macOS SDK `AudioToolbox.framework/Headers/AudioUnitProperties.h`
+        // and `CoreAudio.framework/Headers/AudioHardwareBase.h`.
+        assert_eq!(
+            K_AU_VOICE_IO_PROPERTY_OTHER_AUDIO_DUCKING_CONFIGURATION,
+            2108
+        );
+        assert_eq!(K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_DEFAULT, 0);
+        assert_eq!(K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MIN, 10);
+        assert_eq!(K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MID, 20);
+        assert_eq!(K_AU_VOICE_IO_OTHER_AUDIO_DUCKING_LEVEL_MAX, 30);
+
+        assert_eq!(
+            std::mem::size_of::<AUVoiceIOOtherAudioDuckingConfiguration>(),
+            8
+        );
+        assert_eq!(
+            std::mem::align_of::<AUVoiceIOOtherAudioDuckingConfiguration>(),
+            4
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                AUVoiceIOOtherAudioDuckingConfiguration,
+                m_enable_advanced_ducking
+            ),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(AUVoiceIOOtherAudioDuckingConfiguration, m_ducking_level),
+            4
+        );
+
+        let minimal = AUVoiceIOOtherAudioDuckingConfiguration::minimal_ducking();
+        assert_eq!(minimal.m_enable_advanced_ducking, 1);
+        assert_eq!(minimal.m_ducking_level, 10);
+
+        assert_eq!(std::mem::size_of::<AudioObjectPropertyAddress>(), 12);
+        assert_eq!(std::mem::align_of::<AudioObjectPropertyAddress>(), 4);
+        assert_eq!(
+            std::mem::offset_of!(AudioObjectPropertyAddress, m_selector),
+            0
+        );
+        assert_eq!(std::mem::offset_of!(AudioObjectPropertyAddress, m_scope), 4);
+        assert_eq!(
+            std::mem::offset_of!(AudioObjectPropertyAddress, m_element),
+            8
+        );
+    }
+
+    #[test]
+    fn hal_channel_downmix_and_stereo_expansion_preserve_mono_signal() {
+        let stereo_in = [0.2_f32, 0.6, -0.4, 0.4, 0.8, 0.8];
+        let mut mono_out = [0.0_f32; 3];
+        let n_down = downmix_interleaved_to_mono(&stereo_in, 2, &mut mono_out);
+        assert_eq!(n_down, 3);
+        assert!((mono_out[0] - 0.4).abs() < 1e-6);
+        assert!(mono_out[1].abs() < 1e-6);
+        assert!((mono_out[2] - 0.8).abs() < 1e-6);
+
+        let mut stereo_out = [0.0_f32; 6];
+        let n_up = expand_mono_to_interleaved(&mono_out, 2, &mut stereo_out);
+        assert_eq!(n_up, 3);
+        assert!((stereo_out[0] - 0.4).abs() < 1e-6);
+        assert!((stereo_out[1] - 0.4).abs() < 1e-6);
+        assert!(stereo_out[2].abs() < 1e-6);
+        assert!(stereo_out[3].abs() < 1e-6);
+        assert!((stereo_out[4] - 0.8).abs() < 1e-6);
+        assert!((stereo_out[5] - 0.8).abs() < 1e-6);
+    }
+
     #[tokio::test]
     async fn offline_vpio_loopback_enforces_seq_backpressure_and_atomic_flush() {
         let cfg = MacOsVpioConfig {
+            aec_mode: MacOsAecMode::Vpio,
             device_sample_rate_hz: Some(48_000),
             enable_hardware_aec: true,
             enable_vpio_agc: false,
@@ -1374,6 +2288,8 @@ mod tests {
         };
         let (mut adapter, mut driver) =
             MacOsCoreAudioVpioAdapter::new_offline_loopback(cfg).unwrap();
+        assert_eq!(adapter.info().aec_mode, MacOsAecMode::Vpio);
+        assert!(adapter.info().hardware_aec_enabled);
 
         // Feed 4 * 160 ms of 48 kHz audio (4 * 7,680 samples + filter warmup margin) while consumer
         // is paused -> ring cap=2 accepts 2 chunks and drops 2 chunks non-blocking.
@@ -1477,5 +2393,52 @@ mod tests {
         assert!(driver.playback_buffered_samples() > 0);
         let is_silence_after = driver.pull_speaker_device_pcm(&mut speaker_block);
         assert!(!is_silence_after);
+    }
+
+    #[tokio::test]
+    async fn offline_hal_mode_loopback_reports_zero_hw_aec_and_reuses_rings_and_flush() {
+        let cfg = MacOsVpioConfig {
+            aec_mode: MacOsAecMode::Hal,
+            device_sample_rate_hz: Some(44_100),
+            enable_hardware_aec: true,
+            enable_vpio_agc: true,
+            uplink_capacity_chunks: 2,
+            playback_buffer_ms: 1_000,
+        };
+        let (mut adapter, mut driver) =
+            MacOsCoreAudioVpioAdapter::new_offline_loopback(cfg).unwrap();
+        let info = adapter.info();
+        assert_eq!(info.aec_mode, MacOsAecMode::Hal);
+        assert_eq!(info.device_sample_rate_hz, 44_100);
+        assert_eq!(info.output_sample_rate_hz, 44_100);
+        assert!(!info.hardware_aec_enabled);
+        assert!(!info.vpio_agc_enabled);
+
+        // Push 2 * 160 ms of 44.1 kHz audio (~14,112 samples + warmup margin) -> produces 16 kHz chunk.
+        let audio_44k = vec![0.15_f32; 15_000];
+        let produced = driver.push_mic_device_pcm(&audio_44k, 160);
+        assert!(produced >= 1);
+        let pkt = adapter.recv_uplink().await.unwrap();
+        match pkt {
+            UplinkPacket::AudioChunk { seq, pcm_16k, .. } => {
+                assert_eq!(seq, 1);
+                assert_eq!(pcm_16k.len(), AUDIO_IN_SAMPLES_PER_CHUNK);
+            }
+            other => panic!("expected AudioChunk, got {other:?}"),
+        }
+
+        // Verify 24 kHz -> 44.1 kHz downlink playback + < 10 ms atomic flush.
+        adapter
+            .send_downlink(DownlinkPacket::AudioPcm24k {
+                turn_epoch: 1,
+                pcm_24k: vec![0.3_f32; 3_840],
+            })
+            .await
+            .unwrap();
+        assert!(driver.playback_buffered_samples() > 0);
+        let t0 = Instant::now();
+        adapter.flush_playback(2).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(10));
+        assert_eq!(driver.playback_buffered_samples(), 0);
     }
 }

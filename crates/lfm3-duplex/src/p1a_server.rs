@@ -65,7 +65,7 @@ use crate::{
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
     execution_harness::ExecutionHarness,
-    live_mic::LiveMicConditionerConfig,
+    live_mic::{LiveEchoGuardConfig, LiveMicConditionerConfig},
     live_session::{LiveP1aSession, LiveSessionRuntimeStats},
     macos_vpio::{MacOsCoreAudioVpioAdapter, MacOsVpioConfig},
     mcp_client::McpClientManager,
@@ -1884,6 +1884,16 @@ where
                         capture_ts_ms,
                     } => {
                         chunks_received = chunks_received.saturating_add(1);
+                        if chunks_received == 1 || chunks_received == 10 {
+                            eprintln!(
+                                "[lfm3-duplex live-native] Audio chunk flow verified (chunks_received={}, seq={}, samples={}, capture_ts_ms={}, dropped_before={})",
+                                chunks_received,
+                                seq,
+                                pcm_16k.len(),
+                                capture_ts_ms,
+                                dropped_before,
+                            );
+                        }
                         let outgoing = shell.on_uplink_audio_chunk(
                             seq,
                             dropped_before,
@@ -1943,6 +1953,7 @@ fn bootstrap_p1a_runtime(
     device: Device,
     run_spec: P1aRunSpec,
     live_mic_conditioner: LiveMicConditionerConfig,
+    live_echo_guard: LiveEchoGuardConfig,
     tools_enabled: bool,
     mcp_config: Option<PathBuf>,
     backend_delegation: BackendDelegationConfig,
@@ -2023,6 +2034,7 @@ fn bootstrap_p1a_runtime(
     let worker_device = device;
     let worker_run_spec = run_spec.clone();
     let worker_mic_cfg = live_mic_conditioner;
+    let worker_echo_guard_cfg = live_echo_guard;
     let worker_harness = Arc::clone(&startup_harness);
 
     thread::Builder::new()
@@ -2145,6 +2157,7 @@ fn bootstrap_p1a_runtime(
             ) {
                 Ok(mut s) => {
                     s.set_live_mic_conditioner_config(worker_mic_cfg);
+                    s.set_live_echo_guard_config(worker_echo_guard_cfg);
                     s.set_pre_speak_intercept(unified_pre_speak_active);
                     s
                 }
@@ -2304,6 +2317,7 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         config.device,
         config.run_spec,
         config.live_mic_conditioner,
+        LiveEchoGuardConfig::default(),
         config.tools_enabled,
         config.mcp_config,
         config.backend_delegation,
@@ -2378,6 +2392,10 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let vpio_cfg = config.vpio;
+        let echo_guard_cfg = match vpio_cfg.aec_mode {
+            crate::macos_vpio::MacOsAecMode::Hal => LiveEchoGuardConfig::for_hal_no_aec(),
+            crate::macos_vpio::MacOsAecMode::Vpio => LiveEchoGuardConfig::default(),
+        };
         let boot = bootstrap_p1a_runtime(
             "live-native",
             config.model_dir,
@@ -2385,6 +2403,7 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
             config.device,
             config.run_spec,
             config.live_mic_conditioner,
+            echo_guard_cfg,
             config.tools_enabled,
             config.mcp_config,
             config.backend_delegation,
@@ -2422,12 +2441,17 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
             });
 
             eprintln!(
-                "[lfm3-duplex live-native] Ready (CoreAudio VPIO device_sr={}Hz aec={} agc={} uplink_cap={} playback_cap={} samples, loop_depth={}, tools_enabled={}, tool_count={}, voice_mem={}, log_file={:?})",
+                "[lfm3-duplex live-native] Ready (CoreAudio {} in_sr={}Hz out_sr={}Hz hardware_aec={} vpio_agc={} uplink_cap={} playback_cap={} samples, echo_guard=[min_resid={:.1}dB fast_resid={:.1}dB fast_corr<{:.2}], loop_depth={}, tools_enabled={}, tool_count={}, voice_mem={}, log_file={:?})",
+                info.aec_mode.as_str(),
                 info.device_sample_rate_hz,
+                info.output_sample_rate_hz,
                 info.hardware_aec_enabled,
                 info.vpio_agc_enabled,
                 info.uplink_capacity_chunks,
                 info.playback_capacity_samples,
+                echo_guard_cfg.min_live_barge_resid_rms_db,
+                echo_guard_cfg.fast_barge_resid_rms_db,
+                echo_guard_cfg.fast_barge_max_corr,
                 boot.ready_loop_depth,
                 boot.ready_tools_enabled,
                 boot.ready_tool_count,
@@ -2435,8 +2459,11 @@ pub fn live_native(config: LiveNativeConfig) -> Result<()> {
                 log_file_for_msg,
             );
             println!(
-                "READY native://coreaudio-vpio sr={}Hz aec={}",
-                info.device_sample_rate_hz, info.hardware_aec_enabled
+                "READY native://coreaudio-{} sr={}Hz out_sr={}Hz aec={}",
+                info.aec_mode.as_str(),
+                info.device_sample_rate_hz,
+                info.output_sample_rate_hz,
+                info.hardware_aec_enabled
             );
             let _ = std::io::stdout().flush();
 

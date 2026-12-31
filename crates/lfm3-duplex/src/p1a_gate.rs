@@ -379,6 +379,11 @@ impl CausalAcousticStateV2 {
                     0.65 * prev_nf + 0.35 * rms_db
                 } else if rms_db < prev_nf + 6.0 {
                     0.96 * prev_nf + 0.04 * rms_db
+                } else if rms_db <= -44.0 {
+                    // Bounded slow upward recovery during quiet/non-speech spans (<= -44 dBFS,
+                    // strictly below the voice VAD floor) so an initial digital-silence (-85 dBFS)
+                    // chunk cannot lock noise_floor_db at -85 dBFS and clamp snr_db at 50 dB forever.
+                    0.92 * prev_nf + 0.08 * rms_db
                 } else {
                     prev_nf
                 };
@@ -1569,6 +1574,60 @@ mod tests {
         }
         eprintln!(
             "[Parity OK] max_ac_diff={max_ac_diff:.2e}, max_listen_diff={max_l_diff:.2e}, max_barge_diff={max_b_diff:.2e}"
+        );
+    }
+
+    #[test]
+    fn causal_acoustic_noise_floor_recovers_from_digital_silence_lock_in() {
+        let mut ac = CausalAcousticStateV2::new(AUDIO_IN_SAMPLE_RATE);
+
+        // Initial digital-silence chunk (-85 dBFS) pulls noise_floor_db down to -85 dBFS.
+        let zeros = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
+        let _ = ac.step(&zeros);
+        assert_eq!(ac.noise_floor_db, Some(-85.0));
+
+        // Realistic MacBook Pro quiet room floor (~ -56 dBFS): must smoothly recover upward from
+        // -85 dBFS instead of staying locked at -85 dBFS (which used to clamp snr_db at 50.0 dB).
+        let amp_minus_56 = 10.0_f32.powf(-56.0 / 20.0) * std::f32::consts::SQRT_2;
+        let room_chunk: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                amp_minus_56 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+            })
+            .collect();
+        for _ in 0..45 {
+            let _ = ac.step(&room_chunk);
+        }
+        let recovered_nf = ac.noise_floor_db.expect("noise floor initialized");
+        assert!(
+            (-59.0..=-55.0).contains(&recovered_nf),
+            "expected noise_floor_db to recover toward -56 dBFS, got {recovered_nf:.2} dBFS"
+        );
+        assert!(
+            ac.last_snr_db < 4.0,
+            "room floor SNR should settle near 0..3 dB instead of staying inflated, got {:.2} dB",
+            ac.last_snr_db
+        );
+
+        // Loud -20 dBFS speech chunks (> -44 dBFS) must NOT drag noise_floor_db upward.
+        let amp_minus_20 = 10.0_f32.powf(-20.0 / 20.0) * std::f32::consts::SQRT_2;
+        let speech_chunk: Vec<f32> = (0..AUDIO_IN_SAMPLES_PER_CHUNK)
+            .map(|i| {
+                let t = (i as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                amp_minus_20 * (2.0 * std::f32::consts::PI * 320.0 * t).sin()
+            })
+            .collect();
+        for _ in 0..10 {
+            let _ = ac.step(&speech_chunk);
+        }
+        assert!(
+            (ac.noise_floor_db.unwrap() - recovered_nf).abs() < 1e-4,
+            "speech chunks above -44 dBFS must not pull noise_floor_db upward"
+        );
+        assert!(
+            ac.last_snr_db < 42.0 && ac.last_snr_db > 30.0,
+            "expected realistic ~36 dB speech SNR (not 50 dB clamp), got {:.2} dB",
+            ac.last_snr_db
         );
     }
 }
