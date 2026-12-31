@@ -1,5 +1,7 @@
 # lfm3-duplex 前景 Model Escalation 与统一前置路由
 
+> **修订提示（2026-12-31）**：本 ADR §4 已由 [ADR-0025](0025-lfm3-duplex-unified-execution-acoustic-frontend-and-host-deepening.md) 修订：前景 `Model escalation` 放开直接 HTTP 只读快工具循环（只读/幂等/`<= 2.5 s`/最多 2 轮，遇写或超时自动升级后台 `Backend delegation`），口语仍保持直通隔离 `ClauseAudio`。
+
 2026-12-28：针对 `LFM3-Omni-2B` 本地 **`Front model`** 在复杂推理、长知识问答与开放难问题上能力受限且缺乏自我不确定性校准的问题（Item 166，Q1–Q6），本决策确立前景 **`Model escalation`**、单次统一前置 **`Tool router`**、外部流式分句直通隔离 `ClauseAudio` 纯 `audio` TTS 管道、垫词回声/打断闭环管控以及共享 **`Session summary`** 上下文构造五项协同设计。
 
 ## 决定（Q1–Q6）
