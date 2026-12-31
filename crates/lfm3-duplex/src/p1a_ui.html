@@ -2,101 +2,221 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>LFM3-Duplex P1aContinuous 实时中文全双工语音台</title>
   <style>
     :root {
-      --bg-light: #f5f7fb;
-      --bg-dark: #0b1018;
-      --surface-light: #ffffff;
-      --surface-dark: #141b27;
-      --surface-2-light: #edf1f7;
-      --surface-2-dark: #1d2637;
-      --border-light: #d6dde9;
-      --border-dark: #2a364c;
-      --text-light: #101725;
-      --text-dark: #eef3ff;
-      --muted-light: #52617c;
-      --muted-dark: #93a3bf;
-      --brand-light: #2552d9;
-      --brand-dark: #6b95ff;
-      --brand-fg-light: #ffffff;
-      --brand-fg-dark: #071022;
-      --danger-light: #c42333;
-      --danger-dark: #ff6b7a;
-      --listen-light: #475569;
-      --listen-dark: #94a3b8;
-      --speak-light: #047857;
-      --speak-dark: #34d399;
-      --bc-light: #b45309;
-      --bc-dark: #fbbf24;
-      --barge-light: #be123c;
-      --barge-dark: #fb7185;
-      --scroll-track-light: #e6ebf4;
-      --scroll-track-dark: #161e2d;
-      --scroll-thumb-light: #7c8ca3;
-      --scroll-thumb-dark: #54647e;
+      /* Light: Daylight Warm Paper (Duplex Ribbon Desk) */
+      --bg-light: #F5F2EB;
+      --rail-light: #ECE7DC;
+      --elev-light: #FDFBF7;
+      --hover-light: #E4DED0;
+      --border-light: #D8D1C4;
+      --border-strong-light: #B8AFA0;
+      --text-light: #191816;
+      --muted-light: #57534E;
 
+      --brand-light: #0F766E;
+      --brand-hover-light: #0B5E57;
+      --brand-fg-light: #FFFFFF;
+      --brand-text-light: #0F6A62;
+      --brand-tint-light: rgba(15, 118, 110, 0.10);
+
+      --cobalt-light: #1D4ED8;
+      --cobalt-tint-light: rgba(29, 78, 216, 0.10);
+
+      --amber-text-light: #92400E;
+      --amber-graphic-light: #B45309;
+      --amber-tint-light: rgba(180, 83, 9, 0.12);
+
+      --danger-light: #B91C1C;
+      --danger-hover-light: #991B1B;
+      --danger-fg-light: #FFFFFF;
+      --danger-text-light: #B91C1C;
+      --danger-tint-light: rgba(185, 28, 28, 0.10);
+
+      --tool-text-light: #0C667E;
+      --tool-tint-light: rgba(12, 102, 126, 0.10);
+
+      --local2b-text-light: #3D3935;
+      --local2b-tint-light: rgba(61, 57, 53, 0.08);
+      --local2b-border-light: #8A8175;
+
+      --listen-light: #57534E;
+      --scroll-track-light: #E6E0D3;
+      --scroll-thumb-light: #8A8175;
+      --backdrop-light: rgba(25, 24, 22, 0.28);
+      --selection-bg-light: rgba(15, 118, 110, 0.20);
+
+      /* Dark: Matte Warm Charcoal fallback (zero pure black, zero neon glow) */
+      --bg-dark: #171614;
+      --rail-dark: #1F1D1A;
+      --elev-dark: #272420;
+      --hover-dark: #312D28;
+      --border-dark: #38342E;
+      --border-strong-dark: #524C43;
+      --text-dark: #EFECE6;
+      --muted-dark: #A8A298;
+
+      --brand-dark: #34B3A0;
+      --brand-hover-dark: #45C4B1;
+      --brand-fg-dark: #0D1917;
+      --brand-text-dark: #52CCB9;
+      --brand-tint-dark: rgba(52, 179, 160, 0.14);
+
+      --cobalt-dark: #7FB2FF;
+      --cobalt-tint-dark: rgba(127, 178, 255, 0.14);
+
+      --amber-text-dark: #F2B950;
+      --amber-graphic-dark: #D99426;
+      --amber-tint-dark: rgba(242, 185, 80, 0.14);
+
+      --danger-dark: #C82828;
+      --danger-hover-dark: #B91C1C;
+      --danger-fg-dark: #FFFFFF;
+      --danger-text-dark: #F58989;
+      --danger-tint-dark: rgba(224, 79, 79, 0.16);
+
+      --tool-text-dark: #5CC4DF;
+      --tool-tint-dark: rgba(92, 196, 223, 0.14);
+
+      --local2b-text-dark: #D8D3C8;
+      --local2b-tint-dark: rgba(216, 211, 200, 0.12);
+      --local2b-border-dark: #8E877C;
+
+      --listen-dark: #A8A298;
+      --scroll-track-dark: #1C1A17;
+      --scroll-thumb-dark: #6B6459;
+      --backdrop-dark: rgba(0, 0, 0, 0.56);
+      --selection-bg-dark: rgba(82, 204, 185, 0.28);
+
+      /* Active semantic tokens (default light) */
       --bg: var(--bg-light);
-      --surface: var(--surface-light);
-      --surface-2: var(--surface-2-light);
+      --rail: var(--rail-light);
+      --elev: var(--elev-light);
+      --hover: var(--hover-light);
       --border: var(--border-light);
+      --border-strong: var(--border-strong-light);
       --text: var(--text-light);
       --muted: var(--muted-light);
       --brand: var(--brand-light);
+      --brand-hover: var(--brand-hover-light);
       --brand-fg: var(--brand-fg-light);
+      --brand-text: var(--brand-text-light);
+      --brand-tint: var(--brand-tint-light);
+      --cobalt: var(--cobalt-light);
+      --cobalt-tint: var(--cobalt-tint-light);
+      --amber-text: var(--amber-text-light);
+      --amber-graphic: var(--amber-graphic-light);
+      --amber-tint: var(--amber-tint-light);
       --danger: var(--danger-light);
-      --c-listen: var(--listen-light);
-      --c-speak: var(--speak-light);
-      --c-bc: var(--bc-light);
-      --c-barge: var(--barge-light);
+      --danger-hover: var(--danger-hover-light);
+      --danger-fg: var(--danger-fg-light);
+      --danger-text: var(--danger-text-light);
+      --danger-tint: var(--danger-tint-light);
+      --tool-text: var(--tool-text-light);
+      --tool-tint: var(--tool-tint-light);
+      --local2b-text: var(--local2b-text-light);
+      --local2b-tint: var(--local2b-tint-light);
+      --local2b-border: var(--local2b-border-light);
+      --listen: var(--listen-light);
       --scroll-track: var(--scroll-track-light);
       --scroll-thumb: var(--scroll-thumb-light);
+      --backdrop: var(--backdrop-light);
+      --selection-bg: var(--selection-bg-light);
 
       @media (prefers-color-scheme: dark) {
         --bg: var(--bg-dark);
-        --surface: var(--surface-dark);
-        --surface-2: var(--surface-2-dark);
+        --rail: var(--rail-dark);
+        --elev: var(--elev-dark);
+        --hover: var(--hover-dark);
         --border: var(--border-dark);
+        --border-strong: var(--border-strong-dark);
         --text: var(--text-dark);
         --muted: var(--muted-dark);
         --brand: var(--brand-dark);
+        --brand-hover: var(--brand-hover-dark);
         --brand-fg: var(--brand-fg-dark);
+        --brand-text: var(--brand-text-dark);
+        --brand-tint: var(--brand-tint-dark);
+        --cobalt: var(--cobalt-dark);
+        --cobalt-tint: var(--cobalt-tint-dark);
+        --amber-text: var(--amber-text-dark);
+        --amber-graphic: var(--amber-graphic-dark);
+        --amber-tint: var(--amber-tint-dark);
         --danger: var(--danger-dark);
-        --c-listen: var(--listen-dark);
-        --c-speak: var(--speak-dark);
-        --c-bc: var(--bc-dark);
-        --c-barge: var(--barge-dark);
+        --danger-hover: var(--danger-hover-dark);
+        --danger-fg: var(--danger-fg-dark);
+        --danger-text: var(--danger-text-dark);
+        --danger-tint: var(--danger-tint-dark);
+        --tool-text: var(--tool-text-dark);
+        --tool-tint: var(--tool-tint-dark);
+        --local2b-text: var(--local2b-text-dark);
+        --local2b-tint: var(--local2b-tint-dark);
+        --local2b-border: var(--local2b-border-dark);
+        --listen: var(--listen-dark);
         --scroll-track: var(--scroll-track-dark);
         --scroll-thumb: var(--scroll-thumb-dark);
+        --backdrop: var(--backdrop-dark);
+        --selection-bg: var(--selection-bg-dark);
       }
 
       @supports (color: light-dark(white, black)) {
         --bg: light-dark(var(--bg-light), var(--bg-dark));
-        --surface: light-dark(var(--surface-light), var(--surface-dark));
-        --surface-2: light-dark(var(--surface-2-light), var(--surface-2-dark));
+        --rail: light-dark(var(--rail-light), var(--rail-dark));
+        --elev: light-dark(var(--elev-light), var(--elev-dark));
+        --hover: light-dark(var(--hover-light), var(--hover-dark));
         --border: light-dark(var(--border-light), var(--border-dark));
+        --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
         --text: light-dark(var(--text-light), var(--text-dark));
         --muted: light-dark(var(--muted-light), var(--muted-dark));
         --brand: light-dark(var(--brand-light), var(--brand-dark));
+        --brand-hover: light-dark(var(--brand-hover-light), var(--brand-hover-dark));
         --brand-fg: light-dark(var(--brand-fg-light), var(--brand-fg-dark));
+        --brand-text: light-dark(var(--brand-text-light), var(--brand-text-dark));
+        --brand-tint: light-dark(var(--brand-tint-light), var(--brand-tint-dark));
+        --cobalt: light-dark(var(--cobalt-light), var(--cobalt-dark));
+        --cobalt-tint: light-dark(var(--cobalt-tint-light), var(--cobalt-tint-dark));
+        --amber-text: light-dark(var(--amber-text-light), var(--amber-text-dark));
+        --amber-graphic: light-dark(var(--amber-graphic-light), var(--amber-graphic-dark));
+        --amber-tint: light-dark(var(--amber-tint-light), var(--amber-tint-dark));
         --danger: light-dark(var(--danger-light), var(--danger-dark));
-        --c-listen: light-dark(var(--listen-light), var(--listen-dark));
-        --c-speak: light-dark(var(--speak-light), var(--speak-dark));
-        --c-bc: light-dark(var(--bc-light), var(--bc-dark));
-        --c-barge: light-dark(var(--barge-light), var(--barge-dark));
+        --danger-hover: light-dark(var(--danger-hover-light), var(--danger-hover-dark));
+        --danger-fg: light-dark(var(--danger-fg-light), var(--danger-fg-dark));
+        --danger-text: light-dark(var(--danger-text-light), var(--danger-text-dark));
+        --danger-tint: light-dark(var(--danger-tint-light), var(--danger-tint-dark));
+        --tool-text: light-dark(var(--tool-text-light), var(--tool-text-dark));
+        --tool-tint: light-dark(var(--tool-tint-light), var(--tool-tint-dark));
+        --local2b-text: light-dark(var(--local2b-text-light), var(--local2b-text-dark));
+        --local2b-tint: light-dark(var(--local2b-tint-light), var(--local2b-tint-dark));
+        --local2b-border: light-dark(var(--local2b-border-light), var(--local2b-border-dark));
+        --listen: light-dark(var(--listen-light), var(--listen-dark));
         --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
         --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+        --backdrop: light-dark(var(--backdrop-light), var(--backdrop-dark));
+        --selection-bg: light-dark(var(--selection-bg-light), var(--selection-bg-dark));
       }
 
       color-scheme: light dark;
       accent-color: var(--brand);
       scrollbar-color: var(--scroll-thumb) var(--scroll-track);
-      --radius: 12px;
-      --radius-sm: 8px;
-      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --font-serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Menlo, Consolas, monospace;
+
+      --radius-xs: 4px;
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --radius-pill: 999px;
+
+      /* Unified motion system: broadcast paper tape step */
+      --ease-in: cubic-bezier(0.22, 1, 0.36, 1);
+      --ease-out: cubic-bezier(0.55, 0, 1, 0.45);
+      --dur-press: 90ms;
+      --dur-in: 240ms;
+      --dur-out: 155ms;
     }
 
     @supports not (scrollbar-color: auto) {
@@ -109,28 +229,37 @@
       }
       .scroller::-webkit-scrollbar-thumb {
         background: var(--scroll-thumb);
-        border-radius: 6px;
+        border-radius: 5px;
       }
       .scroller::-webkit-scrollbar-track {
         background: var(--scroll-track);
       }
     }
 
-    *, *::before, *::after { box-sizing: border-box; }
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    ::selection {
+      background: var(--selection-bg);
+      color: var(--text);
+    }
 
     html, body {
       margin: 0;
       padding: 0;
-      min-block-size: 100dvb;
+      block-size: 100dvb;
       background: var(--bg);
       color: var(--text);
       font-family: var(--font-sans);
-      font-size: 14px;
-      line-height: 1.5;
+      font-size: 15px;
+      line-height: 1.65;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
     }
 
-    :where(button, input, a):focus-visible {
-      outline: 3px solid var(--brand);
+    :where(button, input, a, summary):focus-visible {
+      outline: 2px solid var(--brand);
       outline-offset: 2px;
     }
 
@@ -146,445 +275,757 @@
       white-space: nowrap !important;
     }
 
-    .shell {
+    .nowrap {
+      white-space: nowrap;
+    }
+
+    /* ==================== App Shell (Full-bleed Operate Workspace) ==================== */
+    .desk {
+      display: flex;
+      flex-direction: column;
+      block-size: 100dvh;
+      block-size: 100dvb;
+      inline-size: 100%;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    .topbar,
+    .ribbon-bar,
+    .alert-bar,
+    .bottom-stack {
+      flex: none;
+    }
+
+    /* ==================== 1. Top Broadcast Control Bar ==================== */
+    .topbar {
       display: grid;
-      grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
-      grid-template-rows: auto 1fr auto;
-      grid-template-areas:
-        "header header"
-        "controls stage"
-        "footer footer";
-      gap: 14px;
-      max-inline-size: 1280px;
-      margin-inline: auto;
-      padding: 14px;
-      min-block-size: 100dvb;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      align-items: center;
+      gap: 12px;
+      min-block-size: 48px;
+      padding: 6px 18px;
+      background: var(--rail);
+      border-bottom: 1px solid var(--border);
     }
 
-    @media (max-width: 880px) {
-      .shell {
-        grid-template-columns: minmax(0, 1fr);
-        grid-template-rows: auto auto 1fr auto;
-        grid-template-areas:
-          "header"
-          "controls"
-          "stage"
-          "footer";
-      }
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 14px 16px;
+    .top-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
       min-inline-size: 0;
     }
 
-    header.topbar {
-      grid-area: header;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .title-group {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
-
-    h1 {
+    .brand-title {
       margin: 0;
-      font-size: 1.12rem;
-      font-weight: 700;
+      font-family: var(--font-serif);
+      font-size: 17px;
+      font-weight: 600;
+      line-height: 1.25;
       letter-spacing: -0.01em;
+      color: var(--text);
+      white-space: nowrap;
     }
 
-    h2 {
-      margin: 0 0 10px 0;
-      font-size: 0.9rem;
-      font-weight: 700;
-    }
-
-    .badge {
+    .state-chip {
       display: inline-flex;
       align-items: center;
       gap: 6px;
       padding: 3px 9px;
-      border-radius: 999px;
-      background: var(--surface-2);
+      border-radius: var(--radius-pill);
       border: 1px solid var(--border);
-      font-size: 12px;
+      background: var(--elev);
       font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
       color: var(--muted);
+      white-space: nowrap;
     }
 
-    .badge.warn {
-      border-color: var(--c-bc);
-      color: var(--c-bc);
+    .state-chip[data-state="SPEAKING"] {
+      color: var(--brand-text);
+      border-color: var(--brand);
+      background: var(--brand-tint);
     }
-    .badge.bad {
-      border-color: var(--c-barge);
-      color: var(--c-barge);
+
+    .state-chip[data-state="BACKCHANNEL"] {
+      color: var(--amber-text);
+      border-color: var(--amber-graphic);
+      background: var(--amber-tint);
+    }
+
+    .state-chip[data-state="BARGE_IN"] {
+      color: var(--danger-text);
+      border-color: var(--danger);
+      background: var(--danger-tint);
     }
 
     .dot {
-      inline-size: 8px;
-      block-size: 8px;
+      inline-size: 7px;
+      block-size: 7px;
       border-radius: 50%;
-      background: var(--c-listen);
+      background: var(--listen);
       flex: none;
     }
-    .dot.ok { background: var(--c-speak); }
-    .dot.live { background: var(--c-barge); }
-    .dot.bc { background: var(--c-bc); }
 
-    .controls {
-      grid-area: controls;
+    .dot.ok { background: var(--brand); }
+    .dot.live { background: var(--danger); }
+    .dot.bc { background: var(--amber-graphic); }
+
+    .top-center {
       display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-
-    .stage {
-      grid-area: stage;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      min-inline-size: 0;
-    }
-
-    .btn-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-
-    button {
-      appearance: none;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--text);
-      border-radius: var(--radius-sm);
-      padding: 9px 14px;
-      min-block-size: 42px;
-      font-family: inherit;
-      font-size: 13.5px;
-      font-weight: 600;
-      cursor: pointer;
-      display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
     }
 
-    button:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
-    }
-
-    button.primary {
-      background: var(--brand);
-      border-color: var(--brand);
-      color: var(--brand-fg);
-      flex: 1 1 100%;
-      min-block-size: 46px;
-      font-size: 14.5px;
-    }
-
-    button.primary.active {
-      background: var(--danger);
-      border-color: var(--danger);
-      color: #ffffff;
-    }
-
-    button.secondary {
-      flex: 1 1 120px;
-    }
-
-    button.secondary[aria-pressed="true"] {
-      border-color: var(--c-bc);
-      color: var(--c-bc);
-    }
-
-    .state-banner {
+    .top-right {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 12px;
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-      border: 1px solid var(--border);
+      justify-content: flex-end;
+      gap: 8px;
+      min-inline-size: 0;
     }
 
-    .state-pill {
+    /* Buttons */
+    button {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--elev);
+      color: var(--text);
+      border-radius: var(--radius-sm);
+      padding: 6px 12px;
+      min-block-size: 36px;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      font-family: var(--font-mono);
-      font-weight: 700;
-      font-size: 13px;
-    }
-
-    .state-pill[data-state="LISTENING"] { color: var(--c-listen); }
-    .state-pill[data-state="SPEAKING"] { color: var(--c-speak); }
-    .state-pill[data-state="BACKCHANNEL"] { color: var(--c-bc); }
-    .state-pill[data-state="BARGE_IN"] { color: var(--c-barge); }
-
-    .meter-wrap {
-      display: flex;
-      flex-direction: column;
+      justify-content: center;
       gap: 6px;
+      white-space: nowrap;
+      transition: background-color 140ms var(--ease-in), border-color 140ms var(--ease-in), color 140ms var(--ease-in);
     }
 
-    .meter-head {
-      display: flex;
-      justify-content: space-between;
-      font-size: 12px;
-      color: var(--muted);
-      font-family: var(--font-mono);
-    }
-
-    .meter-track {
-      inline-size: 100%;
-      block-size: 10px;
-      border-radius: 999px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      overflow: hidden;
-    }
-
-    .meter-fill {
-      inline-size: 0%;
-      block-size: 100%;
-      background: var(--brand);
-    }
-
-    .meter-fill.speech {
-      background: var(--c-speak);
-    }
-
-    .gate-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px;
-    }
-
-    .metric-box {
-      padding: 8px 10px;
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-    }
-
-    .metric-box .k {
-      display: block;
-      font-size: 11px;
-      color: var(--muted);
-      font-family: var(--font-mono);
-    }
-
-    .metric-box .v {
-      display: block;
-      margin-top: 2px;
-      font-size: 14px;
-      font-weight: 700;
-      font-family: var(--font-mono);
-    }
-
-    .metric-box .v.good { color: var(--c-speak); }
-    .metric-box .v.warn { color: var(--c-bc); }
-    .metric-box .v.bad { color: var(--c-barge); }
-
-    .temp-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      font-size: 12.5px;
-      color: var(--muted);
-    }
-
-    .temp-row input[type="range"] {
-      flex: 1 1 auto;
-      min-inline-size: 90px;
-    }
-
-    .stats-grid {
-      display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 8px;
-    }
-
-    @media (max-width: 640px) {
-      .stats-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+    @media (prefers-reduced-motion: no-preference) {
+      button {
+        transition: background-color 140ms var(--ease-in), border-color 140ms var(--ease-in), color 140ms var(--ease-in), transform var(--dur-press) var(--ease-in);
+      }
+      button:active:not(:disabled) {
+        transform: scale(0.98);
       }
     }
 
-    .transcript-card {
-      flex: 1 1 auto;
+    @media (prefers-reduced-motion: reduce) {
+      button:active:not(:disabled) {
+        transform: none;
+      }
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--hover);
+      border-color: var(--text);
+    }
+
+    button:disabled {
+      opacity: 0.42;
+      background: var(--rail);
+      border-color: var(--border);
+      color: var(--muted);
+      cursor: not-allowed;
+    }
+
+    button.btn-primary.superseded-demoted {
+      background: var(--rail);
+      border-color: var(--border);
+      color: var(--muted);
+    }
+
+    button.btn-primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: var(--brand-fg);
+      padding-inline: 16px;
+    }
+
+    button.btn-primary:hover:not(:disabled) {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+    }
+
+    button.btn-primary.active {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: var(--danger-fg);
+    }
+
+    button.btn-primary.active:hover:not(:disabled) {
+      background: var(--danger-hover);
+      border-color: var(--danger-hover);
+    }
+
+    button.btn-mute[aria-pressed="true"] {
+      border-color: var(--amber-graphic);
+      background: var(--amber-tint);
+      color: var(--amber-text);
+    }
+
+    button.btn-diag {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      padding: 5px 10px;
+      min-block-size: 32px;
+      border-color: var(--border);
+      background: var(--elev);
+      color: var(--text);
+    }
+
+    button.btn-diag.warn {
+      border-color: var(--amber-graphic);
+      color: var(--amber-text);
+      background: var(--amber-tint);
+    }
+
+    button.btn-diag.bad {
+      border-color: var(--danger);
+      color: var(--danger-text);
+      background: var(--danger-tint);
+    }
+
+    .btn-tasks-narrow {
+      display: none;
+      font-size: 12.5px;
+      padding: 5px 10px;
+      min-block-size: 32px;
+      border-color: var(--border);
+    }
+
+    .drop-pill {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--danger);
+      background: var(--danger-tint);
+      color: var(--danger-text);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .drop-pill.bad {
+      display: inline-flex;
+    }
+
+    /* ==================== 2. Signature Move: 48-Slot Duplex Slice Ribbon ==================== */
+    .ribbon-bar {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      block-size: 40px;
+      padding: 0 18px;
+      background: var(--rail);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+    }
+
+    .ribbon-axis {
       display: flex;
       flex-direction: column;
-      min-block-size: 360px;
+      justify-content: space-between;
+      block-size: 30px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1;
+      color: var(--text);
+      opacity: 0.78;
+    }
+
+    .ribbon-svg-wrap {
+      inline-size: 100%;
+      block-size: 34px;
+      display: flex;
+      align-items: center;
+      min-inline-size: 0;
+    }
+
+    #duplex-ribbon {
+      inline-size: 100%;
+      block-size: 34px;
+      display: block;
+    }
+
+    .ribbon-flags {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: none;
+    }
+
+    .signal-flag {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: var(--radius-xs);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+
+    .signal-flag.visible {
+      display: inline-flex;
+    }
+
+    .signal-flag.softduck {
+      color: var(--amber-text);
+      background: var(--amber-tint);
+      border-color: var(--amber-graphic);
+    }
+
+    .signal-flag.echo {
+      color: var(--tool-text);
+      background: var(--tool-tint);
+      border-color: var(--tool-text);
+    }
+
+    .signal-flag.muted {
+      color: var(--muted);
+      background: var(--elev);
+      border-color: var(--border-strong);
+    }
+
+    .ribbon-budget-group.idle-hidden {
+      opacity: 0;
+    }
+
+    /* ==================== 3. Non-modal Persistent Alert Banner ==================== */
+    .alert-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 18px;
+      background: var(--elev);
+      border-bottom: 1px solid var(--danger);
+      color: var(--text);
+      font-size: 13.5px;
+    }
+
+    .alert-bar.visible {
+      display: flex;
+    }
+
+    .alert-bar.warn {
+      border-bottom-color: var(--amber-graphic);
+    }
+
+    .alert-bar-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-inline-size: 0;
+    }
+
+    .alert-tag {
+      flex: none;
+      padding: 1px 7px;
+      border-radius: var(--radius-xs);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--danger-tint);
+      color: var(--danger-text);
+      border: 1px solid var(--danger);
+    }
+
+    .alert-bar.warn .alert-tag {
+      background: var(--amber-tint);
+      color: var(--amber-text);
+      border-color: var(--amber-graphic);
+    }
+
+    .alert-msg {
+      min-inline-size: 0;
+      line-height: 1.45;
+    }
+
+    .alert-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: none;
+    }
+
+    .alert-actions button {
+      min-block-size: 30px;
+      padding: 4px 10px;
+      font-size: 12.5px;
+    }
+
+    /* ==================== 4. Main Borderless Split Workspace ==================== */
+    .workspace {
+      flex: 1 1 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) clamp(300px, 28%, 380px);
+      min-block-size: 0;
+      overflow: hidden;
+    }
+
+    /* Left: Continuous Editorial Transcript */
+    .transcript-pane {
+      min-block-size: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 20px 28px 28px;
+      background: var(--bg);
+    }
+
+    .transcript-column {
+      max-inline-size: 68ch;
+      margin-inline: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-block-size: 100%;
+    }
+
+    .transcript-empty {
+      margin-block: auto;
+      padding: 24px 0 40px;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .transcript-empty.hidden {
+      display: none;
+    }
+
+    .empty-title {
+      margin: 0 0 8px 0;
+      font-family: var(--font-serif);
+      font-size: 20px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--text);
+    }
+
+    .empty-desc {
+      margin: 0 0 16px 0;
+      font-size: 14.5px;
+      line-height: 1.7;
+      color: var(--muted);
+    }
+
+    .empty-points {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .empty-points li {
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+
+    .empty-points strong {
+      display: block;
+      margin-bottom: 2px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
     }
 
     .transcript-list {
-      flex: 1 1 auto;
-      overflow-y: auto;
-      max-block-size: 56dvb;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      padding-right: 4px;
+      gap: 14px;
     }
 
-    .msg {
-      padding: 10px 12px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      background: var(--surface-2);
+    .turn-row {
+      padding: 2px 0 2px 14px;
+      border-left: 2px solid var(--border-strong);
+      transition: opacity 180ms var(--ease-in);
     }
 
-    .msg.user {
-      border-left: 3px solid var(--brand);
-      background: var(--surface);
+    .turn-row.user {
+      border-left-color: var(--brand);
     }
 
-    .msg.user .msg-body.pending {
+    .turn-row.assistant {
+      border-left-color: var(--text);
+    }
+
+    .turn-row.assistant.source-model_escalation {
+      border-left-color: var(--cobalt);
+    }
+
+    .turn-row.assistant.source-tool {
+      border-left-color: var(--tool-text);
+    }
+
+    .turn-row.announcement {
+      border-left-color: var(--amber-graphic);
+      background: var(--amber-tint);
+      padding: 10px 14px;
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    }
+
+    .turn-row.soft-ducked {
+      opacity: 0.72;
+    }
+
+    .turn-row.backchannel {
+      border-left: 1px dashed var(--amber-graphic);
+      padding: 1px 0 1px 12px;
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 13px;
       color: var(--muted);
-      font-style: italic;
     }
 
-    .msg.assistant {
-      border-left: 3px solid var(--c-speak);
+    .turn-row.barge {
+      border-left-color: var(--danger);
+      padding: 4px 0 4px 12px;
+      font-size: 13px;
+      color: var(--danger-text);
     }
 
-    .msg.backchannel {
-      border-left: 3px solid var(--c-bc);
-      padding: 7px 11px;
+    .turn-row.barge .msg-body {
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--danger-text);
     }
 
-    .msg.barge {
-      border-left: 3px solid var(--c-barge);
-      padding: 7px 11px;
-    }
-
-    .msg.system {
-      border-left: 3px solid var(--brand);
-      padding: 7px 11px;
-    }
-
-    .msg.announcement {
-      border-left: 3px solid var(--c-bc);
-      background: var(--surface);
+    .turn-row.system {
+      border-left-color: var(--border);
+      padding: 2px 0 2px 12px;
+      font-size: 13px;
+      color: var(--muted);
     }
 
     .msg-meta {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 7px;
+      margin-bottom: 3px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
     }
 
+    .msg-body {
+      font-size: 15.5px;
+      line-height: 1.72;
+      color: var(--text);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .turn-row.user .msg-body.pending {
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    .turn-row.system .msg-body {
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+
+    .barge-cut-mark {
+      display: inline-flex;
+      align-items: center;
+      margin-inline-start: 6px;
+      padding: 0 6px;
+      border-radius: var(--radius-xs);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--danger-text);
+      background: var(--danger-tint);
+      border: 1px solid var(--danger);
+      vertical-align: baseline;
+    }
+
+    .duck-inline-mark {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 6px;
+      border-radius: var(--radius-xs);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--amber-text);
+      background: var(--amber-tint);
+    }
+
+    /* 4 Provenance Badges — WCAG AA verified in light & dark */
     .source-badge {
       display: inline-flex;
       align-items: center;
       padding: 1px 7px;
-      border-radius: 999px;
+      border-radius: var(--radius-pill);
+      font-family: var(--font-sans);
       font-size: 11px;
       font-weight: 600;
-      letter-spacing: 0.01em;
-      line-height: 1.5;
+      line-height: 1.45;
       border: 1px solid transparent;
     }
 
     .source-badge.source-front_2b {
-      background: rgba(56, 189, 248, 0.14);
-      color: #7dd3fc;
-      border-color: rgba(56, 189, 248, 0.28);
+      background: var(--local2b-tint);
+      color: var(--local2b-text);
+      border-color: var(--local2b-border);
     }
 
     .source-badge.source-model_escalation {
-      background: rgba(168, 85, 247, 0.16);
-      color: #d8b4fe;
-      border-color: rgba(168, 85, 247, 0.34);
+      background: var(--cobalt-tint);
+      color: var(--cobalt);
+      border-color: var(--cobalt);
     }
 
     .source-badge.source-tool {
-      background: rgba(34, 197, 94, 0.15);
-      color: #86efac;
-      border-color: rgba(34, 197, 94, 0.30);
+      background: var(--tool-tint);
+      color: var(--tool-text);
+      border-color: var(--tool-text);
     }
 
     .source-badge.source-background_announcement {
-      background: rgba(245, 158, 11, 0.16);
-      color: #fcd34d;
-      border-color: rgba(245, 158, 11, 0.32);
+      background: var(--amber-tint);
+      color: var(--amber-text);
+      border-color: var(--amber-graphic);
     }
 
-    .tasks-header {
+    /* Right Governance Rail: Side-effect Gate + Background Tasks */
+    .rail-pane {
+      display: flex;
+      flex-direction: column;
+      min-block-size: 0;
+      background: var(--rail);
+      border-left: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .gate-pin-zone {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--danger);
+      background: var(--danger-tint);
+      flex: none;
+      max-block-size: 46%;
+      overflow-y: auto;
+    }
+
+    .gate-pin-zone.has-gates {
+      display: flex;
+    }
+
+    .gate-zone-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      margin-bottom: 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--danger-text);
     }
 
-    .tasks-header h2 {
+    .rail-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid var(--border);
+      flex: none;
+    }
+
+    .rail-title {
       margin: 0;
+      font-family: var(--font-serif);
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .count-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
     }
 
     .task-list {
+      flex: 1 1 auto;
+      min-block-size: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 12px 14px 18px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      max-block-size: 240px;
-      overflow-y: auto;
-      padding-right: 4px;
+      gap: 10px;
     }
 
     .task-empty {
-      margin: 0;
-      font-size: 12.5px;
+      margin: 4px 0 0;
+      font-size: 13px;
+      line-height: 1.6;
       color: var(--muted);
     }
 
     .task-card {
-      padding: 9px 11px;
-      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      border-radius: var(--radius-md);
       border: 1px solid var(--border);
-      background: var(--surface-2);
+      background: var(--elev);
       display: flex;
       flex-direction: column;
-      gap: 6px;
-    }
-
-    .task-card[data-status="running"] {
-      border-left: 3px solid var(--brand);
+      gap: 7px;
     }
 
     .task-card[data-status="awaiting_confirmation"] {
-      border-left: 3px solid var(--c-bc);
-      background: var(--surface);
+      border-color: var(--danger);
+      border-width: 1.5px;
     }
 
-    .task-card[data-status="completed"] {
-      border-left: 3px solid var(--c-speak);
-    }
-
-    .task-card[data-status="cancelled"] {
-      border-left: 3px solid var(--c-listen);
+    .task-card[data-status="running"] {
+      border-color: var(--brand);
     }
 
     .task-card[data-status="failed"],
     .task-card[data-status="timed_out"] {
-      border-left: 3px solid var(--danger);
+      border-color: var(--danger);
+    }
+
+    .task-card.is-foreground {
+      background: var(--bg);
+      padding: 8px 10px;
     }
 
     .task-top {
@@ -604,8 +1045,9 @@
     }
 
     .task-name {
-      font-weight: 700;
-      font-size: 13px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
       word-break: break-word;
     }
 
@@ -615,39 +1057,70 @@
       color: var(--muted);
     }
 
-    .task-pill {
-      display: inline-flex;
+    .task-submeta {
+      display: flex;
       align-items: center;
-      padding: 2px 7px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--surface);
+      flex-wrap: wrap;
+      gap: 8px;
+      font-family: var(--font-mono);
       font-size: 11px;
-      font-weight: 600;
+      font-variant-numeric: tabular-nums;
       color: var(--muted);
     }
 
+    .task-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      border: 1px solid transparent;
+      background: transparent;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
     .task-pill.mode-fg {
-      color: var(--brand);
-      border-color: var(--brand);
+      padding: 0;
+      color: var(--cobalt);
     }
 
     .task-pill.mode-bg {
-      color: var(--c-bc);
-      border-color: var(--c-bc);
+      padding: 0;
+      color: var(--amber-text);
     }
 
-    .task-pill.status-running { color: var(--brand); }
-    .task-pill.status-awaiting_confirmation {
-      color: var(--c-bc);
-      border-color: var(--c-bc);
+    .task-pill.queued-pill {
+      padding: 1px 6px;
+      color: var(--amber-text);
+      border-color: var(--amber-graphic);
+      background: var(--amber-tint);
     }
-    .task-pill.status-completed { color: var(--c-speak); }
-    .task-pill.status-cancelled { color: var(--muted); }
+
+    .task-pill.mutating {
+      color: var(--danger-text);
+      border-color: var(--danger);
+      background: var(--danger-tint);
+    }
+
+    .task-pill.status-running {
+      color: var(--brand-text);
+      border-color: var(--brand);
+      background: var(--brand-tint);
+    }
+    .task-pill.status-awaiting_confirmation {
+      color: var(--danger-text);
+      border-color: var(--danger);
+      background: var(--danger-tint);
+    }
+    .task-pill.status-completed { padding: 0; color: var(--brand-text); }
+    .task-pill.status-cancelled { padding: 0; color: var(--muted); }
     .task-pill.status-failed,
     .task-pill.status-timed_out {
-      color: var(--danger);
+      color: var(--danger-text);
       border-color: var(--danger);
+      background: var(--danger-tint);
     }
 
     .task-meta-right {
@@ -655,7 +1128,8 @@
       align-items: center;
       gap: 6px;
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
       color: var(--muted);
     }
 
@@ -670,19 +1144,28 @@
     }
 
     .task-summary-body {
-      margin-top: 4px;
-      padding: 6px 8px;
-      border-radius: 6px;
-      background: var(--surface);
+      margin-top: 6px;
+      padding: 7px 9px;
+      border-radius: var(--radius-xs);
+      background: var(--bg);
       border: 1px solid var(--border);
       white-space: pre-wrap;
       word-break: break-word;
       font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--text);
     }
 
     .task-summary-body.err {
-      color: var(--danger);
+      color: var(--danger-text);
       border-color: var(--danger);
+      background: var(--danger-tint);
+    }
+
+    .task-hint {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
     }
 
     .task-actions {
@@ -694,195 +1177,864 @@
 
     button.btn-task {
       min-block-size: 32px;
-      padding: 5px 11px;
+      padding: 4px 12px;
       font-size: 12.5px;
     }
 
     button.btn-task.approve {
-      background: var(--c-speak);
-      border-color: var(--c-speak);
-      color: #ffffff;
+      background: var(--brand);
+      border-color: var(--brand);
+      color: var(--brand-fg);
+    }
+
+    button.btn-task.approve:hover:not(:disabled) {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
     }
 
     button.btn-task.danger {
       background: var(--danger);
       border-color: var(--danger);
-      color: #ffffff;
+      color: var(--danger-fg);
     }
 
-    .msg-meta {
-      font-size: 11.5px;
-      color: var(--muted);
+    button.btn-task.danger:hover:not(:disabled) {
+      background: var(--danger-hover);
+      border-color: var(--danger-hover);
+    }
+
+    button.btn-task.danger-outline {
+      background: var(--elev);
+      border-color: var(--danger);
+      color: var(--danger-text);
+    }
+
+    button.btn-task.danger-outline:hover:not(:disabled) {
+      background: var(--danger-tint);
+      border-color: var(--danger-hover);
+    }
+
+    /* ==================== 5. Narrow / Mobile Gate Bar & Bottom Thumb Dock ==================== */
+    .bottom-stack {
+      display: none;
+      flex-direction: column;
+      background: var(--rail);
+      border-top: 1px solid var(--border);
+    }
+
+    .mobile-gate-bar {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--elev);
+      border-bottom: 1px solid var(--danger);
+      border-top: 2px solid var(--danger);
+    }
+
+    .mobile-gate-bar.visible {
+      display: flex;
+    }
+
+    .mobile-gate-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .mobile-gate-info {
+      min-inline-size: 0;
+      flex: 1 1 auto;
+    }
+
+    .mobile-gate-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
       font-family: var(--font-mono);
-      margin-bottom: 3px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--danger-text);
+      background: var(--danger-tint);
+      border: 1px solid var(--danger);
+      margin-inline-end: 6px;
     }
 
-    .msg-body {
-      font-size: 14.5px;
+    .mobile-gate-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .mobile-gate-summary-toggle {
+      padding: 2px 6px;
+      min-block-size: 26px;
+      font-size: 11.5px;
+      border-color: var(--border);
+    }
+
+    .mobile-gate-summary {
+      display: none;
+      padding: 6px 8px;
+      border-radius: var(--radius-xs);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      line-height: 1.5;
       white-space: pre-wrap;
       word-break: break-word;
     }
 
-    .error-banner {
+    .mobile-gate-summary.open {
+      display: block;
+    }
+
+    .thumb-dock {
       display: none;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      min-block-size: 68px;
+      background: var(--rail);
+    }
+
+    .thumb-dock button {
+      min-block-size: 46px;
+    }
+
+    /* ==================== Native <dialog> Overlays (Modern Top Layer + Zero Blur) ==================== */
+    dialog.sheet {
+      margin: 0 0 0 auto;
+      padding: 0;
+      inline-size: min(440px, 100vw);
+      max-inline-size: 100vw;
+      block-size: 100dvb;
+      max-block-size: 100dvb;
+      border: none;
+      border-left: 1px solid var(--border);
+      background: var(--elev);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      opacity: 0;
+      transition-property: opacity, transform, display, overlay;
+      transition-duration: var(--dur-out);
+      transition-timing-function: var(--ease-out);
+      transition-behavior: allow-discrete;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      dialog.sheet {
+        transform: translateX(18px);
+      }
+    }
+
+    dialog.sheet:not([open]) {
+      display: none;
+    }
+
+    dialog.sheet[open]:where(:not([data-closing])) {
+      opacity: 1;
+      transition-duration: var(--dur-in);
+      transition-timing-function: var(--ease-in);
+
+      @starting-style {
+        opacity: 0;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        transform: translateX(0);
+
+        @starting-style {
+          transform: translateX(18px);
+        }
+      }
+    }
+
+    dialog.sheet:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog.sheet::backdrop {
+      background-color: transparent;
+      overflow: hidden;
+      overscroll-behavior: contain;
+      transition-property: background-color, display, overlay;
+      transition-duration: var(--dur-out);
+      transition-timing-function: var(--ease-out);
+      transition-behavior: allow-discrete;
+    }
+
+    dialog.sheet[open]:where(:not([data-closing]))::backdrop {
+      background-color: var(--backdrop);
+      transition-duration: var(--dur-in);
+      transition-timing-function: var(--ease-in);
+
+      @starting-style {
+        background-color: transparent;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      dialog.sheet,
+      dialog.sheet::backdrop {
+        transition-duration: 140ms;
+      }
+    }
+
+    .sheet-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--rail);
+      border-bottom: 1px solid var(--border);
+      flex: none;
+    }
+
+    .sheet-title {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .sheet-body {
+      flex: 1 1 auto;
+      min-block-size: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scroll-padding-top: 14px;
+      padding: 14px 16px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Pinned Gate Mirror inside #diag-dialog so approvals are NEVER occluded */
+    .diag-gate-mirror {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 14px 10px;
+      background: var(--danger-tint);
+      border-bottom: 1.5px solid var(--danger);
+      flex: none;
+      max-block-size: 172px;
+      overflow-y: auto;
+    }
+
+    .diag-gate-mirror .task-card {
+      padding: 8px 10px;
+      gap: 5px;
+    }
+
+    .diag-gate-mirror .task-summary-body {
+      margin-top: 0;
+      padding: 5px 8px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .diag-gate-mirror.visible {
+      display: flex;
+    }
+
+    .diag-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .diag-section:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .diag-section-title {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .env-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .env-chip {
+      padding: 2px 8px;
+      border-radius: var(--radius-xs);
+      background: var(--rail);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .metric-cell {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+
+    .metric-cell .k {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .metric-cell .v {
+      display: block;
+      margin-top: 2px;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+
+    .metric-cell .v.good { color: var(--brand-text); }
+    .metric-cell .v.warn { color: var(--amber-text); }
+    .metric-cell .v.bad { color: var(--danger-text); }
+
+    .gate-bars {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .gate-bar-row {
+      display: grid;
+      grid-template-columns: 62px minmax(0, 1fr) 52px;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .gate-track {
+      position: relative;
+      block-size: 8px;
+      border-radius: var(--radius-pill);
+      background: var(--rail);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .gate-fill {
+      block-size: 100%;
+      inline-size: 0%;
+      background: var(--brand);
+    }
+
+    .gate-fill.bc { background: var(--amber-graphic); }
+    .gate-fill.barge { background: var(--danger); }
+
+    .gate-thresh {
+      position: absolute;
+      inset-block: 0;
+      inline-size: 1.5px;
+      background: var(--text);
+      opacity: 0.6;
+    }
+
+    .temp-control {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .temp-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+
+    .temp-row label {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .temp-row input[type="range"] {
+      flex: 1 1 auto;
+      min-inline-size: 110px;
+    }
+
+    .temp-val {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      min-inline-size: 36px;
+      text-align: right;
+    }
+
+    .diag-note {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+
+    .timr-details summary {
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+      user-select: none;
+    }
+
+    .timr-list {
+      margin: 8px 0 0;
+      padding: 8px 10px;
+      list-style: none;
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .timr-list li {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .reset-confirm-box {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
       padding: 10px 12px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--danger);
-      color: var(--danger);
-      background: var(--surface);
-      font-size: 13px;
-    }
-    .error-banner.visible { display: block; }
-
-    .hint {
-      margin: 0;
-      font-size: 12px;
-      color: var(--muted);
+      background: var(--danger-tint);
+      font-size: 12.5px;
+      line-height: 1.5;
     }
 
-    footer.foot {
-      grid-area: footer;
+    .reset-confirm-box.visible {
       display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 12px;
-      color: var(--muted);
-      padding: 2px 4px;
+    }
+
+    /* ==================== Responsive Breakpoints ==================== */
+    /* Narrow desktop / split-screen alongside IDE (<= 1024px) */
+    @media (max-width: 1024px) {
+      .workspace {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .rail-pane {
+        display: none;
+      }
+      .btn-tasks-narrow {
+        display: inline-flex;
+      }
+      .bottom-stack {
+        display: flex;
+      }
+      .transcript-pane {
+        padding: 16px 20px 24px;
+      }
+    }
+
+    /* Mobile handheld viewport (<= 768px, e.g. 390x844) */
+    @media (max-width: 768px) {
+      .topbar {
+        grid-template-columns: minmax(0, 1fr) auto;
+        min-block-size: 44px;
+        padding: 4px 12px;
+        gap: 8px;
+      }
+      .brand-title {
+        font-size: 15.5px;
+      }
+      .top-center {
+        display: none;
+      }
+      .btn-tasks-narrow {
+        display: none;
+      }
+      .ribbon-bar {
+        block-size: 28px;
+        padding: 0 12px;
+        gap: 6px;
+      }
+      .ribbon-axis {
+        block-size: 22px;
+        font-size: 10px;
+      }
+      .ribbon-svg-wrap,
+      #duplex-ribbon {
+        block-size: 24px;
+      }
+      .alert-bar {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        padding: 10px 12px;
+      }
+      .alert-bar-main {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .alert-actions {
+        justify-content: flex-start;
+        flex-wrap: wrap;
+      }
+      .transcript-pane {
+        padding: 12px 14px 18px;
+      }
+      .empty-points {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+      }
+      .thumb-dock {
+        display: grid;
+      }
+      dialog.sheet {
+        margin: auto 0 0 0;
+        inline-size: 100vw;
+        block-size: auto;
+        max-block-size: 88dvb;
+        border-left: none;
+        border-top: 1px solid var(--border);
+        border-radius: var(--radius-md) var(--radius-md) 0 0;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        dialog.sheet {
+          transform: translateY(18px);
+        }
+        dialog.sheet[open]:where(:not([data-closing])) {
+          transform: translateY(0);
+          @starting-style {
+            transform: translateY(18px);
+          }
+        }
+      }
     }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <header class="card topbar">
-      <div class="title-group">
-        <h1>LFM3-Duplex P1aContinuous 实时语音台</h1>
-        <span class="badge" id="model-badge">loading...</span>
-        <span class="badge" id="hw-badge">metal · f16</span>
-        <span class="badge" id="temp-badge">T=0.40</span>
-        <span class="badge" id="tools-badge">工具 --</span>
-        <span class="badge" id="drop-badge">丢帧 0</span>
+  <div class="desk">
+    <!-- 1. Top Broadcast Control Bar -->
+    <header class="topbar">
+      <div class="top-left">
+        <h1 class="brand-title">LFM3 双工台</h1>
+        <span class="state-chip" id="live-state" data-state="LISTENING">
+          <span class="dot" id="state-dot" aria-hidden="true"></span>
+          <span id="state-text">待机</span>
+        </span>
       </div>
-      <div class="badge" id="conn-badge">
-        <span class="dot" id="conn-dot" aria-hidden="true"></span>
-        <span id="conn-text">正在检查服务...</span>
+
+      <div class="top-center" role="group" aria-label="主通话控制">
+        <button type="button" class="btn-primary" id="btn-call" aria-pressed="false">
+          <span id="btn-call-label">开始全双工通话</span>
+        </button>
+        <button type="button" class="btn-mute" id="btn-mute" aria-pressed="false" disabled>
+          静音麦克风
+        </button>
+      </div>
+
+      <div class="top-right">
+        <span class="drop-pill" id="drop-badge" aria-live="polite">丢帧 0</span>
+        <button type="button" class="btn-tasks-narrow" id="btn-tasks-narrow" aria-haspopup="dialog">
+          <span id="narrow-task-count">任务 0</span>
+        </button>
+        <button type="button" class="btn-diag" id="btn-diag" aria-haspopup="dialog" aria-controls="diag-dialog">
+          <span class="dot" id="conn-dot" aria-hidden="true"></span>
+          <span id="conn-text">检查服务…</span>
+        </button>
       </div>
     </header>
 
-    <aside class="controls" aria-label="通话控制与实时门控">
-      <section class="card">
-        <h2>通话控制</h2>
-        <div class="btn-row">
-          <button type="button" class="primary" id="btn-call" aria-pressed="false">
-            <span id="btn-call-label">开始实时全双工通话</span>
-          </button>
-          <button type="button" class="secondary" id="btn-mute" aria-pressed="false" disabled>
-            静音麦克风
-          </button>
-          <button type="button" class="secondary" id="btn-reset">
-            重置会话
-          </button>
-        </div>
-        <div id="error-banner" class="error-banner" role="alert" style="margin-top: 10px;"></div>
-      </section>
+    <!-- 2. Signature Move: 48-Slot 6.25 Hz Static Inline SVG Duplex Slice Ribbon -->
+    <section class="ribbon-bar" aria-label="160 毫秒双轨声学时间纸带">
+      <div class="ribbon-axis" aria-hidden="true">
+        <span>我</span>
+        <span>助</span>
+      </div>
+      <div class="ribbon-svg-wrap">
+        <svg id="duplex-ribbon" viewBox="0 0 960 40" preserveAspectRatio="none" role="img" aria-label="最近 7.68 秒双工声学切片纸带">
+          <defs>
+            <pattern id="softduck-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+              <rect width="6" height="6" fill="var(--amber-tint)"></rect>
+              <line x1="0" y1="0" x2="0" y2="6" stroke="var(--amber-graphic)" stroke-width="2"></line>
+            </pattern>
+          </defs>
+          <!-- Center 1px axis separating uplink (top) and downlink (bottom) -->
+          <line x1="0" y1="20" x2="884" y2="20" stroke="var(--border-strong)" stroke-width="1"></line>
+          <!-- 48 pre-allocated slice slots live inside this group -->
+          <g id="ribbon-slots"></g>
+          <!-- Right-edge 160 ms chunk budget meter (shown when active) -->
+          <g id="ribbon-budget-group" class="ribbon-budget-group idle-hidden">
+            <line x1="892" y1="4" x2="892" y2="36" stroke="var(--border)" stroke-width="1"></line>
+            <rect x="900" y="13" width="56" height="14" rx="2" fill="var(--bg)" stroke="var(--border)" stroke-width="1"></rect>
+            <rect id="ribbon-budget-fill" x="901" y="14" width="0" height="12" rx="1.5" fill="var(--brand)"></rect>
+            <line x1="946" y1="11" x2="946" y2="29" stroke="var(--danger)" stroke-width="1" stroke-dasharray="2 2"></line>
+          </g>
+        </svg>
+      </div>
+      <div class="ribbon-flags">
+        <span class="signal-flag softduck" id="chip-softduck">−18 dB 避让</span>
+        <span class="signal-flag echo" id="chip-echo">回声抑制</span>
+        <span class="signal-flag muted" id="chip-muted">已静音</span>
+      </div>
+    </section>
 
-      <section class="card">
-        <h2>实时状态与声学前端</h2>
-        <div class="state-banner">
-          <span class="state-pill" id="live-state" data-state="LISTENING">
-            <span class="dot" id="state-dot" aria-hidden="true"></span>
-            <span id="state-text">LISTENING</span>
-          </span>
-          <span class="badge" id="vad-badge">静音 · SNR -- dB</span>
+    <!-- 3. Persistent Non-modal Alert Banner (Permissions / Reconnect / Superseded / Error) -->
+    <div id="alert-bar" class="alert-bar" role="alert" aria-live="assertive">
+      <div class="alert-bar-main">
+        <span class="alert-tag" id="alert-tag">提示</span>
+        <span class="alert-msg" id="alert-msg"></span>
+      </div>
+      <div class="alert-actions" id="alert-actions"></div>
+    </div>
+
+    <!-- 4. Main Borderless Split Workspace -->
+    <div class="workspace">
+      <main class="transcript-pane scroller" aria-label="实时全双工对话流">
+        <div class="transcript-column">
+          <div id="transcript-empty" class="transcript-empty">
+            <h2 class="empty-title">按下开始通话，随时开口或插话</h2>
+            <p class="empty-desc">
+              系统按 <span class="nowrap">160 ms</span> 因果切片连续倾听并同步播报；对话中可随时打断退让，涉及写入变更的工具操作会在右侧或底部显式确认，不打断语音流。
+            </p>
+            <ul class="empty-points">
+              <li>
+                <strong>双轨纸带实时可回溯</strong>
+                保留最近 <span class="nowrap">7.68 s</span> 上下行声学、<span class="nowrap">−18 dB</span> 避让与打断切痕。
+              </li>
+              <li>
+                <strong>来源归属清晰分离</strong>
+                每段回复标明本地 2B、大模型接管、工具回复或后台汇报。
+              </li>
+              <li>
+                <strong>按需展开工程诊断</strong>
+                点击右上角「诊断」入口即可查看延迟、门控概率与发声温度。
+              </li>
+            </ul>
+          </div>
+          <div id="transcript" class="transcript-list" aria-live="polite" aria-label="实时对话记录"></div>
+        </div>
+      </main>
+
+      <!-- Right Governance Rail (Desktop > 1024px) -->
+      <aside class="rail-pane" aria-label="写操作确认与后台任务">
+        <div id="gate-pin-zone" class="gate-pin-zone scroller" aria-label="待确认写操作">
+          <div class="gate-zone-head">
+            <span>SIDE-EFFECT GATE · 待确认写操作</span>
+            <span id="gate-pin-count">0</span>
+          </div>
+          <div id="gate-pin-list"></div>
         </div>
 
-        <div class="meter-wrap" style="margin-top: 12px;">
-          <div class="meter-head">
-            <span>麦克风 16 kHz (Browser AEC)</span>
-            <span id="mic-db">-60.0 dB</span>
-          </div>
-          <div class="meter-track" aria-hidden="true">
-            <div class="meter-fill" id="mic-meter"></div>
-          </div>
+        <div class="rail-header">
+          <h2 class="rail-title">工具与后台任务</h2>
+          <span class="count-chip" id="task-count-badge">0 进行中</span>
         </div>
 
-        <div class="gate-grid" style="margin-top: 12px;">
-          <div class="metric-box">
-            <span class="k">p_spk</span>
-            <span class="v" id="g-spk">0.000</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">p_bc</span>
-            <span class="v" id="g-bc">0.000</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">p_barge</span>
-            <span class="v" id="g-barge">0.000</span>
-          </div>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2>发声参数与回声消除</h2>
-        <div class="temp-row">
-          <label for="audio-temp">audio_temperature</label>
-          <input id="audio-temp" type="range" min="0" max="0.8" step="0.05" value="0.4" aria-describedby="temp-hint">
-          <span id="audio-temp-val" style="font-family: var(--font-mono); font-weight: 700;">0.40</span>
-        </div>
-        <p class="hint" id="temp-hint" style="margin-top: 8px;">
-          推荐默认 0.40（V14c 实测最优甜点）。采集参数已启用浏览器 WebRTC 硬件 AEC/NS/AGC（echoCancellation=true, autoGainControl=true, noiseSuppression=true），支持 Mac 外放直接对话与 160 ms 级瞬时打断退让。
-        </p>
-      </section>
-    </aside>
-
-    <main class="stage">
-      <section class="card">
-        <h2>延迟与吞吐仪表盘（160 ms 实时预算）</h2>
-        <div class="stats-grid">
-          <div class="metric-box">
-            <span class="k">当前块 / p95</span>
-            <span class="v good" id="stat-lat">-- / -- ms</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">门控单步</span>
-            <span class="v" id="stat-gate">-- ms</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">最近首音 TTFA</span>
-            <span class="v" id="stat-ttfa">-- ms</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">分片 / 打断清空</span>
-            <span class="v" id="stat-chunks">0 / 0</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">上行丢帧</span>
-            <span class="v good" id="stat-dropped">0</span>
-          </div>
-        </div>
-      </section>
-
-      <section class="card" aria-label="工具与后台任务">
-        <div class="tasks-header">
-          <h2>工具与后台任务</h2>
-          <span class="badge" id="task-count-badge">0 进行中</span>
-        </div>
         <div id="task-cards" class="task-list scroller">
           <p class="task-empty" id="task-empty-hint">暂无工具调用或后台任务；触发前台工具、MCP 或后台委派后会在此实时显示。</p>
         </div>
-      </section>
+      </aside>
+    </div>
 
-      <section class="card transcript-card">
-        <h2>实时全双工对话流（听到的话 / 助手回复）</h2>
-        <div id="transcript" class="transcript-list scroller" aria-label="实时对话记录"></div>
-      </section>
-    </main>
+    <!-- 5. Narrow / Mobile Fixed Bottom Stack (Non-modal Gate Bar + 68px Thumb Dock) -->
+    <div class="bottom-stack">
+      <div id="mobile-gate-bar" class="mobile-gate-bar" aria-label="待确认写操作快捷条">
+        <div class="mobile-gate-row">
+          <div class="mobile-gate-info">
+            <span class="mobile-gate-badge" id="mobile-gate-count">待确认 1</span>
+            <span class="mobile-gate-title" id="mobile-gate-title">写操作确认</span>
+          </div>
+          <button type="button" class="mobile-gate-summary-toggle" id="mobile-gate-toggle" aria-expanded="false">详情</button>
+        </div>
+        <div id="mobile-gate-summary" class="mobile-gate-summary"></div>
+        <div class="task-actions" id="mobile-gate-actions"></div>
+      </div>
 
-    <footer class="foot">
-      <span>协议：P1aContinuous（0 控制符连续倾听 · 24 kHz 实时流 · 瞬时打断 Flush）</span>
-      <span>WebSocket：/ws · 仅监听本地回环</span>
-    </footer>
+      <div class="thumb-dock" role="group" aria-label="移动端主控坞">
+        <button type="button" class="btn-primary" id="btn-call-mobile" aria-pressed="false">
+          <span id="btn-call-mobile-label">开始全双工通话</span>
+        </button>
+        <button type="button" class="btn-mute" id="btn-mute-mobile" aria-pressed="false" disabled>
+          静音
+        </button>
+        <button type="button" id="btn-tasks-mobile" aria-haspopup="dialog" aria-controls="tasks-dialog">
+          <span id="mobile-task-count">任务 0</span>
+        </button>
+      </div>
+    </div>
   </div>
+
+  <!-- On-Demand Diagnostics & Controls Drawer (<dialog>) -->
+  <dialog id="diag-dialog" class="sheet" closedby="any" aria-labelledby="diag-title">
+    <!-- Pinned live mirror of awaiting_confirmation so approvals are NEVER occluded -->
+    <div id="diag-gate-mirror" class="diag-gate-mirror" aria-label="待确认写操作（置顶穿透）"></div>
+
+    <div class="sheet-head">
+      <h2 class="sheet-title" id="diag-title">诊断与参数</h2>
+      <button type="button" id="btn-close-diag" aria-label="关闭诊断与参数">关闭</button>
+    </div>
+
+    <div class="sheet-body scroller">
+      <section class="diag-section">
+        <h3 class="diag-section-title">运行环境与入口</h3>
+        <div class="env-strip">
+          <span class="env-chip" id="env-model">model: --</span>
+          <span class="env-chip" id="env-hw">backend: --</span>
+          <span class="env-chip" id="env-tools">工具: --</span>
+          <span class="env-chip" id="env-host">入口: --</span>
+        </div>
+      </section>
+
+      <section class="diag-section">
+        <h3 class="diag-section-title">160 ms 实时预算与吞吐</h3>
+        <div class="metrics-grid">
+          <div class="metric-cell">
+            <span class="k">当前块 / p95</span>
+            <span class="v good" id="stat-lat">-- / -- ms</span>
+          </div>
+          <div class="metric-cell">
+            <span class="k">门控单步</span>
+            <span class="v" id="stat-gate">-- ms</span>
+          </div>
+          <div class="metric-cell">
+            <span class="k">最近首音 TTFA</span>
+            <span class="v" id="stat-ttfa">-- ms</span>
+          </div>
+          <div class="metric-cell">
+            <span class="k">分片 / 打断清空</span>
+            <span class="v" id="stat-chunks">0 / 0</span>
+          </div>
+          <div class="metric-cell">
+            <span class="k">上行丢帧</span>
+            <span class="v good" id="stat-dropped">0</span>
+          </div>
+          <div class="metric-cell">
+            <span class="k">WS Ping RTT</span>
+            <span class="v" id="stat-rtt">-- ms</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="diag-section">
+        <h3 class="diag-section-title">声学前端与三门控实时概率</h3>
+        <div class="env-strip">
+          <span class="env-chip" id="diag-vad">静音 · SNR -- dB</span>
+          <span class="env-chip" id="diag-mic-db">Mic -60.0 dB</span>
+          <span class="env-chip" id="diag-echo">echo_corr 0.000</span>
+          <span class="env-chip" id="diag-gain">增益 0 dB</span>
+        </div>
+        <div class="gate-bars">
+          <div class="gate-bar-row">
+            <span>p_spk</span>
+            <div class="gate-track">
+              <div class="gate-fill" id="bar-spk"></div>
+              <div class="gate-thresh" id="tau-spk-mark" style="left: 48%;"></div>
+            </div>
+            <span id="g-spk">0.000</span>
+          </div>
+          <div class="gate-bar-row">
+            <span>p_bc</span>
+            <div class="gate-track">
+              <div class="gate-fill bc" id="bar-bc"></div>
+              <div class="gate-thresh" id="tau-bc-mark" style="left: 52%;"></div>
+            </div>
+            <span id="g-bc">0.000</span>
+          </div>
+          <div class="gate-bar-row">
+            <span>p_barge</span>
+            <div class="gate-track">
+              <div class="gate-fill barge" id="bar-barge"></div>
+              <div class="gate-thresh" id="tau-barge-mark" style="left: 60%;"></div>
+            </div>
+            <span id="g-barge">0.000</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="diag-section">
+        <h3 class="diag-section-title">发声参数与会话控制</h3>
+        <div class="temp-control">
+          <div class="temp-row">
+            <label for="audio-temp">audio_temperature</label>
+            <input id="audio-temp" type="range" min="0" max="0.8" step="0.05" value="0.4" aria-describedby="temp-status">
+            <span id="audio-temp-val" class="temp-val">0.40</span>
+          </div>
+          <p class="diag-note" id="temp-status">推荐默认 0.40（WebRTC 硬件 AEC/NS/AGC 已启用）。</p>
+        </div>
+
+        <div class="task-actions">
+          <button type="button" id="btn-reset">重置会话</button>
+          <button type="button" id="btn-ping-now">测一次 Ping</button>
+        </div>
+
+        <div id="reset-confirm-box" class="reset-confirm-box" role="region" aria-label="确认重置会话">
+          <span id="reset-confirm-text">确认重置当前会话？</span>
+          <div class="task-actions">
+            <button type="button" class="btn-task danger" id="btn-reset-confirm">确认重置</button>
+            <button type="button" class="btn-task" id="btn-reset-cancel">取消</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="diag-section">
+        <details class="timr-details">
+          <summary>TIMR 4 桶诊断（只读预留）</summary>
+          <p class="diag-note" style="margin-top: 6px;">
+            待后端 <code>/api/health</code> 暴露（当前写入 JSONL 飞轮日志，未从接口下发，此处不模拟数值）。
+          </p>
+          <ul class="timr-list">
+            <li><span>routing_and_tier0</span><span>未暴露</span></li>
+            <li><span>tier1_foreground</span><span>未暴露</span></li>
+            <li><span>tier2a_builtin</span><span>未暴露</span></li>
+            <li><span>tier2b_acp_and_gate</span><span>未暴露</span></li>
+          </ul>
+        </details>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Narrow/Mobile Task Ledger Overlay (<dialog>) -->
+  <dialog id="tasks-dialog" class="sheet" closedby="any" aria-labelledby="tasks-dialog-title">
+    <div class="sheet-head">
+      <h2 class="sheet-title" id="tasks-dialog-title">工具与后台任务</h2>
+      <button type="button" id="btn-close-tasks" aria-label="关闭任务列表">关闭</button>
+    </div>
+    <div class="sheet-body scroller">
+      <div id="tasks-dialog-list" class="task-list" style="padding: 0; overflow: visible;">
+        <p class="task-empty">暂无工具调用或后台任务。</p>
+      </div>
+    </div>
+  </dialog>
 
   <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 
@@ -891,50 +2043,116 @@
     const IN_SR = 16000;
     const OUT_SR = 24000;
     const IN_SAMPLES = 2560; // 160 ms @ 16 kHz
+    const RIBBON_SLOTS = 48; // 48 x 160 ms = 7.68 s acoustic history
 
-    const elModelBadge = document.getElementById('model-badge');
-    const elHwBadge = document.getElementById('hw-badge');
-    const elTempBadge = document.getElementById('temp-badge');
-    const elToolsBadge = document.getElementById('tools-badge');
-    const elDropBadge = document.getElementById('drop-badge');
-    const elConnDot = document.getElementById('conn-dot');
-    const elConnText = document.getElementById('conn-text');
-    const elBtnCall = document.getElementById('btn-call');
-    const elBtnCallLabel = document.getElementById('btn-call-label');
-    const elBtnMute = document.getElementById('btn-mute');
-    const elBtnReset = document.getElementById('btn-reset');
-    const elError = document.getElementById('error-banner');
+    // Bounded browser uplink window: 12 x 160 ms = 1.92 s (well below server WS_INBOUND_CHANNEL_CAP = 64),
+    // absorbing public-network RTT jitter and UnifiedPreSpeak / kv_compacted turn-boundary pauses.
+    const MAX_IN_FLIGHT_CHUNKS = 12;
+
     const elLiveState = document.getElementById('live-state');
     const elStateDot = document.getElementById('state-dot');
     const elStateText = document.getElementById('state-text');
-    const elVadBadge = document.getElementById('vad-badge');
-    const elMicMeter = document.getElementById('mic-meter');
-    const elMicDb = document.getElementById('mic-db');
-    const elGSpk = document.getElementById('g-spk');
-    const elGBc = document.getElementById('g-bc');
-    const elGBarge = document.getElementById('g-barge');
-    const elAudioTemp = document.getElementById('audio-temp');
-    const elAudioTempVal = document.getElementById('audio-temp-val');
+    const elBtnCall = document.getElementById('btn-call');
+    const elBtnCallLabel = document.getElementById('btn-call-label');
+    const elBtnMute = document.getElementById('btn-mute');
+    const elBtnCallMobile = document.getElementById('btn-call-mobile');
+    const elBtnCallMobileLabel = document.getElementById('btn-call-mobile-label');
+    const elBtnMuteMobile = document.getElementById('btn-mute-mobile');
+    const elBtnTasksMobile = document.getElementById('btn-tasks-mobile');
+    const elBtnTasksNarrow = document.getElementById('btn-tasks-narrow');
+    const elNarrowTaskCount = document.getElementById('narrow-task-count');
+    const elMobileTaskCount = document.getElementById('mobile-task-count');
+
+    const elDropBadge = document.getElementById('drop-badge');
+    const elBtnDiag = document.getElementById('btn-diag');
+    const elConnDot = document.getElementById('conn-dot');
+    const elConnText = document.getElementById('conn-text');
+
+    const elRibbonSlots = document.getElementById('ribbon-slots');
+    const elRibbonBudgetGroup = document.getElementById('ribbon-budget-group');
+    const elRibbonBudgetFill = document.getElementById('ribbon-budget-fill');
+    const elChipSoftDuck = document.getElementById('chip-softduck');
+    const elChipEcho = document.getElementById('chip-echo');
+    const elChipMuted = document.getElementById('chip-muted');
+
+    const elAlertBar = document.getElementById('alert-bar');
+    const elAlertTag = document.getElementById('alert-tag');
+    const elAlertMsg = document.getElementById('alert-msg');
+    const elAlertActions = document.getElementById('alert-actions');
+
+    const elTranscriptEmpty = document.getElementById('transcript-empty');
+    const elTranscript = document.getElementById('transcript');
+    const elTranscriptPane = document.querySelector('.transcript-pane');
+
+    const elGatePinZone = document.getElementById('gate-pin-zone');
+    const elGatePinCount = document.getElementById('gate-pin-count');
+    const elGatePinList = document.getElementById('gate-pin-list');
+    const elTaskCountBadge = document.getElementById('task-count-badge');
+    const elTaskCards = document.getElementById('task-cards');
+
+    const elMobileGateBar = document.getElementById('mobile-gate-bar');
+    const elMobileGateCount = document.getElementById('mobile-gate-count');
+    const elMobileGateTitle = document.getElementById('mobile-gate-title');
+    const elMobileGateToggle = document.getElementById('mobile-gate-toggle');
+    const elMobileGateSummary = document.getElementById('mobile-gate-summary');
+    const elMobileGateActions = document.getElementById('mobile-gate-actions');
+
+    const elDiagDialog = document.getElementById('diag-dialog');
+    const elBtnCloseDiag = document.getElementById('btn-close-diag');
+    const elDiagGateMirror = document.getElementById('diag-gate-mirror');
+    const elTasksDialog = document.getElementById('tasks-dialog');
+    const elBtnCloseTasks = document.getElementById('btn-close-tasks');
+    const elTasksDialogList = document.getElementById('tasks-dialog-list');
+
+    const elEnvModel = document.getElementById('env-model');
+    const elEnvHw = document.getElementById('env-hw');
+    const elEnvTools = document.getElementById('env-tools');
+    const elEnvHost = document.getElementById('env-host');
+
     const elStatLat = document.getElementById('stat-lat');
     const elStatGate = document.getElementById('stat-gate');
     const elStatTtfa = document.getElementById('stat-ttfa');
     const elStatChunks = document.getElementById('stat-chunks');
     const elStatDropped = document.getElementById('stat-dropped');
-    const elTaskCards = document.getElementById('task-cards');
-    const elTaskCountBadge = document.getElementById('task-count-badge');
-    const elTranscript = document.getElementById('transcript');
+    const elStatRtt = document.getElementById('stat-rtt');
+
+    const elDiagVad = document.getElementById('diag-vad');
+    const elDiagMicDb = document.getElementById('diag-mic-db');
+    const elDiagEcho = document.getElementById('diag-echo');
+    const elDiagGain = document.getElementById('diag-gain');
+    const elBarSpk = document.getElementById('bar-spk');
+    const elBarBc = document.getElementById('bar-bc');
+    const elBarBarge = document.getElementById('bar-barge');
+    const elTauSpkMark = document.getElementById('tau-spk-mark');
+    const elTauBcMark = document.getElementById('tau-bc-mark');
+    const elTauBargeMark = document.getElementById('tau-barge-mark');
+    const elGSpk = document.getElementById('g-spk');
+    const elGBc = document.getElementById('g-bc');
+    const elGBarge = document.getElementById('g-barge');
+
+    const elAudioTemp = document.getElementById('audio-temp');
+    const elAudioTempVal = document.getElementById('audio-temp-val');
+    const elTempStatus = document.getElementById('temp-status');
+    const elBtnReset = document.getElementById('btn-reset');
+    const elBtnPingNow = document.getElementById('btn-ping-now');
+    const elResetConfirmBox = document.getElementById('reset-confirm-box');
+    const elResetConfirmText = document.getElementById('reset-confirm-text');
+    const elBtnResetConfirm = document.getElementById('btn-reset-confirm');
+    const elBtnResetCancel = document.getElementById('btn-reset-cancel');
     const elAnnouncer = document.getElementById('live-announcer');
 
     let ws = null;
     let callActive = false;
+    let callTransitioning = false;
+    let manualStop = false;
+    let supersededState = false;
+    let serverHealthy = false;
+    let serverBackendLabel = 'METAL';
     let muted = false;
     let micStream = null;
     let micCtx = null;
     let micNode = null;
     let micWorkletUrl = null;
-    // Bounded browser uplink window: 12 × 160 ms = 1.92 s (well below server WS_INBOUND_CHANNEL_CAP = 64),
-    // absorbing public-network RTT jitter and UnifiedPreSpeak / kv_compacted turn-boundary pauses.
-    const MAX_IN_FLIGHT_CHUNKS = 12;
     let inFlightChunks = 0;
     let pendingDroppedChunks = 0;
     let totalDroppedChunks = 0;
@@ -943,9 +2161,27 @@
     let chunkCount = 0;
     let flushCount = 0;
     let lastTtfaMs = null;
-    let activeAssistantMsg = null;
+    let lastMicDb = -60.0;
+    let lastTelemetry = null;
+    let consecutiveSlowChunks = 0;
+    let softDuckActive = false;
+    let softDuckTargetDb = -18.0;
+    let echoHoldChunks = 0;
+    let lastRttMs = null;
+    let pingTimer = null;
+    let reconnectTimer = null;
+    let reconnectCountdownTimer = null;
+    let reconnectAttempt = 0;
+    const RECONNECT_DELAYS_MS = [1000, 2000, 4000];
+
+    let activeAssistantRow = null;
+    let activeAssistantBody = null;
     const userBubbleByTurnId = new Map();
     const taskCardsByKey = new Map();
+    let mobileGateExpanded = true;
+    let lastMobileGateKey = null;
+    let currentAlertPriority = 0;
+    let lastDialogTrigger = null;
 
     const TASK_STATUS_LABELS = {
       running: '运行中',
@@ -956,11 +2192,293 @@
       timed_out: '已超时',
     };
 
+    const STATE_LABELS = {
+      IDLE: '待机',
+      LISTENING: '倾听 LISTENING',
+      SPEAKING: '播报 SPEAKING',
+      BACKCHANNEL: '附和 BACKCHANNEL',
+      BARGE_IN: '打断 BARGE_IN',
+    };
+
+    const STATE_LABELS_COMPACT = {
+      IDLE: '待机',
+      LISTENING: '倾听',
+      SPEAKING: '播报',
+      BACKCHANNEL: '附和',
+      BARGE_IN: '打断',
+    };
+
+    // ==================== 48-Slot Static Inline SVG Duplex Ribbon ====================
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const ribbonHistory = Array.from({ length: RIBBON_SLOTS }, () => ({
+      upH: 0,
+      upSpeech: false,
+      downH: 0,
+      downSource: 'front_2b',
+      softDuck: false,
+      flush: false,
+    }));
+    const ribbonDom = [];
+
+    function initRibbonSvg() {
+      const slotW = 884 / RIBBON_SLOTS;
+      const barW = Math.max(4, slotW - 3);
+      for (let i = 0; i < RIBBON_SLOTS; i++) {
+        const x = +(i * slotW + 1.5).toFixed(2);
+        const up = document.createElementNS(SVG_NS, 'rect');
+        up.setAttribute('x', x);
+        up.setAttribute('y', '20');
+        up.setAttribute('width', barW.toFixed(2));
+        up.setAttribute('height', '0');
+        up.setAttribute('rx', '1');
+        up.setAttribute('fill', 'var(--border-strong)');
+
+        const down = document.createElementNS(SVG_NS, 'rect');
+        down.setAttribute('x', x);
+        down.setAttribute('y', '21');
+        down.setAttribute('width', barW.toFixed(2));
+        down.setAttribute('height', '0');
+        down.setAttribute('rx', '1');
+        down.setAttribute('fill', 'var(--brand)');
+
+        const cut = document.createElementNS(SVG_NS, 'line');
+        const cx = (x + barW / 2).toFixed(2);
+        cut.setAttribute('x1', cx);
+        cut.setAttribute('x2', cx);
+        cut.setAttribute('y1', '2');
+        cut.setAttribute('y2', '38');
+        cut.setAttribute('stroke', 'var(--danger)');
+        cut.setAttribute('stroke-width', '2');
+        cut.setAttribute('opacity', '0');
+
+        elRibbonSlots.appendChild(up);
+        elRibbonSlots.appendChild(down);
+        elRibbonSlots.appendChild(cut);
+        ribbonDom.push({ up, down, cut });
+      }
+    }
+
+    function resetRibbon() {
+      for (let i = 0; i < RIBBON_SLOTS; i++) {
+        ribbonHistory[i] = {
+          upH: 0,
+          upSpeech: false,
+          downH: 0,
+          downSource: 'front_2b',
+          softDuck: false,
+          flush: false,
+        };
+      }
+      renderRibbonSlots();
+      elRibbonBudgetFill.setAttribute('width', '0');
+      elRibbonBudgetGroup.classList.add('idle-hidden');
+      setSoftDuckUi(false, -18.0);
+      echoHoldChunks = 0;
+      elChipEcho.classList.remove('visible');
+    }
+
+    function pushRibbonSlice(t) {
+      const db = Number.isFinite(t.rms_db) ? t.rms_db : lastMicDb;
+      const upNorm = muted ? 0 : Math.max(0, Math.min(1, (db + 60) / 55));
+      const upH = Math.round(upNorm * 16);
+
+      const hasAudio = (Number(t.audio_samples) || 0) > 0 || t.state === 'SPEAKING' || t.state === 'BACKCHANNEL';
+      let downH = 0;
+      if (hasAudio) {
+        const base = t.state === 'BACKCHANNEL' ? 7 : 14;
+        downH = softDuckActive ? Math.max(3, Math.round(base * 0.36)) : base;
+      }
+
+      ribbonHistory.shift();
+      ribbonHistory.push({
+        upH,
+        upSpeech: Boolean(t.is_speech) && !muted,
+        downH,
+        downSource: t.response_source || (t.state === 'BACKCHANNEL' ? 'background_announcement' : 'front_2b'),
+        softDuck: hasAudio && softDuckActive,
+        flush: Boolean(t.flush_playback),
+      });
+      renderRibbonSlots();
+
+      const lat = Number(t.latency_ms) || 0;
+      const ratio = Math.max(0, Math.min(1, lat / 180));
+      elRibbonBudgetGroup.classList.remove('idle-hidden');
+      elRibbonBudgetFill.setAttribute('width', (ratio * 54).toFixed(1));
+      elRibbonBudgetFill.setAttribute(
+        'fill',
+        lat > 160 ? 'var(--danger)' : (lat > 135 ? 'var(--amber-graphic)' : 'var(--brand)')
+      );
+    }
+
+    function sourceGraphicColor(src) {
+      if (src === 'model_escalation') return 'var(--cobalt)';
+      if (src === 'tool') return 'var(--tool-text)';
+      if (src === 'background_announcement') return 'var(--amber-graphic)';
+      return 'var(--local2b-border)';
+    }
+
+    function renderRibbonSlots() {
+      for (let i = 0; i < RIBBON_SLOTS; i++) {
+        const s = ribbonHistory[i];
+        const dom = ribbonDom[i];
+        if (s.upH > 0) {
+          dom.up.setAttribute('y', String(20 - s.upH));
+          dom.up.setAttribute('height', String(s.upH));
+          dom.up.setAttribute('fill', s.upSpeech ? 'var(--brand)' : 'var(--border-strong)');
+        } else {
+          dom.up.setAttribute('y', '20');
+          dom.up.setAttribute('height', '0');
+        }
+
+        if (s.downH > 0) {
+          dom.down.setAttribute('height', String(s.downH));
+          dom.down.setAttribute('fill', s.softDuck ? 'url(#softduck-hatch)' : sourceGraphicColor(s.downSource));
+        } else {
+          dom.down.setAttribute('height', '0');
+        }
+
+        dom.cut.setAttribute('opacity', s.flush ? '1' : '0');
+      }
+    }
+
+    // ==================== Modern Top-Layer <dialog> with Safari/Firefox Fallbacks ====================
+    let supportsDisplayTransitionCache;
+    function canTransitionDisplay() {
+      if (supportsDisplayTransitionCache !== undefined) return supportsDisplayTransitionCache;
+      if (!window.CSS || !window.CSS.supports || !window.CSS.supports('transition-behavior', 'allow-discrete') || !document.body) {
+        return false;
+      }
+      const probe = document.createElement('div');
+      probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+      document.body.appendChild(probe);
+      getComputedStyle(probe).display;
+      probe.style.display = 'none';
+      supportsDisplayTransitionCache = getComputedStyle(probe).display === 'block';
+      probe.remove();
+      return supportsDisplayTransitionCache;
+    }
+
+    function supportsTopLayerExit() {
+      return Boolean(window.CSS && window.CSS.supports && window.CSS.supports('overlay', 'auto') && canTransitionDisplay());
+    }
+
+    function openSheetDialog(dialog, triggerEl) {
+      if (dialog.open) return;
+      dialog.removeAttribute('data-closing');
+      lastDialogTrigger = triggerEl || document.activeElement;
+      dialog.showModal();
+      const body = dialog.querySelector('.sheet-body');
+      if (body) body.scrollTop = 0;
+      if (dialog === elDiagDialog) {
+        flushDiagnosticsDom();
+      }
+      if (dialog === elTasksDialog) {
+        renderTasksDialogList();
+      }
+    }
+
+    async function closeSheetDialog(dialog) {
+      if (!dialog.open) return;
+      if (!supportsTopLayerExit()) {
+        dialog.setAttribute('data-closing', '');
+        const animations = typeof dialog.getAnimations === 'function'
+          ? dialog.getAnimations({ subtree: true })
+          : [];
+        if (animations.length > 0) {
+          await Promise.race([
+            Promise.allSettled(animations.map((a) => a.finished)),
+            new Promise((r) => setTimeout(r, 320)),
+          ]);
+        }
+        if (!dialog.hasAttribute('data-closing')) return;
+        dialog.removeAttribute('data-closing');
+      }
+      dialog.close();
+    }
+
+    function wireDialogAccessibility(dialog) {
+      // Intercept native Esc / cancel so exit animation & focus restoration run cleanly
+      dialog.addEventListener('cancel', (ev) => {
+        ev.preventDefault();
+        closeSheetDialog(dialog);
+      });
+      dialog.addEventListener('close', () => {
+        dialog.removeAttribute('data-closing');
+        if (dialog === elDiagDialog) {
+          elResetConfirmBox.classList.remove('visible');
+        }
+        if (lastDialogTrigger && typeof lastDialogTrigger.focus === 'function' && document.contains(lastDialogTrigger)) {
+          lastDialogTrigger.focus();
+        }
+        lastDialogTrigger = null;
+      });
+      // Mandatory light-dismiss fallback for browsers without closedby (e.g. Safari)
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        dialog.addEventListener('click', (ev) => {
+          if (ev.target !== dialog) return;
+          const r = dialog.getBoundingClientRect();
+          const inside = (
+            r.top <= ev.clientY && ev.clientY <= r.top + r.height
+            && r.left <= ev.clientX && ev.clientX <= r.left + r.width
+          );
+          if (!inside) closeSheetDialog(dialog);
+        });
+      }
+    }
+
+    // ==================== Utilities & Persistent Alert Banner ====================
+    function nowClock() {
+      const d = new Date();
+      return d.toTimeString().slice(0, 8);
+    }
+
     function formatElapsed(ms) {
       if (ms == null || Number.isNaN(Number(ms))) return '';
       const n = Number(ms);
       if (n < 1000) return `${Math.round(n)} ms`;
       return `${(n / 1000).toFixed(1)} s`;
+    }
+
+    function announce(text) {
+      elAnnouncer.textContent = '';
+      setTimeout(() => { elAnnouncer.textContent = text; }, 30);
+    }
+
+    function clearAlert(force = false) {
+      if (!force && currentAlertPriority >= 2 && supersededState) return;
+      currentAlertPriority = 0;
+      elAlertBar.classList.remove('visible', 'warn');
+      elAlertTag.textContent = '';
+      elAlertMsg.textContent = '';
+      elAlertActions.textContent = '';
+    }
+
+    function showAlert(kind, tag, message, actions = [], priority = 1) {
+      if (elAlertBar.classList.contains('visible') && priority < currentAlertPriority) {
+        return;
+      }
+      currentAlertPriority = priority;
+      elAlertBar.classList.toggle('warn', kind === 'warn');
+      elAlertTag.textContent = tag;
+      elAlertMsg.textContent = message;
+      elAlertActions.textContent = '';
+      for (const act of actions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        if (act.primary) btn.className = 'btn-primary';
+        btn.textContent = act.label;
+        btn.addEventListener('click', act.onClick);
+        elAlertActions.appendChild(btn);
+      }
+      elAlertBar.classList.add('visible');
+    }
+
+    function showError(msg) {
+      if (!msg) {
+        clearAlert();
+        return;
+      }
+      showAlert('error', '异常', msg, [{ label: '知道了', onClick: () => clearAlert(true) }], 1);
     }
 
     function sendControlJson(payload) {
@@ -972,34 +2490,202 @@
       return true;
     }
 
-    function updateTaskCountBadge() {
-      let active = 0;
-      let waiting = 0;
-      for (const item of taskCardsByKey.values()) {
-        if (item.status === 'running') active += 1;
-        if (item.status === 'awaiting_confirmation') waiting += 1;
+    function setSoftDuckUi(active, targetDb) {
+      softDuckActive = active;
+      if (Number.isFinite(targetDb)) softDuckTargetDb = targetDb;
+      elChipSoftDuck.textContent = `${Math.round(softDuckTargetDb)} dB 避让`;
+      elChipSoftDuck.classList.toggle('visible', active);
+      if (activeAssistantRow) {
+        activeAssistantRow.classList.toggle('soft-ducked', active);
       }
-      if (waiting > 0) {
-        elTaskCountBadge.textContent = `${active} 进行中 · ${waiting} 待确认`;
+      if (elDiagDialog.open) {
+        elDiagGain.textContent = active ? `避让 ${Math.round(softDuckTargetDb)} dB` : '增益 0 dB';
+      }
+    }
+
+    function hideEmptyState() {
+      elTranscriptEmpty.classList.add('hidden');
+    }
+
+    function scrollTranscriptToBottom() {
+      if (!elTranscriptPane) return;
+      elTranscriptPane.scrollTop = elTranscriptPane.scrollHeight;
+    }
+
+    function formatResponseSourceBadge(source) {
+      if (source === 'front_2b') return { label: '本地 2B', cls: 'source-front_2b' };
+      if (source === 'model_escalation') return { label: '大模型接管', cls: 'source-model_escalation' };
+      if (source === 'tool') return { label: '工具回复', cls: 'source-tool' };
+      if (source === 'background_announcement') return { label: '后台汇报', cls: 'source-background_announcement' };
+      return null;
+    }
+
+    function appendMessage(kind, meta, body, responseSource) {
+      hideEmptyState();
+      const row = document.createElement('article');
+      const srcCls = responseSource ? ` source-${responseSource}` : '';
+      row.className = `turn-row ${kind}${srcCls}`;
+
+      if (kind === 'backchannel') {
+        const m = document.createElement('span');
+        m.className = 'msg-meta';
+        m.style.marginBottom = '0';
+        m.textContent = `${nowClock()} · ${meta}`;
+        m.title = '侧链附和（0 KV 污染）';
+        const b = document.createElement('span');
+        b.textContent = body;
+        row.appendChild(m);
+        row.appendChild(b);
+        elTranscript.appendChild(row);
+        scrollTranscriptToBottom();
+        return { row, body: b };
+      }
+
+      const m = document.createElement('div');
+      m.className = 'msg-meta';
+      const metaLabel = document.createElement('span');
+      metaLabel.textContent = `${nowClock()} · ${meta}`;
+      m.appendChild(metaLabel);
+      const badgeInfo = formatResponseSourceBadge(responseSource);
+      if (badgeInfo) {
+        const badge = document.createElement('span');
+        badge.className = `source-badge ${badgeInfo.cls}`;
+        badge.textContent = badgeInfo.label;
+        m.appendChild(badge);
+      }
+
+      const b = document.createElement('div');
+      b.className = 'msg-body';
+      b.textContent = body;
+      row.appendChild(m);
+      row.appendChild(b);
+      elTranscript.appendChild(row);
+      scrollTranscriptToBottom();
+      return { row, body: b };
+    }
+
+    function ensureUserPlaceholder(turnId, chunkIdx) {
+      if (!turnId || userBubbleByTurnId.has(turnId)) return;
+      hideEmptyState();
+      const row = document.createElement('article');
+      row.className = 'turn-row user';
+      const m = document.createElement('div');
+      m.className = 'msg-meta';
+      m.textContent = `${nowClock()} · 听到的话 · 第 ${turnId} 轮 (#${chunkIdx})`;
+      const b = document.createElement('div');
+      b.className = 'msg-body pending';
+      b.textContent = '识别中…';
+      row.appendChild(m);
+      row.appendChild(b);
+      elTranscript.appendChild(row);
+      scrollTranscriptToBottom();
+      userBubbleByTurnId.set(turnId, { row, meta: m, body: b, time: nowClock() });
+    }
+
+    function updateUserTranscript(msg) {
+      const turnId = msg.turn_id;
+      if (!turnId) return;
+      if (!userBubbleByTurnId.has(turnId)) {
+        ensureUserPlaceholder(turnId, 0);
+      }
+      const entry = userBubbleByTurnId.get(turnId);
+      if (!entry) return;
+      const tag = msg.skipped ? ' · 已跳过' : (msg.interrupted ? ' · 已打断' : '');
+      const ms = (!msg.skipped && msg.asr_ms != null) ? ` · ${Number(msg.asr_ms).toFixed(0)} ms` : '';
+      entry.meta.textContent = `${entry.time} · 听到的话 · 第 ${turnId} 轮${ms}${tag}`;
+      entry.body.classList.remove('pending');
+      const txt = (msg.text || '').trim();
+      entry.body.textContent = msg.skipped ? '连续对话已跳过转写' : (txt || '（未识别到清晰语音）');
+      scrollTranscriptToBottom();
+    }
+
+    function appendAssistantDelta(chunkIdx, text, responseSource) {
+      if (!text) return;
+      if (!activeAssistantBody) {
+        const res = appendMessage(
+          'assistant',
+          `助手回复 · #${chunkIdx}`,
+          text,
+          responseSource || 'front_2b'
+        );
+        activeAssistantRow = res.row;
+        activeAssistantBody = res.body;
+        if (softDuckActive) {
+          activeAssistantRow.classList.add('soft-ducked');
+        }
       } else {
-        elTaskCountBadge.textContent = `${active} 进行中`;
+        activeAssistantBody.textContent += text;
+        scrollTranscriptToBottom();
       }
     }
 
-    function clearTaskCards() {
-      taskCardsByKey.clear();
-      elTaskCards.textContent = '';
-      const p = document.createElement('p');
-      p.className = 'task-empty';
-      p.id = 'task-empty-hint';
-      p.textContent = '暂无工具调用或后台任务；触发前台工具、MCP 或后台委派后会在此实时显示。';
-      elTaskCards.appendChild(p);
-      updateTaskCountBadge();
+    function markActiveAssistantInterrupted() {
+      if (activeAssistantBody && !activeAssistantBody.querySelector('.barge-cut-mark')) {
+        const mark = document.createElement('span');
+        mark.className = 'barge-cut-mark';
+        mark.textContent = '— 已被打断 · 已清空';
+        mark.title = 'flush_playback';
+        activeAssistantBody.appendChild(mark);
+      }
     }
 
-    function renderTaskCardNode(entry) {
+    function closeAssistantTurn() {
+      if (activeAssistantRow) {
+        activeAssistantRow.classList.remove('soft-ducked');
+      }
+      activeAssistantRow = null;
+      activeAssistantBody = null;
+    }
+
+    // ==================== Task Ledger & Multi-Surface Side-effect Gate ====================
+    function getPendingGates() {
+      const list = [];
+      for (const item of taskCardsByKey.values()) {
+        if (
+          item.kind === 'tool_call_event'
+          && (item.awaitingConfirmation || item.status === 'awaiting_confirmation')
+          && item.callId
+        ) {
+          list.push(item);
+        }
+      }
+      return list;
+    }
+
+    function submitToolDecision(entry, approved, disableButtons) {
+      for (const b of disableButtons) b.disabled = true;
+      if (sendControlJson({ type: 'confirm_tool', call_id: entry.callId, approved })) {
+        entry.decisionPending = approved ? 'approving' : 'rejecting';
+        announce(approved ? `已发送确认执行 ${entry.name}` : `已发送拒绝 ${entry.name}`);
+        syncAllTaskSurfaces();
+      } else {
+        for (const b of disableButtons) b.disabled = false;
+      }
+    }
+
+    function submitCancelTask(entry, btn) {
+      btn.disabled = true;
+      if (sendControlJson({ type: 'cancel_task', task_id: entry.taskId })) {
+        entry.cancelPending = true;
+        announce(`已请求取消后台任务 ${entry.taskId}`);
+        syncAllTaskSurfaces();
+      } else {
+        btn.disabled = false;
+      }
+    }
+
+    function isSessionInteractive() {
+      return Boolean(callActive && !supersededState && ws && ws.readyState === WebSocket.OPEN);
+    }
+
+    function renderTaskCardNode(entry, opts = {}) {
+      const compact = Boolean(opts.compact);
+      const interactive = isSessionInteractive();
       const card = document.createElement('div');
-      card.className = 'task-card';
+      const isBg = entry.mode === 'background';
+      const isGate = entry.kind === 'tool_call_event'
+        && (entry.awaitingConfirmation || entry.status === 'awaiting_confirmation');
+      card.className = `task-card${isBg ? '' : ' is-foreground'}`;
       card.dataset.status = entry.status;
       card.dataset.key = entry.key;
 
@@ -1014,24 +2700,11 @@
       nameEl.textContent = entry.name;
       titleGroup.appendChild(nameEl);
 
-      const modeEl = document.createElement('span');
-      const isBg = entry.mode === 'background';
-      modeEl.className = `task-pill ${isBg ? 'mode-bg' : 'mode-fg'}`;
-      modeEl.textContent = isBg ? '后台委派' : '前台工具';
-      titleGroup.appendChild(modeEl);
-
       if (entry.sideEffect === 'mutating') {
         const mutEl = document.createElement('span');
-        mutEl.className = 'task-pill';
+        mutEl.className = 'task-pill mutating';
         mutEl.textContent = '写操作';
         titleGroup.appendChild(mutEl);
-      }
-
-      if (entry.idLabel) {
-        const idEl = document.createElement('span');
-        idEl.className = 'task-id';
-        idEl.textContent = entry.idLabel;
-        titleGroup.appendChild(idEl);
       }
 
       const right = document.createElement('div');
@@ -1039,43 +2712,78 @@
 
       if (entry.queuedForAnnouncement) {
         const qEl = document.createElement('span');
-        qEl.className = 'task-pill';
+        qEl.className = 'task-pill queued-pill';
         qEl.textContent = '待静默播报';
         right.appendChild(qEl);
       }
 
-      const elapsedStr = formatElapsed(entry.elapsedMs);
-      if (elapsedStr) {
-        const durEl = document.createElement('span');
-        durEl.textContent = elapsedStr;
-        right.appendChild(durEl);
-      }
-
       const statusEl = document.createElement('span');
       statusEl.className = `task-pill status-${entry.status}`;
-      statusEl.textContent = TASK_STATUS_LABELS[entry.status] || entry.status;
+      statusEl.textContent = entry.decisionPending === 'approving'
+        ? '已提交确认…'
+        : (entry.decisionPending === 'rejecting'
+          ? '已提交拒绝…'
+          : (entry.cancelPending
+            ? '取消请求中…'
+            : (TASK_STATUS_LABELS[entry.status] || entry.status)));
       right.appendChild(statusEl);
 
       top.appendChild(titleGroup);
       top.appendChild(right);
       card.appendChild(top);
 
+      // Consistent aligned subtitle line (mode + id + elapsed)
+      if (!compact) {
+        const sub = document.createElement('div');
+        sub.className = 'task-submeta';
+        const modeEl = document.createElement('span');
+        modeEl.className = `task-pill ${isBg ? 'mode-bg' : 'mode-fg'}`;
+        modeEl.textContent = isBg ? '后台委派' : '前台工具';
+        sub.appendChild(modeEl);
+        if (entry.idLabel) {
+          const idEl = document.createElement('span');
+          idEl.textContent = entry.idLabel;
+          sub.appendChild(idEl);
+        }
+        const elapsedStr = formatElapsed(entry.elapsedMs);
+        if (elapsedStr) {
+          const durEl = document.createElement('span');
+          durEl.textContent = elapsedStr;
+          sub.appendChild(durEl);
+        }
+        card.appendChild(sub);
+      }
+
       const detailText = entry.error || entry.summary;
       if (detailText) {
-        const details = document.createElement('details');
-        details.className = 'task-details';
-        if (entry.status === 'awaiting_confirmation' || entry.error) {
-          details.open = true;
+        if (isGate || compact) {
+          // Direct summary without redundant <details> header duplication
+          const bodyEl = document.createElement('div');
+          bodyEl.className = `task-summary-body${entry.error ? ' err' : ''}`;
+          bodyEl.style.marginTop = '0';
+          bodyEl.textContent = detailText;
+          card.appendChild(bodyEl);
+        } else {
+          const details = document.createElement('details');
+          details.className = 'task-details';
+          if (entry.error) details.open = true;
+          const sumEl = document.createElement('summary');
+          const preview = detailText.length > 42 ? `${detailText.slice(0, 42)}…` : detailText;
+          sumEl.textContent = entry.error ? `错误：${preview}` : preview;
+          const bodyEl = document.createElement('div');
+          bodyEl.className = `task-summary-body${entry.error ? ' err' : ''}`;
+          bodyEl.textContent = detailText;
+          details.appendChild(sumEl);
+          details.appendChild(bodyEl);
+          card.appendChild(details);
         }
-        const sumEl = document.createElement('summary');
-        const preview = detailText.length > 36 ? `${detailText.slice(0, 36)}…` : detailText;
-        sumEl.textContent = entry.error ? `查看错误 · ${preview}` : `查看结果摘要 · ${preview}`;
-        const bodyEl = document.createElement('div');
-        bodyEl.className = `task-summary-body${entry.error ? ' err' : ''}`;
-        bodyEl.textContent = detailText;
-        details.appendChild(sumEl);
-        details.appendChild(bodyEl);
-        card.appendChild(details);
+      }
+
+      if (entry.status === 'failed' || entry.status === 'timed_out') {
+        const hint = document.createElement('p');
+        hint.className = 'task-hint';
+        hint.textContent = '可直接口头说「再查一次」重新触发，未完成的写操作不会被静默执行。';
+        card.appendChild(hint);
       }
 
       const actions = document.createElement('div');
@@ -1084,24 +2792,14 @@
       if (entry.kind === 'background_task_event' && entry.status === 'running' && entry.taskId) {
         const btnCancel = document.createElement('button');
         btnCancel.type = 'button';
-        btnCancel.className = 'btn-task danger';
-        btnCancel.textContent = '取消任务';
-        btnCancel.addEventListener('click', () => {
-          btnCancel.disabled = true;
-          if (sendControlJson({ type: 'cancel_task', task_id: entry.taskId })) {
-            announce(`已请求取消后台任务 ${entry.taskId}`);
-          } else {
-            btnCancel.disabled = false;
-          }
-        });
+        btnCancel.className = 'btn-task danger-outline';
+        btnCancel.textContent = interactive ? '取消任务' : '取消任务（已断开）';
+        btnCancel.disabled = !interactive || Boolean(entry.cancelPending);
+        btnCancel.addEventListener('click', () => submitCancelTask(entry, btnCancel));
         actions.appendChild(btnCancel);
       }
 
-      if (
-        entry.kind === 'tool_call_event'
-        && (entry.awaitingConfirmation || entry.status === 'awaiting_confirmation')
-        && entry.callId
-      ) {
+      if (isGate && entry.callId) {
         const btnApprove = document.createElement('button');
         btnApprove.type = 'button';
         btnApprove.className = 'btn-task approve';
@@ -1112,21 +2810,22 @@
         btnReject.className = 'btn-task danger';
         btnReject.textContent = '拒绝';
 
-        const submitDecision = (approved) => {
+        if (!interactive || entry.decisionPending) {
           btnApprove.disabled = true;
           btnReject.disabled = true;
-          if (sendControlJson({ type: 'confirm_tool', call_id: entry.callId, approved })) {
-            announce(approved ? `已确认执行 ${entry.name}` : `已拒绝执行 ${entry.name}`);
-          } else {
-            btnApprove.disabled = false;
-            btnReject.disabled = false;
-          }
-        };
-        btnApprove.addEventListener('click', () => submitDecision(true));
-        btnReject.addEventListener('click', () => submitDecision(false));
-
+        }
+        btnApprove.addEventListener('click', () => submitToolDecision(entry, true, [btnApprove, btnReject]));
+        btnReject.addEventListener('click', () => submitToolDecision(entry, false, [btnApprove, btnReject]));
         actions.appendChild(btnApprove);
         actions.appendChild(btnReject);
+
+        if (!interactive) {
+          const ro = document.createElement('span');
+          ro.className = 'task-hint';
+          ro.style.alignSelf = 'center';
+          ro.textContent = '会话已断开 · 仅历史只读';
+          actions.appendChild(ro);
+        }
       }
 
       if (actions.childNodes.length > 0) {
@@ -1136,10 +2835,157 @@
       return card;
     }
 
-    function upsertTaskCard(msg) {
-      const emptyHint = document.getElementById('task-empty-hint');
-      if (emptyHint) emptyHint.remove();
+    function updateTaskCountBadge() {
+      let active = 0;
+      let waiting = 0;
+      for (const item of taskCardsByKey.values()) {
+        if (item.status === 'running') active += 1;
+        if (item.status === 'awaiting_confirmation' || item.awaitingConfirmation) waiting += 1;
+      }
+      if (waiting > 0) {
+        elTaskCountBadge.textContent = `${active} 进行中 · ${waiting} 待确认`;
+      } else {
+        elTaskCountBadge.textContent = `${active} 进行中`;
+      }
+      const compactLabel = waiting > 0
+        ? (active > 0 ? `任务 ${active} · 待批 ${waiting}` : `待批 ${waiting}`)
+        : `任务 ${active}`;
+      elNarrowTaskCount.textContent = compactLabel;
+      elMobileTaskCount.textContent = compactLabel;
+    }
 
+    function renderMobileGateBar(gates) {
+      if (gates.length === 0) {
+        elMobileGateBar.classList.remove('visible');
+        lastMobileGateKey = null;
+        mobileGateExpanded = true;
+        elMobileGateSummary.classList.remove('open');
+        elMobileGateToggle.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      const head = gates[0];
+      const interactive = isSessionInteractive();
+      if (lastMobileGateKey !== head.key) {
+        lastMobileGateKey = head.key;
+        mobileGateExpanded = true; // Always show object & consequences by default before Approve!
+      }
+      elMobileGateCount.textContent = gates.length > 1 ? `待确认 1/${gates.length}` : '待确认';
+      elMobileGateTitle.textContent = `${head.name}（写操作）`;
+      elMobileGateSummary.textContent = head.summary || '需要您物理确认后才执行此变更操作。';
+      elMobileGateSummary.classList.toggle('open', mobileGateExpanded);
+      elMobileGateToggle.textContent = mobileGateExpanded ? '收起' : '展开';
+      elMobileGateToggle.setAttribute('aria-expanded', mobileGateExpanded ? 'true' : 'false');
+
+      elMobileGateActions.textContent = '';
+      const btnApprove = document.createElement('button');
+      btnApprove.type = 'button';
+      btnApprove.className = 'btn-task approve';
+      btnApprove.textContent = '确认执行';
+      const btnReject = document.createElement('button');
+      btnReject.type = 'button';
+      btnReject.className = 'btn-task danger';
+      btnReject.textContent = '拒绝';
+      if (!interactive || head.decisionPending) {
+        btnApprove.disabled = true;
+        btnReject.disabled = true;
+      }
+      btnApprove.addEventListener('click', () => submitToolDecision(head, true, [btnApprove, btnReject]));
+      btnReject.addEventListener('click', () => submitToolDecision(head, false, [btnApprove, btnReject]));
+      elMobileGateActions.appendChild(btnApprove);
+      elMobileGateActions.appendChild(btnReject);
+      if (!interactive) {
+        const ro = document.createElement('span');
+        ro.className = 'task-hint';
+        ro.style.alignSelf = 'center';
+        ro.textContent = '会话已断开 · 仅历史只读';
+        elMobileGateActions.appendChild(ro);
+      }
+      elMobileGateBar.classList.add('visible');
+    }
+
+    function renderDiagGateMirror(gates) {
+      elDiagGateMirror.textContent = '';
+      if (gates.length === 0) {
+        elDiagGateMirror.classList.remove('visible');
+        return;
+      }
+      const head = document.createElement('div');
+      head.className = 'gate-zone-head';
+      head.textContent = `待确认写操作（${gates.length}）· 诊断抽屉不遮挡审批`;
+      elDiagGateMirror.appendChild(head);
+      for (const g of gates) {
+        elDiagGateMirror.appendChild(renderTaskCardNode(g, { compact: true }));
+      }
+      elDiagGateMirror.classList.add('visible');
+    }
+
+    function renderTasksDialogList() {
+      elTasksDialogList.textContent = '';
+      if (taskCardsByKey.size === 0) {
+        const p = document.createElement('p');
+        p.className = 'task-empty';
+        p.textContent = '暂无工具调用或后台任务。';
+        elTasksDialogList.appendChild(p);
+        return;
+      }
+      const items = Array.from(taskCardsByKey.values()).reverse();
+      // Put awaiting_confirmation first
+      items.sort((a, b) => {
+        const aGate = a.status === 'awaiting_confirmation' || a.awaitingConfirmation ? 0 : 1;
+        const bGate = b.status === 'awaiting_confirmation' || b.awaitingConfirmation ? 0 : 1;
+        return aGate - bGate;
+      });
+      for (const item of items) {
+        elTasksDialogList.appendChild(renderTaskCardNode(item));
+      }
+    }
+
+    function syncAllTaskSurfaces() {
+      const gates = getPendingGates();
+      elGatePinList.textContent = '';
+      if (gates.length > 0) {
+        elGatePinCount.textContent = String(gates.length);
+        for (const g of gates) {
+          elGatePinList.appendChild(renderTaskCardNode(g));
+        }
+        elGatePinZone.classList.add('has-gates');
+      } else {
+        elGatePinZone.classList.remove('has-gates');
+      }
+
+      // Main rail list (non-gate items, or empty hint if none)
+      elTaskCards.textContent = '';
+      const nonGate = Array.from(taskCardsByKey.values())
+        .filter((it) => !(it.kind === 'tool_call_event' && (it.awaitingConfirmation || it.status === 'awaiting_confirmation')))
+        .reverse();
+      if (nonGate.length === 0) {
+        const p = document.createElement('p');
+        p.className = 'task-empty';
+        p.id = 'task-empty-hint';
+        p.textContent = gates.length > 0
+          ? '请先在上方确认或拒绝待审批的写操作。'
+          : '暂无工具调用或后台任务；触发前台工具、MCP 或后台委派后会在此实时显示。';
+        elTaskCards.appendChild(p);
+      } else {
+        for (const item of nonGate) {
+          elTaskCards.appendChild(renderTaskCardNode(item));
+        }
+      }
+
+      renderMobileGateBar(gates);
+      renderDiagGateMirror(gates);
+      if (elTasksDialog.open) {
+        renderTasksDialogList();
+      }
+      updateTaskCountBadge();
+    }
+
+    function clearTaskCards() {
+      taskCardsByKey.clear();
+      syncAllTaskSurfaces();
+    }
+
+    function upsertTaskCard(msg) {
       const isBgEvent = msg.type === 'background_task_event';
       const key = isBgEvent
         ? `bg:${msg.task_id || 'unknown'}`
@@ -1160,122 +3006,17 @@
         error: msg.error != null ? String(msg.error) : '',
         awaitingConfirmation: Boolean(msg.awaiting_confirmation),
         queuedForAnnouncement: Boolean(msg.queued_for_announcement),
-        node: prev ? prev.node : null,
+        decisionPending: null,
+        cancelPending: false,
       };
 
-      const freshNode = renderTaskCardNode(entry);
-      if (entry.node && entry.node.parentNode === elTaskCards) {
-        elTaskCards.replaceChild(freshNode, entry.node);
-      } else {
-        elTaskCards.prepend(freshNode);
-      }
-      entry.node = freshNode;
+      // Re-insert so newest update bubbles cleanly
+      taskCardsByKey.delete(key);
       taskCardsByKey.set(key, entry);
-      updateTaskCountBadge();
+      syncAllTaskSurfaces();
     }
 
-    function announce(text) {
-      elAnnouncer.textContent = '';
-      setTimeout(() => { elAnnouncer.textContent = text; }, 30);
-    }
-
-    function showError(msg) {
-      if (!msg) {
-        elError.textContent = '';
-        elError.classList.remove('visible');
-        return;
-      }
-      elError.textContent = msg;
-      elError.classList.add('visible');
-    }
-
-    function formatResponseSourceBadge(source) {
-      if (source === 'front_2b') return { label: '本地 2B', cls: 'source-front_2b' };
-      if (source === 'model_escalation') return { label: '大模型接管', cls: 'source-model_escalation' };
-      if (source === 'tool') return { label: '工具回复', cls: 'source-tool' };
-      if (source === 'background_announcement') return { label: '后台汇报', cls: 'source-background_announcement' };
-      return null;
-    }
-
-    function appendMessage(kind, meta, body, responseSource) {
-      const div = document.createElement('div');
-      div.className = `msg ${kind}`;
-      const m = document.createElement('div');
-      m.className = 'msg-meta';
-      const metaLabel = document.createElement('span');
-      metaLabel.textContent = meta;
-      m.appendChild(metaLabel);
-      const badgeInfo = formatResponseSourceBadge(responseSource);
-      if (badgeInfo) {
-        const badge = document.createElement('span');
-        badge.className = `source-badge ${badgeInfo.cls}`;
-        badge.textContent = badgeInfo.label;
-        m.appendChild(badge);
-      }
-      const b = document.createElement('div');
-      b.className = 'msg-body';
-      b.textContent = body;
-      div.appendChild(m);
-      div.appendChild(b);
-      elTranscript.appendChild(div);
-      elTranscript.scrollTop = elTranscript.scrollHeight;
-      return b;
-    }
-
-    function ensureUserPlaceholder(turnId, chunkIdx) {
-      if (!turnId || userBubbleByTurnId.has(turnId)) return;
-      const div = document.createElement('div');
-      div.className = 'msg user';
-      const m = document.createElement('div');
-      m.className = 'msg-meta';
-      m.textContent = `听到的话 · 第 ${turnId} 轮 (#${chunkIdx})`;
-      const b = document.createElement('div');
-      b.className = 'msg-body pending';
-      b.textContent = '识别中…';
-      div.appendChild(m);
-      div.appendChild(b);
-      elTranscript.appendChild(div);
-      elTranscript.scrollTop = elTranscript.scrollHeight;
-      userBubbleByTurnId.set(turnId, { meta: m, body: b });
-    }
-
-    function updateUserTranscript(msg) {
-      const turnId = msg.turn_id;
-      if (!turnId) return;
-      if (!userBubbleByTurnId.has(turnId)) {
-        ensureUserPlaceholder(turnId, 0);
-      }
-      const entry = userBubbleByTurnId.get(turnId);
-      if (!entry) return;
-      const tag = msg.skipped ? ' · 已跳过' : (msg.interrupted ? ' · 已打断' : '');
-      const ms = (!msg.skipped && msg.asr_ms != null) ? ` · ${Number(msg.asr_ms).toFixed(0)} ms` : '';
-      entry.meta.textContent = `听到的话 · 第 ${turnId} 轮${ms}${tag}`;
-      entry.body.classList.remove('pending');
-      const txt = (msg.text || '').trim();
-      entry.body.textContent = msg.skipped ? '连续对话已跳过转写' : (txt || '（未识别到清晰语音）');
-      elTranscript.scrollTop = elTranscript.scrollHeight;
-    }
-
-    function appendAssistantDelta(chunkIdx, text, responseSource) {
-      if (!text) return;
-      if (!activeAssistantMsg) {
-        activeAssistantMsg = appendMessage(
-          'assistant',
-          `助手回复 · #${chunkIdx}`,
-          text,
-          responseSource || 'front_2b',
-        );
-      } else {
-        activeAssistantMsg.textContent += text;
-        elTranscript.scrollTop = elTranscript.scrollHeight;
-      }
-    }
-
-    function closeAssistantTurn() {
-      activeAssistantMsg = null;
-    }
-
-    // --- Instant-flush 24 kHz WebAudio playback queue ---
+    // ==================== Instant-flush 24 kHz WebAudio Playback Queue ====================
     class RealtimePcmPlayer {
       constructor() {
         this.ctx = null;
@@ -1309,7 +3050,6 @@
         if (!this.ctx) return;
         const now = this.ctx.currentTime;
         if (this.nextTime > now + 0.012) {
-          // Pull the incoming first reply clause slightly forward to crossfade cleanly with filler tail.
           const overlap = Math.min(crossfadeSec, Math.max(0, this.nextTime - now - 0.012));
           this.nextTime = Math.max(now + 0.012, this.nextTime - overlap);
         }
@@ -1375,23 +3115,27 @@
         src.start(startAt);
       }
       applyPlaybackGain(directive) {
-        if (!this.ctx || !this.masterGain || !directive) return;
-        const now = this.ctx.currentTime;
-        const param = this.masterGain.gain;
-        const cur = Math.max(0.0, Math.min(1.0, Number(param.value) || 0.0));
+        if (!directive) return;
         let targetLinear = 1.0;
         let rampSec = 0.005;
         if (directive.kind === 'soft_duck') {
           const targetDb = Number.isFinite(directive.target_db) ? directive.target_db : -18.0;
           targetLinear = Math.max(0.0, Math.min(1.0, Math.pow(10, targetDb / 20.0)));
           rampSec = Math.max(0.005, Math.min(0.040, (Number(directive.ramp_ms) || 18) / 1000.0));
+          setSoftDuckUi(true, targetDb);
         } else if (directive.kind === 'resume') {
           targetLinear = 1.0;
           rampSec = Math.max(0.005, Math.min(0.040, (Number(directive.ramp_ms) || 35) / 1000.0));
+          setSoftDuckUi(false, 0.0);
         } else if (directive.kind === 'restore_unity') {
           targetLinear = 1.0;
           rampSec = 0.005;
+          setSoftDuckUi(false, 0.0);
         }
+        if (!this.ctx || !this.masterGain) return;
+        const now = this.ctx.currentTime;
+        const param = this.masterGain.gain;
+        const cur = Math.max(0.0, Math.min(1.0, Number(param.value) || 0.0));
         try {
           param.cancelScheduledValues(now);
           param.setValueAtTime(cur, now);
@@ -1497,60 +3241,175 @@
     }
 
     function setStateVisual(stateName) {
-      elLiveState.dataset.state = stateName;
-      elStateText.textContent = stateName;
+      const key = callActive ? (stateName || 'LISTENING') : 'IDLE';
+      elLiveState.dataset.state = key;
+      const isNarrow = window.innerWidth <= 768;
+      elStateText.textContent = (isNarrow ? STATE_LABELS_COMPACT[key] : STATE_LABELS[key]) || key;
       elStateDot.className = 'dot ' + (
-        stateName === 'SPEAKING' ? 'ok'
-          : stateName === 'BACKCHANNEL' ? 'bc'
-          : stateName === 'BARGE_IN' ? 'live'
-          : ''
+        key === 'SPEAKING' ? 'ok'
+          : key === 'BACKCHANNEL' ? 'bc'
+          : key === 'BARGE_IN' ? 'live'
+          : (callActive ? 'ok' : '')
       );
+    }
+
+    function updateDiagButtonSummary() {
+      if (callActive && latencies.length > 0) {
+        const cur = latencies[latencies.length - 1];
+        const p95 = percentile95(latencies);
+        elConnDot.className = p95 > 160 ? 'dot live' : 'dot ok';
+        elConnText.textContent = `${cur.toFixed(0)}/160ms · 诊断`;
+        elBtnDiag.classList.toggle('bad', p95 > 160 || totalDroppedChunks > 0);
+        elBtnDiag.classList.toggle('warn', p95 <= 160 && cur > 135 && totalDroppedChunks === 0);
+      } else if (callActive) {
+        elConnDot.className = 'dot ok';
+        elConnText.textContent = '通话中 · 诊断';
+        elBtnDiag.classList.remove('warn', 'bad');
+      } else if (serverHealthy) {
+        elConnDot.className = 'dot ok';
+        elConnText.textContent = window.innerWidth <= 768
+          ? '就绪 · 诊断'
+          : `就绪 · ${serverBackendLabel} · 诊断`;
+        elBtnDiag.classList.remove('warn', 'bad');
+      } else {
+        elConnDot.className = 'dot live';
+        elConnText.textContent = window.innerWidth <= 768 ? '不可达 · 诊断' : '服务不可达 · 诊断';
+        elBtnDiag.classList.add('bad');
+      }
+    }
+
+    // Only write detailed diagnostic DOM nodes when #diag-dialog is open (zero wasted main-thread work)
+    function flushDiagnosticsDom() {
+      if (!elDiagDialog.open) return;
+      const p95 = percentile95(latencies);
+      if (latencies.length > 0) {
+        const cur = latencies[latencies.length - 1];
+        elStatLat.textContent = `${cur.toFixed(1)} / ${p95.toFixed(1)} ms`;
+        elStatLat.className = 'v ' + (p95 <= 160 ? 'good' : 'bad');
+      } else {
+        elStatLat.textContent = '-- / -- ms';
+        elStatLat.className = 'v good';
+      }
+      elStatChunks.textContent = `${chunkCount} / ${flushCount}`;
+      elStatTtfa.textContent = lastTtfaMs != null ? `${lastTtfaMs.toFixed(1)} ms` : '-- ms';
+      elStatRtt.textContent = lastRttMs != null ? `${lastRttMs.toFixed(0)} ms` : '-- ms';
+      elDiagMicDb.textContent = `Mic ${lastMicDb.toFixed(1)} dB`;
+      elDiagGain.textContent = softDuckActive ? `避让 ${Math.round(softDuckTargetDb)} dB` : '增益 0 dB';
+
+      if (lastTelemetry) {
+        const t = lastTelemetry;
+        elStatGate.textContent = `${Number(t.gate_ms).toFixed(3)} ms`;
+        elDiagVad.textContent = `${t.is_speech ? '人声活跃' : '静音'} · SNR ${Number(t.snr_db).toFixed(1)} dB`;
+        elDiagEcho.textContent = `echo_corr ${Number(t.echo_corr || 0).toFixed(3)}${t.echo_suppressed ? ' · 抑制中' : ''}`;
+        const pSpk = Math.max(0, Math.min(1, Number(t.p_spk) || 0));
+        const pBc = Math.max(0, Math.min(1, Number(t.p_bc) || 0));
+        const pBarge = Math.max(0, Math.min(1, Number(t.p_barge) || 0));
+        elGSpk.textContent = pSpk.toFixed(3);
+        elGBc.textContent = pBc.toFixed(3);
+        elGBarge.textContent = pBarge.toFixed(3);
+        elBarSpk.style.inlineSize = `${(pSpk * 100).toFixed(1)}%`;
+        elBarBc.style.inlineSize = `${(pBc * 100).toFixed(1)}%`;
+        elBarBarge.style.inlineSize = `${(pBarge * 100).toFixed(1)}%`;
+      }
+    }
+
+    function updateDroppedChunksUi() {
+      if (elStatDropped) {
+        elStatDropped.textContent = pendingDroppedChunks > 0
+          ? `${totalDroppedChunks} (+${pendingDroppedChunks})`
+          : `${totalDroppedChunks}`;
+        elStatDropped.className = 'v ' + (totalDroppedChunks === 0 ? 'good' : 'bad');
+      }
+      if (elDropBadge) {
+        elDropBadge.textContent = `丢帧 ${totalDroppedChunks}`;
+        elDropBadge.classList.toggle('bad', totalDroppedChunks > 0);
+      }
+      updateDiagButtonSummary();
+    }
+
+    function flushDroppedChunksTelemetry() {
+      if (pendingDroppedChunks <= 0) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const delta = pendingDroppedChunks;
+      pendingDroppedChunks = 0;
+      ws.send(JSON.stringify({
+        type: 'client_telemetry',
+        dropped_chunks: delta,
+        in_flight_chunks: inFlightChunks,
+        client_ts_ms: Date.now(),
+      }));
+      updateDroppedChunksUi();
     }
 
     function updateTelemetry(t) {
       chunkCount += 1;
-      latencies.push(t.latency_ms);
+      lastTelemetry = t;
+      const lat = Number(t.latency_ms) || 0;
+      latencies.push(lat);
       if (latencies.length > 200) latencies.shift();
-      const p95 = percentile95(latencies);
+
+      if (lat > 160) {
+        consecutiveSlowChunks += 1;
+      } else {
+        consecutiveSlowChunks = 0;
+      }
 
       setStateVisual(t.state || 'LISTENING');
-      elVadBadge.textContent = `${t.is_speech ? '人声活跃' : '静音'} · SNR ${Number(t.snr_db).toFixed(1)} dB`;
-      elMicMeter.classList.toggle('speech', !!t.is_speech);
-      elGSpk.textContent = Number(t.p_spk).toFixed(3);
-      elGBc.textContent = Number(t.p_bc).toFixed(3);
-      elGBarge.textContent = Number(t.p_barge).toFixed(3);
-
-      elStatLat.textContent = `${Number(t.latency_ms).toFixed(1)} / ${p95.toFixed(1)} ms`;
-      elStatLat.className = 'v ' + (p95 <= 160 ? 'good' : 'bad');
-      elStatGate.textContent = `${Number(t.gate_ms).toFixed(3)} ms`;
+      if (t.echo_suppressed) {
+        echoHoldChunks = 3;
+      } else if (echoHoldChunks > 0) {
+        echoHoldChunks -= 1;
+      }
+      elChipEcho.classList.toggle('visible', echoHoldChunks > 0);
 
       if (t.ttfa_first_audio_ms != null) {
         lastTtfaMs = Number(t.ttfa_first_audio_ms);
-        elStatTtfa.textContent = `${lastTtfaMs.toFixed(1)} ms`;
       }
 
       if (t.flush_playback) {
         flushCount += 1;
         player.flushImmediate();
+        setSoftDuckUi(false, 0.0);
+        markActiveAssistantInterrupted();
         closeAssistantTurn();
-        appendMessage('barge', `打断退让 · #${t.chunk_index} (已瞬时清空播放缓冲)`, `p_barge=${Number(t.p_barge).toFixed(3)}，无损回放最近 320 ms 用户语音继续倾听`);
+        appendMessage(
+          'barge',
+          `打断退让 · #${t.chunk_index} · p_barge=${Number(t.p_barge).toFixed(3)}`,
+          '已瞬时清空播放缓冲，无损回放用户语音继续倾听'
+        );
       }
 
-      elStatChunks.textContent = `${chunkCount} / ${flushCount}`;
+      pushRibbonSlice(t);
+      updateDiagButtonSummary();
+      flushDiagnosticsDom();
+
+      if (consecutiveSlowChunks === 3 && !elAlertBar.classList.contains('visible')) {
+        showAlert(
+          'warn',
+          '预算超限',
+          `连续 3 块处理超过 160 ms（当前 ${lat.toFixed(0)} ms），建议关闭同机高 GPU 占用网页或检查网络。`,
+          [
+            { label: '查看诊断', onClick: () => openSheetDialog(elDiagDialog, elBtnDiag) },
+            { label: '收起', onClick: clearAlert },
+          ]
+        );
+      }
 
       if (t.event === 'BACKCHANNEL') {
-        appendMessage('backchannel', `侧链应和 · #${t.chunk_index} (0 KV 污染)`, t.text_delta || '嗯');
+        appendMessage('backchannel', `侧链应和 · #${t.chunk_index}`, t.text_delta || '嗯');
       } else if (t.event === 'FILLER_ONSET') {
         player.markFillerOnset();
       } else if (t.event === 'BACKGROUND_ANNOUNCEMENT_ONSET') {
         closeAssistantTurn();
         if (t.text_delta) {
-          activeAssistantMsg = appendMessage(
+          const res = appendMessage(
             'announcement',
             `后台任务主动播报 · #${t.chunk_index}`,
             t.text_delta,
-            t.response_source || 'background_announcement',
+            t.response_source || 'background_announcement'
           );
+          activeAssistantRow = res.row;
+          activeAssistantBody = res.body;
         }
       } else if (
         t.event === 'SPEAK_ONSET'
@@ -1583,34 +3442,8 @@
 
       if (t.event === 'UTTERANCE_EOS' || t.event === 'UTTERANCE_MAXLEN_STOP') {
         closeAssistantTurn();
+        setSoftDuckUi(false, 0.0);
       }
-    }
-
-    function updateDroppedChunksUi() {
-      if (elStatDropped) {
-        elStatDropped.textContent = pendingDroppedChunks > 0
-          ? `${totalDroppedChunks} (+${pendingDroppedChunks})`
-          : `${totalDroppedChunks}`;
-        elStatDropped.className = 'v ' + (totalDroppedChunks === 0 ? 'good' : 'bad');
-      }
-      if (elDropBadge) {
-        elDropBadge.textContent = `丢帧 ${totalDroppedChunks}`;
-        elDropBadge.className = 'badge' + (totalDroppedChunks > 0 ? ' bad' : '');
-      }
-    }
-
-    function flushDroppedChunksTelemetry() {
-      if (pendingDroppedChunks <= 0) return;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      const delta = pendingDroppedChunks;
-      pendingDroppedChunks = 0;
-      ws.send(JSON.stringify({
-        type: 'client_telemetry',
-        dropped_chunks: delta,
-        in_flight_chunks: inFlightChunks,
-        client_ts_ms: Date.now(),
-      }));
-      updateDroppedChunksUi();
     }
 
     function sendMicFrame(samples) {
@@ -1623,10 +3456,10 @@
       let sumSq = 0;
       for (let i = 0; i < frame.length; i++) sumSq += frame[i] * frame[i];
       const rms = Math.sqrt(sumSq / frame.length);
-      const db = Math.max(-60, Math.min(0, 20 * Math.log10(rms + 1e-6)));
-      const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
-      elMicMeter.style.inlineSize = `${pct.toFixed(0)}%`;
-      elMicDb.textContent = `${db.toFixed(1)} dB`;
+      lastMicDb = muted ? -60.0 : Math.max(-60, Math.min(0, 20 * Math.log10(rms + 1e-6)));
+      if (elDiagDialog.open) {
+        elDiagMicDb.textContent = `Mic ${lastMicDb.toFixed(1)} dB`;
+      }
 
       // Bounded backpressure: count dropped frames explicitly and report on the next uplink.
       if (inFlightChunks >= MAX_IN_FLIGHT_CHUNKS) {
@@ -1640,6 +3473,101 @@
       ws.send(float32ToInt16Bytes(frame));
     }
 
+    function stopPingLoop() {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+    }
+
+    function sendPingNow() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+    }
+
+    function startPingLoop() {
+      stopPingLoop();
+      sendPingNow();
+      pingTimer = setInterval(sendPingNow, 10000);
+    }
+
+    function cancelReconnectTimers() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (reconnectCountdownTimer) {
+        clearInterval(reconnectCountdownTimer);
+        reconnectCountdownTimer = null;
+      }
+    }
+
+    function scheduleAutoReconnect() {
+      cancelReconnectTimers();
+      if (reconnectAttempt >= RECONNECT_DELAYS_MS.length) {
+        showAlert(
+          'error',
+          '连接已断开',
+          '已连续自动重连 3 次未成功（已保留本地对话与任务记录）。',
+          [
+            {
+              label: '手动重新通话',
+              primary: true,
+              onClick: () => {
+                reconnectAttempt = 0;
+                triggerStartCall();
+              },
+            },
+            { label: '收起', onClick: clearAlert },
+          ]
+        );
+        return;
+      }
+
+      const delayMs = RECONNECT_DELAYS_MS[reconnectAttempt];
+      const attemptNum = reconnectAttempt + 1;
+      let remainSec = Math.ceil(delayMs / 1000);
+
+      const renderCountdown = () => {
+        showAlert(
+          'warn',
+          '连接中断',
+          `WebSocket 意外断开（已保留对话记录），将在 ${remainSec}s 后自动重连（第 ${attemptNum}/3 次）…`,
+          [
+            {
+              label: '立即重连',
+              primary: true,
+              onClick: () => {
+                cancelReconnectTimers();
+                reconnectAttempt = attemptNum;
+                triggerStartCall();
+              },
+            },
+            {
+              label: '取消重连',
+              onClick: () => {
+                cancelReconnectTimers();
+                reconnectAttempt = 0;
+                clearAlert();
+              },
+            },
+          ]
+        );
+      };
+
+      renderCountdown();
+      reconnectCountdownTimer = setInterval(() => {
+        remainSec = Math.max(0, remainSec - 1);
+        renderCountdown();
+      }, 1000);
+
+      reconnectTimer = setTimeout(() => {
+        cancelReconnectTimers();
+        reconnectAttempt = attemptNum;
+        triggerStartCall();
+      }, delayMs);
+    }
+
     function connectWebSocket() {
       return new Promise((resolve, reject) => {
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1648,18 +3576,21 @@
         let settled = false;
 
         sock.onopen = () => {
-          elConnDot.className = 'dot live';
-          elConnText.textContent = 'WebSocket 已连接 · 通话中';
+          elConnDot.className = 'dot ok';
+          elConnText.textContent = '已连接 · 协商中';
         };
         sock.onmessage = (ev) => {
           if (typeof ev.data === 'string') {
             let msg;
             try { msg = JSON.parse(ev.data); } catch (_) { return; }
             if (msg.type === 'ready') {
+              supersededState = false;
+              reconnectAttempt = 0;
+              cancelReconnectTimers();
+              clearAlert(true);
               pendingDroppedChunks = 0;
               totalDroppedChunks = 0;
               updateDroppedChunksUi();
-              userBubbleByTurnId.clear();
               clearTaskCards();
               if (!settled) {
                 settled = true;
@@ -1669,8 +3600,10 @@
                 const tVal = Number(msg.audio_temperature).toFixed(2);
                 elAudioTemp.value = tVal;
                 elAudioTempVal.textContent = tVal;
-                elTempBadge.textContent = `T=${tVal}`;
               }
+              if (msg.tau_speak != null) elTauSpkMark.style.left = `${(Number(msg.tau_speak) * 100).toFixed(1)}%`;
+              if (msg.tau_bc != null) elTauBcMark.style.left = `${(Number(msg.tau_bc) * 100).toFixed(1)}%`;
+              if (msg.tau_barge != null) elTauBargeMark.style.left = `${(Number(msg.tau_barge) * 100).toFixed(1)}%`;
               appendMessage('system', '会话就绪', `已连接 ${msg.model} (${msg.backend}/${msg.precision})，开始 160 ms 连续倾听。`);
             } else if (msg.type === 'telemetry') {
               inFlightChunks = Math.max(0, inFlightChunks - 1);
@@ -1685,24 +3618,66 @@
               chunkCount = 0;
               flushCount = 0;
               latencies = [];
+              lastTtfaMs = null;
               userBubbleByTurnId.clear();
               clearTaskCards();
               closeAssistantTurn();
               player.flushImmediate();
+              resetRibbon();
               setStateVisual('LISTENING');
-              elStatChunks.textContent = '0 / 0';
-              appendMessage('system', '会话已重置', `audio_temperature=${Number(msg.audio_temperature).toFixed(2)}`);
+              elResetConfirmBox.classList.remove('visible');
+              flushDiagnosticsDom();
+              appendMessage('system', '会话已重置', `服务端上下文已清空，audio_temperature=${Number(msg.audio_temperature).toFixed(2)}`);
               announce('会话已重置');
             } else if (msg.type === 'config_ok') {
               const tVal = Number(msg.audio_temperature).toFixed(2);
               elAudioTempVal.textContent = tVal;
-              elTempBadge.textContent = `T=${tVal}`;
+              elTempStatus.textContent = `已同步至服务端：audio_temperature = ${tVal}`;
+              announce(`发声温度已更新为 ${tVal}`);
+            } else if (msg.type === 'pong') {
+              if (msg.ts != null && Number.isFinite(Number(msg.ts))) {
+                lastRttMs = Math.max(0, Date.now() - Number(msg.ts));
+                if (elDiagDialog.open) {
+                  elStatRtt.textContent = `${lastRttMs.toFixed(0)} ms`;
+                }
+              }
             } else if (msg.type === 'tool_call_event' || msg.type === 'background_task_event') {
               upsertTaskCard(msg);
             } else if (msg.type === 'playback_gain') {
               player.applyPlaybackGain(msg);
             } else if (msg.type === 'error' || msg.type === 'superseded') {
-              showError(msg.message || '服务端返回错误');
+              if (msg.type === 'superseded') {
+                supersededState = true;
+                stopCall('', { preserveAlert: true });
+                showAlert(
+                  'warn',
+                  '会话被接管',
+                  '另一窗口或设备已接管当前语音会话，本页已暂停收音并保留历史记录（重新接管将断开另一端）。',
+                  [
+                    {
+                      label: '重新接管本页通话',
+                      primary: true,
+                      onClick: () => {
+                        supersededState = false;
+                        clearAlert(true);
+                        triggerStartCall();
+                      },
+                    },
+                    {
+                      label: '保持只读',
+                      onClick: () => {
+                        supersededState = false;
+                        clearAlert(true);
+                        updateButtons();
+                        syncAllTaskSurfaces();
+                      },
+                    },
+                  ],
+                  3
+                );
+              } else {
+                showError(msg.message || '服务端返回错误');
+              }
             }
           } else if (ev.data instanceof ArrayBuffer) {
             player.scheduleInt16Buffer(ev.data);
@@ -1711,41 +3686,73 @@
         sock.onerror = () => {
           if (!settled) {
             settled = true;
-            reject(new Error('WebSocket 连接失败'));
+            reject(new Error('WebSocket 连接失败，请确认 serve-p1a 正在运行'));
           }
         };
         sock.onclose = () => {
-          if (callActive) {
-            stopCall('WebSocket 连接已断开');
+          stopPingLoop();
+          if (callActive && !manualStop && !supersededState) {
+            stopCall('WebSocket 连接意外断开（已保留记录）。', { preserveAlert: true });
+            scheduleAutoReconnect();
           }
         };
       });
     }
 
-    async function startCall() {
-      showError('');
-      await player.ensureReady();
+    function teardownMicResources() {
+      if (micNode) {
+        try { micNode.disconnect(); } catch (_) {}
+        micNode = null;
+      }
+      if (micStream) {
+        for (const t of micStream.getTracks()) t.stop();
+        micStream = null;
+      }
+      if (micCtx) {
+        micCtx.close().catch(() => {});
+        micCtx = null;
+      }
+      if (micWorkletUrl) {
+        URL.revokeObjectURL(micWorkletUrl);
+        micWorkletUrl = null;
+      }
+    }
 
+    async function startCall() {
+      clearAlert();
+      cancelReconnectTimers();
+      manualStop = false;
+      supersededState = false;
+
+      // 1. Validate secure context & microphone permission FIRST before opening WS
+      //    so denied permission never supersedes another active client session.
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('当前浏览器不支持 getUserMedia（请使用 http://127.0.0.1 或 HTTPS 访问）。');
+        const err = new Error('当前页面无法访问麦克风（请通过 https:// 或 http://127.0.0.1 访问）。');
+        err.code = 'NO_MEDIA_DEVICES';
+        throw err;
       }
 
-      ws = await connectWebSocket();
-      inFlightChunks = 0;
-      pendingDroppedChunks = 0;
-      totalDroppedChunks = 0;
-      updateDroppedChunksUi();
+      let acquiredStream;
+      try {
+        acquiredStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            autoGainControl: true,
+            noiseSuppression: true,
+            channelCount: 1,
+          },
+        });
+      } catch (permErr) {
+        const err = new Error(permErr && permErr.message ? permErr.message : '麦克风权限被拒绝');
+        err.code = permErr && (permErr.name === 'NotAllowedError' || permErr.name === 'PermissionDeniedError')
+          ? 'MIC_DENIED'
+          : 'MIC_FAILED';
+        throw err;
+      }
+      micStream = acquiredStream;
 
-      // Exact WebRTC hardware AEC constraints for Mac speakerphone full-duplex use.
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: true,
-          channelCount: 1,
-        },
-      });
-
+      // 2. Prepare WebAudio capture & playback before opening WS
+      await player.ensureReady();
       const Ctx = window.AudioContext || window.webkitAudioContext;
       micCtx = new Ctx();
       if (micCtx.state === 'suspended') await micCtx.resume();
@@ -1765,145 +3772,288 @@
       micNode.connect(silentSink);
       silentSink.connect(micCtx.destination);
 
+      // 3. Connect WS only after audio capture is verified live
+      ws = await connectWebSocket();
+      inFlightChunks = 0;
+      pendingDroppedChunks = 0;
+      totalDroppedChunks = 0;
+      updateDroppedChunksUi();
+
       callActive = true;
       muted = false;
+      elChipMuted.classList.remove('visible');
+      setStateVisual('LISTENING');
       updateButtons();
+      syncAllTaskSurfaces();
+      updateDiagButtonSummary();
+      startPingLoop();
       announce('已开启实时全双工通话');
     }
 
-    function stopCall(reason) {
+    function stopCall(reason, opts = {}) {
       flushDroppedChunksTelemetry();
+      stopPingLoop();
       callActive = false;
       muted = false;
       inFlightChunks = 0;
       pendingDroppedChunks = 0;
+      consecutiveSlowChunks = 0;
+      lastMicDb = -60.0;
       updateDroppedChunksUi();
       player.flushImmediate();
+      setSoftDuckUi(false, 0.0);
+      echoHoldChunks = 0;
+      elChipEcho.classList.remove('visible');
+      elChipMuted.classList.remove('visible');
       closeAssistantTurn();
+      teardownMicResources();
 
-      if (micNode) {
-        try { micNode.disconnect(); } catch (_) {}
-        micNode = null;
-      }
-      if (micStream) {
-        for (const t of micStream.getTracks()) t.stop();
-        micStream = null;
-      }
-      if (micCtx) {
-        micCtx.close().catch(() => {});
-        micCtx = null;
-      }
-      if (micWorkletUrl) {
-        URL.revokeObjectURL(micWorkletUrl);
-        micWorkletUrl = null;
-      }
       if (ws) {
-        try { ws.close(); } catch (_) {}
+        const sock = ws;
         ws = null;
+        try { sock.close(); } catch (_) {}
       }
-      setStateVisual('LISTENING');
-      elMicMeter.style.inlineSize = '0%';
-      elMicDb.textContent = '-60.0 dB';
-      elConnDot.className = 'dot ok';
-      elConnText.textContent = '就绪（待机）';
+
+      setStateVisual('IDLE');
       updateButtons();
+      syncAllTaskSurfaces();
+      updateDiagButtonSummary();
+      if (!opts.preserveAlert) {
+        clearAlert(true);
+      }
       if (reason) {
         appendMessage('system', '通话结束', reason);
       }
     }
 
     function updateButtons() {
+      const label = callActive
+        ? '结束全双工通话'
+        : (supersededState ? '会话已暂停' : '开始全双工通话');
+      const disabledCall = callTransitioning || supersededState;
       elBtnCall.setAttribute('aria-pressed', callActive ? 'true' : 'false');
       elBtnCall.classList.toggle('active', callActive);
-      elBtnCallLabel.textContent = callActive ? '结束全双工通话' : '开始实时全双工通话';
+      elBtnCall.classList.toggle('superseded-demoted', supersededState && !callActive);
+      elBtnCall.disabled = disabledCall;
+      elBtnCallLabel.textContent = label;
+
+      elBtnCallMobile.setAttribute('aria-pressed', callActive ? 'true' : 'false');
+      elBtnCallMobile.classList.toggle('active', callActive);
+      elBtnCallMobile.classList.toggle('superseded-demoted', supersededState && !callActive);
+      elBtnCallMobile.disabled = disabledCall;
+      elBtnCallMobileLabel.textContent = label;
+
       elBtnMute.disabled = !callActive;
       elBtnMute.setAttribute('aria-pressed', muted ? 'true' : 'false');
       elBtnMute.textContent = muted ? '取消静音' : '静音麦克风';
+
+      elBtnMuteMobile.disabled = !callActive;
+      elBtnMuteMobile.setAttribute('aria-pressed', muted ? 'true' : 'false');
+      elBtnMuteMobile.textContent = muted ? '取消静音' : '静音';
     }
 
-    elBtnCall.addEventListener('click', async () => {
+    async function triggerStartCall() {
+      if (callTransitioning) return;
       if (callActive) {
+        manualStop = true;
+        cancelReconnectTimers();
         stopCall('已手动结束通话。');
         announce('已结束通话');
         return;
       }
-      elBtnCall.disabled = true;
+      callTransitioning = true;
+      updateButtons();
       try {
         await startCall();
       } catch (err) {
-        showError(`启动失败: ${err.message}`);
-        stopCall('');
+        manualStop = true;
+        stopCall('', { preserveAlert: true });
+        if (err && err.code === 'MIC_DENIED') {
+          showAlert(
+            'error',
+            '需要麦克风权限',
+            '浏览器拒绝了麦克风访问（未占用服务端会话）。请点击地址栏权限图标允许麦克风后重试。',
+            [
+              { label: '重新请求权限', primary: true, onClick: triggerStartCall },
+              { label: '关闭提示', onClick: clearAlert },
+            ]
+          );
+        } else if (err && err.code === 'NO_MEDIA_DEVICES') {
+          showAlert(
+            'error',
+            '安全上下文受限',
+            err.message,
+            [{ label: '知道了', onClick: clearAlert }]
+          );
+        } else {
+          showAlert(
+            'error',
+            '启动失败',
+            err && err.message ? err.message : '无法建立实时语音连接',
+            [
+              { label: '重试连接', primary: true, onClick: triggerStartCall },
+              { label: '关闭提示', onClick: clearAlert },
+            ]
+          );
+        }
       } finally {
-        elBtnCall.disabled = false;
+        callTransitioning = false;
+        updateButtons();
       }
-    });
+    }
 
-    elBtnMute.addEventListener('click', () => {
+    function toggleMute() {
       if (!callActive) return;
       muted = !muted;
+      elChipMuted.classList.toggle('visible', muted);
+      if (muted) {
+        lastMicDb = -60.0;
+        if (elDiagDialog.open) elDiagMicDb.textContent = 'Mic -60.0 dB';
+      }
       updateButtons();
       announce(muted ? '麦克风已静音' : '麦克风已恢复');
-    });
+    }
 
-    elBtnReset.addEventListener('click', () => {
-      showError('');
+    function executeResetSession() {
+      elResetConfirmBox.classList.remove('visible');
+      clearAlert();
       const temp = Number(elAudioTemp.value);
       if (ws && ws.readyState === WebSocket.OPEN) {
         flushDroppedChunksTelemetry();
         ws.send(JSON.stringify({ type: 'reset', audio_temperature: temp }));
       } else {
         elTranscript.textContent = '';
+        elTranscriptEmpty.classList.remove('hidden');
         userBubbleByTurnId.clear();
         clearTaskCards();
         chunkCount = 0;
         flushCount = 0;
         pendingDroppedChunks = 0;
         totalDroppedChunks = 0;
-        updateDroppedChunksUi();
         latencies = [];
-        elStatChunks.textContent = '0 / 0';
-        elStatLat.textContent = '-- / -- ms';
-        elStatTtfa.textContent = '-- ms';
-        appendMessage('system', '界面已清空', '点击「开始实时全双工通话」将自动重置服务端状态。');
+        lastTtfaMs = null;
+        resetRibbon();
+        updateDroppedChunksUi();
+        flushDiagnosticsDom();
+        appendMessage('system', '本地记录已清空', '下次点击「开始全双工通话」将自动初始化全新服务端会话。');
+        announce('本地记录已清空');
       }
+    }
+
+    function requestResetSession() {
+      let runningBg = 0;
+      for (const it of taskCardsByKey.values()) {
+        if (it.status === 'running' || it.status === 'awaiting_confirmation') runningBg += 1;
+      }
+      const hasHistory = elTranscript.childNodes.length > 0;
+      const connected = isSessionInteractive();
+      if (connected || hasHistory || runningBg > 0) {
+        const bgText = runningBg > 0 ? `并取消 ${runningBg} 个进行中/待确认任务` : '';
+        elResetConfirmText.textContent = connected
+          ? `当前正在通话：重置将清空服务端上下文、中断播报${bgText}。确认继续？`
+          : '当前未连接服务端：重置仅清空本页本地记录与任务卡片，不会变更服务端状态。确认继续？';
+        elResetConfirmBox.classList.add('visible');
+        elBtnResetConfirm.focus();
+      } else {
+        executeResetSession();
+      }
+    }
+
+    // ==================== Event Listeners ====================
+    elBtnCall.addEventListener('click', triggerStartCall);
+    elBtnCallMobile.addEventListener('click', triggerStartCall);
+    elBtnMute.addEventListener('click', toggleMute);
+    elBtnMuteMobile.addEventListener('click', toggleMute);
+
+    elBtnDiag.addEventListener('click', () => openSheetDialog(elDiagDialog, elBtnDiag));
+    elBtnCloseDiag.addEventListener('click', () => closeSheetDialog(elDiagDialog));
+
+    elBtnTasksNarrow.addEventListener('click', () => openSheetDialog(elTasksDialog, elBtnTasksNarrow));
+    elBtnTasksMobile.addEventListener('click', () => openSheetDialog(elTasksDialog, elBtnTasksMobile));
+    elBtnCloseTasks.addEventListener('click', () => closeSheetDialog(elTasksDialog));
+
+    elMobileGateToggle.addEventListener('click', () => {
+      mobileGateExpanded = !mobileGateExpanded;
+      elMobileGateSummary.classList.toggle('open', mobileGateExpanded);
+      elMobileGateToggle.textContent = mobileGateExpanded ? '收起' : '展开';
+      elMobileGateToggle.setAttribute('aria-expanded', mobileGateExpanded ? 'true' : 'false');
+    });
+
+    window.addEventListener('resize', () => {
+      setStateVisual(lastTelemetry && callActive ? lastTelemetry.state : 'IDLE');
+      updateDiagButtonSummary();
+    });
+
+    elBtnReset.addEventListener('click', requestResetSession);
+    elBtnResetConfirm.addEventListener('click', executeResetSession);
+    elBtnResetCancel.addEventListener('click', () => {
+      elResetConfirmBox.classList.remove('visible');
+      elBtnReset.focus();
+    });
+
+    elBtnPingNow.addEventListener('click', () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        elStatRtt.textContent = '未通话';
+        return;
+      }
+      sendPingNow();
     });
 
     elAudioTemp.addEventListener('input', () => {
       const v = Number(elAudioTemp.value);
       elAudioTempVal.textContent = v.toFixed(2);
-      elTempBadge.textContent = `T=${v.toFixed(2)}`;
+      elTempStatus.textContent = (ws && ws.readyState === WebSocket.OPEN)
+        ? `待松手发送：audio_temperature = ${v.toFixed(2)}`
+        : `待机预览 ${v.toFixed(2)}（将在下次通话生效）`;
     });
 
     elAudioTemp.addEventListener('change', () => {
       const v = Number(elAudioTemp.value);
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'config', audio_temperature: v }));
+      } else {
+        elTempStatus.textContent = `已设本地默认值 ${v.toFixed(2)}（将在下次通话生效）`;
       }
     });
 
     async function boot() {
+      initRibbonSvg();
+      wireDialogAccessibility(elDiagDialog);
+      wireDialogAccessibility(elTasksDialog);
+      elEnvHost.textContent = `入口: ${location.host || 'local'}`;
+      setStateVisual('IDLE');
+
       try {
         const res = await fetch('/api/health');
         const info = await res.json();
         if (!res.ok || !info.ok) throw new Error(info.error || 'health check failed');
-        elModelBadge.textContent = `${info.model} · P1a`;
-        elHwBadge.textContent = `${info.backend} · ${info.precision}`;
+        serverHealthy = true;
+        serverBackendLabel = (info.backend || 'metal').toUpperCase();
+        elEnvModel.textContent = `${info.model || 'lfm3'} · P1a`;
+        elEnvHw.textContent = `${info.backend || 'metal'} · ${info.precision || 'f16'}`;
         const tVal = Number(info.audio_temperature ?? 0.4).toFixed(2);
         elAudioTemp.value = tVal;
         elAudioTempVal.textContent = tVal;
-        elTempBadge.textContent = `T=${tVal}`;
+        if (info.tau_speak != null) elTauSpkMark.style.left = `${(Number(info.tau_speak) * 100).toFixed(1)}%`;
+        if (info.tau_bc != null) elTauBcMark.style.left = `${(Number(info.tau_bc) * 100).toFixed(1)}%`;
+        if (info.tau_barge != null) elTauBargeMark.style.left = `${(Number(info.tau_barge) * 100).toFixed(1)}%`;
+
         if (info.tools_enabled) {
           const mcpText = info.mcp_server_count ? ` · ${info.mcp_server_count} MCP` : '';
-          elToolsBadge.textContent = `工具 ${info.tool_count ?? 0}${mcpText}`;
+          elEnvTools.textContent = `工具 ${info.tool_count ?? 0}${mcpText}`;
         } else {
-          elToolsBadge.textContent = '工具已关闭';
+          elEnvTools.textContent = '工具已关闭';
         }
-        elConnDot.className = 'dot ok';
-        elConnText.textContent = `就绪 · ${(info.backend || 'metal').toUpperCase()}`;
+        updateDiagButtonSummary();
       } catch (err) {
-        elConnDot.className = 'dot live';
-        elConnText.textContent = '服务不可达';
-        showError(`无法连接本地 serve-p1a 服务: ${err.message}`);
+        serverHealthy = false;
+        updateDiagButtonSummary();
+        showAlert(
+          'error',
+          '服务不可达',
+          `无法连接 serve-p1a 服务（${err.message}）。`,
+          [{ label: '重新检查', primary: true, onClick: boot }]
+        );
       }
     }
 
