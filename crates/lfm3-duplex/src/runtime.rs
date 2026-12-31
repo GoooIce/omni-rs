@@ -61,8 +61,6 @@ pub struct FrontModelSpec {
     pub num_hidden_layers: usize,
     pub loop_adapter_installed: bool,
     pub active_loop_depth: usize,
-    pub umolt_adapter_installed: bool,
-    pub umolt_is_single_pass_ced: bool,
     pub codec_sample_rate: Option<u32>,
     pub depth_codebooks: Option<usize>,
 }
@@ -99,8 +97,7 @@ pub fn validate_front_model_spec(spec: &FrontModelSpec) -> Result<FrontModelGuar
 /// - `ExperimentalLoop { max_passes }`: requires `max_passes >= 2`, permits an installed
 ///   `LoopAdapter` with `1 <= active_loop_depth <= max_passes`, and rejects `active_loop_depth == 0`,
 ///   `active_loop_depth > max_passes`, or `active_loop_depth > 1` without a `LoopAdapter`.
-/// - Under all policies: rejects multi-pass `U-MoLT` (only single-pass `CED-Hybrid` is permitted)
-///   and verifies 24 kHz / 12-codebook codec dimensions when supplied.
+/// - Under all policies: verifies 24 kHz / 12-codebook codec dimensions when supplied.
 pub fn validate_front_model_spec_with_policy(
     spec: &FrontModelSpec,
     policy: FrontModelPolicy,
@@ -152,12 +149,6 @@ pub fn validate_front_model_spec_with_policy(
         }
     };
 
-    if spec.umolt_adapter_installed && !spec.umolt_is_single_pass_ced {
-        return Err(DuplexError::FrontModel(
-            "ADR-0017 permits u-lfm3-v1 on the FrontModel only in single-pass CED-Hybrid mode (R=1, empty mola_layers)"
-                .into(),
-        ));
-    }
     if let Some(rate) = spec.codec_sample_rate
         && rate != AUDIO_OUT_SAMPLE_RATE
     {
@@ -182,21 +173,11 @@ pub fn validate_front_model_spec_with_policy(
 }
 
 fn front_model_spec_from_text_model(text: &TextModel) -> FrontModelSpec {
-    let umolt_cfg = text.umolt_adapter_config();
-    let umolt_is_single_pass_ced = umolt_cfg.is_none_or(|cfg| {
-        cfg.mola_layers.is_empty()
-            && cfg.default_prefill_depth == 1
-            && cfg.default_text_decode_depth == 1
-            && cfg.default_audio_decode_depth == 1
-    });
-
     FrontModelSpec {
         num_hidden_layers: text.text_config().num_hidden_layers,
         loop_adapter_installed: text.loop_adapter_config().is_some()
             || text.loop_runtime().is_some(),
         active_loop_depth: text.active_depth(),
-        umolt_adapter_installed: umolt_cfg.is_some(),
-        umolt_is_single_pass_ced,
         codec_sample_rate: None,
         depth_codebooks: None,
     }

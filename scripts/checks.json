@@ -29,6 +29,7 @@
     {
       "path": "crates/lfm3-omni/Cargo.toml",
       "cpu_features": "native,cpu",
+      "test_features": "rsi-capture",
       "target": "target",
       "metal": true
     },
@@ -93,6 +94,28 @@
       "incremental": true
     }
   },
+  "no_rsi_capture_checks": [
+    {
+      "path": "crates/lfm3-omni/Cargo.toml",
+      "features": "native,cpu",
+      "targets": ["--lib", "--bins", "--tests"]
+    },
+    {
+      "path": "crates/lfm3-duplex/Cargo.toml",
+      "features": "native,cpu",
+      "targets": ["--lib", "--bins", "--tests"]
+    },
+    {
+      "path": "crates/omni-api/Cargo.toml",
+      "features": "cpu",
+      "targets": ["--lib", "--bins", "--tests"]
+    },
+    {
+      "path": "prototypes/makepad/Cargo.toml",
+      "features": "cpu",
+      "targets": ["--bins", "--tests"]
+    }
+  ],
   "target_variants": [],
   "dependency_policy": {
     "training_manifests": [],

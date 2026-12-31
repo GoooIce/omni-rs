@@ -6,8 +6,8 @@ Status: accepted (2026-12-24)
 
 ## 背景与事实基线
 
-- **生产与科研调用边界已自然分化**：全仓引用审计确认，[crates/omni-api](../../crates/omni-api) 与 [prototypes/makepad](../../prototypes/makepad) 从未直接引用 `TextModel`、`TextCache` 或 `omni_lfm3::text::*`，仅经由 `OmniModel` / `Conversation` / `generate` / `live` / `stable` 调用主干推理及内嵌 `loop_config.json` / `umolt_config.json` 检查点自动加载；新增成员 [crates/lfm3-duplex](../../crates/lfm3-duplex) 直接使用 `omni_lfm3::text::{TextCache, TextCacheSnapshot}`、`TextModel` 及测试期 `install_loop_adapter_from_dir` 验证单通守卫，同样零调用任何捕获或内化回滚接口；而 `capture_regap_pair`、`capture_route_inputs`、`forward_embeddings_logp*`、`mean_kl_logp_tensors`、`SwiGluHostBase`、`SwiGluBackup`、`DepthDecoder::{logits_with_trace,forward_batch_pass,eval_3pass_logp_gpu,capture_3pass_layer_io,count_3pass_neurons_gpu}` 与 `OmniModel::apply_internalization` 100% 仅由 [crates/omni-rsi](../../crates/omni-rsi) 与 `lfm3-omni` 参考测试消费。
-- **存在可确认的死代码与重复逻辑**：`OmniModel::teacher_forced_text_logits` 全仓 0 调用方；`text.rs` 中 `forward_umolt_decoder` 与 `forward_with_adapters` 重复了 4 份 FP16 SwiGLU split 代码；`engine.rs` 中 `diagnose_*` 与 `evaluate_full_holdout` 重复维护同一套通过阈值（`tts_norm`、`tts_prosody`、`asr_pause`、视觉反事实），且 `subsample_gap_records`、线搜索与 `LeakGuard` 构造等纯逻辑完全缺少单测。
+- **生产与科研调用边界已自然分化**：全仓引用审计确认，[crates/omni-api](../../crates/omni-api) 与 [prototypes/makepad](../../prototypes/makepad) 从未直接引用 `TextModel`、`TextCache` 或 `omni_lfm3::text::*`，仅经由 `OmniModel` / `Conversation` / `generate` / `live` / `stable` 调用主干推理及内嵌 `loop_config.json` 检查点自动加载；新增成员 [crates/lfm3-duplex](../../crates/lfm3-duplex) 直接使用 `omni_lfm3::text::{TextCache, TextCacheSnapshot}`、`TextModel` 及测试期 `install_loop_adapter_from_dir` 验证单通守卫，同样零调用任何捕获或内化回滚接口；而 `capture_regap_pair`、`capture_route_inputs`、`forward_embeddings_logp*`、`mean_kl_logp_tensors`、`SwiGluHostBase`、`SwiGluBackup`、`DepthDecoder::{logits_with_trace,forward_batch_pass,eval_3pass_logp_gpu,capture_3pass_layer_io,count_3pass_neurons_gpu}` 与 `OmniModel::apply_internalization` 100% 仅由 [crates/omni-rsi](../../crates/omni-rsi) 与 `lfm3-omni` 参考测试消费。
+- **存在可确认的死代码与重复逻辑**：`OmniModel::teacher_forced_text_logits` 全仓 0 调用方；`text.rs` 中重复维护多份 FP16 SwiGLU split 代码；`engine.rs` 中 `diagnose_*` 与 `evaluate_full_holdout` 重复维护同一套通过阈值（`tts_norm`、`tts_prosody`、`asr_pause`、视觉反事实），且 `subsample_gap_records`、线搜索与 `LeakGuard` 构造等纯逻辑完全缺少单测。（注：[ADR-0015](0015-u-lfm3-omni-architecture.md) 的 `U-LFM3-Omni` / `umolt` 路线已于 Gate B-1 `200.10M` token 止损并彻底退役，Loop 路线仅保留 [ADR-0008](0008-looplfm3-recurrent-adapter.md) 的 `LoopLFM3` + `LoopCD-Hidden`。）
 
 ## 决定
 
@@ -15,12 +15,12 @@ Status: accepted (2026-12-24)
 
 - 在 [crates/lfm3-omni/Cargo.toml](../../crates/lfm3-omni/Cargo.toml) 新增可选 feature **`rsi-capture`**（**不加入 `default`**），由 [crates/omni-rsi/Cargo.toml](../../crates/omni-rsi/Cargo.toml) 显式开启（`omni-lfm3 = { path = "../lfm3-omni", default-features = false, features = ["rsi-capture"] }`）。
 - **纳入 `rsi-capture` 隔离的范围**：
-  - `text/capture.rs`：`capture_regap_pair`、`capture_route_inputs`、`run_unrolled_step`、`precompute_umolt_cross_kv`、`forward_embeddings_logp_tensor`、`forward_embeddings_logp`、`mean_kl_logp_tensors`、`MlpInCapture`、`DepthLayerCapture`、`SwiGluHostBase`、`SwiGluBackup`、`Layer::{snapshot_swiglu,restore_swiglu,w2_col_norms,snapshot_swiglu_host,apply_swiglu_inplace_from_base,forward_with_depth_trace}`。
+  - `text/capture.rs`：`capture_regap_pair`、`capture_route_inputs`、`run_unrolled_step`、`forward_embeddings_logp_tensor`、`forward_embeddings_logp`、`mean_kl_logp_tensors`、`MlpInCapture`、`DepthLayerCapture`、`SwiGluHostBase`、`SwiGluBackup`、`Layer::{snapshot_swiglu,restore_swiglu,w2_col_norms,snapshot_swiglu_host,apply_swiglu_inplace_from_base,forward_with_depth_trace,forward_with_capture}`。
   - `depth.rs` 联动：`DepthDecoder::{snapshot_weights,restore_weights,layer_w2_col_norms,snapshot_layer_host_base,apply_layer_patch_from_base,logits_with_trace,forward_batch_pass,eval_3pass_logp_gpu,capture_3pass_layer_io,count_3pass_neurons_gpu}` 与 `DepthTraceResult`。
   - `model.rs` 联动：`OmniModel::apply_internalization`、`BaseInternalizationBackup`（`base_backup` 字段）、`teacher_forced_speech_states*`、`prepare_speech_embeddings*`。
-  - 关闭 `rsi-capture` 后，生产热路径 `Layer::forward_with_adapters` 与 `Layer::forward_umolt_decoder` 移除 `capture_mlpin` 入参与分支，`OmniModel` 移除 `base_backup` 字段。
+  - 关闭 `rsi-capture` 后，生产热路径 `Layer::forward_with_adapters` 移除 `capture_mlpin` 入参与分支，`OmniModel` 移除 `base_backup` 字段。
 - **保持常驻、不加 feature 门控的推理态适配层**：
-  - `Loop adapter`（`loop-lfm3-v1`）、`U-LFM3-Omni`（`u-lfm3-v1`）与 `Residual key bank`（`rekey-lfm3-v1`）的**推理态加载与前向**保持常驻，使 `OmniModel::load` 与 `TextModel::load` 继续透明支持自动加载内嵌 `loop_config.json` / `umolt_config.json` 的检查点，同时保留 `lfm3-omni` CLI 的 `--loop-adapter`、`--u-adapter`、`--rekey`、`--depth-patch` 推理部署入口。
+  - `Loop adapter`（`loop-lfm3-v1` + `LoopCD-Hidden`）与 `Residual key bank`（`rekey-lfm3-v1`）的**推理态加载与前向**保持常驻，使 `OmniModel::load` 与 `TextModel::load` 继续透明支持自动加载内嵌 `loop_config.json` 的检查点，同时保留 `lfm3-omni` CLI 的 `--loop-adapter`、`--loop-depth`、`--loop-cd-*`、`--rekey`、`--depth-patch` 推理部署入口（已退役的 `U-LFM3-Omni` / `u-lfm3-v1` / `--u-adapter` 已从运行时移除，见 [ADR-0015](0015-u-lfm3-omni-architecture.md)）。
   - 为不破坏 `lfm3-omni --depth-patch` 的一次性 `In-place neuron rewrite` 应用，在 `text/layer.rs` 保留极简一次性 `apply_swiglu_inplace`（不依赖备份/回滚状态）。
 
 ### 2. 遗留 `Speech adapter`（`ConvLoRA`）与 `--speech-adapter`：仅将训练挂钩迁入 `rsi-capture`，暂留推理与 CLI 入口
@@ -33,7 +33,7 @@ Status: accepted (2026-12-24)
 
 - 由于工作区成员 `omni-rsi` 开启了 `omni-lfm3/rsi-capture`，执行 `cargo check --workspace` 时 Cargo 特性统一会自动为 `omni-lfm3` 开启 `rsi-capture`，单靠工作区检查**无法发现**无 `rsi-capture` 生产构建的编译破坏。
 - 因此在 `scripts/checks.json` 与 `scripts/check.py` 落实**双向门禁**：
-  1. **科研/参考测试门禁（开 `rsi-capture`）**：`crates/lfm3-omni` 在 `quick`（`native,cpu,rsi-capture`）、`cpu` 与 `metal`（`--features rsi-capture`）测试步骤中显式启用 `rsi-capture`，确保 `rekey_reference`、`umolt_reference`、`lora_training` 持续全量运行，不被静默跳过。
+  1. **科研/参考测试门禁（开 `rsi-capture`）**：`crates/lfm3-omni` 在 `quick`（`native,cpu,rsi-capture`）、`cpu` 与 `metal`（`--features rsi-capture`）测试步骤中显式启用 `rsi-capture`，确保 `rekey_reference`、`lora_training` 与 `loop_reference`（含 `LoopCD-Hidden`）持续全量运行，不被静默跳过。
   2. **生产无科研编译门禁（关 `rsi-capture`）**：在 `quick`（与 `metal`）中新增针对 `crates/lfm3-omni`（`--no-default-features --features native,cpu`）、`crates/lfm3-duplex`（`--no-default-features --features native,cpu`）、`crates/omni-api`（`--no-default-features --features cpu`）与 `prototypes/makepad`（`--no-default-features --features cpu`）的独立无 `rsi-capture` 编译门禁，硬性保证关闭 `rsi-capture` 时 `lfm3-omni` 主干与全部产品端零告警、零缺符号编译，同时保持 `dependency_policy.py` 与 `check_dependency_graphs.py` 依赖闭包不变。
 
 ### 4. 深模块拆分拓扑与无环数据流
@@ -42,15 +42,15 @@ Status: accepted (2026-12-24)
 
 ```text
 crates/lfm3-omni/src/text/
-├── mod.rs       (~260 行)  TextModel 定义、load/from_weights、主干前向入口、logits 与兼容重导出
-├── ops.rs       (~580 行)  [pub(crate)] 跨子塔复用原语：fast_linear, concat_linear_outputs, RmsNorm, norm, ShortConv, Attention（含 RoPE 4096 表与单测）, LayerState
-├── layer.rs     (~430 行)  [pub(crate)] Layer 聚合、load_named、统一 swiglu_split、LoRA 预合并、常规/U-LFM3 层前向与一次性 apply_swiglu_inplace
-├── cache.rs     (~280 行)  TextCache / TextCacheSnapshot (pub)、LayerState::deep_clone、CacheStorage、缓存构造/校验/清理、Conversation checkpoint 与 U-LFM3 Decoder tail window 状态转移及内联单测
-├── adapters.rs  (~560 行)  Loop adapter / U-LFM3 / Residual key bank / ConvLoRA 生命周期管理与 forward_looped / forward_umolt_tail
-└── capture.rs   (~960 行)  [#[cfg(feature = "rsi-capture")]] BaseRSI/ReGap 捕获、GPU KL、teacher_forced_logits、install_conv_lora_tensors、SwiGlu 备份与 depth trace
+├── mod.rs       (~220 行)  TextModel 定义、load/from_weights、主干前向入口、logits 与兼容重导出
+├── ops.rs       (~460 行)  [pub(crate)] 跨子塔复用原语：fast_linear, concat_linear_outputs, swiglu_split, RmsNorm, norm, ShortConv, Attention（含 RoPE 4096 表与单测）, LayerState
+├── layer.rs     (~260 行)  [pub(crate)] Layer 聚合、load_named、LoRA 预合并、常规层前向与一次性 apply_swiglu_inplace
+├── cache.rs     (~180 行)  TextCache / TextCacheSnapshot (pub)、LayerState::deep_clone、CacheStorage（Linear / Looped）、缓存构造/校验/清理、Conversation checkpoint 与内联单测
+├── adapters.rs  (~350 行)  Loop adapter（含 LoopCD-Hidden）/ Residual key bank / ConvLoRA 生命周期管理与 forward_looped
+└── capture.rs   (~560 行)  [#[cfg(feature = "rsi-capture")]] BaseRSI/ReGap 捕获、GPU KL、teacher_forced_logits、install_conv_lora_tensors、SwiGlu 备份与 depth trace
 ```
 
-- **兼容边界**：`text/mod.rs` 对外继续重导出 `pub use cache::{TextCache, TextCacheSnapshot};` 与（`rsi-capture` 下）`pub use capture::{SwiGluBackup, SwiGluHostBase, mean_kl_logp_tensors};`，对内继续 `pub(crate) use` 全部原语，确保 `vision.rs`、`audio_encoder.rs`、`codec.rs`、`depth.rs`、`umolt_adapter.rs`、`generate.rs`、`live.rs`、`lib.rs` 以及 `crates/lfm3-duplex` 现有导入路径零破坏。
+- **兼容边界**：`text/mod.rs` 对外继续重导出 `pub use cache::{TextCache, TextCacheSnapshot};` 与（`rsi-capture` 下）`pub use capture::{SwiGluBackup, SwiGluHostBase, mean_kl_logp_tensors};`，对内继续 `pub(crate) use` 全部原语，确保 `vision.rs`、`audio_encoder.rs`、`codec.rs`、`depth.rs`、`generate.rs`、`live.rs`、`lib.rs` 以及 `crates/lfm3-duplex` 现有导入路径零破坏。
 
 #### 4.2 `crates/omni-rsi/src/dual_loop/engine/` 目标结构（替换原 4,572 行单文件 `engine.rs`）
 
@@ -108,9 +108,9 @@ crates/lfm3-omni/src/text/
 
 ## 考虑过的备选
 
-- **连同推理态 `Loop adapter` / `U-LFM3-Omni` / `Residual key bank` 一并放入 `experimental-adapters` feature 并在生产端关闭**：虽可从生产 `TextModel` 移除 8 个字段并将 `CacheStorage` 收窄为单一变体，但会破坏 `OmniModel::load` 自动加载内嵌 `loop_config.json`/`umolt_config.json` 检查点的能力，且在 `TextModel` 结构体与 `CacheStorage` 中引入大量 `#[cfg]` 条件分叉；推理态适配层零额外 crate 依赖、空态对 GPU 延迟无实质开销，因此放弃。
+- **连同推理态 `Loop adapter` / `Residual key bank` 一并放入 `experimental-adapters` feature 并在生产端关闭**：虽可从生产 `TextModel` 移除适配字段并将 `CacheStorage` 收窄为单一变体，但会破坏 `OmniModel::load` 自动加载内嵌 `loop_config.json` 检查点的能力，且在 `TextModel` 结构体与 `CacheStorage` 中引入大量 `#[cfg]` 条件分叉；推理态适配层零额外 crate 依赖、空态对 GPU 延迟无实质开销，因此放弃。
 - **在本次重构中直接彻底删除 `ConvLoRA` 与 `lfm3-omni --speech-adapter`**：虽然 ADR-0013 §2 已移除 `omni-rsi` 的 Speech adapter 训练器，但一次性退役 CLI 选项与 `lora_reference`/`speech_learning_cli` 测试属于独立接口变更，不应与模块拆分及 `rsi-capture` 边界混做；因此本次仅将 autodiff 训练挂钩迁入 `rsi-capture`，保留推理与 CLI 选项供后续独立决定。
-- **仅在测试文件加 `#[cfg(feature = "rsi-capture")]` 而不改 `scripts/checks.json`**：改动更小，但会导致 `./scripts/check quick` 与 `./scripts/check metal` 静默跳过 `lfm3-omni` 的 `rekey_reference` / `umolt_reference` 捕获回归测试，违背本地回归门禁原则，因此采用双向门禁方案。
+- **仅在测试文件加 `#[cfg(feature = "rsi-capture")]` 而不改 `scripts/checks.json`**：改动更小，但会导致 `./scripts/check quick` 与 `./scripts/check metal` 静默跳过 `lfm3-omni` 的 `rekey_reference` / `lora_training` 捕获回归测试，违背本地回归门禁原则，因此采用双向门禁方案。
 
 ## 后果
 

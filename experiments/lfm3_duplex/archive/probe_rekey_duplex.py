@@ -16,6 +16,7 @@ import os
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -23,6 +24,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from safetensors.torch import save_file as save_safetensors
 import torch
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -32,7 +34,6 @@ for _p in (str(_THIS_DIR), str(_LOOPLFM3_DIR)):
         sys.path.insert(0, _p)
 
 from basersi_lfm3 import ReKeyBank, fit_rekey_bank  # noqa: E402
-from basersi_u_lfm3 import export_rekey_bank_v1  # noqa: E402
 from duplex_sim_harness import (  # noqa: E402
     DEC_SILENT,
     DEC_SPEECH_CONT,
@@ -52,6 +53,63 @@ from duplex_sim_harness import (  # noqa: E402
 import eval_zh_duplex as EZ  # noqa: E402
 import local_hooks as LH  # noqa: E402
 from train_zh_duplex import _import_loop_lfm3  # noqa: E402
+
+
+def export_rekey_bank_v1(
+    bank: ReKeyBank,
+    out_dir: Path,
+    *,
+    gamma: float,
+    hidden_size: int,
+    num_hidden_layers: int,
+    metadata: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Export a fitted `ReKeyBank` in standard `rekey-lfm3-v1` Rust-compatible format (`loop_depth=1`)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tensors: Dict[str, torch.Tensor] = {}
+    steps_meta: List[Dict[str, Any]] = []
+    for s_idx in sorted(bank.step_indices):
+        bp = bank.params[s_idx]
+        p = f"steps.{s_idx}"
+        tensors[f"{p}.up"] = bp["up"].detach().cpu().to(torch.float32).contiguous()
+        tensors[f"{p}.down"] = bp["down"].detach().cpu().to(torch.float32).contiguous()
+        tensors[f"{p}.bias"] = bp["bias"].detach().cpu().to(torch.float32).contiguous()
+        tensors[f"{p}.k_const"] = bp["k_const"].detach().cpu().to(torch.float32).contiguous()
+        tensors[f"{p}.k_route"] = bp["k_route"].detach().cpu().to(torch.float32).contiguous()
+        tensors[f"{p}.w_gate"] = bp["w_gate"].detach().cpu().to(torch.float32).contiguous()
+        steps_meta.append({
+            "step_idx": int(s_idx),
+            "stage": "coda",
+            "layer_idx": int(s_idx),
+            "pass_idx": 0,
+            "core_offset": -1,
+        })
+
+    weights_path = out_dir / "rekey.safetensors"
+    save_safetensors(tensors, str(weights_path))
+    sha = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+
+    cfg = {
+        "format": "rekey-lfm3-v1",
+        "version": 1,
+        "base_model_type": "lfm3_omni",
+        "hidden_size": int(hidden_size),
+        "num_hidden_layers": int(num_hidden_layers),
+        "core_start": 0,
+        "core_end": 0,
+        "loop_depth": 1,
+        "rank": int(bank.rank),
+        "slope": float(bank.slope),
+        "threshold": float(bank.threshold),
+        "unit_gate_scale": float(bank.unit_gate_scale),
+        "gamma": float(gamma),
+        "steps": steps_meta,
+        "weights_file": "rekey.safetensors",
+        "weights_sha256": sha,
+        "metadata": metadata,
+    }
+    (out_dir / "rekey_config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    return cfg
 
 
 def _clear_cache(device: str) -> None:

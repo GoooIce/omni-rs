@@ -1,12 +1,16 @@
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::Device;
+#[cfg(feature = "rsi-capture")]
+use burn::tensor::{Tensor, TensorData};
+#[cfg(feature = "rsi-capture")]
+use omni_lfm3::depth::{DepthConfig, DepthDecoder};
 use omni_lfm3::{
     DepthInplacePatch, DepthLayerPatch, LoopCdRef, LoopRuntimeOptions, Precision, ReKeyBankHost,
     ReKeyConfig, ReKeyStepHost, TextModel,
     config::Config,
-    depth::{DepthConfig, DepthDecoder},
     rekey::{REKEY_FORMAT_NAME, REKEY_FORMAT_VERSION, unit_gate_scale},
 };
 use omni_r2t2::weights::Weights;
+#[cfg(feature = "rsi-capture")]
 use serde::Deserialize;
 use std::{fs, path::PathBuf};
 
@@ -18,6 +22,7 @@ fn loop_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loop")
 }
 
+#[cfg(feature = "rsi-capture")]
 fn depth_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/depth_decoder")
 }
@@ -198,6 +203,7 @@ fn rekey_roundtrip_sha_tamper_zero_gamma_and_chunk_parity() {
     );
 }
 
+#[cfg(feature = "rsi-capture")]
 #[test]
 fn rekey_telescopic_regap_exactness_on_unrolled_looplfm3() {
     let model = load_looped_text();
@@ -234,6 +240,7 @@ fn rekey_telescopic_regap_exactness_on_unrolled_looplfm3() {
     assert_eq!(route.mlpin_by_step.len(), all_steps.len());
 }
 
+#[cfg(feature = "rsi-capture")]
 #[derive(Deserialize)]
 struct DepthRef {
     hidden: Vec<f32>,
@@ -241,6 +248,7 @@ struct DepthRef {
     masked: Vec<bool>,
 }
 
+#[cfg(feature = "rsi-capture")]
 #[test]
 fn depth_inplace_patch_roundtrip_apply_and_restore() {
     let fixture = depth_fixture();

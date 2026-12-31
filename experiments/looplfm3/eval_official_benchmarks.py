@@ -61,7 +61,6 @@ from loop_lfm3 import (
     load_lfm3_omni_full,
 )
 from train_omni_loop import _eos_ids_from_omni, _suppress_ids_from_omni
-from u_lfm3 import ULfm3Model, UMoltConfig, UMoltRuntimeOptions
 
 
 # ---------------------------------------------------------------------------
@@ -1017,43 +1016,19 @@ def verify_t1_parity(
     )
     embeds = encode_omni_inputs_embeds(full_omni, batch)
     ref_model = stock_model if stock_model is not None else model
-    if isinstance(model, ULfm3Model):
-        rt_stock = UMoltRuntimeOptions(
-            prefill_depth=1, text_decode_depth=1, cross_alpha=0.0, use_tail_skip=False, use_decoder_lora=False
-        )
-        rt_u2 = UMoltRuntimeOptions(
-            prefill_depth=model.cfg.default_prefill_depth,
-            text_decode_depth=1,
-            cross_alpha=model.cfg.cross_alpha,
-            use_tail_skip=True,
-        )
-        h1 = ref_model.forward_hidden(inputs_embeds=embeds.to(device), runtime=rt_stock)
-        l1 = ref_model.project_logits(h1[:, -1:, :])
-        finite_t1 = bool(torch.isfinite(l1).all().item())
-        h2 = model.forward_hidden(inputs_embeds=embeds.to(device), runtime=rt_u2)
-        l2 = model.project_logits(h2[:, -1:, :])
-        finite_t2 = bool(torch.isfinite(l2).all().item())
-        gen_loop = ref_model.generate_greedy(
-            prompt_embeds=embeds,
-            max_new_tokens=16,
-            stop_token_ids=stop_ids,
-            suppress_token_ids=suppress_ids,
-            runtime=rt_stock,
-        )
-    else:
-        h1 = ref_model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=1))
-        l1 = ref_model.project_logits(h1[:, -1:, :])
-        finite_t1 = bool(torch.isfinite(l1).all().item())
-        h2 = model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=2))
-        l2 = model.project_logits(h2[:, -1:, :])
-        finite_t2 = bool(torch.isfinite(l2).all().item())
-        gen_loop = ref_model.generate_greedy(
-            prompt_embeds=embeds,
-            max_new_tokens=16,
-            stop_token_ids=stop_ids,
-            suppress_token_ids=suppress_ids,
-            runtime=LoopRuntimeOptions(depth=1),
-        )
+    h1 = ref_model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=1))
+    l1 = ref_model.project_logits(h1[:, -1:, :])
+    finite_t1 = bool(torch.isfinite(l1).all().item())
+    h2 = model.forward_hidden(inputs_embeds=embeds.to(device), runtime=LoopRuntimeOptions(depth=2))
+    l2 = model.project_logits(h2[:, -1:, :])
+    finite_t2 = bool(torch.isfinite(l2).all().item())
+    gen_loop = ref_model.generate_greedy(
+        prompt_embeds=embeds,
+        max_new_tokens=16,
+        stop_token_ids=stop_ids,
+        suppress_token_ids=suppress_ids,
+        runtime=LoopRuntimeOptions(depth=1),
+    )
     txt_loop = processor.tokenizer.decode([t for t in gen_loop if t not in stop_ids], skip_special_tokens=True).strip()
 
     if stock_model is not None:
@@ -1311,8 +1286,7 @@ def main() -> None:
     ap.add_argument("--dtype", choices=["fp16", "bf16", "fp32"], default="fp16")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--scale", type=float, default=1.0, help="Multiply default per-benchmark sample counts (e.g. 0.5 or 1.0)")
-    ap.add_argument("--include-anchor", action="store_true", help="Also run T2_anchor / U_R2_ablate causal ablation")
-    ap.add_argument("--u-decode-depth", type=int, default=1, help="Text decode depth for U-LFM3 multi-pass arms (1 or 2)")
+    ap.add_argument("--include-anchor", action="store_true", help="Also run T2_anchor causal ablation")
     ap.add_argument("--arms", default=None, help="Optional comma-separated subset of arm names to run")
     args = ap.parse_args()
 
@@ -1322,167 +1296,27 @@ def main() -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     adapter_dir = Path(args.adapter)
-    is_umolt = (adapter_dir / "umolt_config.json").is_file() and not (adapter_dir / "loop_config.json").is_file()
 
     dtype_map = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
     dtype = dtype_map[args.dtype]
-    adapter_kind = "u-lfm3-v1" if is_umolt else "loop-lfm3-v1"
-    print(f"Loading {args.model} ({args.dtype} on {args.device}) + {adapter_kind} adapter {adapter_dir}...", flush=True)
+    print(f"Loading {args.model} ({args.dtype} on {args.device}) + loop-lfm3-v1 adapter {adapter_dir}...", flush=True)
     full_omni, processor = load_lfm3_omni_full(args.model, device=args.device, dtype=dtype)
     tokenizer = processor.tokenizer
     _, stop_ids = _eos_ids_from_omni(full_omni, tokenizer)
     suppress_ids = _suppress_ids_from_omni(full_omni)
 
     stock_model: Optional[Any] = None
-    if is_umolt:
-        raw_cfg = json.loads((adapter_dir / "umolt_config.json").read_text())
-        u_cfg = UMoltConfig.from_dict(raw_cfg)
-        has_unfrozen_bb = (adapter_dir / "backbone_layers.safetensors").is_file() or bool(
-            isinstance(raw_cfg.get("metadata"), dict) and raw_cfg["metadata"].get("backbone_modified")
-        )
-        if has_unfrozen_bb:
-            frozen_lm = copy.deepcopy(full_omni.model.language_model).eval()
-            for p in frozen_lm.parameters():
-                p.requires_grad_(False)
-            s_cfg = UMoltConfig.from_text_config(
-                full_omni.model.language_model.config,
-                mola_layers=(),
-                cross_alpha=0.0,
-                decoder_lora_rank=0,
-                encoder_ffn_lora_rank=0,
-            )
-            stock_model = ULfm3Model(frozen_lm, s_cfg, lm_head=full_omni.lm_head).eval()
-        model: Any = ULfm3Model(full_omni.model.language_model, u_cfg, lm_head=full_omni.lm_head)
-        if has_unfrozen_bb:
-            model.load_unfrozen_checkpoint(adapter_dir)
-        else:
-            model.load_adapter_weights(adapter_dir)
-        alpha = u_cfg.cross_alpha
-        dec_d = max(1, int(args.u_decode_depth))
-        arms: List[Tuple[str, Any]] = [
-            (
-                "T1_stock",
-                UMoltRuntimeOptions(
-                    prefill_depth=1,
-                    text_decode_depth=1,
-                    cross_alpha=0.0,
-                    use_tail_skip=False,
-                    use_decoder_lora=False,
-                    decode_schedule="fixed",
-                ),
-            ),
-            (
-                "U_R1",
-                UMoltRuntimeOptions(
-                    prefill_depth=1,
-                    text_decode_depth=1,
-                    cross_alpha=alpha,
-                    use_tail_skip=True,
-                    decode_schedule="fixed",
-                ),
-            ),
-        ]
-        if u_cfg.mola_mode == "unified" and len(u_cfg.mola_layers) > 0:
-            arms.extend(
-                [
-                    (
-                        "U_Hyb1",
-                        UMoltRuntimeOptions(
-                            prefill_depth=1,
-                            text_decode_depth=1,
-                            cross_alpha=alpha,
-                            use_tail_skip=True,
-                            decode_schedule="mol_hybrid_1",
-                        ),
-                    ),
-                    (
-                        "U_Hyb2",
-                        UMoltRuntimeOptions(
-                            prefill_depth=2,
-                            text_decode_depth=1,
-                            cross_alpha=alpha,
-                            use_tail_skip=True,
-                            decode_schedule="mol_hybrid_2",
-                        ),
-                    ),
-                    (
-                        "U_Fixed2",
-                        UMoltRuntimeOptions(
-                            prefill_depth=2,
-                            text_decode_depth=2,
-                            cross_alpha=alpha,
-                            use_tail_skip=True,
-                            decode_schedule="fixed",
-                        ),
-                    ),
-                    (
-                        "U_MoL",
-                        UMoltRuntimeOptions(
-                            prefill_depth=1,
-                            text_decode_depth=1,
-                            cross_alpha=alpha,
-                            use_tail_skip=True,
-                            decode_schedule="mol",
-                        ),
-                    ),
-                ]
-            )
-        if u_cfg.prompt_encoder_lora and u_cfg.encoder_ffn_lora_rank > 0:
-            arms.append(
-                (
-                    "U_R1_nolora",
-                    UMoltRuntimeOptions(
-                        prefill_depth=1,
-                        text_decode_depth=1,
-                        cross_alpha=alpha,
-                        use_tail_skip=True,
-                        use_encoder_lora=False,
-                        decode_schedule="fixed",
-                    ),
-                )
-            )
-        if u_cfg.max_trained_depth >= 2 and u_cfg.mola_mode != "unified":
-            arms.append(
-                (
-                    "U_R2",
-                    UMoltRuntimeOptions(prefill_depth=2, text_decode_depth=dec_d, cross_alpha=alpha, use_tail_skip=True),
-                )
-            )
-        if u_cfg.max_trained_depth >= 3 and u_cfg.mola_mode != "unified":
-            arms.append(
-                (
-                    "U_R3",
-                    UMoltRuntimeOptions(
-                        prefill_depth=3, text_decode_depth=dec_d, cross_alpha=alpha, use_tail_skip=True
-                    ),
-                )
-            )
-        if args.include_anchor and u_cfg.max_trained_depth >= 2:
-            arms.append(
-                (
-                    "U_R2_ablate",
-                    UMoltRuntimeOptions(
-                        prefill_depth=2,
-                        text_decode_depth=dec_d,
-                        cross_alpha=alpha,
-                        use_tail_skip=True,
-                        ablate_memory=True,
-                        decode_schedule="fixed",
-                    ),
-                )
-            )
-    else:
-        raw_cfg = json.loads((adapter_dir / "loop_config.json").read_text())
-        cfg = LoopAdapterConfig(**{k: v for k, v in raw_cfg.items() if k in LoopAdapterConfig.__dataclass_fields__})
-        model = LoopedLfm3Model(full_omni.model.language_model, cfg, lm_head=full_omni.lm_head)
-        model.load_adapter_weights(adapter_dir)
-        arms = [
-            ("T1_stock", LoopRuntimeOptions(depth=1)),
-            ("T2_loop", LoopRuntimeOptions(depth=2, cd_omega=0.0)),
-            ("T3_loop", LoopRuntimeOptions(depth=3, cd_omega=0.0)),
-        ]
-        if args.include_anchor:
-            arms.append(("T2_anchor", LoopRuntimeOptions(depth=2, anchor_only=True)))
+    raw_cfg = json.loads((adapter_dir / "loop_config.json").read_text())
+    cfg = LoopAdapterConfig(**{k: v for k, v in raw_cfg.items() if k in LoopAdapterConfig.__dataclass_fields__})
+    model = LoopedLfm3Model(full_omni.model.language_model, cfg, lm_head=full_omni.lm_head)
+    model.load_adapter_weights(adapter_dir)
+    arms: List[Tuple[str, Any]] = [
+        ("T1_stock", LoopRuntimeOptions(depth=1)),
+        ("T2_loop", LoopRuntimeOptions(depth=2, cd_omega=0.0)),
+        ("T3_loop", LoopRuntimeOptions(depth=3, cd_omega=0.0)),
+    ]
+    if args.include_anchor:
+        arms.append(("T2_anchor", LoopRuntimeOptions(depth=2, anchor_only=True)))
 
     if args.arms:
         wanted = {a.strip() for a in args.arms.split(",") if a.strip()}

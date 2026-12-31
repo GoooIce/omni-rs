@@ -193,9 +193,7 @@ impl LiveTranscription {
             (None, Some(audio)) => audio,
             (None, None) => return Err(Error::Audio("no live audio or pending prompt".into())),
         };
-        let mut hidden = model
-            .text
-            .forward_embeddings_tail(input, &mut self.text, true)?;
+        let mut hidden = model.text.forward_embeddings(input, &mut self.text)?;
         for _ in 0..options.max_new_tokens {
             if cancelled.load(Ordering::Relaxed) {
                 output.cancelled = true;

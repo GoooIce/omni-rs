@@ -266,8 +266,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 num_hidden_layers: 24,
                 loop_adapter_installed,
                 active_loop_depth: loop_depth,
-                umolt_adapter_installed: false,
-                umolt_is_single_pass_ced: true,
                 codec_sample_rate: Some(AUDIO_OUT_SAMPLE_RATE),
                 depth_codebooks: Some(CODEBOOKS_PER_FRAME),
             };

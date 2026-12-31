@@ -14,6 +14,7 @@ mod image_reference;
 mod interruptible_session;
 mod loop_reference;
 mod lora_reference;
+#[cfg(feature = "rsi-capture")]
 mod lora_training;
 mod media_binding;
 mod media_io;
@@ -31,6 +32,5 @@ mod stable_metal;
 mod stable_text;
 mod stop_barrier;
 mod text_reference;
-mod umolt_reference;
 mod video_reference;
 mod vision_encoder_reference;

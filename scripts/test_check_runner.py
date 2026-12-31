@@ -63,8 +63,26 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertIn("portable-makepad-cpu", names)
         self.assertIn("portable-lfm3-omni-cpu", names)
         self.assertIn("experiments-python-tests", names)
+        for pkg in ("lfm3-omni", "lfm3-duplex", "omni-api", "makepad"):
+            step = next(s for s in steps if s["id"] == f"no-rsi-capture-{pkg}")
+            self.assertIn("--no-default-features", step["command"])
+            self.assertNotIn("rsi-capture", " ".join(step["command"]))
+        lfm3_quick = next(s for s in steps if s["id"] == "portable-lfm3-omni-cpu")
+        self.assertIn("native,cpu,rsi-capture", lfm3_quick["command"])
         graph_step = next(step for step in steps if step["id"] == "portable-dependency-graphs")
         self.assertIn("--portable", graph_step["command"])
+
+    def test_metal_plan_enforces_rsi_capture_dual_gates(self):
+        root = Path(__file__).resolve().parents[1]
+        steps = plan(root, "metal", root / "artifacts/unused-plan")
+        for step_id in ("clippy-lfm3-omni", "test-lfm3-omni"):
+            step = next(s for s in steps if s["id"] == step_id)
+            self.assertIn("--features", step["command"])
+            self.assertIn("rsi-capture", step["command"])
+        for pkg in ("lfm3-omni", "lfm3-duplex", "omni-api", "makepad"):
+            step = next(s for s in steps if s["id"] == f"no-rsi-capture-{pkg}")
+            self.assertIn("--no-default-features", step["command"])
+            self.assertNotIn("rsi-capture", " ".join(step["command"]))
 
     def test_metal_plan_checks_local_wiring_and_lints_the_gpu_manifests(self):
         root = Path(__file__).resolve().parents[1]

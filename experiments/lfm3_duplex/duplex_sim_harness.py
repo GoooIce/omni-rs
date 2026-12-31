@@ -860,8 +860,7 @@ class DuplexProbeModel:
     ) -> Dict[str, Any]:
         """Paired telescopic ReGap capture at `<|im_end|>` (tail=1) on frozen `T=1` `M_0`.
 
-        Boundary absorption (aligned with `crates/lfm3-omni/src/text.rs:2676` and
-        `experiments/looplfm3/basersi_u_lfm3.py:464`):
+        Boundary absorption (aligned with `crates/lfm3-omni/src/text/capture.rs`):
           - When `start_layer > 0`, layers `0..start_layer-1` run unedited on Student (`h_s`),
             at `l == start_layer` the hybrid input is `h_hyb_in = h_s[start_layer]` (absorbing
             all accumulated `L0..L(start_layer-1)` activation divergence into `J[start_layer]`

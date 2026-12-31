@@ -89,15 +89,9 @@ struct Args {
     /// Select a speech adapter that passed the frozen development gate.
     #[arg(long, conflicts_with = "loop_adapter")]
     speech_adapter: Option<PathBuf>,
-    /// Load a validated loop-lfm3-v1 recurrent-depth adapter directory (mutually exclusive with --speech-adapter / --u-adapter).
-    #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm", "u_adapter"])]
+    /// Load a validated loop-lfm3-v1 recurrent-depth adapter directory (mutually exclusive with --speech-adapter).
+    #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
     loop_adapter: Option<PathBuf>,
-    /// Load a validated u-lfm3-v1 12/12 Cross-Global + 802-tok tail-skip adapter directory (composes with --rekey).
-    #[arg(long, conflicts_with_all = ["speech_adapter", "loop_adapter"])]
-    u_adapter: Option<PathBuf>,
-    /// Disable 802-token Decoder tail-window skip for --u-adapter (diagnostic parity check).
-    #[arg(long, requires = "u_adapter")]
-    u_no_tail_skip: bool,
     /// Override recurrent core pass count T (>= 1) for --loop-adapter or a bundled loop checkpoint.
     #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
     loop_depth: Option<usize>,
@@ -110,7 +104,7 @@ struct Args {
     /// Zero cross-pass state reads while keeping adapter projections active (causal ablation).
     #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
     loop_anchor_only: bool,
-    /// Load a validated rekey-lfm3-v1 post-FFN residual key bank directory (composes with --loop-adapter or --u-adapter).
+    /// Load a validated rekey-lfm3-v1 post-FFN residual key bank directory (composes with --loop-adapter).
     #[arg(long, conflicts_with_all = ["speech_adapter", "live_pcm"])]
     rekey: Option<PathBuf>,
     /// Override scalar gamma for --rekey (0 disables side branch).
@@ -364,15 +358,6 @@ fn run(
     }
     if let Some(directory) = &args.loop_adapter {
         model.text.install_loop_adapter_from_dir(directory, None)?;
-    }
-    if let Some(directory) = &args.u_adapter {
-        let rt = omni_lfm3::UMoltRuntimeOptions {
-            use_tail_skip: !args.u_no_tail_skip,
-            ..Default::default()
-        };
-        model
-            .text
-            .install_umolt_adapter_from_dir(directory, Some(rt))?;
     }
     let has_loop_override = args.loop_depth.is_some()
         || args.loop_cd_omega.is_some()

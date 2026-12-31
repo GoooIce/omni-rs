@@ -25,7 +25,6 @@ pub mod speech_adapter;
 pub mod speech_inbox;
 pub mod stable;
 pub mod text;
-pub mod umolt_adapter;
 pub mod video;
 pub mod vision;
 pub use generate::{RolloutSampling, SampledRollout, TokenLogprob};
@@ -38,5 +37,4 @@ pub use rekey::{
     export_internalized_checkpoint, verify_safetensors_byte_check,
 };
 pub use text::{TextCache, TextCacheSnapshot, TextModel};
-pub use umolt_adapter::{LoadedUMoltAdapter, UMoltConfig, UMoltRuntimeOptions};
 pub use vision::{VisionPatchBackup, box_resample_patchifier};
