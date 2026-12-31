@@ -3,7 +3,9 @@ use crate::{
     config::{Config, RopeConfig, TextConfig},
     text::{Layer, LayerState, RmsNorm, norm},
 };
-use burn::tensor::{Device, Tensor, TensorData, activation::silu, module, ops::ConvOptions};
+use burn::tensor::{
+    Device, FloatDType, Tensor, TensorData, activation::silu, module, ops::ConvOptions,
+};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{self, Linear},
@@ -179,8 +181,7 @@ pub struct CodecStream {
     started: bool,
     finished: bool,
 }
-/// Decodes frame-major codebooks into mono PCM.
-pub struct Codec {
+struct CodecInner {
     id: u64,
     config: CodecConfig,
     device: Device,
@@ -191,7 +192,14 @@ pub struct Codec {
     final_norm: RmsNorm,
     spectrogram: Linear,
     window: Vec<f32>,
+    window_sq: Tensor<1>,
+    idft_basis: Option<Tensor<2>>,
     inverse_fft: Arc<dyn Fft<f32>>,
+}
+
+/// Decodes frame-major codebooks into mono PCM.
+pub struct Codec {
+    inner: Arc<CodecInner>,
 }
 
 struct EncoderConv {
@@ -534,28 +542,149 @@ impl Codec {
         if window.iter().any(|v| !v.is_finite()) {
             return Err(Error::Checkpoint("non-finite codec window".into()));
         }
+        let window_sq_host: Vec<f32> = window.iter().map(|&v| v * v).collect();
+        let window_sq =
+            Tensor::<1>::from_data(TensorData::new(window_sq_host, [p.stft_win_length]), device)
+                .cast(FloatDType::F32);
+        // Precompute windowed inverse DFT matrix [2 * bins, n_fft] at load time for GPU GEMM iDFT.
+        let idft_basis = if p.stft_n_fft <= 4096 {
+            let n_fft = p.stft_n_fft;
+            let bins = n_fft / 2 + 1;
+            let inv_n = 1.0_f64 / (n_fft as f64);
+            let mut basis = vec![0.0_f32; 2 * bins * n_fft];
+            for k in 0..bins {
+                let c_k = if k == 0 || k == bins - 1 {
+                    1.0_f64
+                } else {
+                    2.0_f64
+                };
+                let s_k = if k == 0 || k == bins - 1 {
+                    0.0_f64
+                } else {
+                    2.0_f64
+                };
+                for (n, &wn) in window.iter().enumerate() {
+                    let angle = 2.0 * std::f64::consts::PI * (k as f64) * (n as f64) * inv_n;
+                    let w_val = f64::from(wn);
+                    basis[k * n_fft + n] = (c_k * inv_n * angle.cos() * w_val) as f32;
+                    basis[(bins + k) * n_fft + n] = (-s_k * inv_n * angle.sin() * w_val) as f32;
+                }
+            }
+            Some(
+                Tensor::<2>::from_data(TensorData::new(basis, [2 * bins, n_fft]), device)
+                    .cast(FloatDType::F32),
+            )
+        } else {
+            None
+        };
         let inverse_fft = FftPlanner::<f32>::new().plan_fft_inverse(p.stft_n_fft);
         Ok(Self {
-            id: NEXT_CODEC.fetch_add(1, Ordering::Relaxed),
-            config,
-            device: device.clone(),
-            precision,
-            project_out,
-            from_quantizer,
-            layers,
-            final_norm,
-            spectrogram,
-            window,
-            inverse_fft,
+            inner: Arc::new(CodecInner {
+                id: NEXT_CODEC.fetch_add(1, Ordering::Relaxed),
+                config,
+                device: device.clone(),
+                precision,
+                project_out,
+                from_quantizer,
+                layers,
+                final_norm,
+                spectrogram,
+                window,
+                window_sq,
+                idft_basis,
+                inverse_fft,
+            }),
         })
     }
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
     pub fn sample_rate(&self) -> u32 {
-        self.config.params.sampling_rate
+        self.inner.config.params.sampling_rate
+    }
+    pub(crate) fn fsq_levels(&self) -> &[usize] {
+        &self.inner.config.params.fsq_levels
+    }
+    pub(crate) fn n_q(&self) -> usize {
+        self.inner.config.params.n_q
+    }
+    pub(crate) fn codebook_size(&self) -> usize {
+        self.inner.config.params.fsq_levels.iter().product()
+    }
+    pub(crate) fn stft_params(&self) -> (usize, usize, usize, usize) {
+        let p = &self.inner.config.params;
+        (
+            p.stft_n_fft,
+            p.stft_hop_length,
+            p.stft_win_length,
+            p.stft_frame_stack,
+        )
+    }
+    pub(crate) fn precision(&self) -> Precision {
+        self.inner.precision
+    }
+    pub(crate) fn device(&self) -> &Device {
+        &self.inner.device
+    }
+    pub(crate) fn idft_basis(&self) -> Option<&Tensor<2>> {
+        self.inner.idft_basis.as_ref()
+    }
+    pub(crate) fn window_sq(&self) -> &Tensor<1> {
+        &self.inner.window_sq
+    }
+    pub(crate) fn new_layer_states(&self) -> Vec<LayerState> {
+        self.inner.layers.iter().map(Layer::new_state).collect()
+    }
+    /// Runs the causal 8-layer LFM3 codec decoder from GPU FSQ latents `[frames, n_q * dims]`
+    /// to FP32 spectrogram `[frames * stft_frame_stack, 2 * bins]` without GPU->CPU sync.
+    pub(crate) fn forward_latents_to_spec(
+        &self,
+        mut x: Tensor<2>,
+        frame_count: usize,
+        layer_states: &mut [LayerState],
+        position: &mut usize,
+    ) -> Result<Tensor<2>> {
+        let inner = &self.inner;
+        let p = &inner.config.params;
+        if let Some(project) = &inner.project_out {
+            x = project.forward(x);
+        }
+        x = inner.from_quantizer.forward(x);
+        let count = frame_count
+            .checked_mul(p.stft_frame_stack)
+            .ok_or_else(|| Error::Audio("codec frame count overflow".into()))?;
+        if count
+            > inner
+                .config
+                .backbone
+                .max_position_embeddings
+                .saturating_sub(*position)
+        {
+            return Err(Error::Inference("codec context limit exceeded".into()));
+        }
+        let mut x = x
+            .reshape([frame_count, 1, p.encoder_dim])
+            .repeat_dim(1, p.stft_frame_stack)
+            .reshape([1, count, p.encoder_dim]);
+        for (layer, layer_state) in inner.layers.iter().zip(layer_states.iter_mut()) {
+            x = layer.forward(x, layer_state, *position, true);
+        }
+        *position += count;
+        let dtype = tensor::dtype(&x);
+        x = inner.final_norm.forward(x, dtype);
+        let bins = p.stft_n_fft / 2 + 1;
+        Ok(inner
+            .spectrogram
+            .forward(x)
+            .reshape([count, 2 * bins])
+            .cast(FloatDType::F32))
     }
     pub fn new_stream(&self) -> CodecStream {
         CodecStream {
-            codec_id: self.id,
-            layers: self.layers.iter().map(Layer::new_state).collect(),
+            codec_id: self.inner.id,
+            layers: self.new_layer_states(),
             position: 0,
             audio: Vec::new(),
             envelope: Vec::new(),
@@ -573,7 +702,8 @@ impl Codec {
         state: &mut CodecStream,
         finalize: bool,
     ) -> Result<Vec<f32>> {
-        if state.codec_id != self.id {
+        let inner = &self.inner;
+        if state.codec_id != inner.id {
             return Err(Error::Inference(
                 "codec stream belongs to a different decoder".into(),
             ));
@@ -581,7 +711,7 @@ impl Codec {
         if state.finished {
             return Err(Error::Finished);
         }
-        let p = &self.config.params;
+        let p = &inner.config.params;
         let codebook_size = p.fsq_levels.iter().product::<usize>();
         if frames.iter().any(|frame| {
             frame.len() != p.n_q || frame.iter().any(|&code| code as usize >= codebook_size)
@@ -610,41 +740,19 @@ impl Codec {
                     }
                 }
             }
-            let mut x = Tensor::<2>::from_data(
+            let x = Tensor::<2>::from_data(
                 TensorData::new(decoded, [frames.len(), effective]),
-                &self.device,
+                &inner.device,
             )
-            .cast(self.precision.dtype());
-            if let Some(project) = &self.project_out {
-                x = project.forward(x);
-            }
-            x = self.from_quantizer.forward(x);
-            let count = frames
-                .len()
-                .checked_mul(p.stft_frame_stack)
-                .ok_or_else(|| Error::Audio("codec frame count overflow".into()))?;
-            if count
-                > self
-                    .config
-                    .backbone
-                    .max_position_embeddings
-                    .saturating_sub(state.position)
-            {
-                return Err(Error::Inference("codec context limit exceeded".into()));
-            }
-            let mut x = x
-                .reshape([frames.len(), 1, p.encoder_dim])
-                .repeat_dim(1, p.stft_frame_stack)
-                .reshape([1, count, p.encoder_dim]);
-            for (layer, layer_state) in self.layers.iter().zip(&mut state.layers) {
-                x = layer.forward(x, layer_state, state.position, true);
-            }
-            state.position += count;
-            let dtype = tensor::dtype(&x);
-            x = self.final_norm.forward(x, dtype);
-            let spec = self
-                .spectrogram
-                .forward(x)
+            .cast(inner.precision.dtype());
+            let spec_t = self.forward_latents_to_spec(
+                x,
+                frames.len(),
+                &mut state.layers,
+                &mut state.position,
+            )?;
+            let count = frames.len() * p.stft_frame_stack;
+            let spec = spec_t
                 .into_data()
                 .convert::<f32>()
                 .try_to_vec::<f32>()
@@ -672,11 +780,11 @@ impl Codec {
                 for k in 1..bins - 1 {
                     spectrum[p.stft_n_fft - k] = spectrum[k].conj();
                 }
-                self.inverse_fft.process(&mut spectrum);
+                inner.inverse_fft.process(&mut spectrum);
                 let start = frame * p.stft_hop_length;
                 for i in 0..p.stft_win_length {
-                    audio[start + i] += spectrum[i].re / p.stft_n_fft as f32 * self.window[i];
-                    envelope[start + i] += self.window[i] * self.window[i];
+                    audio[start + i] += spectrum[i].re / p.stft_n_fft as f32 * inner.window[i];
+                    envelope[start + i] += inner.window[i] * inner.window[i];
                 }
             }
             (audio, envelope)
