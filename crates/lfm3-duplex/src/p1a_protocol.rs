@@ -4,7 +4,8 @@
 //! Single source of truth for all server-to-client (downlink) JSON message variants
 //! (`ready`, `telemetry`, `user_transcript`, `reset_ok`, `config_ok`, `pong`, `error`,
 //! `superseded`, `tool_call_event`, `background_task_event`) and all client-to-server (uplink)
-//! JSON control commands (`reset`, `config`, `ping`, `cancel_task`, `confirm_tool`).
+//! JSON control commands (`reset`, `config`, `ping`, `cancel_task`, `confirm_tool`,
+//! `client_telemetry`).
 //! Wire keys and nullable fields are kept 100% compatible with `p1a_ui.html`.
 
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,15 @@ pub enum P1aClientControl {
     ConfirmTool {
         call_id: String,
         approved: bool,
+    },
+    /// Backward-compatible client telemetry frame reporting backpressure dropped uplink chunks.
+    ClientTelemetry {
+        #[serde(default)]
+        dropped_chunks: u64,
+        #[serde(default)]
+        in_flight_chunks: Option<u32>,
+        #[serde(default)]
+        client_ts_ms: Option<u64>,
     },
 }
 
@@ -401,6 +411,29 @@ mod tests {
             }
         );
 
+        let telemetry: P1aClientControl = serde_json::from_str(
+            r#"{"type":"client_telemetry","dropped_chunks":3,"in_flight_chunks":3,"client_ts_ms":1700000000123}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            telemetry,
+            P1aClientControl::ClientTelemetry {
+                dropped_chunks: 3,
+                in_flight_chunks: Some(3),
+                client_ts_ms: Some(1_700_000_000_123),
+            }
+        );
+        let telemetry_min: P1aClientControl =
+            serde_json::from_str(r#"{"type":"client_telemetry","dropped_chunks":1}"#).unwrap();
+        assert_eq!(
+            telemetry_min,
+            P1aClientControl::ClientTelemetry {
+                dropped_chunks: 1,
+                in_flight_chunks: None,
+                client_ts_ms: None,
+            }
+        );
+
         assert!(serde_json::from_str::<P1aClientControl>(r#"{"type":"bogus"}"#).is_err());
         assert!(serde_json::from_str::<P1aClientControl>("not-json").is_err());
     }
@@ -448,6 +481,7 @@ mod tests {
             barge_in_flushed_samples: 0,
             barge_in_interrupted_source: None,
             barge_in_spoken_prefix: None,
+            interface_mismatch: None,
         };
         let tr = LiveUserTranscript {
             turn_id: 2,
@@ -551,6 +585,10 @@ mod tests {
             "type: 'config'",
             "type: 'cancel_task'",
             "type: 'confirm_tool'",
+            "type: 'client_telemetry'",
+            "dropped_chunks",
+            "stat-dropped",
+            "drop-badge",
             "awaiting_confirmation",
             "queued_for_announcement",
             "BACKGROUND_ANNOUNCEMENT_ONSET",

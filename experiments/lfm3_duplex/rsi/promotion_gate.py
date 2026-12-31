@@ -273,6 +273,14 @@ def evaluate_locked_e01_e10_rust(
             "rtf_overall_mean": round(float(rust_latency["rtf_overall_mean"]), 4),
             "rtf_p95": round(float(rust_latency["rtf_p95"]), 4),
             "ttfa_first_audio_ms_mean": round(float(rust_latency["ttfa_first_audio_ms_mean"]), 2),
+            "ttfa_first_audio_ms_p95": round(
+                float(
+                    rust_latency["ttfa_first_audio_ms_p95"]
+                    if rust_latency.get("ttfa_first_audio_ms_p95") is not None
+                    else rust_latency["ttfa_first_audio_ms_mean"]
+                ),
+                2,
+            ),
             "wall_seconds": rust_tel.get("wall_seconds"),
         })
         if s_idx == 0:

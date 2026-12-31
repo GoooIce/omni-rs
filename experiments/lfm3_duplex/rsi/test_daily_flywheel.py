@@ -344,6 +344,95 @@ class TestDailyFlywheelConsumer(unittest.TestCase):
             places=6,
         )
 
+    def test_uplink_dropped_chunks_and_timr_aggregation_per_session_and_global(self) -> None:
+        events = [
+            # Session 1: 4 turns total (turns 1, 2, 3 from route_trace + turn 4 only failing XML parse)
+            {"ts": "2026-12-31T10:00:00.000Z", "ws_epoch": 1, "event": "uplink_dropped_chunks", "data": {
+                "turn_id": 0, "turn_epoch": 0, "dropped_chunks": 2, "session_dropped_chunks_total": 2,
+            }},
+            {"ts": "2026-12-31T10:00:01.000Z", "ws_epoch": 1, "event": "unified_route_trace", "data": {
+                "turn_id": 1, "turn_epoch": 1, "user_text": "今天天气怎么样",
+                "resolved_route": "front_direct", "confidence": 0.95,
+            }},
+            {"ts": "2026-12-31T10:00:02.000Z", "ws_epoch": 1, "event": "unified_route_trace", "data": {
+                "turn_id": 2, "turn_epoch": 2, "user_text": "帮我查一下航班",
+                "resolved_route": "front_direct", "confidence": 0.0,
+                "fallback_reason": "systemone response missing answers.tool_choice",
+            }},
+            # Two mismatch events on the same Turn 2 -> counts as 1 mismatch turn, 2 mismatch events
+            {"ts": "2026-12-31T10:00:02.010Z", "ws_epoch": 1, "event": "interface_mismatch", "data": {
+                "turn_id": 2, "turn_epoch": 2,
+                "mismatch_kind": "tool_router_parse_error", "detail_code": "missing_tool_choice",
+            }},
+            {"ts": "2026-12-31T10:00:02.050Z", "ws_epoch": 1, "event": "interface_mismatch", "data": {
+                "turn_id": 2, "turn_epoch": 2,
+                "mismatch_kind": "magpie_sse_parse_error", "detail_code": "sse_invalid_json",
+            }},
+            {"ts": "2026-12-31T10:00:03.000Z", "ws_epoch": 1, "event": "uplink_dropped_chunks", "data": {
+                "turn_id": 2, "turn_epoch": 2, "dropped_chunks": 3, "session_dropped_chunks_total": 5,
+            }},
+            {"ts": "2026-12-31T10:00:04.000Z", "ws_epoch": 1, "event": "unified_route_trace", "data": {
+                "turn_id": 3, "turn_epoch": 3, "user_text": "继续说下去",
+                "resolved_route": "front_direct", "confidence": 0.97,
+            }},
+            # Turn 4 had only an XML parse failure (no route trace) -> still counted in total_turns & mismatch_turns
+            {"ts": "2026-12-31T10:00:05.000Z", "ws_epoch": 1, "event": "interface_mismatch", "data": {
+                "turn_id": 4, "turn_epoch": 4,
+                "mismatch_kind": "tool_call_xml_parse_error", "detail_code": "missing_close_tag",
+            }},
+            # Session 2: 2 turns, 1 mismatch (unknown_tool_name), 1 dropped chunk
+            {"ts": "2026-12-31T10:05:00.000Z", "ws_epoch": 2, "event": "unified_route_trace", "data": {
+                "turn_id": 1, "turn_epoch": 1, "user_text": "打开客厅灯",
+                "resolved_route": "front_direct", "confidence": 0.90,
+            }},
+            {"ts": "2026-12-31T10:05:00.100Z", "ws_epoch": 2, "event": "interface_mismatch", "data": {
+                "turn_id": 1, "turn_epoch": 1,
+                "mismatch_kind": "unknown_tool_name", "detail_code": "unregistered_tool",
+            }},
+            {"ts": "2026-12-31T10:05:02.000Z", "ws_epoch": 2, "event": "unified_route_trace", "data": {
+                "turn_id": 2, "turn_epoch": 2, "user_text": "谢谢你",
+                "resolved_route": "front_direct", "confidence": 0.99,
+            }},
+            {"ts": "2026-12-31T10:05:03.000Z", "ws_epoch": 2, "event": "uplink_dropped_chunks", "data": {
+                "turn_id": 2, "turn_epoch": 2, "dropped_chunks": 1, "session_dropped_chunks_total": 1,
+            }},
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fw_dir = root / "fw"
+            out_dir = root / "out"
+            _write_jsonl(fw_dir / "events.jsonl", events)
+            _write_jsonl(fw_dir / "route_features.jsonl", [])
+
+            summary = consume_daily_flywheel(fw_dir, out_dir)
+            self.assertEqual(summary["uplink_dropped_chunks"], 6)
+            self.assertEqual(summary["uplink_dropped_events"], 3)
+            self.assertEqual(summary["uplink_dropped_chunks_by_session"], {"1": 5, "2": 1})
+
+            # Global TIMR: 3 mismatch turns (ws1:t2, ws1:t4, ws2:t1) / 6 total turns = 0.5
+            self.assertAlmostEqual(summary["timr"], 0.5, places=4)
+            ts = summary["timr_summary"]
+            self.assertEqual(ts["total_turns"], 6)
+            self.assertEqual(ts["interface_mismatch_turns"], 3)
+            self.assertEqual(ts["interface_mismatch_events"], 4)
+            self.assertEqual(
+                ts["mismatch_kind_counts"],
+                {
+                    "magpie_sse_parse_error": 1,
+                    "tool_call_xml_parse_error": 1,
+                    "tool_router_parse_error": 1,
+                    "unknown_tool_name": 1,
+                },
+            )
+            self.assertEqual(ts["by_session"]["1"]["total_turns"], 4)
+            self.assertEqual(ts["by_session"]["1"]["interface_mismatch_turns"], 2)
+            self.assertEqual(ts["by_session"]["1"]["interface_mismatch_events"], 3)
+            self.assertAlmostEqual(ts["by_session"]["1"]["timr"], 0.5, places=4)
+            self.assertEqual(ts["by_session"]["2"]["total_turns"], 2)
+            self.assertEqual(ts["by_session"]["2"]["interface_mismatch_turns"], 1)
+            self.assertAlmostEqual(ts["by_session"]["2"]["timr"], 0.5, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

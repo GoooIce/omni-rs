@@ -223,6 +223,15 @@
       color: var(--muted);
     }
 
+    .badge.warn {
+      border-color: var(--c-bc);
+      color: var(--c-bc);
+    }
+    .badge.bad {
+      border-color: var(--c-barge);
+      color: var(--c-barge);
+    }
+
     .dot {
       inline-size: 8px;
       block-size: 8px;
@@ -408,7 +417,7 @@
 
     .stats-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 8px;
     }
 
@@ -752,6 +761,7 @@
         <span class="badge" id="hw-badge">metal · f16</span>
         <span class="badge" id="temp-badge">T=0.40</span>
         <span class="badge" id="tools-badge">工具 --</span>
+        <span class="badge" id="drop-badge">丢帧 0</span>
       </div>
       <div class="badge" id="conn-badge">
         <span class="dot" id="conn-dot" aria-hidden="true"></span>
@@ -845,6 +855,10 @@
             <span class="k">分片 / 打断清空</span>
             <span class="v" id="stat-chunks">0 / 0</span>
           </div>
+          <div class="metric-box">
+            <span class="k">上行丢帧</span>
+            <span class="v good" id="stat-dropped">0</span>
+          </div>
         </div>
       </section>
 
@@ -882,6 +896,7 @@
     const elHwBadge = document.getElementById('hw-badge');
     const elTempBadge = document.getElementById('temp-badge');
     const elToolsBadge = document.getElementById('tools-badge');
+    const elDropBadge = document.getElementById('drop-badge');
     const elConnDot = document.getElementById('conn-dot');
     const elConnText = document.getElementById('conn-text');
     const elBtnCall = document.getElementById('btn-call');
@@ -904,6 +919,7 @@
     const elStatGate = document.getElementById('stat-gate');
     const elStatTtfa = document.getElementById('stat-ttfa');
     const elStatChunks = document.getElementById('stat-chunks');
+    const elStatDropped = document.getElementById('stat-dropped');
     const elTaskCards = document.getElementById('task-cards');
     const elTaskCountBadge = document.getElementById('task-count-badge');
     const elTranscript = document.getElementById('transcript');
@@ -917,6 +933,8 @@
     let micNode = null;
     let micWorkletUrl = null;
     let inFlightChunks = 0;
+    let pendingDroppedChunks = 0;
+    let totalDroppedChunks = 0;
 
     let latencies = [];
     let chunkCount = 0;
@@ -1539,6 +1557,33 @@
       }
     }
 
+    function updateDroppedChunksUi() {
+      if (elStatDropped) {
+        elStatDropped.textContent = pendingDroppedChunks > 0
+          ? `${totalDroppedChunks} (+${pendingDroppedChunks})`
+          : `${totalDroppedChunks}`;
+        elStatDropped.className = 'v ' + (totalDroppedChunks === 0 ? 'good' : 'bad');
+      }
+      if (elDropBadge) {
+        elDropBadge.textContent = `丢帧 ${totalDroppedChunks}`;
+        elDropBadge.className = 'badge' + (totalDroppedChunks > 0 ? ' bad' : '');
+      }
+    }
+
+    function flushDroppedChunksTelemetry() {
+      if (pendingDroppedChunks <= 0) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const delta = pendingDroppedChunks;
+      pendingDroppedChunks = 0;
+      ws.send(JSON.stringify({
+        type: 'client_telemetry',
+        dropped_chunks: delta,
+        in_flight_chunks: inFlightChunks,
+        client_ts_ms: Date.now(),
+      }));
+      updateDroppedChunksUi();
+    }
+
     function sendMicFrame(samples) {
       if (!callActive || !ws || ws.readyState !== WebSocket.OPEN) return;
 
@@ -1554,8 +1599,14 @@
       elMicMeter.style.inlineSize = `${pct.toFixed(0)}%`;
       elMicDb.textContent = `${db.toFixed(1)} dB`;
 
-      // Bounded backpressure: avoid unbounded lag if GPU momentarily spikes during cold compile.
-      if (inFlightChunks >= 3) return;
+      // Bounded backpressure: count dropped frames explicitly and report on the next uplink.
+      if (inFlightChunks >= 3) {
+        pendingDroppedChunks += 1;
+        totalDroppedChunks += 1;
+        updateDroppedChunksUi();
+        return;
+      }
+      flushDroppedChunksTelemetry();
       inFlightChunks += 1;
       ws.send(float32ToInt16Bytes(frame));
     }
@@ -1576,6 +1627,9 @@
             let msg;
             try { msg = JSON.parse(ev.data); } catch (_) { return; }
             if (msg.type === 'ready') {
+              pendingDroppedChunks = 0;
+              totalDroppedChunks = 0;
+              updateDroppedChunksUi();
               userBubbleByTurnId.clear();
               clearTaskCards();
               if (!settled) {
@@ -1596,6 +1650,9 @@
               updateUserTranscript(msg);
             } else if (msg.type === 'reset_ok') {
               inFlightChunks = 0;
+              pendingDroppedChunks = 0;
+              totalDroppedChunks = 0;
+              updateDroppedChunksUi();
               chunkCount = 0;
               flushCount = 0;
               latencies = [];
@@ -1644,6 +1701,9 @@
 
       ws = await connectWebSocket();
       inFlightChunks = 0;
+      pendingDroppedChunks = 0;
+      totalDroppedChunks = 0;
+      updateDroppedChunksUi();
 
       // Exact WebRTC hardware AEC constraints for Mac speakerphone full-duplex use.
       micStream = await navigator.mediaDevices.getUserMedia({
@@ -1681,9 +1741,12 @@
     }
 
     function stopCall(reason) {
+      flushDroppedChunksTelemetry();
       callActive = false;
       muted = false;
       inFlightChunks = 0;
+      pendingDroppedChunks = 0;
+      updateDroppedChunksUi();
       player.flushImmediate();
       closeAssistantTurn();
 
@@ -1755,6 +1818,7 @@
       showError('');
       const temp = Number(elAudioTemp.value);
       if (ws && ws.readyState === WebSocket.OPEN) {
+        flushDroppedChunksTelemetry();
         ws.send(JSON.stringify({ type: 'reset', audio_temperature: temp }));
       } else {
         elTranscript.textContent = '';
@@ -1762,6 +1826,9 @@
         clearTaskCards();
         chunkCount = 0;
         flushCount = 0;
+        pendingDroppedChunks = 0;
+        totalDroppedChunks = 0;
+        updateDroppedChunksUi();
         latencies = [];
         elStatChunks.textContent = '0 / 0';
         elStatLat.textContent = '-- / -- ms';

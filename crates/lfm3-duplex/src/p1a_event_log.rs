@@ -15,6 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -29,6 +30,37 @@ use crate::{
 /// Default FIFO ring-buffer storage quota (MB) for asynchronous flywheel audio capture.
 pub(crate) const DEFAULT_FLYWHEEL_AUDIO_MAX_MB: u64 = 512;
 const FLYWHEEL_AUDIO_QUEUE_CAPACITY: usize = 64;
+
+/// Canonical turn-level interface mismatch categories for CoEvo-RSI TIMR telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceMismatchKind {
+    ToolCallXmlParseError,
+    UnknownToolName,
+    ToolArgSchemaMismatch,
+    ToolRouterParseError,
+    MagpieSseParseError,
+}
+
+impl InterfaceMismatchKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolCallXmlParseError => "tool_call_xml_parse_error",
+            Self::UnknownToolName => "unknown_tool_name",
+            Self::ToolArgSchemaMismatch => "tool_arg_schema_mismatch",
+            Self::ToolRouterParseError => "tool_router_parse_error",
+            Self::MagpieSseParseError => "magpie_sse_parse_error",
+        }
+    }
+}
+
+/// Privacy-safe structured interface mismatch record attached to a step or logged directly.
+/// Contains only canonical enum/code metadata (never raw XML, prompts, or response bodies).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceMismatchRecord {
+    pub mismatch_kind: InterfaceMismatchKind,
+    pub detail_code: String,
+}
 
 /// Resolves effective `(events_log_file, route_features_file, flywheel_audio_dir)` from CLI/server
 /// config without altering default behavior when `flywheel_dir` is `None`.
@@ -721,6 +753,78 @@ impl EventLogger {
                 }),
             );
         }
+        if let Some(ref mismatch) = out.interface_mismatch {
+            self.log_interface_mismatch(
+                ws_epoch,
+                out.turn_id,
+                out.turn_epoch,
+                mismatch.mismatch_kind,
+                &mismatch.detail_code,
+            );
+        }
+    }
+
+    /// Logs a structured `uplink_dropped_chunks` event reported by the browser client when
+    /// bounded backpressure (`inFlightChunks >= 3`) drops microphone frames.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_uplink_dropped_chunks(
+        &self,
+        ws_epoch: u64,
+        turn_id: u64,
+        turn_epoch: u64,
+        dropped_chunks: u64,
+        session_dropped_chunks_total: u64,
+        in_flight_chunks: Option<u32>,
+        client_ts_ms: Option<u64>,
+    ) {
+        if dropped_chunks == 0 {
+            return;
+        }
+        eprintln!(
+            "[serve-p1a ws#{ws_epoch}] UPLINK_DROPPED_CHUNKS dropped={dropped_chunks} total={session_dropped_chunks_total} turn=#{} ep={turn_epoch}",
+            turn_id,
+        );
+        let mut payload = json!({
+            "turn_id": turn_id,
+            "turn_epoch": turn_epoch,
+            "dropped_chunks": dropped_chunks,
+            "session_dropped_chunks_total": session_dropped_chunks_total,
+        });
+        if let Some(in_flight) = in_flight_chunks {
+            payload["in_flight_chunks"] = json!(in_flight);
+        }
+        if let Some(ts_ms) = client_ts_ms {
+            payload["client_ts_ms"] = json!(ts_ms);
+        }
+        self.log(ws_epoch, "uplink_dropped_chunks", payload);
+    }
+
+    /// Logs a privacy-safe structured CoEvo-RSI TIMR `interface_mismatch` event into `events.jsonl`.
+    pub(crate) fn log_interface_mismatch(
+        &self,
+        ws_epoch: u64,
+        turn_id: u64,
+        turn_epoch: u64,
+        mismatch_kind: InterfaceMismatchKind,
+        detail_code: &str,
+    ) {
+        eprintln!(
+            "[serve-p1a ws#{ws_epoch}] INTERFACE_MISMATCH turn=#{} ep={} kind={} code={}",
+            turn_id,
+            turn_epoch,
+            mismatch_kind.as_str(),
+            detail_code,
+        );
+        self.log(
+            ws_epoch,
+            "interface_mismatch",
+            json!({
+                "turn_id": turn_id,
+                "turn_epoch": turn_epoch,
+                "mismatch_kind": mismatch_kind.as_str(),
+                "detail_code": detail_code,
+            }),
+        );
     }
 
     /// Logs a `config_updated` event when runtime WS `Config` updates `audio_temperature`.
@@ -1132,6 +1236,7 @@ mod tests {
             barge_in_flushed_samples: 0,
             barge_in_interrupted_source: None,
             barge_in_spoken_prefix: None,
+            interface_mismatch: None,
         };
         logger.log_chunk_observability_with_audio(1, &base_out, None);
 
@@ -1237,6 +1342,56 @@ mod tests {
         assert_eq!(filler["data"]["phrase_index"], 2);
         assert_eq!(filler["data"]["phrase_text"], "嗯，我理一下。");
         assert_eq!(filler["data"]["context_state"], "analytical");
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn event_logger_writes_uplink_dropped_chunks_and_privacy_safe_interface_mismatch() {
+        let log_path = std::env::temp_dir().join(format!(
+            "lfm3_duplex_wave0c_events_test_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+        let logger = EventLogger::open(Some(log_path.clone())).unwrap();
+
+        logger.log_uplink_dropped_chunks(3, 2, 5, 4, 7, Some(3), Some(1_735_000_000_123));
+        logger.log_uplink_dropped_chunks(3, 2, 5, 0, 7, Some(0), None); // zero-drop is a no-op
+        logger.log_interface_mismatch(
+            3,
+            2,
+            5,
+            InterfaceMismatchKind::ToolCallXmlParseError,
+            "missing_close_tag",
+        );
+
+        let raw = std::fs::read_to_string(&log_path).unwrap();
+        let records: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+
+        let drop_ev = &records[0];
+        assert_eq!(drop_ev["ws_epoch"], 3);
+        assert_eq!(drop_ev["event"], "uplink_dropped_chunks");
+        assert!(drop_ev["ts"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(drop_ev["data"]["turn_id"], 2);
+        assert_eq!(drop_ev["data"]["turn_epoch"], 5);
+        assert_eq!(drop_ev["data"]["dropped_chunks"], 4);
+        assert_eq!(drop_ev["data"]["session_dropped_chunks_total"], 7);
+        assert_eq!(drop_ev["data"]["in_flight_chunks"], 3);
+        assert_eq!(drop_ev["data"]["client_ts_ms"], 1_735_000_000_123u64);
+
+        let mm_ev = &records[1];
+        assert_eq!(mm_ev["ws_epoch"], 3);
+        assert_eq!(mm_ev["event"], "interface_mismatch");
+        assert_eq!(mm_ev["data"]["turn_id"], 2);
+        assert_eq!(mm_ev["data"]["turn_epoch"], 5);
+        assert_eq!(mm_ev["data"]["mismatch_kind"], "tool_call_xml_parse_error");
+        assert_eq!(mm_ev["data"]["detail_code"], "missing_close_tag");
+        // Strictly bounded schema: only 4 privacy-safe keys in `data`.
+        assert_eq!(mm_ev["data"].as_object().unwrap().len(), 4);
 
         let _ = std::fs::remove_file(&log_path);
     }

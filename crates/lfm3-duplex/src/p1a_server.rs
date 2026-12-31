@@ -6643,6 +6643,87 @@ mod tests {
                 && html.contains("crossfadeSec = 0.040"),
             "p1a_ui.html must implement 40 ms soft crossfade from filler to first reply clause"
         );
+        assert!(
+            html.contains("pendingDroppedChunks += 1")
+                && html.contains("totalDroppedChunks += 1")
+                && html.contains("flushDroppedChunksTelemetry()")
+                && html.contains("type: 'client_telemetry'")
+                && html.contains("dropped_chunks: delta")
+                && html.contains("id=\"stat-dropped\"")
+                && html.contains("id=\"drop-badge\""),
+            "p1a_ui.html must explicitly count, report, and surface backpressure dropped chunks"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_client_telemetry_persists_uplink_dropped_chunks_to_events_jsonl() {
+        let log_path = std::env::temp_dir().join(format!(
+            "lfm3_server_ws_dropped_chunks_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let port = Arc::new(
+            WorkerP1aSessionPort::spawn_in_memory(
+                InMemoryP1aFrontModel::new(vec![ScriptedChunkSignal::default(); 4], []),
+                P1aGateConfigV2::default(),
+                SpeakMode::ClauseAudio,
+                ClauseAudioConfig::default(),
+                42,
+                0.4,
+            )
+            .unwrap(),
+        );
+        let server = AsyncLoopbackServer::start_with_meta_and_tools(
+            Arc::clone(&port) as Arc<dyn P1aSessionPort>,
+            test_metadata(),
+            P1aToolRuntimeHandle::default(),
+            Some(log_path.clone()),
+        )
+        .await;
+        let mut ws = AsyncTestWsClient::connect(server.addr, "CCCCCCCCCCCCCCCCCCCCCC==").await;
+        assert!(matches!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Ready { .. }
+        ));
+
+        ws.send_control(&P1aClientControl::ClientTelemetry {
+            dropped_chunks: 4,
+            in_flight_chunks: Some(3),
+            client_ts_ms: Some(1_735_000_001_234),
+        })
+        .await;
+        ws.send_control(&P1aClientControl::Ping {
+            ts: Some(json!(99)),
+        })
+        .await;
+        assert_eq!(
+            ws.recv_server_msg().await,
+            P1aServerMessage::Pong {
+                ts: Some(json!(99))
+            }
+        );
+
+        drop(ws);
+        server.stop().await;
+
+        let raw = std::fs::read_to_string(&log_path).expect("read events.jsonl");
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        let drop_ev = events
+            .iter()
+            .find(|e| e["event"] == "uplink_dropped_chunks")
+            .expect("uplink_dropped_chunks persisted");
+        assert_eq!(drop_ev["data"]["dropped_chunks"], 4);
+        assert_eq!(drop_ev["data"]["session_dropped_chunks_total"], 4);
+        assert_eq!(drop_ev["data"]["in_flight_chunks"], 3);
+        assert_eq!(drop_ev["data"]["client_ts_ms"], 1_735_000_001_234u64);
+        assert!(drop_ev["data"]["turn_epoch"].is_u64());
+        assert!(drop_ev["ts"].as_str().unwrap().ends_with('Z'));
+
+        let _ = std::fs::remove_file(&log_path);
     }
 
     async fn http_json_request(

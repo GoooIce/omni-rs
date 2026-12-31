@@ -335,6 +335,8 @@ pub struct EscalationRequest {
 pub enum EscalationStreamEvent {
     /// One spoken-ready Chinese clause ready for immediate `ClauseAudio` TTS playback.
     Clause(String),
+    /// Non-fatal upstream SSE payload parse/schema anomaly (logged as TIMR `interface_mismatch`).
+    ParseError(&'static str),
     /// Upstream stream completed cleanly (or stopped naturally at `max_chars`).
     Done {
         total_chars: usize,
@@ -429,6 +431,7 @@ pub enum SseLineAction {
     Ignore,
     ContentDelta(String),
     Done,
+    ParseError(&'static str),
 }
 
 /// Parses one raw SSE line from an OpenAI-compatible streaming `/chat/completions` response.
@@ -450,13 +453,18 @@ pub fn parse_sse_data_line(raw_line: &str) -> SseLineAction {
         return SseLineAction::Done;
     }
     let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
-        return SseLineAction::Ignore;
+        return SseLineAction::ParseError("sse_invalid_json");
     };
-    let Some(choice) = parsed
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-    else {
+    if parsed.get("error").is_some() {
+        return SseLineAction::ParseError("sse_error_payload");
+    }
+    let Some(choices) = parsed.get("choices").and_then(Value::as_array) else {
+        if parsed.get("usage").is_some() {
+            return SseLineAction::Ignore;
+        }
+        return SseLineAction::ParseError("sse_missing_choices");
+    };
+    let Some(choice) = choices.first() else {
         return SseLineAction::Ignore;
     };
     let content = choice
@@ -1112,6 +1120,9 @@ async fn stream_magpie_sse(
                     Ok(line) => match parse_sse_data_line(&line) {
                         SseLineAction::Ignore => {}
                         SseLineAction::Done => break,
+                        SseLineAction::ParseError(code) => {
+                            let _ = tx.send(EscalationStreamEvent::ParseError(code));
+                        }
                         SseLineAction::ContentDelta(delta) => {
                             for clause in splitter.push_delta(&delta) {
                                 emitted_any = true;
@@ -1223,6 +1234,26 @@ mod tests {
         assert_eq!(parse_sse_data_line("data: [DONE]"), SseLineAction::Done);
         assert_eq!(parse_sse_data_line(": keepalive"), SseLineAction::Ignore);
         assert_eq!(parse_sse_data_line(""), SseLineAction::Ignore);
+        assert_eq!(
+            parse_sse_data_line(r#"data: {"choices":[]}"#),
+            SseLineAction::Ignore
+        );
+        assert_eq!(
+            parse_sse_data_line(r#"data: {"usage":{"total_tokens":42}}"#),
+            SseLineAction::Ignore
+        );
+        assert_eq!(
+            parse_sse_data_line("data: {broken_json"),
+            SseLineAction::ParseError("sse_invalid_json")
+        );
+        assert_eq!(
+            parse_sse_data_line(r#"data: {"error":{"message":"rate limit"}}"#),
+            SseLineAction::ParseError("sse_error_payload")
+        );
+        assert_eq!(
+            parse_sse_data_line(r#"data: {"id":"cmpl_1"}"#),
+            SseLineAction::ParseError("sse_missing_choices")
+        );
     }
 
     #[test]
@@ -1423,6 +1454,9 @@ mod tests {
                     assert!(!truncated_at_limit);
                     saw_done1 = true;
                     break;
+                }
+                EscalationStreamEvent::ParseError(code) => {
+                    panic!("unexpected SSE parse error: {code}")
                 }
                 EscalationStreamEvent::Error(e) => panic!("unexpected SSE error: {e}"),
             }

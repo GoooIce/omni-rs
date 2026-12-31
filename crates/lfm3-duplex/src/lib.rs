@@ -82,6 +82,7 @@ pub use p1a_engine::{
     P1aEpisodeOutput, P1aEvalSummary, backchannel_gain_linear, postprocess_backchannel_pcm,
     postprocess_backchannel_pcm_with_harness, summarize_p1a_outputs,
 };
+pub use p1a_event_log::{InterfaceMismatchKind, InterfaceMismatchRecord};
 pub use p1a_gate::{
     DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS,
     P1aGateConfigV2, P1aGatesV2,
@@ -106,8 +107,11 @@ pub use runtime::{
     validate_front_model_with_policy, validate_front_text_model,
     validate_front_text_model_with_policy,
 };
+pub use tool_router::classify_tool_router_interface_mismatch;
 pub use tool_runtime::{
     FillerAudioCache, FillerKind, PronunciationHit, PronunciationTable, THINKING_FILLER_PHRASES,
-    ThinkingFillerBucket, normalize_for_spoken_tts, normalize_for_spoken_tts_with_harness,
+    ThinkingFillerBucket, ToolArgValidationError, classify_tool_call_parse_error,
+    normalize_for_spoken_tts, normalize_for_spoken_tts_with_harness,
     normalize_for_spoken_tts_with_table, trim_filler_tail_pcm, trim_filler_tail_pcm_with_harness,
+    validate_tool_call_arguments,
 };

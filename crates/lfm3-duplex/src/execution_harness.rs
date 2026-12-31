@@ -3221,6 +3221,7 @@ mod tests {
             barge_in_flushed_samples: 0,
             barge_in_interrupted_source: None,
             barge_in_spoken_prefix: None,
+            interface_mismatch: None,
         };
         logger.log_chunk_observability_with_audio(1, &chunk_out, None);
         drop(logger);

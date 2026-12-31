@@ -303,7 +303,16 @@ def assemble_flywheel_turns(
         ts = row.get("ts")
         data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
 
-        if ev_name in ("connected", "disconnected", "idle_lead_reset", "listen_guardrail_reset", "kv_compacted", "echo_suppressed"):
+        if ev_name in (
+            "connected",
+            "disconnected",
+            "idle_lead_reset",
+            "listen_guardrail_reset",
+            "kv_compacted",
+            "echo_suppressed",
+            "uplink_dropped_chunks",
+            "interface_mismatch",
+        ):
             continue
 
         if ev_name == "session_reset":
@@ -754,6 +763,128 @@ def scan_daily_audio_pain_points(
     return pain_points
 
 
+def summarize_uplink_dropped_chunks(
+    events: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Aggregate `uplink_dropped_chunks` client telemetry events globally and per `ws_epoch`."""
+    total_dropped = 0
+    events_count = 0
+    by_session: Dict[str, int] = {}
+
+    for row in events:
+        if str(row.get("event", "")).strip() != "uplink_dropped_chunks":
+            continue
+        data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
+        raw_dropped = data.get("dropped_chunks", 0)
+        try:
+            dropped = max(0, int(raw_dropped))
+        except (TypeError, ValueError):
+            dropped = 0
+        if dropped <= 0:
+            continue
+        ws_key = str(int(row.get("ws_epoch", 0)))
+        total_dropped += dropped
+        events_count += 1
+        by_session[ws_key] = by_session.get(ws_key, 0) + dropped
+
+    return {
+        "total_dropped_chunks": total_dropped,
+        "events_count": events_count,
+        "by_session": by_session,
+    }
+
+
+def compute_timr_summary(
+    events: Sequence[Mapping[str, Any]],
+    turns: Sequence[AssembledTurn],
+) -> Dict[str, Any]:
+    """Compute CoEvo-RSI TIMR (Turn-level Interface Mismatch Rate) per session and globally.
+
+    `timr = interface_mismatch_turns / total_turns`, where multiple mismatch events on the
+    same turn count once toward `interface_mismatch_turns` while all events are counted in
+    `interface_mismatch_events` and bucketed by `mismatch_kind`.
+    """
+    session_turns: Dict[int, Set[Tuple[int, int, int]]] = {}
+    session_mismatch_turns: Dict[int, Set[Tuple[int, int, int]]] = {}
+    session_mismatch_events: Dict[int, int] = {}
+    session_kind_counts: Dict[int, Dict[str, int]] = {}
+    by_ws_turn: Dict[Tuple[int, int], Tuple[int, int, int]] = {}
+    by_ws_epoch: Dict[Tuple[int, int], Tuple[int, int, int]] = {}
+
+    for t in turns:
+        key = (t.ws_epoch, t.turn_id, t.turn_epoch)
+        session_turns.setdefault(t.ws_epoch, set()).add(key)
+        if t.turn_id > 0:
+            by_ws_turn[(t.ws_epoch, t.turn_id)] = key
+        if t.turn_epoch > 0:
+            by_ws_epoch[(t.ws_epoch, t.turn_epoch)] = key
+
+    global_kind_counts: Dict[str, int] = {}
+
+    for row in events:
+        if str(row.get("event", "")).strip() != "interface_mismatch":
+            continue
+        ws_epoch = int(row.get("ws_epoch", 0))
+        data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
+        tid = int(data["turn_id"]) if data.get("turn_id") is not None else 0
+        ep = int(data["turn_epoch"]) if data.get("turn_epoch") is not None else 0
+        kind = str(data.get("mismatch_kind") or "unknown").strip() or "unknown"
+
+        exact_key = (ws_epoch, tid, ep)
+        ws_turn_set = session_turns.setdefault(ws_epoch, set())
+        if exact_key in ws_turn_set:
+            resolved_key = exact_key
+        elif tid > 0 and (ws_epoch, tid) in by_ws_turn:
+            resolved_key = by_ws_turn[(ws_epoch, tid)]
+        elif ep > 0 and (ws_epoch, ep) in by_ws_epoch:
+            resolved_key = by_ws_epoch[(ws_epoch, ep)]
+        else:
+            resolved_key = exact_key
+            ws_turn_set.add(resolved_key)
+            if tid > 0:
+                by_ws_turn[(ws_epoch, tid)] = resolved_key
+            if ep > 0:
+                by_ws_epoch[(ws_epoch, ep)] = resolved_key
+
+        session_mismatch_turns.setdefault(ws_epoch, set()).add(resolved_key)
+        session_mismatch_events[ws_epoch] = session_mismatch_events.get(ws_epoch, 0) + 1
+        sk = session_kind_counts.setdefault(ws_epoch, {})
+        sk[kind] = sk.get(kind, 0) + 1
+        global_kind_counts[kind] = global_kind_counts.get(kind, 0) + 1
+
+    all_sessions = sorted(set(session_turns.keys()) | set(session_mismatch_turns.keys()))
+    by_session: Dict[str, Dict[str, Any]] = {}
+    total_turns = 0
+    total_mismatch_turns = 0
+    total_mismatch_events = 0
+
+    for ws in all_sessions:
+        s_turns = len(session_turns.get(ws, set()))
+        s_mm_turns = len(session_mismatch_turns.get(ws, set()))
+        s_mm_events = session_mismatch_events.get(ws, 0)
+        s_timr = round(s_mm_turns / float(s_turns), 4) if s_turns > 0 else 0.0
+        by_session[str(ws)] = {
+            "total_turns": s_turns,
+            "interface_mismatch_turns": s_mm_turns,
+            "interface_mismatch_events": s_mm_events,
+            "timr": s_timr,
+            "mismatch_kind_counts": dict(sorted(session_kind_counts.get(ws, {}).items())),
+        }
+        total_turns += s_turns
+        total_mismatch_turns += s_mm_turns
+        total_mismatch_events += s_mm_events
+
+    global_timr = round(total_mismatch_turns / float(total_turns), 4) if total_turns > 0 else 0.0
+    return {
+        "total_turns": total_turns,
+        "interface_mismatch_turns": total_mismatch_turns,
+        "interface_mismatch_events": total_mismatch_events,
+        "timr": global_timr,
+        "mismatch_kind_counts": dict(sorted(global_kind_counts.items())),
+        "by_session": by_session,
+    }
+
+
 def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
@@ -890,12 +1021,20 @@ def consume_daily_flywheel(
         for tag in pp["pain_tags"]:
             pain_tag_counts[tag] = pain_tag_counts.get(tag, 0) + 1
 
+    dropped_summary = summarize_uplink_dropped_chunks(events)
+    timr_summary = compute_timr_summary(events, turns)
+
     summary: Dict[str, Any] = {
         "flywheel_dir": str(fw_dir),
         "out_dir": str(out_path),
         "events_loaded": len(events),
         "route_features_loaded": len(route_features),
         "turns_assembled": len(turns),
+        "uplink_dropped_chunks": dropped_summary["total_dropped_chunks"],
+        "uplink_dropped_events": dropped_summary["events_count"],
+        "uplink_dropped_chunks_by_session": dropped_summary["by_session"],
+        "timr": timr_summary["timr"],
+        "timr_summary": timr_summary,
         "feedback_counts": feedback_counts,
         "difficulty_gate_exported": len(dataset_rows),
         "difficulty_gate_route_distribution": route_dist,
