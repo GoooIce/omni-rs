@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = [
     "p1a_run_spec",
+    "reward_pack",
     "pareto_decision",
     "cost_budget",
     "dsp_prosody_audit",
@@ -11,6 +12,8 @@ __all__ = [
     "daily_flywheel",
     "harness_ppc",
     "harnessing_experience",
+    "flywheel_engine",
+    "voice_mem",
     "rust_eval_runner",
     "rsi_ledger",
     "magpie_client",

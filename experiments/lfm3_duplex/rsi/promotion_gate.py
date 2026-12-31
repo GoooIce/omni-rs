@@ -69,6 +69,10 @@ from pareto_decision import (
     PAIRED_EVAL_SEED_STRIDE,
     PAIRED_LOCKED_EVAL_SEEDS,
     ParetoThresholds,
+    PromotionPolicy,
+    PromotionVerdict,
+    RewardPack,
+    RewardPackValidationError,
     WEIGHT_CHANGE_MODES,
     aggregate_paired_aux_seed_runs,
     aggregate_paired_canary_seed_runs,
@@ -82,6 +86,7 @@ from pareto_decision import (
     derive_item_eval_seed,
     evaluate_judge_comparability,
     evaluate_pareto_promotion,
+    evaluate_promotion,
     median_float as _median_float,
     summarize_canary_episode_list as _summarize_canary_episode_list,
     summarize_judge_health,
@@ -1099,3 +1104,33 @@ def evaluate_acoustic_promotion_gate(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+def build_reward_pack_from_gate_reports(
+    blind_metrics: Mapping[str, Any],
+    canary_report_or_metrics: Mapping[str, Any],
+    *,
+    acoustic_gate_report: Optional[Mapping[str, Any]] = None,
+    flywheel_summary: Optional[Mapping[str, Any]] = None,
+    timr: Optional[float] = None,
+    uplink_dropped_chunks: Optional[int] = None,
+    label: str = "",
+    zero_leakage_verified: bool = True,
+) -> RewardPack:
+    """Build a strictly validated, content-hashed `RewardPack` from promotion gate artifacts."""
+    canary_metrics = (
+        canary_report_or_metrics["metrics"]
+        if isinstance(canary_report_or_metrics.get("metrics"), Mapping)
+        else canary_report_or_metrics
+    )
+    return RewardPack.from_eval_artifacts(
+        blind_metrics,
+        canary_metrics,
+        acoustic_gate_report=acoustic_gate_report,
+        flywheel_summary=flywheel_summary,
+        timr=timr,
+        uplink_dropped_chunks=uplink_dropped_chunks,
+        label=label,
+        zero_leakage_verified=zero_leakage_verified,
+        allow_legacy_defaults=False,
+    )

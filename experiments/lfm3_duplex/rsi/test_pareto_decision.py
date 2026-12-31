@@ -318,7 +318,7 @@ class TestPureMemoryParetoDecision(unittest.TestCase):
             "numpy",
             "wave",
         }
-        for fname in ("p1a_run_spec.py", "pareto_decision.py"):
+        for fname in ("p1a_run_spec.py", "reward_pack.py", "pareto_decision.py"):
             path = RSI_DIR / fname
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=fname)
             for node in ast.walk(tree):

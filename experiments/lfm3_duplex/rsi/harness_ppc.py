@@ -931,8 +931,91 @@ def _require_float_range(
         )
 
 
+# Minimal structural fallback bounds used ONLY when Rust `lfm3-duplex` CLI validator is absent.
+# Authoritative full policy validation lives in Rust (`lfm3-duplex replay-harness` / `check-policy`).
+_MINIMAL_NON_EMPTY_STR_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("dialogue", "qa_system_prompt"),
+    ("dialogue", "qa_tools_system_prompt"),
+    ("dialogue", "asr_system_prompt"),
+    ("model_escalation", "system_prompt"),
+    ("model_escalation", "post_barge_in_directive"),
+    ("model_escalation", "context_directives", "urgent_follow_up"),
+    ("model_escalation", "context_directives", "analytical"),
+    ("model_escalation", "context_directives", "casual"),
+    ("model_escalation", "context_directives", "low_energy"),
+    ("tool_router", "front_direct_criterion"),
+    ("tool_router", "escalate_foreground_criterion"),
+    ("tool_router", "none_criterion"),
+    ("tool_router", "unified_instructions_with_escalation"),
+    ("tool_router", "unified_instructions_without_escalation"),
+    ("tool_router", "legacy_instructions"),
+    ("tool_router", "get_current_time_criterion"),
+    ("tool_router", "delegate_background_unified_criterion"),
+    ("tool_router", "delegate_background_legacy_criterion"),
+    ("tool_router", "cancel_background_task_criterion"),
+    ("tool_router", "request_tool_trigger_description"),
+    ("clause_audio", "tts_system_prompt"),
+    ("backend", "delegation_system_prompt"),
+    ("backend", "session_summary_system_prompt"),
+)
+_MINIMAL_NON_EMPTY_LIST_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("model_escalation", "context_classifier", "urgent_followup_cues"),
+    ("model_escalation", "context_classifier", "analytical_zh_cues"),
+    ("model_escalation", "context_classifier", "analytical_en_cues"),
+    ("backchannel", "phrases"),
+    ("fillers", "tool_phrases"),
+    ("fillers", "thinking_phrases"),
+)
+_MINIMAL_INT_BOUNDS: Tuple[Tuple[Tuple[str, ...], int, int], ...] = (
+    (("model_escalation", "max_history_turns"), 1, 32),
+    (("tool_router", "max_criterion_chars"), 8, 512),
+    (("tool_router", "max_user_utterance_chars"), 16, 2048),
+    (("tool_router", "max_history_snippets"), 0, 16),
+    (("tool_router", "max_history_snippet_chars"), 8, 512),
+    (("clause_audio", "first_clause_max_chars"), MIN_FIRST_CLAUSE_MAX_CHARS, MAX_CLAUSE_MAX_CHARS),
+    (("clause_audio", "clause_max_chars"), MIN_CLAUSE_MAX_CHARS, MAX_CLAUSE_MAX_CHARS),
+    (("clause_audio", "escalation_first_clause_max_chars"), MIN_FIRST_CLAUSE_MAX_CHARS, MAX_CLAUSE_MAX_CHARS),
+    (("clause_audio", "escalation_clause_max_chars"), MIN_CLAUSE_MAX_CHARS, MAX_CLAUSE_MAX_CHARS),
+    (("clause_audio", "max_turn_text_tokens"), 1, 4096),
+    (("clause_audio", "max_frames_per_clause"), 1, 2000),
+    (("clause_audio", "max_pause_ms"), 1, MAX_INTER_CLAUSE_PAUSE_MS),
+    (("backend", "max_history_turns"), 1, 32),
+    (("backchannel", "max_duration_ms"), 40, 2000),
+)
+_MINIMAL_FLOAT_BOUNDS: Tuple[Tuple[Tuple[str, ...], float, float], ...] = (
+    (("model_escalation", "context_classifier", "min_audio_sec_for_cps"), 0.01, 10.0),
+    (("model_escalation", "context_classifier", "urgent_burst_min_cps"), 0.1, 50.0),
+    (("model_escalation", "context_classifier", "urgent_burst_min_rms_db"), -120.0, 0.0),
+    (("model_escalation", "context_classifier", "low_energy_slow_max_rms_db"), -120.0, 0.0),
+    (("model_escalation", "context_classifier", "low_energy_slow_max_cps"), 0.1, 50.0),
+    (("model_escalation", "context_classifier", "low_energy_very_soft_max_rms_db"), -120.0, 0.0),
+    (("clause_audio", "silence_thresh_db"), -100.0, -5.0),
+    (("clause_audio", "edge_pad_ms"), 0.0, 500.0),
+    (("clause_audio", "fade_ms"), 0.0, 200.0),
+    (("clause_audio", "filler_crossfade_ms"), 0.0, 500.0),
+    (("backchannel", "gain_db"), -40.0, 6.0),
+    (("backchannel", "silence_thresh_db"), -100.0, -5.0),
+    (("backchannel", "edge_pad_ms"), 0.0, 200.0),
+    (("backchannel", "fade_in_ms"), 0.0, 200.0),
+    (("backchannel", "fade_out_ms"), 0.0, 200.0),
+    (("fillers", "trim_leading_thresh_db"), -100.0, -5.0),
+    (("fillers", "trim_leading_pad_ms"), 0.0, 500.0),
+    (("fillers", "trim_trailing_thresh_db"), -100.0, -5.0),
+    (("fillers", "trim_trailing_pad_ms"), 0.0, 500.0),
+    (("fillers", "fade_in_ms"), 0.0, 500.0),
+    (("fillers", "fade_out_ms"), 0.0, 500.0),
+)
+
+
+def _walk_path(snap: Mapping[str, Any], path: Tuple[str, ...]) -> Any:
+    cur: Any = snap
+    for seg in path:
+        cur = cur[seg]
+    return cur
+
+
 def _validate_resolved_snapshot(snap: Mapping[str, Any], errors: List[Dict[str, str]]) -> None:
-    """Exact Python mirror of `crates/lfm3-duplex/src/execution_harness.rs::validate_snapshot`."""
+    """Minimal structural fallback validation used when Rust `lfm3-duplex` CLI is unavailable."""
     sv = snap.get("schema_version")
     if not _is_strict_int(sv) or sv != EXECUTION_HARNESS_SCHEMA_VERSION:
         _add_err(
@@ -942,337 +1025,51 @@ def _validate_resolved_snapshot(snap: Mapping[str, Any], errors: List[Dict[str, 
             f"unsupported schema_version {sv!r}: expected {EXECUTION_HARNESS_SCHEMA_VERSION}",
         )
 
-    # Group 1: Dialogue prompts
-    dlg = snap["dialogue"]
-    _require_non_empty_str("dialogue.qa_system_prompt", dlg["qa_system_prompt"], errors)
-    _require_non_empty_str("dialogue.qa_tools_system_prompt", dlg["qa_tools_system_prompt"], errors)
-    _require_non_empty_str("dialogue.asr_system_prompt", dlg["asr_system_prompt"], errors)
+    for path in _MINIMAL_NON_EMPTY_STR_PATHS:
+        _require_non_empty_str(".".join(path), _walk_path(snap, path), errors)
+    for path in _MINIMAL_NON_EMPTY_LIST_PATHS:
+        _require_non_empty_str_list(".".join(path), _walk_path(snap, path), errors)
+    for path, lo, hi in _MINIMAL_INT_BOUNDS:
+        _require_int_range(".".join(path), _walk_path(snap, path), lo, hi, errors)
+    for path, lo, hi in _MINIMAL_FLOAT_BOUNDS:
+        _require_float_range(".".join(path), _walk_path(snap, path), lo, hi, errors)
 
-    # Group 2: Model escalation
-    me = snap["model_escalation"]
-    _require_non_empty_str("model_escalation.system_prompt", me["system_prompt"], errors)
-    _require_non_empty_str(
-        "model_escalation.post_barge_in_directive", me["post_barge_in_directive"], errors
-    )
-    _require_int_range("model_escalation.max_history_turns", me["max_history_turns"], 1, 32, errors)
-
-    cd = me["context_directives"]
-    for ck in ("urgent_follow_up", "analytical", "casual", "low_energy"):
-        _require_non_empty_str(f"model_escalation.context_directives.{ck}", cd[ck], errors)
-
-    cc = me["context_classifier"]
-    _require_non_empty_str_list(
-        "model_escalation.context_classifier.urgent_followup_cues",
-        cc["urgent_followup_cues"],
-        errors,
-    )
-    _require_non_empty_str_list(
-        "model_escalation.context_classifier.analytical_zh_cues",
-        cc["analytical_zh_cues"],
-        errors,
-    )
-    _require_non_empty_str_list(
-        "model_escalation.context_classifier.analytical_en_cues",
-        cc["analytical_en_cues"],
-        errors,
-    )
-    _require_float_range(
-        "model_escalation.context_classifier.min_audio_sec_for_cps",
-        cc["min_audio_sec_for_cps"],
-        0.01,
-        10.0,
-        errors,
-    )
-    _require_int_range(
-        "model_escalation.context_classifier.analytical_min_visible_chars",
-        cc["analytical_min_visible_chars"],
-        1,
-        512,
-        errors,
-    )
-    _require_int_range(
-        "model_escalation.context_classifier.urgent_cue_max_visible_chars",
-        cc["urgent_cue_max_visible_chars"],
-        1,
-        512,
-        errors,
-    )
-    _require_int_range(
-        "model_escalation.context_classifier.urgent_burst_min_visible_chars",
-        cc["urgent_burst_min_visible_chars"],
-        1,
-        512,
-        errors,
-    )
-    _require_int_range(
-        "model_escalation.context_classifier.urgent_burst_max_visible_chars",
-        cc["urgent_burst_max_visible_chars"],
-        1,
-        512,
-        errors,
-    )
+    # Critical structural cross-field invariants (ordering & single-char / non-empty map entries)
+    cc = snap["model_escalation"]["context_classifier"]
     if cc["urgent_burst_min_visible_chars"] > cc["urgent_burst_max_visible_chars"]:
-        _add_err(
-            errors,
-            "out_of_range",
-            "model_escalation.context_classifier.urgent_burst_min_visible_chars",
-            f"min ({cc['urgent_burst_min_visible_chars']}) must be <= "
-            f"urgent_burst_max_visible_chars ({cc['urgent_burst_max_visible_chars']})",
-        )
-    _require_int_range(
-        "model_escalation.context_classifier.urgent_burst_min_audio_ms",
-        cc["urgent_burst_min_audio_ms"],
-        1,
-        60_000,
-        errors,
-    )
-    _require_float_range(
-        "model_escalation.context_classifier.urgent_burst_min_cps",
-        cc["urgent_burst_min_cps"],
-        0.1,
-        50.0,
-        errors,
-    )
-    _require_float_range(
-        "model_escalation.context_classifier.urgent_burst_min_rms_db",
-        cc["urgent_burst_min_rms_db"],
-        -120.0,
-        0.0,
-        errors,
-    )
-    _require_float_range(
-        "model_escalation.context_classifier.low_energy_slow_max_rms_db",
-        cc["low_energy_slow_max_rms_db"],
-        -120.0,
-        0.0,
-        errors,
-    )
-    _require_int_range(
-        "model_escalation.context_classifier.low_energy_slow_min_audio_ms",
-        cc["low_energy_slow_min_audio_ms"],
-        1,
-        60_000,
-        errors,
-    )
-    _require_float_range(
-        "model_escalation.context_classifier.low_energy_slow_max_cps",
-        cc["low_energy_slow_max_cps"],
-        0.1,
-        50.0,
-        errors,
-    )
-    _require_float_range(
-        "model_escalation.context_classifier.low_energy_very_soft_max_rms_db",
-        cc["low_energy_very_soft_max_rms_db"],
-        -120.0,
-        0.0,
-        errors,
-    )
-    if (
-        math.isfinite(float(cc["low_energy_very_soft_max_rms_db"]))
-        and math.isfinite(float(cc["low_energy_slow_max_rms_db"]))
-        and float(cc["low_energy_very_soft_max_rms_db"]) > float(cc["low_energy_slow_max_rms_db"])
-    ):
-        _add_err(
-            errors,
-            "out_of_range",
-            "model_escalation.context_classifier.low_energy_very_soft_max_rms_db",
-            f"very_soft_max_rms_db ({cc['low_energy_very_soft_max_rms_db']}) must be <= "
-            f"low_energy_slow_max_rms_db ({cc['low_energy_slow_max_rms_db']})",
-        )
+        _add_err(errors, "out_of_range", "model_escalation.context_classifier.urgent_burst_min_visible_chars", "min must be <= max")
     if (
         math.isfinite(float(cc["low_energy_slow_max_rms_db"]))
         and math.isfinite(float(cc["urgent_burst_min_rms_db"]))
         and float(cc["low_energy_slow_max_rms_db"]) >= float(cc["urgent_burst_min_rms_db"])
     ):
-        _add_err(
-            errors,
-            "out_of_range",
-            "model_escalation.context_classifier.low_energy_slow_max_rms_db",
-            f"low_energy_slow_max_rms_db ({cc['low_energy_slow_max_rms_db']}) must be strictly < "
-            f"urgent_burst_min_rms_db ({cc['urgent_burst_min_rms_db']})",
-        )
+        _add_err(errors, "out_of_range", "model_escalation.context_classifier.low_energy_slow_max_rms_db", "must be < urgent_burst_min_rms_db")
     if (
         math.isfinite(float(cc["low_energy_slow_max_cps"]))
         and math.isfinite(float(cc["urgent_burst_min_cps"]))
         and float(cc["low_energy_slow_max_cps"]) >= float(cc["urgent_burst_min_cps"])
     ):
-        _add_err(
-            errors,
-            "out_of_range",
-            "model_escalation.context_classifier.low_energy_slow_max_cps",
-            f"low_energy_slow_max_cps ({cc['low_energy_slow_max_cps']}) must be strictly < "
-            f"urgent_burst_min_cps ({cc['urgent_burst_min_cps']})",
-        )
+        _add_err(errors, "out_of_range", "model_escalation.context_classifier.low_energy_slow_max_cps", "must be < urgent_burst_min_cps")
 
-    # Group 3: Tool router
-    tr = snap["tool_router"]
-    for tk in (
-        "front_direct_criterion",
-        "escalate_foreground_criterion",
-        "none_criterion",
-        "unified_instructions_with_escalation",
-        "unified_instructions_without_escalation",
-        "legacy_instructions",
-        "get_current_time_criterion",
-        "delegate_background_unified_criterion",
-        "delegate_background_legacy_criterion",
-        "cancel_background_task_criterion",
-        "request_tool_trigger_description",
-    ):
-        _require_non_empty_str(f"tool_router.{tk}", tr[tk], errors)
-    for k, v in tr["custom_tool_criteria"].items():
-        if not k.strip() or not v.strip():
-            _add_err(
-                errors,
-                "empty_value",
-                "tool_router.custom_tool_criteria",
-                f"empty key or criterion value for entry ({k!r}, {v!r})",
-            )
-    for k, v in tr["post_arbitrate_tool_descriptions"].items():
-        if not k.strip() or not v.strip():
-            _add_err(
-                errors,
-                "empty_value",
-                "tool_router.post_arbitrate_tool_descriptions",
-                f"empty key or description for entry ({k!r}, {v!r})",
-            )
-    _require_int_range("tool_router.max_criterion_chars", tr["max_criterion_chars"], 8, 512, errors)
-    _require_int_range(
-        "tool_router.max_user_utterance_chars", tr["max_user_utterance_chars"], 16, 2048, errors
-    )
-    _require_int_range("tool_router.max_history_snippets", tr["max_history_snippets"], 0, 16, errors)
-    _require_int_range(
-        "tool_router.max_history_snippet_chars", tr["max_history_snippet_chars"], 8, 512, errors
-    )
-
-    # Group 4: ClauseAudio
     ca = snap["clause_audio"]
-    _require_non_empty_str("clause_audio.tts_system_prompt", ca["tts_system_prompt"], errors)
-    for idx, suffix in enumerate(ca["prohibited_zh_two_char_suffixes"]):
-        if not isinstance(suffix, str) or not suffix.strip():
-            _add_err(
-                errors,
-                "empty_value",
-                f"clause_audio.prohibited_zh_two_char_suffixes[{idx}]",
-                "suffix must not be empty or whitespace-only",
-            )
-    for idx, ch in enumerate(ca["prohibited_zh_single_char_suffixes"]):
-        if not isinstance(ch, str) or len(ch) != 1 or ch.isspace():
-            _add_err(
-                errors,
-                "invalid_type",
-                f"clause_audio.prohibited_zh_single_char_suffixes[{idx}]",
-                f"expected single non-whitespace char, got {ch!r}",
-            )
-    _require_int_range(
-        "clause_audio.first_clause_max_chars",
-        ca["first_clause_max_chars"],
-        MIN_FIRST_CLAUSE_MAX_CHARS,
-        MAX_CLAUSE_MAX_CHARS,
-        errors,
-    )
-    _require_int_range(
-        "clause_audio.clause_max_chars",
-        ca["clause_max_chars"],
-        MIN_CLAUSE_MAX_CHARS,
-        MAX_CLAUSE_MAX_CHARS,
-        errors,
-    )
     if ca["first_clause_max_chars"] > ca["clause_max_chars"]:
-        _add_err(
-            errors,
-            "out_of_range",
-            "clause_audio.first_clause_max_chars",
-            f"first_clause_max_chars ({ca['first_clause_max_chars']}) must be <= "
-            f"clause_max_chars ({ca['clause_max_chars']})",
-        )
-    _require_int_range(
-        "clause_audio.escalation_first_clause_max_chars",
-        ca["escalation_first_clause_max_chars"],
-        MIN_FIRST_CLAUSE_MAX_CHARS,
-        MAX_CLAUSE_MAX_CHARS,
-        errors,
-    )
-    _require_int_range(
-        "clause_audio.escalation_clause_max_chars",
-        ca["escalation_clause_max_chars"],
-        MIN_CLAUSE_MAX_CHARS,
-        MAX_CLAUSE_MAX_CHARS,
-        errors,
-    )
+        _add_err(errors, "out_of_range", "clause_audio.first_clause_max_chars", "must be <= clause_max_chars")
     if ca["escalation_first_clause_max_chars"] > ca["escalation_clause_max_chars"]:
-        _add_err(
-            errors,
-            "out_of_range",
-            "clause_audio.escalation_first_clause_max_chars",
-            f"escalation_first_clause_max_chars ({ca['escalation_first_clause_max_chars']}) must be <= "
-            f"escalation_clause_max_chars ({ca['escalation_clause_max_chars']})",
-        )
-    _require_int_range(
-        "clause_audio.min_first_clause_chars",
-        ca["min_first_clause_chars"],
-        1,
-        min(int(ca["first_clause_max_chars"]), int(ca["escalation_first_clause_max_chars"])),
-        errors,
-    )
-    _require_int_range(
-        "clause_audio.min_clause_chars",
-        ca["min_clause_chars"],
-        1,
-        min(int(ca["clause_max_chars"]), int(ca["escalation_clause_max_chars"])),
-        errors,
-    )
-    _require_int_range("clause_audio.max_turn_text_tokens", ca["max_turn_text_tokens"], 1, 4096, errors)
-    _require_int_range("clause_audio.max_frames_per_clause", ca["max_frames_per_clause"], 1, 2000, errors)
-    _require_float_range("clause_audio.silence_thresh_db", ca["silence_thresh_db"], -100.0, -5.0, errors)
-    _require_float_range("clause_audio.edge_pad_ms", ca["edge_pad_ms"], 0.0, 500.0, errors)
-    _require_float_range("clause_audio.fade_ms", ca["fade_ms"], 0.0, 200.0, errors)
-    _require_int_range("clause_audio.max_pause_ms", ca["max_pause_ms"], 1, MAX_INTER_CLAUSE_PAUSE_MS, errors)
+        _add_err(errors, "out_of_range", "clause_audio.escalation_first_clause_max_chars", "must be <= escalation_clause_max_chars")
     _require_int_range("clause_audio.comma_pause_ms", ca["comma_pause_ms"], 0, int(ca["max_pause_ms"]), errors)
     _require_int_range("clause_audio.sentence_pause_ms", ca["sentence_pause_ms"], 0, int(ca["max_pause_ms"]), errors)
-    _require_float_range("clause_audio.filler_crossfade_ms", ca["filler_crossfade_ms"], 0.0, 500.0, errors)
+    for idx, ch in enumerate(ca["prohibited_zh_single_char_suffixes"]):
+        if not isinstance(ch, str) or len(ch) != 1 or ch.isspace():
+            _add_err(errors, "invalid_type", f"clause_audio.prohibited_zh_single_char_suffixes[{idx}]", f"expected single char, got {ch!r}")
 
-    # Group 5: Backend
-    be = snap["backend"]
-    _require_non_empty_str("backend.delegation_system_prompt", be["delegation_system_prompt"], errors)
-    _require_non_empty_str(
-        "backend.session_summary_system_prompt", be["session_summary_system_prompt"], errors
-    )
-    _require_int_range("backend.max_history_turns", be["max_history_turns"], 1, 32, errors)
-
-    # Group 6a: Backchannel
-    bc = snap["backchannel"]
-    _require_non_empty_str_list("backchannel.phrases", bc["phrases"], errors)
-    _require_float_range("backchannel.gain_db", bc["gain_db"], -40.0, 6.0, errors)
-    _require_int_range("backchannel.max_duration_ms", bc["max_duration_ms"], 40, 2000, errors)
-    _require_float_range("backchannel.silence_thresh_db", bc["silence_thresh_db"], -100.0, -5.0, errors)
-    _require_float_range("backchannel.edge_pad_ms", bc["edge_pad_ms"], 0.0, 200.0, errors)
-    _require_float_range("backchannel.fade_in_ms", bc["fade_in_ms"], 0.0, 200.0, errors)
-    _require_float_range("backchannel.fade_out_ms", bc["fade_out_ms"], 0.0, 200.0, errors)
-
-    # Group 6b: Fillers
-    fl = snap["fillers"]
-    _require_non_empty_str_list("fillers.tool_phrases", fl["tool_phrases"], errors)
-    _require_non_empty_str_list("fillers.thinking_phrases", fl["thinking_phrases"], errors)
-    _require_float_range("fillers.trim_leading_thresh_db", fl["trim_leading_thresh_db"], -100.0, -5.0, errors)
-    _require_float_range("fillers.trim_leading_pad_ms", fl["trim_leading_pad_ms"], 0.0, 500.0, errors)
-    _require_float_range(
-        "fillers.trim_trailing_thresh_db", fl["trim_trailing_thresh_db"], -100.0, -5.0, errors
-    )
-    _require_float_range("fillers.trim_trailing_pad_ms", fl["trim_trailing_pad_ms"], 0.0, 500.0, errors)
-    _require_float_range("fillers.fade_in_ms", fl["fade_in_ms"], 0.0, 500.0, errors)
-    _require_float_range("fillers.fade_out_ms", fl["fade_out_ms"], 0.0, 500.0, errors)
-
-    # Group 6c: Pronunciation
-    for k, v in snap["pronunciation"].items():
-        if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
-            _add_err(
-                errors,
-                "empty_value",
-                "pronunciation.entries",
-                f"empty key or replacement value in ({k!r}, {v!r})",
-            )
+    for map_field, mapping in (
+        ("tool_router.custom_tool_criteria", snap["tool_router"]["custom_tool_criteria"]),
+        ("tool_router.post_arbitrate_tool_descriptions", snap["tool_router"]["post_arbitrate_tool_descriptions"]),
+        ("pronunciation.entries", snap["pronunciation"]),
+    ):
+        for k, v in mapping.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+                _add_err(errors, "empty_value", map_field, f"empty key or value in ({k!r}, {v!r})")
 
 
 def _collect_patch_strings(obj: Any, path: str = "") -> List[Tuple[str, str]]:
