@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "cpu")]
 use burn::tensor::{Device, Tensor, TensorData, activation, module, ops::ConvOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -509,6 +510,272 @@ pub enum SpeakerModelTopology {
 }
 
 #[derive(Clone)]
+struct CpuConv1dBlock {
+    out_ch: usize,
+    in_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    weight: Vec<f32>, // [out_ch, in_ch, kernel_size]
+    bias: Option<Vec<f32>>,
+}
+
+impl CpuConv1dBlock {
+    fn from_raw(key: &str, t: &RawTensorF32, bias: Option<&RawTensorF32>) -> Result<Self> {
+        if t.shape.len() != 3 {
+            return Err(DuplexError::Protocol(format!(
+                "speaker Conv1d tensor '{key}' expected 3D [out, in, k], got {:?}",
+                t.shape
+            )));
+        }
+        let [out_ch, in_ch, kernel_size] = [t.shape[0], t.shape[1], t.shape[2]];
+        let bias_vec = if let Some(b) = bias {
+            if b.shape.as_slice() != [out_ch] {
+                return Err(DuplexError::Protocol(format!(
+                    "speaker Conv1d bias for '{key}' shape {:?} != [{out_ch}]",
+                    b.shape
+                )));
+            }
+            Some(b.data.clone())
+        } else {
+            None
+        };
+        Ok(Self {
+            out_ch,
+            in_ch,
+            kernel_size,
+            stride: 1,
+            padding: kernel_size / 2,
+            dilation: 1,
+            weight: t.data.clone(),
+            bias: bias_vec,
+        })
+    }
+
+    fn forward(&self, x: &[f32], t_in: usize) -> (Vec<f32>, usize) {
+        let eff_k = self.dilation * (self.kernel_size.saturating_sub(1)) + 1;
+        let t_out = (t_in + 2 * self.padding).saturating_sub(eff_k) / self.stride + 1;
+        let mut out = vec![0.0_f32; self.out_ch * t_out];
+        let k = self.kernel_size;
+        let in_ch = self.in_ch;
+        let pad = self.padding as isize;
+        let stride = self.stride as isize;
+        let dilation = self.dilation as isize;
+        let t_in_i = t_in as isize;
+
+        for oc in 0..self.out_ch {
+            let b_val = self.bias.as_ref().map_or(0.0_f32, |b| b[oc]);
+            let w_oc = oc * in_ch * k;
+            let out_row = oc * t_out;
+            for ot in 0..t_out {
+                let mut acc = f64::from(b_val);
+                let base_it = (ot as isize) * stride - pad;
+                for ic in 0..in_ch {
+                    let x_row = ic * t_in;
+                    let w_ic = w_oc + ic * k;
+                    for ki in 0..k {
+                        let it = base_it + (ki as isize) * dilation;
+                        if it >= 0 && it < t_in_i {
+                            acc += f64::from(x[x_row + it as usize])
+                                * f64::from(self.weight[w_ic + ki]);
+                        }
+                    }
+                }
+                out[out_row + ot] = acc as f32;
+            }
+        }
+        (out, t_out)
+    }
+}
+
+#[derive(Clone)]
+struct CpuLinearBlock {
+    in_dim: usize,
+    out_dim: usize,
+    weight: Vec<f32>, // [out_dim, in_dim]
+    bias: Option<Vec<f32>>,
+}
+
+impl CpuLinearBlock {
+    fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0_f32; self.out_dim];
+        for (o, slot) in out.iter_mut().enumerate() {
+            let mut acc = self.bias.as_ref().map_or(0.0_f64, |b| f64::from(b[o]));
+            let row = &self.weight[o * self.in_dim..(o + 1) * self.in_dim];
+            for (&xi, &wi) in x.iter().zip(row.iter()) {
+                acc += f64::from(xi) * f64::from(wi);
+            }
+            *slot = acc as f32;
+        }
+        out
+    }
+}
+
+#[derive(Clone)]
+struct CpuCamBlock {
+    local_conv: CpuConv1dBlock,
+    gate_fc1: CpuConv1dBlock,
+    gate_fc2: CpuConv1dBlock,
+    proj: CpuConv1dBlock,
+}
+
+impl CpuCamBlock {
+    fn forward(&self, x: &[f32], in_ch: usize, t_in: usize) -> (Vec<f32>, usize, usize) {
+        let (mut h, t_h) = self.local_conv.forward(x, t_in);
+        for v in &mut h {
+            *v = v.max(0.0);
+        }
+        let h_ch = self.local_conv.out_ch;
+
+        // Context-aware global mean pooling gate (CAM++ core primitive).
+        let mut ctx = vec![0.0_f32; h_ch];
+        let denom = t_h.max(1) as f64;
+        for c in 0..h_ch {
+            let row = &h[c * t_h..(c + 1) * t_h];
+            let sum: f64 = row.iter().map(|&v| f64::from(v)).sum();
+            ctx[c] = (sum / denom) as f32;
+        }
+
+        let (mut g1, t_g1) = self.gate_fc1.forward(&ctx, 1);
+        for v in &mut g1 {
+            *v = v.max(0.0);
+        }
+        let (mut mask, t_m) = self.gate_fc2.forward(&g1, t_g1);
+        for v in &mut mask {
+            *v = 1.0_f32 / (1.0_f32 + (-*v).exp());
+        }
+
+        let mut masked = vec![0.0_f32; h_ch * t_h];
+        for c in 0..h_ch {
+            let m_row = c * t_m;
+            let h_row = c * t_h;
+            for t in 0..t_h {
+                let m_val = mask[m_row + (t % t_m.max(1))];
+                masked[h_row + t] = h[h_row + t] * m_val;
+            }
+        }
+
+        let (mut out, t_out) = self.proj.forward(&masked, t_h);
+        let out_ch = self.proj.out_ch;
+        if out_ch == in_ch && t_out == t_in {
+            for (o, &xi) in out.iter_mut().zip(x.iter()) {
+                *o = (*o + xi).max(0.0);
+            }
+        } else {
+            for o in &mut out {
+                *o = o.max(0.0);
+            }
+        }
+        (out, out_ch, t_out)
+    }
+}
+
+#[derive(Clone)]
+struct PureCpuSpeakerModel {
+    tdnn_layers: Vec<CpuConv1dBlock>,
+    cam_blocks: Vec<CpuCamBlock>,
+    asp_conv: Option<CpuConv1dBlock>,
+    fc: CpuLinearBlock,
+}
+
+impl PureCpuSpeakerModel {
+    fn forward_chw(&self, chw: &[f32], t_frames: usize) -> Result<Vec<f32>> {
+        let mut x = chw.to_vec();
+        let mut cur_ch = SPEAKER_FBANK_MELS;
+        let mut t_cur = t_frames;
+
+        for layer in &self.tdnn_layers {
+            let (mut next, t_next) = layer.forward(&x, t_cur);
+            for v in &mut next {
+                *v = v.max(0.0);
+            }
+            x = next;
+            cur_ch = layer.out_ch;
+            t_cur = t_next;
+        }
+        for cam in &self.cam_blocks {
+            let (next, next_ch, t_next) = cam.forward(&x, cur_ch, t_cur);
+            x = next;
+            cur_ch = next_ch;
+            t_cur = t_next;
+        }
+
+        let mut mean = vec![0.0_f32; cur_ch];
+        let mut std = vec![0.0_f32; cur_ch];
+
+        if let Some(ref asp) = self.asp_conv {
+            let (attn_logits, t_a) = asp.forward(&x, t_cur);
+            let a_ch = asp.out_ch;
+            let mut weights = vec![0.0_f32; a_ch * t_a];
+            for ac in 0..a_ch {
+                let row = &attn_logits[ac * t_a..(ac + 1) * t_a];
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum_e = 0.0_f64;
+                let mut exps = Vec::with_capacity(t_a);
+                for &v in row {
+                    let e = f64::from((v - max_v).exp());
+                    sum_e += e;
+                    exps.push(e);
+                }
+                let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+                for (t, e) in exps.into_iter().enumerate() {
+                    weights[ac * t_a + t] = (e * inv) as f32;
+                }
+            }
+            for c in 0..cur_ch {
+                let ac = if a_ch == 1 { 0 } else { c };
+                let x_row = &x[c * t_cur..(c + 1) * t_cur];
+                let w_row = &weights[ac * t_a..(ac + 1) * t_a];
+                let m: f64 = x_row
+                    .iter()
+                    .zip(w_row.iter())
+                    .map(|(&xv, &wv)| f64::from(xv) * f64::from(wv))
+                    .sum();
+                let var: f64 = x_row
+                    .iter()
+                    .zip(w_row.iter())
+                    .map(|(&xv, &wv)| {
+                        let d = f64::from(xv) - m;
+                        d * d * f64::from(wv)
+                    })
+                    .sum();
+                mean[c] = m as f32;
+                std[c] = var.max(1e-6_f64).sqrt() as f32;
+            }
+        } else {
+            let denom = t_cur.max(1) as f64;
+            for c in 0..cur_ch {
+                let x_row = &x[c * t_cur..(c + 1) * t_cur];
+                let m: f64 = x_row.iter().map(|&xv| f64::from(xv)).sum::<f64>() / denom;
+                let var = if t_cur > 1 {
+                    let s2: f64 = x_row
+                        .iter()
+                        .map(|&xv| {
+                            let d = f64::from(xv) - m;
+                            d * d
+                        })
+                        .sum();
+                    (s2 / denom).max(1e-6_f64)
+                } else {
+                    1e-3_f64
+                };
+                mean[c] = m as f32;
+                std[c] = var.sqrt() as f32;
+            }
+        }
+
+        let mut stats = Vec::with_capacity(cur_ch * 2);
+        stats.extend_from_slice(&mean);
+        stats.extend_from_slice(&std);
+        let logits = self.fc.forward(&stats);
+        let raw_f64: Vec<f64> = logits.into_iter().map(f64::from).collect();
+        normalize_l2_f64(&raw_f64)
+    }
+}
+
+#[cfg(feature = "cpu")]
+#[derive(Clone)]
 struct FlexConv1dBlock {
     weight: Tensor<3>, // [out_ch, in_ch, kernel_size]
     bias: Option<Tensor<1>>,
@@ -518,7 +785,27 @@ struct FlexConv1dBlock {
     groups: usize,
 }
 
+#[cfg(feature = "cpu")]
 impl FlexConv1dBlock {
+    fn from_cpu(src: &CpuConv1dBlock, device: &Device) -> Self {
+        let weight = Tensor::<3>::from_data(
+            TensorData::new(src.weight.clone(), [src.out_ch, src.in_ch, src.kernel_size]),
+            device,
+        );
+        let bias = src
+            .bias
+            .as_ref()
+            .map(|b| Tensor::<1>::from_data(TensorData::new(b.clone(), [src.out_ch]), device));
+        Self {
+            weight,
+            bias,
+            stride: src.stride,
+            padding: src.padding,
+            dilation: src.dilation,
+            groups: 1,
+        }
+    }
+
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         module::conv1d(
             x,
@@ -529,13 +816,31 @@ impl FlexConv1dBlock {
     }
 }
 
+#[cfg(feature = "cpu")]
 #[derive(Clone)]
 struct FlexLinearBlock {
     weight_t: Tensor<2>, // [in_dim, out_dim]
     bias: Option<Tensor<1>>,
 }
 
+#[cfg(feature = "cpu")]
 impl FlexLinearBlock {
+    fn from_cpu(src: &CpuLinearBlock, device: &Device) -> Self {
+        let mut w_t = vec![0.0_f32; src.in_dim * src.out_dim];
+        for o in 0..src.out_dim {
+            for i in 0..src.in_dim {
+                w_t[i * src.out_dim + o] = src.weight[o * src.in_dim + i];
+            }
+        }
+        let weight_t =
+            Tensor::<2>::from_data(TensorData::new(w_t, [src.in_dim, src.out_dim]), device);
+        let bias = src
+            .bias
+            .as_ref()
+            .map(|b| Tensor::<1>::from_data(TensorData::new(b.clone(), [src.out_dim]), device));
+        Self { weight_t, bias }
+    }
+
     fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let out = x.matmul(self.weight_t.clone());
         match &self.bias {
@@ -545,6 +850,7 @@ impl FlexLinearBlock {
     }
 }
 
+#[cfg(feature = "cpu")]
 #[derive(Clone)]
 struct FlexCamBlock {
     local_conv: FlexConv1dBlock,
@@ -553,7 +859,17 @@ struct FlexCamBlock {
     proj: FlexConv1dBlock,
 }
 
+#[cfg(feature = "cpu")]
 impl FlexCamBlock {
+    fn from_cpu(src: &CpuCamBlock, device: &Device) -> Self {
+        Self {
+            local_conv: FlexConv1dBlock::from_cpu(&src.local_conv, device),
+            gate_fc1: FlexConv1dBlock::from_cpu(&src.gate_fc1, device),
+            gate_fc2: FlexConv1dBlock::from_cpu(&src.gate_fc2, device),
+            proj: FlexConv1dBlock::from_cpu(&src.proj, device),
+        }
+    }
+
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         let h = activation::relu(self.local_conv.forward(x.clone()));
         // Context-aware global mean pooling gate (CAM++ core primitive).
@@ -570,235 +886,44 @@ impl FlexCamBlock {
     }
 }
 
-/// Pure-Rust Burn CPU (`burn::tensor::Device::flex()`) speaker embedding extractor loading `.safetensors`.
-pub struct BurnFlexSpeakerEmbedder {
+#[cfg(feature = "cpu")]
+struct FlexSpeakerModel {
     device: Device,
-    topology: SpeakerModelTopology,
-    model_sha256: String,
-    embedding_dim: usize,
     tdnn_layers: Vec<FlexConv1dBlock>,
     cam_blocks: Vec<FlexCamBlock>,
     asp_conv: Option<FlexConv1dBlock>,
     fc: FlexLinearBlock,
 }
 
-impl BurnFlexSpeakerEmbedder {
-    /// Loads a speaker encoder `.safetensors` file onto `burn::backend::Flex` CPU tensors.
-    ///
-    /// Supported tensor conventions:
-    /// - `tdnn.{i}.weight` (`[out, in, k]`) / optional `tdnn.{i}.bias` (`[out]`): sequential
-    ///   TDNN / ECAPA-TDNN Conv1d front-end layers (`i = 0, 1, ...`, or `tdnn1.weight` legacy).
-    /// - Optional `cam.{i}.{local_conv,gate_fc1,gate_fc2,proj}.weight` for `CAM++` blocks.
-    /// - Optional `asp.weight` (`[1, hidden, 1]` or `[hidden, hidden, 1]`) for attentive stats pooling.
-    /// - Final projection `fc.weight` (or `embedding.weight`) `[embedding_dim, 2 * hidden]` + optional bias.
-    pub fn load(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path).map_err(|e| {
-            DuplexError::Protocol(format!("read speaker model {}: {e}", path.display()))
-        })?;
-        Self::from_safetensors_bytes(&bytes)
-    }
-
-    pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self> {
-        let model_sha256 = sha256_hex(bytes);
-        let parsed = parse_safetensors_f32_bytes(bytes)?;
-        let device = resolve_speaker_embedder_device()?;
-
-        // Collect TDNN layers in index order: `tdnn.0.weight`, `tdnn.1.weight`, ... or `tdnn1.weight`
-        let mut tdnn_layers = Vec::new();
-        for idx in 0..32usize {
-            let key_dot = format!("tdnn.{idx}.weight");
-            if let Some(t) = parsed.tensors.get(&key_dot) {
-                let bias = parsed.tensors.get(&format!("tdnn.{idx}.bias"));
-                tdnn_layers.push(load_conv1d_tensor(&key_dot, t, bias, &device)?);
-            } else if idx > 0 {
-                break;
-            }
-        }
-        if tdnn_layers.is_empty() {
-            for idx in 1..32usize {
-                let key = format!("tdnn{idx}.weight");
-                if let Some(t) = parsed.tensors.get(&key) {
-                    let bias = parsed.tensors.get(&format!("tdnn{idx}.bias"));
-                    tdnn_layers.push(load_conv1d_tensor(&key, t, bias, &device)?);
-                } else {
-                    break;
-                }
-            }
-        }
-        if tdnn_layers.is_empty() {
-            return Err(DuplexError::Protocol(
-                "speaker safetensors missing tdnn.0.weight / tdnn1.weight layer".into(),
-            ));
-        }
-        let first_in_ch = tdnn_layers[0].weight.dims()[1];
-        if first_in_ch != SPEAKER_FBANK_MELS {
-            return Err(DuplexError::Protocol(format!(
-                "speaker model first TDNN input channels {first_in_ch} != {SPEAKER_FBANK_MELS} Mel bins"
-            )));
-        }
-
-        // Optional CAM++ context-aware masking blocks: `cam.{i}.*`
-        let mut cam_blocks = Vec::new();
-        for idx in 0..32usize {
-            let local_key = format!("cam.{idx}.local_conv.weight");
-            let Some(local_t) = parsed.tensors.get(&local_key) else {
-                break;
-            };
-            let local_conv = load_conv1d_tensor(
-                &local_key,
-                local_t,
-                parsed.tensors.get(&format!("cam.{idx}.local_conv.bias")),
-                &device,
-            )?;
-            let g1_key = format!("cam.{idx}.gate_fc1.weight");
-            let g1_t = parsed
-                .tensors
-                .get(&g1_key)
-                .ok_or_else(|| DuplexError::Protocol(format!("missing CAM++ tensor '{g1_key}'")))?;
-            let gate_fc1 = load_conv1d_tensor(
-                &g1_key,
-                g1_t,
-                parsed.tensors.get(&format!("cam.{idx}.gate_fc1.bias")),
-                &device,
-            )?;
-            let g2_key = format!("cam.{idx}.gate_fc2.weight");
-            let g2_t = parsed
-                .tensors
-                .get(&g2_key)
-                .ok_or_else(|| DuplexError::Protocol(format!("missing CAM++ tensor '{g2_key}'")))?;
-            let gate_fc2 = load_conv1d_tensor(
-                &g2_key,
-                g2_t,
-                parsed.tensors.get(&format!("cam.{idx}.gate_fc2.bias")),
-                &device,
-            )?;
-            let proj_key = format!("cam.{idx}.proj.weight");
-            let proj_t = parsed.tensors.get(&proj_key).ok_or_else(|| {
-                DuplexError::Protocol(format!("missing CAM++ tensor '{proj_key}'"))
-            })?;
-            let proj = load_conv1d_tensor(
-                &proj_key,
-                proj_t,
-                parsed.tensors.get(&format!("cam.{idx}.proj.bias")),
-                &device,
-            )?;
-            cam_blocks.push(FlexCamBlock {
-                local_conv,
-                gate_fc1,
-                gate_fc2,
-                proj,
-            });
-        }
-
-        let asp_conv = if let Some(asp_t) = parsed.tensors.get("asp.weight") {
-            Some(load_conv1d_tensor(
-                "asp.weight",
-                asp_t,
-                parsed.tensors.get("asp.bias"),
-                &device,
-            )?)
-        } else {
-            None
-        };
-
-        let (fc_key, fc_t, fc_bias) = if let Some(t) = parsed.tensors.get("fc.weight") {
-            ("fc.weight", t, parsed.tensors.get("fc.bias"))
-        } else if let Some(t) = parsed.tensors.get("embedding.weight") {
-            ("embedding.weight", t, parsed.tensors.get("embedding.bias"))
-        } else {
-            return Err(DuplexError::Protocol(
-                "speaker safetensors missing fc.weight / embedding.weight".into(),
-            ));
-        };
-        if fc_t.shape.len() != 2 {
-            return Err(DuplexError::Protocol(format!(
-                "speaker tensor '{fc_key}' expected 2D [embed_dim, 2*hidden], got {:?}",
-                fc_t.shape
-            )));
-        }
-        let embedding_dim = fc_t.shape[0];
-        let fc_in = fc_t.shape[1];
-        let last_ch = if let Some(last_cam) = cam_blocks.last() {
-            last_cam.proj.weight.dims()[0]
-        } else {
-            tdnn_layers.last().unwrap().weight.dims()[0]
-        };
-        if fc_in != last_ch * 2 {
-            return Err(DuplexError::Protocol(format!(
-                "speaker '{fc_key}' in_dim {fc_in} != 2 * last_ch ({})",
-                last_ch * 2
-            )));
-        }
-        // Transpose [out, in] -> [in, out] once at load time for fast `x.matmul(weight_t)`.
-        let mut w_t = vec![0.0_f32; fc_in * embedding_dim];
-        for o in 0..embedding_dim {
-            for i in 0..fc_in {
-                w_t[i * embedding_dim + o] = fc_t.data[o * fc_in + i];
-            }
-        }
-        let weight_t =
-            Tensor::<2>::from_data(TensorData::new(w_t, [fc_in, embedding_dim]), &device);
-        let bias = if let Some(b) = fc_bias {
-            if b.shape.as_slice() != [embedding_dim] {
-                return Err(DuplexError::Protocol(format!(
-                    "speaker fc bias shape {:?} != [{embedding_dim}]",
-                    b.shape
-                )));
-            }
-            Some(Tensor::<1>::from_data(
-                TensorData::new(b.data.clone(), [embedding_dim]),
-                &device,
-            ))
-        } else {
-            None
-        };
-
-        let topology = if !cam_blocks.is_empty()
-            || parsed
-                .metadata
-                .get("arch")
-                .is_some_and(|a| a.to_ascii_lowercase().contains("cam"))
-        {
-            SpeakerModelTopology::CamPlusPlus
-        } else {
-            SpeakerModelTopology::EcapaTdnn
-        };
-
-        Ok(Self {
+#[cfg(feature = "cpu")]
+impl FlexSpeakerModel {
+    fn from_cpu(cpu: &PureCpuSpeakerModel) -> Self {
+        let device = Device::flex();
+        let tdnn_layers = cpu
+            .tdnn_layers
+            .iter()
+            .map(|l| FlexConv1dBlock::from_cpu(l, &device))
+            .collect();
+        let cam_blocks = cpu
+            .cam_blocks
+            .iter()
+            .map(|b| FlexCamBlock::from_cpu(b, &device))
+            .collect();
+        let asp_conv = cpu
+            .asp_conv
+            .as_ref()
+            .map(|a| FlexConv1dBlock::from_cpu(a, &device));
+        let fc = FlexLinearBlock::from_cpu(&cpu.fc, &device);
+        Self {
             device,
-            topology,
-            model_sha256,
-            embedding_dim,
             tdnn_layers,
             cam_blocks,
             asp_conv,
-            fc: FlexLinearBlock { weight_t, bias },
-        })
-    }
-
-    pub fn topology(&self) -> SpeakerModelTopology {
-        self.topology
-    }
-
-    pub fn embedding_dim(&self) -> usize {
-        self.embedding_dim
-    }
-
-    pub fn model_sha256(&self) -> &str {
-        &self.model_sha256
-    }
-
-    /// Runs 80-dim log-Mel Fbank + Burn `Flex` CPU forward pass and returns an L2-normalized vector.
-    pub fn embed_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<f32>> {
-        let fbank = extract_log_mel_fbank_80(pcm_16k);
-        let t_frames = fbank.len();
-        // Pack as [1, 80, T] for Conv1d.
-        let mut chw = vec![0.0_f32; SPEAKER_FBANK_MELS * t_frames];
-        for (t, fr) in fbank.iter().enumerate() {
-            for (m, &val) in fr.iter().enumerate() {
-                chw[m * t_frames + t] = val;
-            }
+            fc,
         }
+    }
+
+    fn forward_chw(&self, chw: Vec<f32>, t_frames: usize) -> Result<Vec<f32>> {
         let mut x = Tensor::<3>::from_data(
             TensorData::new(chw, [1, SPEAKER_FBANK_MELS, t_frames]),
             &self.device,
@@ -843,6 +968,270 @@ impl BurnFlexSpeakerEmbedder {
     }
 }
 
+/// Pure-CPU speaker embedding extractor loading `.safetensors` (strictly isolated from Metal/WGPU).
+///
+/// Uses Burn `Device::flex()` when compiled with `feature = "cpu"`, and an equivalent pure-Rust
+/// CPU `f32` `Conv1d`/`CAM++`/`StatsPool`/`Linear` forward pass on the dedicated
+/// `lfm3-duplex-speaker-gate` CPU thread when compiled without `feature = "cpu"`.
+pub struct BurnFlexSpeakerEmbedder {
+    topology: SpeakerModelTopology,
+    model_sha256: String,
+    embedding_dim: usize,
+    cpu_model: PureCpuSpeakerModel,
+    #[cfg(feature = "cpu")]
+    flex_model: FlexSpeakerModel,
+}
+
+impl BurnFlexSpeakerEmbedder {
+    /// Loads a speaker encoder `.safetensors` file onto CPU (Burn `Device::flex()` when
+    /// `feature = "cpu"` is enabled, pure-Rust CPU `f32` otherwise; never touches Metal/WGPU).
+    ///
+    /// Supported tensor conventions:
+    /// - `tdnn.{i}.weight` (`[out, in, k]`) / optional `tdnn.{i}.bias` (`[out]`): sequential
+    ///   TDNN / ECAPA-TDNN Conv1d front-end layers (`i = 0, 1, ...`, or `tdnn1.weight` legacy).
+    /// - Optional `cam.{i}.{local_conv,gate_fc1,gate_fc2,proj}.weight` for `CAM++` blocks.
+    /// - Optional `asp.weight` (`[1, hidden, 1]` or `[hidden, hidden, 1]`) for attentive stats pooling.
+    /// - Final projection `fc.weight` (or `embedding.weight`) `[embedding_dim, 2 * hidden]` + optional bias.
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).map_err(|e| {
+            DuplexError::Protocol(format!("read speaker model {}: {e}", path.display()))
+        })?;
+        Self::from_safetensors_bytes(&bytes)
+    }
+
+    pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self> {
+        let model_sha256 = sha256_hex(bytes);
+        let parsed = parse_safetensors_f32_bytes(bytes)?;
+
+        // Collect TDNN layers in index order: `tdnn.0.weight`, `tdnn.1.weight`, ... or `tdnn1.weight`
+        let mut tdnn_layers = Vec::new();
+        for idx in 0..32usize {
+            let key_dot = format!("tdnn.{idx}.weight");
+            if let Some(t) = parsed.tensors.get(&key_dot) {
+                let bias = parsed.tensors.get(&format!("tdnn.{idx}.bias"));
+                tdnn_layers.push(CpuConv1dBlock::from_raw(&key_dot, t, bias)?);
+            } else if idx > 0 {
+                break;
+            }
+        }
+        if tdnn_layers.is_empty() {
+            for idx in 1..32usize {
+                let key = format!("tdnn{idx}.weight");
+                if let Some(t) = parsed.tensors.get(&key) {
+                    let bias = parsed.tensors.get(&format!("tdnn{idx}.bias"));
+                    tdnn_layers.push(CpuConv1dBlock::from_raw(&key, t, bias)?);
+                } else {
+                    break;
+                }
+            }
+        }
+        if tdnn_layers.is_empty() {
+            return Err(DuplexError::Protocol(
+                "speaker safetensors missing tdnn.0.weight / tdnn1.weight layer".into(),
+            ));
+        }
+        let first_in_ch = tdnn_layers[0].in_ch;
+        if first_in_ch != SPEAKER_FBANK_MELS {
+            return Err(DuplexError::Protocol(format!(
+                "speaker model first TDNN input channels {first_in_ch} != {SPEAKER_FBANK_MELS} Mel bins"
+            )));
+        }
+
+        // Optional CAM++ context-aware masking blocks: `cam.{i}.*`
+        let mut cam_blocks = Vec::new();
+        for idx in 0..32usize {
+            let local_key = format!("cam.{idx}.local_conv.weight");
+            let Some(local_t) = parsed.tensors.get(&local_key) else {
+                break;
+            };
+            let local_conv = CpuConv1dBlock::from_raw(
+                &local_key,
+                local_t,
+                parsed.tensors.get(&format!("cam.{idx}.local_conv.bias")),
+            )?;
+            let g1_key = format!("cam.{idx}.gate_fc1.weight");
+            let g1_t = parsed
+                .tensors
+                .get(&g1_key)
+                .ok_or_else(|| DuplexError::Protocol(format!("missing CAM++ tensor '{g1_key}'")))?;
+            let gate_fc1 = CpuConv1dBlock::from_raw(
+                &g1_key,
+                g1_t,
+                parsed.tensors.get(&format!("cam.{idx}.gate_fc1.bias")),
+            )?;
+            let g2_key = format!("cam.{idx}.gate_fc2.weight");
+            let g2_t = parsed
+                .tensors
+                .get(&g2_key)
+                .ok_or_else(|| DuplexError::Protocol(format!("missing CAM++ tensor '{g2_key}'")))?;
+            let gate_fc2 = CpuConv1dBlock::from_raw(
+                &g2_key,
+                g2_t,
+                parsed.tensors.get(&format!("cam.{idx}.gate_fc2.bias")),
+            )?;
+            let proj_key = format!("cam.{idx}.proj.weight");
+            let proj_t = parsed.tensors.get(&proj_key).ok_or_else(|| {
+                DuplexError::Protocol(format!("missing CAM++ tensor '{proj_key}'"))
+            })?;
+            let proj = CpuConv1dBlock::from_raw(
+                &proj_key,
+                proj_t,
+                parsed.tensors.get(&format!("cam.{idx}.proj.bias")),
+            )?;
+            cam_blocks.push(CpuCamBlock {
+                local_conv,
+                gate_fc1,
+                gate_fc2,
+                proj,
+            });
+        }
+
+        let asp_conv = if let Some(asp_t) = parsed.tensors.get("asp.weight") {
+            Some(CpuConv1dBlock::from_raw(
+                "asp.weight",
+                asp_t,
+                parsed.tensors.get("asp.bias"),
+            )?)
+        } else {
+            None
+        };
+
+        let (fc_key, fc_t, fc_bias) = if let Some(t) = parsed.tensors.get("fc.weight") {
+            ("fc.weight", t, parsed.tensors.get("fc.bias"))
+        } else if let Some(t) = parsed.tensors.get("embedding.weight") {
+            ("embedding.weight", t, parsed.tensors.get("embedding.bias"))
+        } else {
+            return Err(DuplexError::Protocol(
+                "speaker safetensors missing fc.weight / embedding.weight".into(),
+            ));
+        };
+        if fc_t.shape.len() != 2 {
+            return Err(DuplexError::Protocol(format!(
+                "speaker tensor '{fc_key}' expected 2D [embed_dim, 2*hidden], got {:?}",
+                fc_t.shape
+            )));
+        }
+        let embedding_dim = fc_t.shape[0];
+        let fc_in = fc_t.shape[1];
+        let last_ch = if let Some(last_cam) = cam_blocks.last() {
+            last_cam.proj.out_ch
+        } else {
+            tdnn_layers.last().unwrap().out_ch
+        };
+        if fc_in != last_ch * 2 {
+            return Err(DuplexError::Protocol(format!(
+                "speaker '{fc_key}' in_dim {fc_in} != 2 * last_ch ({})",
+                last_ch * 2
+            )));
+        }
+        let fc_bias_vec = if let Some(b) = fc_bias {
+            if b.shape.as_slice() != [embedding_dim] {
+                return Err(DuplexError::Protocol(format!(
+                    "speaker fc bias shape {:?} != [{embedding_dim}]",
+                    b.shape
+                )));
+            }
+            Some(b.data.clone())
+        } else {
+            None
+        };
+
+        let topology = if !cam_blocks.is_empty()
+            || parsed
+                .metadata
+                .get("arch")
+                .is_some_and(|a| a.to_ascii_lowercase().contains("cam"))
+        {
+            SpeakerModelTopology::CamPlusPlus
+        } else {
+            SpeakerModelTopology::EcapaTdnn
+        };
+
+        let cpu_model = PureCpuSpeakerModel {
+            tdnn_layers,
+            cam_blocks,
+            asp_conv,
+            fc: CpuLinearBlock {
+                in_dim: fc_in,
+                out_dim: embedding_dim,
+                weight: fc_t.data.clone(),
+                bias: fc_bias_vec,
+            },
+        };
+        #[cfg(feature = "cpu")]
+        let flex_model = FlexSpeakerModel::from_cpu(&cpu_model);
+
+        Ok(Self {
+            topology,
+            model_sha256,
+            embedding_dim,
+            cpu_model,
+            #[cfg(feature = "cpu")]
+            flex_model,
+        })
+    }
+
+    pub fn topology(&self) -> SpeakerModelTopology {
+        self.topology
+    }
+
+    pub fn embedding_dim(&self) -> usize {
+        self.embedding_dim
+    }
+
+    pub fn model_sha256(&self) -> &str {
+        &self.model_sha256
+    }
+
+    /// Identifies the active CPU compute backend (`"burn_flex_cpu"` or `"pure_rust_cpu_f32"`).
+    /// Guaranteed never to return or touch Metal/WGPU in any build configuration.
+    pub const fn cpu_backend_label(&self) -> &'static str {
+        #[cfg(feature = "cpu")]
+        {
+            "burn_flex_cpu"
+        }
+        #[cfg(not(feature = "cpu"))]
+        {
+            "pure_rust_cpu_f32"
+        }
+    }
+
+    fn pack_fbank_chw(pcm_16k: &[f32]) -> (Vec<f32>, usize) {
+        let fbank = extract_log_mel_fbank_80(pcm_16k);
+        let t_frames = fbank.len();
+        let mut chw = vec![0.0_f32; SPEAKER_FBANK_MELS * t_frames];
+        for (t, fr) in fbank.iter().enumerate() {
+            for (m, &val) in fr.iter().enumerate() {
+                chw[m * t_frames + t] = val;
+            }
+        }
+        (chw, t_frames)
+    }
+
+    /// Runs 80-dim log-Mel Fbank + pure-Rust CPU `f32` forward pass and returns an L2-normalized
+    /// speaker embedding (always callable in every feature configuration, including parity tests
+    /// under `feature = "cpu"`).
+    pub fn embed_pcm_16k_pure_cpu(&self, pcm_16k: &[f32]) -> Result<Vec<f32>> {
+        let (chw, t_frames) = Self::pack_fbank_chw(pcm_16k);
+        self.cpu_model.forward_chw(&chw, t_frames)
+    }
+
+    /// Runs 80-dim log-Mel Fbank + CPU forward pass (`Device::flex()` under `feature = "cpu"`,
+    /// pure-Rust CPU `f32` otherwise; strictly never touches Metal/WGPU) and returns an
+    /// L2-normalized speaker embedding.
+    pub fn embed_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<f32>> {
+        let (chw, t_frames) = Self::pack_fbank_chw(pcm_16k);
+        #[cfg(feature = "cpu")]
+        {
+            self.flex_model.forward_chw(chw, t_frames)
+        }
+        #[cfg(not(feature = "cpu"))]
+        {
+            self.cpu_model.forward_chw(&chw, t_frames)
+        }
+    }
+}
+
 impl SpeakerEmbedder for BurnFlexSpeakerEmbedder {
     fn embedding_dim(&self) -> usize {
         self.embedding_dim
@@ -855,66 +1244,6 @@ impl SpeakerEmbedder for BurnFlexSpeakerEmbedder {
     fn model_sha256(&self) -> &str {
         &self.model_sha256
     }
-}
-
-fn resolve_speaker_embedder_device() -> Result<Device> {
-    #[cfg(feature = "cpu")]
-    {
-        Ok(Device::flex())
-    }
-    #[cfg(all(not(feature = "cpu"), feature = "metal"))]
-    {
-        Ok(omni_r2t2::metal_device())
-    }
-    #[cfg(all(not(feature = "cpu"), not(feature = "metal"), feature = "wgpu"))]
-    {
-        Ok(Device::wgpu(Default::default()))
-    }
-    #[cfg(all(not(feature = "cpu"), not(feature = "metal"), not(feature = "wgpu")))]
-    {
-        Err(DuplexError::Protocol(
-            "BurnFlexSpeakerEmbedder requires the `cpu` (burn/flex) feature".into(),
-        ))
-    }
-}
-
-fn load_conv1d_tensor(
-    key: &str,
-    t: &RawTensorF32,
-    bias: Option<&RawTensorF32>,
-    device: &Device,
-) -> Result<FlexConv1dBlock> {
-    if t.shape.len() != 3 {
-        return Err(DuplexError::Protocol(format!(
-            "speaker Conv1d tensor '{key}' expected 3D [out, in, k], got {:?}",
-            t.shape
-        )));
-    }
-    let [out_ch, in_ch, k] = [t.shape[0], t.shape[1], t.shape[2]];
-    let weight =
-        Tensor::<3>::from_data(TensorData::new(t.data.clone(), [out_ch, in_ch, k]), device);
-    let bias_tensor = if let Some(b) = bias {
-        if b.shape.as_slice() != [out_ch] {
-            return Err(DuplexError::Protocol(format!(
-                "speaker Conv1d bias for '{key}' shape {:?} != [{out_ch}]",
-                b.shape
-            )));
-        }
-        Some(Tensor::<1>::from_data(
-            TensorData::new(b.data.clone(), [out_ch]),
-            device,
-        ))
-    } else {
-        None
-    };
-    Ok(FlexConv1dBlock {
-        weight,
-        bias: bias_tensor,
-        stride: 1,
-        padding: k / 2,
-        dilation: 1,
-        groups: 1,
-    })
 }
 
 // ============================================================================

@@ -1417,14 +1417,26 @@ fn burn_flex_speaker_embedder_runs_ecapa_and_campp_and_roundtrips_voiceprint_pro
             .all(|fr| fr.len() == SPEAKER_FBANK_MELS && fr.iter().all(|v| v.is_finite()))
     );
 
-    // 5b. Load both topologies on real Burn CPU `flex` backend.
+    // 5b. Load both topologies on strictly CPU-only backend (Burn `Device::flex()` under
+    // `feature = "cpu"`, pure-Rust CPU `f32` otherwise; never touches Metal or WGPU).
     let mut ecapa =
-        BurnFlexSpeakerEmbedder::load(&ecapa_path).expect("load ECAPA-TDNN on Burn flex");
+        BurnFlexSpeakerEmbedder::load(&ecapa_path).expect("load ECAPA-TDNN on CPU embedder");
     assert_eq!(ecapa.topology(), SpeakerModelTopology::EcapaTdnn);
     assert_eq!(ecapa.embedding_dim(), 32);
     assert_eq!(ecapa.model_sha256(), sha256_hex(&ecapa_bytes));
+    assert!(
+        matches!(
+            ecapa.cpu_backend_label(),
+            "burn_flex_cpu" | "pure_rust_cpu_f32"
+        ),
+        "speaker embedder must stay strictly CPU-only (got {})",
+        ecapa.cpu_backend_label()
+    );
     let emb1 = ecapa.embed_pcm_16k(&utt1).expect("ecapa forward 1");
     let emb1_repeat = ecapa.embed_pcm_16k(&utt1).expect("ecapa forward 2");
+    let emb1_pure_cpu = ecapa
+        .embed_pcm_16k_pure_cpu(&utt1)
+        .expect("ecapa pure-cpu forward");
     assert_eq!(emb1.len(), 32);
     assert!(emb1.iter().all(|v| v.is_finite()));
     let norm1 = emb1.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -1435,17 +1447,38 @@ fn burn_flex_speaker_embedder_runs_ecapa_and_campp_and_roundtrips_voiceprint_pro
     for (a, b) in emb1.iter().zip(emb1_repeat.iter()) {
         assert!(
             (a - b).abs() < 1e-5,
-            "Burn flex inference must be deterministic"
+            "CPU speaker inference must be deterministic"
         );
     }
+    let ecapa_max_abs_diff = emb1
+        .iter()
+        .zip(emb1_pure_cpu.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        ecapa_max_abs_diff < 1e-4,
+        "ECAPA-TDNN Burn flex vs pure-Rust CPU f32 parity mismatch: max_abs_diff={ecapa_max_abs_diff}"
+    );
 
-    let mut campp = BurnFlexSpeakerEmbedder::load(&campp_path).expect("load CAM++ on Burn flex");
+    let mut campp = BurnFlexSpeakerEmbedder::load(&campp_path).expect("load CAM++ on CPU embedder");
     assert_eq!(campp.topology(), SpeakerModelTopology::CamPlusPlus);
     assert_eq!(campp.embedding_dim(), 24);
     let emb_cam = campp.embed_pcm_16k(&utt1).expect("cam++ forward");
+    let emb_cam_pure_cpu = campp
+        .embed_pcm_16k_pure_cpu(&utt1)
+        .expect("cam++ pure-cpu forward");
     assert_eq!(emb_cam.len(), 24);
     let norm_cam = emb_cam.iter().map(|v| v * v).sum::<f32>().sqrt();
     assert!((norm_cam - 1.0).abs() < 1e-3);
+    let cam_max_abs_diff = emb_cam
+        .iter()
+        .zip(emb_cam_pure_cpu.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        cam_max_abs_diff < 1e-4,
+        "CAM++ Burn flex vs pure-Rust CPU f32 parity mismatch: max_abs_diff={cam_max_abs_diff}"
+    );
 
     // 5c. WAV write -> VoiceprintProfile::enroll_from_wav_paths -> save JSON -> load JSON -> mount into AcousticFrontEnd!
     let wav1 = dir.join("owner_1.wav");
