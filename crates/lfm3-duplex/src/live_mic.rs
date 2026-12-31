@@ -72,6 +72,10 @@ pub struct LiveMicConditionerConfig {
     /// keeping stationary room floor untouched avoids pushing noise into an out-of-distribution
     /// `-62 dBFS` gap or introducing onset/offset pumping artifacts.
     pub noise_expander_atten_db: f32,
+    /// Maximum read-only positive gain (dB) held during `SPEAKING` from the level already learned
+    /// during `LISTENING` (`<= 8.0 dB`). Prevents the 10–14 dB `SPEAKING` gain cliff on raw
+    /// macOS `HALOutput` microphones without ever adapting or pumping gain on speaker echo.
+    pub speaking_held_gain_max_db: f32,
 }
 
 impl Default for LiveMicConditionerConfig {
@@ -85,17 +89,21 @@ impl Default for LiveMicConditionerConfig {
             min_speech_snr_db: 8.0,
             max_post_noise_floor_db: -34.0,
             noise_expander_atten_db: 0.0,
+            speaking_held_gain_max_db: 8.0,
         }
     }
 }
 
-/// Strictly causal 16 kHz live-mic conditioner: 80 Hz HPF + conservative speech-only AGC.
+/// Strictly causal 16 kHz live-mic conditioner: 30 Hz HPF + conservative speech-only AGC.
 ///
 /// Guarantees:
 /// - Pure ambient noise (any level, before speech) receives strictly `0.0 dB` gain (never amplified).
 /// - Already-loud speech (`>= target_speech_rms_db`) receives strictly `0.0 dB` gain.
 /// - Low-volume speech (`-36` to `-22 dBFS`) is smoothly lifted toward `-20 dBFS` (capped at `<= +14 dB`
 ///   and capped by noise-floor headroom) with soft peak limiting to prevent clipping.
+/// - During `SPEAKING`, positive AGC adaptation is frozen and the gain already learned during
+///   `LISTENING` is held read-only up to `speaking_held_gain_max_db` (`+8.0 dB`), eliminating the
+///   10–14 dB raw-mic gain cliff while never pumping on speaker echo.
 #[derive(Clone, Debug)]
 pub struct LiveMicConditioner {
     cfg: LiveMicConditionerConfig,
@@ -105,6 +113,7 @@ pub struct LiveMicConditioner {
     noise_floor_db: Option<f32>,
     speech_rms_ema: f32,
     applied_gain_db: f32,
+    learned_speech_gain_db: f32,
     speech_streak: usize,
     has_seen_speech: bool,
 }
@@ -122,6 +131,7 @@ impl LiveMicConditioner {
             noise_floor_db: None,
             speech_rms_ema: cfg.target_speech_rms_db,
             applied_gain_db: 0.0,
+            learned_speech_gain_db: 0.0,
             speech_streak: 0,
             has_seen_speech: false,
         }
@@ -135,6 +145,10 @@ impl LiveMicConditioner {
         self.applied_gain_db
     }
 
+    pub fn learned_speech_gain_db(&self) -> f32 {
+        self.learned_speech_gain_db
+    }
+
     pub fn noise_floor_db(&self) -> Option<f32> {
         self.noise_floor_db
     }
@@ -146,16 +160,37 @@ impl LiveMicConditioner {
         self.noise_floor_db = None;
         self.speech_rms_ema = self.cfg.target_speech_rms_db;
         self.applied_gain_db = 0.0;
+        self.learned_speech_gain_db = 0.0;
         self.speech_streak = 0;
         self.has_seen_speech = false;
     }
 
-    /// Resets per-turn AGC speech tracking while preserving HPF continuity and learned room floor.
+    /// Resets per-turn AGC speech tracking while preserving HPF continuity, learned room floor,
+    /// and the read-only `learned_speech_gain_db` held during `SPEAKING`.
     pub fn reset_turn_keep_noise_floor(&mut self) {
         self.speech_rms_ema = self.cfg.target_speech_rms_db;
         self.applied_gain_db = 0.0;
         self.speech_streak = 0;
         self.has_seen_speech = false;
+    }
+
+    fn apply_gain_and_soft_limit(mut hpf: Vec<f32>, gain_db: f32) -> Vec<f32> {
+        if gain_db.abs() <= 1e-3 {
+            return hpf;
+        }
+        let gain = 10.0_f32.powf(gain_db / 20.0);
+        for sample in &mut hpf {
+            let scaled = *sample * gain;
+            // Linear below 0.90, smooth soft-knee limiting above 0.90 to prevent harsh clipping.
+            *sample = if scaled.abs() <= 0.90 {
+                scaled
+            } else {
+                let sign = scaled.signum();
+                let excess = scaled.abs() - 0.90;
+                sign * (0.90 + 0.08 * (excess / 0.08).tanh())
+            };
+        }
+        hpf
     }
 
     /// Processes one 160 ms 16 kHz mono PCM chunk in strictly causal order (positive AGC enabled).
@@ -166,9 +201,10 @@ impl LiveMicConditioner {
     /// Processes one 160 ms 16 kHz mono PCM chunk in strictly causal order.
     ///
     /// When `allow_positive_agc` is `false` (e.g. during `DuplexMode::Speaking`), the 30 Hz
-    /// DC/rumble high-pass filter still runs continuously, while positive AGC and noise-floor
-    /// tracking are frozen at `0.0 dB` gain so speaker acoustic echo is never amplified into a
-    /// false self-barge-in trigger.
+    /// DC/rumble high-pass filter still runs continuously, while AGC adaptation and noise-floor
+    /// tracking are frozen and the previously learned positive `LISTENING` gain is held read-only
+    /// (capped at `speaking_held_gain_max_db`, default `+8.0 dB`) with soft peak limiting so raw
+    /// microphones do not suffer a 10–14 dB gain cliff and speaker echo never pumps AGC.
     pub fn process_chunk_with_mode(
         &mut self,
         pcm_16k: &[f32],
@@ -197,10 +233,14 @@ impl LiveMicConditioner {
         self.hpf_prev_y = py;
 
         if !allow_positive_agc {
-            // Never amplify speaker residual echo during assistant speech; smoothly release gain to 0 dB.
+            // Freeze AGC adaptation during SPEAKING: hold only the read-only gain already learned
+            // from real user speech during LISTENING (capped at <= speaking_held_gain_max_db).
             self.speech_streak = 0;
-            self.applied_gain_db = 0.0;
-            return hpf;
+            let held_gain_db = self
+                .learned_speech_gain_db
+                .clamp(0.0, self.cfg.speaking_held_gain_max_db.max(0.0));
+            self.applied_gain_db = held_gain_db;
+            return Self::apply_gain_and_soft_limit(hpf, held_gain_db);
         }
 
         // 2. Causal RMS & noise floor estimation.
@@ -213,6 +253,10 @@ impl LiveMicConditioner {
                     0.65 * prev_nf + 0.35 * rms_db
                 } else if rms_db < prev_nf + 6.0 {
                     0.96 * prev_nf + 0.04 * rms_db
+                } else if rms_db <= self.cfg.min_speech_rms_db {
+                    // Slow upward recovery on quiet non-speech chunks so startup digital silence
+                    // (-85 dBFS) cannot lock the noise floor forever.
+                    0.92 * prev_nf + 0.08 * rms_db
                 } else {
                     prev_nf
                 };
@@ -243,6 +287,9 @@ impl LiveMicConditioner {
             // Fast release out of any negative expander attenuation back into positive speech gain.
             let prev_pos = self.applied_gain_db.max(0.0);
             self.applied_gain_db = 0.40 * prev_pos + 0.60 * desired_gain_db;
+            self.learned_speech_gain_db = self
+                .applied_gain_db
+                .clamp(0.0, self.cfg.speaking_held_gain_max_db.max(0.0));
         } else {
             self.speech_streak = 0;
             if is_pure_ambient_floor && self.cfg.noise_expander_atten_db < -0.5 {
@@ -261,23 +308,7 @@ impl LiveMicConditioner {
             }
         }
 
-        if self.applied_gain_db.abs() <= 1e-3 {
-            return hpf;
-        }
-
-        let gain = 10.0_f32.powf(self.applied_gain_db / 20.0);
-        for sample in &mut hpf {
-            let scaled = *sample * gain;
-            // Linear below 0.90, smooth soft-knee limiting above 0.90 to prevent harsh clipping.
-            *sample = if scaled.abs() <= 0.90 {
-                scaled
-            } else {
-                let sign = scaled.signum();
-                let excess = scaled.abs() - 0.90;
-                sign * (0.90 + 0.08 * (excess / 0.08).tanh())
-            };
-        }
-        hpf
+        Self::apply_gain_and_soft_limit(hpf, self.applied_gain_db)
     }
 }
 
@@ -440,9 +471,24 @@ pub struct LiveEchoGuardConfig {
     /// Envelope normalized cross-correlation threshold flagging filtered/reverberant echo.
     pub envelope_corr_thresh: f32,
     /// Minimum near-end echo-subtracted residual RMS (dBFS) required to allow live barge-in
-    /// while far-end speaker audio is active (blocks `-48..-36 dBFS` WebRTC-AEC residual bursts
-    /// against `-70 dBFS` NS floors while allowing real user barge-in).
+    /// when correlation evidence (`faint_residual_min_waveform_corr` / `faint_residual_min_envelope_corr`)
+    /// is present.
     pub min_live_barge_resid_rms_db: f32,
+    /// Maximum echo-subtracted residual RMS (dBFS) below which moderate linear correlation
+    /// (`waveform_corr >= waveform_corr_thresh`) is classified as speaker echo (`-34.0 dBFS`).
+    pub linear_echo_max_resid_rms_db: f32,
+    /// High-correlation loudspeaker echo threshold (`0.42`, e.g. uncancelled room reverb in
+    /// `--aec-mode hal`) suppressed up to `strong_corr_echo_max_resid_rms_db`.
+    pub strong_corr_echo_thresh: f32,
+    /// Maximum residual RMS (dBFS) below which strong-correlation loudspeaker echo
+    /// (`waveform_corr >= strong_corr_echo_thresh`) is suppressed (`-26.0 dBFS`).
+    pub strong_corr_echo_max_resid_rms_db: f32,
+    /// Minimum waveform cross-correlation required before `faint_aec_residual` suppresses a quiet
+    /// chunk (`0.22`). Never kills clear low-correlation speech (`corr < 0.22`).
+    pub faint_residual_min_waveform_corr: f32,
+    /// Minimum 10 ms envelope cross-correlation required before `faint_aec_residual` suppresses a
+    /// quiet chunk (`0.65`).
+    pub faint_residual_min_envelope_corr: f32,
     /// Fast 1-chunk barge-in threshold when near-end residual voice is strong and uncorrelated.
     pub fast_barge_resid_rms_db: f32,
     /// Minimum `p_barge` for 1-chunk fast-path barge-in while speaker is active.
@@ -463,10 +509,29 @@ impl Default for LiveEchoGuardConfig {
             waveform_corr_thresh: 0.35,
             envelope_corr_thresh: 0.85,
             min_live_barge_resid_rms_db: -34.0,
+            linear_echo_max_resid_rms_db: -34.0,
+            strong_corr_echo_thresh: 0.42,
+            strong_corr_echo_max_resid_rms_db: -26.0,
+            faint_residual_min_waveform_corr: 0.22,
+            faint_residual_min_envelope_corr: 0.65,
             fast_barge_resid_rms_db: -26.0,
             fast_barge_prob: 0.75,
             fast_barge_max_corr: 0.25,
             borderline_confirm_chunks: 2,
+        }
+    }
+}
+
+impl LiveEchoGuardConfig {
+    /// Calibrated defaults for macOS `--aec-mode hal` (dual `HALOutput`, no hardware AEC and no
+    /// browser WebRTC AGC): allows quiet raw-mic user barge-in while still suppressing
+    /// high-correlation loudspeaker echo (`waveform_corr >= 0.42..0.90`).
+    pub fn for_hal_no_aec() -> Self {
+        Self {
+            min_live_barge_resid_rms_db: -42.0,
+            fast_barge_resid_rms_db: -32.0,
+            fast_barge_max_corr: 0.35,
+            ..Self::default()
         }
     }
 }
@@ -744,14 +809,22 @@ impl LiveEchoGuard {
         let envelope_corr = best_env_corr as f32;
 
         // Classify echo across all 3 real-world speakerphone modes:
-        // (a) Linear delayed speaker echo (high waveform corr, low echo-subtracted residual);
+        // (a) Linear delayed speaker echo (high waveform corr + bounded echo-subtracted residual,
+        //     including high-corr >= 0.42 room-reverb loudspeaker echo in no-AEC HAL mode);
         // (b) Speaker-EQ / reverberant echo (very high envelope corr AND attenuated >= 12 dB below speaker);
-        // (c) Faint non-linear WebRTC-AEC residual burst below `-34 dBFS` while speaker is active.
-        let linear_echo = waveform_corr >= self.cfg.waveform_corr_thresh
-            && resid_rms_db < self.cfg.min_live_barge_resid_rms_db;
+        // (c) Correlated faint residual below `min_live_barge_resid_rms_db` (requires correlation
+        //     evidence `waveform_corr >= 0.22 || envelope_corr >= 0.65` so low-correlation user
+        //     barge-in is never killed purely by level).
+        let linear_echo = (waveform_corr >= self.cfg.waveform_corr_thresh
+            && resid_rms_db < self.cfg.linear_echo_max_resid_rms_db)
+            || (waveform_corr >= self.cfg.strong_corr_echo_thresh
+                && resid_rms_db < self.cfg.strong_corr_echo_max_resid_rms_db);
         let filtered_reverb_echo = envelope_corr >= self.cfg.envelope_corr_thresh
             && near_rms_db <= matched_far_rms_db - 12.0;
-        let faint_aec_residual = resid_rms_db < self.cfg.min_live_barge_resid_rms_db;
+        let has_echo_corr_evidence = waveform_corr >= self.cfg.faint_residual_min_waveform_corr
+            || envelope_corr >= self.cfg.faint_residual_min_envelope_corr;
+        let faint_aec_residual =
+            resid_rms_db < self.cfg.min_live_barge_resid_rms_db && has_echo_corr_evidence;
         let is_likely_echo = linear_echo || filtered_reverb_echo || faint_aec_residual;
 
         EchoCheckResult {
@@ -769,12 +842,13 @@ impl LiveEchoGuard {
     ///
     /// Returns `(should_yield, suppressed_as_echo)`:
     /// - When `far_end_active` and `echo.is_likely_echo`, suppresses self-barge-in (`(false, true)`
-    ///   when raw gate would have fired).
-    /// - When near-end voice is clearly independent and loud (`resid >= -26 dBFS`, `p_barge >= 0.85`,
-    ///   `waveform_corr < 0.25`), yields immediately in 1 chunk (`0..160 ms`).
-    /// - For quieter/borderline near-end interruptions (`-34..-26 dBFS` or `p_barge` in `tau..0.85`),
-    ///   requires `borderline_confirm_chunks` (`2` chunks = `320 ms`) to avoid single-chunk residual
-    ///   spikes cutting off mid-sentence at commas.
+    ///   when raw gate would have fired), while never killing clear low-correlation speech
+    ///   (`p_barge >= 0.70` and `waveform_corr < 0.22`, unless strong reverberant envelope echo).
+    /// - When near-end voice is clearly independent and strong (`resid >= fast_barge_resid_rms_db`,
+    ///   `p_barge >= fast_barge_prob`, `waveform_corr < fast_barge_max_corr`), yields immediately
+    ///   in 1 chunk (`0..160 ms`).
+    /// - For quieter/borderline near-end interruptions, requires `borderline_confirm_chunks`
+    ///   (`2` chunks = `320 ms`) to avoid single-chunk residual spikes cutting off mid-sentence.
     pub fn evaluate_live_barge_in(
         &mut self,
         raw_gate_hit: bool,
@@ -786,7 +860,12 @@ impl LiveEchoGuard {
             return (raw_gate_hit, false);
         }
 
-        if echo.is_likely_echo {
+        let clear_low_corr_speech = raw_gate_hit
+            && p_barge >= 0.70
+            && echo.waveform_corr < self.cfg.faint_residual_min_waveform_corr
+            && echo.envelope_corr < self.cfg.envelope_corr_thresh;
+
+        if echo.is_likely_echo && !clear_low_corr_speech {
             self.barge_streak = 0;
             return (false, raw_gate_hit);
         }
@@ -1894,6 +1973,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn conditioner_holds_learned_speaking_gain_capped_at_8db_without_pumping_on_echo() {
+        let mut cond = LiveMicConditioner::default();
+        // 5 chunks of -55 dBFS raw MacBook room floor -> 0 dB gain
+        for i in 0..5 {
+            let n = make_pseudo_noise_chunk(-55.0, 700 + i as u64);
+            let _ = cond.process_chunk_with_mode(&n, true);
+        }
+        assert_eq!(cond.learned_speech_gain_db(), 0.0);
+
+        // 6 chunks of quiet -35 dBFS user speech in LISTENING -> learns +11..+14 dB gain,
+        // capped at +8.0 dB for read-only SPEAKING hold.
+        for i in 0..6 {
+            let s = make_sine_chunk(340.0, -35.0, i);
+            let n = make_pseudo_noise_chunk(-55.0, 800 + i as u64);
+            let mixed: Vec<f32> = s.iter().zip(n.iter()).map(|(a, b)| a + b).collect();
+            let _ = cond.process_chunk_with_mode(&mixed, true);
+        }
+        assert!(
+            cond.applied_gain_db() > 9.0,
+            "LISTENING should learn >9 dB on -35 dBFS speech, got {}",
+            cond.applied_gain_db()
+        );
+        assert!(
+            (cond.learned_speech_gain_db() - 8.0).abs() < 1e-4,
+            "held speaking gain must be capped at +8.0 dB, got {}",
+            cond.learned_speech_gain_db()
+        );
+
+        // Pause + reset_turn_keep_noise_floor() right before SPEAK_ONSET must keep learned hold.
+        for i in 0..3 {
+            let n = make_pseudo_noise_chunk(-55.0, 850 + i as u64);
+            let _ = cond.process_chunk_with_mode(&n, true);
+        }
+        cond.reset_turn_keep_noise_floor();
+        assert!((cond.learned_speech_gain_db() - 8.0).abs() < 1e-4);
+
+        // Enter SPEAKING: gain stays frozen at +8.0 dB (never snaps to 0 dB, never pumps higher),
+        // lifting a -36 dBFS user barge-in to ~ -28 dBFS while soft-limiting peaks < 0.98.
+        let mut peak = 0.0_f32;
+        for i in 0..6 {
+            let voice = make_sine_chunk(410.0, -36.0, i);
+            let out = cond.process_chunk_with_mode(&voice, false);
+            assert!(
+                (cond.applied_gain_db() - 8.0).abs() < 1e-4,
+                "SPEAKING must hold frozen +8.0 dB gain without pumping, got {}",
+                cond.applied_gain_db()
+            );
+            let out_db = rms_db(&out);
+            assert!(
+                (-29.5..=-26.5).contains(&out_db),
+                "expected -36 dBFS lifted by +8 dB to ~-28 dBFS, got {out_db:.1} dB"
+            );
+            peak = out.iter().fold(peak, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak < 0.98);
+
+        // Loud -10 dBFS burst in SPEAKING must still be soft-limited cleanly without pumping gain.
+        let loud = make_sine_chunk(410.0, -10.0, 9);
+        let out_loud = cond.process_chunk_with_mode(&loud, false);
+        let loud_peak = out_loud.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+        assert!(
+            loud_peak < 0.99,
+            "soft limiter must cap peak, got {loud_peak}"
+        );
+        assert!((cond.applied_gain_db() - 8.0).abs() < 1e-4);
+    }
+
     fn make_speech_like_24k(chunk_idx: usize, target_db: f32) -> Vec<f32> {
         let n = 3840usize; // 160 ms @ 24 kHz
         let mut raw = Vec::with_capacity(n);
@@ -1952,15 +2099,140 @@ mod tests {
             assert!(suppressed);
         }
 
-        // Case 2: Faint non-linear WebRTC-AEC residual (-38 dBFS unrelated wave) on -70 dB floor
-        let faint_residual = make_sine_chunk(730.0, -38.0, 9);
-        let chk_faint = guard.analyze_near_end_16k(&faint_residual);
+        // Case 2: Faint correlated residual (-38 dBFS attenuated speaker echo + noise, corr >= 0.22)
+        // must still be suppressed as echo.
+        let faint_g = 10.0_f32.powf(-22.0 / 20.0);
+        let faint_noise = make_pseudo_noise_chunk(-41.0, 955);
+        let faint_correlated_residual: Vec<f32> = far_chunks_16k[2]
+            .iter()
+            .zip(faint_noise.iter())
+            .map(|(&s, &n)| s * faint_g + n)
+            .collect();
+        let chk_faint = guard.analyze_near_end_16k(&faint_correlated_residual);
+        assert!(
+            chk_faint.waveform_corr >= 0.22 && chk_faint.resid_rms_db < -34.0,
+            "expected correlated faint echo fixture (corr>=0.22, resid<-34), got {chk_faint:?}"
+        );
         assert!(
             chk_faint.is_likely_echo,
-            "faint -38 dBFS residual while speaking must be suppressed: {chk_faint:?}"
+            "correlated faint residual while speaking must be suppressed: {chk_faint:?}"
         );
         let (yield_faint, _) = guard.evaluate_live_barge_in(true, 0.72, chk_faint);
         assert!(!yield_faint);
+    }
+
+    #[test]
+    fn echo_guard_allows_low_correlation_quiet_user_barge_in_and_suppresses_hal_loudspeaker_echo() {
+        let cfg = LiveEchoGuardConfig::for_hal_no_aec();
+        assert_eq!(cfg.min_live_barge_resid_rms_db, -42.0);
+        assert_eq!(cfg.fast_barge_resid_rms_db, -32.0);
+        assert_eq!(cfg.fast_barge_max_corr, 0.35);
+
+        let mut guard = LiveEchoGuard::new(cfg);
+        let mut far_chunks_16k = Vec::new();
+        for c in 0..4 {
+            let p24 = make_speech_like_24k(c, -18.0);
+            guard.push_far_end_24k(&p24);
+            let mut p16 = Vec::with_capacity(AUDIO_IN_SAMPLES_PER_CHUNK);
+            for i in 0..AUDIO_IN_SAMPLES_PER_CHUNK {
+                let pos = (i as f32) * 1.5;
+                let i0 = (pos as usize).min(p24.len() - 1);
+                let i1 = (i0 + 1).min(p24.len() - 1);
+                let frac = pos - (i0 as f32);
+                p16.push(p24[i0] * (1.0 - frac) + p24[i1] * frac);
+            }
+            far_chunks_16k.push(p16);
+        }
+
+        // 1. Reproduce real trace low-corr (-36..-40 dBFS, corr < 0.22, p_barge >= 0.70) user barge-in:
+        //    must NEVER be killed as `is_likely_echo`, and must yield within borderline_confirm_chunks!
+        for &target_db in &[-36.0_f32, -40.0] {
+            guard.reset_barge_streak();
+            let low_corr_voice = make_sine_chunk(733.0, target_db, 11);
+            let chk = guard.analyze_near_end_16k(&low_corr_voice);
+            assert!(
+                chk.waveform_corr < 0.22 && !chk.is_likely_echo,
+                "low-corr {target_db} dBFS speech must not be flagged as echo: {chk:?}"
+            );
+            let (y1, _) = guard.evaluate_live_barge_in(true, 0.82, chk);
+            let (y2, s2) = guard.evaluate_live_barge_in(true, 0.82, chk);
+            assert!(
+                y1 || (y2 && !s2),
+                "low-corr {target_db} dBFS speech with p_barge=0.82 must yield cleanly: {chk:?}"
+            );
+        }
+
+        // 2. Moderate HAL user speech (-30 dBFS, e.g. -38 dBFS lifted by +8 dB held gain) with
+        //    moderate room echo leakage (corr ~ 0.25..0.32 < 0.35) yields immediately in 1 chunk!
+        guard.reset_barge_streak();
+        let fast_chk = EchoCheckResult {
+            far_end_active: true,
+            far_end_rms_db: -18.0,
+            near_rms_db: -29.5,
+            resid_rms_db: -30.5,
+            waveform_corr: 0.31,
+            envelope_corr: 0.25,
+            is_likely_echo: false,
+        };
+        let (yield_fast, supp_fast) = guard.evaluate_live_barge_in(true, 0.80, fast_chk);
+        assert!(
+            yield_fast && !supp_fast,
+            "HAL -30.5 dBFS resid with corr=0.31 < 0.35 must trigger 1-chunk fast barge-in"
+        );
+
+        // 3. Reproduce real T10 high-correlation loudspeaker echo (corr 0.43..0.90, resid -43..-35 dBFS
+        //    raw and -35..-27 dBFS even under +8 dB held gain): MUST be cleanly suppressed!
+        for &(corr_target, resid_db, p_barge) in &[
+            (0.44_f32, -35.5_f32, 0.86_f32),
+            (0.61, -36.6, 0.68),
+            (0.71, -38.1, 0.83),
+            (0.90, -43.8, 0.84),
+            // Same T10 echo if boosted by +8 dB held SPEAKING gain
+            (0.44, -27.5, 0.86),
+            (0.71, -30.1, 0.83),
+        ] {
+            guard.reset_barge_streak();
+            // Also verify direct real-signal high-corr suppression via analyze_near_end_16k:
+            let linear_echo = (corr_target >= cfg.waveform_corr_thresh
+                && resid_db < cfg.linear_echo_max_resid_rms_db)
+                || (corr_target >= cfg.strong_corr_echo_thresh
+                    && resid_db < cfg.strong_corr_echo_max_resid_rms_db);
+            assert!(
+                linear_echo,
+                "T10-like echo corr={corr_target} resid={resid_db} must classify as linear_echo"
+            );
+            let chk = EchoCheckResult {
+                far_end_active: true,
+                far_end_rms_db: -18.0,
+                near_rms_db: resid_db + 3.0,
+                resid_rms_db: resid_db,
+                waveform_corr: corr_target,
+                envelope_corr: 0.55,
+                is_likely_echo: linear_echo,
+            };
+            let (y, supp) = guard.evaluate_live_barge_in(true, p_barge, chk);
+            assert!(
+                !y && supp,
+                "T10-like loudspeaker echo corr={corr_target} resid={resid_db} must be suppressed"
+            );
+        }
+
+        // Real waveform check: delayed speaker echo mixed with uncorrelated room reverb giving
+        // corr in 0.50..0.90 and resid around -36 dBFS must be flagged & suppressed by analyze_near_end_16k.
+        let echo_g = 10.0_f32.powf(-14.0 / 20.0);
+        let reverb_noise = make_pseudo_noise_chunk(-37.0, 1234);
+        let t10_like_mic: Vec<f32> = far_chunks_16k[2]
+            .iter()
+            .zip(reverb_noise.iter())
+            .map(|(&s, &n)| s * echo_g + n)
+            .collect();
+        let chk_t10 = guard.analyze_near_end_16k(&t10_like_mic);
+        assert!(
+            chk_t10.waveform_corr >= 0.43 && chk_t10.is_likely_echo,
+            "real high-corr T10-like loudspeaker echo must be flagged as echo: {chk_t10:?}"
+        );
+        let (y_t10, s_t10) = guard.evaluate_live_barge_in(true, 0.86, chk_t10);
+        assert!(!y_t10 && s_t10);
     }
 
     #[test]

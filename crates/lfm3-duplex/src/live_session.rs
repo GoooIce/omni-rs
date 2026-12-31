@@ -637,7 +637,8 @@ impl P1aStepHooks for LiveP1aStepHooks {
     }
 
     fn condition_input_pcm<'a>(&mut self, raw_pcm: &'a [f32], mode: P1aCoreMode) -> Cow<'a, [f32]> {
-        // Freeze positive AGC during SPEAKING so speaker residual echo is never amplified.
+        // Freeze positive AGC adaptation during SPEAKING (holding read-only LISTENING gain up to
+        // +8 dB so raw HAL microphones avoid a 10–14 dB gain cliff while echo never pumps AGC).
         let allow_positive_agc = mode == P1aCoreMode::Listening;
         Cow::Owned(
             self.mic_conditioner

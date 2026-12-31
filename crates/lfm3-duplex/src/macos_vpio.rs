@@ -46,8 +46,9 @@ use crate::{
 
 /// Default hardware sample rate fallback when the CoreAudio device does not report one.
 pub const DEFAULT_VPIO_DEVICE_SAMPLE_RATE_HZ: u32 = 48_000;
-/// Default fixed-capacity uplink ring depth (8 * 160 ms = 1.28 s).
-pub const DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS: usize = 8;
+/// Default fixed-capacity uplink ring depth (16 * 160 ms = 2.56 s) so ~1.0 s clause TTS spikes
+/// do not overflow the lock-free capture ring.
+pub const DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS: usize = 16;
 /// Default downlink playback ring capacity in milliseconds.
 pub const DEFAULT_VPIO_PLAYBACK_BUFFER_MS: u32 = 2_000;
 
