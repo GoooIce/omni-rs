@@ -334,7 +334,7 @@ _Avoid_: 主流插播附和, 回合内附和
 _Avoid_: 运行时 LoRA 权重, 含 OPF 权重, 双工重训底座
 
 **Foreground tool call**:
-由 **Front model** 发起、绑定当前对话轮次 `turn_epoch` 的短时异步工具调用，用户硬打断换话题时立即作废并补写取消回执。
+绑定当前对话轮次的短时异步工具调用，由 **Execution runtime** 经本地确定性微指令或前景 **Model escalation** 只读快循环发起，在用户硬打断换话题时立即作废并补写取消回执。
 _Avoid_: sync tool, fast tool
 
 **Pending announcement**:
@@ -342,17 +342,29 @@ _Avoid_: sync tool, fast tool
 _Avoid_: notification, push message
 
 **Side-effect gate**:
-工具执行器按只读与变更分级并在变更操作前要求单次显式确认的安全门禁。
-_Avoid_: permission prompt, safety hook
+由 **Execution runtime** 统一实施的变更安全门禁，覆盖内置工具、MCP 工具以及外部 ACP 代理显式透传的权限确认请求，对只读与变更操作分级并在高危变更前要求单次显式外置确认。
+_Avoid_: permission prompt, safety hook, agent sandbox
 
 **Session summary**:
 由后台模型异步维护的单条有界文本记忆块，汇总在 **Progressive compaction** 中被挤出近期文本窗的旧对话，注入于近窗之前，并在未配置后台模型时平滑省略。
 _Avoid_: long-term prompt, raw transcript dump
 
 **Tool router**:
-在本地直答、内置与 MCP 工具调用、**Model escalation** 与 **Backend delegation** 之间完成单次统一前置决策的轻量路由模型（同时保留 `post-arbitrate` 后置仲裁作为可选本地极速模式），避免将完整工具定义塞入前台 **KV cache**。
-_Avoid_: keyword allowlist, prompt tool dump
+负责本地零槽或单槽确定性微指令匹配、离线兜底以及在本地直答、前景 **Model escalation** 与异步 **Backend delegation** 间做轻量前置路由决策的组件，不承担复杂工具参数抽取，也不将完整工具定义塞入前台 **KV cache**。
+_Avoid_: keyword allowlist, prompt tool dump, local argument extractor
 
 **Model escalation**:
-将超出本地 **Front model** 能力上限的难问题交由更强流式语言模型在前台接管回答，其分句直接经前台隔离纯语音通道实时合成并全程受打断管控，与异步 **Backend delegation** 严格区分。
+将超出本地 **Front model** 能力上限的难问题交由更强流式语言模型在前台接管回答，允许其在有界时延内直接执行只读幂等快工具循环并将分句直通前台隔离纯语音通道播放；遇写入变更或超时时平滑升级为异步 **Backend delegation**，全程受实时打断管控。
 _Avoid_: blocking fallback, synchronous delegation
+
+**Execution runtime**:
+统一编排 **Foreground tool call**、前景 **Model escalation**、异步 **Backend delegation**、外部 ACP 代理权限透传、**Side-effect gate** 与 **Pending announcement** 播报排队的单轨执行层，对外向实时语音主循环提供单一状态与取消边界。
+_Avoid_: tool orchestrator, dual-track executor, agent runtime
+
+**Capture profile**:
+描述 **Duplex session** 音频采集链路声学特性的显式环境配置（如离线纯净直通、浏览器回声消除、实机硬件回声消除或零压音系统音频采集），用于确定性驱动统一前向声学前级与打断门控策略。
+_Avoid_: audio preset, mic mode, transport flag
+
+**Speaker gate**:
+位于声学前级的实时流式说话人核验门控，在系统播放外部媒体或背景人声干扰下协同 **BargeInGate** 结合声纹相似度与短时软降音缓冲，判定是否将当前输入确认为机主有效打断。
+_Avoid_: voiceprint auth, VAD threshold, barge-in classifier
