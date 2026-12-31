@@ -13,18 +13,21 @@ use crate::{
     image::{self, ImageConfig},
     media::{self, MediaTokens},
     prepared::{MediaIds, PreparedMedia, bind_embeddings, bind_speech_frames},
+    speech_synth::{PcmMode, SpeechSynthCore, SpeechSynthStream, SynthStreamConfig},
     text::{TextCache, TextModel},
     video::{self, RgbFrame, VideoConfig},
     vision::{VisionEncoder, VisionEncoderConfig},
 };
 use burn::tensor::{Device, Tensor, TensorData};
 use omni_r2t2::{Error, Precision, Result, tensor::Embedding, weights::Weights};
-use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Deserialize;
 use std::{
-    collections::VecDeque,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Deserialize)]
@@ -105,6 +108,7 @@ pub struct OmniModel {
     eos_ids: Vec<u32>,
     codebook_embedding: Embedding,
     device: Device,
+    synth_core: OnceLock<Arc<SpeechSynthCore>>,
     #[cfg(feature = "rsi-capture")]
     base_backup: Option<BaseInternalizationBackup>,
 }
@@ -381,9 +385,30 @@ impl OmniModel {
             eos_ids,
             codebook_embedding,
             device: device.clone(),
+            synth_core: OnceLock::new(),
             #[cfg(feature = "rsi-capture")]
             base_backup: None,
         })
+    }
+    /// Construct a `'static` 3-entry-point speech synthesis stream sharing this model's
+    /// `DepthDecoder`, `codebook_embedding`, and `LiquidCodec` weights.
+    pub fn speech_synth_stream(&self, cfg: SynthStreamConfig) -> Result<SpeechSynthStream> {
+        let core = match self.synth_core.get() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let built = Arc::new(SpeechSynthCore::new(
+                    &self.depth,
+                    &self.codec,
+                    self.codebook_embedding.clone(),
+                    self.settings.maskgit_schedule.clone(),
+                    self.settings.audio_eos_code,
+                    self.device.clone(),
+                )?);
+                let _ = self.synth_core.set(Arc::clone(&built));
+                built
+            }
+        };
+        SpeechSynthStream::from_core(core, cfg)
     }
     pub fn new_text_cache(&self) -> TextCache {
         self.text.new_cache()
@@ -921,9 +946,18 @@ impl OmniModel {
         let hidden = self.text.forward_embeddings(prompt_embeddings, cache)?;
         let [_, n, width] = hidden.dims();
         let mut hidden = hidden.slice([0..1, n - 1..n, 0..width]);
-        let mut rng = StdRng::seed_from_u64(options.seed);
-        let mut history = VecDeque::<Vec<u32>>::new();
-        let mut codec_stream = None;
+        let mut synth = self.speech_synth_stream(SynthStreamConfig {
+            sampling: audio_sampling,
+            repetition_window: options.audio_repetition_window,
+            seed: options.seed,
+            reveal_order: options.reveal_order.clone(),
+            pcm_mode: if options.batch_codec_decode {
+                PcmMode::Deferred
+            } else {
+                PcmMode::Streaming
+            },
+            emit_codes: true,
+        })?;
         let mut slots_left = self.settings.interleaved_n_text;
         let mut speaking = false;
         let mut text_done = false;
@@ -937,56 +971,31 @@ impl OmniModel {
             let mut events = Vec::new();
             let mut stop = None;
             let next_embedding = if audio_step {
-                let mut order: Vec<usize> = (0..self.settings.num_codebooks).collect();
-                if let Some(fixed) = &options.reveal_order {
-                    order.clone_from(fixed);
-                } else {
-                    order.shuffle(&mut rng);
+                let emb = synth.push_hidden(hidden.clone())?;
+                let step = synth.flush(false)?;
+                for codes in step.codes {
+                    events.push(OmniEvent::SpeechCodes(codes));
                 }
-                let prior: Vec<_> = history.iter().cloned().collect();
-                let mut codes = self.depth.sample_frame_with_history(
-                    hidden.clone().reshape([1, width]),
-                    &order,
-                    &self.settings.maskgit_schedule,
-                    &prior,
-                    audio_sampling,
-                    || rng.random::<f64>(),
-                )?;
-                if codes.contains(&self.settings.audio_eos_code) {
-                    codes.fill(self.settings.audio_eos_code);
+                if !step.pcm_24k.is_empty() {
+                    events.push(OmniEvent::Pcm {
+                        samples: step.pcm_24k,
+                        sample_rate: step.sample_rate,
+                    });
+                }
+                if step.hit_eos {
                     mode = OutputMode::Text;
-                    events.push(OmniEvent::SpeechCodes(codes.clone()));
-                    if !options.batch_codec_decode {
-                        if let Some(mut stream) = codec_stream.take() {
-                            let tail = self.codec.decode_stream(&[], &mut stream, true)?;
-                            if !tail.is_empty() {
-                                events.push(OmniEvent::Pcm {
-                                    samples: tail,
-                                    sample_rate: self.codec.sample_rate(),
-                                });
-                            }
-                        }
-                    }
-                } else {
-                    if options.audio_repetition_window > 0 {
-                        history.push_back(codes.clone());
-                        if history.len() > options.audio_repetition_window {
-                            history.pop_front();
-                        }
-                    }
-                    events.push(OmniEvent::SpeechCodes(codes.clone()));
-                    if !options.batch_codec_decode {
-                        let stream = codec_stream.get_or_insert_with(|| self.codec.new_stream());
-                        let chunk = self.codec.decode_stream(&[codes.clone()], stream, false)?;
-                        if !chunk.is_empty() {
+                    if options.batch_codec_decode {
+                        let batch = synth.flush(true)?;
+                        if !batch.pcm_24k.is_empty() {
                             events.push(OmniEvent::Pcm {
-                                samples: chunk,
-                                sample_rate: self.codec.sample_rate(),
+                                samples: batch.pcm_24k,
+                                sample_rate: batch.sample_rate,
                             });
                         }
                     }
+                    synth.reset(None)?;
                 }
-                self.speech_frame_embedding(&codes)?
+                emb
             } else {
                 let mut suppress = vec![
                     self.media_ids.image,
@@ -1081,44 +1090,19 @@ impl OmniModel {
                 break;
             }
         }
-        if options.batch_codec_decode && !result.audio_frames.is_empty() {
-            let valid_frames: Vec<Vec<u32>> = result
-                .audio_frames
-                .iter()
-                .filter(|f| !f.contains(&self.settings.audio_eos_code))
-                .cloned()
-                .collect();
-            if !valid_frames.is_empty() {
-                let pcm = self.codec.decode(&valid_frames)?;
-                if !pcm.is_empty()
-                    && !publish(
-                        OmniEvent::Pcm {
-                            samples: pcm,
-                            sample_rate: self.codec.sample_rate(),
-                        },
-                        &mut result,
-                        self.settings.audio_out_token_id,
-                        &mut on_event,
-                    )
-                {
-                    result.reason = EndReason::Cancelled;
-                }
-            }
-        } else if let Some(mut stream) = codec_stream {
-            let tail = self.codec.decode_stream(&[], &mut stream, true)?;
-            if !tail.is_empty()
-                && !publish(
-                    OmniEvent::Pcm {
-                        samples: tail,
-                        sample_rate: self.codec.sample_rate(),
-                    },
-                    &mut result,
-                    self.settings.audio_out_token_id,
-                    &mut on_event,
-                )
-            {
-                result.reason = EndReason::Cancelled;
-            }
+        let tail = synth.flush(true)?;
+        if !tail.pcm_24k.is_empty()
+            && !publish(
+                OmniEvent::Pcm {
+                    samples: tail.pcm_24k,
+                    sample_rate: tail.sample_rate,
+                },
+                &mut result,
+                self.settings.audio_out_token_id,
+                &mut on_event,
+            )
+        {
+            result.reason = EndReason::Cancelled;
         }
         Ok(result)
     }

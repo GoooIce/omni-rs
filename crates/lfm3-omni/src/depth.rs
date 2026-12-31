@@ -7,16 +7,17 @@ use crate::{
     sampling::AudioSampling,
     text::{Layer, RmsNorm, norm},
 };
-#[cfg(feature = "rsi-capture")]
-use burn::tensor::FloatDType;
-use burn::tensor::{Device, Int, Tensor, TensorData, activation::log_softmax};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation::log_softmax};
 use omni_r2t2::{
     Error, Precision, Result,
     tensor::{self, Embedding, Linear},
     weights::{WeightSource, Weights},
 };
 use serde::Deserialize;
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 #[derive(Clone, Debug, Deserialize)]
 struct TextWidth {
@@ -63,8 +64,7 @@ struct Codebook {
     embedding: Embedding,
     norm: RmsNorm,
 }
-/// Scores codebooks for one speech frame, given its preceding language state.
-pub struct DepthDecoder {
+struct DepthInner {
     config: DepthConfig,
     precision: Precision,
     input: Linear,
@@ -72,6 +72,11 @@ pub struct DepthDecoder {
     layers: Vec<Layer>,
     final_norm: RmsNorm,
     codebooks: Vec<Codebook>,
+}
+
+/// Scores codebooks for one speech frame, given its preceding language state.
+pub struct DepthDecoder {
+    inner: Arc<RwLock<DepthInner>>,
 }
 /// Captured layer trace for `DepthDecoder` BaseRSI fitting & neuron activity counting.
 #[cfg(feature = "rsi-capture")]
@@ -88,50 +93,173 @@ pub struct DepthTraceResult {
 }
 
 impl DepthDecoder {
-    pub fn config(&self) -> &DepthConfig {
-        &self.config
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    fn read_inner(&self) -> std::sync::RwLockReadGuard<'_, DepthInner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_inner(&self) -> std::sync::RwLockWriteGuard<'_, DepthInner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn config(&self) -> DepthConfig {
+        self.read_inner().config.clone()
     }
     pub fn layer_count(&self) -> usize {
-        self.layers.len()
+        self.read_inner().layers.len()
     }
     pub fn hidden_size(&self) -> usize {
-        self.config.depth_config.hidden_size
+        self.read_inner().config.depth_config.hidden_size
     }
     pub fn intermediate_size(&self) -> usize {
-        self.config.depth_config.intermediate_size
+        self.read_inner().config.depth_config.intermediate_size
     }
     pub fn num_codebooks(&self) -> usize {
-        self.config.num_codebooks
+        self.read_inner().config.num_codebooks
     }
     pub fn codebook_size(&self) -> usize {
-        self.config.codebook_size
+        self.read_inner().config.codebook_size
+    }
+    pub(crate) fn text_hidden_size(&self) -> usize {
+        self.read_inner().config.text_config.hidden_size
+    }
+    pub(crate) fn mask_embedding(&self) -> Tensor<1> {
+        self.read_inner().mask.clone()
+    }
+    /// Packs all `num_codebooks` depth embedding tables into `[num_codebooks, codebook_size, h]`
+    /// once so GPU MaskGIT passes can gather unmasked codebook embeddings with zero CPU sync.
+    pub(crate) fn pack_codebook_embeddings(&self) -> Tensor<3> {
+        let inner = self.read_inner();
+        let n = inner.config.num_codebooks;
+        let v = inner.config.codebook_size;
+        let h = inner.config.depth_config.hidden_size;
+        let tables: Vec<Tensor<3>> = inner
+            .codebooks
+            .iter()
+            .map(|book| Tensor::cat(book.embedding.shards().to_vec(), 0).reshape([1, v, h]))
+            .collect();
+        Tensor::cat(tables, 0).reshape([n, v, h])
+    }
+    /// Hoists the per-frame `depth_linear` projection so it runs 1x per frame instead of 3x.
+    pub(crate) fn project_hidden(&self, hidden: Tensor<2>) -> Result<Tensor<3>> {
+        let inner = self.read_inner();
+        let n = inner.config.num_codebooks;
+        let h = inner.config.depth_config.hidden_size;
+        if hidden.dims() != [1, inner.config.text_config.hidden_size] {
+            return Err(Error::Inference("invalid speech depth hidden shape".into()));
+        }
+        Ok(inner
+            .input
+            .forward(hidden.cast(inner.precision.dtype()))
+            .reshape([1, n, h]))
+    }
+    /// Runs all depth layers + final norm and projects ONLY `reveal_books` (e.g. 4/12),
+    /// returning `[reveal_books.len(), codebook_size]` in F32.
+    pub(crate) fn forward_selected_logits(
+        &self,
+        mut x: Tensor<3>,
+        reveal_books: &[usize],
+    ) -> Tensor<2> {
+        let inner = self.read_inner();
+        let h = inner.config.depth_config.hidden_size;
+        let dtype = tensor::dtype(&x);
+        for layer in &inner.layers {
+            x = layer.forward(x, &mut layer.new_state(), 0, false);
+        }
+        x = inner.final_norm.forward(x, dtype);
+        let mut logits = Vec::with_capacity(reveal_books.len());
+        for &book_idx in reveal_books {
+            let book = &inner.codebooks[book_idx];
+            let value = x
+                .clone()
+                .slice([0..1, book_idx..book_idx + 1, 0..h])
+                .reshape([1, h]);
+            logits.push(book.embedding.logits(book.norm.forward(value, dtype)));
+        }
+        Tensor::cat(logits, 0).cast(FloatDType::F32)
+    }
+    /// Portable CPU/Burn pass using hoisted `h_proj` and selective `reveal_books` projection.
+    pub(crate) fn pass_logits_selected(
+        &self,
+        h_proj: &Tensor<3>,
+        codes: &[u32],
+        masked: &[bool],
+        reveal_books: &[usize],
+    ) -> Result<Tensor<2>> {
+        let inner = self.read_inner();
+        let n = inner.config.num_codebooks;
+        let h = inner.config.depth_config.hidden_size;
+        if codes.len() != n
+            || masked.len() != n
+            || codes
+                .iter()
+                .any(|code| *code as usize >= inner.config.codebook_size)
+        {
+            return Err(Error::Inference("invalid speech depth input".into()));
+        }
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            values.push(if masked[i] {
+                inner.mask.clone().reshape([1, h])
+            } else {
+                inner.codebooks[i].embedding.embed(&codes[i..i + 1])?
+            });
+        }
+        let mut x = h_proj.clone() + Tensor::cat(values, 0).reshape([1, n, h]);
+        let dtype = tensor::dtype(&x);
+        for layer in &inner.layers {
+            x = layer.forward(x, &mut layer.new_state(), 0, false);
+        }
+        x = inner.final_norm.forward(x, dtype);
+        let mut logits = Vec::with_capacity(reveal_books.len());
+        for &book_idx in reveal_books {
+            let book = &inner.codebooks[book_idx];
+            let value = x
+                .clone()
+                .slice([0..1, book_idx..book_idx + 1, 0..h])
+                .reshape([1, h]);
+            logits.push(book.embedding.logits(book.norm.forward(value, dtype)));
+        }
+        Ok(Tensor::cat(logits, 0))
     }
     #[cfg(feature = "rsi-capture")]
     pub fn snapshot_weights(&self) -> Vec<SwiGluBackup> {
-        self.layers.iter().map(Layer::snapshot_swiglu).collect()
+        self.read_inner()
+            .layers
+            .iter()
+            .map(Layer::snapshot_swiglu)
+            .collect()
     }
     #[cfg(feature = "rsi-capture")]
     pub fn restore_weights(&mut self, backups: &[SwiGluBackup]) -> Result<()> {
-        if backups.len() != self.layers.len() {
+        let mut inner = self.write_inner();
+        if backups.len() != inner.layers.len() {
             return Err(Error::Config(
                 "depth weight backup layer count mismatch".into(),
             ));
         }
-        for (layer, b) in self.layers.iter_mut().zip(backups.iter()) {
+        for (layer, b) in inner.layers.iter_mut().zip(backups.iter()) {
             layer.restore_swiglu(b);
         }
         Ok(())
     }
     #[cfg(feature = "rsi-capture")]
     pub fn layer_w2_col_norms(&self, layer: usize) -> Result<Vec<f32>> {
-        self.layers
+        self.read_inner()
+            .layers
             .get(layer)
             .ok_or_else(|| Error::Config("depth layer index out of range".into()))?
             .w2_col_norms()
     }
     #[cfg(feature = "rsi-capture")]
     pub fn snapshot_layer_host_base(&self, layer: usize) -> Result<SwiGluHostBase> {
-        self.layers
+        self.read_inner()
+            .layers
             .get(layer)
             .ok_or_else(|| Error::Config("depth layer index out of range".into()))?
             .snapshot_swiglu_host()
@@ -142,7 +270,8 @@ impl DepthDecoder {
         base: &SwiGluHostBase,
         lp: &DepthLayerPatch,
     ) -> Result<()> {
-        let layer = self
+        let mut inner = self.write_inner();
+        let layer = inner
             .layers
             .get_mut(lp.layer_idx)
             .ok_or_else(|| Error::Config("depth layer index out of range".into()))?;
@@ -155,7 +284,8 @@ impl DepthDecoder {
         )
     }
     pub fn apply_layer_patch(&mut self, lp: &DepthLayerPatch) -> Result<()> {
-        let layer = self
+        let mut inner = self.write_inner();
+        let layer = inner
             .layers
             .get_mut(lp.layer_idx)
             .ok_or_else(|| Error::Config("depth layer index out of range".into()))?;
@@ -188,29 +318,30 @@ impl DepthDecoder {
         count_neurons: bool,
         patch_layer0_delta: Option<Tensor<3>>,
     ) -> Result<DepthTraceResult> {
-        let c = &self.config.depth_config;
-        let n = self.config.num_codebooks;
+        let inner = self.read_inner();
+        let c = &inner.config.depth_config;
+        let n = inner.config.num_codebooks;
         let h = c.hidden_size;
-        if hidden.dims() != [1, self.config.text_config.hidden_size]
+        if hidden.dims() != [1, inner.config.text_config.hidden_size]
             || codes.len() != n
             || masked.len() != n
             || codes
                 .iter()
-                .any(|code| *code as usize >= self.config.codebook_size)
+                .any(|code| *code as usize >= inner.config.codebook_size)
         {
             return Err(Error::Inference("invalid speech depth input".into()));
         }
         let mut values = Vec::with_capacity(n);
         for i in 0..n {
             values.push(if masked[i] {
-                self.mask.clone().reshape([1, h])
+                inner.mask.clone().reshape([1, h])
             } else {
-                self.codebooks[i].embedding.embed(&codes[i..i + 1])?
+                inner.codebooks[i].embedding.embed(&codes[i..i + 1])?
             });
         }
-        let mut x = self
+        let mut x = inner
             .input
-            .forward(hidden.cast(self.precision.dtype()))
+            .forward(hidden.cast(inner.precision.dtype()))
             .reshape([1, n, h])
             + Tensor::cat(values, 0).reshape([1, n, h]);
         let dtype = tensor::dtype(&x);
@@ -218,7 +349,7 @@ impl DepthDecoder {
         let mut layer_out = Vec::new();
         let mut neuron_abs_sums = Vec::new();
         let mut delta0 = patch_layer0_delta;
-        for (li, layer) in self.layers.iter().enumerate() {
+        for (li, layer) in inner.layers.iter().enumerate() {
             let want_io = capture_layer == Some(li);
             let p_delta = if li == 0 { delta0.take() } else { None };
             let (next_x, cap) = layer.forward_with_depth_trace(
@@ -256,9 +387,9 @@ impl DepthDecoder {
                 }
             }
         }
-        x = self.final_norm.forward(x, dtype);
+        x = inner.final_norm.forward(x, dtype);
         let mut logits = Vec::with_capacity(n);
-        for (i, book) in self.codebooks.iter().enumerate() {
+        for (i, book) in inner.codebooks.iter().enumerate() {
             let value = x.clone().slice([0..1, i..i + 1, 0..h]).reshape([1, h]);
             logits.push(book.embedding.logits(book.norm.forward(value, dtype)));
         }
@@ -293,12 +424,13 @@ impl DepthDecoder {
         Option<Tensor<3>>,
         Vec<Tensor<1>>,
     )> {
-        let c = &self.config.depth_config;
-        let n = self.config.num_codebooks;
+        let inner = self.read_inner();
+        let c = &inner.config.depth_config;
+        let n = inner.config.num_codebooks;
         let h = c.hidden_size;
         let [f, w] = hidden.dims();
         if f == 0
-            || w != self.config.text_config.hidden_size
+            || w != inner.config.text_config.hidden_size
             || codes.len() != f
             || masked.len() != n
         {
@@ -309,15 +441,15 @@ impl DepthDecoder {
         let mut values = Vec::with_capacity(n);
         for i in 0..n {
             values.push(if masked[i] {
-                self.mask.clone().reshape([1, 1, h]).repeat_dim(0, f)
+                inner.mask.clone().reshape([1, 1, h]).repeat_dim(0, f)
             } else {
                 let ids: Vec<u32> = codes.iter().map(|row| row[i]).collect();
-                self.codebooks[i].embedding.embed(&ids)?.reshape([f, 1, h])
+                inner.codebooks[i].embedding.embed(&ids)?.reshape([f, 1, h])
             });
         }
-        let mut x = self
+        let mut x = inner
             .input
-            .forward(hidden.clone().cast(self.precision.dtype()))
+            .forward(hidden.clone().cast(inner.precision.dtype()))
             .reshape([f, n, h])
             + Tensor::cat(values, 1);
         let dtype = tensor::dtype(&x);
@@ -325,7 +457,7 @@ impl DepthDecoder {
         let mut out_t = None;
         let mut neu_tensors = Vec::new();
 
-        for (li, layer) in self.layers.iter().enumerate() {
+        for (li, layer) in inner.layers.iter().enumerate() {
             let want_io = capture_layer == Some(li);
             let (next_x, cap) = layer.forward_with_depth_trace(
                 x,
@@ -350,9 +482,9 @@ impl DepthDecoder {
             }
         }
         let logp_opt = if book_start < n {
-            x = self.final_norm.forward(x, dtype);
+            x = inner.final_norm.forward(x, dtype);
             let mut lps = Vec::with_capacity(n - book_start);
-            for (i, book) in self.codebooks.iter().enumerate().skip(book_start) {
+            for (i, book) in inner.codebooks.iter().enumerate().skip(book_start) {
                 let value = x.clone().slice([0..f, i..i + 1, 0..h]).reshape([f, h]);
                 let book_logits = book.embedding.logits(book.norm.forward(value, dtype));
                 lps.push(log_softmax(book_logits.cast(FloatDType::F32), 1));
@@ -368,7 +500,7 @@ impl DepthDecoder {
     /// only 3 GPU forward passes, returning stacked GPU FP32 log-probs `[F * 24, codebook_size]`.
     #[cfg(feature = "rsi-capture")]
     pub fn eval_3pass_logp_gpu(&self, hidden: &Tensor<2>, codes: &[Vec<u32>]) -> Result<Tensor<2>> {
-        let n = self.config.num_codebooks;
+        let n = self.num_codebooks();
         let masks: [Vec<bool>; 3] = [
             vec![true; n],
             (0..n).map(|i| i >= n / 3).collect(),
@@ -393,7 +525,7 @@ impl DepthDecoder {
         codes: &[Vec<u32>],
         layer_idx: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let n = self.config.num_codebooks;
+        let n = self.num_codebooks();
         let masks: [Vec<bool>; 3] = [
             vec![true; n],
             (0..n).map(|i| i >= n / 3).collect(),
@@ -427,14 +559,15 @@ impl DepthDecoder {
         hidden: &Tensor<2>,
         codes: &[Vec<u32>],
     ) -> Result<(Vec<Vec<f64>>, usize)> {
-        let n = self.config.num_codebooks;
+        let n = self.num_codebooks();
+        let layer_count = self.layer_count();
         let f = codes.len();
         let masks: [Vec<bool>; 3] = [
             vec![true; n],
             (0..n).map(|i| i >= n / 3).collect(),
             (0..n).map(|i| i >= (2 * n) / 3).collect(),
         ];
-        let mut accum: Vec<Option<Tensor<1>>> = vec![None; self.layers.len()];
+        let mut accum: Vec<Option<Tensor<1>>> = vec![None; layer_count];
         for p in 0..3 {
             let (_, _, _, neu) =
                 self.forward_batch_pass(hidden, codes, &masks[p], n, None, true)?;
@@ -445,7 +578,7 @@ impl DepthDecoder {
                 });
             }
         }
-        let mut out = Vec::with_capacity(self.layers.len());
+        let mut out = Vec::with_capacity(layer_count);
         for opt in accum {
             let raw = opt
                 .expect("neuron sum tensor")
@@ -509,53 +642,22 @@ impl DepthDecoder {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            config,
-            precision,
-            input,
-            mask,
-            layers,
-            final_norm,
-            codebooks,
+            inner: Arc::new(RwLock::new(DepthInner {
+                config,
+                precision,
+                input,
+                mask,
+                layers,
+                final_norm,
+                codebooks,
+            })),
         })
     }
     /// Logits `[num_codebooks, codebook_size]`. Masked slots use the learned mask embedding.
     pub fn logits(&self, hidden: Tensor<2>, codes: &[u32], masked: &[bool]) -> Result<Tensor<2>> {
-        let c = &self.config.depth_config;
-        let n = self.config.num_codebooks;
-        let h = c.hidden_size;
-        if hidden.dims() != [1, self.config.text_config.hidden_size]
-            || codes.len() != n
-            || masked.len() != n
-            || codes
-                .iter()
-                .any(|code| *code as usize >= self.config.codebook_size)
-        {
-            return Err(Error::Inference("invalid speech depth input".into()));
-        }
-        let mut values = Vec::with_capacity(n);
-        for i in 0..n {
-            values.push(if masked[i] {
-                self.mask.clone().reshape([1, h])
-            } else {
-                self.codebooks[i].embedding.embed(&codes[i..i + 1])?
-            });
-        }
-        let mut x = self
-            .input
-            .forward(hidden.cast(self.precision.dtype()))
-            .reshape([1, n, h])
-            + Tensor::cat(values, 0).reshape([1, n, h]);
-        let dtype = tensor::dtype(&x);
-        for layer in &self.layers {
-            x = layer.forward(x, &mut layer.new_state(), 0, false);
-        }
-        x = self.final_norm.forward(x, dtype);
-        let mut logits = Vec::with_capacity(n);
-        for (i, book) in self.codebooks.iter().enumerate() {
-            let value = x.clone().slice([0..1, i..i + 1, 0..h]).reshape([1, h]);
-            logits.push(book.embedding.logits(book.norm.forward(value, dtype)));
-        }
-        Ok(Tensor::cat(logits, 0))
+        let h_proj = self.project_hidden(hidden)?;
+        let all_books: Vec<usize> = (0..self.num_codebooks()).collect();
+        self.pass_logits_selected(&h_proj, codes, masked, &all_books)
     }
 
     /// Sum masked codebook cross-entropies for one teacher-forced frame.
@@ -640,7 +742,8 @@ impl DepthDecoder {
         mut draw: impl FnMut() -> f64,
     ) -> Result<Vec<u32>> {
         sampling.validate()?;
-        let count = self.config.num_codebooks;
+        let count = self.num_codebooks();
+        let vocab = self.codebook_size();
         let mut seen = vec![false; count];
         if order.len() != count
             || order
@@ -648,35 +751,34 @@ impl DepthDecoder {
                 .any(|&i| i >= count || std::mem::replace(&mut seen[i], true))
             || schedule.contains(&0)
             || schedule.iter().try_fold(0usize, |a, &b| a.checked_add(b)) != Some(count)
-            || history.iter().any(|frame| {
-                frame.len() != count
-                    || frame
-                        .iter()
-                        .any(|&v| v as usize >= self.config.codebook_size)
-            })
+            || history
+                .iter()
+                .any(|frame| frame.len() != count || frame.iter().any(|&v| v as usize >= vocab))
         {
             return Err(Error::Inference(
                 "invalid speech codebook reveal order or schedule".into(),
             ));
         }
+        // Hoist depth_linear once per frame and project only the `take` codebooks revealed each pass.
+        let h_proj = self.project_hidden(hidden)?;
         let mut codes = vec![0; count];
         let mut masked = vec![true; count];
         let mut offset = 0;
         for &take in schedule {
+            let reveal_books = &order[offset..offset + take];
             let logits = self
-                .logits(hidden.clone(), &codes, &masked)?
+                .pass_logits_selected(&h_proj, &codes, &masked, reveal_books)?
                 .into_data()
                 .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| Error::Inference(format!("speech code logits: {e}")))?;
-            for &book in &order[offset..offset + take] {
-                let row = &logits
-                    [book * self.config.codebook_size..(book + 1) * self.config.codebook_size];
+            for (slot, &book) in reveal_books.iter().enumerate() {
+                let row = &logits[slot * vocab..(slot + 1) * vocab];
                 let book_history: Vec<u32> = history.iter().map(|frame| frame[book]).collect();
                 let value = if sampling.is_sampling() { draw() } else { 0.0 };
                 codes[book] = sampling.sample_with_draw(row, &book_history, value)?;
             }
-            for &book in &order[offset..offset + take] {
+            for &book in reveal_books {
                 masked[book] = false;
             }
             offset += take;

@@ -28,6 +28,7 @@ mod speech_handoff;
 mod speech_inbox;
 mod speech_learning_cli;
 mod speech_native_queue;
+mod speech_synth_stream;
 mod stable_metal;
 mod stable_text;
 mod stop_barrier;
