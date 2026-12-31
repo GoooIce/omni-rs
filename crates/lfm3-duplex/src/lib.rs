@@ -68,14 +68,14 @@ pub use background_tasks::{
     DEFAULT_BACKEND_TIMEOUT_SECS, PendingAnnouncement,
 };
 pub use clause_audio::{
-    ClauseAudioConfig, ClauseSplitPolicy, DEFAULT_CLAUSE_MAX_CHARS, DEFAULT_COMMA_PAUSE_MS,
-    DEFAULT_ESCALATION_CLAUSE_MAX_CHARS, DEFAULT_ESCALATION_FIRST_CLAUSE_MAX_CHARS,
-    DEFAULT_FILLER_CROSSFADE_MS, DEFAULT_FIRST_CLAUSE_MAX_CHARS, DEFAULT_SENTENCE_PAUSE_MS,
-    MAX_INTER_CLAUSE_PAUSE_MS, SpeakMode, crossfade_pcm_transition,
-    ends_with_prohibited_zh_boundary, ends_with_prohibited_zh_boundary_with_harness,
-    find_clause_split_byte, find_clause_split_byte_with_harness,
-    inter_clause_pause_samples_with_harness, should_cut_clause, should_cut_clause_for_harness,
-    should_cut_clause_with_harness,
+    CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES, ClauseAudioConfig, ClauseSplitPolicy,
+    DEFAULT_CLAUSE_MAX_CHARS, DEFAULT_COMMA_PAUSE_MS, DEFAULT_ESCALATION_CLAUSE_MAX_CHARS,
+    DEFAULT_ESCALATION_FIRST_CLAUSE_MAX_CHARS, DEFAULT_FILLER_CROSSFADE_MS,
+    DEFAULT_FIRST_CLAUSE_MAX_CHARS, DEFAULT_SENTENCE_PAUSE_MS, MAX_INTER_CLAUSE_PAUSE_MS,
+    SpeakMode, crossfade_pcm_transition, ends_with_prohibited_zh_boundary,
+    ends_with_prohibited_zh_boundary_with_harness, find_clause_split_byte,
+    find_clause_split_byte_with_harness, inter_clause_pause_samples_with_harness,
+    should_cut_clause, should_cut_clause_for_harness, should_cut_clause_with_harness,
 };
 pub use error::{DuplexError, Result};
 pub use eval_io::{
@@ -154,9 +154,9 @@ pub use p1a_server::{
     run_live_native_session_with_transport, serve_p1a,
 };
 pub use p1a_stepper::{
-    EncodedAudioChunk, ExternalStreamInput, FrontCheckpointOp, P1aCoreMode, P1aCoreStepper,
-    P1aFrontModel, P1aGateScorer, SoftDuckState, SpeakAdvanceRequest, SpeakEndDisposition,
-    SpeakEndKvAction, SpeakEndOutcome, SpeakTurnRequest,
+    ChunkStageTimings, EncodedAudioChunk, ExternalStreamInput, FrontCheckpointOp, P1aCoreMode,
+    P1aCoreStepper, P1aFrontModel, P1aGateScorer, SLOW_CHUNK_THRESHOLD_MS, SoftDuckState,
+    SpeakAdvanceRequest, SpeakEndDisposition, SpeakEndKvAction, SpeakEndOutcome, SpeakTurnRequest,
 };
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,

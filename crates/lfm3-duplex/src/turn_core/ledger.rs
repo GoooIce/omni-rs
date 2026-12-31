@@ -17,7 +17,7 @@ use crate::{
     live_session::{LiveP1aChunkOutput, LiveUserTranscript},
     p1a_event_log::{InterfaceMismatchKind, TimrBucket},
     p1a_protocol::{AsyncTaskStatus, ToolExecMode, ToolSideEffect},
-    p1a_stepper::{KvCompactionStats, KvRebuildMode},
+    p1a_stepper::{KvCompactionStats, KvRebuildMode, SLOW_CHUNK_THRESHOLD_MS},
     protocol::AUDIO_OUT_SAMPLE_RATE,
     tool_router::ToolRoutingMode,
 };
@@ -221,6 +221,14 @@ pub struct KvCompactionMeta {
     pub rebuild_mode: StringCopyMode,
     pub prefill_tokens: usize,
     pub rebuild_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reprime_ms: Option<f64>,
 }
 
 /// Serializable mirror of [`KvRebuildMode`].
@@ -271,6 +279,10 @@ impl From<KvCompactionStats> for KvCompactionMeta {
             rebuild_mode: stats.rebuild_mode.into(),
             prefill_tokens: stats.prefill_tokens,
             rebuild_ms: stats.rebuild_ms,
+            restore_ms: stats.restore_ms,
+            prefill_ms: stats.prefill_ms,
+            snapshot_ms: stats.snapshot_ms,
+            reprime_ms: stats.reprime_ms,
         }
     }
 }
@@ -629,6 +641,19 @@ pub enum DuplexEvent {
         mismatch_kind: InterfaceMismatchKind,
         detail_code: String,
     },
+    /// Lightweight observability audit event emitted when a single 160 ms chunk step exceeds
+    /// `SLOW_CHUNK_THRESHOLD_MS` (`160.0 ms`), recording available sub-stage timings.
+    SlowChunk {
+        chunk_index: u64,
+        turn_id: u64,
+        turn_epoch: u64,
+        mode: String,
+        step_ms: f64,
+        encode_ms: Option<f64>,
+        lm_ms: Option<f64>,
+        kv_ms: Option<f64>,
+        event: Option<String>,
+    },
     /// Forward-compatible catch-all for unrecognized historical/future `events.jsonl` rows.
     Custom {
         event: String,
@@ -683,6 +708,7 @@ impl DuplexEvent {
             Self::SessionSummaryFailed { .. } => "session_summary_failed",
             Self::UplinkDroppedChunks { .. } => "uplink_dropped_chunks",
             Self::InterfaceMismatch { .. } => "interface_mismatch",
+            Self::SlowChunk { .. } => "slow_chunk",
             Self::Custom { event, .. } => event.as_str(),
         }
     }
@@ -920,6 +946,18 @@ impl DuplexEvent {
                     payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
                     payload["prefill_tokens"] = json!(stats.prefill_tokens);
                     payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                    if let Some(v) = stats.restore_ms {
+                        payload["restore_ms"] = json!(v);
+                    }
+                    if let Some(v) = stats.prefill_ms {
+                        payload["prefill_ms"] = json!(v);
+                    }
+                    if let Some(v) = stats.snapshot_ms {
+                        payload["snapshot_ms"] = json!(v);
+                    }
+                    if let Some(v) = stats.reprime_ms {
+                        payload["reprime_ms"] = json!(v);
+                    }
                 }
                 payload
             }
@@ -944,6 +982,18 @@ impl DuplexEvent {
                     payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
                     payload["prefill_tokens"] = json!(stats.prefill_tokens);
                     payload["rebuild_ms"] = json!(stats.rebuild_ms);
+                    if let Some(v) = stats.restore_ms {
+                        payload["restore_ms"] = json!(v);
+                    }
+                    if let Some(v) = stats.prefill_ms {
+                        payload["prefill_ms"] = json!(v);
+                    }
+                    if let Some(v) = stats.snapshot_ms {
+                        payload["snapshot_ms"] = json!(v);
+                    }
+                    if let Some(v) = stats.reprime_ms {
+                        payload["reprime_ms"] = json!(v);
+                    }
                 }
                 payload
             }
@@ -1368,6 +1418,38 @@ impl DuplexEvent {
                 "mismatch_kind": mismatch_kind.as_str(),
                 "detail_code": detail_code,
             }),
+            Self::SlowChunk {
+                chunk_index,
+                turn_id,
+                turn_epoch,
+                mode,
+                step_ms,
+                encode_ms,
+                lm_ms,
+                kv_ms,
+                event,
+            } => {
+                let mut payload = json!({
+                    "chunk_index": chunk_index,
+                    "turn_id": turn_id,
+                    "turn_epoch": turn_epoch,
+                    "mode": mode,
+                    "step_ms": step_ms,
+                });
+                if let Some(v) = encode_ms {
+                    payload["encode_ms"] = json!(v);
+                }
+                if let Some(v) = lm_ms {
+                    payload["lm_ms"] = json!(v);
+                }
+                if let Some(v) = kv_ms {
+                    payload["kv_ms"] = json!(v);
+                }
+                if let Some(ev) = event {
+                    payload["event"] = json!(ev);
+                }
+                payload
+            }
             Self::Custom { data, .. } => data.clone(),
         }
     }
@@ -1604,6 +1686,17 @@ impl DuplexEvent {
                     detail_code: str_field("detail_code"),
                 }
             }
+            "slow_chunk" => Self::SlowChunk {
+                chunk_index: u64_field("chunk_index"),
+                turn_id: u64_field("turn_id"),
+                turn_epoch: u64_field("turn_epoch"),
+                mode: str_field("mode"),
+                step_ms: f64_field("step_ms"),
+                encode_ms: data.get("encode_ms").and_then(Value::as_f64),
+                lm_ms: data.get("lm_ms").and_then(Value::as_f64),
+                kv_ms: data.get("kv_ms").and_then(Value::as_f64),
+                event: opt_str("event"),
+            },
             "job_promoted" => Self::JobPromoted {
                 job_id: str_field("job_id"),
                 turn_id: u64_field("turn_id"),
@@ -1676,6 +1769,10 @@ fn parse_kv_compaction_meta(data: &Value) -> Option<KvCompactionMeta> {
             .get("rebuild_ms")
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
+        restore_ms: data.get("restore_ms").and_then(Value::as_f64),
+        prefill_ms: data.get("prefill_ms").and_then(Value::as_f64),
+        snapshot_ms: data.get("snapshot_ms").and_then(Value::as_f64),
+        reprime_ms: data.get("reprime_ms").and_then(Value::as_f64),
     })
 }
 
@@ -1913,6 +2010,20 @@ pub(crate) fn chunk_output_to_duplex_events(
             turn_epoch: out.turn_epoch,
             mismatch_kind: mismatch.mismatch_kind,
             detail_code: mismatch.detail_code.clone(),
+        });
+    }
+
+    if out.latency_ms > SLOW_CHUNK_THRESHOLD_MS {
+        events.push(DuplexEvent::SlowChunk {
+            chunk_index: out.chunk_index,
+            turn_id: out.turn_id,
+            turn_epoch: out.turn_epoch,
+            mode: out.state.as_str().to_string(),
+            step_ms: out.latency_ms,
+            encode_ms: out.stage_timings.encode_ms,
+            lm_ms: out.stage_timings.lm_ms,
+            kv_ms: out.stage_timings.kv_ms,
+            event: out.event.clone(),
         });
     }
 

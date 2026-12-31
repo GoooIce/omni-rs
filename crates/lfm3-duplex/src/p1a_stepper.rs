@@ -27,9 +27,9 @@ use crate::{
     },
     background_tasks::{PROACTIVE_ANNOUNCEMENT_IDLE_MS, PendingAnnouncement},
     clause_audio::{
-        ClauseAudioConfig, ClausePlaybackQueue, DEFAULT_CLAUSE_MAX_CHARS,
-        DEFAULT_FILLER_CROSSFADE_MS, DEFAULT_FIRST_CLAUSE_MAX_CHARS, SpeakMode,
-        crossfade_pcm_transition,
+        CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES, ClauseAudioConfig, ClausePlaybackQueue,
+        DEFAULT_CLAUSE_MAX_CHARS, DEFAULT_FILLER_CROSSFADE_MS, DEFAULT_FIRST_CLAUSE_MAX_CHARS,
+        SpeakMode, crossfade_pcm_transition,
     },
     error::{DuplexError, Result},
     eval_io::{ChunkDecisionKind, round3},
@@ -51,6 +51,22 @@ use crate::{
 /// when `Speaker gate` is disabled (`3` chunks = `480 ms`). Dynamically expanded to `>= 6` chunks
 /// (`960 ms`) when `Speaker gate` Soft-Duck is enabled.
 pub const BARGE_RING_CAPACITY: usize = 3;
+
+/// Per-chunk real-time budget threshold (`160.0 ms`); steps exceeding this emit a lightweight
+/// `slow_chunk` audit event to `events.jsonl` with available sub-stage timings.
+pub const SLOW_CHUNK_THRESHOLD_MS: f64 = 160.0;
+
+/// Per-chunk sub-stage wall-clock timing breakdown (`ms`) captured during `P1aCoreStepper`
+/// stepping for `slow_chunk` observability when `step_ms > SLOW_CHUNK_THRESHOLD_MS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChunkStageTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lm_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_ms: Option<f64>,
+}
 
 /// Per-turn TTFA telemetry recorded on each `SPEAK_ONSET`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +120,14 @@ pub struct KvCompactionStats {
     pub rebuild_mode: KvRebuildMode,
     pub prefill_tokens: usize,
     pub rebuild_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reprime_ms: Option<f64>,
 }
 
 /// Versioned snapshot of compacted history and optional `Session summary` supplied to
@@ -702,6 +726,35 @@ struct StepAccum {
     tool_call_xml: Option<String>,
     completed_clauses: Vec<CompletedClauseStats>,
     is_clause_audio_chunk: bool,
+    lm_ms_acc: f64,
+    has_lm_ms: bool,
+    kv_ms_acc: f64,
+    has_kv_ms: bool,
+}
+
+impl StepAccum {
+    fn add_lm_ms(&mut self, ms: f64) {
+        self.lm_ms_acc += ms;
+        self.has_lm_ms = true;
+    }
+
+    fn add_kv_ms(&mut self, ms: f64) {
+        self.kv_ms_acc += ms;
+        self.has_kv_ms = true;
+    }
+
+    fn to_stage_timings(&self, encode_ms: Option<f64>) -> ChunkStageTimings {
+        let kv_ms = if self.has_kv_ms {
+            Some(round3(self.kv_ms_acc))
+        } else {
+            self.kv_compaction.map(|s| s.rebuild_ms)
+        };
+        ChunkStageTimings {
+            encode_ms,
+            lm_ms: self.has_lm_ms.then(|| round3(self.lm_ms_acc)),
+            kv_ms,
+        }
+    }
 }
 
 impl Default for StepAccum {
@@ -720,6 +773,10 @@ impl Default for StepAccum {
             tool_call_xml: None,
             completed_clauses: Vec::new(),
             is_clause_audio_chunk: false,
+            lm_ms_acc: 0.0,
+            has_lm_ms: false,
+            kv_ms_acc: 0.0,
+            has_kv_ms: false,
         }
     }
 }
@@ -752,6 +809,7 @@ pub struct P1aStepOutput {
     pub kv_compaction: Option<KvCompactionStats>,
     pub gate_latency_ms: Option<f64>,
     pub latency_ms: f64,
+    pub stage_timings: ChunkStageTimings,
     pub tool_call_xml: Option<String>,
     pub cancelled_external_speak: Option<ExternalSpeakCancellation>,
     /// Populated with onset `h_t` hidden state vector when `pre_speak_intercept` intercepts
@@ -1167,9 +1225,13 @@ where
                 reprime_audio_encoder,
             },
         };
+        let t_kv = Instant::now();
         let outcome = self
             .front
             .finish_speak(SpeakEndDisposition::NaturalEnd { kv_action: end_kv })?;
+        if !matches!(kv_action, TurnEndKvAction::DeferCompaction) {
+            acc.add_kv_ms(t_kv.elapsed().as_secs_f64() * 1000.0);
+        }
         if matches!(kv_action, TurnEndKvAction::CompactNow { .. }) {
             acc.kv_compacted = true;
             if let Some(stats) = outcome.kv_compaction {
@@ -1195,6 +1257,7 @@ where
             speak_mode: self.speak_mode,
             clause_cfg: self.clause_audio_cfg,
         })?;
+        acc.add_kv_ms(t_onset0.elapsed().as_secs_f64() * 1000.0);
         acc.kv_compacted = true;
         acc.kv_compaction = stats;
         acc.events.push(json!({
@@ -1290,6 +1353,7 @@ where
                     speak_mode: self.speak_mode,
                     clause_cfg: self.clause_audio_cfg,
                 })?;
+                acc.add_kv_ms(t0.elapsed().as_secs_f64() * 1000.0);
                 acc.kv_compacted = true;
                 acc.kv_compaction = stats;
                 acc.events.push(json!({
@@ -1312,6 +1376,7 @@ where
                     speak_mode: self.speak_mode,
                     clause_cfg: self.clause_audio_cfg,
                 })?;
+                acc.add_kv_ms(t0.elapsed().as_secs_f64() * 1000.0);
                 acc.kv_compacted = true;
                 acc.kv_compaction = stats;
                 acc.events.push(json!({
@@ -1334,6 +1399,7 @@ where
         self.commit_step_audio_reference(false, acc.audio_pcm_24k.as_deref());
         self.front.sync_device()?;
         let latency_ms = round3(t_chunk0.elapsed().as_secs_f64() * 1000.0);
+        let stage_timings = acc.to_stage_timings(None);
         let rms_db = self.acoustic.acoustic_state().prev_rms_db;
         let snr_db = self.acoustic.acoustic_state().last_snr_db;
         let acoustic_trace = AcousticTrace {
@@ -1372,6 +1438,7 @@ where
             kv_compaction: acc.kv_compaction,
             gate_latency_ms: None,
             latency_ms,
+            stage_timings,
             tool_call_xml: if allow_tool_call_xml {
                 acc.tool_call_xml
             } else {
@@ -1577,6 +1644,7 @@ where
             kv_compaction: None,
             gate_latency_ms: None,
             latency_ms: 0.0,
+            stage_timings: ChunkStageTimings::default(),
             tool_call_xml: None,
             cancelled_external_speak: None,
             pre_speak_onset_h_t: None,
@@ -1680,7 +1748,11 @@ where
         soft_duck: SoftDuckState,
         acc: &mut StepAccum,
     ) -> Result<Option<PlaybackGainDirective>> {
-        let max_frames = self.gates.config().max_asst_audio_frames_per_turn;
+        let max_frames = match self.speak_mode {
+            SpeakMode::Interleaved => self.gates.config().max_asst_audio_frames_per_turn,
+            SpeakMode::ClauseAudio => CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES,
+        };
+        let t_lm = Instant::now();
         let step = self.front.advance_speak_chunk(SpeakAdvanceRequest {
             speak_mode: self.speak_mode,
             clause_cfg: self.clause_audio_cfg,
@@ -1689,6 +1761,7 @@ where
             measure_ttfa_t0,
             soft_duck,
         })?;
+        acc.add_lm_ms(t_lm.elapsed().as_secs_f64() * 1000.0);
         self.last_clause_index = step.clause_index;
 
         if let Some(raw_xml) = step.tool_call_xml {
@@ -1753,7 +1826,7 @@ where
             acc.events.push(json!({
                 "chunk": chunk_index,
                 "ms": chunk_index * u64::from(CHUNK_MS),
-                "event": if step.turn_done { "UTTERANCE_EOS" } else { "UTTERANCE_MAXLEN_STOP" },
+                "event": if step.hit_max_frames { "UTTERANCE_MAXLEN_STOP" } else { "UTTERANCE_EOS" },
                 "turn_frames": step.turn_audio_frames,
             }));
             return Ok(gain_restore);
@@ -1850,6 +1923,7 @@ where
         let mut barge_in_spoken_prefix: Option<String> = None;
         let mut playback_gain: Option<PlaybackGainDirective> = None;
         let mut acoustic_trace = prepared.to_listening_trace();
+        let mut encode_ms: Option<f64> = None;
 
         if self.mode == P1aCoreMode::Listening {
             if let ListenDisposition::SuppressMediaEcho {
@@ -1882,10 +1956,12 @@ where
                     "media_resid_rms_db": (f64::from(media_resid_rms_db) * 10.0).round() / 10.0,
                 }));
             } else {
+                let t_enc = Instant::now();
                 let cur_proj = self
                     .front
                     .encode_audio_chunk(&prepared.pcm_16k, is_last, false)?
                     .embed;
+                encode_ms = Some(round3(t_enc.elapsed().as_secs_f64() * 1000.0));
 
                 if !is_speech && self.bc_pending_chunks_left == 0 {
                     self.continuous_idle_ms =
@@ -1936,9 +2012,11 @@ where
                                 event_name,
                                 reset_acoustic_turn,
                             } => {
+                                let t_kv = Instant::now();
                                 let _ = self
                                     .front
                                     .apply_checkpoint(FrontCheckpointOp::ResetPrefill)?;
+                                acc.add_kv_ms(t_kv.elapsed().as_secs_f64() * 1000.0);
                                 self.listen_state.fill(0.0);
                                 self.listen_sm.reset_turn();
                                 self.acoustic.reset_turn_keep_noise_floor();
@@ -1957,11 +2035,13 @@ where
                                 reset_listen_gate,
                             } => {
                                 let payload = self.compacted_history_payload();
+                                let t_kv = Instant::now();
                                 let stats =
                                     self.front.apply_checkpoint(FrontCheckpointOp::Compact {
                                         payload: &payload,
                                         reprime_audio_encoder: false,
                                     })?;
+                                acc.add_kv_ms(t_kv.elapsed().as_secs_f64() * 1000.0);
                                 acc.kv_compacted = true;
                                 acc.kv_compaction = stats;
                                 if reset_listen_gate {
@@ -1985,7 +2065,9 @@ where
                                 self.listen_sm.reset_turn();
                                 while let Some((pre_proj, pre_ac)) = self.idle_pre_roll.pop_front()
                                 {
+                                    let t_lm = Instant::now();
                                     let h_pre_vec = self.front.step_listening_audio(&pre_proj)?;
+                                    acc.add_lm_ms(t_lm.elapsed().as_secs_f64() * 1000.0);
                                     let _ = self.gates.score_listen(
                                         &h_pre_vec,
                                         &pre_ac,
@@ -1996,7 +2078,9 @@ where
                             ListeningPreAction::Normal | ListeningPreAction::PauseKvWrites => {}
                         }
 
+                        let t_lm = Instant::now();
                         let h_vec = self.front.step_listening_audio(&cur_proj)?;
+                        acc.add_lm_ms(t_lm.elapsed().as_secs_f64() * 1000.0);
 
                         if self.use_offline_idle_compact() {
                             let ac = self.acoustic.acoustic_state();
@@ -2010,9 +2094,11 @@ where
                                 >= self.gates.config().idle_compact_silent_chunks
                                 && self.bc_pending_chunks_left == 0
                             {
+                                let t_kv = Instant::now();
                                 let _ = self
                                     .front
                                     .apply_checkpoint(FrontCheckpointOp::ResetPrefill)?;
+                                acc.add_kv_ms(t_kv.elapsed().as_secs_f64() * 1000.0);
                                 self.pure_silent_listen_chunks = 0;
                                 self.listen_state.fill(0.0);
                                 self.listen_sm.reset_turn();
@@ -2075,6 +2161,7 @@ where
                                         speak_mode: self.speak_mode,
                                         clause_cfg: self.clause_audio_cfg,
                                     })?;
+                                    acc.add_lm_ms(t_onset0.elapsed().as_secs_f64() * 1000.0);
                                     acc.events.push(json!({
                                         "chunk": chunk_index,
                                         "ms": chunk_index * u64::from(CHUNK_MS),
@@ -2172,9 +2259,11 @@ where
             self.continuous_idle_ms = 0;
             // SPEAKING: maintain dynamically sized ring buffer (`3` chunks default, `>= 6` chunks
             // when `Speaker gate` Soft-Duck is enabled) & monitor post-projector `BargeInGateV2`.
+            let t_enc = Instant::now();
             let encoded = self
                 .front
                 .encode_audio_chunk(&prepared.pcm_16k, is_last, true)?;
+            encode_ms = Some(round3(t_enc.elapsed().as_secs_f64() * 1000.0));
             let cur_proj = encoded.embed;
             let ring_cap = self.barge_ring_capacity();
             while self.pending_user_audio.len() >= ring_cap {
@@ -2274,12 +2363,16 @@ where
                                     reprime_audio_encoder,
                                 },
                             };
+                            let t_kv = Instant::now();
                             let end =
                                 self.front
                                     .finish_speak(SpeakEndDisposition::CommitBargeIn {
                                         speak_mode: self.speak_mode,
                                         kv_action,
                                     })?;
+                            if !matches!(outcome.kv_action, TurnEndKvAction::DeferCompaction) {
+                                acc.add_kv_ms(t_kv.elapsed().as_secs_f64() * 1000.0);
+                            }
                             if matches!(outcome.kv_action, TurnEndKvAction::CompactNow { .. }) {
                                 acc.kv_compacted = true;
                                 acc.kv_compaction = end.kv_compaction;
@@ -2330,6 +2423,7 @@ where
                                 },
                                 _ => SpeakEndKvAction::DeferCompaction,
                             };
+                            let t_kv = Instant::now();
                             let end =
                                 self.front
                                     .finish_speak(SpeakEndDisposition::CommitBargeIn {
@@ -2337,6 +2431,7 @@ where
                                         kv_action,
                                     })?;
                             if matches!(outcome.kv_action, TurnEndKvAction::CompactNow { .. }) {
+                                acc.add_kv_ms(t_kv.elapsed().as_secs_f64() * 1000.0);
                                 acc.kv_compacted = true;
                                 acc.kv_compaction = end.kv_compaction;
                             }
@@ -2374,11 +2469,13 @@ where
                             } = outcome.kv_action
                             {
                                 let payload = self.compacted_history_payload();
+                                let t_kv = Instant::now();
                                 let stats =
                                     self.front.apply_checkpoint(FrontCheckpointOp::Compact {
                                         payload: &payload,
                                         reprime_audio_encoder,
                                     })?;
+                                acc.add_kv_ms(t_kv.elapsed().as_secs_f64() * 1000.0);
                                 acc.kv_compacted = true;
                                 acc.kv_compaction = stats;
                             }
@@ -2410,7 +2507,9 @@ where
                         .skip(skip)
                         .zip(self.pending_user_ac.iter().skip(skip))
                     {
+                        let t_lm = Instant::now();
                         let h_r_vec = self.front.step_listening_audio(r_emb)?;
+                        acc.add_lm_ms(t_lm.elapsed().as_secs_f64() * 1000.0);
                         let _ = self
                             .gates
                             .score_listen(&h_r_vec, r_ac, &mut self.listen_state)?;
@@ -2506,6 +2605,7 @@ where
 
         self.front.sync_device()?;
         let latency_ms = round3(t_chunk0.elapsed().as_secs_f64() * 1000.0);
+        let stage_timings = acc.to_stage_timings(encode_ms);
 
         Ok(P1aStepOutput {
             chunk_index,
@@ -2533,6 +2633,7 @@ where
             kv_compaction: acc.kv_compaction,
             gate_latency_ms,
             latency_ms,
+            stage_timings,
             tool_call_xml: acc.tool_call_xml,
             cancelled_external_speak,
             pre_speak_onset_h_t,
@@ -2601,9 +2702,11 @@ pub struct ScriptedSpeakStep {
     pub pcm_amplitude: f32,
     pub custom_pcm_24k: Option<Vec<f32>>,
     pub turn_done: bool,
+    pub hit_max_frames: bool,
     pub hit_im_end: bool,
     pub extra_buffered_clause_samples: usize,
     pub tool_call_xml: Option<String>,
+    pub completed_clauses: Vec<CompletedClauseStats>,
 }
 
 impl ScriptedSpeakStep {
@@ -2614,9 +2717,11 @@ impl ScriptedSpeakStep {
             pcm_amplitude: 0.2,
             custom_pcm_24k: None,
             turn_done,
+            hit_max_frames: false,
             hit_im_end: turn_done,
             extra_buffered_clause_samples: 0,
             tool_call_xml: None,
+            completed_clauses: Vec::new(),
         }
     }
 
@@ -2627,14 +2732,26 @@ impl ScriptedSpeakStep {
             pcm_amplitude: 0.0,
             custom_pcm_24k: None,
             turn_done: true,
+            hit_max_frames: false,
             hit_im_end: true,
             extra_buffered_clause_samples: 0,
             tool_call_xml: Some(raw_xml.into()),
+            completed_clauses: Vec::new(),
         }
     }
 
     pub fn with_pcm_24k(mut self, pcm_24k: Vec<f32>) -> Self {
         self.custom_pcm_24k = Some(pcm_24k);
+        self
+    }
+
+    pub fn with_hit_max_frames(mut self, hit_max_frames: bool) -> Self {
+        self.hit_max_frames = hit_max_frames;
+        self
+    }
+
+    pub fn with_completed_clauses(mut self, completed_clauses: Vec<CompletedClauseStats>) -> Self {
+        self.completed_clauses = completed_clauses;
         self
     }
 }
@@ -2949,6 +3066,10 @@ impl InMemoryP1aFrontModel {
                 KvRebuildMode::Full => payload.entries.len() * 20 + 64,
             },
             rebuild_ms: 0.1,
+            restore_ms: Some(0.02),
+            prefill_ms: Some(0.05),
+            snapshot_ms: Some(0.02),
+            reprime_ms: Some(if reprime_audio_encoder { 0.01 } else { 0.0 }),
         };
         self.last_kv_compaction = Some(stats);
         stats
@@ -3116,6 +3237,10 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                     rebuild_mode: KvRebuildMode::Incremental,
                     prefill_tokens: 24,
                     rebuild_ms: 0.1,
+                    restore_ms: Some(0.02),
+                    prefill_ms: Some(0.06),
+                    snapshot_ms: Some(0.02),
+                    reprime_ms: Some(0.0),
                 };
                 self.last_kv_compaction = Some(stats);
                 self.open_model_utterance_internal();
@@ -3130,6 +3255,10 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                     rebuild_mode: KvRebuildMode::PrefixRebuild,
                     prefill_tokens: payload.entries.len() * 20 + 16,
                     rebuild_ms: 0.1,
+                    restore_ms: Some(0.02),
+                    prefill_ms: Some(0.08),
+                    snapshot_ms: Some(0.0),
+                    reprime_ms: Some(0.0),
                 };
                 self.last_kv_compaction = Some(stats);
                 self.open_model_utterance_internal();
@@ -3193,9 +3322,11 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                 pcm_amplitude: 0.0,
                 custom_pcm_24k: None,
                 turn_done: true,
+                hit_max_frames: false,
                 hit_im_end: true,
                 extra_buffered_clause_samples: 0,
                 tool_call_xml: None,
+                completed_clauses: Vec::new(),
             });
 
         if let Some(raw_xml) = step.tool_call_xml {
@@ -3252,9 +3383,10 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                 }
                 let pcm_out = self.clause_queue.pop_chunk(AUDIO_OUT_SAMPLES_PER_CHUNK);
                 let turn_done = self.clause_queue.is_turn_drained() && step.turn_done;
-                let hit_max_frames = self.active_turn_frames
-                    >= request.max_asst_audio_frames_per_turn
-                    && self.clause_queue.queued_samples() == 0;
+                let hit_max_frames = step.hit_max_frames
+                    || (self.active_turn_frames >= request.max_asst_audio_frames_per_turn
+                        && self.clause_queue.queued_samples() == 0);
+                let has_completed = !step.completed_clauses.is_empty();
                 Ok(SpeakStepResult {
                     text: step.text,
                     pcm_24k: (!pcm_out.is_empty()).then_some(pcm_out),
@@ -3266,8 +3398,8 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                     close_with_reopen: self.active_hit_im_end,
                     ttfa,
                     tool_call_xml: None,
-                    completed_clauses: Vec::new(),
-                    is_clause_audio_chunk: false,
+                    completed_clauses: step.completed_clauses,
+                    is_clause_audio_chunk: has_completed,
                     clause_index: self.clauses_started,
                 })
             }
@@ -3275,8 +3407,8 @@ impl P1aFrontModel for InMemoryP1aFrontModel {
                 let frames: Vec<Vec<u32>> = (0..emitted_frames)
                     .map(|k| vec![(100 + self.active_turn_frames + k) as u32; CODEBOOKS_PER_FRAME])
                     .collect();
-                let hit_max_frames =
-                    self.active_turn_frames >= request.max_asst_audio_frames_per_turn;
+                let hit_max_frames = step.hit_max_frames
+                    || self.active_turn_frames >= request.max_asst_audio_frames_per_turn;
                 Ok(SpeakStepResult {
                     text: step.text,
                     pcm_24k: step.custom_pcm_24k,
@@ -4086,5 +4218,158 @@ mod tests {
         assert!(end.kv_compaction.is_some());
         assert_eq!(front.barge_in_aborts, vec![SpeakMode::ClauseAudio]);
         assert_eq!(front.compacted_cache_payload_rebuilds.len(), 1);
+    }
+
+    #[test]
+    fn clause_audio_stepper_exceeds_220_frames_without_maxlen_stop() {
+        // Gate config retains legacy 220-frame cap for Interleaved; ClauseAudio must ignore 220
+        // and use `CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES` (600) so a 260-frame turn completes cleanly.
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        assert_eq!(cfg.max_asst_audio_frames_per_turn, 220);
+
+        let mut signals = vec![ScriptedChunkSignal::default(); 4];
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.0,
+            p_spk: 0.90,
+            p_barge: 0.0,
+        });
+        signals.extend(std::iter::repeat_n(ScriptedChunkSignal::default(), 140));
+
+        // 130 chunks × 2 frames = 260 frames (> 220 legacy cap, < 600 soft cap).
+        let mut steps: Vec<ScriptedSpeakStep> = (0..129)
+            .map(|i| {
+                let text = if i % 26 == 0 {
+                    format!("第{}句，", (i / 26) + 1)
+                } else {
+                    String::new()
+                };
+                ScriptedSpeakStep::chunk(text, 2, false)
+            })
+            .collect();
+        steps.push(ScriptedSpeakStep::chunk("最后完整收尾。", 2, true));
+        let utt = ScriptedUtterance::from_steps(steps);
+
+        let front = InMemoryP1aFrontModel::new(signals, [utt]);
+        let mut stepper = P1aCoreStepper::new(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            17,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_chunk(0.2);
+        for c in 0..4u64 {
+            stepper
+                .step_chunk(c, if c < 2 { &sil } else { &spk }, false)
+                .unwrap();
+        }
+        let mut terminal_events: Vec<Value> = Vec::new();
+        for c in 4..140u64 {
+            let out = stepper.step_chunk(c, &sil, false).unwrap();
+            for ev in out.events {
+                if matches!(
+                    ev.get("event").and_then(Value::as_str),
+                    Some("UTTERANCE_EOS" | "UTTERANCE_MAXLEN_STOP")
+                ) {
+                    terminal_events.push(ev);
+                }
+            }
+            if !terminal_events.is_empty() {
+                assert_eq!(out.mode_after, P1aCoreMode::Listening);
+                break;
+            }
+        }
+        assert_eq!(terminal_events.len(), 1);
+        assert_eq!(terminal_events[0]["event"], "UTTERANCE_EOS");
+        assert_eq!(terminal_events[0]["turn_frames"], 260);
+    }
+
+    #[test]
+    fn stepper_prefers_utterance_maxlen_stop_when_hit_max_frames_and_turn_done_coincide() {
+        use crate::{
+            live_session::LiveP1aSession,
+            turn_core::{DuplexEvent, ledger::chunk_output_to_duplex_events},
+        };
+
+        let cfg = P1aGateConfigV2 {
+            speak_confirm_chunks: 1,
+            speak_min_speech_chunks: 2,
+            ..P1aGateConfigV2::default()
+        };
+        let signals = vec![
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal::default(),
+            ScriptedChunkSignal {
+                p_bc: 0.0,
+                p_spk: 0.90,
+                p_barge: 0.0,
+            },
+            ScriptedChunkSignal::default(),
+        ];
+        // Reproduces the exact masked bug: `turn_done == true` AND `hit_max_frames == true`
+        // alongside `CompletedClauseStats { hit_max_frames: true }`.
+        let truncated_clause = CompletedClauseStats {
+            clause_index: 1,
+            text: "超长单句被硬保护截断。".into(),
+            normalized_text: "超长单句被硬保护截断。".into(),
+            clause_frames: 150,
+            clause_total_audio_ms: 12_000,
+            hit_max_frames: true,
+            tts_gen_ms: 420.0,
+            pause_after_ms: 0,
+        };
+        let utt = ScriptedUtterance::from_steps([
+            ScriptedSpeakStep::chunk("超长单句", 2, false),
+            ScriptedSpeakStep::chunk("被硬保护截断。", 2, true)
+                .with_hit_max_frames(true)
+                .with_completed_clauses(vec![truncated_clause]),
+        ]);
+        let front = InMemoryP1aFrontModel::new(signals, [utt]);
+        let mut session = LiveP1aSession::with_parts(
+            front,
+            DirectProbGateScorer::new(cfg),
+            SpeakMode::ClauseAudio,
+            ClauseAudioConfig::default(),
+            19,
+            0.4,
+        )
+        .unwrap();
+
+        let sil = silence_chunk();
+        let spk = voiced_chunk(0.2);
+        for c in 0..4u64 {
+            let _ = session.step_chunk(if c < 2 { &sil } else { &spk }).unwrap();
+        }
+        let onset = session.step_chunk(&sil).unwrap();
+        assert_eq!(onset.event.as_deref(), Some("SPEAK_ONSET"));
+
+        let terminal = session.step_chunk(&sil).unwrap();
+        assert_eq!(
+            terminal.event.as_deref(),
+            Some("UTTERANCE_MAXLEN_STOP"),
+            "hit_max_frames == true must never be masked as UTTERANCE_EOS"
+        );
+
+        let duplex_events = chunk_output_to_duplex_events(&terminal, None, |s| s.to_string());
+        let speak_done_reason = duplex_events.iter().find_map(|ev| match ev {
+            DuplexEvent::SpeakDone { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        });
+        let clause_hit_max = duplex_events.iter().find_map(|ev| match ev {
+            DuplexEvent::ClauseEmitted { hit_max_frames, .. } => Some(*hit_max_frames),
+            _ => None,
+        });
+        assert_eq!(speak_done_reason, Some("UTTERANCE_MAXLEN_STOP"));
+        assert_eq!(clause_hit_max, Some(true));
     }
 }

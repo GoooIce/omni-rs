@@ -247,6 +247,7 @@ fn make_chunk_output(state: P1aLiveState, event: Option<&str>) -> LiveP1aChunkOu
         snr_db: 0.0,
         is_speech: false,
         latency_ms: 1.0,
+        stage_timings: Default::default(),
         gate_ms: 0.2,
         ttfa_mixed_ms: None,
         ttfa_first_audio_ms: None,

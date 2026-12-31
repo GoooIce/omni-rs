@@ -427,6 +427,18 @@ pub(crate) fn build_kv_compacted_payload(
         payload["rebuild_mode"] = json!(stats.rebuild_mode.as_str());
         payload["prefill_tokens"] = json!(stats.prefill_tokens);
         payload["rebuild_ms"] = json!(stats.rebuild_ms);
+        if let Some(v) = stats.restore_ms {
+            payload["restore_ms"] = json!(v);
+        }
+        if let Some(v) = stats.prefill_ms {
+            payload["prefill_ms"] = json!(v);
+        }
+        if let Some(v) = stats.snapshot_ms {
+            payload["snapshot_ms"] = json!(v);
+        }
+        if let Some(v) = stats.reprime_ms {
+            payload["reprime_ms"] = json!(v);
+        }
     }
     payload
 }
@@ -613,6 +625,21 @@ impl EventLogger {
                         "[serve-p1a ws#{}] INTERFACE_MISMATCH turn=#{turn_id} ep={turn_epoch} kind={} code={detail_code}",
                         rec.ws_epoch,
                         mismatch_kind.as_str(),
+                    );
+                }
+                DuplexEvent::SlowChunk {
+                    chunk_index,
+                    mode,
+                    step_ms,
+                    encode_ms,
+                    lm_ms,
+                    kv_ms,
+                    event,
+                    ..
+                } => {
+                    eprintln!(
+                        "[serve-p1a ws#{}] SLOW_CHUNK ch=#{chunk_index} mode={mode} step_ms={step_ms:.1} encode_ms={encode_ms:?} lm_ms={lm_ms:?} kv_ms={kv_ms:?} event={event:?}",
+                        rec.ws_epoch,
                     );
                 }
                 _ => {}
@@ -934,10 +961,32 @@ impl EventLogger {
                 &mismatch.detail_code,
             );
         }
+        if out.latency_ms > crate::p1a_stepper::SLOW_CHUNK_THRESHOLD_MS {
+            let mut payload = json!({
+                "chunk_index": out.chunk_index,
+                "turn_id": out.turn_id,
+                "turn_epoch": out.turn_epoch,
+                "mode": out.state.as_str(),
+                "step_ms": out.latency_ms,
+            });
+            if let Some(v) = out.stage_timings.encode_ms {
+                payload["encode_ms"] = json!(v);
+            }
+            if let Some(v) = out.stage_timings.lm_ms {
+                payload["lm_ms"] = json!(v);
+            }
+            if let Some(v) = out.stage_timings.kv_ms {
+                payload["kv_ms"] = json!(v);
+            }
+            if let Some(ref ev) = out.event {
+                payload["event"] = json!(ev);
+            }
+            self.log(ws_epoch, "slow_chunk", payload);
+        }
     }
 
     /// Logs a structured `uplink_dropped_chunks` event reported by the browser client when
-    /// bounded backpressure (`inFlightChunks >= 3`) drops microphone frames.
+    /// bounded backpressure (`inFlightChunks >= MAX_IN_FLIGHT_CHUNKS (12)`) drops microphone frames.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_uplink_dropped_chunks(
@@ -1053,6 +1102,10 @@ mod tests {
             rebuild_mode: KvRebuildMode::PrefixRebuild,
             prefill_tokens: 42,
             rebuild_ms: 12.5,
+            restore_ms: Some(1.2),
+            prefill_ms: Some(9.8),
+            snapshot_ms: Some(1.5),
+            reprime_ms: Some(0.0),
         };
         let with_chunk = build_kv_compacted_payload(Some(7), 3, "tool_response_speak", Some(stats));
         assert_eq!(with_chunk["chunk_index"], 7);
@@ -1087,6 +1140,10 @@ mod tests {
                 rebuild_mode: KvRebuildMode::CheckpointRestore,
                 prefill_tokens: 16,
                 rebuild_ms: 3.25,
+                restore_ms: Some(1.1),
+                prefill_ms: Some(2.15),
+                snapshot_ms: Some(0.0),
+                reprime_ms: Some(0.0),
             }),
         );
 
@@ -1140,6 +1197,7 @@ mod tests {
             snr_db: 12.0,
             is_speech: false,
             latency_ms: 42.5,
+            stage_timings: Default::default(),
             gate_ms: 0.05,
             ttfa_mixed_ms: Some(30.0),
             ttfa_first_audio_ms: Some(42.5),
@@ -1447,5 +1505,209 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn slow_chunk_and_kv_compacted_stage_timings_serialize_and_roundtrip_compatibly() {
+        use crate::{
+            live_session::P1aLiveState,
+            p1a_stepper::{ChunkStageTimings, KvRebuildMode},
+            turn_core::{
+                DuplexEvent, FlywheelJsonlProjection, LedgerProjection, LedgerRecord, MediaSlab,
+                ledger::chunk_output_to_duplex_events, parse_flywheel_jsonl_to_records,
+            },
+        };
+
+        // 1. Additive kv_compacted stage timings serialize without breaking existing keys.
+        let stats = KvCompactionStats {
+            rebuild_mode: KvRebuildMode::Incremental,
+            prefill_tokens: 14,
+            rebuild_ms: 1055.014,
+            restore_ms: Some(12.345),
+            prefill_ms: Some(980.123),
+            snapshot_ms: Some(61.546),
+            reprime_ms: Some(1.0),
+        };
+        let payload = build_kv_compacted_payload(Some(756), 4, "SPEAK_ONSET", Some(stats));
+        assert_eq!(payload["chunk_index"], 756);
+        assert_eq!(payload["turn_id"], 4);
+        assert_eq!(payload["trigger"], "SPEAK_ONSET");
+        assert_eq!(payload["rebuild_mode"], "incremental");
+        assert_eq!(payload["prefill_tokens"], 14);
+        assert_eq!(payload["rebuild_ms"], 1055.014);
+        assert_eq!(payload["restore_ms"], 12.345);
+        assert_eq!(payload["prefill_ms"], 980.123);
+        assert_eq!(payload["snapshot_ms"], 61.546);
+        assert_eq!(payload["reprime_ms"], 1.0);
+
+        // 2. Fast chunk (latency_ms <= 160.0) emits NO slow_chunk; slow chunk (> 160.0) DOES emit
+        //    slow_chunk with mode, step_ms, encode_ms, lm_ms, kv_ms + kv_compacted stage timings.
+        let fast_out = LiveP1aChunkOutput {
+            chunk_index: 10,
+            turn_id: 1,
+            turn_epoch: 1,
+            state: P1aLiveState::Listening,
+            event: None,
+            flush_playback: false,
+            text_delta: String::new(),
+            audio_pcm_24k: None,
+            audio_frame_count: 0,
+            p_spk: 0.05,
+            p_bc: 0.01,
+            p_barge: 0.0,
+            rms_db: -42.0,
+            snr_db: 1.0,
+            is_speech: false,
+            latency_ms: 160.0,
+            stage_timings: ChunkStageTimings {
+                encode_ms: Some(12.0),
+                lm_ms: Some(25.0),
+                kv_ms: None,
+            },
+            gate_ms: 0.1,
+            ttfa_mixed_ms: None,
+            ttfa_first_audio_ms: None,
+            audio_temperature: 0.4,
+            clause_index: 0,
+            turn_audio_ms: 0,
+            echo_corr: 0.0,
+            echo_resid_rms_db: -42.0,
+            echo_suppressed: false,
+            skipped_user_transcripts: Vec::new(),
+            kv_compacted: false,
+            kv_compaction: None,
+            tool_trigger: None,
+            pre_speak_trigger: None,
+            cancelled_external_speak: None,
+            response_source: None,
+            completed_clauses: Vec::new(),
+            is_clause_audio_chunk: false,
+            barge_in_flushed_samples: 0,
+            barge_in_interrupted_source: None,
+            barge_in_spoken_prefix: None,
+            interface_mismatch: None,
+            playback_gain: None,
+            acoustic_trace: Default::default(),
+        };
+        let fast_events = chunk_output_to_duplex_events(&fast_out, None, |s| s.to_string());
+        assert!(
+            !fast_events
+                .iter()
+                .any(|e| matches!(e, DuplexEvent::SlowChunk { .. })),
+            "chunk at exact 160.0 ms boundary must not emit slow_chunk"
+        );
+
+        let slow_out = LiveP1aChunkOutput {
+            chunk_index: 756,
+            turn_id: 4,
+            turn_epoch: 4,
+            state: P1aLiveState::Speaking,
+            event: Some("UTTERANCE_EOS".into()),
+            latency_ms: 1_089.5,
+            stage_timings: ChunkStageTimings {
+                encode_ms: Some(14.2),
+                lm_ms: Some(31.8),
+                kv_ms: Some(1_043.25),
+            },
+            kv_compacted: true,
+            kv_compaction: Some(stats),
+            ..fast_out
+        };
+        let slow_events = chunk_output_to_duplex_events(&slow_out, None, |s| s.to_string());
+        assert!(
+            slow_events
+                .iter()
+                .any(|e| matches!(e, DuplexEvent::SlowChunk { .. })),
+            "chunk > 160.0 ms must emit SlowChunk"
+        );
+
+        let mut proj = FlywheelJsonlProjection::new("2026-12-31T13:44:01.000Z".to_string());
+        let slab = MediaSlab::default();
+        for (i, ev) in slow_events.into_iter().enumerate() {
+            proj.apply(
+                &LedgerRecord {
+                    seq: (i + 1) as u64,
+                    ws_epoch: 2,
+                    mono_ms: 1000,
+                    utc_ts: None,
+                    turn_id: 4,
+                    turn_epoch: 4,
+                    event: ev,
+                    media: None,
+                },
+                &slab,
+            );
+        }
+        let jsonl = proj.drain_event_lines().join("\n");
+        let parsed = parse_flywheel_jsonl_to_records(&jsonl).expect("roundtrip parse events.jsonl");
+
+        let slow_rec = parsed
+            .iter()
+            .find_map(|r| match &r.event {
+                DuplexEvent::SlowChunk {
+                    chunk_index,
+                    mode,
+                    step_ms,
+                    encode_ms,
+                    lm_ms,
+                    kv_ms,
+                    event,
+                    ..
+                } => Some((
+                    *chunk_index,
+                    mode.as_str(),
+                    *step_ms,
+                    *encode_ms,
+                    *lm_ms,
+                    *kv_ms,
+                    event.as_deref(),
+                )),
+                _ => None,
+            })
+            .expect("slow_chunk parsed back");
+        assert_eq!(
+            slow_rec,
+            (
+                756,
+                "SPEAKING",
+                1_089.5,
+                Some(14.2),
+                Some(31.8),
+                Some(1_043.25),
+                Some("UTTERANCE_EOS"),
+            )
+        );
+
+        let kv_meta = parsed
+            .iter()
+            .find_map(|r| match &r.event {
+                DuplexEvent::KvCompacted { kv_compaction, .. } => *kv_compaction,
+                _ => None,
+            })
+            .expect("kv_compacted parsed back");
+        assert_eq!(kv_meta.prefill_tokens, 14);
+        assert_eq!(kv_meta.rebuild_ms, 1055.014);
+        assert_eq!(kv_meta.restore_ms, Some(12.345));
+        assert_eq!(kv_meta.prefill_ms, Some(980.123));
+        assert_eq!(kv_meta.snapshot_ms, Some(61.546));
+        assert_eq!(kv_meta.reprime_ms, Some(1.0));
+
+        // 3. Backward compatibility: legacy kv_compacted line without stage timings parses cleanly.
+        let legacy_line = r#"{"ts":"2026-12-31T13:41:46.318Z","ws_epoch":2,"event":"kv_compacted","data":{"chunk_index":18,"turn_id":1,"trigger":"SPEAK_ONSET","rebuild_mode":"incremental","prefill_tokens":13,"rebuild_ms":34.538}}"#;
+        let legacy_recs = parse_flywheel_jsonl_to_records(legacy_line).expect("legacy parse");
+        match &legacy_recs[0].event {
+            DuplexEvent::KvCompacted {
+                kv_compaction: Some(meta),
+                ..
+            } => {
+                assert_eq!(meta.prefill_tokens, 13);
+                assert_eq!(meta.rebuild_ms, 34.538);
+                assert_eq!(meta.restore_ms, None);
+                assert_eq!(meta.prefill_ms, None);
+                assert_eq!(meta.snapshot_ms, None);
+                assert_eq!(meta.reprime_ms, None);
+            }
+            other => panic!("expected KvCompacted, got {other:?}"),
+        }
     }
 }
