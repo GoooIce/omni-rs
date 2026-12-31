@@ -30,12 +30,10 @@ use crate::{
         LiveHistoryEntry, LiveTextHistory, PLACEHOLDER_USER_TEXT, SessionSummaryJob, TokenCounter,
         estimate_text_tokens,
     },
-    p1a_engine::{
-        DEFAULT_ASR_MAX_TOKENS, EngineGateScorer, INTERRUPTED_ASR_MAX_TOKENS, OmniP1aFrontModel,
-        P1aDuplexEngine,
-    },
+    p1a_engine::{OmniP1aFrontModel, P1aDuplexEngine},
     p1a_event_log::{InterfaceMismatchKind, InterfaceMismatchRecord},
-    p1a_gate::CausalAcousticStateV2,
+    p1a_gate::{CausalAcousticStateV2, P1aGatesV2},
+    p1a_prompt::{DEFAULT_ASR_MAX_TOKENS, INTERRUPTED_ASR_MAX_TOKENS},
     p1a_run_spec::P1aRunSpec,
     p1a_stepper::{
         BARGE_RING_CAPACITY, BargeInTarget, BargeInYieldOutcome, CompactedHistoryPayload,
@@ -1246,7 +1244,7 @@ impl LiveTurnController {
 ///
 /// Delegates the complete 160 ms listening/backchannel/speaking/barge-in protocol to
 /// `P1aCoreStepper<M, G>` owning `AcousticFrontEnd` and `LiveTurnController`.
-pub struct LiveP1aSession<M = OmniP1aFrontModel<Arc<RwLock<P1aDuplexEngine>>>, G = EngineGateScorer>
+pub struct LiveP1aSession<M = OmniP1aFrontModel<Arc<RwLock<P1aDuplexEngine>>>, G = Arc<P1aGatesV2>>
 where
     M: P1aFrontModel,
     G: P1aGateScorer,
@@ -1282,7 +1280,7 @@ impl LiveP1aSession {
     ) -> Result<Self> {
         let speak_mode = engine.speak_mode();
         let clause_audio_cfg = engine.clause_audio_config();
-        let gates = EngineGateScorer(Arc::clone(&engine.gates));
+        let gates = Arc::clone(&engine.gates);
         let shared_engine = Arc::new(RwLock::new(engine));
         let tok_engine = Arc::clone(&shared_engine);
         let front = OmniP1aFrontModel::new_live(Arc::clone(&shared_engine), seed);

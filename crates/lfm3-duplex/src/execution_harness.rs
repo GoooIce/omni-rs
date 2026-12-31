@@ -57,7 +57,7 @@ use crate::{
         ConversationContext, MAX_ESCALATION_HISTORY_TURNS, MODEL_ESCALATION_SYSTEM_PROMPT,
         POST_BARGE_IN_CONTINUATION_DIRECTIVE,
     },
-    p1a_engine::{
+    p1a_prompt::{
         BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES,
         P1A_QA_SYSTEM_PROMPT, P1A_QA_TOOLS_SYSTEM_PROMPT,
     },
@@ -2269,12 +2269,12 @@ mod tests {
             build_escalation_system_prompt_with_harness, classify_conversation_context,
             classify_conversation_context_with_harness,
         },
-        p1a_engine::{
+        p1a_event_log::EventLogger,
+        p1a_prompt::{
             backchannel_gain_linear, normalize_external_clause_for_tts,
             normalize_local_clause_for_tts, postprocess_backchannel_pcm,
             postprocess_backchannel_pcm_with_harness,
         },
-        p1a_event_log::EventLogger,
         protocol::AUDIO_OUT_SAMPLE_RATE,
         spoken_surface::{
             FillerAudioCache, FillerKind, SpokenClauseSplitter, ThinkingFillerBucket,

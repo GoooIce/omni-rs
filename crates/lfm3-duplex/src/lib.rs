@@ -26,8 +26,10 @@ mod mcp_client;
 mod model_escalation;
 mod outbound_http;
 mod p1a_engine;
+mod p1a_eval;
 mod p1a_event_log;
 mod p1a_gate;
+mod p1a_prompt;
 mod p1a_protocol;
 mod p1a_run_spec;
 mod p1a_server;
@@ -130,15 +132,16 @@ pub use model_escalation::{
     build_escalation_system_prompt, build_escalation_system_prompt_with_harness,
     classify_conversation_context, classify_conversation_context_with_harness,
 };
-pub use p1a_engine::{
-    BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES, P1aDuplexEngine,
-    P1aEpisodeOutput, P1aEvalSummary, backchannel_gain_linear, postprocess_backchannel_pcm,
-    postprocess_backchannel_pcm_with_harness, summarize_p1a_outputs,
-};
+pub use p1a_engine::P1aDuplexEngine;
+pub use p1a_eval::{P1aEpisodeOutput, P1aEvalSummary, summarize_p1a_outputs};
 pub use p1a_event_log::{InterfaceMismatchKind, InterfaceMismatchRecord, TimrBucket};
 pub use p1a_gate::{
     DEFAULT_LIVE_BC_COOLDOWN_CHUNKS, DEFAULT_OFFLINE_BC_COOLDOWN_CHUNKS, MAX_BC_COOLDOWN_CHUNKS,
     P1aGateConfigV2, P1aGatesV2,
+};
+pub use p1a_prompt::{
+    BACKCHANNEL_GAIN_DB, BACKCHANNEL_MAX_DURATION_MS, BACKCHANNEL_PHRASES, backchannel_gain_linear,
+    postprocess_backchannel_pcm, postprocess_backchannel_pcm_with_harness,
 };
 pub use p1a_protocol::{
     AsyncTaskStatus, P1aClientControl, P1aHealthResponse, P1aServerMessage, ToolExecMode,
@@ -150,7 +153,11 @@ pub use p1a_server::{
     P1aServerConfig, P1aServerMetadata, WebSocketServeConfig, WorkerSessionPort, live_native,
     run_live_native_session_with_transport, serve_p1a,
 };
-pub use p1a_stepper::{P1aCoreMode, P1aCoreStepper, P1aFrontModel, P1aGateScorer};
+pub use p1a_stepper::{
+    EncodedAudioChunk, ExternalStreamInput, FrontCheckpointOp, P1aCoreMode, P1aCoreStepper,
+    P1aFrontModel, P1aGateScorer, SoftDuckState, SpeakAdvanceRequest, SpeakEndDisposition,
+    SpeakEndKvAction, SpeakEndOutcome, SpeakTurnRequest,
+};
 pub use protocol::{
     AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AUDIO_OUT_FRAMES_PER_CHUNK,
     AUDIO_OUT_SAMPLE_RATE, AUDIO_OUT_SAMPLES_PER_CHUNK, CHUNK_MS, CODEBOOKS_PER_FRAME,
