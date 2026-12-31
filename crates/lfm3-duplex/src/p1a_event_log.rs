@@ -21,11 +21,13 @@ use serde_json::{Value, json};
 use crate::{
     error::{DuplexError, Result},
     execution_harness::ExecutionHarness,
-    live_session::{LiveP1aChunkOutput, LiveUserTranscript},
-    p1a_stepper::KvCompactionStats,
     protocol::{AUDIO_IN_SAMPLE_RATE, AUDIO_OUT_SAMPLE_RATE},
-    tool_router::{ToolRouteDecision, ToolRoutingMode},
+    turn_core::ledger::{
+        DuplexEvent, FlywheelJsonlProjection, LedgerProjection, LedgerRecord, MediaKind, MediaSlab,
+    },
 };
+#[cfg(test)]
+use crate::{live_session::LiveP1aChunkOutput, p1a_stepper::KvCompactionStats};
 
 /// Default FIFO ring-buffer storage quota (MB) for asynchronous flywheel audio capture.
 pub(crate) const DEFAULT_FLYWHEEL_AUDIO_MAX_MB: u64 = 512;
@@ -337,6 +339,7 @@ pub(crate) fn format_utc_iso8601(time: SystemTime) -> String {
 /// Constructs the canonical `kv_compacted` JSON payload shared across all compaction sites
 /// (`step_chunk`, `post_turn_asr`, `tool_response_speak`, `background_announcement_speak`,
 /// and direct-speak fallbacks).
+#[cfg(test)]
 pub(crate) fn build_kv_compacted_payload(
     chunk_index: Option<u64>,
     turn_id: u64,
@@ -408,6 +411,7 @@ impl EventLogger {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn harness(&self) -> Arc<ExecutionHarness> {
         self.harness
             .read()
@@ -444,20 +448,120 @@ impl EventLogger {
         }
     }
 
-    pub(crate) fn log_raw(&self, record: Value) {
+    pub(crate) fn write_jsonl_line(&self, line: &str) {
         let Ok(mut guard) = self.writer.lock() else {
             return;
         };
         let Some(writer) = guard.as_mut() else {
             return;
         };
-        if let Ok(line) = serde_json::to_string(&record) {
-            let _ = writeln!(writer, "{line}");
-            let _ = writer.flush();
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+    }
+
+    /// Persists strongly-typed [`LedgerRecord<DuplexEvent>`] audit records emitted by
+    /// `TurnStateCore::reduce` through [`FlywheelJsonlProjection`], attaching optional async
+    /// flywheel WAV paths (`audio_file`) and writing `route_features.jsonl` records when present.
+    pub(crate) fn persist_ledger_records(
+        &self,
+        route_feature_dumper: &EventLogger,
+        flywheel_audio: &FlywheelAudioRecorder,
+        records: &[LedgerRecord<DuplexEvent>],
+        media: &MediaSlab,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let now_ts = format_utc_iso8601(SystemTime::now());
+        let mut proj = FlywheelJsonlProjection::new(now_ts);
+        for rec in records {
+            let mut enriched = rec.clone();
+            if flywheel_audio.is_enabled()
+                && let Some(mref) = rec.media
+                && let Some(pcm) = media.get_f32(mref)
+            {
+                match (&mut enriched.event, mref.kind) {
+                    (
+                        DuplexEvent::UserAsrCompleted {
+                            turn_id,
+                            turn_epoch,
+                            skipped,
+                            audio_file,
+                            ..
+                        },
+                        MediaKind::UserPcm16k,
+                    ) if !*skipped => {
+                        *audio_file = flywheel_audio.try_enqueue_user_wav(
+                            rec.ws_epoch,
+                            *turn_id,
+                            *turn_epoch,
+                            pcm.to_vec(),
+                        );
+                    }
+                    (
+                        DuplexEvent::SpeakDone {
+                            turn_id,
+                            turn_epoch,
+                            audio_file,
+                            ..
+                        }
+                        | DuplexEvent::BargeInYielded {
+                            turn_id,
+                            turn_epoch,
+                            audio_file,
+                            ..
+                        },
+                        MediaKind::AsstPcm24k,
+                    ) => {
+                        *audio_file = flywheel_audio.try_enqueue_asst_wav(
+                            rec.ws_epoch,
+                            *turn_id,
+                            *turn_epoch,
+                            pcm.to_vec(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            match &enriched.event {
+                DuplexEvent::UplinkDroppedChunks {
+                    turn_id,
+                    turn_epoch,
+                    dropped_chunks,
+                    session_dropped_chunks_total,
+                    ..
+                } => {
+                    eprintln!(
+                        "[serve-p1a ws#{}] UPLINK_DROPPED_CHUNKS dropped={dropped_chunks} total={session_dropped_chunks_total} turn=#{turn_id} ep={turn_epoch}",
+                        rec.ws_epoch,
+                    );
+                }
+                DuplexEvent::InterfaceMismatch {
+                    turn_id,
+                    turn_epoch,
+                    mismatch_kind,
+                    detail_code,
+                } => {
+                    eprintln!(
+                        "[serve-p1a ws#{}] INTERFACE_MISMATCH turn=#{turn_id} ep={turn_epoch} kind={} code={detail_code}",
+                        rec.ws_epoch,
+                        mismatch_kind.as_str(),
+                    );
+                }
+                _ => {}
+            }
+            proj.apply(&enriched, media);
+        }
+        for line in proj.drain_event_lines() {
+            self.write_jsonl_line(&line);
+        }
+        for line in proj.drain_route_feature_lines() {
+            route_feature_dumper.write_jsonl_line(&line);
         }
     }
 
     /// Emits a unified `kv_compacted` event using [`build_kv_compacted_payload`].
+    #[cfg(test)]
     pub(crate) fn log_kv_compacted(
         &self,
         ws_epoch: u64,
@@ -474,6 +578,7 @@ impl EventLogger {
     /// `speak_done`, `backchannel`, `idle_lead_reset`, `listen_guardrail_reset`, `kv_compacted`,
     /// `clause_emit`, `echo_suppressed`) and mirrors concise diagnostics to `stderr`, attaching
     /// optional flywheel `audio_file` path to terminal `speak_done` / `barge_in` events.
+    #[cfg(test)]
     pub(crate) fn log_chunk_observability_with_audio(
         &self,
         ws_epoch: u64,
@@ -766,6 +871,7 @@ impl EventLogger {
 
     /// Logs a structured `uplink_dropped_chunks` event reported by the browser client when
     /// bounded backpressure (`inFlightChunks >= 3`) drops microphone frames.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_uplink_dropped_chunks(
         &self,
@@ -800,6 +906,7 @@ impl EventLogger {
     }
 
     /// Logs a privacy-safe structured CoEvo-RSI TIMR `interface_mismatch` event into `events.jsonl`.
+    #[cfg(test)]
     pub(crate) fn log_interface_mismatch(
         &self,
         ws_epoch: u64,
@@ -828,6 +935,7 @@ impl EventLogger {
     }
 
     /// Logs a `config_updated` event when runtime WS `Config` updates `audio_temperature`.
+    #[cfg(test)]
     pub(crate) fn log_config_updated(&self, ws_epoch: u64, audio_temperature: f32) {
         self.log(
             ws_epoch,
@@ -839,6 +947,7 @@ impl EventLogger {
     }
 
     /// Logs a `filler_emit` event when a pre-cached thinking or tool filler clip is played.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_filler_emit(
         &self,
@@ -860,245 +969,6 @@ impl EventLogger {
                 "phrase_index": phrase_index,
                 "phrase_text": phrase_text,
                 "context_state": context_state,
-            }),
-        );
-    }
-
-    /// Logs a `user_asr` event (and matching `kv_compacted` if compaction occurred), attaching
-    /// optional `turn_epoch` and flywheel `audio_file`.
-    pub(crate) fn log_user_asr_with_audio(
-        &self,
-        ws_epoch: u64,
-        turn_epoch: u64,
-        tr: &LiveUserTranscript,
-        audio_file: Option<&str>,
-    ) {
-        eprintln!(
-            "[serve-p1a ws#{ws_epoch}] USER_ASR turn=#{} ep={} ms={:.1} (prep={:.1} prefill={:.1} dec={:.1} steps={} audio={}ms) interrupted={} skipped={} kv_compacted={} text={:?}",
-            tr.turn_id,
-            turn_epoch,
-            tr.asr_ms,
-            tr.prepare_audio_ms,
-            tr.prefill_ms,
-            tr.decode_ms,
-            tr.decode_steps,
-            tr.audio_ms,
-            tr.interrupted,
-            tr.skipped,
-            tr.kv_compacted,
-            tr.text,
-        );
-        let mut payload = json!({
-            "turn_id": tr.turn_id,
-            "turn_epoch": turn_epoch,
-            "asr_ms": tr.asr_ms,
-            "prepare_audio_ms": tr.prepare_audio_ms,
-            "prefill_ms": tr.prefill_ms,
-            "decode_ms": tr.decode_ms,
-            "decode_steps": tr.decode_steps,
-            "audio_ms": tr.audio_ms,
-            "interrupted": tr.interrupted,
-            "skipped": tr.skipped,
-            "text": tr.text,
-        });
-        if let Some(af) = audio_file {
-            payload["audio_file"] = json!(af);
-        }
-        self.log(ws_epoch, "user_asr", payload);
-        if tr.kv_compacted {
-            if let Some(stats) = tr.kv_compaction {
-                eprintln!(
-                    "[serve-p1a ws#{ws_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr mode={} prefill_tokens={} rebuild_ms={:.3}",
-                    tr.turn_id,
-                    stats.rebuild_mode.as_str(),
-                    stats.prefill_tokens,
-                    stats.rebuild_ms,
-                );
-            } else {
-                eprintln!(
-                    "[serve-p1a ws#{ws_epoch}] KV_COMPACTED turn=#{} trigger=post_turn_asr",
-                    tr.turn_id,
-                );
-            }
-            self.log_kv_compacted(
-                ws_epoch,
-                None,
-                tr.turn_id,
-                "post_turn_asr",
-                tr.kv_compaction,
-            );
-        }
-    }
-
-    /// Logs an empty-ASR `unified_route_trace` event and matching raw route feature record.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_unified_route_empty_asr(
-        &self,
-        route_feature_dumper: &EventLogger,
-        ws_epoch: u64,
-        turn_id: u64,
-        turn_epoch: u64,
-        chunk_index: u64,
-        user_text: &str,
-        asr_ms: f64,
-        h_t_dim: usize,
-        h_t_l2_norm: f64,
-        onset_h_t: &[f32],
-    ) {
-        eprintln!(
-            "[serve-p1a ws#{ws_epoch}] UNIFIED_ROUTE turn=#{} ch=#{} asr_ms={:.1} empty_asr={:?} -> resume_listening (h_dim={} l2={:.3})",
-            turn_id, chunk_index, asr_ms, user_text, h_t_dim, h_t_l2_norm,
-        );
-        self.log(
-            ws_epoch,
-            "unified_route_trace",
-            json!({
-                "turn_id": turn_id,
-                "turn_epoch": turn_epoch,
-                "chunk_index": chunk_index,
-                "user_text": user_text,
-                "asr_ms": asr_ms,
-                "raw_choice": "empty_asr_resume_listening",
-                "resolved_route": "resume_listening",
-                "confidence": 1.0,
-                "probabilities": {},
-                "router_latency_ms": 0.0,
-                "h_t_dim": h_t_dim,
-                "h_t_l2_norm": h_t_l2_norm,
-            }),
-        );
-        route_feature_dumper.log_raw(json!({
-            "ts": format_utc_iso8601(SystemTime::now()),
-            "ws_epoch": ws_epoch,
-            "turn_id": turn_id,
-            "turn_epoch": turn_epoch,
-            "chunk_index": chunk_index,
-            "user_text": user_text,
-            "asr_ms": asr_ms,
-            "raw_choice": "empty_asr_resume_listening",
-            "resolved_route": "resume_listening",
-            "confidence": 1.0,
-            "probabilities": {},
-            "router_latency_ms": 0.0,
-            "h_t_dim": h_t_dim,
-            "h_t_l2_norm": h_t_l2_norm,
-            "h_t": onset_h_t,
-        }));
-    }
-
-    /// Logs a routed `unified_route_trace` event and matching raw route feature record.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_unified_route_decision(
-        &self,
-        route_feature_dumper: &EventLogger,
-        ws_epoch: u64,
-        turn_id: u64,
-        turn_epoch: u64,
-        chunk_index: u64,
-        user_text: &str,
-        asr_ms: f64,
-        decision: &ToolRouteDecision,
-        resolved_route: &str,
-        context_state: &str,
-        h_t_dim: usize,
-        h_t_l2_norm: f64,
-        onset_h_t: &[f32],
-    ) {
-        eprintln!(
-            "[serve-p1a ws#{ws_epoch}] UNIFIED_ROUTE turn=#{} ch=#{} asr_ms={:.1} choice={} -> {} ctx={} conf={:.3} router_ms={:.1} fallback={:?} h_dim={} l2={:.3} user={:?}",
-            turn_id,
-            chunk_index,
-            asr_ms,
-            decision.raw_choice,
-            resolved_route,
-            context_state,
-            decision.confidence,
-            decision.latency_ms,
-            decision.fallback_reason,
-            h_t_dim,
-            h_t_l2_norm,
-            user_text,
-        );
-        self.log(
-            ws_epoch,
-            "unified_route_trace",
-            json!({
-                "turn_id": turn_id,
-                "turn_epoch": turn_epoch,
-                "chunk_index": chunk_index,
-                "user_text": user_text,
-                "asr_ms": asr_ms,
-                "raw_choice": decision.raw_choice,
-                "resolved_route": resolved_route,
-                "context_state": context_state,
-                "selected_tool": decision.selected_tool,
-                "escalate_foreground": decision.escalate_foreground,
-                "confidence": decision.confidence,
-                "probabilities": decision.probabilities,
-                "router_latency_ms": decision.latency_ms,
-                "fallback_reason": decision.fallback_reason,
-                "h_t_dim": h_t_dim,
-                "h_t_l2_norm": h_t_l2_norm,
-            }),
-        );
-        route_feature_dumper.log_raw(json!({
-            "ts": format_utc_iso8601(SystemTime::now()),
-            "ws_epoch": ws_epoch,
-            "turn_id": turn_id,
-            "turn_epoch": turn_epoch,
-            "chunk_index": chunk_index,
-            "user_text": user_text,
-            "asr_ms": asr_ms,
-            "raw_choice": decision.raw_choice,
-            "resolved_route": resolved_route,
-            "context_state": context_state,
-            "selected_tool": decision.selected_tool,
-            "escalate_foreground": decision.escalate_foreground,
-            "confidence": decision.confidence,
-            "probabilities": decision.probabilities,
-            "router_latency_ms": decision.latency_ms,
-            "fallback_reason": decision.fallback_reason,
-            "h_t_dim": h_t_dim,
-            "h_t_l2_norm": h_t_l2_norm,
-            "h_t": onset_h_t,
-        }));
-    }
-
-    /// Logs a post-arbitrate / two-stage `tool_router_decision` event.
-    pub(crate) fn log_tool_router_decision(
-        &self,
-        ws_epoch: u64,
-        call_id: &str,
-        routing_mode: ToolRoutingMode,
-        candidate_tool: &str,
-        user_text: &str,
-        decision: &ToolRouteDecision,
-    ) {
-        eprintln!(
-            "[serve-p1a ws#{ws_epoch}] TOOL_ROUTER mode={} candidate={} -> selected={:?} raw={} conf={:.3} ms={:.1} fallback={:?} user={:?}",
-            routing_mode.as_str(),
-            candidate_tool,
-            decision.selected_tool,
-            decision.raw_choice,
-            decision.confidence,
-            decision.latency_ms,
-            decision.fallback_reason,
-            user_text,
-        );
-        self.log(
-            ws_epoch,
-            "tool_router_decision",
-            json!({
-                "call_id": call_id,
-                "routing_mode": routing_mode.as_str(),
-                "candidate_tool": candidate_tool,
-                "selected_tool": decision.selected_tool,
-                "raw_choice": decision.raw_choice,
-                "confidence": decision.confidence,
-                "probabilities": decision.probabilities,
-                "latency_ms": decision.latency_ms,
-                "fallback_reason": decision.fallback_reason,
-                "user_text": user_text,
             }),
         );
     }
