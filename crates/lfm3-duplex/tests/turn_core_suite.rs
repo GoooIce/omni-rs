@@ -75,6 +75,7 @@ fn make_transcript(turn_id: u64, text: &str) -> LiveUserTranscript {
         turn_id,
         text: text.to_string(),
         asr_ms: 14.5,
+        eou_ms: None,
         interrupted: false,
         skipped: false,
         prepare_audio_ms: 2.0,

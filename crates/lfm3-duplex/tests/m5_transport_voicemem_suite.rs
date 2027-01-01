@@ -514,6 +514,7 @@ fn voicemem_policy_hook_mounts_on_turn_core_and_preserves_adr0020_zero_control_r
             turn_id: 1,
             text: "介绍一下 omni-rs 的音频后端".into(),
             asr_ms: 12.0,
+            eou_ms: Some(12.0),
             interrupted: false,
             skipped: false,
             prepare_audio_ms: 1.0,

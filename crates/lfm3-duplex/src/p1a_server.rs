@@ -1292,13 +1292,20 @@ fn bootstrap_p1a_runtime(
             escalation_cfg.clone(),
             Arc::clone(&startup_harness),
         ));
-    let acp_enabled = acp.is_enabled();
-    let acp_cmd_banner = acp.command.clone();
+    // Gate Tier 2B ACP strictly behind `tools_enabled` (`--no-tools` disables ACP completely
+    // so an unreachable worker is never spawned and `/api/health` reports `acp_enabled: false`).
+    let effective_acp = if tools_enabled {
+        acp
+    } else {
+        AcpConfig::default()
+    };
+    let acp_enabled = effective_acp.is_enabled();
+    let acp_cmd_banner = effective_acp.command.clone();
     let exec_cfg = ExecutionRuntimeConfig {
         tools_enabled,
         escalation: escalation_cfg,
         delegation: backend_delegation,
-        acp,
+        acp: effective_acp,
         summary_enabled: summary_coordinator.is_enabled(),
         ..ExecutionRuntimeConfig::default()
     }
@@ -1329,18 +1336,27 @@ fn bootstrap_p1a_runtime(
     {
         #[cfg(feature = "native")]
         {
-            let r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir)
+            let mut r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir)
                 .with_backend(asr_sidecar_backend);
+            // Feed V19's already-synthesized Mandarin filler clips (24 kHz i16 -> 16 kHz f32)
+            // into R2T2 startup warmup so real autoregressive token decoding + KV-cache kernels
+            // compile before Cold Turn 1 with zero external audio fixtures.
+            let warmup_speech_16k =
+                build_r2t2_warmup_speech_16k(&ready.thinking_filler_clips, &ready.filler_clips);
+            if !warmup_speech_16k.is_empty() {
+                r2t2_cfg.warmup_pcm_16k = Some(warmup_speech_16k);
+            }
             let adapter = crate::transcriber::ParallelR2t2AsrAdapter::load(r2t2_cfg)?;
             let st = adapter.stats();
             eprintln!(
-                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms, warmup={:.1}ms)",
+                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms, warmup={:.1}ms, warmup_tokens={})",
                 sidecar_dir.display(),
                 st.backend_label,
                 st.precision,
                 st.worker_thread_name,
                 st.load_ms,
                 st.warmup_ms,
+                st.warmup_tokens,
             );
             (Arc::new(adapter), true)
         }
@@ -1396,6 +1412,34 @@ fn bootstrap_p1a_runtime(
         ready_tool_count: ready.tool_count,
         ready_audio_temperature: ready.run_spec.audio_temperature,
     })
+}
+
+/// Downsamples V19's in-memory 24 kHz i16 Mandarin speech clips to 16 kHz f32 (exact 3:2 linear
+/// interpolation with brief 160 ms inter-clip silences) for R2T2 real-speech Metal kernel warmup.
+#[cfg(feature = "native")]
+fn build_r2t2_warmup_speech_16k(
+    thinking_clips_24k: &[Vec<i16>],
+    tool_clips_24k: &[Vec<i16>],
+) -> Vec<f32> {
+    let mut out = Vec::new();
+    for clip in thinking_clips_24k.iter().chain(tool_clips_24k.iter()) {
+        if clip.len() < 3 {
+            continue;
+        }
+        let n_out = (clip.len() * 2) / 3;
+        out.reserve(n_out + 2_560);
+        for i in 0..n_out {
+            let pos = (i as f64) * 1.5;
+            let idx = (pos.floor() as usize).min(clip.len() - 1);
+            let next = (idx + 1).min(clip.len() - 1);
+            let frac = (pos - (idx as f64)) as f32;
+            let s0 = f32::from(clip[idx]) / 32768.0;
+            let s1 = f32::from(clip[next]) / 32768.0;
+            out.push(s0 + (s1 - s0) * frac);
+        }
+        out.resize(out.len() + 2_560, 0.0_f32);
+    }
+    out
 }
 
 /// Loads static-merged `V14c` + `P1aGatesV2` on a dedicated serialized blocking GPU worker thread,

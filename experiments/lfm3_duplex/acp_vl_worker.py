@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import importlib
 import json
+import math
 import os
 import queue
 import re
@@ -66,6 +67,79 @@ VERBAL_CORRECTION_CUES = (
     "别点",
     "重来",
 )
+
+POSITIVE_REPLACEMENT_MARKERS = (
+    "改点",
+    "改为",
+    "换成",
+    "改成",
+)
+
+# Complete macOS HIToolbox virtual keycode table covering every non-modifier token in
+# `ALLOWED_HOTKEY_TOKENS` (`Carbon/HIToolbox/Events.h` US-ANSI layout).
+MACOS_MODIFIER_TOKENS = frozenset({"command", "cmd", "shift", "alt", "option", "ctrl", "control"})
+MACOS_VIRTUAL_KEYCODES: dict[str, int] = {
+    "a": 0x00,
+    "s": 0x01,
+    "d": 0x02,
+    "f": 0x03,
+    "h": 0x04,
+    "g": 0x05,
+    "z": 0x06,
+    "x": 0x07,
+    "c": 0x08,
+    "v": 0x09,
+    "b": 0x0B,
+    "q": 0x0C,
+    "w": 0x0D,
+    "e": 0x0E,
+    "r": 0x0F,
+    "y": 0x10,
+    "t": 0x11,
+    "1": 0x12,
+    "2": 0x13,
+    "3": 0x14,
+    "4": 0x15,
+    "6": 0x16,
+    "5": 0x17,
+    "9": 0x19,
+    "7": 0x1A,
+    "8": 0x1C,
+    "0": 0x1D,
+    "o": 0x1F,
+    "u": 0x20,
+    "i": 0x22,
+    "p": 0x23,
+    "enter": 0x24,
+    "return": 0x24,
+    "l": 0x25,
+    "j": 0x26,
+    "k": 0x28,
+    "n": 0x2D,
+    "m": 0x2E,
+    "tab": 0x30,
+    "space": 0x31,
+    "backspace": 0x33,
+    "escape": 0x35,
+    "esc": 0x35,
+    "f5": 0x60,
+    "f6": 0x61,
+    "f7": 0x62,
+    "f3": 0x63,
+    "f8": 0x64,
+    "f9": 0x65,
+    "f11": 0x67,
+    "f10": 0x6D,
+    "f12": 0x6F,
+    "delete": 0x75,
+    "f4": 0x76,
+    "f2": 0x78,
+    "f1": 0x7A,
+    "left": 0x7B,
+    "right": 0x7C,
+    "down": 0x7D,
+    "up": 0x7E,
+}
 
 ALLOWED_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
 ALLOWED_HOTKEY_TOKENS = frozenset(
@@ -150,29 +224,59 @@ def should_escalate_resolution(
 
 
 def extract_correction_focus(goal: str) -> Optional[str]:
-    """Extracts the final self-correction clause from a multi-clause spoken instruction.
+    """Extracts the final self-correction clause ONLY when an explicit positive replacement marker
+    (`改点` / `改为` / `换成` / `改成`) has a non-empty positive target following it.
 
-    When a user narrates earlier steps that are already reflected on the current screen and then
-    corrects themselves (e.g., '...进入Proxy，别点Cancel，改点Apply保存'), highlighting the final
-    correction clause keeps the single-step VL model focused on the corrected target visible now.
+    Sentences where a negative reminder follows a positive target (e.g., '点击保存，别点取消' or
+    '打开 Wi-Fi，别点错按钮') return `None` so the positive target is never truncated.
     """
-    earliest: Optional[int] = None
-    for cue in VERBAL_CORRECTION_CUES:
-        idx = goal.find(cue)
-        if idx >= 0 and (earliest is None or idx < earliest):
-            earliest = idx
-    if earliest is None:
+    rep_pos: Optional[int] = None
+    rep_len = 0
+    for marker in POSITIVE_REPLACEMENT_MARKERS:
+        idx = goal.rfind(marker)
+        if idx >= 0 and (rep_pos is None or idx > rep_pos):
+            rep_pos = idx
+            rep_len = len(marker)
+    if rep_pos is None:
         return None
-    # Back up to the preceding clause punctuation if any
+    after_marker = goal[rep_pos + rep_len :].strip(" ，,。；;！!？?")
+    if not after_marker:
+        return None
+
+    # Include an immediately preceding negation cue (`别点` / `不对`) when part of the same
+    # correction pivot (e.g. '...进入Proxy，别点Cancel，改点Apply保存' -> '别点Cancel，改点Apply保存').
+    anchor = rep_pos
+    for neg in ("别点", "不对"):
+        n_idx = goal.rfind(neg, 0, rep_pos)
+        if n_idx >= 0:
+            anchor = min(anchor, n_idx)
     start = 0
     for sep in ("，", ",", "。", "；", ";"):
-        pos = goal.rfind(sep, 0, earliest)
+        pos = goal.rfind(sep, 0, anchor)
         if pos >= 0:
             start = max(start, pos + 1)
     focus = goal[start:].strip()
     if not focus or focus == goal.strip():
         return None
     return focus
+
+
+def _parse_finite_coord(val: Any) -> Optional[float]:
+    """Parses one normalized coordinate strictly in `[0.0, 1000.0]`, rejecting `bool`, `NaN`,
+    `inf`, and empty lists without raising."""
+    if isinstance(val, list):
+        if not val:
+            return None
+        val = val[0]
+    if isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or not (0.0 <= num <= 1000.0):
+        return None
+    return num
 
 
 def _validate_action_dict(obj: dict[str, Any], raw: str, parse_pass: str) -> dict[str, Any]:
@@ -192,21 +296,15 @@ def _validate_action_dict(obj: dict[str, Any], raw: str, parse_pass: str) -> dic
             except Exception:
                 pt = None
         if isinstance(pt, (list, tuple)) and len(pt) == 2:
-            try:
-                x, y = float(pt[0]), float(pt[1])
-                if 0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0:
-                    point_norm = [x, y]
-            except (TypeError, ValueError):
-                point_norm = None
+            x = _parse_finite_coord(pt[0])
+            y = _parse_finite_coord(pt[1])
+            if x is not None and y is not None:
+                point_norm = [x, y]
         elif "x" in obj and "y" in obj:
-            try:
-                xv = obj["x"][0] if isinstance(obj["x"], list) else obj["x"]
-                yv = obj["y"][0] if isinstance(obj["y"], list) else obj["y"]
-                x, y = float(xv), float(yv)
-                if 0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0:
-                    point_norm = [x, y]
-            except (TypeError, ValueError):
-                point_norm = None
+            x = _parse_finite_coord(obj["x"])
+            y = _parse_finite_coord(obj["y"])
+            if x is not None and y is not None:
+                point_norm = [x, y]
         valid = point_norm is not None
     elif action == "type":
         raw_text = obj.get("text")
@@ -375,6 +473,24 @@ def image_digest(img: Image.Image) -> str:
     return hashlib.sha1(thumb.tobytes()).hexdigest()
 
 
+def query_macos_logical_display_size(img_width: int, img_height: int) -> tuple[int, int, float]:
+    """Queries macOS Quartz logical display dimensions `(W_logical, H_logical)` and Retina scale
+    factor so live `--execute-live` clicks map to logical display points (preventing 2x off-target
+    clicks on Retina displays)."""
+    try:
+        import Quartz  # type: ignore
+
+        bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+        lw = int(round(float(bounds.size.width)))
+        lh = int(round(float(bounds.size.height)))
+        if lw > 0 and lh > 0:
+            scale = round(float(img_width) / float(lw), 2)
+            return lw, lh, scale
+    except Exception as exc:
+        _log(f"Quartz CGDisplayBounds unavailable, falling back to PNG dims: {exc}")
+    return img_width, img_height, 1.0
+
+
 class ScreenshotSource:
     """Read-only screenshot acquisition supporting live macOS capture or deterministic replay."""
 
@@ -383,10 +499,12 @@ class ScreenshotSource:
         replay_image: Optional[Path] = None,
         replay_manifest: Optional[Path] = None,
         replay_trajectory: Optional[str] = None,
+        display_bounds_fn: Callable[[int, int], tuple[int, int, float]] = query_macos_logical_display_size,
     ) -> None:
         self.replay_image = replay_image
         self.replay_manifest_path = replay_manifest
         self.replay_trajectory = replay_trajectory
+        self._display_bounds_fn = display_bounds_fn
         self._manifest: Optional[dict[str, Any]] = None
         if replay_manifest is not None:
             self._manifest = json.loads(replay_manifest.read_text(encoding="utf-8"))
@@ -450,7 +568,15 @@ class ScreenshotSource:
             )
             with Image.open(tmp_path) as im:
                 img = im.convert("RGB")
-            return img, {"source": "macos_screencapture", "width": img.width, "height": img.height}
+            logical_w, logical_h, retina_scale = self._display_bounds_fn(img.width, img.height)
+            return img, {
+                "source": "macos_screencapture",
+                "physical_width": img.width,
+                "physical_height": img.height,
+                "logical_width": logical_w,
+                "logical_height": logical_h,
+                "retina_scale": retina_scale,
+            }
         finally:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -705,8 +831,45 @@ class MockVlPredictor:
         return '{"action":"done"}', 1.0
 
 
+def chunk_utf16_units(text: str, max_units: int = 16) -> list[str]:
+    """Splits `text` into chunks whose UTF-16LE code-unit count never exceeds `max_units`
+    (macOS Quartz `CGEventKeyboardSetUnicodeString` silently truncates strings over 20 UTF-16
+    code units)."""
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_units = 0
+    for ch in text:
+        u = len(ch.encode("utf-16-le")) // 2
+        if cur and cur_units + u > max_units:
+            chunks.append("".join(cur))
+            cur = [ch]
+            cur_units = u
+        else:
+            cur.append(ch)
+            cur_units += u
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def resolve_macos_hotkey(keys: list[str]) -> tuple[int, list[str]]:
+    """Resolves a validated `hotkey` token list into `(virtual_keycode, modifier_names)`."""
+    mods: list[str] = []
+    primary: Optional[str] = None
+    for tok in keys:
+        t = tok.strip().lower()
+        if t in MACOS_MODIFIER_TOKENS:
+            mods.append(t)
+        else:
+            primary = t
+    if primary is None or primary not in MACOS_VIRTUAL_KEYCODES:
+        raise ValueError(f"hotkey missing supported primary virtual keycode: {keys!r}")
+    return MACOS_VIRTUAL_KEYCODES[primary], mods
+
+
 def execute_live_macos_action(action: dict[str, Any], px_xy: Optional[tuple[int, int]]) -> None:
-    """Explicit opt-in only (`--execute-live`) single macOS Quartz CGEvent dispatch."""
+    """Explicit opt-in only (`--execute-live`) single macOS Quartz CGEvent dispatch (zero
+    osascript; full Quartz virtual-keycode hotkey and <=16 UTF-16 unit chunked typing)."""
     import Quartz  # type: ignore
 
     act = action["action"]
@@ -726,35 +889,45 @@ def execute_live_macos_action(action: dict[str, Any], px_xy: Optional[tuple[int,
         ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 2, dy, dx)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
     elif act == "type":
-        text = action["text"]
-        ev_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
-        Quartz.CGEventKeyboardSetUnicodeString(ev_down, len(text), text)
-        ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
-        Quartz.CGEventKeyboardSetUnicodeString(ev_up, len(text), text)
+        for chunk in chunk_utf16_units(action["text"], max_units=16):
+            utf16_len = len(chunk.encode("utf-16-le")) // 2
+            ev_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+            Quartz.CGEventKeyboardSetUnicodeString(ev_down, utf16_len, chunk)
+            ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+            Quartz.CGEventKeyboardSetUnicodeString(ev_up, utf16_len, chunk)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
+    elif act == "hotkey":
+        keycode, mods = resolve_macos_hotkey(action["keys"])
+        flag_map = {
+            "command": Quartz.kCGEventFlagMaskCommand,
+            "cmd": Quartz.kCGEventFlagMaskCommand,
+            "shift": Quartz.kCGEventFlagMaskShift,
+            "alt": Quartz.kCGEventFlagMaskAlternate,
+            "option": Quartz.kCGEventFlagMaskAlternate,
+            "ctrl": Quartz.kCGEventFlagMaskControl,
+            "control": Quartz.kCGEventFlagMaskControl,
+        }
+        flags = 0
+        for m in mods:
+            flags |= flag_map.get(m, 0)
+        ev_down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
+        if flags:
+            Quartz.CGEventSetFlags(ev_down, flags)
+        ev_up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
+        if flags:
+            Quartz.CGEventSetFlags(ev_up, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
-    elif act == "hotkey":
-        # Safe AppleScript System Events fallback for modifier chords when --execute-live is enabled.
-        keys = action["keys"]
-        mods = [k for k in keys[:-1]]
-        key = keys[-1]
-        mod_map = {
-            "command": "command down",
-            "cmd": "command down",
-            "shift": "shift down",
-            "alt": "option down",
-            "option": "option down",
-            "ctrl": "control down",
-            "control": "control down",
-        }
-        using_clause = ", ".join(mod_map[m] for m in mods if m in mod_map)
-        script = (
-            f'tell application "System Events" to keystroke "{key}" using {{{using_clause}}}'
-            if using_clause
-            else f'tell application "System Events" to keystroke "{key}"'
-        )
-        subprocess.run(["osascript", "-e", script], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     time.sleep(0.35)
+
+
+@dataclass
+class _PermWaiter:
+    session_id: str
+    event: threading.Event = field(default_factory=threading.Event)
+    response: Optional[dict[str, Any]] = None
+    cancelled: bool = False
 
 
 @dataclass
@@ -793,7 +966,8 @@ class AcpVlWorkerServer:
 
         self._write_lock = threading.Lock()
         self._req_queue: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
-        self._perm_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._perm_lock = threading.Lock()
+        self._perm_waiters: dict[int, _PermWaiter] = {}
         self._sessions: dict[str, SessionState] = {}
         self._active_session_lock = threading.Lock()
         self._active_session: Optional[SessionState] = None
@@ -839,12 +1013,21 @@ class AcpVlWorkerServer:
                             self._active_session.cancelled.set()
                         if sid in self._sessions:
                             self._sessions[sid].cancelled.set()
-                    self._perm_queue.put(("cancel", sid))
+                    with self._perm_lock:
+                        for waiter in self._perm_waiters.values():
+                            if sid is None or waiter.session_id == sid:
+                                waiter.cancelled = True
+                                waiter.event.set()
                     continue
 
                 if method is None and "id" in msg:
-                    # Reverse JSON-RPC response (e.g., to session/request_permission)
-                    self._perm_queue.put(("response", msg))
+                    # Reverse JSON-RPC response scoped strictly by `rpc_id` (zero cross-session leak).
+                    resp_id = msg.get("id")
+                    with self._perm_lock:
+                        waiter = self._perm_waiters.get(resp_id)
+                        if waiter is not None:
+                            waiter.response = msg
+                            waiter.event.set()
                     continue
 
                 self._req_queue.put(msg)
@@ -853,7 +1036,10 @@ class AcpVlWorkerServer:
             with self._active_session_lock:
                 if self._active_session is not None:
                     self._active_session.cancelled.set()
-            self._perm_queue.put(("eof", None))
+            with self._perm_lock:
+                for waiter in self._perm_waiters.values():
+                    waiter.cancelled = True
+                    waiter.event.set()
             self._req_queue.put(None)
 
     def _emit_update(self, session_id: str, text: str) -> None:
@@ -874,43 +1060,48 @@ class AcpVlWorkerServer:
         title: str,
         description: str,
     ) -> tuple[bool, str]:
-        """Sends reverse `session/request_permission` and waits for response or `session/cancel`."""
+        """Sends reverse `session/request_permission` scoped strictly by `rpc_id`."""
         self._perm_rpc_id += 1
         rpc_id = self._perm_rpc_id
-        self._send(
-            {
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": session.session_id,
-                    "toolCall": {
-                        "title": title,
-                        "description": description,
-                    },
-                },
-            }
-        )
-
-        while True:
+        waiter = _PermWaiter(session_id=session.session_id)
+        with self._perm_lock:
+            self._perm_waiters[rpc_id] = waiter
+        try:
             if session.cancelled.is_set() or self._eof.is_set():
                 return False, "session_cancelled"
-            try:
-                kind, payload = self._perm_queue.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            if kind in ("cancel", "eof"):
-                if kind == "eof" or payload is None or payload == session.session_id:
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session.session_id,
+                        "toolCall": {
+                            "title": title,
+                            "description": description,
+                        },
+                    },
+                }
+            )
+            while True:
+                if session.cancelled.is_set() or waiter.cancelled or self._eof.is_set():
                     session.cancelled.set()
                     return False, "session_cancelled"
-                continue
-            if kind == "response" and isinstance(payload, dict) and payload.get("id") == rpc_id:
-                outcome_obj = (payload.get("result") or {}).get("outcome") or {}
-                outcome = outcome_obj.get("outcome")
-                option_id = outcome_obj.get("optionId")
-                if outcome == "selected" and option_id == "allow_once":
-                    return True, "allow_once"
-                return False, str(outcome or "cancelled")
+                if waiter.event.wait(timeout=0.05):
+                    if session.cancelled.is_set() or waiter.cancelled or self._eof.is_set():
+                        session.cancelled.set()
+                        return False, "session_cancelled"
+                    payload = waiter.response
+                    if isinstance(payload, dict) and payload.get("id") == rpc_id:
+                        outcome_obj = (payload.get("result") or {}).get("outcome") or {}
+                        outcome = outcome_obj.get("outcome")
+                        option_id = outcome_obj.get("optionId")
+                        if outcome == "selected" and option_id == "allow_once":
+                            return True, "allow_once"
+                        return False, str(outcome or "cancelled")
+        finally:
+            with self._perm_lock:
+                self._perm_waiters.pop(rpc_id, None)
 
     def _extract_prompt_goal_and_override(self, params: dict[str, Any]) -> tuple[str, Optional[str]]:
         blocks = params.get("prompt") or []
@@ -988,11 +1179,28 @@ class AcpVlWorkerServer:
         with self._active_session_lock:
             self._active_session = session
 
+        replay_mode = self.screenshot_source.is_replay_mode() or bool(screenshot_override)
         replay_seq = (
             self.screenshot_source.resolve_replay_sequence(goal, screenshot_override)
-            if (self.screenshot_source.is_replay_mode() or screenshot_override)
+            if replay_mode
             else []
         )
+        if replay_mode and not replay_seq:
+            with self._active_session_lock:
+                if self._active_session is session:
+                    self._active_session = None
+                self._sessions.pop(session_id, None)
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32002,
+                        "message": "replay mode configured but resolved to an empty screenshot sequence",
+                    },
+                }
+            )
+            return
         max_steps = min(self.max_steps, len(replay_seq)) if replay_seq else self.max_steps
 
         recorded_steps: list[dict[str, Any]] = []
@@ -1080,9 +1288,21 @@ class AcpVlWorkerServer:
                     final_summary = "界面检查完成，当前无需进一步操作。"
                     break
 
+                # Map normalized 0..1000 coordinates into logical screen points (using macOS
+                # CGDisplayBounds in live mode so Retina 2x screenshots never double click coords,
+                # while scaling the preview crosshair onto the physical PNG canvas).
+                logical_w = int(capture_meta.get("logical_width") or img.width)
+                logical_h = int(capture_meta.get("logical_height") or img.height)
                 px_xy: Optional[tuple[int, int]] = None
+                preview_xy: Optional[tuple[int, int]] = None
                 if act == "click" and parsed["point_norm"] is not None:
                     px_xy = norm_to_logical_px(
+                        parsed["point_norm"][0],
+                        parsed["point_norm"][1],
+                        logical_w,
+                        logical_h,
+                    )
+                    preview_xy = norm_to_logical_px(
                         parsed["point_norm"][0],
                         parsed["point_norm"][1],
                         img.width,
@@ -1090,7 +1310,7 @@ class AcpVlWorkerServer:
                     )
 
                 preview_path = save_annotated_preview(
-                    img, parsed, px_xy, self.preview_dir, session_id, step_idx
+                    img, parsed, preview_xy, self.preview_dir, session_id, step_idx
                 )
                 title, desc, step_note = self._describe_action_zh(parsed, px_xy, goal, preview_path)
                 self._emit_update(session_id, f"第{step_idx}步：已识别目标，等待您确认{step_note}。")
@@ -1129,6 +1349,17 @@ class AcpVlWorkerServer:
                         final_summary = "已按您的决定取消该界面操作，未执行任何点击或输入。"
                     break
 
+                # Re-check cancellation right before side-effect execution (closes race where
+                # `session/cancel` arrives immediately after `allow_once` response).
+                if session.cancelled.is_set() or self._eof.is_set():
+                    step_record["approved"] = False
+                    step_record["decision_reason"] = "cancelled_before_execute"
+                    step_record["executed"] = False
+                    self._append_trace(step_record)
+                    recorded_steps.append(step_record)
+                    final_summary = "任务已取消，未执行任何点击或输入。"
+                    break
+
                 # Approved (`selected` + `allow_once`): execute live ONLY when --execute-live is set.
                 if self.dry_run:
                     step_record["executed"] = True
@@ -1148,6 +1379,7 @@ class AcpVlWorkerServer:
             with self._active_session_lock:
                 if self._active_session is session:
                     self._active_session = None
+                self._sessions.pop(session_id, None)
 
         self._send(
             {
@@ -1276,9 +1508,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    # Strictly isolate stdout so third-party libraries (torch/transformers/PIL) can NEVER emit
-    # non-JSON-RPC bytes onto the stdio transport pipe.
-    jsonrpc_stdout = sys.stdout
+    # Strictly isolate OS fd 1 (not just Python sys.stdout) so native C/ObjC/PyTorch/Metal/Quartz
+    # writes can NEVER corrupt the NDJSON JSON-RPC 2.0 stream.
+    sys.stdout.flush()
+    rpc_fd = os.dup(1)
+    os.dup2(2, 1)
+    jsonrpc_stdout = os.fdopen(rpc_fd, "w", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr
 
     if args.dry_run and args.execute_live:

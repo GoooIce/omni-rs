@@ -1438,8 +1438,8 @@ mod tests {
         );
         assert!(custom_native.runtime.acp_prewarm);
 
-        // Verify P1aHealthResponse serde defaults acp_enabled=false and roundtrips acp_enabled=true.
-        let health_json = serde_json::json!({
+        // Verify P1aHealthResponse serde defaults acp_enabled=false when omitted and roundtrips acp_enabled=true.
+        let mut health_json = serde_json::json!({
             "ok": true,
             "protocol": "p1a_continuous",
             "model": "v19",
@@ -1470,9 +1470,18 @@ mod tests {
             "barge_in_total": 0,
             "log_file": null,
             "tools_enabled": true,
-            "tool_count": 4,
-            "acp_enabled": true
+            "tool_count": 3
         });
+        let parsed_default: lfm3_duplex::P1aHealthResponse =
+            serde_json::from_value(health_json.clone())
+                .expect("deserialize health without acp_enabled");
+        assert!(
+            !parsed_default.acp_enabled,
+            "omitted acp_enabled must default to false"
+        );
+
+        health_json["tool_count"] = serde_json::json!(4);
+        health_json["acp_enabled"] = serde_json::json!(true);
         let parsed: lfm3_duplex::P1aHealthResponse =
             serde_json::from_value(health_json).expect("deserialize health with acp_enabled");
         assert!(parsed.acp_enabled);

@@ -698,6 +698,21 @@ pub async fn call_capability_provider_with_harness(
     extract_openai_message_content(&parsed)
 }
 
+/// Extracts the primary delegation goal from standard argument keys (`goal`, `query`, `prompt`,
+/// `task`), falling back to `fallback` when none are provided.
+pub(crate) fn extract_delegation_goal(
+    arguments: &BTreeMap<String, String>,
+    fallback: &str,
+) -> String {
+    arguments
+        .get("goal")
+        .or_else(|| arguments.get("query"))
+        .or_else(|| arguments.get("prompt"))
+        .or_else(|| arguments.get("task"))
+        .cloned()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 /// Built-in `delegate_background` tool descriptor (`ReadOnly`, `Background`).
 pub struct DelegateBackgroundTool {
     spec: ToolSpec,
@@ -745,12 +760,7 @@ impl ToolExecutor for DelegateBackgroundTool {
     }
 
     fn invoke<'a>(&'a self, arguments: BTreeMap<String, String>) -> ToolFuture<'a> {
-        let goal = arguments
-            .get("goal")
-            .or_else(|| arguments.get("query"))
-            .or_else(|| arguments.get("prompt"))
-            .cloned()
-            .unwrap_or_default();
+        let goal = extract_delegation_goal(&arguments, "");
         Box::pin(async move { Ok(trim_tool_response(&format!("已提交后台委派任务：{goal}"))) })
     }
 }
@@ -805,12 +815,7 @@ impl ToolExecutor for DelegateAcpTool {
     }
 
     fn invoke<'a>(&'a self, arguments: BTreeMap<String, String>) -> ToolFuture<'a> {
-        let goal = arguments
-            .get("goal")
-            .or_else(|| arguments.get("query"))
-            .or_else(|| arguments.get("prompt"))
-            .cloned()
-            .unwrap_or_default();
+        let goal = extract_delegation_goal(&arguments, "");
         Box::pin(async move { Ok(trim_tool_response(&format!("已提交 ACP 后台任务：{goal}"))) })
     }
 }

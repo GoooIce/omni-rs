@@ -125,35 +125,10 @@ impl BackgroundExecutor {
         let timeout = cfg.timeout;
         tokio::time::timeout(timeout, async move {
             let mut conn = acp_port.start_session(&cfg).await?;
-            let init_req = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": 1,
-                    "clientCapabilities": {}
-                }
-            });
-            if let Err(err) = conn.send_line(init_req.to_string()).await {
+            if let Err(err) = send_acp_initialize(&mut *conn).await {
                 conn.mark_unhealthy();
                 conn.terminate().await;
                 return Err(err);
-            }
-            let init_resp = match read_acp_response_for_id(&mut *conn, 1).await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    conn.mark_unhealthy();
-                    conn.terminate().await;
-                    return Err(err);
-                }
-            };
-            if init_resp.get("error").is_some() {
-                conn.mark_unhealthy();
-                conn.terminate().await;
-                return Err(crate::error::DuplexError::Protocol(format!(
-                    "acp initialize error: {}",
-                    init_resp["error"]
-                )));
             }
             conn.terminate().await;
             Ok(())
@@ -1011,6 +986,27 @@ async fn run_reflector_verification(
 // Tier 2B Thin ACP JSON-RPC 2.0 over stdio Runner
 // ============================================================================
 
+async fn send_acp_initialize(conn: &mut dyn super::ports::AcpStreamConnection) -> Result<()> {
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {}
+        }
+    });
+    conn.send_line(init_req.to_string()).await?;
+    let init_resp = read_acp_response_for_id(conn, 1).await?;
+    if init_resp.get("error").is_some() {
+        return Err(crate::error::DuplexError::Protocol(format!(
+            "acp initialize error: {}",
+            init_resp["error"]
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tier2b_acp_session(
     job_id: &JobId,
@@ -1026,41 +1022,37 @@ async fn run_tier2b_acp_session(
     initial_artifacts: &[ArtifactRef],
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Tier2aExecutionResult> {
-    let mut conn = acp_port.start_session(cfg).await?;
-
-    // 1. initialize
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {}
+    // 0. Acquire connection (cancellable while waiting on resident slot lock or child spawn so a
+    // cancelled queued job exits immediately without disturbing a healthy active worker).
+    let mut conn = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            return Err(crate::error::DuplexError::Protocol(
+                "acp session cancelled".into(),
+            ));
         }
-    });
-    if let Err(err) = conn.send_line(init_req.to_string()).await {
+        res = acp_port.start_session(cfg) => res?,
+    };
+
+    // 1. initialize (cancellable)
+    let init_res = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            conn.mark_unhealthy();
+            conn.terminate().await;
+            return Err(crate::error::DuplexError::Protocol(
+                "acp session cancelled".into(),
+            ));
+        }
+        res = send_acp_initialize(&mut *conn) => res,
+    };
+    if let Err(err) = init_res {
         conn.mark_unhealthy();
         conn.terminate().await;
         return Err(err);
     }
-    let init_resp = match read_acp_response_for_id(&mut *conn, 1).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            conn.mark_unhealthy();
-            conn.terminate().await;
-            return Err(err);
-        }
-    };
-    if init_resp.get("error").is_some() {
-        conn.mark_unhealthy();
-        conn.terminate().await;
-        return Err(crate::error::DuplexError::Protocol(format!(
-            "acp initialize error: {}",
-            init_resp["error"]
-        )));
-    }
 
-    // 2. session/new
+    // 2. session/new (cancellable)
     let cwd_str = cfg
         .cwd
         .as_ref()
@@ -1075,17 +1067,27 @@ async fn run_tier2b_acp_session(
             "mcpServers": []
         }
     });
-    if let Err(err) = conn.send_line(new_req.to_string()).await {
-        conn.mark_unhealthy();
-        conn.terminate().await;
-        return Err(err);
-    }
-    let new_resp = match read_acp_response_for_id(&mut *conn, 2).await {
-        Ok(resp) => resp,
-        Err(err) => {
+    let new_resp = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
             conn.mark_unhealthy();
             conn.terminate().await;
-            return Err(err);
+            return Err(crate::error::DuplexError::Protocol(
+                "acp session cancelled".into(),
+            ));
+        }
+        res = async {
+            conn.send_line(new_req.to_string()).await?;
+            read_acp_response_for_id(&mut *conn, 2).await
+        } => {
+            match res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    conn.mark_unhealthy();
+                    conn.terminate().await;
+                    return Err(err);
+                }
+            }
         }
     };
     if new_resp.get("error").is_some() {
@@ -1108,6 +1110,14 @@ async fn run_tier2b_acp_session(
             "acp session/new missing result.sessionId".into(),
         ));
     };
+
+    if cancel_rx.try_recv().is_ok() {
+        conn.mark_unhealthy();
+        conn.terminate().await;
+        return Err(crate::error::DuplexError::Protocol(
+            "acp session cancelled".into(),
+        ));
+    }
 
     // 3. session/prompt (preserving any observations/artifacts from Tier 1 promotion)
     let mut prompt_blocks = vec![json!({

@@ -313,7 +313,7 @@ type ResidentChildKey = (String, Vec<String>, Option<PathBuf>);
 struct ResidentStdioChild {
     key: ResidentChildKey,
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: TokioBufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -364,7 +364,7 @@ impl ResidentStdioChild {
         Ok(Self {
             key: (cfg.command.clone(), cfg.args.clone(), cfg.cwd.clone()),
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout: TokioBufReader::new(stdout),
             stderr_task,
         })
@@ -375,7 +375,7 @@ impl ResidentStdioChild {
     }
 
     async fn kill_and_reap(mut self) {
-        drop(self.stdin);
+        let _ = self.stdin.take();
         if tokio::time::timeout(Duration::from_millis(250), self.child.wait())
             .await
             .is_err()
@@ -390,6 +390,14 @@ impl ResidentStdioChild {
 
     fn kill_now(&mut self) {
         let _ = self.child.start_kill();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ResidentStdioChild {
+    fn drop(&mut self) {
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
@@ -443,18 +451,22 @@ impl AcpStreamConnection for StdioAcpConnection {
                 self.healthy = false;
                 return Err(DuplexError::Protocol("acp stdin closed".into()));
             };
+            let Some(stdin) = active.stdin.as_mut() else {
+                self.healthy = false;
+                return Err(DuplexError::Protocol("acp stdin closed".into()));
+            };
             let line = if json_line.ends_with('\n') {
                 json_line
             } else {
                 format!("{json_line}\n")
             };
-            if let Err(e) = active.stdin.write_all(line.as_bytes()).await {
+            if let Err(e) = stdin.write_all(line.as_bytes()).await {
                 self.healthy = false;
                 return Err(DuplexError::Protocol(format!(
                     "acp stdin write failed: {e}"
                 )));
             }
-            if let Err(e) = active.stdin.flush().await {
+            if let Err(e) = stdin.flush().await {
                 self.healthy = false;
                 return Err(DuplexError::Protocol(format!(
                     "acp stdin flush failed: {e}"

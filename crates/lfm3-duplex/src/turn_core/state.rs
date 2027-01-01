@@ -17,7 +17,7 @@ use crate::{
     background_tasks::{
         CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_ACP_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME,
         MAX_BACKEND_HISTORY_TURNS, MAX_CONCURRENT_BACKGROUND_TASKS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
-        PendingAnnouncement,
+        PendingAnnouncement, extract_delegation_goal,
     },
     error::{DuplexError, Result},
     execution_harness::ExecutionHarness,
@@ -4171,14 +4171,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         }
 
         if call.name == DELEGATE_ACP_TOOL_NAME {
-            let goal = call
-                .arguments
-                .get("goal")
-                .or_else(|| call.arguments.get("query"))
-                .or_else(|| call.arguments.get("prompt"))
-                .or_else(|| call.arguments.get("task"))
-                .cloned()
-                .unwrap_or_else(|| user_text.clone());
+            let goal = extract_delegation_goal(&call.arguments, &user_text);
             let job_id = existing_job_id.unwrap_or_else(|| self.jobs.allocate_job_id());
             let cap = self.mint_cap::<ExecStart>(now_ms);
             self.jobs.insert_entry(JobEntry {
@@ -4213,14 +4206,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         if call.name == DELEGATE_BACKGROUND_TOOL_NAME || spec.mode == ToolExecMode::Background {
             let job_id = existing_job_id.unwrap_or_else(|| self.jobs.allocate_job_id());
             if call.name == DELEGATE_BACKGROUND_TOOL_NAME {
-                let goal = call
-                    .arguments
-                    .get("goal")
-                    .or_else(|| call.arguments.get("query"))
-                    .or_else(|| call.arguments.get("prompt"))
-                    .or_else(|| call.arguments.get("task"))
-                    .cloned()
-                    .unwrap_or_else(|| user_text.clone());
+                let goal = extract_delegation_goal(&call.arguments, &user_text);
                 self.jobs.insert_entry(JobEntry {
                     job_id: job_id.clone(),
                     tier: ExecutionTier::Tier2aBuiltinBackground,
@@ -4660,7 +4646,16 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             SettleOutcome::Settled {
                 was_foreground_race,
                 from_turn_epoch,
+                cancelled_permissions,
             } => {
+                if !cancelled_permissions.is_empty() {
+                    self.resolve_cancelled_broker_permissions(
+                        now_ms,
+                        cancelled_permissions,
+                        "job_settled",
+                        delta,
+                    );
+                }
                 if was_foreground_race
                     && let Some(ep) = from_turn_epoch
                     && ep == self.turn_epoch

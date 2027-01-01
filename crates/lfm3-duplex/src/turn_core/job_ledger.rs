@@ -819,6 +819,7 @@ pub(crate) enum SettleOutcome {
     Settled {
         was_foreground_race: bool,
         from_turn_epoch: Option<TurnEpoch>,
+        cancelled_permissions: Vec<PendingPermission>,
     },
     AlreadyTerminal,
 }
@@ -1151,44 +1152,44 @@ impl JobLedger {
             _ => JobTerminalState::Completed,
         };
 
-        let outcome = if let Some(entry) = self.entries.get_mut(job_id) {
-            if matches!(entry.phase, JobPhase::Terminal(_)) {
-                return SettleOutcome::AlreadyTerminal;
-            }
-            let was_foreground_race = entry.turn_epoch.is_some();
-            let from_turn_epoch = entry.turn_epoch.take();
-            entry.phase = JobPhase::Terminal(terminal);
-            SettleOutcome::Settled {
-                was_foreground_race,
-                from_turn_epoch,
-            }
-        } else {
-            // Insert terminal tombstone so any late `Promoted` or `Cancel` for this `JobId`
-            // converges idempotently without reviving the job.
-            self.entries.insert(
-                job_id.clone(),
-                JobEntry {
-                    job_id: job_id.clone(),
-                    tier: ExecutionTier::Tier2aBuiltinBackground,
-                    turn_epoch: None,
-                    observations: Vec::new(),
-                    artifacts: Vec::new(),
-                    phase: JobPhase::Terminal(terminal),
-                },
-            );
-            SettleOutcome::Settled {
-                was_foreground_race: false,
-                from_turn_epoch: None,
-            }
-        };
+        let (was_foreground_race, from_turn_epoch) =
+            if let Some(entry) = self.entries.get_mut(job_id) {
+                if matches!(entry.phase, JobPhase::Terminal(_)) {
+                    return SettleOutcome::AlreadyTerminal;
+                }
+                let was_foreground_race = entry.turn_epoch.is_some();
+                let from_turn_epoch = entry.turn_epoch.take();
+                entry.phase = JobPhase::Terminal(terminal);
+                (was_foreground_race, from_turn_epoch)
+            } else {
+                // Insert terminal tombstone so any late `Promoted` or `Cancel` for this `JobId`
+                // converges idempotently without reviving the job.
+                self.entries.insert(
+                    job_id.clone(),
+                    JobEntry {
+                        job_id: job_id.clone(),
+                        tier: ExecutionTier::Tier2aBuiltinBackground,
+                        turn_epoch: None,
+                        observations: Vec::new(),
+                        artifacts: Vec::new(),
+                        phase: JobPhase::Terminal(terminal),
+                    },
+                );
+                (false, None)
+            };
 
-        // Clean up any stale pending permissions owned by this settled job.
-        let _ = self.side_effect_gate.cancel_for_job(job_id);
+        // Clean up and return any stale pending permissions owned by this settled job so the
+        // UI `Side-effect gate` card can be dismissed cleanly on worker crash/timeout.
+        let cancelled_permissions = self.side_effect_gate.cancel_for_job(job_id);
 
         if let Some(ann) = announcement {
             self.enqueue_announcement(ann);
         }
-        outcome
+        SettleOutcome::Settled {
+            was_foreground_race,
+            from_turn_epoch,
+            cancelled_permissions,
+        }
     }
 
     /// Marks a background job as cancelled and removes any queued announcements for it.

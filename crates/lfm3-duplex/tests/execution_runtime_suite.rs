@@ -83,6 +83,7 @@ fn make_transcript(turn_id: u64, text: &str) -> LiveUserTranscript {
         turn_id,
         text: text.to_string(),
         asr_ms: 12.0,
+        eou_ms: None,
         interrupted: false,
         skipped: false,
         prepare_audio_ms: 2.0,
@@ -2072,6 +2073,7 @@ fn delegate_acp_registered_only_when_acp_enabled_and_routes_to_tier2b_acp() {
             turn_id: 1,
             text: "帮我点击右下角的 Apply 按钮".into(),
             asr_ms: 65.0,
+            eou_ms: Some(65.0),
             interrupted: false,
             skipped: false,
             prepare_audio_ms: 0.0,
@@ -2562,5 +2564,429 @@ fn cancel_background_task_dismisses_parked_acp_permission_card_in_ui_egress() {
         "CancelTask must also emit ResolvePermission(approved=false)"
     );
     surrender_all(d_cancel.effects);
+
+    // Part B: Voice Tier 0 `cancel_background_task` (0-arg, no task_id -> resolved via
+    // `ExecEvent::BackgroundCancelled`) also dismisses a parked `perm-acp-*` card!
+    let mut args2 = BTreeMap::new();
+    args2.insert("goal".into(), "点击保存".into());
+    let mut start_out2 = make_chunk_output(2, 2, P1aLiveState::Listening);
+    start_out2.tool_trigger = Some(ForegroundToolTrigger {
+        call_id: "call-acp-2".into(),
+        turn_epoch: 1,
+        turn_id: 2,
+        user_text: "点击保存".into(),
+        call: ParsedToolCall {
+            name: DELEGATE_ACP_TOOL_NAME.into(),
+            arguments: args2,
+            raw_xml: "<tool_call><function=delegate_acp><parameter=goal>点击保存</parameter></function></tool_call>".into(),
+        },
+    });
+    let d_start2 = step_audio(&mut core, 600, start_out2, &mut audit, &mut records);
+    let job_id2 = d_start2
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            TurnEffect::Exec(ExecCommand::Start { job_id, .. }) => Some(job_id.clone()),
+            _ => None,
+        })
+        .expect("started job_id2");
+    surrender_all(d_start2.effects);
+
+    let d_perm2 = core.reduce(TurnEvent::Exec {
+        now_ms: 650,
+        event: ExecEvent::PermissionRequested {
+            request_id: "perm-acp-job-2-1".into(),
+            job_id: job_id2.clone(),
+            turn_id: 2,
+            origin: PermissionOrigin::Tier2bAcp,
+            tool_name: "gui_click".into(),
+            mode: ToolExecMode::Background,
+            side_effect: ToolSideEffect::Mutating,
+            summary: "点击保存 (800, 680)".into(),
+        },
+    });
+    audit_delta(&core, &d_perm2, &mut audit, &mut records);
+    surrender_all(d_perm2.effects);
+
+    // Trigger spoken Tier 0 `cancel_background_task` with 0 arguments.
+    let mut cancel_out = make_chunk_output(3, 3, P1aLiveState::Listening);
+    cancel_out.tool_trigger = Some(ForegroundToolTrigger {
+        call_id: "call-cancel-voice".into(),
+        turn_epoch: 2,
+        turn_id: 3,
+        user_text: "别点了，取消吧".into(),
+        call: ParsedToolCall {
+            name: "cancel_background_task".into(),
+            arguments: BTreeMap::new(),
+            raw_xml: "<tool_call><function=cancel_background_task></function></tool_call>".into(),
+        },
+    });
+    let d_voice_cancel = step_audio(&mut core, 700, cancel_out, &mut audit, &mut records);
+    assert!(
+        d_voice_cancel.effects.iter().any(|e| matches!(
+            e,
+            TurnEffect::Exec(ExecCommand::Cancel {
+                job_id: None,
+                reason,
+                ..
+            }) if reason == "tool_cancel_background_task"
+        )),
+        "0-arg cancel_background_task must emit ExecCommand::Cancel(job_id=None)"
+    );
+    surrender_all(d_voice_cancel.effects);
+
+    let d_bg_cancelled = core.reduce(TurnEvent::Exec {
+        now_ms: 720,
+        event: ExecEvent::BackgroundCancelled {
+            job_id: None,
+            call_id: Some("call-cancel-voice".into()),
+            turn_epoch: core.snapshot().turn_epoch,
+            user_text: Some("别点了，取消吧".into()),
+            tool_call_xml: Some(
+                "<tool_call><function=cancel_background_task></function></tool_call>".into(),
+            ),
+            cancelled_event: Some(P1aServerMessage::BackgroundTaskEvent {
+                task_id: job_id2.0.clone(),
+                tool_name: Some("tier2b_acp".into()),
+                status: AsyncTaskStatus::Cancelled,
+                elapsed_ms: Some(120),
+                summary: Some("已取消后台任务".into()),
+                error: None,
+                queued_for_announcement: false,
+            }),
+        },
+    });
+    audit_delta(&core, &d_bg_cancelled, &mut audit, &mut records);
+    assert!(
+        d_bg_cancelled.egress.iter().any(|e| matches!(
+            e,
+            TransportEgress::Control(P1aServerMessage::ToolCallEvent {
+                call_id,
+                status: AsyncTaskStatus::Cancelled,
+                awaiting_confirmation: false,
+                task_id: Some(tid),
+                ..
+            }) if call_id == "perm-acp-job-2-1" && tid == &job_id2.0
+        )),
+        "voice 0-arg cancel_background_task must dismiss parked perm-acp-* UI card"
+    );
+    surrender_all(d_bg_cancelled.effects);
+
+    // Part C: Background job crash/timeout (`BackgroundSettled { Failed }`) while a `perm-acp-*`
+    // card is parked MUST also emit `ToolCallEvent(Cancelled, awaiting_confirmation: false)`!
+    let mut args3 = BTreeMap::new();
+    args3.insert("goal".into(), "点击导出".into());
+    let mut start_out3 = make_chunk_output(4, 4, P1aLiveState::Listening);
+    start_out3.tool_trigger = Some(ForegroundToolTrigger {
+        call_id: "call-acp-3".into(),
+        turn_epoch: 3,
+        turn_id: 4,
+        user_text: "点击导出".into(),
+        call: ParsedToolCall {
+            name: DELEGATE_ACP_TOOL_NAME.into(),
+            arguments: args3,
+            raw_xml: "<tool_call><function=delegate_acp><parameter=goal>点击导出</parameter></function></tool_call>".into(),
+        },
+    });
+    let d_start3 = step_audio(&mut core, 900, start_out3, &mut audit, &mut records);
+    let job_id3 = d_start3
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            TurnEffect::Exec(ExecCommand::Start { job_id, .. }) => Some(job_id.clone()),
+            _ => None,
+        })
+        .expect("started job_id3");
+    surrender_all(d_start3.effects);
+
+    let d_perm3 = core.reduce(TurnEvent::Exec {
+        now_ms: 950,
+        event: ExecEvent::PermissionRequested {
+            request_id: "perm-acp-job-3-1".into(),
+            job_id: job_id3.clone(),
+            turn_id: 4,
+            origin: PermissionOrigin::Tier2bAcp,
+            tool_name: "gui_click".into(),
+            mode: ToolExecMode::Background,
+            side_effect: ToolSideEffect::Mutating,
+            summary: "点击导出 (900, 70)".into(),
+        },
+    });
+    audit_delta(&core, &d_perm3, &mut audit, &mut records);
+    surrender_all(d_perm3.effects);
+
+    let d_settled_fail = core.reduce(TurnEvent::Exec {
+        now_ms: 1000,
+        event: ExecEvent::BackgroundSettled {
+            job_id: job_id3.clone(),
+            tool_name: Some("tier2b_acp".into()),
+            status: AsyncTaskStatus::Failed,
+            elapsed_ms: 100,
+            summary: "后台任务执行失败".into(),
+            error: Some("acp_eof".into()),
+            announcement: None,
+            reflector_retried: false,
+            mismatch_kind: Some(InterfaceMismatchKind::Tier2bAcpProtocolError),
+            mismatch_detail: Some("acp_eof".into()),
+        },
+    });
+    audit_delta(&core, &d_settled_fail, &mut audit, &mut records);
+    assert!(
+        d_settled_fail.egress.iter().any(|e| matches!(
+            e,
+            TransportEgress::Control(P1aServerMessage::ToolCallEvent {
+                call_id,
+                status: AsyncTaskStatus::Cancelled,
+                awaiting_confirmation: false,
+                task_id: Some(tid),
+                ..
+            }) if call_id == "perm-acp-job-3-1" && tid == &job_id3.0
+        )),
+        "BackgroundSettled(Failed/TimedOut) must dismiss parked perm-acp-* UI card"
+    );
+    surrender_all(d_settled_fail.effects);
     audit.assert_all_ok();
+}
+
+#[tokio::test]
+async fn cancelled_queued_acp_job_exits_without_prompt_or_killing_resident_child() {
+    let prompt_log = std::env::temp_dir().join(format!(
+        "omni_rs_acp_queued_cancel_prompts_{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&prompt_log);
+    let stub_script = format!(
+        r#"
+import json, os, sys
+pid = os.getpid()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"sess-{{pid}}"}}}}), flush=True)
+    elif method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        with open({:?}, "a", encoding="utf-8") as fh:
+            fh.write(f"{{pid}}:{{text}}\n")
+        if "PARK" in text:
+            print(json.dumps({{"jsonrpc":"2.0","id":1001,"method":"session/request_permission","params":{{"sessionId":f"sess-{{pid}}","toolCall":{{"title":"gui_click","description":"parked"}}}}}}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"summary":f"PARK_DONE pid={{pid}}"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"summary":f"OK pid={{pid}} goal={{text}}"}}}}), flush=True)
+"#,
+        prompt_log.to_string_lossy()
+    );
+
+    let rt = ExecutionRuntime::builder()
+        .config(ExecutionRuntimeConfig {
+            acp: AcpConfig {
+                command: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), stub_script],
+                cwd: None,
+                timeout: Duration::from_secs(10),
+                persistent: true,
+            },
+            ..ExecutionRuntimeConfig::default()
+        })
+        .build()
+        .expect("build runtime");
+    let mut stream = rt.bind_session(88);
+    let mut core = TurnStateCore::try_new(TurnCoreConfig {
+        acp_enabled: true,
+        tool_specs: ToolRegistry::with_builtins_and_acp(true).specs_for_front_model(),
+        ..TurnCoreConfig::default()
+    })
+    .unwrap();
+
+    let dispatch_acp = |core: &mut TurnStateCore,
+                        rt: &ExecutionRuntime,
+                        call_id: &str,
+                        goal: &str,
+                        now_ms: u64|
+     -> JobId {
+        let mut args = BTreeMap::new();
+        args.insert("goal".into(), goal.into());
+        let mut out = make_chunk_output(now_ms / 160, 1, P1aLiveState::Listening);
+        out.tool_trigger = Some(ForegroundToolTrigger {
+            call_id: call_id.into(),
+            turn_epoch: 0,
+            turn_id: 1,
+            user_text: goal.into(),
+            call: ParsedToolCall {
+                name: DELEGATE_ACP_TOOL_NAME.into(),
+                arguments: args,
+                raw_xml: format!(
+                    "<tool_call><function=delegate_acp><parameter=goal>{goal}</parameter></function></tool_call>"
+                ),
+            },
+        });
+        let mut sd = core.reduce(TurnEvent::Transport {
+            now_ms,
+            ingress: TransportIngress::AudioChunk16k {
+                pcm_16k: vec![0.0; 2560],
+                inbound_queue_empty: true,
+            },
+        });
+        let cap = sd
+            .effects
+            .drain(..)
+            .find_map(|e| match e {
+                TurnEffect::Session(SessionAction::StepChunk { cap, .. }) => Some(cap),
+                other => {
+                    surrender_all(vec![other]);
+                    None
+                }
+            })
+            .expect("step cap");
+        let d_call = core.reduce(TurnEvent::SessionDone {
+            now_ms: now_ms + 5,
+            outcome: SessionOutcome::ChunkStepped {
+                receipt: cap.consume_into_receipt(),
+                output: out,
+            },
+        });
+        let mut jid = None;
+        for eff in d_call.effects {
+            match eff {
+                TurnEffect::Exec(cmd @ ExecCommand::Start { .. }) => {
+                    if let ExecCommand::Start { ref job_id, .. } = cmd {
+                        jid = Some(job_id.clone());
+                    }
+                    rt.dispatch(cmd).unwrap();
+                }
+                other => surrender_all(vec![other]),
+            }
+        }
+        jid.expect("dispatched job_id")
+    };
+
+    // 1. Start Job 1 (`PARK`) and wait until it is parked on `PermissionRequested` holding resident lock.
+    let job1 = dispatch_acp(&mut core, &rt, "q1", "PARK", 160);
+    let perm_req_id = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("job1 perm timeout")
+            .expect("stream open");
+        if let ExecEvent::PermissionRequested { request_id, .. } = ev {
+            let d = core.reduce(TurnEvent::Exec {
+                now_ms: 200,
+                event: ExecEvent::PermissionRequested {
+                    request_id: request_id.clone(),
+                    job_id: job1.clone(),
+                    turn_id: 1,
+                    origin: PermissionOrigin::Tier2bAcp,
+                    tool_name: "gui_click".into(),
+                    mode: ToolExecMode::Background,
+                    side_effect: ToolSideEffect::Mutating,
+                    summary: "parked".into(),
+                },
+            });
+            surrender_all(d.effects);
+            break request_id;
+        }
+    };
+
+    // 2. Queue Job 2 (`NEVER_RUN`) while Job 1 holds the resident slot lock, then cancel Job 2 immediately!
+    let job2 = dispatch_acp(&mut core, &rt, "q2", "NEVER_RUN", 320);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    rt.dispatch(ExecCommand::Cancel {
+        job_id: Some(job2),
+        call_id: None,
+        turn_epoch: TurnEpoch(0),
+        user_text: None,
+        tool_call_xml: None,
+        reason: "user_cancel_task".into(),
+    })
+    .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("job2 cancel timeout")
+            .expect("stream open");
+        if matches!(ev, ExecEvent::BackgroundCancelled { .. }) {
+            break;
+        }
+    }
+
+    // 3. Approve Job 1 so it finishes cleanly and returns the healthy child to the resident pool.
+    let d_ok = core.reduce(TurnEvent::Transport {
+        now_ms: 400,
+        ingress: TransportIngress::Control(P1aClientControl::ConfirmTool {
+            call_id: perm_req_id,
+            approved: true,
+        }),
+    });
+    for eff in d_ok.effects {
+        if let TurnEffect::Exec(cmd) = eff {
+            rt.dispatch(cmd).unwrap();
+        } else {
+            surrender_all(vec![eff]);
+        }
+    }
+    let pid1 = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("job1 settle timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundSettled {
+            job_id,
+            status,
+            summary,
+            ..
+        } = ev
+            && job_id == job1
+        {
+            assert_eq!(status, AsyncTaskStatus::Completed);
+            break summary
+                .split("pid=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+        }
+    };
+
+    // 4. Start Job 3 (`AFTER_QUEUED_CANCEL`) -> MUST reuse identical resident PID (`pid1`),
+    // proving cancelled Job 2 neither launched `session/prompt` nor killed the healthy child!
+    let _job3 = dispatch_acp(&mut core, &rt, "q3", "AFTER_QUEUED_CANCEL", 560);
+    let pid3 = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("job3 settle timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundSettled {
+            status, summary, ..
+        } = ev
+        {
+            assert_eq!(status, AsyncTaskStatus::Completed);
+            break summary
+                .split("pid=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+        }
+    };
+
+    let prompts_logged = std::fs::read_to_string(&prompt_log).unwrap_or_default();
+    let _ = std::fs::remove_file(&prompt_log);
+    assert!(
+        !prompts_logged.contains("NEVER_RUN"),
+        "cancelled queued job must NEVER send session/prompt; saw:\n{prompts_logged}"
+    );
+    assert_eq!(
+        pid1, pid3,
+        "cancelling queued Job 2 must preserve Job 1's healthy resident worker PID"
+    );
 }

@@ -411,6 +411,10 @@ pub struct LiveUserTranscript {
     pub turn_id: u64,
     pub text: String,
     pub asr_ms: f64,
+    /// Isolated end-of-utterance finalization latency (ms) reported by the parallel streaming
+    /// sidecar ASR (`finish()` wall time); `None` for legacy post-turn 2B ASR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eou_ms: Option<f64>,
     pub interrupted: bool,
     #[serde(default)]
     pub skipped: bool,
@@ -440,6 +444,7 @@ impl LiveUserTranscript {
             turn_id,
             text: String::new(),
             asr_ms: 0.0,
+            eou_ms: None,
             interrupted,
             skipped: true,
             prepare_audio_ms: 0.0,
@@ -1878,6 +1883,7 @@ where
             turn_id: pending.turn_id,
             text: detailed.text,
             asr_ms,
+            eou_ms: None,
             interrupted: pending.interrupted,
             skipped: false,
             prepare_audio_ms: detailed.prepare_audio_ms,

@@ -91,6 +91,21 @@ class TestDualParserAndMapping(unittest.TestCase):
         neg = worker.parse_gui_action('{"action":"click","point":[-1, 500]}')
         self.assertFalse(neg["format_valid"])
 
+        bool_pt = worker.parse_gui_action('{"action":"click","point":[true, false]}')
+        self.assertFalse(bool_pt["format_valid"])
+
+        bool_xy = worker.parse_gui_action('{"action":"click","x":true,"y":false}')
+        self.assertFalse(bool_xy["format_valid"])
+
+        nan_pt = worker.parse_gui_action('{"action":"click","point":[NaN, 100]}')
+        self.assertFalse(nan_pt["format_valid"])
+
+        inf_pt = worker.parse_gui_action('{"action":"click","point":[Infinity, 100]}')
+        self.assertFalse(inf_pt["format_valid"])
+
+        empty_xy = worker.parse_gui_action('{"action":"click","x":[],"y":[]}')
+        self.assertFalse(empty_xy["format_valid"])
+
         bad_scroll = worker.parse_gui_action('{"action":"scroll","direction":"diagonal"}')
         self.assertFalse(bad_scroll["format_valid"])
 
@@ -119,7 +134,27 @@ class TestDualParserAndMapping(unittest.TestCase):
             ),
             "别点cancel，改点apply保存",
         )
+        # Positive target before negative reminder MUST NOT truncate the positive target!
+        self.assertIsNone(worker.extract_correction_focus("点击保存，别点取消"))
+        self.assertIsNone(worker.extract_correction_focus("打开 Wi-Fi，别点错按钮"))
         self.assertIsNone(worker.extract_correction_focus("点击深色模式卡片"))
+
+    def test_macos_quartz_keycodes_and_utf16_chunking(self) -> None:
+        # Every non-modifier token in ALLOWED_HOTKEY_TOKENS must map to a Quartz virtual keycode.
+        for tok in worker.ALLOWED_HOTKEY_TOKENS:
+            if tok not in worker.MACOS_MODIFIER_TOKENS:
+                self.assertIn(tok, worker.MACOS_VIRTUAL_KEYCODES, f"missing keycode for {tok!r}")
+        kc, mods = worker.resolve_macos_hotkey(["command", "shift", "enter"])
+        self.assertEqual(kc, 0x24)
+        self.assertEqual(mods, ["command", "shift"])
+
+        # UTF-16 chunking respects <=16 code units including CJK and surrogate-pair emoji.
+        long_text = "测试长文本输入1234567890😀😀😀😀abcdefghijklmnopqrstuvwxyz"
+        chunks = worker.chunk_utf16_units(long_text, max_units=16)
+        self.assertEqual("".join(chunks), long_text)
+        self.assertGreater(len(chunks), 2)
+        for ch in chunks:
+            self.assertLessEqual(len(ch.encode("utf-16-le")) // 2, 16)
 
 
 class TestStdioProtocolContract(unittest.TestCase):
@@ -441,6 +476,209 @@ class TestStdioProtocolContract(unittest.TestCase):
                 self.assertIn("完成", final_resp["result"]["summary"])
             finally:
                 self._close_proc(proc)
+
+    def test_dry_run_and_execute_live_flags_mutually_exclusive(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "acp_vl_worker.py"),
+                "--dry-run",
+                "--execute-live",
+                "--mock-predictor",
+                "done",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("mutually exclusive", proc.stderr)
+
+    def test_execute_live_gate_retina_scaling_unscoped_cancel_and_empty_replay(self) -> None:
+        import io
+        import threading
+
+        class _PipeStream:
+            def __init__(self) -> None:
+                self._r_fd, self._w_fd = __import__("os").pipe()
+                self.reader = __import__("os").fdopen(self._r_fd, "r", encoding="utf-8", buffering=1)
+                self.writer = __import__("os").fdopen(self._w_fd, "w", encoding="utf-8", buffering=1)
+
+            def close(self) -> None:
+                for f in (self.writer, self.reader):
+                    try:
+                        if not f.closed:
+                            f.close()
+                    except OSError:
+                        pass
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Live mode Retina 2x scaling (2560x1600 physical PNG on 1280x800 logical display)
+            # + --execute-live gate enforcement + unscoped session/cancel between sessions!
+            retina_img = Image.new("RGB", (2560, 1600), color=(20, 20, 20))
+            live_calls: list[tuple[dict, tuple[int, int] | None]] = []
+
+            class _FakeRetinaSource(worker.ScreenshotSource):
+                def capture_live(self):
+                    return retina_img, {
+                        "source": "macos_screencapture",
+                        "physical_width": 2560,
+                        "physical_height": 1600,
+                        "logical_width": 1280,
+                        "logical_height": 800,
+                        "retina_scale": 2.0,
+                    }
+
+            in_pipe = _PipeStream()
+            out_pipe = _PipeStream()
+            srv = worker.AcpVlWorkerServer(
+                predictor=worker.MockVlPredictor(
+                    json.dumps(
+                        [
+                            '{"action":"click","point":[500,500]}',
+                            '{"action":"click","point":[500,500]}',
+                            '{"action":"click","point":[500,500]}',
+                            '{"action":"click","point":[500,500]}',
+                        ]
+                    )
+                ),
+                screenshot_source=_FakeRetinaSource(),
+                dry_run=False,  # --execute-live
+                preview_dir=tmp / "prev",
+                trace_out=tmp / "trace.jsonl",
+                max_steps=1,
+                stdin_stream=in_pipe.reader,
+                stdout_stream=out_pipe.writer,
+                live_executor=lambda act, px: live_calls.append((act, px)),
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def send(obj: dict) -> None:
+                    in_pipe.writer.write(json.dumps(obj) + "\n")
+                    in_pipe.writer.flush()
+
+                def recv() -> dict:
+                    return json.loads(out_pipe.reader.readline())
+
+                send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+                init_r = recv()
+                self.assertFalse(init_r["result"]["agentCapabilities"]["dryRun"])
+
+                # Send an unscoped session/cancel while idle -> MUST NOT poison next session!
+                send({"jsonrpc": "2.0", "method": "session/cancel", "params": {}})
+
+                # Session 1: wrong optionId (`allow_always` != `allow_once`) -> ZERO live_executor calls.
+                send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "."}})
+                s1 = recv()["result"]["sessionId"]
+                send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": s1, "prompt": [{"type": "text", "text": "点中间"}]}})
+                while True:
+                    m = recv()
+                    if m.get("method") == "session/request_permission":
+                        send({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": {"outcome": "selected", "optionId": "wrong_opt"}}})
+                    elif m.get("id") == 3:
+                        break
+                self.assertEqual(len(live_calls), 0)
+                self.assertNotIn(s1, srv._sessions)
+
+                # Session 2: valid `selected` + `allow_once` -> executes ONCE with 1x logical Retina coords (640, 400)!
+                send({"jsonrpc": "2.0", "id": 4, "method": "session/new", "params": {"cwd": "."}})
+                s2 = recv()["result"]["sessionId"]
+                send({"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {"sessionId": s2, "prompt": [{"type": "text", "text": "点中间"}]}})
+                while True:
+                    m = recv()
+                    if m.get("method") == "session/request_permission":
+                        send({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+                    elif m.get("id") == 5:
+                        break
+                self.assertEqual(len(live_calls), 1)
+                self.assertEqual(live_calls[0][1], (640, 400))
+                self.assertNotIn(s2, srv._sessions)
+
+                # Session 3: dry_run=True + allow_once MUST call live_executor 0 times!
+                srv.dry_run = True
+                send({"jsonrpc": "2.0", "id": 6, "method": "session/new", "params": {"cwd": "."}})
+                s3 = recv()["result"]["sessionId"]
+                send({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": s3, "prompt": [{"type": "text", "text": "点中间"}]}})
+                while True:
+                    m = recv()
+                    if m.get("method") == "session/request_permission":
+                        send({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+                    elif m.get("id") == 7:
+                        break
+                self.assertEqual(len(live_calls), 1, "dry_run=True must never invoke live_executor")
+                self.assertNotIn(s3, srv._sessions)
+
+                # Session 4: session/cancel set right before live execution MUST skip live_executor!
+                srv.dry_run = False
+                orig_wait = srv._request_permission
+
+                def _approve_then_cancel(sess, *args, **kwargs):
+                    approved = orig_wait(sess, *args, **kwargs)
+                    sess.cancelled.set()
+                    return approved
+
+                srv._request_permission = _approve_then_cancel
+                send({"jsonrpc": "2.0", "id": 8, "method": "session/new", "params": {"cwd": "."}})
+                s4 = recv()["result"]["sessionId"]
+                send({"jsonrpc": "2.0", "id": 9, "method": "session/prompt", "params": {"sessionId": s4, "prompt": [{"type": "text", "text": "点中间"}]}})
+                while True:
+                    m = recv()
+                    if m.get("method") == "session/request_permission":
+                        send({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+                    elif m.get("id") == 9:
+                        self.assertIn("取消", m["result"]["summary"])
+                        break
+                self.assertEqual(len(live_calls), 1, "pre-execute cancel re-check must prevent live_executor call")
+                self.assertNotIn(s4, srv._sessions)
+            finally:
+                in_pipe.writer.close()
+                t.join(timeout=3)
+                in_pipe.close()
+                out_pipe.close()
+
+            # 2. Empty replay manifest returns JSON-RPC error instead of falling back to screencapture.
+            empty_manifest = tmp / "empty_manifest.json"
+            empty_manifest.write_text(json.dumps({"trajectories": [], "p2_audio_linked": []}), encoding="utf-8")
+            in_p2 = _PipeStream()
+            out_p2 = _PipeStream()
+            live_capture_called = False
+
+            class _NoLiveCaptureSource(worker.ScreenshotSource):
+                def capture_live(self):
+                    nonlocal live_capture_called
+                    live_capture_called = True
+                    raise AssertionError("must not fall back to capture_live in replay mode")
+
+            srv2 = worker.AcpVlWorkerServer(
+                predictor=worker.MockVlPredictor("done"),
+                screenshot_source=_NoLiveCaptureSource(replay_manifest=empty_manifest),
+                dry_run=True,
+                stdin_stream=in_p2.reader,
+                stdout_stream=out_p2.writer,
+            )
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                in_p2.writer.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n")
+                in_p2.writer.flush()
+                json.loads(out_p2.reader.readline())
+                in_p2.writer.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "."}}) + "\n")
+                in_p2.writer.flush()
+                sid = json.loads(out_p2.reader.readline())["result"]["sessionId"]
+                in_p2.writer.write(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "点击"}]}}) + "\n")
+                in_p2.writer.flush()
+                err_resp = json.loads(out_p2.reader.readline())
+                self.assertIn("error", err_resp)
+                self.assertEqual(err_resp["error"]["code"], -32002)
+                self.assertFalse(live_capture_called)
+            finally:
+                in_p2.writer.close()
+                t2.join(timeout=3)
+                in_p2.close()
+                out_p2.close()
 
 
 if __name__ == "__main__":
