@@ -1123,8 +1123,11 @@ impl P1aDuplexEngine {
                 .audio
                 .encode_stream(Some(t), &mut enc_stream, false)?;
         }
+        // Stream 20 x 160 ms chunks (> AudioEncoder sliding_window = 32 tokens @ 2 tokens/chunk)
+        // so both the len=16 attention tile bucket (ch=#7) and sliding-window retain_last(31)
+        // boundary (ch=#16) compile their Metal F16 Conformer PSOs before Cold Turn 1.
         let mut proj_opt = None;
-        for _ in 0..2 {
+        for _ in 0..20 {
             let ch = feat_stream.push(
                 &vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK],
                 AUDIO_IN_SAMPLE_RATE,

@@ -92,7 +92,7 @@ use crate::{
     },
     transcriber::{
         DEFAULT_SIDECAR_ASR_TIMEOUT_MS, LegacyFrontModelAsrAdapter, R2t2SidecarBackend,
-        TurnTranscriberPort,
+        R2t2SidecarIsolation, TurnTranscriberPort,
     },
     turn_core::{
         DuplexHost, HostHarnessSnapshot, IdleHost, SessionAction, SessionFuture, SessionOutcome,
@@ -135,6 +135,9 @@ pub struct DuplexRuntimeConfig {
     pub asr_sidecar_model: Option<PathBuf>,
     /// Compute backend selection for `--asr-sidecar-model` (`auto` prefers CPU `burn/flex`).
     pub asr_sidecar_backend: R2t2SidecarBackend,
+    /// Process-isolation policy for `--asr-sidecar-model` (`auto` isolates Metal/WGPU into a
+    /// dedicated OS subprocess and keeps CPU in-process).
+    pub asr_sidecar_isolation: R2t2SidecarIsolation,
     /// Optional `VoiceMemStore` JSONL path (`--voice-mem <path>`) enabling bounded `< 5 ms`
     /// pure-text memory injection via M3 `TurnPolicyHook`. Disabled by default (`None`, zero cost).
     pub voice_mem: Option<PathBuf>,
@@ -1010,12 +1013,13 @@ fn bootstrap_p1a_runtime(
         flywheel_audio_max_mb,
         asr_sidecar_model,
         asr_sidecar_backend,
+        asr_sidecar_isolation,
         voice_mem,
         voiceprint,
         speaker_model,
     } = config;
     #[cfg(not(feature = "native"))]
-    let _ = asr_sidecar_backend;
+    let _ = (asr_sidecar_backend, asr_sidecar_isolation);
     run_spec.validate()?;
     let worker_policy = run_spec.front_model_policy()?;
     let speaker_gate_cfg = SpeakerGateConfig::from_optional_paths(
@@ -1346,19 +1350,45 @@ fn bootstrap_p1a_runtime(
             if !warmup_speech_16k.is_empty() {
                 r2t2_cfg.warmup_pcm_16k = Some(warmup_speech_16k);
             }
-            let adapter = crate::transcriber::ParallelR2t2AsrAdapter::load(r2t2_cfg)?;
-            let st = adapter.stats();
-            eprintln!(
-                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms, warmup={:.1}ms, warmup_tokens={})",
-                sidecar_dir.display(),
-                st.backend_label,
-                st.precision,
-                st.worker_thread_name,
-                st.load_ms,
-                st.warmup_ms,
-                st.warmup_tokens,
-            );
-            (Arc::new(adapter), true)
+            let use_subprocess = asr_sidecar_isolation.resolves_to_subprocess(asr_sidecar_backend);
+            let (adapter, st): (
+                Arc<dyn TurnTranscriberPort>,
+                crate::transcriber::R2t2SidecarStats,
+            ) = if use_subprocess {
+                let sub = crate::transcriber::SubprocessR2t2AsrAdapter::load(r2t2_cfg)?;
+                let st = sub.stats().clone();
+                (Arc::new(sub), st)
+            } else {
+                let inproc = crate::transcriber::ParallelR2t2AsrAdapter::load(r2t2_cfg)?;
+                let st = inproc.stats().clone();
+                (Arc::new(inproc), st)
+            };
+            if let Some(pid) = st.child_pid {
+                eprintln!(
+                    "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (isolation={}, pid={}, backend={}, precision={:?}, load={:.1}ms, warmup={:.1}ms, warmup_tokens={})",
+                    sidecar_dir.display(),
+                    st.isolation_label,
+                    pid,
+                    st.backend_label,
+                    st.precision,
+                    st.load_ms,
+                    st.warmup_ms,
+                    st.warmup_tokens,
+                );
+            } else {
+                eprintln!(
+                    "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (isolation={}, backend={}, precision={:?}, thread={}, load={:.1}ms, warmup={:.1}ms, warmup_tokens={})",
+                    sidecar_dir.display(),
+                    st.isolation_label,
+                    st.backend_label,
+                    st.precision,
+                    st.worker_thread_name,
+                    st.load_ms,
+                    st.warmup_ms,
+                    st.warmup_tokens,
+                );
+            }
+            (adapter, true)
         }
         #[cfg(not(feature = "native"))]
         {
@@ -1476,6 +1506,35 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
         println!("READY http://{host}:{port}");
         let _ = std::io::stdout().flush();
 
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let signal_task = tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        eprintln!("[lfm3-duplex serve-p1a] SIGINT received, shutting down cleanly...");
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        eprintln!("[lfm3-duplex serve-p1a] SIGTERM received, shutting down cleanly...");
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+                eprintln!("[lfm3-duplex serve-p1a] Ctrl+C received, shutting down cleanly...");
+            }
+            let _ = shutdown_tx.send(true);
+        });
+
         let res = serve_p1a_async_with_tools(
             listener,
             boot.meta,
@@ -1483,9 +1542,10 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             boot.exec_runtime,
             boot.host_services,
             log_file,
-            None,
+            Some(shutdown_rx),
         )
         .await;
+        signal_task.abort();
         if let Some(mgr) = mcp_manager {
             mgr.shutdown().await;
         }
@@ -2247,6 +2307,7 @@ mod tests {
                 flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
                 asr_sidecar_model: None,
                 asr_sidecar_backend: R2t2SidecarBackend::Auto,
+                asr_sidecar_isolation: R2t2SidecarIsolation::Auto,
                 voice_mem: None,
                 voiceprint: None,
                 speaker_model: None,
