@@ -9,26 +9,32 @@
 //! 3. [`TurnTranscriberPort::subscribe`] — subscribe to partial and final
 //!    [`TranscriptReadyEvent`] notifications routed into [`crate::turn_core::TurnStateCore`].
 //!
-//! Three production/test adapters implement this seam:
+//! Four production/test adapters implement this seam:
+//! - [`SubprocessR2t2AsrAdapter`]: runs `omni-r2t2` (Confucius4-R2T2) in a dedicated OS child
+//!   process (`lfm3-duplex asr-sidecar-worker`) with its own independent Metal `MTLCommandQueue`
+//!   and Burn/CubeCL client, eliminating shared-GPU queue contention (default on Metal/WGPU).
 //! - [`ParallelR2t2AsrAdapter`]: runs `omni-r2t2` (Confucius4-R2T2) on a dedicated background
 //!   OS thread (`lfm3-duplex-r2t2-asr`) using CPU (`burn/flex`, zero Metal GPU contention) or an
-//!   independent compiled backend, never touching `lfm3-duplex-p1a-gpu`.
+//!   in-process compiled backend.
 //! - [`LegacyFrontModelAsrAdapter`]: zero-configuration fallback keeping existing
 //!   `SessionAction::RunPostTurnAsr` behavior with zero overhead.
 //! - [`ScriptedTestTranscriberAdapter`]: deterministic in-memory adapter supporting both
 //!   synchronous (`try_recv`) and asynchronous (`recv().await`) contract tests with identical
 //!   epoch-cancellation semantics.
 
+pub mod subprocess;
+pub mod wire;
+
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use burn::tensor::Device;
@@ -36,6 +42,7 @@ use omni_r2t2::{
     Model as R2t2Model, Precision as R2t2Precision, Session as R2t2Session, StreamConfig,
     TextPostprocess,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::{
@@ -45,13 +52,22 @@ use crate::{
     turn_core::{TranscriptSource, TurnEpoch},
 };
 
-/// Dedicated background OS thread name for [`ParallelR2t2AsrAdapter`].
+#[cfg(feature = "native")]
+pub use subprocess::run_r2t2_sidecar_worker;
+pub use subprocess::{MockSidecarOptions, SubprocessR2t2AsrAdapter};
+
+/// Dedicated background OS thread name for [`ParallelR2t2AsrAdapter`] and the child worker loop.
 /// Strictly distinct from `lfm3-duplex-p1a-gpu` so R2T2 never blocks the 2B GPU loop.
 pub const R2T2_ASR_WORKER_THREAD_NAME: &str = "lfm3-duplex-r2t2-asr";
 
 /// Default bounded wait (ms) before [`crate::turn_core::TurnStateCore`] fails open from the
 /// parallel ASR sidecar back to front-model `RunPostTurnAsr`.
 pub const DEFAULT_SIDECAR_ASR_TIMEOUT_MS: u64 = 250;
+
+/// Default bounded startup timeout for the `Init -> Ready` handshake of
+/// [`SubprocessR2t2AsrAdapter`] (generous enough for cold Metal F16 model load + real-speech
+/// shader compilation warmup while guaranteeing startup never hangs indefinitely).
+pub const DEFAULT_SIDECAR_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Receiver type returned by [`TurnTranscriberPort::subscribe`].
 ///
@@ -87,16 +103,22 @@ pub trait TurnTranscriberPort: Send + Sync {
 
     /// Entry point 3: Subscribes to [`TranscriptReadyEvent`] emissions.
     fn subscribe(&self) -> TranscriptReceiver;
+
+    /// Reports whether the sidecar transport is healthy (defaults to `true`; degraded subprocess
+    /// adapters return `false` so new sessions fail open immediately to front-model 2B ASR).
+    fn is_healthy(&self) -> bool {
+        true
+    }
 }
 
 /// Shared subscriber fan-out helper pruning closed session receivers automatically.
 #[derive(Default)]
-struct SubscriberHub {
+pub(super) struct SubscriberHub {
     senders: Mutex<Vec<tokio_mpsc::UnboundedSender<TranscriptReadyEvent>>>,
 }
 
 impl SubscriberHub {
-    fn subscribe(&self) -> TranscriptReceiver {
+    pub(super) fn subscribe(&self) -> TranscriptReceiver {
         let (tx, rx) = tokio_mpsc::unbounded_channel();
         if let Ok(mut guard) = self.senders.lock() {
             guard.retain(|s| !s.is_closed());
@@ -105,9 +127,15 @@ impl SubscriberHub {
         rx
     }
 
-    fn publish(&self, event: TranscriptReadyEvent) {
+    pub(super) fn publish(&self, event: TranscriptReadyEvent) {
         if let Ok(mut guard) = self.senders.lock() {
             guard.retain(|tx| tx.send(event.clone()).is_ok());
+        }
+    }
+
+    pub(super) fn close_all(&self) {
+        if let Ok(mut guard) = self.senders.lock() {
+            guard.clear();
         }
     }
 }
@@ -115,40 +143,41 @@ impl SubscriberHub {
 /// Monotonic atomic epoch cancellation watermark (`0` = no epoch cancelled; `k` = epochs `< k`
 /// i.e. `<= k - 1` are cancelled).
 #[derive(Default)]
-struct EpochCancelWatermark {
+pub(super) struct EpochCancelWatermark {
     /// Stores `cancelled_through_epoch + 1`, or `0` when nothing has been cancelled yet.
     exclusive_floor: AtomicU64,
 }
 
 impl EpochCancelWatermark {
-    fn cancel_through(&self, epoch: TurnEpoch) {
+    pub(super) fn cancel_through(&self, epoch: TurnEpoch) {
         let next_floor = epoch.0.saturating_add(1);
         self.exclusive_floor.fetch_max(next_floor, Ordering::AcqRel);
     }
 
     #[inline]
-    fn is_cancelled(&self, epoch: TurnEpoch) -> bool {
+    pub(super) fn is_cancelled(&self, epoch: TurnEpoch) -> bool {
         let floor = self.exclusive_floor.load(Ordering::Acquire);
         floor > 0 && epoch.0 < floor
     }
 
     #[inline]
-    fn cancelled_through(&self) -> Option<TurnEpoch> {
+    pub(super) fn cancelled_through(&self) -> Option<TurnEpoch> {
         let floor = self.exclusive_floor.load(Ordering::Acquire);
         floor.checked_sub(1).map(TurnEpoch)
     }
 }
 
 // ============================================================================
-// Adapter (a): ParallelR2t2AsrAdapter (Confucius4-R2T2 dedicated worker thread)
+// Backend, Isolation Policy & Shared R2T2 Model Load / Warmup / Streaming Loop
 // ============================================================================
 
-/// Compute backend selection for [`ParallelR2t2AsrAdapter`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Compute backend selection for R2T2 parallel streaming ASR sidecars.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[cfg_attr(feature = "native", derive(clap::ValueEnum))]
 pub enum R2t2SidecarBackend {
     /// Prefers CPU (`burn/flex`) whenever compiled so R2T2 never contends with the 2B Metal GPU
-    /// queue; falls back to the compiled GPU backend on its own independent OS worker thread.
+    /// queue; falls back to the compiled GPU backend.
     #[default]
     Auto,
     Cpu,
@@ -233,20 +262,64 @@ impl R2t2SidecarBackend {
     }
 }
 
-/// Configuration for loading [`ParallelR2t2AsrAdapter`] from a local Confucius4-R2T2 directory.
+/// Process-isolation policy for `--asr-sidecar-model`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "native", derive(clap::ValueEnum))]
+pub enum R2t2SidecarIsolation {
+    /// Automatically isolates GPU backends (`metal` / `wgpu`) into a dedicated OS subprocess
+    /// (`asr-sidecar-worker`) to eliminate shared CubeCL/Metal queue contention, while keeping
+    /// `cpu` (`burn/flex`) in-process.
+    #[default]
+    Auto,
+    /// Always run Confucius4-R2T2 inside a dedicated OS child process.
+    Subprocess,
+    /// Always run Confucius4-R2T2 in-process on a dedicated background OS thread.
+    InProcess,
+}
+
+impl R2t2SidecarIsolation {
+    /// Returns `true` when `self` resolves to [`SubprocessR2t2AsrAdapter`] for `backend`.
+    pub fn resolves_to_subprocess(self, backend: R2t2SidecarBackend) -> bool {
+        match self {
+            Self::Subprocess => true,
+            Self::InProcess => false,
+            Self::Auto => match backend {
+                R2t2SidecarBackend::Cpu => false,
+                R2t2SidecarBackend::Metal | R2t2SidecarBackend::Wgpu => true,
+                R2t2SidecarBackend::Auto => backend
+                    .resolve()
+                    .map(|(_, _, label)| label != "cpu")
+                    .unwrap_or(false),
+            },
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Subprocess => "subprocess",
+            Self::InProcess => "in-process",
+        }
+    }
+}
+
+/// Configuration for loading [`ParallelR2t2AsrAdapter`] or [`SubprocessR2t2AsrAdapter`] from a
+/// local Confucius4-R2T2 directory.
 #[derive(Clone, Debug)]
 pub struct R2t2SidecarConfig {
     pub model_dir: PathBuf,
     pub backend: R2t2SidecarBackend,
     pub precision: Option<R2t2Precision>,
     pub stream_config: StreamConfig,
-    /// Run a throwaway `R2t2Session` warmup pass during `ParallelR2t2AsrAdapter::load`
-    /// before advertising ready (defaults to `true` on GPU backends, `false` on CPU).
+    /// Run a throwaway `R2t2Session` warmup pass during load before advertising ready (defaults
+    /// to `true` on GPU backends, `false` on CPU).
     pub warmup: bool,
     /// Optional 16 kHz mono speech PCM used for startup warmup so R2T2 exercises real
     /// autoregressive streaming decode + KV-cache truncation + `seq_q >= 128` Metal kernels
     /// before Cold Turn 1. When `None`, falls back to a deterministic speech-band synthetic signal.
     pub warmup_pcm_16k: Option<Vec<f32>>,
+    /// Bounded wall-clock deadline for [`SubprocessR2t2AsrAdapter`] `Init -> Ready` handshake.
+    pub startup_timeout: Duration,
 }
 
 impl R2t2SidecarConfig {
@@ -261,6 +334,7 @@ impl R2t2SidecarConfig {
             stream_config: default_r2t2_sidecar_stream_config(),
             warmup: backend.default_warmup(),
             warmup_pcm_16k: None,
+            startup_timeout: DEFAULT_SIDECAR_STARTUP_TIMEOUT,
         }
     }
 
@@ -269,6 +343,13 @@ impl R2t2SidecarConfig {
     pub fn with_backend(mut self, backend: R2t2SidecarBackend) -> Self {
         self.backend = backend;
         self.warmup = backend.default_warmup();
+        self
+    }
+
+    /// Overrides the bounded `Init -> Ready` startup handshake timeout for
+    /// [`SubprocessR2t2AsrAdapter`].
+    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
         self
     }
 }
@@ -298,7 +379,7 @@ pub fn default_r2t2_sidecar_stream_config() -> StreamConfig {
     }
 }
 
-/// Startup and observability metadata for [`ParallelR2t2AsrAdapter`].
+/// Startup and observability metadata for R2T2 ASR sidecar adapters.
 #[derive(Clone, Debug)]
 pub struct R2t2SidecarStats {
     pub backend_label: &'static str,
@@ -307,9 +388,11 @@ pub struct R2t2SidecarStats {
     pub warmup_ms: f64,
     pub warmup_tokens: usize,
     pub worker_thread_name: &'static str,
+    pub isolation_label: &'static str,
+    pub child_pid: Option<u32>,
 }
 
-enum R2t2WorkerCmd {
+pub(super) enum R2t2WorkerCmd {
     Push {
         turn_id: u64,
         turn_epoch: TurnEpoch,
@@ -334,10 +417,135 @@ struct ActiveR2t2Turn {
     started_at: Instant,
 }
 
-type ActiveStopSlot = Arc<Mutex<Option<(TurnEpoch, Arc<AtomicBool>)>>>;
+pub(super) type ActiveStopSlot = Arc<Mutex<Option<(TurnEpoch, Arc<AtomicBool>)>>>;
 
-/// Production parallel streaming ASR adapter running `omni-r2t2` (Confucius4-R2T2) on a
-/// dedicated background OS thread (`lfm3-duplex-r2t2-asr`) strictly isolated from
+#[cfg(feature = "native")]
+pub(super) struct LoadedR2t2Model {
+    pub model: Arc<R2t2Model>,
+    pub backend_label: &'static str,
+    pub precision: R2t2Precision,
+    pub load_ms: f64,
+    pub warmup_ms: f64,
+    pub warmup_tokens: usize,
+}
+
+/// Shared Confucius4-R2T2 model loader + real-speech/synthetic warmup helper used identically by
+/// in-process [`ParallelR2t2AsrAdapter`] and the isolated `asr-sidecar-worker` subprocess.
+#[cfg(feature = "native")]
+pub(super) fn load_and_warmup_r2t2(
+    model_dir: &Path,
+    backend: R2t2SidecarBackend,
+    precision_override: Option<R2t2Precision>,
+    stream_config: &StreamConfig,
+    run_warmup: bool,
+    warmup_pcm_16k: Option<Vec<f32>>,
+) -> Result<LoadedR2t2Model> {
+    let (device, default_precision, backend_label) = backend.resolve()?;
+    let precision = match backend_label {
+        "cpu" => R2t2Precision::F32,
+        _ => precision_override.unwrap_or(default_precision),
+    };
+    precision
+        .validate_device(&device)
+        .map_err(|e| DuplexError::Protocol(format!("R2T2 sidecar device validation: {e}")))?;
+
+    let t0 = Instant::now();
+    let loaded = Arc::new(
+        R2t2Model::from_directory(model_dir, precision, &device).map_err(|e| {
+            DuplexError::Protocol(format!(
+                "load Confucius4-R2T2 from {}: {e}",
+                model_dir.display()
+            ))
+        })?,
+    );
+    device
+        .sync()
+        .map_err(|e| DuplexError::Protocol(format!("sync Confucius4-R2T2 device: {e:?}")))?;
+    stream_config
+        .validate(loaded.config())
+        .map_err(|e| DuplexError::Protocol(format!("invalid R2T2 stream config: {e}")))?;
+    let load_ms = round1(t0.elapsed().as_secs_f64() * 1000.0);
+
+    let (warmup_ms, warmup_tokens) = if run_warmup {
+        let wt0 = Instant::now();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|e| {
+                DuplexError::Protocol(format!(
+                    "build warmup tokio runtime for Confucius4-R2T2 failed: {e}"
+                ))
+            })?;
+        let mut session = R2t2Session::new(Arc::clone(&loaded), stream_config.clone())
+            .map_err(|e| DuplexError::Protocol(format!("create R2T2 warmup session: {e}")))?;
+
+        // Stream >= 8.32 s (52 x 160 ms chunks) of real speech PCM (when provided, e.g. V19
+        // pre-warmed Mandarin clips resampled to 16 kHz) + finish() so the Conformer encoder,
+        // >= 128-query Metal F16 attention bucket, autoregressive multi-token streaming decoder,
+        // and KV-cache truncation kernels all compile before Turn 1 without publishing events.
+        const WARMUP_CHUNKS: usize = 52;
+        let n = crate::protocol::AUDIO_IN_SAMPLES_PER_CHUNK;
+        let target_samples = WARMUP_CHUNKS * n;
+        let warmup_signal: Vec<f32> = match warmup_pcm_16k {
+            Some(src) if !src.is_empty() => {
+                let mut tiled = Vec::with_capacity(target_samples);
+                while tiled.len() < target_samples {
+                    let rem = target_samples - tiled.len();
+                    let take = rem.min(src.len());
+                    tiled.extend_from_slice(&src[..take]);
+                }
+                tiled
+            }
+            _ => {
+                let mut synth = vec![0.0_f32; target_samples];
+                for (idx, sample) in synth.iter_mut().enumerate() {
+                    let t = (idx as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                    let env = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 4.0 * t).sin();
+                    let carrier = 0.55 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                        + 0.30 * (2.0 * std::f32::consts::PI * 540.0 * t).sin()
+                        + 0.15 * (2.0 * std::f32::consts::PI * 1200.0 * t).sin();
+                    *sample = 0.08 * env * carrier;
+                }
+                synth
+            }
+        };
+        let mut total_tokens = 0usize;
+        for chunk in warmup_signal.chunks(n) {
+            let evs = rt
+                .block_on(session.push(chunk))
+                .map_err(|e| DuplexError::Protocol(format!("R2T2 warmup push failed: {e}")))?;
+            for ev in evs {
+                total_tokens = total_tokens.saturating_add(ev.generated_tokens);
+            }
+        }
+        let final_ev = rt
+            .block_on(session.finish())
+            .map_err(|e| DuplexError::Protocol(format!("R2T2 warmup finish failed: {e}")))?;
+        total_tokens = total_tokens.saturating_add(final_ev.generated_tokens);
+        device.sync().map_err(|e| {
+            DuplexError::Protocol(format!("sync Confucius4-R2T2 device after warmup: {e:?}"))
+        })?;
+        (round1(wt0.elapsed().as_secs_f64() * 1000.0), total_tokens)
+    } else {
+        (0.0, 0)
+    };
+
+    Ok(LoadedR2t2Model {
+        model: loaded,
+        backend_label,
+        precision,
+        load_ms,
+        warmup_ms,
+        warmup_tokens,
+    })
+}
+
+// ============================================================================
+// Adapter (a): ParallelR2t2AsrAdapter (Confucius4-R2T2 dedicated worker thread)
+// ============================================================================
+
+/// Production in-process parallel streaming ASR adapter running `omni-r2t2` (Confucius4-R2T2) on
+/// a dedicated background OS thread (`lfm3-duplex-r2t2-asr`) strictly isolated from
 /// `lfm3-duplex-p1a-gpu`.
 pub struct ParallelR2t2AsrAdapter {
     cmd_tx: Mutex<Option<std_mpsc::Sender<R2t2WorkerCmd>>>,
@@ -354,20 +562,14 @@ impl ParallelR2t2AsrAdapter {
     /// backend, returning once weights are initialized and ready to stream.
     #[cfg(feature = "native")]
     pub fn load(config: R2t2SidecarConfig) -> Result<Self> {
-        let (device, default_precision, backend_label) = config.backend.resolve()?;
-        let precision = match backend_label {
-            "cpu" => R2t2Precision::F32,
-            _ => config.precision.unwrap_or(default_precision),
-        };
-        precision
-            .validate_device(&device)
-            .map_err(|e| DuplexError::Protocol(format!("R2T2 sidecar device validation: {e}")))?;
-
         let model_dir = config.model_dir.clone();
+        let backend = config.backend;
+        let precision_override = config.precision;
         let stream_config = config.stream_config.clone();
         let run_warmup = config.warmup;
         let warmup_pcm_16k = config.warmup_pcm_16k;
-        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(f64, f64, usize)>>(1);
+        let (ready_tx, ready_rx) =
+            std_mpsc::sync_channel::<Result<(&'static str, R2t2Precision, f64, f64, usize)>>(1);
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<R2t2WorkerCmd>();
         let hub = Arc::new(SubscriberHub::default());
         let cancel_watermark = Arc::new(EpochCancelWatermark::default());
@@ -380,132 +582,40 @@ impl ParallelR2t2AsrAdapter {
         let handle = thread::Builder::new()
             .name(R2T2_ASR_WORKER_THREAD_NAME.into())
             .spawn(move || {
-                let t0 = Instant::now();
-                let loaded = match R2t2Model::from_directory(&model_dir, precision, &device) {
-                    Ok(m) => Arc::new(m),
+                let loaded = match load_and_warmup_r2t2(
+                    &model_dir,
+                    backend,
+                    precision_override,
+                    &stream_config,
+                    run_warmup,
+                    warmup_pcm_16k,
+                ) {
+                    Ok(res) => res,
                     Err(e) => {
-                        let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
-                            "load Confucius4-R2T2 from {}: {e}",
-                            model_dir.display()
-                        ))));
+                        let _ = ready_tx.send(Err(e));
                         return;
                     }
-                };
-                if let Err(e) = device.sync() {
-                    let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
-                        "sync Confucius4-R2T2 device: {e:?}"
-                    ))));
-                    return;
-                }
-                if let Err(e) = stream_config.validate(loaded.config()) {
-                    let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
-                        "invalid R2T2 stream config: {e}"
-                    ))));
-                    return;
-                }
-                let load_ms = round1(t0.elapsed().as_secs_f64() * 1000.0);
-                let (warmup_ms, warmup_tokens) = if run_warmup {
-                    let wt0 = Instant::now();
-                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                        .enable_time()
-                        .build()
-                    else {
-                        let _ = ready_tx.send(Err(DuplexError::Protocol(
-                            "build warmup tokio runtime for Confucius4-R2T2 failed".into(),
-                        )));
-                        return;
-                    };
-                    let mut session =
-                        match R2t2Session::new(Arc::clone(&loaded), stream_config.clone()) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
-                                    "create R2T2 warmup session: {e}"
-                                ))));
-                                return;
-                            }
-                        };
-                    // Stream >= 8.32 s (52 x 160 ms chunks) of real speech PCM (when provided,
-                    // e.g. V19 pre-warmed Mandarin clips resampled to 16 kHz) + finish() so the
-                    // Conformer encoder, >= 128-query Metal F16 attention bucket, autoregressive
-                    // multi-token streaming decoder, and KV-cache truncation kernels all compile
-                    // before Turn 1 without publishing any events.
-                    const WARMUP_CHUNKS: usize = 52;
-                    let n = crate::protocol::AUDIO_IN_SAMPLES_PER_CHUNK;
-                    let target_samples = WARMUP_CHUNKS * n;
-                    let warmup_signal: Vec<f32> = match warmup_pcm_16k {
-                        Some(src) if !src.is_empty() => {
-                            let mut tiled = Vec::with_capacity(target_samples);
-                            while tiled.len() < target_samples {
-                                let rem = target_samples - tiled.len();
-                                let take = rem.min(src.len());
-                                tiled.extend_from_slice(&src[..take]);
-                            }
-                            tiled
-                        }
-                        _ => {
-                            let mut synth = vec![0.0_f32; target_samples];
-                            for (idx, sample) in synth.iter_mut().enumerate() {
-                                let t = (idx as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
-                                let env = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 4.0 * t).sin();
-                                let carrier = 0.55 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
-                                    + 0.30 * (2.0 * std::f32::consts::PI * 540.0 * t).sin()
-                                    + 0.15 * (2.0 * std::f32::consts::PI * 1200.0 * t).sin();
-                                *sample = 0.08 * env * carrier;
-                            }
-                            synth
-                        }
-                    };
-                    let mut total_tokens = 0usize;
-                    for chunk in warmup_signal.chunks(n) {
-                        match rt.block_on(session.push(chunk)) {
-                            Ok(evs) => {
-                                for ev in evs {
-                                    total_tokens = total_tokens.saturating_add(ev.generated_tokens);
-                                }
-                            }
-                            Err(e) => {
-                                let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
-                                    "R2T2 warmup push failed: {e}"
-                                ))));
-                                return;
-                            }
-                        }
-                    }
-                    match rt.block_on(session.finish()) {
-                        Ok(ev) => {
-                            total_tokens = total_tokens.saturating_add(ev.generated_tokens);
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
-                                "R2T2 warmup finish failed: {e}"
-                            ))));
-                            return;
-                        }
-                    }
-                    if let Err(e) = device.sync() {
-                        let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
-                            "sync Confucius4-R2T2 device after warmup: {e:?}"
-                        ))));
-                        return;
-                    }
-                    (round1(wt0.elapsed().as_secs_f64() * 1000.0), total_tokens)
-                } else {
-                    (0.0, 0)
                 };
                 if ready_tx
-                    .send(Ok((load_ms, warmup_ms, warmup_tokens)))
+                    .send(Ok((
+                        loaded.backend_label,
+                        loaded.precision,
+                        loaded.load_ms,
+                        loaded.warmup_ms,
+                        loaded.warmup_tokens,
+                    )))
                     .is_err()
                 {
                     return;
                 }
                 run_r2t2_worker_loop(
-                    loaded,
+                    loaded.model,
                     stream_config,
                     cmd_rx,
-                    worker_hub,
                     worker_watermark,
                     worker_stop,
+                    true,
+                    |ev| worker_hub.publish(ev),
                 );
             })
             .map_err(|e| {
@@ -514,11 +624,12 @@ impl ParallelR2t2AsrAdapter {
                 ))
             })?;
 
-        let (load_ms, warmup_ms, warmup_tokens) = ready_rx.recv().map_err(|_| {
-            DuplexError::Protocol(format!(
-                "{R2T2_ASR_WORKER_THREAD_NAME} exited before completing model load"
-            ))
-        })??;
+        let (backend_label, precision, load_ms, warmup_ms, warmup_tokens) =
+            ready_rx.recv().map_err(|_| {
+                DuplexError::Protocol(format!(
+                    "{R2T2_ASR_WORKER_THREAD_NAME} exited before completing model load"
+                ))
+            })??;
 
         Ok(Self {
             cmd_tx: Mutex::new(Some(cmd_tx)),
@@ -532,6 +643,8 @@ impl ParallelR2t2AsrAdapter {
                 warmup_ms,
                 warmup_tokens,
                 worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
+                isolation_label: "in-process",
+                child_pid: None,
             },
             worker_thread: Mutex::new(Some(handle)),
         })
@@ -564,9 +677,10 @@ impl ParallelR2t2AsrAdapter {
                     model,
                     stream_config,
                     cmd_rx,
-                    worker_hub,
                     worker_watermark,
                     worker_stop,
+                    true,
+                    |ev| worker_hub.publish(ev),
                 );
             })
             .map_err(|e| {
@@ -587,6 +701,8 @@ impl ParallelR2t2AsrAdapter {
                 warmup_ms: 0.0,
                 warmup_tokens: 0,
                 worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
+                isolation_label: "in-process",
+                child_pid: None,
             },
             worker_thread: Mutex::new(Some(handle)),
         })
@@ -662,11 +778,11 @@ impl Drop for ParallelR2t2AsrAdapter {
     }
 }
 
-fn round1(v: f64) -> f64 {
+pub(super) fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn build_sidecar_transcript(
+pub(super) fn build_sidecar_transcript(
     turn_id: u64,
     text: String,
     compute_ms: f64,
@@ -676,6 +792,26 @@ fn build_sidecar_transcript(
     captured_pcm_16k: Option<Vec<f32>>,
 ) -> LiveUserTranscript {
     let audio_ms = ((total_samples as u64) * 1000) / u64::from(AUDIO_IN_SAMPLE_RATE);
+    build_sidecar_transcript_with_audio_ms(
+        turn_id,
+        text,
+        compute_ms,
+        eou_ms,
+        decode_steps,
+        audio_ms,
+        captured_pcm_16k,
+    )
+}
+
+pub(super) fn build_sidecar_transcript_with_audio_ms(
+    turn_id: u64,
+    text: String,
+    compute_ms: f64,
+    eou_ms: Option<f64>,
+    decode_steps: usize,
+    audio_ms: u64,
+    captured_pcm_16k: Option<Vec<f32>>,
+) -> LiveUserTranscript {
     LiveUserTranscript {
         turn_id,
         text,
@@ -694,14 +830,17 @@ fn build_sidecar_transcript(
     }
 }
 
-fn run_r2t2_worker_loop(
+pub(super) fn run_r2t2_worker_loop<F>(
     model: Arc<R2t2Model>,
     stream_config: StreamConfig,
     cmd_rx: std_mpsc::Receiver<R2t2WorkerCmd>,
-    hub: Arc<SubscriberHub>,
     cancel_watermark: Arc<EpochCancelWatermark>,
     active_stop_handle: ActiveStopSlot,
-) {
+    capture_pcm: bool,
+    mut emit: F,
+) where
+    F: FnMut(TranscriptReadyEvent),
+{
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -761,7 +900,7 @@ fn run_r2t2_worker_loop(
                         0,
                         None,
                     );
-                    hub.publish(TranscriptReadyEvent {
+                    emit(TranscriptReadyEvent {
                         turn_id,
                         turn_epoch,
                         source: TranscriptSource::ParallelSidecarAsr { is_final: true },
@@ -806,12 +945,14 @@ fn run_r2t2_worker_loop(
 
                 if !pcm_16k.is_empty() {
                     cur.total_samples = cur.total_samples.saturating_add(pcm_16k.len());
-                    // Bound captured PCM to <= 30 s @ 16 kHz for flywheel audit hygiene.
-                    const MAX_CAPTURED_SAMPLES: usize = 16_000 * 30;
-                    if cur.captured_pcm_16k.len() < MAX_CAPTURED_SAMPLES {
-                        let remain = MAX_CAPTURED_SAMPLES - cur.captured_pcm_16k.len();
-                        let take = remain.min(pcm_16k.len());
-                        cur.captured_pcm_16k.extend_from_slice(&pcm_16k[..take]);
+                    if capture_pcm {
+                        // Bound captured PCM to <= 30 s @ 16 kHz for flywheel audit hygiene.
+                        const MAX_CAPTURED_SAMPLES: usize = 16_000 * 30;
+                        if cur.captured_pcm_16k.len() < MAX_CAPTURED_SAMPLES {
+                            let remain = MAX_CAPTURED_SAMPLES - cur.captured_pcm_16k.len();
+                            let take = remain.min(pcm_16k.len());
+                            cur.captured_pcm_16k.extend_from_slice(&pcm_16k[..take]);
+                        }
                     }
                     match rt.block_on(cur.session.push(&pcm_16k)) {
                         Ok(events) => {
@@ -835,7 +976,7 @@ fn run_r2t2_worker_loop(
                                         cur.total_samples,
                                         None,
                                     );
-                                    hub.publish(TranscriptReadyEvent {
+                                    emit(TranscriptReadyEvent {
                                         turn_id: cur.turn_id,
                                         turn_epoch: cur.turn_epoch,
                                         source: TranscriptSource::ParallelSidecarAsr {
@@ -895,7 +1036,7 @@ fn run_r2t2_worker_loop(
                             finishing.total_samples,
                             captured,
                         );
-                        hub.publish(TranscriptReadyEvent {
+                        emit(TranscriptReadyEvent {
                             turn_id: finishing.turn_id,
                             turn_epoch: finishing.turn_epoch,
                             source: TranscriptSource::ParallelSidecarAsr { is_final: true },
@@ -1237,10 +1378,25 @@ mod tests {
     }
 
     #[test]
-    fn r2t2_sidecar_config_defaults_warmup_true_on_gpu_and_false_on_cpu() {
+    fn r2t2_sidecar_config_and_isolation_policy_defaults_are_consistent() {
         assert!(!R2t2SidecarBackend::Cpu.default_warmup());
         assert!(R2t2SidecarBackend::Metal.default_warmup());
         assert!(R2t2SidecarBackend::Wgpu.default_warmup());
+
+        assert!(
+            !R2t2SidecarIsolation::Auto.resolves_to_subprocess(R2t2SidecarBackend::Cpu),
+            "Auto isolation must keep CPU in-process"
+        );
+        assert!(
+            R2t2SidecarIsolation::Auto.resolves_to_subprocess(R2t2SidecarBackend::Metal),
+            "Auto isolation must isolate Metal into a subprocess"
+        );
+        assert!(
+            R2t2SidecarIsolation::Auto.resolves_to_subprocess(R2t2SidecarBackend::Wgpu),
+            "Auto isolation must isolate WGPU into a subprocess"
+        );
+        assert!(R2t2SidecarIsolation::Subprocess.resolves_to_subprocess(R2t2SidecarBackend::Cpu));
+        assert!(!R2t2SidecarIsolation::InProcess.resolves_to_subprocess(R2t2SidecarBackend::Metal));
 
         let cpu_cfg = R2t2SidecarConfig::new("models/r2t2").with_backend(R2t2SidecarBackend::Cpu);
         assert!(!cpu_cfg.warmup, "CPU sidecar must default warmup=false");
@@ -1258,6 +1414,10 @@ mod tests {
             .map(|(_, _, label)| label != "cpu")
             .unwrap_or(false);
         assert_eq!(auto_cfg.warmup, expected_auto_warmup);
+        assert_eq!(
+            R2t2SidecarIsolation::Auto.resolves_to_subprocess(R2t2SidecarBackend::Auto),
+            expected_auto_warmup
+        );
 
         let stats = R2t2SidecarStats {
             backend_label: "metal",
@@ -1266,8 +1426,12 @@ mod tests {
             warmup_ms: 8500.2,
             warmup_tokens: 42,
             worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
+            isolation_label: "subprocess",
+            child_pid: Some(12345),
         };
         assert!((stats.warmup_ms - 8500.2).abs() < 1e-6);
         assert_eq!(stats.warmup_tokens, 42);
+        assert_eq!(stats.isolation_label, "subprocess");
+        assert_eq!(stats.child_pid, Some(12345));
     }
 }

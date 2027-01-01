@@ -128,7 +128,8 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
             summary_enabled: snap.summary_enabled,
             filler_grace_ms: host_services.filler_grace_ms,
             idle_asr_delay_ms: 320,
-            sidecar_asr_enabled: host_services.sidecar_asr_enabled,
+            sidecar_asr_enabled: host_services.sidecar_asr_enabled
+                && host_services.transcriber.is_healthy(),
             sidecar_asr_timeout_ms: host_services.sidecar_asr_timeout_ms,
             announcement_idle_ms: host_services.announcement_idle_ms,
             confirmation_timeout_ms: host_services.confirmation_timeout.as_millis() as u64,
@@ -251,6 +252,11 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
                         }
                         None => {
                             self.transcript_rx = None;
+                            if !self.transcriber.is_healthy() {
+                                return Some(TurnEvent::SidecarAsrDegraded {
+                                    now_ms: self.now_ms(),
+                                });
+                            }
                         }
                     }
                 }

@@ -16,9 +16,10 @@ use lfm3_duplex::{
     DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, DuplexContract, DuplexRuntimeConfig, ExecutionHarness,
     ExecutionHarnessError, FrontModelPolicy, FrontModelSpec, HarnessReplayOptions,
     LiveMicConditionerConfig, LiveNativeConfig, LiveNativeTransportConfig, MacOsAecMode,
-    MacOsVpioConfig, P1aDuplexEngine, P1aRunSpec, P1aServerConfig, R2t2SidecarBackend,
-    VoiceprintProfile, WebSocketServeConfig, live_native, load_episodes_jsonl,
-    replay_flywheel_path, serve_p1a, summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
+    MacOsVpioConfig, MockSidecarOptions, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
+    R2t2SidecarBackend, R2t2SidecarIsolation, VoiceprintProfile, WebSocketServeConfig, live_native,
+    load_episodes_jsonl, replay_flywheel_path, run_r2t2_sidecar_worker, serve_p1a,
+    summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
     validate_front_model_spec_with_policy,
 };
 use serde::Serialize;
@@ -82,6 +83,26 @@ enum Command {
     /// Enroll a local owner `VoiceprintProfile` JSON from one or more WAV recordings using the
     /// pure-Rust Burn CPU `flex` speaker encoder (`CAM++` / `WeSpeaker ECAPA-TDNN` `.safetensors`).
     EnrollVoice(Box<EnrollVoiceArgs>),
+    /// Internal child-process worker spawned automatically by `SubprocessR2t2AsrAdapter` to run
+    /// `Confucius4-R2T2` in an isolated OS process with its own Metal command queue.
+    #[command(hide = true)]
+    AsrSidecarWorker(AsrSidecarWorkerArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct AsrSidecarWorkerArgs {
+    /// Run a weight-free deterministic mock worker (used by subprocess lifecycle tests).
+    #[arg(long, hide = true)]
+    mock_sidecar: bool,
+    /// Deliberately write garbage bytes to OS `fd 1` to test stdout wire-purity isolation.
+    #[arg(long, hide = true)]
+    mock_pollute_stdout: bool,
+    /// Exit abruptly with status 42 after this many `Push` frames (crash fail-open test).
+    #[arg(long, hide = true)]
+    mock_crash_after_pushes: Option<usize>,
+    /// Hang silently before sending `Ready` (startup handshake timeout test).
+    #[arg(long, hide = true)]
+    mock_hang_startup: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -237,6 +258,10 @@ struct SharedDuplexRuntimeArgs {
     /// Compute backend for `--asr-sidecar-model` (`auto` prefers CPU `burn/flex`).
     #[arg(long, value_enum, default_value_t = R2t2SidecarBackend::Auto)]
     asr_sidecar_backend: R2t2SidecarBackend,
+    /// Process-isolation policy for `--asr-sidecar-model` (`auto` isolates Metal/WGPU into a
+    /// dedicated OS subprocess and keeps CPU in-process).
+    #[arg(long, value_enum, default_value_t = R2t2SidecarIsolation::Auto)]
+    asr_sidecar_isolation: R2t2SidecarIsolation,
     /// Optional dual-hemisphere `VoiceMemStore` JSONL path (or directory) mounted via M3
     /// `TurnPolicyHook` for bounded `<5 ms` pure-text route-context recall (disabled by default).
     #[arg(long)]
@@ -310,6 +335,7 @@ impl SharedDuplexRuntimeArgs {
             flywheel_audio_max_mb: self.flywheel_audio_max_mb,
             asr_sidecar_model: self.asr_sidecar_model,
             asr_sidecar_backend: self.asr_sidecar_backend,
+            asr_sidecar_isolation: self.asr_sidecar_isolation,
             voice_mem: self.voice_mem,
             voiceprint: self.voiceprint,
             speaker_model: self.speaker_model,
@@ -612,6 +638,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::LiveNative(args) => run_live_native(*args)?,
         Command::ReplayHarness(args) => run_replay_harness(*args)?,
         Command::EnrollVoice(args) => run_enroll_voice(*args)?,
+        Command::AsrSidecarWorker(args) => {
+            let mock = args.mock_sidecar.then_some(MockSidecarOptions {
+                pollute_stdout: args.mock_pollute_stdout,
+                crash_after_pushes: args.mock_crash_after_pushes,
+                hang_startup: args.mock_hang_startup,
+            });
+            run_r2t2_sidecar_worker(mock)?;
+        }
     }
     Ok(())
 }
@@ -1485,5 +1519,96 @@ mod tests {
         let parsed: lfm3_duplex::P1aHealthResponse =
             serde_json::from_value(health_json).expect("deserialize health with acp_enabled");
         assert!(parsed.acp_enabled);
+    }
+
+    #[test]
+    fn asr_sidecar_isolation_cli_flag_defaults_to_auto_and_parses_all_modes() {
+        let Command::ServeP1a(def_serve) = Cli::try_parse_from(["lfm3-duplex", "serve-p1a"])
+            .expect("parse serve-p1a default isolation")
+            .command
+        else {
+            panic!("expected ServeP1a");
+        };
+        assert_eq!(
+            def_serve.runtime.asr_sidecar_isolation,
+            R2t2SidecarIsolation::Auto
+        );
+        assert!(
+            def_serve
+                .runtime
+                .asr_sidecar_isolation
+                .resolves_to_subprocess(R2t2SidecarBackend::Metal)
+        );
+        assert!(
+            !def_serve
+                .runtime
+                .asr_sidecar_isolation
+                .resolves_to_subprocess(R2t2SidecarBackend::Cpu)
+        );
+
+        let Command::ServeP1a(sub_serve) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "serve-p1a",
+            "--asr-sidecar-backend",
+            "cpu",
+            "--asr-sidecar-isolation",
+            "subprocess",
+        ])
+        .expect("parse --asr-sidecar-isolation subprocess")
+        .command
+        else {
+            panic!("expected ServeP1a");
+        };
+        assert_eq!(
+            sub_serve.runtime.asr_sidecar_isolation,
+            R2t2SidecarIsolation::Subprocess
+        );
+        assert!(
+            sub_serve
+                .runtime
+                .asr_sidecar_isolation
+                .resolves_to_subprocess(sub_serve.runtime.asr_sidecar_backend)
+        );
+
+        let Command::LiveNative(inproc_native) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "live-native",
+            "--asr-sidecar-backend",
+            "metal",
+            "--asr-sidecar-isolation",
+            "in-process",
+        ])
+        .expect("parse --asr-sidecar-isolation in-process")
+        .command
+        else {
+            panic!("expected LiveNative");
+        };
+        assert_eq!(
+            inproc_native.runtime.asr_sidecar_isolation,
+            R2t2SidecarIsolation::InProcess
+        );
+        assert!(
+            !inproc_native
+                .runtime
+                .asr_sidecar_isolation
+                .resolves_to_subprocess(inproc_native.runtime.asr_sidecar_backend)
+        );
+
+        let Command::AsrSidecarWorker(worker) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "asr-sidecar-worker",
+            "--mock-sidecar",
+            "--mock-pollute-stdout",
+            "--mock-crash-after-pushes",
+            "2",
+        ])
+        .expect("parse hidden asr-sidecar-worker subcommand")
+        .command
+        else {
+            panic!("expected AsrSidecarWorker");
+        };
+        assert!(worker.mock_sidecar);
+        assert!(worker.mock_pollute_stdout);
+        assert_eq!(worker.mock_crash_after_pushes, Some(2));
     }
 }
