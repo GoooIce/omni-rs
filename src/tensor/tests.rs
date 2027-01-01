@@ -406,3 +406,151 @@ fn kv_cache_snapshot_restores_a_checkpoint_copy() {
     assert_eq!(values(joined_v), vec![5.0, 6.0, 7.0, 8.0, 11.0, 12.0]);
     assert_eq!(cache.len(), 2, "the snapshot must not alias new appends");
 }
+
+#[test]
+fn gpu_safe_attention_plan_avoids_metal_shmem_overflow() {
+    // Exact byte footprints for Metal 8x8 CMMA BlackboxAcceleratedRoutine.
+    assert_eq!(flash_attention_smem_bytes(2, 128, 2), 13_568);
+    assert_eq!(flash_attention_smem_bytes(4, 128, 2), 23_040);
+    assert_eq!(flash_attention_smem_bytes(8, 128, 2), 41_984);
+    assert_eq!(flash_attention_smem_bytes(8, 128, 4), 43_008);
+    assert_eq!(flash_attention_smem_bytes(8, 64, 2), 23_552);
+    assert_eq!(flash_attention_smem_bytes(8, 64, 4), 24_576);
+
+    // head_dim = 64 fits all plane counts (2, 4, 8) within 32 KiB.
+    for q_len in [1, 16, 32, 64, 104, 128, 256] {
+        assert_eq!(
+            gpu_safe_attention_plan(q_len, 64, 2),
+            SafeAttentionPlan::Direct
+        );
+        assert_eq!(
+            gpu_safe_attention_plan(q_len, 64, 4),
+            SafeAttentionPlan::Direct
+        );
+    }
+
+    // head_dim = 128 overflows at num_planes = 8 (stage_q = 64) for both F16 and F32.
+    for out_bytes in [2, 4] {
+        for q_len in [1, 16, 32, 63, 65, 96, 127, 129, 191, 255] {
+            assert_eq!(
+                gpu_safe_attention_plan(q_len, 128, out_bytes),
+                SafeAttentionPlan::Direct
+            );
+        }
+        for q_len in [64, 128, 192, 256, 512] {
+            let SafeAttentionPlan::SplitQuery(head_len) =
+                gpu_safe_attention_plan(q_len, 128, out_bytes)
+            else {
+                panic!("expected SplitQuery for q_len={q_len}, width=128, out_bytes={out_bytes}");
+            };
+            let tail_len = q_len - head_len;
+            assert!(head_len > 0 && tail_len > 0);
+            assert!(!head_len.is_multiple_of(64) && !tail_len.is_multiple_of(64));
+            assert!(head_len.is_multiple_of(32) && tail_len.is_multiple_of(32));
+        }
+    }
+
+    // head_dim = 256 overflows at num_planes = 4 (stage_q = 32); splits to multiples of 16.
+    for q_len in [32, 64, 128, 256] {
+        let SafeAttentionPlan::SplitQuery(head_len) = gpu_safe_attention_plan(q_len, 256, 2) else {
+            panic!("expected SplitQuery for q_len={q_len}, width=256");
+        };
+        let tail_len = q_len - head_len;
+        assert!(!head_len.is_multiple_of(32) && !tail_len.is_multiple_of(32));
+        assert!(head_len.is_multiple_of(16) && tail_len.is_multiple_of(16));
+    }
+    assert_eq!(
+        gpu_safe_attention_plan(16, 256, 2),
+        SafeAttentionPlan::Direct
+    );
+
+    // head_dim = 512 overflows even num_planes = 2 (stage_q = 16); uses fallback directly.
+    for q_len in [16, 32, 64, 128] {
+        assert_eq!(
+            gpu_safe_attention_plan(q_len, 512, 2),
+            SafeAttentionPlan::Fallback
+        );
+    }
+    assert_eq!(
+        gpu_safe_attention_plan(15, 512, 2),
+        SafeAttentionPlan::Direct
+    );
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_attention_head_dim_128_multiples_of_64_match_cpu_without_shmem_overflow() {
+    let cpu = cpu_device();
+    let metal = metal_device();
+    let (batch, heads, kv_heads, width) = (1, 16, 8, 128);
+
+    // Covers the exact Confucius4-R2T2 decoder geometry (16 Q heads, 8 KV heads,
+    // head_dim=128) across multiples of 64 where 8-plane BlackboxAccelerated
+    // previously requested 41,984 B > 32,768 B threadgroup memory on Metal.
+    let cases = [
+        (64, 73, 9, true),
+        (128, 137, 9, true),
+        (192, 201, 9, true),
+        (256, 265, 9, true),
+        (128, 128, 0, false),
+    ];
+
+    for (q_len, k_len, offset, causal) in cases {
+        let q_data: Vec<f32> = (0..batch * heads * q_len * width)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let k_data: Vec<f32> = (0..batch * kv_heads * k_len * width)
+            .map(|i| ((i % 89) as f32 - 44.0) * 0.015)
+            .collect();
+        let v_data: Vec<f32> = (0..batch * kv_heads * k_len * width)
+            .map(|i| ((i % 83) as f32 - 41.0) * 0.015)
+            .collect();
+        let opts = AttentionOptions {
+            causal,
+            offset,
+            ..Default::default()
+        };
+
+        let expected = values(attention(
+            Tensor::from_data(
+                TensorData::new(q_data.clone(), [batch, heads, q_len, width]),
+                &cpu,
+            ),
+            Tensor::from_data(
+                TensorData::new(k_data.clone(), [batch, kv_heads, k_len, width]),
+                &cpu,
+            ),
+            Tensor::from_data(
+                TensorData::new(v_data.clone(), [batch, kv_heads, k_len, width]),
+                &cpu,
+            ),
+            opts,
+        ));
+
+        for (dtype, tol) in [(FloatDType::F16, 2e-2_f32), (FloatDType::F32, 2e-4_f32)] {
+            let actual = attention(
+                Tensor::<4>::from_data(
+                    TensorData::new(q_data.clone(), [batch, heads, q_len, width]),
+                    &metal,
+                )
+                .cast(dtype),
+                Tensor::<4>::from_data(
+                    TensorData::new(k_data.clone(), [batch, kv_heads, k_len, width]),
+                    &metal,
+                )
+                .cast(dtype),
+                Tensor::<4>::from_data(
+                    TensorData::new(v_data.clone(), [batch, kv_heads, k_len, width]),
+                    &metal,
+                )
+                .cast(dtype),
+                opts,
+            )
+            .cast(FloatDType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+            close(&actual, &expected, tol);
+        }
+    }
+}

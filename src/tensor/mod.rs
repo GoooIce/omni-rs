@@ -224,31 +224,85 @@ pub struct AttentionOptions {
     pub kernel: AttentionKernel,
 }
 
-/// Grouped-query expansion and offset/window masking shared by every model.
-pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, options: AttentionOptions) -> Tensor<4> {
-    let [b, heads, q_len, width] = q.dims();
-    let [kb, kv_heads, k_len, kw] = k.dims();
-    assert!(
-        kv_heads > 0 && heads.is_multiple_of(kv_heads),
-        "invalid attention head groups"
-    );
-    assert_eq!((kb, kw), (b, width));
-    assert_eq!(k.dims(), v.dims());
-    let repeat = |x: Tensor<4>| {
-        if heads == kv_heads {
-            x
+/// Apple Metal / WGPU threadgroup shared-memory budget (32 KiB).
+const GPU_MAX_SHARED_MEMORY_BYTES: usize = 32 * 1024;
+/// Apple Metal CMMA (`simdgroup_matrix`) tile extent used by `cubek-attention`.
+const METAL_CMMA_TILE: usize = 8;
+/// Plane counts registered by `burn-cubecl`'s `attention_autotune` for
+/// `BlackboxAcceleratedRoutine` (`stage_seq_q = 8 * num_planes`).
+const FLASH_ATTENTION_PLANE_COUNTS: [usize; 3] = [2, 4, 8];
+
+/// Estimated threadgroup shared-memory footprint (bytes) of `cubek-attention`'s
+/// `BlackboxAcceleratedRoutine` on `8x8` CMMA tiles (`head_dim == val_dim == width`).
+///
+/// `cubek-attention` validates `seq_q % (8 * num_planes) == 0` but does not check
+/// `max_shared_memory_size` before launching the kernel. On Apple Metal with
+/// `width = 128` and `num_planes = 8`, the compiled MSL kernel requests 41,984 B
+/// (F16) or 43,008 B (F32), overflowing the 32,768 B threadgroup memory limit.
+fn flash_attention_smem_bytes(num_planes: usize, width: usize, out_bytes: usize) -> usize {
+    let d = width.div_ceil(METAL_CMMA_TILE) * METAL_CMMA_TILE;
+    32 * d + num_planes * (512 + 64 * out_bytes + 32 * d)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SafeAttentionPlan {
+    Direct,
+    SplitQuery(usize),
+    Fallback,
+}
+
+fn gpu_safe_attention_plan(q_len: usize, width: usize, out_bytes: usize) -> SafeAttentionPlan {
+    let mut largest_safe_stage: Option<usize> = None;
+    let mut smallest_unsafe_stage: Option<usize> = None;
+    for num_planes in FLASH_ATTENTION_PLANE_COUNTS {
+        let stage_q = num_planes * METAL_CMMA_TILE;
+        if flash_attention_smem_bytes(num_planes, width, out_bytes) <= GPU_MAX_SHARED_MEMORY_BYTES {
+            largest_safe_stage = Some(stage_q);
         } else {
-            x.reshape([b, kv_heads, 1, k_len, width])
-                .repeat_dim(2, heads / kv_heads)
-                .reshape([b, heads, k_len, width])
+            smallest_unsafe_stage = Some(stage_q);
+            break;
         }
+    }
+    let Some(unsafe_stage) = smallest_unsafe_stage else {
+        return SafeAttentionPlan::Direct;
     };
-    let AttentionOptions {
-        causal,
-        offset,
-        window,
-        kernel,
-    } = options;
+    if q_len == 0 || !q_len.is_multiple_of(unsafe_stage) {
+        return SafeAttentionPlan::Direct;
+    }
+    match largest_safe_stage {
+        Some(safe_stage) => {
+            debug_assert!(q_len > safe_stage);
+            debug_assert!(!(q_len - safe_stage).is_multiple_of(unsafe_stage));
+            debug_assert!(!safe_stage.is_multiple_of(unsafe_stage));
+            SafeAttentionPlan::SplitQuery(q_len - safe_stage)
+        }
+        None => SafeAttentionPlan::Fallback,
+    }
+}
+
+fn is_gpu_device(device: &Device) -> bool {
+    #[cfg(any(feature = "wgpu", feature = "metal"))]
+    {
+        omni_kernel::device(device).is_some()
+    }
+    #[cfg(not(any(feature = "wgpu", feature = "metal")))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+fn attention_expanded(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
+    causal: bool,
+    offset: usize,
+    window: Option<usize>,
+    use_fallback: bool,
+) -> Tensor<4> {
+    let q_len = q.dims()[2];
+    let k_len = k.dims()[2];
     let mask = if (causal && (q_len > 1 || offset + 1 < k_len)) || window.is_some() {
         let values: Vec<bool> = (0..q_len)
             .flat_map(|q| {
@@ -275,13 +329,60 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, options: AttentionOpt
     } else {
         None
     };
-    if matches!(kernel, AttentionKernel::ImageAligned)
-        && (causal || window.is_some() || !q_len.is_multiple_of(256))
-    {
-        module::attention_fallback(q, repeat(k), repeat(v), mask, None, Default::default())
+    if use_fallback {
+        module::attention_fallback(q, k, v, mask, None, Default::default())
     } else {
-        module::attention(q, repeat(k), repeat(v), mask, None, Default::default())
+        module::attention(q, k, v, mask, None, Default::default())
     }
+}
+
+/// Grouped-query expansion and offset/window masking shared by every model.
+pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, options: AttentionOptions) -> Tensor<4> {
+    let [b, heads, q_len, width] = q.dims();
+    let [kb, kv_heads, k_len, kw] = k.dims();
+    assert!(
+        kv_heads > 0 && heads.is_multiple_of(kv_heads),
+        "invalid attention head groups"
+    );
+    assert_eq!((kb, kw), (b, width));
+    assert_eq!(k.dims(), v.dims());
+    let repeat = |x: Tensor<4>| {
+        if heads == kv_heads {
+            x
+        } else {
+            x.reshape([b, kv_heads, 1, k_len, width])
+                .repeat_dim(2, heads / kv_heads)
+                .reshape([b, heads, k_len, width])
+        }
+    };
+    let AttentionOptions {
+        causal,
+        offset,
+        window,
+        kernel,
+    } = options;
+    let use_fallback = matches!(kernel, AttentionKernel::ImageAligned)
+        && (causal || window.is_some() || !q_len.is_multiple_of(256));
+    let k = repeat(k);
+    let v = repeat(v);
+    if !use_fallback && is_gpu_device(&q.device()) {
+        match gpu_safe_attention_plan(q_len, width, q.dtype().size()) {
+            SafeAttentionPlan::Direct => {}
+            SafeAttentionPlan::SplitQuery(head_len) => {
+                let q_head = q.clone().slice([0..b, 0..heads, 0..head_len, 0..width]);
+                let q_tail = q.slice([0..b, 0..heads, head_len..q_len, 0..width]);
+                let head =
+                    attention_expanded(q_head, k.clone(), v.clone(), causal, offset, window, false);
+                let tail =
+                    attention_expanded(q_tail, k, v, causal, offset + head_len, window, false);
+                return Tensor::cat(vec![head, tail], 2);
+            }
+            SafeAttentionPlan::Fallback => {
+                return attention_expanded(q, k, v, causal, offset, window, true);
+            }
+        }
+    }
+    attention_expanded(q, k, v, causal, offset, window, use_fallback)
 }
 
 #[derive(Clone, Copy, Debug)]
