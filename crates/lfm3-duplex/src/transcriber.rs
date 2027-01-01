@@ -218,6 +218,19 @@ impl R2t2SidecarBackend {
             }
         }
     }
+
+    /// Returns the default startup warmup policy (`true` on GPU backends so Metal/WGPU shaders
+    /// compile before Turn 1; `false` on CPU where JIT warmup is unnecessary).
+    pub fn default_warmup(self) -> bool {
+        match self {
+            Self::Cpu => false,
+            Self::Metal | Self::Wgpu => true,
+            Self::Auto => self
+                .resolve()
+                .map(|(_, _, label)| label != "cpu")
+                .unwrap_or(false),
+        }
+    }
 }
 
 /// Configuration for loading [`ParallelR2t2AsrAdapter`] from a local Confucius4-R2T2 directory.
@@ -227,18 +240,31 @@ pub struct R2t2SidecarConfig {
     pub backend: R2t2SidecarBackend,
     pub precision: Option<R2t2Precision>,
     pub stream_config: StreamConfig,
+    /// Run a silent throwaway `R2t2Session` warmup pass during `ParallelR2t2AsrAdapter::load`
+    /// before advertising ready (defaults to `true` on GPU backends, `false` on CPU).
+    pub warmup: bool,
 }
 
 impl R2t2SidecarConfig {
     /// Builds a low-latency 160 ms Chinese/English streaming configuration aligned with
     /// `lfm3-duplex`'s 160 ms chunk cadence.
     pub fn new(model_dir: impl Into<PathBuf>) -> Self {
+        let backend = R2t2SidecarBackend::Auto;
         Self {
             model_dir: model_dir.into(),
-            backend: R2t2SidecarBackend::Auto,
+            backend,
             precision: None,
             stream_config: default_r2t2_sidecar_stream_config(),
+            warmup: backend.default_warmup(),
         }
+    }
+
+    /// Selects the compute backend and updates `warmup` to that backend's default policy
+    /// (`true` for GPU, `false` for CPU).
+    pub fn with_backend(mut self, backend: R2t2SidecarBackend) -> Self {
+        self.backend = backend;
+        self.warmup = backend.default_warmup();
+        self
     }
 }
 
@@ -273,6 +299,7 @@ pub struct R2t2SidecarStats {
     pub backend_label: &'static str,
     pub precision: R2t2Precision,
     pub load_ms: f64,
+    pub warmup_ms: f64,
     pub worker_thread_name: &'static str,
 }
 
@@ -332,7 +359,8 @@ impl ParallelR2t2AsrAdapter {
 
         let model_dir = config.model_dir.clone();
         let stream_config = config.stream_config.clone();
-        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<f64>>(1);
+        let run_warmup = config.warmup;
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(f64, f64)>>(1);
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<R2t2WorkerCmd>();
         let hub = Arc::new(SubscriberHub::default());
         let cancel_watermark = Arc::new(EpochCancelWatermark::default());
@@ -347,7 +375,7 @@ impl ParallelR2t2AsrAdapter {
             .spawn(move || {
                 let t0 = Instant::now();
                 let loaded = match R2t2Model::from_directory(&model_dir, precision, &device) {
-                    Ok(m) => m,
+                    Ok(m) => Arc::new(m),
                     Err(e) => {
                         let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
                             "load Confucius4-R2T2 from {}: {e}",
@@ -368,12 +396,73 @@ impl ParallelR2t2AsrAdapter {
                     ))));
                     return;
                 }
-                let load_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-                if ready_tx.send(Ok(load_ms)).is_err() {
+                let load_ms = round1(t0.elapsed().as_secs_f64() * 1000.0);
+                let warmup_ms = if run_warmup {
+                    let wt0 = Instant::now();
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                    else {
+                        let _ = ready_tx.send(Err(DuplexError::Protocol(
+                            "build warmup tokio runtime for Confucius4-R2T2 failed".into(),
+                        )));
+                        return;
+                    };
+                    let mut session =
+                        match R2t2Session::new(Arc::clone(&loaded), stream_config.clone()) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
+                                    "create R2T2 warmup session: {e}"
+                                ))));
+                                return;
+                            }
+                        };
+                    // Stream 8.32 s (52 x 160 ms chunks) of deterministic speech-band modulated
+                    // audio + finish() so encoder, autoregressive streaming decoder, KV-cache
+                    // reuse, and the >= 128-query Metal F16 attention bucket all compile before
+                    // Turn 1 without publishing any events.
+                    const WARMUP_CHUNKS: usize = 52;
+                    let n = crate::protocol::AUDIO_IN_SAMPLES_PER_CHUNK;
+                    let mut warmup_chunk = vec![0.0_f32; n];
+                    for chunk_idx in 0..WARMUP_CHUNKS {
+                        let base = chunk_idx * n;
+                        for (i, sample) in warmup_chunk.iter_mut().enumerate() {
+                            let t = ((base + i) as f32) / (AUDIO_IN_SAMPLE_RATE as f32);
+                            let env = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 4.0 * t).sin();
+                            let carrier = 0.55 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                                + 0.30 * (2.0 * std::f32::consts::PI * 540.0 * t).sin()
+                                + 0.15 * (2.0 * std::f32::consts::PI * 1200.0 * t).sin();
+                            *sample = 0.08 * env * carrier;
+                        }
+                        if let Err(e) = rt.block_on(session.push(&warmup_chunk)) {
+                            let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
+                                "R2T2 warmup push failed: {e}"
+                            ))));
+                            return;
+                        }
+                    }
+                    if let Err(e) = rt.block_on(session.finish()) {
+                        let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
+                            "R2T2 warmup finish failed: {e}"
+                        ))));
+                        return;
+                    }
+                    if let Err(e) = device.sync() {
+                        let _ = ready_tx.send(Err(DuplexError::Protocol(format!(
+                            "sync Confucius4-R2T2 device after warmup: {e:?}"
+                        ))));
+                        return;
+                    }
+                    round1(wt0.elapsed().as_secs_f64() * 1000.0)
+                } else {
+                    0.0
+                };
+                if ready_tx.send(Ok((load_ms, warmup_ms))).is_err() {
                     return;
                 }
                 run_r2t2_worker_loop(
-                    Arc::new(loaded),
+                    loaded,
                     stream_config,
                     cmd_rx,
                     worker_hub,
@@ -387,7 +476,7 @@ impl ParallelR2t2AsrAdapter {
                 ))
             })?;
 
-        let load_ms = ready_rx.recv().map_err(|_| {
+        let (load_ms, warmup_ms) = ready_rx.recv().map_err(|_| {
             DuplexError::Protocol(format!(
                 "{R2T2_ASR_WORKER_THREAD_NAME} exited before completing model load"
             ))
@@ -402,6 +491,7 @@ impl ParallelR2t2AsrAdapter {
                 backend_label,
                 precision,
                 load_ms,
+                warmup_ms,
                 worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
             },
             worker_thread: Mutex::new(Some(handle)),
@@ -455,6 +545,7 @@ impl ParallelR2t2AsrAdapter {
                 backend_label,
                 precision,
                 load_ms: 0.0,
+                warmup_ms: 0.0,
                 worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
             },
             worker_thread: Mutex::new(Some(handle)),
@@ -1087,5 +1178,38 @@ mod tests {
         );
         assert_eq!(f2.transcript.text, "第二轮问题");
         assert_eq!(adapter.recorded_cancellations(), vec![TurnEpoch(0)]);
+    }
+
+    #[test]
+    fn r2t2_sidecar_config_defaults_warmup_true_on_gpu_and_false_on_cpu() {
+        assert!(!R2t2SidecarBackend::Cpu.default_warmup());
+        assert!(R2t2SidecarBackend::Metal.default_warmup());
+        assert!(R2t2SidecarBackend::Wgpu.default_warmup());
+
+        let cpu_cfg = R2t2SidecarConfig::new("models/r2t2").with_backend(R2t2SidecarBackend::Cpu);
+        assert!(!cpu_cfg.warmup, "CPU sidecar must default warmup=false");
+
+        let metal_cfg =
+            R2t2SidecarConfig::new("models/r2t2").with_backend(R2t2SidecarBackend::Metal);
+        assert!(metal_cfg.warmup, "Metal sidecar must default warmup=true");
+
+        let wgpu_cfg = R2t2SidecarConfig::new("models/r2t2").with_backend(R2t2SidecarBackend::Wgpu);
+        assert!(wgpu_cfg.warmup, "WGPU sidecar must default warmup=true");
+
+        let auto_cfg = R2t2SidecarConfig::new("models/r2t2");
+        let expected_auto_warmup = R2t2SidecarBackend::Auto
+            .resolve()
+            .map(|(_, _, label)| label != "cpu")
+            .unwrap_or(false);
+        assert_eq!(auto_cfg.warmup, expected_auto_warmup);
+
+        let stats = R2t2SidecarStats {
+            backend_label: "metal",
+            precision: R2t2Precision::F16,
+            load_ms: 1200.5,
+            warmup_ms: 8500.2,
+            worker_thread_name: R2T2_ASR_WORKER_THREAD_NAME,
+        };
+        assert!((stats.warmup_ms - 8500.2).abs() < 1e-6);
     }
 }

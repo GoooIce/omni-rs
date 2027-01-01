@@ -352,6 +352,8 @@ pub struct P1aHealthResponse {
     #[serde(default)]
     pub escalation_model: String,
     #[serde(default)]
+    pub acp_enabled: bool,
+    #[serde(default)]
     pub harness_fingerprint: String,
     #[serde(default)]
     pub harness_name: String,

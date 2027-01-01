@@ -15,8 +15,9 @@ use std::{
 use crate::{
     acoustic_frontend::PlaybackGainDirective,
     background_tasks::{
-        CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME, MAX_BACKEND_HISTORY_TURNS,
-        MAX_CONCURRENT_BACKGROUND_TASKS, PROACTIVE_ANNOUNCEMENT_IDLE_MS, PendingAnnouncement,
+        CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_ACP_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME,
+        MAX_BACKEND_HISTORY_TURNS, MAX_CONCURRENT_BACKGROUND_TASKS, PROACTIVE_ANNOUNCEMENT_IDLE_MS,
+        PendingAnnouncement,
     },
     error::{DuplexError, Result},
     execution_harness::ExecutionHarness,
@@ -98,6 +99,7 @@ pub struct TurnCoreConfig {
     /// Tier 1 maximum foreground tool rounds (`<= 2`).
     pub tier1_max_tool_rounds: usize,
     pub background_delegation_enabled: bool,
+    pub acp_enabled: bool,
     pub summary_enabled: bool,
     pub filler_grace_ms: u64,
     pub idle_asr_delay_ms: u64,
@@ -135,6 +137,7 @@ impl Default for TurnCoreConfig {
             tier1_total_tool_budget_ms: MAX_TIER1_TOTAL_TOOL_BUDGET_MS,
             tier1_max_tool_rounds: MAX_TIER1_TOOL_ROUNDS,
             background_delegation_enabled: true,
+            acp_enabled: false,
             summary_enabled: false,
             filler_grace_ms: FOREGROUND_TOOL_FILLER_GRACE_MS,
             idle_asr_delay_ms: IDLE_ASR_DELAY_MS,
@@ -906,7 +909,10 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
     ) {
         self.last_inbound_queue_empty = inbound_queue_empty;
         if self.config.sidecar_asr_enabled
-            && self.live_state == P1aLiveState::Listening
+            && matches!(
+                self.live_state,
+                P1aLiveState::Listening | P1aLiveState::Backchannel
+            )
             && !self.proactive_speaking_active
         {
             let listening_turn_id = self.last_turn_id.saturating_add(1);
@@ -2616,6 +2622,7 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         }
         self.tool_specs
             .values()
+            .filter(|spec| self.config.acp_enabled || spec.name != DELEGATE_ACP_TOOL_NAME)
             .map(ToolCatalogEntry::from_spec)
             .collect()
     }
@@ -3397,7 +3404,8 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
         just_barged_in: bool,
         delta: &mut TurnDelta,
     ) {
-        if selected_name == DELEGATE_BACKGROUND_TOOL_NAME {
+        if selected_name == DELEGATE_BACKGROUND_TOOL_NAME || selected_name == DELEGATE_ACP_TOOL_NAME
+        {
             let mut args = BTreeMap::new();
             args.insert("goal".to_string(), user_text.clone());
             let call = ParsedToolCall {
@@ -3781,6 +3789,22 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
     ) {
         for pending in cancelled {
             if let PendingPermissionPayload::RuntimeBrokered { job_id } = pending.payload {
+                let elapsed_ms = now_ms.saturating_sub(pending.created_at_ms);
+                delta
+                    .egress
+                    .push(TransportEgress::Control(P1aServerMessage::ToolCallEvent {
+                        call_id: pending.request_id.clone(),
+                        tool_name: pending.tool_name.clone(),
+                        mode: pending.mode,
+                        side_effect: pending.side_effect,
+                        status: AsyncTaskStatus::Cancelled,
+                        turn_epoch: None,
+                        task_id: Some(job_id.0.clone()),
+                        elapsed_ms: Some(elapsed_ms),
+                        summary: Some("任务已取消，待确认操作已作废".to_string()),
+                        error: None,
+                        awaiting_confirmation: false,
+                    }));
                 let cap = self.mint_cap::<PermissionCommit>(now_ms);
                 delta
                     .effects
@@ -4142,6 +4166,46 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
                 user_text: Some(user_text),
                 tool_call_xml: Some(call.raw_xml),
                 reason: "tool_cancel_background_task".to_string(),
+            }));
+            return;
+        }
+
+        if call.name == DELEGATE_ACP_TOOL_NAME {
+            let goal = call
+                .arguments
+                .get("goal")
+                .or_else(|| call.arguments.get("query"))
+                .or_else(|| call.arguments.get("prompt"))
+                .or_else(|| call.arguments.get("task"))
+                .cloned()
+                .unwrap_or_else(|| user_text.clone());
+            let job_id = existing_job_id.unwrap_or_else(|| self.jobs.allocate_job_id());
+            let cap = self.mint_cap::<ExecStart>(now_ms);
+            self.jobs.insert_entry(JobEntry {
+                job_id: job_id.clone(),
+                tier: ExecutionTier::Tier2bAcpBackground,
+                turn_epoch: None,
+                observations: Vec::new(),
+                artifacts: Vec::new(),
+                phase: JobPhase::BackgroundRunning(BackgroundJob {
+                    call_id: Some(call_id.clone()),
+                    tool_name: spec.name,
+                    origin_turn_id: turn_id,
+                    started_at_ms: now_ms,
+                    promoted_from_tier: None,
+                    promotion_reason: None,
+                }),
+            });
+            delta.effects.push(TurnEffect::Exec(ExecCommand::Start {
+                cap,
+                job_id,
+                spec: JobStartSpec::Tier2bAcp {
+                    call_id,
+                    goal,
+                    user_text,
+                    initial_observations: Vec::new(),
+                    initial_artifacts: Vec::new(),
+                },
             }));
             return;
         }

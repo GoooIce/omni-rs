@@ -876,6 +876,8 @@ fn live_native_rejects_invalid_run_spec_before_opening_audio_or_model() {
             tools_enabled: false,
             mcp_config: None,
             backend_delegation: BackendDelegationConfig::default(),
+            acp: lfm3_duplex::AcpConfig::default(),
+            acp_prewarm: false,
             log_file: None,
             dump_route_features: None,
             flywheel_dir: None,

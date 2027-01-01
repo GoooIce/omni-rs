@@ -65,7 +65,7 @@ use crate::{
     },
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
-    execution::{ExecutionRuntime, ExecutionRuntimeConfig},
+    execution::{AcpConfig, ExecutionRuntime, ExecutionRuntimeConfig},
     execution_harness::ExecutionHarness,
     live_session::{LiveP1aSession, LiveSessionRuntimeStats},
     macos_vpio::MacOsVpioConfig,
@@ -119,6 +119,11 @@ pub struct DuplexRuntimeConfig {
     pub tools_enabled: bool,
     pub mcp_config: Option<PathBuf>,
     pub backend_delegation: BackendDelegationConfig,
+    /// Opt-in Tier 2B thin ACP `stdio` external agent configuration (disabled when `command` is empty).
+    pub acp: AcpConfig,
+    /// When `true` and `acp.is_enabled()`, spawns the resident ACP worker and runs one idempotent
+    /// `initialize` handshake at startup before printing `READY`.
+    pub acp_prewarm: bool,
     pub log_file: Option<PathBuf>,
     pub dump_route_features: Option<PathBuf>,
     pub flywheel_dir: Option<PathBuf>,
@@ -996,6 +1001,8 @@ fn bootstrap_p1a_runtime(
         tools_enabled,
         mcp_config,
         backend_delegation,
+        acp,
+        acp_prewarm,
         log_file,
         dump_route_features,
         flywheel_dir,
@@ -1046,7 +1053,7 @@ fn bootstrap_p1a_runtime(
 
     let rt = build_p1a_tokio_runtime()?;
     let mut tool_registry = if tools_enabled {
-        ToolRegistry::with_builtins()
+        ToolRegistry::with_builtins_and_acp(acp.is_enabled())
     } else {
         ToolRegistry::new()
     };
@@ -1285,10 +1292,13 @@ fn bootstrap_p1a_runtime(
             escalation_cfg.clone(),
             Arc::clone(&startup_harness),
         ));
+    let acp_enabled = acp.is_enabled();
+    let acp_cmd_banner = acp.command.clone();
     let exec_cfg = ExecutionRuntimeConfig {
         tools_enabled,
         escalation: escalation_cfg,
         delegation: backend_delegation,
+        acp,
         summary_enabled: summary_coordinator.is_enabled(),
         ..ExecutionRuntimeConfig::default()
     }
@@ -1303,6 +1313,15 @@ fn bootstrap_p1a_runtime(
             .summary_coordinator(summary_coordinator)
             .build()?,
     );
+    if acp_enabled && acp_prewarm {
+        let prewarm_t0 = Instant::now();
+        rt.block_on(exec_runtime.prewarm_acp())?;
+        eprintln!(
+            "[lfm3-duplex {banner_tag}] Pre-warmed resident Tier 2B ACP worker ({}) in {:.1}ms",
+            acp_cmd_banner,
+            prewarm_t0.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
     let (transcriber, sidecar_asr_enabled): (Arc<dyn TurnTranscriberPort>, bool) = if let Some(
         ref sidecar_dir,
     ) =
@@ -1310,17 +1329,18 @@ fn bootstrap_p1a_runtime(
     {
         #[cfg(feature = "native")]
         {
-            let mut r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir);
-            r2t2_cfg.backend = asr_sidecar_backend;
+            let r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir)
+                .with_backend(asr_sidecar_backend);
             let adapter = crate::transcriber::ParallelR2t2AsrAdapter::load(r2t2_cfg)?;
             let st = adapter.stats();
             eprintln!(
-                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms)",
+                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms, warmup={:.1}ms)",
                 sidecar_dir.display(),
                 st.backend_label,
                 st.precision,
                 st.worker_thread_name,
                 st.load_ms,
+                st.warmup_ms,
             );
             (Arc::new(adapter), true)
         }
@@ -2087,6 +2107,7 @@ mod tests {
             "tool_routing_mode",
             "escalation_enabled",
             "escalation_model",
+            "acp_enabled",
             "harness_fingerprint",
             "harness_name",
             "harness_schema_version",
@@ -2173,6 +2194,8 @@ mod tests {
                 tools_enabled: true,
                 mcp_config: None,
                 backend_delegation: BackendDelegationConfig::default(),
+                acp: AcpConfig::default(),
+                acp_prewarm: false,
                 log_file: None,
                 dump_route_features: None,
                 flywheel_dir: None,

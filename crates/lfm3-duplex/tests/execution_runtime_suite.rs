@@ -18,17 +18,17 @@ use std::{
 
 use lfm3_duplex::{
     ARTIFACT_FOLD_THRESHOLD_BYTES, AcpConfig, ArtifactRef, AsyncTaskStatus, AsyncToolExecutor,
-    BackendDelegationConfig, ConfirmationOutcome, DuplexEvent, ExecCommand, ExecEvent,
-    ExecutionRuntime, ExecutionRuntimeConfig, ExecutionTier, ExternalStreamTicket,
+    BackendDelegationConfig, ConfirmationOutcome, DELEGATE_ACP_TOOL_NAME, DuplexEvent, ExecCommand,
+    ExecEvent, ExecutionRuntime, ExecutionRuntimeConfig, ExecutionTier, ExternalStreamTicket,
     FillerAudioCache, FlywheelJsonlProjection, ForegroundToolTrigger, InMemoryAcpScriptAdapter,
     InterfaceMismatchKind, InvariantAuditProjection, JobId, JobStartSpec, LedgerProjection,
     LedgerRecord, LiveP1aChunkOutput, LiveUserTranscript, LlmToolCall, LlmTurnResponse, MediaSlab,
-    P1aClientControl, P1aLiveState, ParsedToolCall, PendingAnnouncement, PermissionOrigin,
-    PreSpeakRouteTrigger, PromotionReason, ScriptedLlmAdapter, SessionAction, SessionOutcome,
-    SyncToolExecutor, TimrBucket, TimrMetricsProjection, ToolExecMode, ToolObservation,
-    ToolRegistry, ToolRouteDecision, ToolSideEffect, ToolSpec, TranscriptSource, TransportIngress,
-    TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent, TurnStateCore, fold_ledger,
-    parse_flywheel_jsonl_to_records,
+    P1aClientControl, P1aLiveState, P1aServerMessage, ParsedToolCall, PendingAnnouncement,
+    PermissionOrigin, PreSpeakRouteTrigger, PromotionReason, ScriptedLlmAdapter, SessionAction,
+    SessionOutcome, SyncToolExecutor, TimrBucket, TimrMetricsProjection, ToolExecMode,
+    ToolObservation, ToolRegistry, ToolRouteDecision, ToolSideEffect, ToolSpec, TranscriptSource,
+    TransportEgress, TransportIngress, TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent,
+    TurnStateCore, fold_ledger, parse_flywheel_jsonl_to_records,
 };
 use serde_json::{Value, json};
 
@@ -1391,6 +1391,7 @@ async fn tier2b_thin_acp_jsonrpc_full_protocol_permission_passthrough_and_cancel
                 args: vec!["--stdio".into()],
                 cwd: None,
                 timeout: Duration::from_secs(10),
+                persistent: true,
             },
             ..ExecutionRuntimeConfig::default()
         })
@@ -2022,4 +2023,544 @@ fn timr_four_bucket_conservation_and_promotion_continuity_roundtrip() {
     );
     assert_eq!(timr.tier1_to_tier2_promotions, 1);
     assert_eq!(timr.tier1_to_tier2_continuity_preserved, 1);
+}
+
+// ============================================================================
+// 8. Step 1B: Opt-in `delegate_acp` → `JobStartSpec::Tier2bAcp`, Resident Stdio
+//    ACP Subprocess Reuse + Dirty Cancel/Crash Recovery, and UI Gate Dismissal
+// ============================================================================
+
+#[test]
+fn delegate_acp_registered_only_when_acp_enabled_and_routes_to_tier2b_acp() {
+    // 1. Disabled by default: zero extra tools in ToolRegistry.
+    let reg_off = ToolRegistry::with_builtins();
+    assert!(
+        reg_off.get(DELEGATE_ACP_TOOL_NAME).is_none(),
+        "with_builtins() must omit delegate_acp when ACP is disabled"
+    );
+    let reg_off_explicit = ToolRegistry::with_builtins_and_acp(false);
+    assert!(reg_off_explicit.get(DELEGATE_ACP_TOOL_NAME).is_none());
+
+    // 2. Enabled: registered as ReadOnly + Background with required `goal` parameter.
+    let reg_on = ToolRegistry::with_builtins_and_acp(true);
+    let acp_tool = reg_on
+        .get(DELEGATE_ACP_TOOL_NAME)
+        .expect("delegate_acp must be registered when ACP is enabled");
+    assert_eq!(acp_tool.spec().mode, ToolExecMode::Background);
+    assert_eq!(acp_tool.spec().side_effect, ToolSideEffect::ReadOnly);
+
+    // 3. Drive TurnStateCore UnifiedPreSpeak with routed Tool("delegate_acp") -> Tier2bAcp.
+    let mut cfg = TurnCoreConfig {
+        tools_enabled: true,
+        tool_router_enabled: true,
+        acp_enabled: true,
+        tool_specs: reg_on.specs_for_front_model(),
+        ..TurnCoreConfig::default()
+    };
+    cfg.sidecar_asr_enabled = true;
+    let mut core = TurnStateCore::try_new(cfg).expect("valid config");
+    let mut audit = InvariantAuditProjection::default();
+    let mut records = Vec::new();
+
+    // Feed onset trigger with pre-cached sidecar transcript so UnifiedPreSpeak routes immediately.
+    let d_tr = core.reduce(TurnEvent::TranscriptReady {
+        now_ms: 100,
+        turn_id: 1,
+        turn_epoch: TurnEpoch(0),
+        source: TranscriptSource::ParallelSidecarAsr { is_final: true },
+        transcript: LiveUserTranscript {
+            turn_id: 1,
+            text: "帮我点击右下角的 Apply 按钮".into(),
+            asr_ms: 65.0,
+            interrupted: false,
+            skipped: false,
+            prepare_audio_ms: 0.0,
+            prefill_ms: 0.0,
+            decode_ms: 65.0,
+            decode_steps: 10,
+            audio_ms: 1600,
+            kv_compacted: false,
+            kv_compaction: None,
+            captured_pcm_16k: None,
+        },
+    });
+    audit_delta(&core, &d_tr, &mut audit, &mut records);
+    surrender_all(d_tr.effects);
+
+    let mut onset_out = make_chunk_output(10, 1, P1aLiveState::Listening);
+    onset_out.event = Some("PRE_SPEAK_ROUTE_ONSET".into());
+    onset_out.pre_speak_trigger = Some(PreSpeakRouteTrigger {
+        turn_id: 1,
+        turn_epoch: 0,
+        chunk_index: 10,
+        p_spk: 0.94,
+        p_bc: 0.01,
+        onset_h_t: vec![0.1, 0.2],
+    });
+    let d_step = step_audio(&mut core, 160, onset_out, &mut audit, &mut records);
+
+    // Satisfy FetchConversationContext -> emits ExecCommand::RouteTurn.
+    let fetch_purpose = d_step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            TurnEffect::Session(SessionAction::FetchConversationContext { purpose, .. }) => {
+                Some(purpose.clone())
+            }
+            _ => None,
+        })
+        .expect("FetchConversationContext for UnifiedPreSpeakRoute");
+    surrender_all(d_step.effects);
+
+    let d_ctx = core.reduce(TurnEvent::SessionDone {
+        now_ms: 180,
+        outcome: SessionOutcome::ConversationContextFetched {
+            purpose: fetch_purpose,
+            snapshot: Default::default(),
+        },
+    });
+    audit_delta(&core, &d_ctx, &mut audit, &mut records);
+
+    let (route_id, route_ep, route_catalog) = d_ctx
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            TurnEffect::Exec(ExecCommand::RouteTurn {
+                route_id,
+                turn_epoch,
+                req,
+            }) => Some((*route_id, *turn_epoch, req.catalog.clone())),
+            _ => None,
+        })
+        .expect("RouteTurn command");
+    assert!(
+        route_catalog
+            .iter()
+            .any(|c| c.name == DELEGATE_ACP_TOOL_NAME),
+        "RouteTurn catalog must expose delegate_acp when acp_enabled == true"
+    );
+    surrender_all(d_ctx.effects);
+
+    // Feed RouteDecided choosing delegate_acp -> must emit JobStartSpec::Tier2bAcp (not Tier2a).
+    let d_route = core.reduce(TurnEvent::Exec {
+        now_ms: 210,
+        event: ExecEvent::RouteDecided {
+            route_id,
+            turn_epoch: route_ep,
+            decision: ToolRouteDecision {
+                selected_tool: Some(DELEGATE_ACP_TOOL_NAME.into()),
+                escalate_foreground: false,
+                raw_choice: DELEGATE_ACP_TOOL_NAME.into(),
+                confidence: 0.95,
+                probabilities: BTreeMap::from([(DELEGATE_ACP_TOOL_NAME.into(), 0.95)]),
+                latency_ms: 18.0,
+                fallback_reason: None,
+            },
+        },
+    });
+    audit_delta(&core, &d_route, &mut audit, &mut records);
+
+    let mut saw_tier2b_start = false;
+    let mut saw_tier2a_start = false;
+    for eff in d_route.effects {
+        match eff {
+            TurnEffect::Exec(ExecCommand::Start { cap, spec, .. }) => {
+                match spec {
+                    JobStartSpec::Tier2bAcp { goal, .. } => {
+                        saw_tier2b_start = true;
+                        assert!(goal.contains("Apply"));
+                    }
+                    JobStartSpec::Tier2aBackground { .. } => {
+                        saw_tier2a_start = true;
+                    }
+                    _ => {}
+                }
+                let _ = cap.surrender();
+            }
+            other => surrender_all(vec![other]),
+        }
+    }
+    assert!(
+        saw_tier2b_start && !saw_tier2a_start,
+        "delegate_acp must dispatch JobStartSpec::Tier2bAcp and never Tier2aBackground"
+    );
+    audit.assert_all_ok();
+}
+
+#[tokio::test]
+async fn resident_stdio_acp_reuses_child_across_clean_sessions_and_recovers_after_dirty_cancel_or_crash()
+ {
+    let stub_script = r#"
+import json, os, sys, time
+pid = os.getpid()
+sys.stderr.write(f"stub_boot pid={pid}\n")
+sys.stderr.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": f"sess-{pid}"}}), flush=True)
+    elif method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if "HANG" in text:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": f"sess-{pid}", "update": {"content": {"text": f"HANGING pid={pid}"}}}}), flush=True)
+            time.sleep(30)
+        elif "CRASH" in text:
+            sys.stderr.write(f"stub_crash pid={pid}\n")
+            sys.stderr.flush()
+            sys.exit(2)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"summary": f"OK pid={pid} goal={text}"}}), flush=True)
+"#;
+
+    let rt = ExecutionRuntime::builder()
+        .config(ExecutionRuntimeConfig {
+            acp: AcpConfig {
+                command: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), stub_script.into()],
+                cwd: None,
+                timeout: Duration::from_secs(10),
+                persistent: true,
+            },
+            ..ExecutionRuntimeConfig::default()
+        })
+        .build()
+        .expect("build runtime with real StdioAcpTransportAdapter");
+    assert!(rt.snapshot().acp_enabled);
+
+    let mut stream = rt.bind_session(77);
+    let mut core = TurnStateCore::try_new(TurnCoreConfig {
+        acp_enabled: true,
+        tool_specs: ToolRegistry::with_builtins_and_acp(true).specs_for_front_model(),
+        ..TurnCoreConfig::default()
+    })
+    .unwrap();
+
+    let extract_pid = |summary: &str| -> u64 {
+        summary
+            .split("pid=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("missing pid= in summary: {summary:?}"))
+    };
+
+    let run_clean = |core: &mut TurnStateCore,
+                     rt: &ExecutionRuntime,
+                     call_id: &str,
+                     goal: &str,
+                     now_ms: u64| {
+        let mut args = BTreeMap::new();
+        args.insert("goal".into(), goal.into());
+        let d = core.reduce(TurnEvent::Exec {
+            now_ms,
+            event: ExecEvent::RouteDecided {
+                route_id: 0,
+                turn_epoch: TurnEpoch(0),
+                decision: ToolRouteDecision {
+                    selected_tool: None,
+                    escalate_foreground: false,
+                    raw_choice: "none".into(),
+                    confidence: 1.0,
+                    probabilities: BTreeMap::new(),
+                    latency_ms: 0.0,
+                    fallback_reason: None,
+                },
+            },
+        });
+        surrender_all(d.effects);
+        let mut out = make_chunk_output(now_ms / 160, 1, P1aLiveState::Listening);
+        out.tool_trigger = Some(ForegroundToolTrigger {
+            call_id: call_id.into(),
+            turn_epoch: 0,
+            turn_id: 1,
+            user_text: goal.into(),
+            call: ParsedToolCall {
+                name: DELEGATE_ACP_TOOL_NAME.into(),
+                arguments: args,
+                raw_xml: format!(
+                    "<tool_call><function=delegate_acp><parameter=goal>{goal}</parameter></function></tool_call>"
+                ),
+            },
+        });
+        let mut sd = core.reduce(TurnEvent::Transport {
+            now_ms,
+            ingress: TransportIngress::AudioChunk16k {
+                pcm_16k: vec![0.0; 2560],
+                inbound_queue_empty: true,
+            },
+        });
+        let cap = sd
+            .effects
+            .drain(..)
+            .find_map(|e| match e {
+                TurnEffect::Session(SessionAction::StepChunk { cap, .. }) => Some(cap),
+                other => {
+                    surrender_all(vec![other]);
+                    None
+                }
+            })
+            .expect("step cap");
+        let d_call = core.reduce(TurnEvent::SessionDone {
+            now_ms: now_ms + 5,
+            outcome: SessionOutcome::ChunkStepped {
+                receipt: cap.consume_into_receipt(),
+                output: out,
+            },
+        });
+        let mut dispatched_job_id = None;
+        for eff in d_call.effects {
+            match eff {
+                TurnEffect::Exec(cmd @ ExecCommand::Start { .. }) => {
+                    if let ExecCommand::Start { ref job_id, .. } = cmd {
+                        dispatched_job_id = Some(job_id.clone());
+                    }
+                    rt.dispatch(cmd).unwrap();
+                }
+                other => surrender_all(vec![other]),
+            }
+        }
+        dispatched_job_id.expect("dispatched Tier2bAcp job_id")
+    };
+
+    // Session 1: clean run -> pid1
+    let _j1 = run_clean(&mut core, &rt, "c1", "first", 160);
+    let pid1 = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("session 1 timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundSettled {
+            status, summary, ..
+        } = ev
+        {
+            assert_eq!(status, AsyncTaskStatus::Completed);
+            break extract_pid(&summary);
+        }
+    };
+
+    // Session 2: clean run -> MUST reuse identical resident PID!
+    let _j2 = run_clean(&mut core, &rt, "c2", "second", 320);
+    let pid2 = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("session 2 timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundSettled {
+            status, summary, ..
+        } = ev
+        {
+            assert_eq!(status, AsyncTaskStatus::Completed);
+            break extract_pid(&summary);
+        }
+    };
+    assert_eq!(
+        pid1, pid2,
+        "resident StdioAcpTransportAdapter must reuse the same live child across clean sessions"
+    );
+
+    // Session 3: HANG + cancel -> marks unhealthy and reaps child.
+    let j3 = run_clean(&mut core, &rt, "c3", "HANG", 480);
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("session 3 progress timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundProgress { ref summary, .. } = ev
+            && summary.contains("HANGING")
+        {
+            break;
+        }
+    }
+    rt.dispatch(ExecCommand::Cancel {
+        job_id: Some(j3),
+        call_id: None,
+        turn_epoch: TurnEpoch(0),
+        user_text: None,
+        tool_call_xml: None,
+        reason: "user_cancel_task".into(),
+    })
+    .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("session 3 cancel timeout")
+            .expect("stream open");
+        if matches!(ev, ExecEvent::BackgroundCancelled { .. }) {
+            break;
+        }
+    }
+
+    // Session 4: clean run -> MUST lazily respawn a fresh child with new PID!
+    let _j4 = run_clean(&mut core, &rt, "c4", "after-cancel", 640);
+    let pid4 = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("session 4 timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundSettled {
+            status, summary, ..
+        } = ev
+        {
+            assert_eq!(status, AsyncTaskStatus::Completed);
+            break extract_pid(&summary);
+        }
+    };
+    assert_ne!(
+        pid4, pid1,
+        "dirty cancel must reap old resident child and respawn fresh PID"
+    );
+
+    // Session 5: CRASH -> Failed + Tier2bAcpProtocolError, then Session 6 respawns cleanly!
+    let _j5 = run_clean(&mut core, &rt, "c5", "CRASH", 800);
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("session 5 crash timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundSettled {
+            status,
+            mismatch_kind,
+            ..
+        } = ev
+        {
+            assert_eq!(status, AsyncTaskStatus::Failed);
+            assert_eq!(
+                mismatch_kind,
+                Some(InterfaceMismatchKind::Tier2bAcpProtocolError)
+            );
+            break;
+        }
+    }
+
+    let _j6 = run_clean(&mut core, &rt, "c6", "after-crash", 960);
+    let pid6 = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("session 6 timeout")
+            .expect("stream open");
+        if let ExecEvent::BackgroundSettled {
+            status, summary, ..
+        } = ev
+        {
+            assert_eq!(status, AsyncTaskStatus::Completed);
+            break extract_pid(&summary);
+        }
+    };
+    assert_ne!(
+        pid6, pid4,
+        "unexpected EOF/crash must reap dead resident child and respawn fresh PID"
+    );
+}
+
+#[test]
+fn cancel_background_task_dismisses_parked_acp_permission_card_in_ui_egress() {
+    // Part A: UI `P1aClientControl::CancelTask` clears parked Tier2bAcp confirmation card.
+    let mut core = TurnStateCore::try_new(TurnCoreConfig {
+        acp_enabled: true,
+        tool_specs: ToolRegistry::with_builtins_and_acp(true).specs_for_front_model(),
+        ..TurnCoreConfig::default()
+    })
+    .unwrap();
+    let mut audit = InvariantAuditProjection::default();
+    let mut records = Vec::new();
+
+    // Start a delegate_acp job so `job-1` exists in JobLedger as BackgroundRunning.
+    let mut args = BTreeMap::new();
+    args.insert("goal".into(), "点击 Apply".into());
+    let mut start_out = make_chunk_output(1, 1, P1aLiveState::Listening);
+    start_out.tool_trigger = Some(ForegroundToolTrigger {
+        call_id: "call-acp-1".into(),
+        turn_epoch: 0,
+        turn_id: 1,
+        user_text: "点击 Apply".into(),
+        call: ParsedToolCall {
+            name: DELEGATE_ACP_TOOL_NAME.into(),
+            arguments: args,
+            raw_xml: "<tool_call><function=delegate_acp><parameter=goal>点击 Apply</parameter></function></tool_call>".into(),
+        },
+    });
+    let d_start = step_audio(&mut core, 160, start_out, &mut audit, &mut records);
+    let job_id = d_start
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            TurnEffect::Exec(ExecCommand::Start { job_id, .. }) => Some(job_id.clone()),
+            _ => None,
+        })
+        .expect("started job_id");
+    surrender_all(d_start.effects);
+
+    // Park a Tier2bAcp reverse permission request on that job.
+    let d_perm = core.reduce(TurnEvent::Exec {
+        now_ms: 250,
+        event: ExecEvent::PermissionRequested {
+            request_id: "perm-acp-job-1-1".into(),
+            job_id: job_id.clone(),
+            turn_id: 1,
+            origin: PermissionOrigin::Tier2bAcp,
+            tool_name: "gui_click".into(),
+            mode: ToolExecMode::Background,
+            side_effect: ToolSideEffect::Mutating,
+            summary: "点击 Apply (814, 644)".into(),
+        },
+    });
+    audit_delta(&core, &d_perm, &mut audit, &mut records);
+    surrender_all(d_perm.effects);
+    assert!(
+        d_perm.egress.iter().any(|e| matches!(
+            e,
+            TransportEgress::Control(P1aServerMessage::ToolCallEvent {
+                call_id,
+                status: AsyncTaskStatus::AwaitingConfirmation,
+                awaiting_confirmation: true,
+                ..
+            }) if call_id == "perm-acp-job-1-1"
+        )),
+        "permission request must emit AwaitingConfirmation card"
+    );
+
+    // Cancel via UI `CancelTask` -> MUST emit ToolCallEvent(Cancelled, awaiting_confirmation: false)
+    // AND ExecCommand::ResolvePermission(approved: false).
+    let d_cancel = core.reduce(TurnEvent::Transport {
+        now_ms: 400,
+        ingress: TransportIngress::Control(P1aClientControl::CancelTask {
+            task_id: job_id.0.clone(),
+        }),
+    });
+    audit_delta(&core, &d_cancel, &mut audit, &mut records);
+
+    assert!(
+        d_cancel.egress.iter().any(|e| matches!(
+            e,
+            TransportEgress::Control(P1aServerMessage::ToolCallEvent {
+                call_id,
+                tool_name,
+                status: AsyncTaskStatus::Cancelled,
+                awaiting_confirmation: false,
+                task_id: Some(tid),
+                ..
+            }) if call_id == "perm-acp-job-1-1" && tool_name == "gui_click" && tid == &job_id.0
+        )),
+        "CancelTask must emit ToolCallEvent(Cancelled, awaiting_confirmation=false) to dismiss parked UI gate card"
+    );
+    assert!(
+        d_cancel.effects.iter().any(|e| matches!(
+            e,
+            TurnEffect::Exec(ExecCommand::ResolvePermission {
+                request_id,
+                approved: false,
+                ..
+            }) if request_id == "perm-acp-job-1-1"
+        )),
+        "CancelTask must also emit ResolvePermission(approved=false)"
+    );
+    surrender_all(d_cancel.effects);
+    audit.assert_all_ok();
 }

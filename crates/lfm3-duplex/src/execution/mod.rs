@@ -57,8 +57,8 @@ use self::{
 
 pub use self::ports::{
     AcpSessionConfig as AcpConfig, AcpStreamConnection, AcpTransportPort as AcpTransport,
-    InMemoryAcpScriptAdapter, LlmToolCall, LlmTransportPort as LlmTransport, LlmTurnRequest,
-    LlmTurnResponse, ScriptedLlmAdapter,
+    DEFAULT_ACP_TIMEOUT_SECS, InMemoryAcpScriptAdapter, LlmToolCall,
+    LlmTransportPort as LlmTransport, LlmTurnRequest, LlmTurnResponse, ScriptedLlmAdapter,
 };
 
 /// Validated configuration for [`ExecutionRuntime`].
@@ -320,7 +320,7 @@ impl ExecutionRuntimeBuilder {
             self.config
                 .acp
                 .is_enabled()
-                .then(|| Arc::new(StdioAcpTransportAdapter) as Arc<dyn AcpTransportPort>)
+                .then(|| Arc::new(StdioAcpTransportAdapter::default()) as Arc<dyn AcpTransportPort>)
         });
 
         let background = Arc::new(BackgroundExecutor::new(
@@ -557,6 +557,21 @@ impl ExecutionRuntime {
                         initial_observations,
                         initial_artifacts,
                     } => {
+                        let tool_call_xml = {
+                            let mut args = std::collections::BTreeMap::new();
+                            args.insert(
+                                "goal".to_string(),
+                                if goal.trim().is_empty() {
+                                    user_text.clone()
+                                } else {
+                                    goal.clone()
+                                },
+                            );
+                            crate::tool_router::format_lfm3_tool_call_xml(
+                                crate::background_tasks::DELEGATE_ACP_TOOL_NAME,
+                                &args,
+                            )
+                        };
                         let res = self.background.spawn_tier2b_acp(
                             job_id.clone(),
                             0,
@@ -573,7 +588,7 @@ impl ExecutionRuntime {
                             tool_name: "tier2b_acp".to_string(),
                             side_effect: crate::p1a_protocol::ToolSideEffect::ReadOnly,
                             user_text,
-                            tool_call_xml: String::new(),
+                            tool_call_xml,
                             result: res,
                         });
                     }
@@ -695,6 +710,13 @@ impl ExecutionRuntime {
             tool_specs: self.tools.specs_for_front_model(),
             harness_fingerprint,
         }
+    }
+
+    /// Optional startup prewarm for the resident Tier 2B ACP worker (called inside
+    /// `bootstrap_p1a_runtime` when `--acp-prewarm` is enabled; kept `pub(crate)` to preserve the
+    /// 3-method public `ExecutionRuntime` contract per `ADR-0025`).
+    pub(crate) async fn prewarm_acp(&self) -> Result<()> {
+        self.background.prewarm_acp().await
     }
 
     fn current_event_tx(

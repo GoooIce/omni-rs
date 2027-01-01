@@ -50,6 +50,9 @@ pub const PROACTIVE_ANNOUNCEMENT_IDLE_MS: u64 = 1_000;
 /// Built-in background delegation tool name.
 pub const DELEGATE_BACKGROUND_TOOL_NAME: &str = "delegate_background";
 
+/// Built-in opt-in Tier 2B ACP background delegation tool name (registered only when ACP is enabled).
+pub const DELEGATE_ACP_TOOL_NAME: &str = "delegate_acp";
+
 /// Built-in foreground cancellation tool name.
 pub const CANCEL_BACKGROUND_TASK_TOOL_NAME: &str = "cancel_background_task";
 
@@ -749,6 +752,66 @@ impl ToolExecutor for DelegateBackgroundTool {
             .cloned()
             .unwrap_or_default();
         Box::pin(async move { Ok(trim_tool_response(&format!("已提交后台委派任务：{goal}"))) })
+    }
+}
+
+/// Built-in opt-in `delegate_acp` tool descriptor (`ReadOnly`, `Background`).
+///
+/// Registered in `ToolRegistry` ONLY when Tier 2B ACP is enabled (`--acp-command`), keeping zero
+/// prompt/token overhead when ACP is disabled. Launching perception/planning is `ReadOnly`; every
+/// real desktop/external mutation inside the ACP worker is gated via `session/request_permission`.
+pub struct DelegateAcpTool {
+    spec: ToolSpec,
+}
+
+impl Default for DelegateAcpTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DelegateAcpTool {
+    pub const NAME: &'static str = DELEGATE_ACP_TOOL_NAME;
+
+    pub fn new() -> Self {
+        Self {
+            spec: ToolSpec {
+                name: Self::NAME.to_string(),
+                description: concat!(
+                    "需要查看当前屏幕画面或执行桌面/网页界面操作的视觉GUI任务",
+                    "（如点击按钮、输入文字、滚动页面、开关设置等）。"
+                )
+                .to_string(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "goal": {
+                            "type": "string",
+                            "description": "需要查看屏幕或执行桌面/网页界面操作的具体任务目标"
+                        }
+                    },
+                    "required": ["goal"]
+                }),
+                side_effect: ToolSideEffect::ReadOnly,
+                mode: ToolExecMode::Background,
+            },
+        }
+    }
+}
+
+impl ToolExecutor for DelegateAcpTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn invoke<'a>(&'a self, arguments: BTreeMap<String, String>) -> ToolFuture<'a> {
+        let goal = arguments
+            .get("goal")
+            .or_else(|| arguments.get("query"))
+            .or_else(|| arguments.get("prompt"))
+            .cloned()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(trim_tool_response(&format!("已提交 ACP 后台任务：{goal}"))) })
     }
 }
 

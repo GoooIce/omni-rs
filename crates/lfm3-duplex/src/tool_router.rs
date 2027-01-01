@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    background_tasks::{CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME},
+    background_tasks::{
+        CANCEL_BACKGROUND_TASK_TOOL_NAME, DELEGATE_ACP_TOOL_NAME, DELEGATE_BACKGROUND_TOOL_NAME,
+    },
     error::{DuplexError, Result},
     eval_io::round3,
     execution_harness::ExecutionHarness,
@@ -312,6 +314,10 @@ pub fn compact_post_arbitrate_tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
     compact_post_arbitrate_tool_defs_with_harness(specs, &ExecutionHarness::shared_default())
 }
 
+/// Default concise Chinese routing criterion for opt-in `delegate_acp` (overrideable via
+/// `ExecutionHarness::tool_router().custom_tool_criteria["delegate_acp"]`).
+pub const DEFAULT_DELEGATE_ACP_CRITERION: &str = "需要查看当前屏幕画面或执行桌面/网页界面操作的视觉GUI任务（如点击按钮、输入文字、滚动页面、开关设置等）";
+
 /// Harness-backed variant of [`compact_post_arbitrate_tool_defs`].
 pub fn compact_post_arbitrate_tool_defs_with_harness(
     specs: &[ToolSpec],
@@ -331,7 +337,7 @@ pub fn compact_post_arbitrate_tool_defs_with_harness(
                 "properties": {},
                 "required": []
             }),
-            DELEGATE_BACKGROUND_TOOL_NAME => json!({
+            DELEGATE_BACKGROUND_TOOL_NAME | DELEGATE_ACP_TOOL_NAME => json!({
                 "type": "object",
                 "properties": {
                     "goal": {"type": "string"}
@@ -451,6 +457,7 @@ fn concise_criterion_for_tool(
                 tr.delegate_background_legacy_criterion.clone()
             }
         }
+        DELEGATE_ACP_TOOL_NAME => DEFAULT_DELEGATE_ACP_CRITERION.to_string(),
         CANCEL_BACKGROUND_TASK_TOOL_NAME => tr.cancel_background_task_criterion.clone(),
         _ => truncate_chars(&entry.description, tr.max_criterion_chars),
     }
