@@ -224,39 +224,51 @@ pub struct AttentionOptions {
     pub kernel: AttentionKernel,
 }
 
-/// Apple Metal / WGPU threadgroup shared-memory budget (32 KiB).
-const GPU_MAX_SHARED_MEMORY_BYTES: usize = 32 * 1024;
+/// Apple Metal threadgroup shared-memory budget (32 KiB).
+const METAL_MAX_SHARED_MEMORY_BYTES: usize = 32 * 1024;
 /// Apple Metal CMMA (`simdgroup_matrix`) tile extent used by `cubek-attention`.
 const METAL_CMMA_TILE: usize = 8;
 /// Plane counts registered by `burn-cubecl`'s `attention_autotune` for
 /// `BlackboxAcceleratedRoutine` (`stage_seq_q = 8 * num_planes`).
-const FLASH_ATTENTION_PLANE_COUNTS: [usize; 3] = [2, 4, 8];
+const METAL_FLASH_ATTENTION_PLANE_COUNTS: [usize; 3] = [2, 4, 8];
 
-/// Estimated threadgroup shared-memory footprint (bytes) of `cubek-attention`'s
-/// `BlackboxAcceleratedRoutine` on `8x8` CMMA tiles (`head_dim == val_dim == width`).
+/// Threadgroup shared-memory footprint (bytes) of `cubek-attention 0.3.1`'s
+/// `BlackboxAcceleratedRoutine` on Apple Metal `8x8` CMMA tiles (`head_dim == val_dim == width`,
+/// `DType::F16`, `width.is_multiple_of(8)`).
 ///
-/// `cubek-attention` validates `seq_q % (8 * num_planes) == 0` but does not check
-/// `max_shared_memory_size` before launching the kernel. On Apple Metal with
-/// `width = 128` and `num_planes = 8`, the compiled MSL kernel requests 41,984 B
-/// (F16) or 43,008 B (F32), overflowing the 32,768 B threadgroup memory limit.
-fn flash_attention_smem_bytes(num_planes: usize, width: usize, out_bytes: usize) -> usize {
-    let d = width.div_ceil(METAL_CMMA_TILE) * METAL_CMMA_TILE;
-    32 * d + num_planes * (512 + 64 * out_bytes + 32 * d)
+/// `cubek-attention` validates `query_global == F16`, `width % 8 == 0`, and
+/// `seq_q % (8 * num_planes) == 0`, but does not check `max_shared_memory_size`
+/// before launching the kernel. On Apple Metal with `width = 128` and
+/// `num_planes = 8`, the compiled F16 MSL kernel requests 41,984 B, overflowing
+/// the 32,768 B threadgroup memory limit.
+fn metal_f16_flash_attention_smem_bytes(num_planes: usize, width: usize) -> usize {
+    debug_assert!(width.is_multiple_of(METAL_CMMA_TILE));
+    32 * width + num_planes * (640 + 32 * width)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SafeAttentionPlan {
+enum MetalF16AttentionPlan {
     Direct,
-    SplitQuery(usize),
+    SplitQuery { head_len: usize },
     Fallback,
 }
 
-fn gpu_safe_attention_plan(q_len: usize, width: usize, out_bytes: usize) -> SafeAttentionPlan {
+fn metal_f16_safe_attention_plan(
+    q_len: usize,
+    width: usize,
+    dtype: DType,
+) -> MetalF16AttentionPlan {
+    // `BlackboxAcceleratedRoutine` rejects non-F16 inputs and non-multiple-of-8
+    // head dimensions before kernel compilation.
+    if dtype != DType::F16 || q_len == 0 || !width.is_multiple_of(METAL_CMMA_TILE) {
+        return MetalF16AttentionPlan::Direct;
+    }
     let mut largest_safe_stage: Option<usize> = None;
     let mut smallest_unsafe_stage: Option<usize> = None;
-    for num_planes in FLASH_ATTENTION_PLANE_COUNTS {
+    for num_planes in METAL_FLASH_ATTENTION_PLANE_COUNTS {
         let stage_q = num_planes * METAL_CMMA_TILE;
-        if flash_attention_smem_bytes(num_planes, width, out_bytes) <= GPU_MAX_SHARED_MEMORY_BYTES {
+        if metal_f16_flash_attention_smem_bytes(num_planes, width) <= METAL_MAX_SHARED_MEMORY_BYTES
+        {
             largest_safe_stage = Some(stage_q);
         } else {
             smallest_unsafe_stage = Some(stage_q);
@@ -264,31 +276,49 @@ fn gpu_safe_attention_plan(q_len: usize, width: usize, out_bytes: usize) -> Safe
         }
     }
     let Some(unsafe_stage) = smallest_unsafe_stage else {
-        return SafeAttentionPlan::Direct;
+        return MetalF16AttentionPlan::Direct;
     };
-    if q_len == 0 || !q_len.is_multiple_of(unsafe_stage) {
-        return SafeAttentionPlan::Direct;
+    if !q_len.is_multiple_of(unsafe_stage) {
+        return MetalF16AttentionPlan::Direct;
     }
     match largest_safe_stage {
         Some(safe_stage) => {
             debug_assert!(q_len > safe_stage);
             debug_assert!(!(q_len - safe_stage).is_multiple_of(unsafe_stage));
             debug_assert!(!safe_stage.is_multiple_of(unsafe_stage));
-            SafeAttentionPlan::SplitQuery(q_len - safe_stage)
+            MetalF16AttentionPlan::SplitQuery {
+                head_len: q_len - safe_stage,
+            }
         }
-        None => SafeAttentionPlan::Fallback,
+        None => MetalF16AttentionPlan::Fallback,
     }
 }
 
-fn is_gpu_device(device: &Device) -> bool {
-    #[cfg(any(feature = "wgpu", feature = "metal"))]
+fn is_metal_device(device: &Device) -> bool {
+    #[cfg(feature = "metal")]
     {
         omni_kernel::device(device).is_some()
     }
-    #[cfg(not(any(feature = "wgpu", feature = "metal")))]
+    #[cfg(not(feature = "metal"))]
     {
         let _ = device;
         false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AttentionMaskSpec {
+    causal: bool,
+    offset: usize,
+    window: Option<usize>,
+}
+
+impl AttentionMaskSpec {
+    fn shifted(self, delta: usize) -> Self {
+        Self {
+            offset: self.offset + delta,
+            ..self
+        }
     }
 }
 
@@ -296,22 +326,20 @@ fn attention_expanded(
     q: Tensor<4>,
     k: Tensor<4>,
     v: Tensor<4>,
-    causal: bool,
-    offset: usize,
-    window: Option<usize>,
+    spec: AttentionMaskSpec,
     use_fallback: bool,
 ) -> Tensor<4> {
     let q_len = q.dims()[2];
     let k_len = k.dims()[2];
-    let mask = if (causal && (q_len > 1 || offset + 1 < k_len)) || window.is_some() {
+    let mask = if (spec.causal && (q_len > 1 || spec.offset + 1 < k_len)) || spec.window.is_some() {
         let values: Vec<bool> = (0..q_len)
             .flat_map(|q| {
                 (0..k_len).map(move |k| {
-                    let pos = q + offset;
-                    if causal {
-                        k > pos || window.is_some_and(|w| pos >= k && pos - k >= w)
+                    let pos = q + spec.offset;
+                    if spec.causal {
+                        k > pos || spec.window.is_some_and(|w| pos >= k && pos - k >= w)
                     } else {
-                        window.is_some_and(|w| {
+                        spec.window.is_some_and(|w| {
                             if k <= pos {
                                 pos - k >= w.div_ceil(2)
                             } else {
@@ -361,28 +389,31 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, options: AttentionOpt
         window,
         kernel,
     } = options;
+    let spec = AttentionMaskSpec {
+        causal,
+        offset,
+        window,
+    };
     let use_fallback = matches!(kernel, AttentionKernel::ImageAligned)
         && (causal || window.is_some() || !q_len.is_multiple_of(256));
     let k = repeat(k);
     let v = repeat(v);
-    if !use_fallback && is_gpu_device(&q.device()) {
-        match gpu_safe_attention_plan(q_len, width, q.dtype().size()) {
-            SafeAttentionPlan::Direct => {}
-            SafeAttentionPlan::SplitQuery(head_len) => {
+    if !use_fallback && is_metal_device(&q.device()) {
+        match metal_f16_safe_attention_plan(q_len, width, q.dtype()) {
+            MetalF16AttentionPlan::Direct => {}
+            MetalF16AttentionPlan::SplitQuery { head_len } => {
                 let q_head = q.clone().slice([0..b, 0..heads, 0..head_len, 0..width]);
                 let q_tail = q.slice([0..b, 0..heads, head_len..q_len, 0..width]);
-                let head =
-                    attention_expanded(q_head, k.clone(), v.clone(), causal, offset, window, false);
-                let tail =
-                    attention_expanded(q_tail, k, v, causal, offset + head_len, window, false);
+                let head = attention_expanded(q_head, k.clone(), v.clone(), spec, false);
+                let tail = attention_expanded(q_tail, k, v, spec.shifted(head_len), false);
                 return Tensor::cat(vec![head, tail], 2);
             }
-            SafeAttentionPlan::Fallback => {
-                return attention_expanded(q, k, v, causal, offset, window, true);
+            MetalF16AttentionPlan::Fallback => {
+                return attention_expanded(q, k, v, spec, true);
             }
         }
     }
-    attention_expanded(q, k, v, causal, offset, window, use_fallback)
+    attention_expanded(q, k, v, spec, use_fallback)
 }
 
 #[derive(Clone, Copy, Debug)]
