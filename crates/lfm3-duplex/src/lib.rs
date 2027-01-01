@@ -65,7 +65,7 @@ pub use acoustic_frontend::{
 };
 pub use background_tasks::{
     BackendDelegationConfig, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
-    DEFAULT_BACKEND_TIMEOUT_SECS, PendingAnnouncement,
+    DEFAULT_BACKEND_TIMEOUT_SECS, DELEGATE_ACP_TOOL_NAME, DelegateAcpTool, PendingAnnouncement,
 };
 pub use clause_audio::{
     CLAUSE_AUDIO_SOFT_MAX_TURN_FRAMES, ClauseAudioConfig, ClauseSplitPolicy,
@@ -83,8 +83,8 @@ pub use eval_io::{
     transcribe_24k_batch_with_stock_lfm3,
 };
 pub use execution::{
-    AcpConfig, AcpStreamConnection, AcpTransport, ExecEventStream, ExecutionRuntime,
-    ExecutionRuntimeBuilder, ExecutionRuntimeConfig, ExecutionRuntimeSnapshot,
+    AcpConfig, AcpStreamConnection, AcpTransport, DEFAULT_ACP_TIMEOUT_SECS, ExecEventStream,
+    ExecutionRuntime, ExecutionRuntimeBuilder, ExecutionRuntimeConfig, ExecutionRuntimeSnapshot,
     InMemoryAcpScriptAdapter, LlmToolCall, LlmTransport, LlmTurnRequest, LlmTurnResponse,
     ScriptedLlmAdapter,
 };

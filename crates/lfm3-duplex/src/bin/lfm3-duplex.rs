@@ -10,8 +10,9 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use lfm3_duplex::{
-    AUDIO_OUT_SAMPLE_RATE, BackendDelegationConfig, CODEBOOKS_PER_FRAME, DEFAULT_BACKEND_BASE_URL,
-    DEFAULT_BACKEND_MODEL, DEFAULT_BACKEND_TIMEOUT_SECS, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
+    AUDIO_OUT_SAMPLE_RATE, AcpConfig, BackendDelegationConfig, CODEBOOKS_PER_FRAME,
+    DEFAULT_ACP_TIMEOUT_SECS, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
+    DEFAULT_BACKEND_TIMEOUT_SECS, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
     DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, DuplexContract, DuplexRuntimeConfig, ExecutionHarness,
     ExecutionHarnessError, FrontModelPolicy, FrontModelSpec, HarnessReplayOptions,
     LiveMicConditionerConfig, LiveNativeConfig, LiveNativeTransportConfig, MacOsAecMode,
@@ -246,6 +247,28 @@ struct SharedDuplexRuntimeArgs {
     /// Optional Burn CPU `flex` speaker-encoder `.safetensors` model path (`CAM++` / `WeSpeaker`).
     #[arg(long)]
     speaker_model: Option<PathBuf>,
+    /// Optional Tier 2B ACP `stdio` external agent executable path (disabled when omitted).
+    #[arg(long, value_name = "PATH")]
+    acp_command: Option<String>,
+    /// Repeatable argument passed to `--acp-command` (may be specified multiple times, including
+    /// hyphen-prefixed child flags such as `--acp-arg --dry-run`).
+    #[arg(
+        long = "acp-arg",
+        value_name = "ARG",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    acp_args: Vec<String>,
+    /// Optional working directory for the Tier 2B ACP `stdio` subprocess.
+    #[arg(long, value_name = "DIR")]
+    acp_cwd: Option<PathBuf>,
+    /// Per-session timeout in seconds for Tier 2B ACP `stdio` jobs (default: 120).
+    #[arg(long, default_value_t = DEFAULT_ACP_TIMEOUT_SECS)]
+    acp_timeout_secs: u64,
+    /// Pre-warm the resident Tier 2B ACP worker with one idempotent `initialize` pass at startup
+    /// before advertising `READY` (default: false).
+    #[arg(long)]
+    acp_prewarm: bool,
 }
 
 impl SharedDuplexRuntimeArgs {
@@ -272,6 +295,14 @@ impl SharedDuplexRuntimeArgs {
                 timeout: std::time::Duration::from_secs(self.backend_timeout_secs.max(1)),
                 ..BackendDelegationConfig::default()
             },
+            acp: AcpConfig {
+                command: self.acp_command.unwrap_or_default(),
+                args: self.acp_args,
+                cwd: self.acp_cwd,
+                timeout: std::time::Duration::from_secs(self.acp_timeout_secs.max(1)),
+                persistent: true,
+            },
+            acp_prewarm: self.acp_prewarm,
             log_file: self.log_file,
             dump_route_features: self.dump_route_features,
             flywheel_dir: self.flywheel_dir,
@@ -1326,5 +1357,133 @@ mod tests {
             native_vp.runtime.speaker_model,
             Some(PathBuf::from("models/campp.safetensors"))
         );
+    }
+
+    #[test]
+    fn serve_p1a_cli_parses_acp_flags_and_exposes_health_acp_enabled() {
+        // Default: ACP disabled
+        let Command::ServeP1a(def_serve) = Cli::try_parse_from(["lfm3-duplex", "serve-p1a"])
+            .expect("parse default serve-p1a")
+            .command
+        else {
+            panic!("expected ServeP1a command");
+        };
+        assert!(def_serve.runtime.acp_command.is_none());
+        assert!(def_serve.runtime.acp_args.is_empty());
+        assert!(def_serve.runtime.acp_cwd.is_none());
+        assert_eq!(def_serve.runtime.acp_timeout_secs, DEFAULT_ACP_TIMEOUT_SECS);
+        assert!(!def_serve.runtime.acp_prewarm);
+
+        // Custom repeatable --acp-arg + --acp-cwd + --acp-timeout-secs + --acp-prewarm
+        let Command::ServeP1a(custom_serve) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "serve-p1a",
+            "--acp-command",
+            "/opt/venv/bin/python",
+            "--acp-arg",
+            "experiments/lfm3_duplex/acp_vl_worker.py",
+            "--acp-arg",
+            "--dry-run",
+            "--acp-cwd",
+            "/tmp/acp_work",
+            "--acp-timeout-secs",
+            "90",
+            "--acp-prewarm",
+        ])
+        .expect("parse serve-p1a ACP flags")
+        .command
+        else {
+            panic!("expected ServeP1a command");
+        };
+        assert_eq!(
+            custom_serve.runtime.acp_command.as_deref(),
+            Some("/opt/venv/bin/python")
+        );
+        assert_eq!(
+            custom_serve.runtime.acp_args,
+            vec![
+                "experiments/lfm3_duplex/acp_vl_worker.py".to_string(),
+                "--dry-run".to_string()
+            ]
+        );
+        assert_eq!(
+            custom_serve.runtime.acp_cwd,
+            Some(PathBuf::from("/tmp/acp_work"))
+        );
+        assert_eq!(custom_serve.runtime.acp_timeout_secs, 90);
+        assert!(custom_serve.runtime.acp_prewarm);
+
+        // Verify live-native inherits identical SharedDuplexRuntimeArgs ACP flags
+        let Command::LiveNative(custom_native) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "live-native",
+            "--acp-command",
+            "python3",
+            "--acp-arg",
+            "worker.py",
+            "--acp-prewarm",
+        ])
+        .expect("parse live-native ACP flags")
+        .command
+        else {
+            panic!("expected LiveNative command");
+        };
+        assert_eq!(
+            custom_native.runtime.acp_command.as_deref(),
+            Some("python3")
+        );
+        assert_eq!(
+            custom_native.runtime.acp_args,
+            vec!["worker.py".to_string()]
+        );
+        assert!(custom_native.runtime.acp_prewarm);
+
+        // Verify P1aHealthResponse serde defaults acp_enabled=false when omitted and roundtrips acp_enabled=true.
+        let mut health_json = serde_json::json!({
+            "ok": true,
+            "protocol": "p1a_continuous",
+            "model": "v19",
+            "gates": "gates.safetensors",
+            "backend": "metal",
+            "precision": "f16",
+            "loop_depth": 1,
+            "barge_enc_dim": 2048,
+            "audio_in_sample_rate": 16000,
+            "audio_out_sample_rate": 24000,
+            "chunk_ms": 160,
+            "audio_temperature": 0.4,
+            "audio_rep_penalty": 1.2,
+            "audio_rep_window": 64,
+            "text_rep_penalty": 1.1,
+            "first_clause_max_chars": 16,
+            "clause_max_chars": 24,
+            "speak_mode": "clause-audio",
+            "live_mic_conditioner": true,
+            "tau_speak": 0.48,
+            "tau_bc": 0.52,
+            "tau_barge": 0.60,
+            "ws_path": "/ws",
+            "active_connections": 0,
+            "session_state": "LISTENING",
+            "completed_turns": 0,
+            "echo_suppressed_total": 0,
+            "barge_in_total": 0,
+            "log_file": null,
+            "tools_enabled": true,
+            "tool_count": 3
+        });
+        let parsed_default: lfm3_duplex::P1aHealthResponse =
+            serde_json::from_value(health_json.clone())
+                .expect("deserialize health without acp_enabled");
+        assert!(
+            !parsed_default.acp_enabled,
+            "omitted acp_enabled must default to false"
+        );
+
+        health_json["tool_count"] = serde_json::json!(4);
+        health_json["acp_enabled"] = serde_json::json!(true);
+        let parsed: lfm3_duplex::P1aHealthResponse =
+            serde_json::from_value(health_json).expect("deserialize health with acp_enabled");
+        assert!(parsed.acp_enabled);
     }
 }

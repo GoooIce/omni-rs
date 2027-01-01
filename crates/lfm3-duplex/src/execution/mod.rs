@@ -57,8 +57,8 @@ use self::{
 
 pub use self::ports::{
     AcpSessionConfig as AcpConfig, AcpStreamConnection, AcpTransportPort as AcpTransport,
-    InMemoryAcpScriptAdapter, LlmToolCall, LlmTransportPort as LlmTransport, LlmTurnRequest,
-    LlmTurnResponse, ScriptedLlmAdapter,
+    DEFAULT_ACP_TIMEOUT_SECS, InMemoryAcpScriptAdapter, LlmToolCall,
+    LlmTransportPort as LlmTransport, LlmTurnRequest, LlmTurnResponse, ScriptedLlmAdapter,
 };
 
 /// Validated configuration for [`ExecutionRuntime`].
@@ -320,7 +320,7 @@ impl ExecutionRuntimeBuilder {
             self.config
                 .acp
                 .is_enabled()
-                .then(|| Arc::new(StdioAcpTransportAdapter) as Arc<dyn AcpTransportPort>)
+                .then(|| Arc::new(StdioAcpTransportAdapter::default()) as Arc<dyn AcpTransportPort>)
         });
 
         let background = Arc::new(BackgroundExecutor::new(
@@ -557,6 +557,21 @@ impl ExecutionRuntime {
                         initial_observations,
                         initial_artifacts,
                     } => {
+                        let tool_call_xml = {
+                            let mut args = std::collections::BTreeMap::new();
+                            args.insert(
+                                "goal".to_string(),
+                                if goal.trim().is_empty() {
+                                    user_text.clone()
+                                } else {
+                                    goal.clone()
+                                },
+                            );
+                            crate::tool_router::format_lfm3_tool_call_xml(
+                                crate::background_tasks::DELEGATE_ACP_TOOL_NAME,
+                                &args,
+                            )
+                        };
                         let res = self.background.spawn_tier2b_acp(
                             job_id.clone(),
                             0,
@@ -573,7 +588,7 @@ impl ExecutionRuntime {
                             tool_name: "tier2b_acp".to_string(),
                             side_effect: crate::p1a_protocol::ToolSideEffect::ReadOnly,
                             user_text,
-                            tool_call_xml: String::new(),
+                            tool_call_xml,
                             result: res,
                         });
                     }
@@ -697,6 +712,13 @@ impl ExecutionRuntime {
         }
     }
 
+    /// Optional startup prewarm for the resident Tier 2B ACP worker (called inside
+    /// `bootstrap_p1a_runtime` when `--acp-prewarm` is enabled; kept `pub(crate)` to preserve the
+    /// 3-method public `ExecutionRuntime` contract per `ADR-0025`).
+    pub(crate) async fn prewarm_acp(&self) -> Result<()> {
+        self.background.prewarm_acp().await
+    }
+
     fn current_event_tx(
         &self,
     ) -> std::result::Result<tokio_mpsc::UnboundedSender<ExecEvent>, ExecReject> {
@@ -705,5 +727,110 @@ impl ExecutionRuntime {
             .ok()
             .and_then(|g| g.clone())
             .ok_or(ExecReject::NoBoundSession)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn prewarm_acp_warms_resident_child_for_reuse_and_enforces_timeout() {
+        // Part A: prewarm_acp spawns resident child and returns it to pool; first real session
+        // reuses the exact same PID without respawning!
+        let pid_file = std::env::temp_dir().join(format!(
+            "omni_rs_prewarm_acp_pid_{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let stub = format!(
+            r#"
+import json, os, sys
+pid = os.getpid()
+with open({:?}, "a", encoding="utf-8") as fh:
+    fh.write(f"{{pid}}\n")
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s1"}}}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"summary":f"OK pid={{pid}}"}}}}), flush=True)
+"#,
+            pid_file.to_string_lossy()
+        );
+
+        let rt = ExecutionRuntime::builder()
+            .config(ExecutionRuntimeConfig {
+                acp: AcpConfig {
+                    command: "python3".into(),
+                    args: vec!["-u".into(), "-c".into(), stub],
+                    cwd: None,
+                    timeout: Duration::from_secs(10),
+                    persistent: true,
+                },
+                ..ExecutionRuntimeConfig::default()
+            })
+            .build()
+            .expect("build runtime");
+
+        rt.prewarm_acp().await.expect("prewarm succeeds");
+        let prewarm_pids: Vec<String> = std::fs::read_to_string(&pid_file)
+            .expect("pid file written by prewarm")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            prewarm_pids.len(),
+            1,
+            "prewarm must spawn exactly 1 resident child"
+        );
+
+        // Second prewarm_acp reuses the identical resident PID (zero cold respawn).
+        rt.prewarm_acp().await.expect("second prewarm reuses child");
+        let after_second: Vec<String> = std::fs::read_to_string(&pid_file)
+            .expect("pid file readable")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            after_second, prewarm_pids,
+            "resident child must be reused across prewarm calls without respawning"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+
+        // Part B: hanging initialize times out cleanly with descriptive error.
+        let rt_hang = ExecutionRuntime::builder()
+            .config(ExecutionRuntimeConfig {
+                acp: AcpConfig {
+                    command: "python3".into(),
+                    args: vec![
+                        "-u".into(),
+                        "-c".into(),
+                        "import time; time.sleep(30)".into(),
+                    ],
+                    cwd: None,
+                    timeout: Duration::from_millis(250),
+                    persistent: true,
+                },
+                ..ExecutionRuntimeConfig::default()
+            })
+            .build()
+            .expect("build hanging runtime");
+        let err = rt_hang
+            .prewarm_acp()
+            .await
+            .expect_err("hanging prewarm must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected timeout error: {err}"
+        );
     }
 }

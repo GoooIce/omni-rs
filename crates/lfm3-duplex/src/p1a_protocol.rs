@@ -172,6 +172,8 @@ pub enum P1aServerMessage {
         turn_id: u64,
         text: String,
         asr_ms: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eou_ms: Option<f64>,
         interrupted: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         skipped: bool,
@@ -265,6 +267,7 @@ impl P1aServerMessage {
             turn_id: tr.turn_id,
             text: tr.text.clone(),
             asr_ms: tr.asr_ms,
+            eou_ms: tr.eou_ms,
             interrupted: tr.interrupted,
             skipped: tr.skipped,
         }
@@ -351,6 +354,8 @@ pub struct P1aHealthResponse {
     pub escalation_enabled: bool,
     #[serde(default)]
     pub escalation_model: String,
+    #[serde(default)]
+    pub acp_enabled: bool,
     #[serde(default)]
     pub harness_fingerprint: String,
     #[serde(default)]
@@ -499,6 +504,7 @@ mod tests {
             turn_id: 2,
             text: "今天天气怎么样".into(),
             asr_ms: 85.4,
+            eou_ms: None,
             interrupted: false,
             skipped: false,
             prepare_audio_ms: 0.0,

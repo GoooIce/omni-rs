@@ -124,6 +124,7 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
             tier1_total_tool_budget_ms: snap.tier1_total_tool_budget_ms,
             tier1_max_tool_rounds: snap.tier1_max_tool_rounds,
             background_delegation_enabled: snap.background_delegation_enabled,
+            acp_enabled: snap.acp_enabled,
             summary_enabled: snap.summary_enabled,
             filler_grace_ms: host_services.filler_grace_ms,
             idle_asr_delay_ms: 320,

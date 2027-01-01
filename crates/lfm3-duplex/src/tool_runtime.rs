@@ -237,6 +237,12 @@ impl ToolRegistry {
     /// Creates a registry pre-populated with the 3 core built-in primitives (ADR-0021):
     /// `get_current_time`, `delegate_background`, and `cancel_background_task`.
     pub fn with_builtins() -> Self {
+        Self::with_builtins_and_acp(false)
+    }
+
+    /// Creates a registry pre-populated with the core built-in primitives plus opt-in
+    /// `delegate_acp` when `acp_enabled == true` (zero prompt overhead when `false`).
+    pub fn with_builtins_and_acp(acp_enabled: bool) -> Self {
         let mut reg = Self::new();
         reg.register(Arc::new(GetCurrentTimeTool::new()));
         reg.register(Arc::new(
@@ -245,6 +251,9 @@ impl ToolRegistry {
         reg.register(Arc::new(
             crate::background_tasks::CancelBackgroundTaskTool::new(),
         ));
+        if acp_enabled {
+            reg.register(Arc::new(crate::background_tasks::DelegateAcpTool::new()));
+        }
         reg
     }
 

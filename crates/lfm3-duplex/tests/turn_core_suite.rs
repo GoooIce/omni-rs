@@ -75,6 +75,7 @@ fn make_transcript(turn_id: u64, text: &str) -> LiveUserTranscript {
         turn_id,
         text: text.to_string(),
         asr_ms: 14.5,
+        eou_ms: None,
         interrupted: false,
         skipped: false,
         prepare_audio_ms: 2.0,
@@ -2082,4 +2083,136 @@ async fn m4_transcriber_port_async_contract_short_circuits_idle_model_turn_asr_a
     );
     surrender_all_effects(d_s2.effects);
     audit_leg.assert_all_ok();
+}
+
+#[test]
+fn uplink_pcm_forwarded_during_backchannel_and_suppressed_during_speaking() {
+    let cfg = TurnCoreConfig {
+        sidecar_asr_enabled: true,
+        ..TurnCoreConfig::default()
+    };
+    let mut core = TurnStateCore::new(cfg);
+    let mut audit = InvariantAuditProjection::default();
+    let mut records = Vec::new();
+
+    // 1. In Listening state: uplink PCM is forwarded to sidecar ASR.
+    let d_listen = feed_and_audit(
+        &mut core,
+        TurnEvent::Transport {
+            now_ms: 160,
+            ingress: TransportIngress::AudioChunk16k {
+                pcm_16k: vec![0.1_f32; 2560],
+                inbound_queue_empty: true,
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(
+        d_listen
+            .effects
+            .iter()
+            .any(|e| matches!(e, TurnEffect::PushTranscriberPcm { .. })),
+        "Listening state must forward uplink PCM to ASR sidecar"
+    );
+    let cap1 = d_listen
+        .effects
+        .into_iter()
+        .find_map(|e| match e {
+            TurnEffect::Session(SessionAction::StepChunk { cap, .. }) => Some(cap),
+            other => {
+                surrender_all_effects(vec![other]);
+                None
+            }
+        })
+        .expect("StepChunk cap 1");
+
+    // Transition live_state to Backchannel (brief mid-utterance "嗯").
+    let mut bc_out = make_chunk_output(1, 1, P1aLiveState::Backchannel);
+    bc_out.event = Some("BACKCHANNEL".into());
+    let d_bc_step = feed_and_audit(
+        &mut core,
+        TurnEvent::SessionDone {
+            now_ms: 180,
+            outcome: SessionOutcome::ChunkStepped {
+                receipt: cap1.consume_into_receipt(),
+                output: bc_out,
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    surrender_all_effects(d_bc_step.effects);
+
+    // 2. During Backchannel state: uplink PCM MUST still be forwarded so user command words are not dropped!
+    let d_bc_pcm = feed_and_audit(
+        &mut core,
+        TurnEvent::Transport {
+            now_ms: 320,
+            ingress: TransportIngress::AudioChunk16k {
+                pcm_16k: vec![0.2_f32; 2560],
+                inbound_queue_empty: true,
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(
+        d_bc_pcm
+            .effects
+            .iter()
+            .any(|e| matches!(e, TurnEffect::PushTranscriberPcm { .. })),
+        "Backchannel state must keep forwarding user PCM to ASR sidecar"
+    );
+    let cap2 = d_bc_pcm
+        .effects
+        .into_iter()
+        .find_map(|e| match e {
+            TurnEffect::Session(SessionAction::StepChunk { cap, .. }) => Some(cap),
+            other => {
+                surrender_all_effects(vec![other]);
+                None
+            }
+        })
+        .expect("StepChunk cap 2");
+
+    // Transition live_state to Speaking.
+    let mut spk_out = make_chunk_output(2, 1, P1aLiveState::Speaking);
+    spk_out.event = Some("SPEAK_ONSET".into());
+    let d_spk_step = feed_and_audit(
+        &mut core,
+        TurnEvent::SessionDone {
+            now_ms: 340,
+            outcome: SessionOutcome::ChunkStepped {
+                receipt: cap2.consume_into_receipt(),
+                output: spk_out,
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    surrender_all_effects(d_spk_step.effects);
+
+    // 3. During Speaking state: uplink PCM MUST remain suppressed from sidecar ASR.
+    let d_spk_pcm = feed_and_audit(
+        &mut core,
+        TurnEvent::Transport {
+            now_ms: 480,
+            ingress: TransportIngress::AudioChunk16k {
+                pcm_16k: vec![0.3_f32; 2560],
+                inbound_queue_empty: true,
+            },
+        },
+        &mut audit,
+        &mut records,
+    );
+    assert!(
+        !d_spk_pcm
+            .effects
+            .iter()
+            .any(|e| matches!(e, TurnEffect::PushTranscriberPcm { .. })),
+        "Speaking state must suppress sidecar ASR PCM forwarding"
+    );
+    surrender_all_effects(d_spk_pcm.effects);
+    audit.assert_all_ok();
 }

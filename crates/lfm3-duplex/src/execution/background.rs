@@ -112,6 +112,36 @@ impl BackgroundExecutor {
         self.acp_port.is_some() && self.acp_config.is_enabled()
     }
 
+    /// Spawns (or reuses) the configured Tier 2B ACP worker and runs one idempotent `initialize`
+    /// handshake so heavy external models are warm before serving Turn 1.
+    pub(crate) async fn prewarm_acp(&self) -> Result<()> {
+        let Some(acp_port) = self.acp_port.clone() else {
+            return Ok(());
+        };
+        if !self.acp_config.is_enabled() {
+            return Ok(());
+        }
+        let cfg = self.acp_config.clone();
+        let timeout = cfg.timeout;
+        tokio::time::timeout(timeout, async move {
+            let mut conn = acp_port.start_session(&cfg).await?;
+            if let Err(err) = send_acp_initialize(&mut *conn).await {
+                conn.mark_unhealthy();
+                conn.terminate().await;
+                return Err(err);
+            }
+            conn.terminate().await;
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            crate::error::DuplexError::Protocol(format!(
+                "acp prewarm timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
+    }
+
     pub(crate) fn running_count(&self) -> usize {
         self.running.lock().map(|g| g.len()).unwrap_or(0)
     }
@@ -956,6 +986,27 @@ async fn run_reflector_verification(
 // Tier 2B Thin ACP JSON-RPC 2.0 over stdio Runner
 // ============================================================================
 
+async fn send_acp_initialize(conn: &mut dyn super::ports::AcpStreamConnection) -> Result<()> {
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {}
+        }
+    });
+    conn.send_line(init_req.to_string()).await?;
+    let init_resp = read_acp_response_for_id(conn, 1).await?;
+    if init_resp.get("error").is_some() {
+        return Err(crate::error::DuplexError::Protocol(format!(
+            "acp initialize error: {}",
+            init_resp["error"]
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tier2b_acp_session(
     job_id: &JobId,
@@ -971,29 +1022,37 @@ async fn run_tier2b_acp_session(
     initial_artifacts: &[ArtifactRef],
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Tier2aExecutionResult> {
-    let mut conn = acp_port.start_session(cfg).await?;
-
-    // 1. initialize
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {}
+    // 0. Acquire connection (cancellable while waiting on resident slot lock or child spawn so a
+    // cancelled queued job exits immediately without disturbing a healthy active worker).
+    let mut conn = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            return Err(crate::error::DuplexError::Protocol(
+                "acp session cancelled".into(),
+            ));
         }
-    });
-    conn.send_line(init_req.to_string()).await?;
-    let init_resp = read_acp_response_for_id(&mut *conn, 1).await?;
-    if init_resp.get("error").is_some() {
+        res = acp_port.start_session(cfg) => res?,
+    };
+
+    // 1. initialize (cancellable)
+    let init_res = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            conn.mark_unhealthy();
+            conn.terminate().await;
+            return Err(crate::error::DuplexError::Protocol(
+                "acp session cancelled".into(),
+            ));
+        }
+        res = send_acp_initialize(&mut *conn) => res,
+    };
+    if let Err(err) = init_res {
+        conn.mark_unhealthy();
         conn.terminate().await;
-        return Err(crate::error::DuplexError::Protocol(format!(
-            "acp initialize error: {}",
-            init_resp["error"]
-        )));
+        return Err(err);
     }
 
-    // 2. session/new
+    // 2. session/new (cancellable)
     let cwd_str = cfg
         .cwd
         .as_ref()
@@ -1008,16 +1067,57 @@ async fn run_tier2b_acp_session(
             "mcpServers": []
         }
     });
-    conn.send_line(new_req.to_string()).await?;
-    let new_resp = read_acp_response_for_id(&mut *conn, 2).await?;
-    let session_id = new_resp
+    let new_resp = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            conn.mark_unhealthy();
+            conn.terminate().await;
+            return Err(crate::error::DuplexError::Protocol(
+                "acp session cancelled".into(),
+            ));
+        }
+        res = async {
+            conn.send_line(new_req.to_string()).await?;
+            read_acp_response_for_id(&mut *conn, 2).await
+        } => {
+            match res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    conn.mark_unhealthy();
+                    conn.terminate().await;
+                    return Err(err);
+                }
+            }
+        }
+    };
+    if new_resp.get("error").is_some() {
+        conn.mark_unhealthy();
+        conn.terminate().await;
+        return Err(crate::error::DuplexError::Protocol(format!(
+            "acp session/new error: {}",
+            new_resp["error"]
+        )));
+    }
+    let Some(session_id) = new_resp
         .get("result")
         .and_then(|r| r.get("sessionId"))
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            crate::error::DuplexError::Protocol("acp session/new missing result.sessionId".into())
-        })?
-        .to_string();
+        .map(str::to_string)
+    else {
+        conn.mark_unhealthy();
+        conn.terminate().await;
+        return Err(crate::error::DuplexError::Protocol(
+            "acp session/new missing result.sessionId".into(),
+        ));
+    };
+
+    if cancel_rx.try_recv().is_ok() {
+        conn.mark_unhealthy();
+        conn.terminate().await;
+        return Err(crate::error::DuplexError::Protocol(
+            "acp session cancelled".into(),
+        ));
+    }
 
     // 3. session/prompt (preserving any observations/artifacts from Tier 1 promotion)
     let mut prompt_blocks = vec![json!({
@@ -1045,11 +1145,16 @@ async fn run_tier2b_acp_session(
             "prompt": prompt_blocks
         }
     });
-    conn.send_line(prompt_req.to_string()).await?;
+    if let Err(err) = conn.send_line(prompt_req.to_string()).await {
+        conn.mark_unhealthy();
+        conn.terminate().await;
+        return Err(err);
+    }
 
     // 4. Event loop: session/update progress, reverse session/request_permission, prompt response, or cancel.
     let mut accumulated_text = String::new();
     let mut cancelled = false;
+    let mut saw_prompt_response = false;
     let mut protocol_error: Option<String> = None;
 
     loop {
@@ -1066,8 +1171,14 @@ async fn run_tier2b_acp_session(
                 break;
             }
             line_res = conn.recv_line() => {
-                let Some(line) = line_res? else {
-                    break;
+                let line = match line_res {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(err) => {
+                        conn.mark_unhealthy();
+                        conn.terminate().await;
+                        return Err(err);
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;
@@ -1175,7 +1286,9 @@ async fn run_tier2b_acp_session(
 
                 // Response for session/prompt (id == 3)
                 if msg.get("id").and_then(Value::as_u64) == Some(3) {
+                    saw_prompt_response = true;
                     if let Some(err) = msg.get("error") {
+                        conn.mark_unhealthy();
                         conn.terminate().await;
                         return Err(crate::error::DuplexError::Protocol(format!(
                             "acp session/prompt error: {err}"
@@ -1195,11 +1308,19 @@ async fn run_tier2b_acp_session(
         }
     }
 
+    if cancelled || protocol_error.is_some() || !saw_prompt_response {
+        conn.mark_unhealthy();
+    }
     conn.terminate().await;
 
     if cancelled {
         return Err(crate::error::DuplexError::Protocol(
             "acp session cancelled".into(),
+        ));
+    }
+    if !saw_prompt_response {
+        return Err(crate::error::DuplexError::Protocol(
+            "acp stream closed before response id=3".into(),
         ));
     }
 

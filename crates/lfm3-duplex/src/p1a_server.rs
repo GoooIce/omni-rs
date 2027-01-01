@@ -65,7 +65,7 @@ use crate::{
     },
     clause_audio::{ClauseAudioConfig, SpeakMode},
     error::{DuplexError, Result},
-    execution::{ExecutionRuntime, ExecutionRuntimeConfig},
+    execution::{AcpConfig, ExecutionRuntime, ExecutionRuntimeConfig},
     execution_harness::ExecutionHarness,
     live_session::{LiveP1aSession, LiveSessionRuntimeStats},
     macos_vpio::MacOsVpioConfig,
@@ -119,6 +119,11 @@ pub struct DuplexRuntimeConfig {
     pub tools_enabled: bool,
     pub mcp_config: Option<PathBuf>,
     pub backend_delegation: BackendDelegationConfig,
+    /// Opt-in Tier 2B thin ACP `stdio` external agent configuration (disabled when `command` is empty).
+    pub acp: AcpConfig,
+    /// When `true` and `acp.is_enabled()`, spawns the resident ACP worker and runs one idempotent
+    /// `initialize` handshake at startup before printing `READY`.
+    pub acp_prewarm: bool,
     pub log_file: Option<PathBuf>,
     pub dump_route_features: Option<PathBuf>,
     pub flywheel_dir: Option<PathBuf>,
@@ -996,6 +1001,8 @@ fn bootstrap_p1a_runtime(
         tools_enabled,
         mcp_config,
         backend_delegation,
+        acp,
+        acp_prewarm,
         log_file,
         dump_route_features,
         flywheel_dir,
@@ -1046,7 +1053,7 @@ fn bootstrap_p1a_runtime(
 
     let rt = build_p1a_tokio_runtime()?;
     let mut tool_registry = if tools_enabled {
-        ToolRegistry::with_builtins()
+        ToolRegistry::with_builtins_and_acp(acp.is_enabled())
     } else {
         ToolRegistry::new()
     };
@@ -1285,10 +1292,20 @@ fn bootstrap_p1a_runtime(
             escalation_cfg.clone(),
             Arc::clone(&startup_harness),
         ));
+    // Gate Tier 2B ACP strictly behind `tools_enabled` (`--no-tools` disables ACP completely
+    // so an unreachable worker is never spawned and `/api/health` reports `acp_enabled: false`).
+    let effective_acp = if tools_enabled {
+        acp
+    } else {
+        AcpConfig::default()
+    };
+    let acp_enabled = effective_acp.is_enabled();
+    let acp_cmd_banner = effective_acp.command.clone();
     let exec_cfg = ExecutionRuntimeConfig {
         tools_enabled,
         escalation: escalation_cfg,
         delegation: backend_delegation,
+        acp: effective_acp,
         summary_enabled: summary_coordinator.is_enabled(),
         ..ExecutionRuntimeConfig::default()
     }
@@ -1303,6 +1320,15 @@ fn bootstrap_p1a_runtime(
             .summary_coordinator(summary_coordinator)
             .build()?,
     );
+    if acp_enabled && acp_prewarm {
+        let prewarm_t0 = Instant::now();
+        rt.block_on(exec_runtime.prewarm_acp())?;
+        eprintln!(
+            "[lfm3-duplex {banner_tag}] Pre-warmed resident Tier 2B ACP worker ({}) in {:.1}ms",
+            acp_cmd_banner,
+            prewarm_t0.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
     let (transcriber, sidecar_asr_enabled): (Arc<dyn TurnTranscriberPort>, bool) = if let Some(
         ref sidecar_dir,
     ) =
@@ -1310,17 +1336,27 @@ fn bootstrap_p1a_runtime(
     {
         #[cfg(feature = "native")]
         {
-            let mut r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir);
-            r2t2_cfg.backend = asr_sidecar_backend;
+            let mut r2t2_cfg = crate::transcriber::R2t2SidecarConfig::new(sidecar_dir)
+                .with_backend(asr_sidecar_backend);
+            // Feed V19's already-synthesized Mandarin filler clips (24 kHz i16 -> 16 kHz f32)
+            // into R2T2 startup warmup so real autoregressive token decoding + KV-cache kernels
+            // compile before Cold Turn 1 with zero external audio fixtures.
+            let warmup_speech_16k =
+                build_r2t2_warmup_speech_16k(&ready.thinking_filler_clips, &ready.filler_clips);
+            if !warmup_speech_16k.is_empty() {
+                r2t2_cfg.warmup_pcm_16k = Some(warmup_speech_16k);
+            }
             let adapter = crate::transcriber::ParallelR2t2AsrAdapter::load(r2t2_cfg)?;
             let st = adapter.stats();
             eprintln!(
-                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms)",
+                "[lfm3-duplex {banner_tag}] Loaded parallel R2T2 ASR sidecar model={} (backend={}, precision={:?}, thread={}, load={:.1}ms, warmup={:.1}ms, warmup_tokens={})",
                 sidecar_dir.display(),
                 st.backend_label,
                 st.precision,
                 st.worker_thread_name,
                 st.load_ms,
+                st.warmup_ms,
+                st.warmup_tokens,
             );
             (Arc::new(adapter), true)
         }
@@ -1376,6 +1412,34 @@ fn bootstrap_p1a_runtime(
         ready_tool_count: ready.tool_count,
         ready_audio_temperature: ready.run_spec.audio_temperature,
     })
+}
+
+/// Downsamples V19's in-memory 24 kHz i16 Mandarin speech clips to 16 kHz f32 (exact 3:2 linear
+/// interpolation with brief 160 ms inter-clip silences) for R2T2 real-speech Metal kernel warmup.
+#[cfg(feature = "native")]
+fn build_r2t2_warmup_speech_16k(
+    thinking_clips_24k: &[Vec<i16>],
+    tool_clips_24k: &[Vec<i16>],
+) -> Vec<f32> {
+    let mut out = Vec::new();
+    for clip in thinking_clips_24k.iter().chain(tool_clips_24k.iter()) {
+        if clip.len() < 3 {
+            continue;
+        }
+        let n_out = (clip.len() * 2) / 3;
+        out.reserve(n_out + 2_560);
+        for i in 0..n_out {
+            let pos = (i as f64) * 1.5;
+            let idx = (pos.floor() as usize).min(clip.len() - 1);
+            let next = (idx + 1).min(clip.len() - 1);
+            let frac = (pos - (idx as f64)) as f32;
+            let s0 = f32::from(clip[idx]) / 32768.0;
+            let s1 = f32::from(clip[next]) / 32768.0;
+            out.push(s0 + (s1 - s0) * frac);
+        }
+        out.resize(out.len() + 2_560, 0.0_f32);
+    }
+    out
 }
 
 /// Loads static-merged `V14c` + `P1aGatesV2` on a dedicated serialized blocking GPU worker thread,
@@ -2087,6 +2151,7 @@ mod tests {
             "tool_routing_mode",
             "escalation_enabled",
             "escalation_model",
+            "acp_enabled",
             "harness_fingerprint",
             "harness_name",
             "harness_schema_version",
@@ -2173,6 +2238,8 @@ mod tests {
                 tools_enabled: true,
                 mcp_config: None,
                 backend_delegation: BackendDelegationConfig::default(),
+                acp: AcpConfig::default(),
+                acp_prewarm: false,
                 log_file: None,
                 dump_route_features: None,
                 flywheel_dir: None,
