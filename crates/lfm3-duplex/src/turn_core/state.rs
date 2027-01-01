@@ -282,6 +282,11 @@ pub enum TurnEvent {
     },
     /// Unified symmetric inbound event from `ExecutionRuntime::bind_session`.
     Exec { now_ms: u64, event: ExecEvent },
+    /// Crate-internal signal that the parallel ASR sidecar degraded/crashed mid-session so
+    /// `TurnStateCore` fails open immediately (0 ms) to front-model 2B post-turn ASR on the
+    /// active turn and all subsequent turns without waiting for `sidecar_asr_timeout_ms`.
+    #[doc(hidden)]
+    SidecarAsrDegraded { now_ms: u64 },
 }
 
 /// Capability-authorized side effects emitted by [`TurnStateCore::reduce`].
@@ -627,9 +632,39 @@ impl<P: TurnPolicyHook> TurnStateCore<P> {
             TurnEvent::Exec { now_ms, event } => {
                 self.handle_exec_event(now_ms, event, &mut delta);
             }
+            TurnEvent::SidecarAsrDegraded { now_ms } => {
+                self.handle_sidecar_asr_degraded(now_ms, &mut delta);
+            }
         }
         delta.next_deadline_ms = self.compute_next_deadline_ms();
         delta
+    }
+
+    fn handle_sidecar_asr_degraded(&mut self, now_ms: u64, delta: &mut TurnDelta) {
+        self.config.sidecar_asr_enabled = false;
+        match self.pre_speak.as_mut() {
+            Some(PreSpeakStage::UnifiedAsr {
+                sidecar_deadline_ms,
+                ..
+            }) if sidecar_deadline_ms.is_some() => {
+                *sidecar_deadline_ms = None;
+                let cap = self.mint_cap::<RunAsr>(now_ms);
+                delta
+                    .effects
+                    .push(TurnEffect::Session(SessionAction::RunPostTurnAsr { cap }));
+            }
+            Some(PreSpeakStage::PostToolAsr {
+                sidecar_deadline_ms,
+                ..
+            }) if sidecar_deadline_ms.is_some() => {
+                *sidecar_deadline_ms = None;
+                let cap = self.mint_cap::<RunAsr>(now_ms);
+                delta
+                    .effects
+                    .push(TurnEffect::Session(SessionAction::RunPostTurnAsr { cap }));
+            }
+            _ => {}
+        }
     }
 
     // ========================================================================

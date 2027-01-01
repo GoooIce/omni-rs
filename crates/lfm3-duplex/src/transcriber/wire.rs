@@ -4,16 +4,18 @@
 //! Frame format: `[u8 kind][u32 le payload_len][payload_bytes]`
 //!
 //! - Zero extra crate dependencies (pure `std::io` + `serde_json`).
-//! - Strict [`MAX_FRAME_PAYLOAD_BYTES`] (`16 MiB`) guard enforced before allocation on decode
-//!   and before transmission on encode.
-//! - On Unix, [`isolate_protocol_stdout`] duplicates `fd 1` and redirects `fd 1 -> fd 2`
-//!   (`stderr`) before Burn/CubeCL/Metal initializes so native library or Rust `println!` output
-//!   can never corrupt the binary framing stream.
+//! - Strict [`MAX_FRAME_PAYLOAD_BYTES`] (`16 MiB`) guard enforced before allocation on both
+//!   encode and decode.
+//! - On Unix, [`isolate_protocol_stdout`] duplicates `fd 1` with `FD_CLOEXEC` and redirects
+//!   `fd 1 -> fd 2` (`stderr`, retrying on `EINTR`) before Burn/CubeCL/Metal initializes so
+//!   native library prints or grandchildren can never corrupt the stream or pin EOF open.
 
 use std::io::{self, ErrorKind, Read, Write};
 
 use omni_r2t2::{Precision as R2t2Precision, StreamConfig};
 use serde::{Deserialize, Serialize};
+
+use super::R2t2SidecarBackend;
 
 /// Hard upper bound (`16 MiB`) on any single wire frame payload to guard against malformed
 /// streams or unbounded allocations.
@@ -21,6 +23,9 @@ pub const MAX_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum `f32` PCM samples sent per `WarmupClip` frame (`65_536 * 4 = 256 KiB`).
 pub const WARMUP_CLIP_CHUNK_SAMPLES: usize = 65_536;
+
+/// Hard upper bound on cumulative `WarmupClip` samples accepted during handshake (`60 s` @ 16 kHz).
+pub const MAX_WARMUP_CLIP_TOTAL_SAMPLES: usize = 16_000 * 60;
 
 /// Wire frame discriminants.
 #[repr(u8)]
@@ -67,7 +72,7 @@ impl TryFrom<u8> for FrameKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SidecarInitRequest {
     pub model_dir: String,
-    pub backend: String,
+    pub backend: R2t2SidecarBackend,
     pub precision: Option<R2t2Precision>,
     pub warmup: bool,
     pub stream_config: StreamConfig,
@@ -133,19 +138,22 @@ pub enum SidecarResponse {
     Error(SidecarErrorPayload),
 }
 
-/// Writes one raw `[u8 kind][u32 le payload_len][payload]` frame, rejecting payloads exceeding
-/// [`MAX_FRAME_PAYLOAD_BYTES`].
-pub fn write_raw_frame<W: Write>(w: &mut W, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+fn check_payload_len(payload_len: usize) -> io::Result<()> {
+    if payload_len > MAX_FRAME_PAYLOAD_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!(
-                "R2T2 sidecar frame payload too large: {} bytes > limit {} bytes",
-                payload.len(),
-                MAX_FRAME_PAYLOAD_BYTES
+                "R2T2 sidecar frame payload too large: {payload_len} bytes > limit {MAX_FRAME_PAYLOAD_BYTES} bytes"
             ),
         ));
     }
+    Ok(())
+}
+
+/// Writes one raw `[u8 kind][u32 le payload_len][payload]` frame, rejecting payloads exceeding
+/// [`MAX_FRAME_PAYLOAD_BYTES`].
+pub fn write_raw_frame<W: Write>(w: &mut W, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
+    check_payload_len(payload.len())?;
     let len_u32 = u32::try_from(payload.len()).map_err(|_| {
         io::Error::new(
             ErrorKind::InvalidInput,
@@ -215,12 +223,20 @@ fn decode_f32_le(bytes: &[u8]) -> io::Result<Vec<f32>> {
     let mut out = Vec::with_capacity(bytes.len() / 4);
     let (chunks, _) = bytes.as_chunks::<4>();
     for &chunk in chunks {
-        out.push(f32::from_le_bytes(chunk));
+        let sample = f32::from_le_bytes(chunk);
+        if !sample.is_finite() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "R2T2 sidecar PCM contains non-finite float (NaN or Inf)",
+            ));
+        }
+        out.push(sample);
     }
     Ok(out)
 }
 
-/// Serializes and writes a Parent -> Child [`SidecarRequest`].
+/// Serializes and writes a Parent -> Child [`SidecarRequest`], checking
+/// [`MAX_FRAME_PAYLOAD_BYTES`] strictly before allocating payload buffers.
 pub fn write_request<W: Write>(w: &mut W, req: &SidecarRequest) -> io::Result<()> {
     match req {
         SidecarRequest::Init(init) => {
@@ -229,7 +245,14 @@ pub fn write_request<W: Write>(w: &mut W, req: &SidecarRequest) -> io::Result<()
             write_raw_frame(w, FrameKind::Init, &payload)
         }
         SidecarRequest::WarmupClip(samples) => {
-            let mut payload = Vec::with_capacity(samples.len().saturating_mul(4));
+            let payload_len = samples.len().checked_mul(4).ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "R2T2 sidecar WarmupClip payload length overflow",
+                )
+            })?;
+            check_payload_len(payload_len)?;
+            let mut payload = Vec::with_capacity(payload_len);
             encode_f32_le(samples, &mut payload);
             write_raw_frame(w, FrameKind::WarmupClip, &payload)
         }
@@ -239,7 +262,18 @@ pub fn write_request<W: Write>(w: &mut W, req: &SidecarRequest) -> io::Result<()
             turn_epoch,
             pcm_16k,
         } => {
-            let mut payload = Vec::with_capacity(16 + pcm_16k.len().saturating_mul(4));
+            let payload_len = pcm_16k
+                .len()
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(16))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "R2T2 sidecar Push payload length overflow",
+                    )
+                })?;
+            check_payload_len(payload_len)?;
+            let mut payload = Vec::with_capacity(payload_len);
             payload.extend_from_slice(&turn_id.to_le_bytes());
             payload.extend_from_slice(&turn_epoch.to_le_bytes());
             encode_f32_le(pcm_16k, &mut payload);
@@ -399,16 +433,93 @@ pub fn read_response<R: Read>(r: &mut R) -> io::Result<Option<SidecarResponse>> 
     Ok(Some(resp))
 }
 
-/// Duplicates OS `fd 1` (`stdout`) to an owned private [`std::fs::File`] for protocol framing
-/// and redirects `fd 1 -> fd 2` (`stderr`) so any subsequent Rust `println!` or native
-/// Metal/wgpu/CubeCL C prints route safely to `stderr` without corrupting the binary wire stream.
+/// Duplicates a Unix file descriptor with `FD_CLOEXEC` atomically via `F_DUPFD_CLOEXEC` on
+/// macOS/BSD/Linux (falling back to `dup` + `F_SETFD(FD_CLOEXEC)` on other Unix targets).
 #[cfg(unix)]
-pub fn isolate_protocol_stdout() -> io::Result<std::fs::File> {
+fn dup_fd_cloexec(fd: std::ffi::c_int) -> io::Result<std::fs::File> {
     use std::ffi::c_int;
     use std::os::fd::FromRawFd;
 
     unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "linux"
+        )))]
         fn dup(fd: c_int) -> c_int;
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        const F_DUPFD_CLOEXEC: c_int = 67;
+        // SAFETY: `fcntl(fd, F_DUPFD_CLOEXEC, 3)` atomically allocates a fresh fd >= 3 with
+        // `FD_CLOEXEC` set so no grandchild process can inherit the protocol pipe write end.
+        let proto_fd = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3 as c_int) };
+        if proto_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `proto_fd` is newly created and uniquely owned by this `File`.
+        Ok(unsafe { std::fs::File::from_raw_fd(proto_fd) })
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        const F_DUPFD_CLOEXEC: c_int = 1030;
+        // SAFETY: `fcntl(fd, F_DUPFD_CLOEXEC, 3)` atomically allocates a fresh fd >= 3 with
+        // `FD_CLOEXEC` set so no grandchild process can inherit the protocol pipe write end.
+        let proto_fd = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3 as c_int) };
+        if proto_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `proto_fd` is newly created and uniquely owned by this `File`.
+        Ok(unsafe { std::fs::File::from_raw_fd(proto_fd) })
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux"
+    )))]
+    {
+        const F_SETFD: c_int = 2;
+        const FD_CLOEXEC: c_int = 1;
+        // SAFETY: `dup(fd)` duplicates the valid descriptor into a newly owned fd.
+        let proto_fd = unsafe { dup(fd) };
+        if proto_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Wrapping immediately guarantees close on error below.
+        let proto_file = unsafe { std::fs::File::from_raw_fd(proto_fd) };
+        // SAFETY: Sets `FD_CLOEXEC` on our newly owned descriptor.
+        if unsafe { fcntl(proto_fd, F_SETFD, FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(proto_file)
+    }
+}
+
+/// Duplicates OS `fd 1` (`stdout`) to an owned private [`std::fs::File`] with `FD_CLOEXEC` for
+/// protocol framing and redirects `fd 1 -> fd 2` (`stderr`, retrying on `EINTR`) so any
+/// subsequent Rust `println!` or native Metal/wgpu/CubeCL C prints route safely to `stderr`
+/// without corrupting the binary wire stream or leaking the write end to grandchildren.
+#[cfg(unix)]
+pub fn isolate_protocol_stdout() -> io::Result<std::fs::File> {
+    use std::ffi::c_int;
+
+    unsafe extern "C" {
         fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     }
 
@@ -416,22 +527,29 @@ pub fn isolate_protocol_stdout() -> io::Result<std::fs::File> {
     const STDERR_FD: c_int = 2;
 
     let _ = io::stdout().flush();
+    let proto_file = dup_fd_cloexec(STDOUT_FD)?;
 
-    // SAFETY: `dup(1)` duplicates the valid standard output descriptor into a brand-new owned fd.
-    let proto_fd = unsafe { dup(STDOUT_FD) };
-    if proto_fd < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: `dup2(2, 1)` atomically redirects fd 1 to stderr (fd 2), leaving `proto_file`
+        // as the sole `FD_CLOEXEC`-protected handle to the parent-connected stdout pipe.
+        if unsafe { dup2(STDERR_FD, STDOUT_FD) } >= 0 {
+            return Ok(proto_file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
-    // SAFETY: `proto_fd` was just returned by `dup(1)` and is uniquely owned by this `File`.
-    // Wrapping immediately guarantees the fd is closed if `dup2` fails below.
-    let proto_file = unsafe { std::fs::File::from_raw_fd(proto_fd) };
+}
 
-    // SAFETY: `dup2(2, 1)` atomically redirects fd 1 to stderr (fd 2), leaving `proto_fd` as
-    // the sole handle to the parent-connected stdout pipe.
-    if unsafe { dup2(STDERR_FD, STDOUT_FD) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(proto_file)
+/// Explicit non-Unix fallback declining subprocess OS `fd 1` isolation cleanly so
+/// `--features native` compiles across platforms.
+#[cfg(not(unix))]
+pub fn isolate_protocol_stdout() -> io::Result<std::fs::File> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "R2T2 subprocess OS fd 1 stdout isolation requires a Unix target",
+    ))
 }
 
 #[cfg(test)]
@@ -446,7 +564,7 @@ mod tests {
         let mut req_buf = Vec::new();
         let init = SidecarInitRequest {
             model_dir: "/models/Confucius4-R2T2".into(),
-            backend: "metal".into(),
+            backend: R2t2SidecarBackend::Metal,
             precision: Some(R2t2Precision::F16),
             warmup: true,
             stream_config: default_r2t2_sidecar_stream_config(),
@@ -479,7 +597,7 @@ mod tests {
         match read_request(&mut reader).unwrap().unwrap() {
             SidecarRequest::Init(got) => {
                 assert_eq!(got.model_dir, init.model_dir);
-                assert_eq!(got.backend, "metal");
+                assert_eq!(got.backend, R2t2SidecarBackend::Metal);
                 assert_eq!(got.precision, Some(R2t2Precision::F16));
                 assert!(got.warmup);
                 assert_eq!(got.stream_config.chunk_ms, 160);
@@ -571,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_rejects_oversized_frames_and_corrupt_headers() {
+    fn wire_rejects_oversized_frames_corrupt_headers_non_finite_and_truncated_payloads() {
         // Decode-side oversized length header must fail before allocation.
         let mut oversized_hdr = [0u8; 5];
         oversized_hdr[0] = FrameKind::Push as u8;
@@ -588,6 +706,26 @@ mod tests {
         assert_eq!(write_err.kind(), ErrorKind::InvalidInput);
         assert!(out.is_empty());
 
+        // Typed write_request must reject oversized WarmupClip/Push before payload allocation.
+        let oversized_samples = vec![0.0_f32; (MAX_FRAME_PAYLOAD_BYTES / 4) + 1];
+        let clip_err =
+            write_request(&mut out, &SidecarRequest::WarmupClip(oversized_samples)).unwrap_err();
+        assert_eq!(clip_err.kind(), ErrorKind::InvalidInput);
+        assert!(out.is_empty());
+
+        let oversized_push_samples = vec![0.0_f32; MAX_FRAME_PAYLOAD_BYTES / 4];
+        let push_over_err = write_request(
+            &mut out,
+            &SidecarRequest::Push {
+                turn_id: 1,
+                turn_epoch: 0,
+                pcm_16k: oversized_push_samples,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(push_over_err.kind(), ErrorKind::InvalidInput);
+        assert!(out.is_empty());
+
         // Unknown frame kind rejected.
         let unknown = [250u8, 0, 0, 0, 0];
         let kind_err = read_raw_frame(&mut Cursor::new(&unknown)).unwrap_err();
@@ -597,5 +735,81 @@ mod tests {
         let truncated = [FrameKind::InitComplete as u8, 0, 0];
         let eof_err = read_raw_frame(&mut Cursor::new(&truncated)).unwrap_err();
         assert_eq!(eof_err.kind(), ErrorKind::UnexpectedEof);
+
+        // Non-multiple-of-4 PCM length rejected on WarmupClip and Push.
+        let mut bad_clip = Vec::new();
+        write_raw_frame(&mut bad_clip, FrameKind::WarmupClip, &[0u8; 6]).unwrap();
+        let err = read_request(&mut Cursor::new(&bad_clip)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("multiple of 4"));
+
+        let mut bad_push_pcm = Vec::new();
+        write_raw_frame(&mut bad_push_pcm, FrameKind::Push, &[0u8; 19]).unwrap();
+        let err = read_request(&mut Cursor::new(&bad_push_pcm)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("multiple of 4"));
+
+        // Non-finite PCM floats (NaN, +Inf, -Inf) rejected on decode.
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut buf = Vec::new();
+            write_request(
+                &mut buf,
+                &SidecarRequest::Push {
+                    turn_id: 1,
+                    turn_epoch: 0,
+                    pcm_16k: vec![0.1, bad_val, -0.1],
+                },
+            )
+            .unwrap();
+            let err = read_request(&mut Cursor::new(&buf)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(err.to_string().contains("non-finite"));
+        }
+
+        // Truncated / malformed Push (< 16 bytes), Finish (!= 16 bytes), Reset (!= 8 bytes),
+        // and non-empty InitComplete / Shutdown frames rejected.
+        for (kind, payload_len) in [
+            (FrameKind::Push, 12usize),
+            (FrameKind::Finish, 8),
+            (FrameKind::Finish, 20),
+            (FrameKind::Reset, 4),
+            (FrameKind::Reset, 12),
+            (FrameKind::InitComplete, 1),
+            (FrameKind::Shutdown, 1),
+        ] {
+            let mut buf = Vec::new();
+            write_raw_frame(&mut buf, kind, &vec![0u8; payload_len]).unwrap();
+            let err = read_request(&mut Cursor::new(&buf)).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidData,
+                "expected InvalidData for {kind:?} with {payload_len} bytes"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dup_fd_cloexec_sets_fd_cloexec_flag_on_duplicated_descriptor() {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+
+        unsafe extern "C" {
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        }
+        const F_GETFD: c_int = 1;
+        const FD_CLOEXEC: c_int = 1;
+
+        let duplicated = dup_fd_cloexec(2).expect("dup stderr with FD_CLOEXEC");
+        let raw_fd = duplicated.as_raw_fd();
+        assert!(raw_fd >= 3, "duplicated fd must be >= 3, got {raw_fd}");
+        // SAFETY: `raw_fd` is owned and open for the lifetime of `duplicated`.
+        let flags = unsafe { fcntl(raw_fd, F_GETFD) };
+        assert!(flags >= 0, "F_GETFD failed");
+        assert_ne!(
+            flags & FD_CLOEXEC,
+            0,
+            "FD_CLOEXEC must be set on duplicated protocol descriptor"
+        );
     }
 }

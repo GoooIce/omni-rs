@@ -252,6 +252,11 @@ impl<P: TurnPolicyHook> TurnSessionShell<P> {
                         }
                         None => {
                             self.transcript_rx = None;
+                            if !self.transcriber.is_healthy() {
+                                return Some(TurnEvent::SidecarAsrDegraded {
+                                    now_ms: self.now_ms(),
+                                });
+                            }
                         }
                     }
                 }

@@ -100,6 +100,9 @@ struct AsrSidecarWorkerArgs {
     /// Exit abruptly with status 42 after this many `Push` frames (crash fail-open test).
     #[arg(long, hide = true)]
     mock_crash_after_pushes: Option<usize>,
+    /// Hang silently before sending `Ready` (startup handshake timeout test).
+    #[arg(long, hide = true)]
+    mock_hang_startup: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -639,6 +642,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mock = args.mock_sidecar.then_some(MockSidecarOptions {
                 pollute_stdout: args.mock_pollute_stdout,
                 crash_after_pushes: args.mock_crash_after_pushes,
+                hang_startup: args.mock_hang_startup,
             });
             run_r2t2_sidecar_worker(mock)?;
         }

@@ -1512,27 +1512,41 @@ pub fn serve_p1a(config: P1aServerConfig) -> Result<()> {
             {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut sigterm = signal(SignalKind::terminate()).ok();
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        eprintln!("[lfm3-duplex serve-p1a] SIGINT received, shutting down cleanly...");
-                    }
-                    _ = async {
-                        if let Some(ref mut s) = sigterm {
-                            s.recv().await;
+                let should_shutdown = tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() {
+                            eprintln!("[lfm3-duplex serve-p1a] SIGINT received, shutting down cleanly...");
+                            true
                         } else {
-                            std::future::pending::<()>().await;
+                            false
+                        }
+                    }
+                    sig = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await
+                        } else {
+                            std::future::pending::<Option<()>>().await
                         }
                     } => {
-                        eprintln!("[lfm3-duplex serve-p1a] SIGTERM received, shutting down cleanly...");
+                        if sig.is_some() {
+                            eprintln!("[lfm3-duplex serve-p1a] SIGTERM received, shutting down cleanly...");
+                            true
+                        } else {
+                            false
+                        }
                     }
+                };
+                if should_shutdown {
+                    let _ = shutdown_tx.send(true);
                 }
             }
             #[cfg(not(unix))]
             {
-                let _ = tokio::signal::ctrl_c().await;
-                eprintln!("[lfm3-duplex serve-p1a] Ctrl+C received, shutting down cleanly...");
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    eprintln!("[lfm3-duplex serve-p1a] Ctrl+C received, shutting down cleanly...");
+                    let _ = shutdown_tx.send(true);
+                }
             }
-            let _ = shutdown_tx.send(true);
         });
 
         let res = serve_p1a_async_with_tools(

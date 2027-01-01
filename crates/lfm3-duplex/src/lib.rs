@@ -193,11 +193,12 @@ pub use tool_runtime::{
 #[cfg(feature = "native")]
 pub use transcriber::run_r2t2_sidecar_worker;
 pub use transcriber::{
-    DEFAULT_SIDECAR_ASR_TIMEOUT_MS, LegacyFrontModelAsrAdapter, MockSidecarOptions,
-    ParallelR2t2AsrAdapter, R2T2_ASR_WORKER_THREAD_NAME, R2t2SidecarBackend, R2t2SidecarConfig,
-    R2t2SidecarIsolation, R2t2SidecarStats, RecordedPcmPush, ScriptedTestTranscriberAdapter,
-    ScriptedTurnBehavior, SubprocessR2t2AsrAdapter, TranscriptReadyEvent, TranscriptReceiver,
-    TurnTranscriberPort, default_r2t2_sidecar_stream_config,
+    DEFAULT_SIDECAR_ASR_TIMEOUT_MS, DEFAULT_SIDECAR_STARTUP_TIMEOUT, LegacyFrontModelAsrAdapter,
+    MockSidecarOptions, ParallelR2t2AsrAdapter, R2T2_ASR_WORKER_THREAD_NAME, R2t2SidecarBackend,
+    R2t2SidecarConfig, R2t2SidecarIsolation, R2t2SidecarStats, RecordedPcmPush,
+    ScriptedTestTranscriberAdapter, ScriptedTurnBehavior, SubprocessR2t2AsrAdapter,
+    TranscriptReadyEvent, TranscriptReceiver, TurnTranscriberPort,
+    default_r2t2_sidecar_stream_config,
 };
 pub use turn_core::{
     ARTIFACT_FOLD_THRESHOLD_BYTES, ActionCap, ActiveHost, AnnouncementSpeak, ArtifactRef, CapKind,

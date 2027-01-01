@@ -7,11 +7,11 @@ use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc,
+        mpsc::{self as std_mpsc, RecvTimeoutError, TrySendError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -26,13 +26,13 @@ use crate::{
 };
 
 use super::{
-    EpochCancelWatermark, R2T2_ASR_WORKER_THREAD_NAME, R2t2SidecarBackend, R2t2SidecarConfig,
-    R2t2SidecarStats, SubscriberHub, TranscriptReadyEvent, TranscriptReceiver, TurnTranscriberPort,
-    build_sidecar_transcript, round1,
+    EpochCancelWatermark, R2T2_ASR_WORKER_THREAD_NAME, R2t2SidecarConfig, R2t2SidecarStats,
+    SubscriberHub, TranscriptReadyEvent, TranscriptReceiver, TurnTranscriberPort,
+    build_sidecar_transcript_with_audio_ms, round1,
     wire::{
-        SidecarErrorPayload, SidecarInitRequest, SidecarReadyResponse, SidecarRequest,
-        SidecarResponse, SidecarTranscriptPayload, WARMUP_CLIP_CHUNK_SAMPLES, read_request,
-        read_response, write_request, write_response,
+        MAX_WARMUP_CLIP_TOTAL_SAMPLES, SidecarErrorPayload, SidecarInitRequest,
+        SidecarReadyResponse, SidecarRequest, SidecarResponse, SidecarTranscriptPayload,
+        WARMUP_CLIP_CHUNK_SAMPLES, read_request, read_response, write_request, write_response,
     },
 };
 
@@ -43,8 +43,12 @@ use super::{
 };
 
 const CHILD_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+const CRASH_REAP_POLL_WINDOW: Duration = Duration::from_millis(100);
 const MAX_CAPTURED_SAMPLES_PER_TURN: usize = 16_000 * 30;
 const MAX_PARENT_CAPTURED_TURNS: usize = 4;
+/// Bounded writer command queue capacity (~20 s of 160 ms chunks; ~1.3 MiB worst-case memory
+/// if a sidecar child silently hangs without draining stdin before tripping fail-open degradation).
+const WRITER_QUEUE_CAPACITY: usize = 128;
 
 enum SubprocessWriterCmd {
     Push {
@@ -80,8 +84,12 @@ impl ParentCapturedPcm {
             .turns
             .entry(turn_id)
             .or_insert_with(|| (turn_epoch, Vec::new()));
+        if turn_epoch < entry.0 {
+            return;
+        }
         if turn_epoch > entry.0 {
             entry.0 = turn_epoch;
+            entry.1.clear();
         }
         if entry.1.len() < MAX_CAPTURED_SAMPLES_PER_TURN {
             let remain = MAX_CAPTURED_SAMPLES_PER_TURN - entry.1.len();
@@ -94,10 +102,22 @@ impl ParentCapturedPcm {
         self.turns.retain(|_, (ep, _)| *ep > turn_epoch);
     }
 
-    fn take(&mut self, turn_id: u64) -> Option<Vec<f32>> {
-        self.turns
-            .remove(&turn_id)
-            .and_then(|(_, pcm)| (!pcm.is_empty()).then_some(pcm))
+    fn take(&mut self, turn_id: u64, turn_epoch: TurnEpoch) -> Option<Vec<f32>> {
+        match self.turns.get(&turn_id) {
+            Some((stored_epoch, _)) if *stored_epoch == turn_epoch => self
+                .turns
+                .remove(&turn_id)
+                .and_then(|(_, pcm)| (!pcm.is_empty()).then_some(pcm)),
+            Some((stored_epoch, _)) if *stored_epoch < turn_epoch => {
+                self.turns.remove(&turn_id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.turns.clear();
     }
 }
 
@@ -111,24 +131,86 @@ fn static_backend_label(label: &str) -> &'static str {
     }
 }
 
-fn backend_to_wire_str(backend: R2t2SidecarBackend) -> &'static str {
-    match backend {
-        R2t2SidecarBackend::Auto => "auto",
-        R2t2SidecarBackend::Cpu => "cpu",
-        R2t2SidecarBackend::Metal => "metal",
-        R2t2SidecarBackend::Wgpu => "wgpu",
-    }
+struct SubprocessLifecycle {
+    child: Mutex<Option<Child>>,
+    cmd_tx: Mutex<Option<std_mpsc::SyncSender<SubprocessWriterCmd>>>,
+    hub: SubscriberHub,
+    cancel_watermark: EpochCancelWatermark,
+    captured_pcm: Mutex<ParentCapturedPcm>,
+    degraded: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
-fn parse_backend_wire_str(raw: &str) -> Result<R2t2SidecarBackend> {
-    match raw {
-        "auto" => Ok(R2t2SidecarBackend::Auto),
-        "cpu" => Ok(R2t2SidecarBackend::Cpu),
-        "metal" => Ok(R2t2SidecarBackend::Metal),
-        "wgpu" => Ok(R2t2SidecarBackend::Wgpu),
-        other => Err(DuplexError::Protocol(format!(
-            "unknown R2T2 sidecar backend wire value: {other}"
-        ))),
+impl SubprocessLifecycle {
+    fn new(child: Child, cmd_tx: std_mpsc::SyncSender<SubprocessWriterCmd>) -> Self {
+        Self {
+            child: Mutex::new(Some(child)),
+            cmd_tx: Mutex::new(Some(cmd_tx)),
+            hub: SubscriberHub::default(),
+            cancel_watermark: EpochCancelWatermark::default(),
+            captured_pcm: Mutex::new(ParentCapturedPcm::default()),
+            degraded: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks the subprocess sidecar degraded, closes all subscriber channels immediately so
+    /// active sessions fail open in 0 ms, drops the writer channel so `writer_thread` exits,
+    /// frees captured PCM buffers, and immediately reaps the exited/stalled child process so
+    /// zero `<defunct>` zombies linger until `Drop`.
+    fn mark_degraded(&self, reason: &str, kill_if_alive: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let was_degraded = self.degraded.swap(true, Ordering::AcqRel);
+        self.hub.close_all();
+        if let Ok(mut tx_guard) = self.cmd_tx.lock() {
+            let _ = tx_guard.take();
+        }
+        if let Ok(mut pcm_guard) = self.captured_pcm.lock() {
+            pcm_guard.clear();
+        }
+        self.reap_child_after_failure(kill_if_alive);
+        if !was_degraded {
+            eprintln!(
+                "[r2t2-sidecar] sidecar degraded ({reason}); failing open immediately to front-model 2B ASR"
+            );
+        }
+    }
+
+    fn reap_child_after_failure(&self, kill_if_alive: bool) {
+        let Ok(mut child_guard) = self.child.lock() else {
+            return;
+        };
+        let Some(ref mut child) = *child_guard else {
+            return;
+        };
+        if kill_if_alive {
+            let _ = child.kill();
+            let _ = child.wait();
+            *child_guard = None;
+            return;
+        }
+        let deadline = Instant::now() + CRASH_REAP_POLL_WINDOW;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    *child_guard = None;
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    // Child closed stdout without exiting cleanly: terminate and reap to avoid
+                    // leaking an orphaned/wedged child process.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    *child_guard = None;
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -136,23 +218,24 @@ fn parse_backend_wire_str(raw: &str) -> Result<R2t2SidecarBackend> {
 /// process (`lfm3-duplex asr-sidecar-worker`) so it owns an independent Metal `MTLCommandQueue`
 /// and Burn/CubeCL client without contending with the parent `lfm3-duplex` Metal GPU loop.
 pub struct SubprocessR2t2AsrAdapter {
-    child: Mutex<Option<Child>>,
+    lifecycle: Arc<SubprocessLifecycle>,
     child_pid: u32,
-    cmd_tx: Mutex<Option<std_mpsc::Sender<SubprocessWriterCmd>>>,
-    hub: Arc<SubscriberHub>,
-    cancel_watermark: Arc<EpochCancelWatermark>,
-    captured_pcm: Arc<Mutex<ParentCapturedPcm>>,
-    degraded: Arc<AtomicBool>,
-    shutting_down: Arc<AtomicBool>,
     stats: R2t2SidecarStats,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
     stderr_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+type HandshakeOutcome = (
+    Result<SidecarReadyResponse>,
+    BufWriter<ChildStdin>,
+    BufReader<ChildStdout>,
+);
+
 impl SubprocessR2t2AsrAdapter {
-    /// Self-spawns `std::env::current_exe() asr-sidecar-worker`, runs the `Init` + optional
-    /// `WarmupClip` + `InitComplete` -> `Ready` handshake, and starts non-blocking I/O threads.
+    /// Self-spawns `std::env::current_exe() asr-sidecar-worker`, runs the bounded `Init` +
+    /// optional `WarmupClip` + `InitComplete` -> `Ready` handshake, and starts non-blocking I/O
+    /// threads.
     #[cfg(feature = "native")]
     pub fn load(config: R2t2SidecarConfig) -> Result<Self> {
         let exe = std::env::current_exe().map_err(|e| {
@@ -201,8 +284,8 @@ impl SubprocessR2t2AsrAdapter {
             DuplexError::Protocol("R2T2 sidecar child missing piped stderr".into())
         })?;
 
-        // Drain child stderr continuously from the start so startup logs can never fill the OS
-        // pipe buffer and stall handshake.
+        // Drain child stderr continuously from the start (lossy UTF-8 so binary bytes from native
+        // libraries never close the stderr pipe and kill the child with SIGPIPE).
         let stderr_thread = thread::Builder::new()
             .name("lfm3-duplex-r2t2-stderr".into())
             .spawn(move || {
@@ -230,83 +313,124 @@ impl SubprocessR2t2AsrAdapter {
                 DuplexError::Protocol(format!("spawn R2T2 stderr forwarding thread: {e}"))
             })?;
 
-        let mut stdin_writer = BufWriter::new(child_stdin);
-        let mut stdout_reader = BufReader::new(child_stdout);
-
         let init_req = SidecarInitRequest {
             model_dir: config.model_dir.to_string_lossy().into_owned(),
-            backend: backend_to_wire_str(config.backend).to_string(),
+            backend: config.backend,
             precision: config.precision,
             warmup: config.warmup,
             stream_config: config.stream_config.clone(),
         };
+        let warmup_pcm = config.warmup_pcm_16k;
+        let startup_timeout = config.startup_timeout.max(Duration::from_millis(10));
 
-        let handshake_result: Result<SidecarReadyResponse> = (|| {
-            write_request(&mut stdin_writer, &SidecarRequest::Init(init_req)).map_err(|e| {
-                DuplexError::Protocol(format!("write R2T2 sidecar Init frame: {e}"))
-            })?;
-            if let Some(ref warmup_pcm) = config.warmup_pcm_16k {
-                for chunk in warmup_pcm.chunks(WARMUP_CLIP_CHUNK_SAMPLES) {
-                    if !chunk.is_empty() {
-                        write_request(
-                            &mut stdin_writer,
-                            &SidecarRequest::WarmupClip(chunk.to_vec()),
-                        )
-                        .map_err(|e| {
-                            DuplexError::Protocol(format!(
-                                "write R2T2 sidecar WarmupClip frame: {e}"
-                            ))
-                        })?;
+        // Run the synchronous `Init -> WarmupClip* -> InitComplete -> Ready` pipe handshake on a
+        // helper thread bounded by `startup_timeout`; on timeout or error, kill + reap the child
+        // first so any blocked pipe read/write unblocks immediately before joining.
+        let (hs_tx, hs_rx) = std_mpsc::sync_channel::<HandshakeOutcome>(1);
+        let handshake_thread = match thread::Builder::new()
+            .name("lfm3-duplex-r2t2-handshake".into())
+            .spawn(move || {
+                let mut stdin_writer = BufWriter::new(child_stdin);
+                let mut stdout_reader = BufReader::new(child_stdout);
+                let res: Result<SidecarReadyResponse> = (|| {
+                    write_request(&mut stdin_writer, &SidecarRequest::Init(init_req)).map_err(
+                        |e| DuplexError::Protocol(format!("write R2T2 sidecar Init frame: {e}")),
+                    )?;
+                    if let Some(ref pcm) = warmup_pcm {
+                        for chunk in pcm.chunks(WARMUP_CLIP_CHUNK_SAMPLES) {
+                            if !chunk.is_empty() {
+                                write_request(
+                                    &mut stdin_writer,
+                                    &SidecarRequest::WarmupClip(chunk.to_vec()),
+                                )
+                                .map_err(|e| {
+                                    DuplexError::Protocol(format!(
+                                        "write R2T2 sidecar WarmupClip frame: {e}"
+                                    ))
+                                })?;
+                            }
+                        }
                     }
-                }
-            }
-            write_request(&mut stdin_writer, &SidecarRequest::InitComplete).map_err(|e| {
-                DuplexError::Protocol(format!("write R2T2 sidecar InitComplete frame: {e}"))
-            })?;
-            stdin_writer.flush().map_err(|e| {
-                DuplexError::Protocol(format!("flush R2T2 sidecar Init handshake: {e}"))
-            })?;
+                    write_request(&mut stdin_writer, &SidecarRequest::InitComplete).map_err(
+                        |e| {
+                            DuplexError::Protocol(format!(
+                                "write R2T2 sidecar InitComplete frame: {e}"
+                            ))
+                        },
+                    )?;
+                    stdin_writer.flush().map_err(|e| {
+                        DuplexError::Protocol(format!("flush R2T2 sidecar Init handshake: {e}"))
+                    })?;
 
-            match read_response(&mut stdout_reader) {
-                Ok(Some(SidecarResponse::Ready(ready))) => Ok(ready),
-                Ok(Some(SidecarResponse::Error(err))) => Err(DuplexError::Protocol(format!(
-                    "R2T2 sidecar init failed: {}",
-                    err.message
-                ))),
-                Ok(Some(other)) => Err(DuplexError::Protocol(format!(
-                    "unexpected frame during R2T2 sidecar init handshake: {other:?}"
-                ))),
-                Ok(None) => Err(DuplexError::Protocol(
-                    "R2T2 sidecar exited before sending Ready".into(),
-                )),
-                Err(e) => Err(DuplexError::Protocol(format!(
-                    "read R2T2 sidecar Ready frame failed: {e}"
-                ))),
+                    match read_response(&mut stdout_reader) {
+                        Ok(Some(SidecarResponse::Ready(ready))) => Ok(ready),
+                        Ok(Some(SidecarResponse::Error(err))) => Err(DuplexError::Protocol(
+                            format!("R2T2 sidecar init failed: {}", err.message),
+                        )),
+                        Ok(Some(other)) => Err(DuplexError::Protocol(format!(
+                            "unexpected frame during R2T2 sidecar init handshake: {other:?}"
+                        ))),
+                        Ok(None) => Err(DuplexError::Protocol(
+                            "R2T2 sidecar exited before sending Ready".into(),
+                        )),
+                        Err(e) => Err(DuplexError::Protocol(format!(
+                            "read R2T2 sidecar Ready frame failed: {e}"
+                        ))),
+                    }
+                })();
+                let _ = hs_tx.send((res, stdin_writer, stdout_reader));
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                return Err(DuplexError::Protocol(format!(
+                    "spawn R2T2 handshake thread: {e}"
+                )));
             }
-        })();
+        };
 
-        let ready = match handshake_result {
-            Ok(r) => r,
-            Err(err) => {
+        let (ready, mut stdin_writer, mut stdout_reader) = match hs_rx.recv_timeout(startup_timeout)
+        {
+            Ok((Ok(ready), stdin_writer, stdout_reader)) => {
+                let _ = handshake_thread.join();
+                (ready, stdin_writer, stdout_reader)
+            }
+            Ok((Err(err), stdin_writer, stdout_reader)) => {
                 drop(stdin_writer);
                 drop(stdout_reader);
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = handshake_thread.join();
                 let _ = stderr_thread.join();
                 return Err(err);
             }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = handshake_thread.join();
+                let _ = stderr_thread.join();
+                return Err(DuplexError::Protocol(format!(
+                    "R2T2 sidecar startup handshake timed out after {}ms (pid={child_pid})",
+                    startup_timeout.as_millis()
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = handshake_thread.join();
+                let _ = stderr_thread.join();
+                return Err(DuplexError::Protocol(
+                    "R2T2 sidecar handshake thread exited unexpectedly".into(),
+                ));
+            }
         };
 
-        let (cmd_tx, cmd_rx) = std_mpsc::channel::<SubprocessWriterCmd>();
-        let hub = Arc::new(SubscriberHub::default());
-        let cancel_watermark = Arc::new(EpochCancelWatermark::default());
-        let captured_pcm = Arc::new(Mutex::new(ParentCapturedPcm::default()));
-        let degraded = Arc::new(AtomicBool::new(false));
-        let shutting_down = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<SubprocessWriterCmd>(WRITER_QUEUE_CAPACITY);
+        let lifecycle = Arc::new(SubprocessLifecycle::new(child, cmd_tx));
 
-        let writer_degraded = Arc::clone(&degraded);
-        let writer_shutting_down = Arc::clone(&shutting_down);
-        let writer_hub = Arc::clone(&hub);
+        let writer_lifecycle = Arc::clone(&lifecycle);
         let writer_thread = match thread::Builder::new()
             .name("lfm3-duplex-r2t2-writer".into())
             .spawn(move || {
@@ -318,8 +442,8 @@ impl SubprocessR2t2AsrAdapter {
                             break;
                         }
                         SubprocessWriterCmd::CancelEpoch { turn_epoch } => {
-                            if writer_degraded.load(Ordering::Acquire) {
-                                continue;
+                            if writer_lifecycle.degraded.load(Ordering::Acquire) {
+                                break;
                             }
                             if let Err(e) = write_request(
                                 &mut stdin_writer,
@@ -329,12 +453,8 @@ impl SubprocessR2t2AsrAdapter {
                             )
                             .and_then(|()| stdin_writer.flush())
                             {
-                                mark_degraded(
-                                    &writer_degraded,
-                                    &writer_shutting_down,
-                                    &writer_hub,
-                                    &format!("writer Reset failed: {e}"),
-                                );
+                                writer_lifecycle
+                                    .mark_degraded(&format!("writer Reset failed: {e}"), false);
                                 break;
                             }
                         }
@@ -344,8 +464,8 @@ impl SubprocessR2t2AsrAdapter {
                             pcm_16k,
                             is_utterance_end,
                         } => {
-                            if writer_degraded.load(Ordering::Acquire) {
-                                continue;
+                            if writer_lifecycle.degraded.load(Ordering::Acquire) {
+                                break;
                             }
                             let mut io_res = Ok(());
                             if !pcm_16k.is_empty() {
@@ -371,11 +491,9 @@ impl SubprocessR2t2AsrAdapter {
                                 io_res = stdin_writer.flush();
                             }
                             if let Err(e) = io_res {
-                                mark_degraded(
-                                    &writer_degraded,
-                                    &writer_shutting_down,
-                                    &writer_hub,
+                                writer_lifecycle.mark_degraded(
                                     &format!("writer Push/Finish failed: {e}"),
+                                    false,
                                 );
                                 break;
                             }
@@ -385,8 +503,8 @@ impl SubprocessR2t2AsrAdapter {
             }) {
             Ok(handle) => handle,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                lifecycle.shutting_down.store(true, Ordering::Release);
+                lifecycle.reap_child_after_failure(true);
                 let _ = stderr_thread.join();
                 return Err(DuplexError::Protocol(format!(
                     "spawn R2T2 writer thread: {e}"
@@ -394,11 +512,7 @@ impl SubprocessR2t2AsrAdapter {
             }
         };
 
-        let reader_degraded = Arc::clone(&degraded);
-        let reader_shutting_down = Arc::clone(&shutting_down);
-        let reader_hub = Arc::clone(&hub);
-        let reader_watermark = Arc::clone(&cancel_watermark);
-        let reader_captured = Arc::clone(&captured_pcm);
+        let reader_lifecycle = Arc::clone(&lifecycle);
         let reader_thread = match thread::Builder::new()
             .name("lfm3-duplex-r2t2-reader".into())
             .spawn(move || {
@@ -406,31 +520,28 @@ impl SubprocessR2t2AsrAdapter {
                     match read_response(&mut stdout_reader) {
                         Ok(Some(SidecarResponse::Transcript(payload))) => {
                             let epoch = TurnEpoch(payload.turn_epoch);
-                            if reader_watermark.is_cancelled(epoch) {
+                            if reader_lifecycle.cancel_watermark.is_cancelled(epoch) {
                                 continue;
                             }
                             let captured = if payload.is_final {
-                                reader_captured
+                                reader_lifecycle
+                                    .captured_pcm
                                     .lock()
                                     .ok()
-                                    .and_then(|mut g| g.take(payload.turn_id))
+                                    .and_then(|mut g| g.take(payload.turn_id, epoch))
                             } else {
                                 None
                             };
-                            let samples_for_audio_ms = ((payload.audio_ms as usize)
-                                * (AUDIO_IN_SAMPLE_RATE as usize))
-                                / 1000;
-                            let mut tr = build_sidecar_transcript(
+                            let tr = build_sidecar_transcript_with_audio_ms(
                                 payload.turn_id,
                                 payload.text,
                                 payload.elapsed_ms,
                                 payload.eou_ms,
                                 payload.decode_steps,
-                                samples_for_audio_ms,
+                                payload.audio_ms,
                                 captured,
                             );
-                            tr.audio_ms = payload.audio_ms;
-                            reader_hub.publish(TranscriptReadyEvent {
+                            reader_lifecycle.hub.publish(TranscriptReadyEvent {
                                 turn_id: payload.turn_id,
                                 turn_epoch: epoch,
                                 source: TranscriptSource::ParallelSidecarAsr {
@@ -447,21 +558,13 @@ impl SubprocessR2t2AsrAdapter {
                         }
                         Ok(Some(SidecarResponse::Ready(_))) => {}
                         Ok(None) => {
-                            mark_degraded(
-                                &reader_degraded,
-                                &reader_shutting_down,
-                                &reader_hub,
-                                "child stdout closed unexpectedly (EOF)",
-                            );
+                            reader_lifecycle
+                                .mark_degraded("child stdout closed unexpectedly (EOF)", false);
                             break;
                         }
                         Err(e) => {
-                            mark_degraded(
-                                &reader_degraded,
-                                &reader_shutting_down,
-                                &reader_hub,
-                                &format!("reader protocol/IO error: {e}"),
-                            );
+                            reader_lifecycle
+                                .mark_degraded(&format!("reader protocol/IO error: {e}"), false);
                             break;
                         }
                     }
@@ -469,10 +572,13 @@ impl SubprocessR2t2AsrAdapter {
             }) {
             Ok(handle) => handle,
             Err(e) => {
-                shutting_down.store(true, Ordering::Release);
-                let _ = cmd_tx.send(SubprocessWriterCmd::Shutdown);
-                let _ = child.kill();
-                let _ = child.wait();
+                lifecycle.shutting_down.store(true, Ordering::Release);
+                if let Ok(mut tx_g) = lifecycle.cmd_tx.lock()
+                    && let Some(tx) = tx_g.take()
+                {
+                    let _ = tx.try_send(SubprocessWriterCmd::Shutdown);
+                }
+                lifecycle.reap_child_after_failure(true);
                 let _ = writer_thread.join();
                 let _ = stderr_thread.join();
                 return Err(DuplexError::Protocol(format!(
@@ -493,14 +599,8 @@ impl SubprocessR2t2AsrAdapter {
         };
 
         Ok(Self {
-            child: Mutex::new(Some(child)),
+            lifecycle,
             child_pid,
-            cmd_tx: Mutex::new(Some(cmd_tx)),
-            hub,
-            cancel_watermark,
-            captured_pcm,
-            degraded,
-            shutting_down,
             stats,
             writer_thread: Mutex::new(Some(writer_thread)),
             reader_thread: Mutex::new(Some(reader_thread)),
@@ -517,24 +617,6 @@ impl SubprocessR2t2AsrAdapter {
     }
 }
 
-fn mark_degraded(
-    degraded: &AtomicBool,
-    shutting_down: &AtomicBool,
-    hub: &SubscriberHub,
-    reason: &str,
-) {
-    if shutting_down.load(Ordering::Acquire) {
-        return;
-    }
-    let was_degraded = degraded.swap(true, Ordering::AcqRel);
-    hub.close_all();
-    if !was_degraded {
-        eprintln!(
-            "[r2t2-sidecar] sidecar degraded ({reason}); failing open immediately to front-model 2B ASR"
-        );
-    }
-}
-
 impl TurnTranscriberPort for SubprocessR2t2AsrAdapter {
     fn push_user_pcm(
         &self,
@@ -543,75 +625,94 @@ impl TurnTranscriberPort for SubprocessR2t2AsrAdapter {
         pcm_16k: &[f32],
         is_utterance_end: bool,
     ) {
-        if self.degraded.load(Ordering::Acquire) || self.cancel_watermark.is_cancelled(turn_epoch) {
+        if self.lifecycle.degraded.load(Ordering::Acquire)
+            || self.lifecycle.cancel_watermark.is_cancelled(turn_epoch)
+        {
             return;
         }
         if !pcm_16k.is_empty()
-            && let Ok(mut guard) = self.captured_pcm.lock()
+            && let Ok(mut guard) = self.lifecycle.captured_pcm.lock()
         {
             guard.append(turn_id, turn_epoch, pcm_16k);
         }
-        if let Ok(guard) = self.cmd_tx.lock()
-            && let Some(ref tx) = *guard
-            && tx
-                .send(SubprocessWriterCmd::Push {
+        let send_outcome = self.lifecycle.cmd_tx.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|tx| {
+                tx.try_send(SubprocessWriterCmd::Push {
                     turn_id,
                     turn_epoch,
                     pcm_16k: pcm_16k.to_vec(),
                     is_utterance_end,
                 })
-                .is_err()
-        {
-            mark_degraded(
-                &self.degraded,
-                &self.shutting_down,
-                &self.hub,
-                "writer channel closed",
-            );
+            })
+        });
+        match send_outcome {
+            Some(Ok(())) | None => {}
+            Some(Err(TrySendError::Full(_))) => {
+                self.lifecycle
+                    .mark_degraded("writer queue full (sidecar stalled)", true);
+            }
+            Some(Err(TrySendError::Disconnected(_))) => {
+                self.lifecycle
+                    .mark_degraded("writer channel disconnected", false);
+            }
         }
     }
 
     fn cancel_epoch(&self, turn_epoch: TurnEpoch) {
-        self.cancel_watermark.cancel_through(turn_epoch);
-        if let Ok(mut guard) = self.captured_pcm.lock() {
+        self.lifecycle.cancel_watermark.cancel_through(turn_epoch);
+        if let Ok(mut guard) = self.lifecycle.captured_pcm.lock() {
             guard.cancel_through(turn_epoch);
         }
-        if self.degraded.load(Ordering::Acquire) {
+        if self.lifecycle.degraded.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(guard) = self.cmd_tx.lock()
-            && let Some(ref tx) = *guard
-        {
-            let _ = tx.send(SubprocessWriterCmd::CancelEpoch { turn_epoch });
+        let send_outcome = self.lifecycle.cmd_tx.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|tx| tx.try_send(SubprocessWriterCmd::CancelEpoch { turn_epoch }))
+        });
+        match send_outcome {
+            Some(Ok(())) | None => {}
+            Some(Err(TrySendError::Full(_))) => {
+                self.lifecycle
+                    .mark_degraded("writer queue full on cancel (sidecar stalled)", true);
+            }
+            Some(Err(TrySendError::Disconnected(_))) => {
+                self.lifecycle
+                    .mark_degraded("writer channel disconnected on cancel", false);
+            }
         }
     }
 
     fn subscribe(&self) -> TranscriptReceiver {
-        if self.degraded.load(Ordering::Acquire) {
+        if self.lifecycle.degraded.load(Ordering::Acquire) {
             let (_tx, rx) = tokio_mpsc::unbounded_channel();
             return rx;
         }
-        self.hub.subscribe()
+        self.lifecycle.hub.subscribe()
     }
 
     fn is_healthy(&self) -> bool {
-        !self.degraded.load(Ordering::Acquire)
+        !self.lifecycle.degraded.load(Ordering::Acquire)
     }
 }
 
 impl Drop for SubprocessR2t2AsrAdapter {
     fn drop(&mut self) {
-        self.shutting_down.store(true, Ordering::Release);
-        self.hub.close_all();
-        if let Ok(mut tx_guard) = self.cmd_tx.lock()
+        self.lifecycle.shutting_down.store(true, Ordering::Release);
+        self.lifecycle.hub.close_all();
+        if let Ok(mut tx_guard) = self.lifecycle.cmd_tx.lock()
             && let Some(tx) = tx_guard.take()
         {
-            let _ = tx.send(SubprocessWriterCmd::Shutdown);
+            let _ = tx.try_send(SubprocessWriterCmd::Shutdown);
+        }
+        if let Ok(mut pcm_guard) = self.lifecycle.captured_pcm.lock() {
+            pcm_guard.clear();
         }
 
         // Wait briefly for graceful shutdown first; if still alive (or stalled on pipe),
         // kill + reap BEFORE joining I/O threads so blocked pipe reads/writes unblock cleanly.
-        if let Ok(mut child_guard) = self.child.lock()
+        if let Ok(mut child_guard) = self.lifecycle.child.lock()
             && let Some(mut child) = child_guard.take()
         {
             let deadline = Instant::now() + CHILD_GRACEFUL_SHUTDOWN_TIMEOUT;
@@ -662,6 +763,8 @@ pub struct MockSidecarOptions {
     /// Exits abruptly after receiving this many `Push` frames to test unexpected child crash
     /// fail-open behavior.
     pub crash_after_pushes: Option<usize>,
+    /// Hangs silently before sending `Ready` to test bounded startup handshake timeout.
+    pub hang_startup: bool,
 }
 
 /// Entry point for the internal `lfm3-duplex asr-sidecar-worker` child process.
@@ -683,18 +786,11 @@ pub fn run_r2t2_sidecar_worker(mock: Option<MockSidecarOptions>) -> Result<()> {
     }
 
     let (init_req, warmup_pcm) = read_init_handshake(&mut stdin_reader)?;
-    let backend = match parse_backend_wire_str(&init_req.backend) {
-        Ok(b) => b,
-        Err(e) => {
-            send_error_frame(&proto_out, None, e.to_string());
-            return Err(e);
-        }
-    };
 
     let warmup_opt = (!warmup_pcm.is_empty()).then_some(warmup_pcm);
     let loaded = match load_and_warmup_r2t2(
         Path::new(&init_req.model_dir),
-        backend,
+        init_req.backend,
         init_req.precision,
         &init_req.stream_config,
         init_req.warmup,
@@ -736,6 +832,7 @@ pub fn run_r2t2_sidecar_worker(mock: Option<MockSidecarOptions>) -> Result<()> {
                 cmd_rx,
                 worker_watermark,
                 worker_stop,
+                false,
                 |ev| {
                     let is_final = matches!(
                         ev.source,
@@ -877,6 +974,12 @@ fn read_init_handshake<R: io::Read>(r: &mut R) -> Result<(SidecarInitRequest, Ve
     loop {
         match read_request(r) {
             Ok(Some(SidecarRequest::WarmupClip(samples))) => {
+                let next_len = warmup_pcm.len().saturating_add(samples.len());
+                if next_len > MAX_WARMUP_CLIP_TOTAL_SAMPLES {
+                    return Err(DuplexError::Protocol(format!(
+                        "R2T2 sidecar cumulative WarmupClip samples {next_len} exceeds limit {MAX_WARMUP_CLIP_TOTAL_SAMPLES}"
+                    )));
+                }
                 warmup_pcm.extend_from_slice(&samples);
             }
             Ok(Some(SidecarRequest::InitComplete)) => break,
@@ -938,6 +1041,14 @@ fn run_mock_worker_loop<R: io::Read, W: Write>(
     }
 
     let (init_req, warmup_pcm) = read_init_handshake(r)?;
+
+    if opts.hang_startup {
+        eprintln!("[mock-sidecar] simulating startup handshake hang");
+        // Block silently until killed by parent timeout.
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
 
     if opts.pollute_stdout {
         println!("MOCK_FD1_POLLUTION_BEFORE_READY");
@@ -1061,4 +1172,24 @@ fn run_mock_worker_loop<R: io::Read, W: Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_captured_pcm_resets_across_epochs_and_enforces_epoch_on_take() {
+        let mut cap = ParentCapturedPcm::default();
+        cap.append(1, TurnEpoch(0), &[0.1, 0.2]);
+        // Newer epoch for same turn_id=1 must reset, never concatenate epoch 0 samples.
+        cap.append(1, TurnEpoch(2), &[0.9, 0.8, 0.7]);
+        // Stale epoch push is ignored.
+        cap.append(1, TurnEpoch(1), &[0.5, 0.5]);
+        // Stale epoch take returns None without consuming epoch 2.
+        assert!(cap.take(1, TurnEpoch(0)).is_none());
+        // Matching epoch take returns only epoch 2 samples.
+        assert_eq!(cap.take(1, TurnEpoch(2)), Some(vec![0.9, 0.8, 0.7]));
+        assert!(cap.take(1, TurnEpoch(2)).is_none());
+    }
 }

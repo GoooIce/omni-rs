@@ -34,7 +34,7 @@ use std::{
         mpsc as std_mpsc,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use burn::tensor::Device;
@@ -42,6 +42,7 @@ use omni_r2t2::{
     Model as R2t2Model, Precision as R2t2Precision, Session as R2t2Session, StreamConfig,
     TextPostprocess,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::{
@@ -62,6 +63,11 @@ pub const R2T2_ASR_WORKER_THREAD_NAME: &str = "lfm3-duplex-r2t2-asr";
 /// Default bounded wait (ms) before [`crate::turn_core::TurnStateCore`] fails open from the
 /// parallel ASR sidecar back to front-model `RunPostTurnAsr`.
 pub const DEFAULT_SIDECAR_ASR_TIMEOUT_MS: u64 = 250;
+
+/// Default bounded startup timeout for the `Init -> Ready` handshake of
+/// [`SubprocessR2t2AsrAdapter`] (generous enough for cold Metal F16 model load + real-speech
+/// shader compilation warmup while guaranteeing startup never hangs indefinitely).
+pub const DEFAULT_SIDECAR_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Receiver type returned by [`TurnTranscriberPort::subscribe`].
 ///
@@ -166,7 +172,8 @@ impl EpochCancelWatermark {
 // ============================================================================
 
 /// Compute backend selection for R2T2 parallel streaming ASR sidecars.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[cfg_attr(feature = "native", derive(clap::ValueEnum))]
 pub enum R2t2SidecarBackend {
     /// Prefers CPU (`burn/flex`) whenever compiled so R2T2 never contends with the 2B Metal GPU
@@ -311,6 +318,8 @@ pub struct R2t2SidecarConfig {
     /// autoregressive streaming decode + KV-cache truncation + `seq_q >= 128` Metal kernels
     /// before Cold Turn 1. When `None`, falls back to a deterministic speech-band synthetic signal.
     pub warmup_pcm_16k: Option<Vec<f32>>,
+    /// Bounded wall-clock deadline for [`SubprocessR2t2AsrAdapter`] `Init -> Ready` handshake.
+    pub startup_timeout: Duration,
 }
 
 impl R2t2SidecarConfig {
@@ -325,6 +334,7 @@ impl R2t2SidecarConfig {
             stream_config: default_r2t2_sidecar_stream_config(),
             warmup: backend.default_warmup(),
             warmup_pcm_16k: None,
+            startup_timeout: DEFAULT_SIDECAR_STARTUP_TIMEOUT,
         }
     }
 
@@ -333,6 +343,13 @@ impl R2t2SidecarConfig {
     pub fn with_backend(mut self, backend: R2t2SidecarBackend) -> Self {
         self.backend = backend;
         self.warmup = backend.default_warmup();
+        self
+    }
+
+    /// Overrides the bounded `Init -> Ready` startup handshake timeout for
+    /// [`SubprocessR2t2AsrAdapter`].
+    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
         self
     }
 }
@@ -597,6 +614,7 @@ impl ParallelR2t2AsrAdapter {
                     cmd_rx,
                     worker_watermark,
                     worker_stop,
+                    true,
                     |ev| worker_hub.publish(ev),
                 );
             })
@@ -661,6 +679,7 @@ impl ParallelR2t2AsrAdapter {
                     cmd_rx,
                     worker_watermark,
                     worker_stop,
+                    true,
                     |ev| worker_hub.publish(ev),
                 );
             })
@@ -773,6 +792,26 @@ pub(super) fn build_sidecar_transcript(
     captured_pcm_16k: Option<Vec<f32>>,
 ) -> LiveUserTranscript {
     let audio_ms = ((total_samples as u64) * 1000) / u64::from(AUDIO_IN_SAMPLE_RATE);
+    build_sidecar_transcript_with_audio_ms(
+        turn_id,
+        text,
+        compute_ms,
+        eou_ms,
+        decode_steps,
+        audio_ms,
+        captured_pcm_16k,
+    )
+}
+
+pub(super) fn build_sidecar_transcript_with_audio_ms(
+    turn_id: u64,
+    text: String,
+    compute_ms: f64,
+    eou_ms: Option<f64>,
+    decode_steps: usize,
+    audio_ms: u64,
+    captured_pcm_16k: Option<Vec<f32>>,
+) -> LiveUserTranscript {
     LiveUserTranscript {
         turn_id,
         text,
@@ -797,6 +836,7 @@ pub(super) fn run_r2t2_worker_loop<F>(
     cmd_rx: std_mpsc::Receiver<R2t2WorkerCmd>,
     cancel_watermark: Arc<EpochCancelWatermark>,
     active_stop_handle: ActiveStopSlot,
+    capture_pcm: bool,
     mut emit: F,
 ) where
     F: FnMut(TranscriptReadyEvent),
@@ -905,12 +945,14 @@ pub(super) fn run_r2t2_worker_loop<F>(
 
                 if !pcm_16k.is_empty() {
                     cur.total_samples = cur.total_samples.saturating_add(pcm_16k.len());
-                    // Bound captured PCM to <= 30 s @ 16 kHz for flywheel audit hygiene.
-                    const MAX_CAPTURED_SAMPLES: usize = 16_000 * 30;
-                    if cur.captured_pcm_16k.len() < MAX_CAPTURED_SAMPLES {
-                        let remain = MAX_CAPTURED_SAMPLES - cur.captured_pcm_16k.len();
-                        let take = remain.min(pcm_16k.len());
-                        cur.captured_pcm_16k.extend_from_slice(&pcm_16k[..take]);
+                    if capture_pcm {
+                        // Bound captured PCM to <= 30 s @ 16 kHz for flywheel audit hygiene.
+                        const MAX_CAPTURED_SAMPLES: usize = 16_000 * 30;
+                        if cur.captured_pcm_16k.len() < MAX_CAPTURED_SAMPLES {
+                            let remain = MAX_CAPTURED_SAMPLES - cur.captured_pcm_16k.len();
+                            let take = remain.min(pcm_16k.len());
+                            cur.captured_pcm_16k.extend_from_slice(&pcm_16k[..take]);
+                        }
                     }
                     match rt.block_on(cur.session.push(&pcm_16k)) {
                         Ok(events) => {
