@@ -2303,6 +2303,7 @@ mod tests {
             "escalation_enabled",
             "escalation_model",
             "acp_enabled",
+            "acp_mode",
             "harness_fingerprint",
             "harness_name",
             "harness_schema_version",

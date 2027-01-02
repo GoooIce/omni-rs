@@ -310,6 +310,10 @@ fn default_vocoder_backend() -> String {
     "liquid_codec".into()
 }
 
+fn default_acp_mode() -> String {
+    "off".into()
+}
+
 /// Strongly-typed `GET /api/health` response payload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct P1aHealthResponse {
@@ -360,6 +364,8 @@ pub struct P1aHealthResponse {
     pub escalation_model: String,
     #[serde(default)]
     pub acp_enabled: bool,
+    #[serde(default = "default_acp_mode")]
+    pub acp_mode: String,
     #[serde(default)]
     pub harness_fingerprint: String,
     #[serde(default)]
@@ -640,6 +646,12 @@ mod tests {
             "拒绝",
             "取消任务",
             "clearTaskCards()",
+            "acp-badge",
+            "diag-acp-status",
+            "empty-acp-note",
+            "桌面控屏 · 实操",
+            "桌面控屏 · 演练",
+            "桌面控屏 · 关闭",
         ] {
             assert!(
                 ui.contains(expected),

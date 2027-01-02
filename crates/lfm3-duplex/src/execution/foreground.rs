@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::{
+    background_tasks::DELEGATE_ACP_TOOL_NAME,
     execution_harness::ExecutionHarness,
     model_escalation::{
         EscalationRequest, EscalationStreamEvent, EscalationStreamProvider,
-        build_escalation_chat_messages_with_harness,
+        build_escalation_chat_messages_with_harness_and_acp,
     },
     p1a_protocol::{ToolExecMode, ToolSideEffect},
     spoken_surface::SpokenClauseSplitter,
@@ -33,7 +34,7 @@ use crate::{
 
 use super::{
     artifacts::ArtifactStore,
-    background::{BackgroundExecutor, PromotedBackgroundJob},
+    background::{BackgroundExecutor, PromotedBackgroundJob, PromotedTarget},
     ports::{LlmToolCall, LlmTransportPort, LlmTurnRequest, ToolProvider},
 };
 
@@ -239,6 +240,7 @@ impl ForegroundRunner {
             max_chars,
             context,
             just_barged_in,
+            acp_enabled: self.background.acp_enabled(),
         };
         let handle = tokio::spawn(async move {
             let mut rx = provider.start_stream(req, Arc::clone(&cancel_task));
@@ -385,13 +387,14 @@ async fn run_tier1_tools_loop(
     cancel_flag: Arc<AtomicBool>,
 ) {
     let loop_started = Instant::now();
-    let mut messages = build_escalation_chat_messages_with_harness(
+    let mut messages = build_escalation_chat_messages_with_harness_and_acp(
         session_summary.as_deref(),
         &recent_entries,
         &user_text,
         context,
         just_barged_in,
         &harness,
+        background.acp_enabled(),
     );
     if let Some(ref tool_hint) = preferred_tool {
         messages.push(json!({
@@ -684,6 +687,30 @@ async fn run_tier1_tools_loop(
     }
 }
 
+fn is_placeholder_json_goal(trimmed: &str) -> bool {
+    trimmed.is_empty() || matches!(trimmed, "null" | "{}" | "[]")
+}
+
+fn resolve_acp_promotion(
+    pending_tool_call: Option<&LlmToolCall>,
+    user_text: &str,
+) -> (bool, Option<String>) {
+    let Some(tc) = pending_tool_call else {
+        return (false, None);
+    };
+    if tc.name != DELEGATE_ACP_TOOL_NAME {
+        return (false, None);
+    }
+    let extracted = tc
+        .arguments
+        .get("goal")
+        .map(|s| s.trim())
+        .filter(|s| !is_placeholder_json_goal(s))
+        .map(ToString::to_string)
+        .unwrap_or_else(|| user_text.to_string());
+    (true, Some(extracted))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trigger_in_place_promotion(
     job_id: JobId,
@@ -699,11 +726,19 @@ fn trigger_in_place_promotion(
     background: &Arc<BackgroundExecutor>,
     event_tx: &tokio_mpsc::UnboundedSender<ExecEvent>,
 ) {
-    let use_acp = false;
-    let target_tier = if use_acp && background.acp_enabled() {
-        ExecutionTier::Tier2bAcpBackground
+    let (use_acp, acp_goal) = resolve_acp_promotion(pending_tool_call.as_ref(), &user_text);
+    let (target_tier, target) = if use_acp && background.acp_enabled() {
+        (
+            ExecutionTier::Tier2bAcpBackground,
+            PromotedTarget::Tier2bAcp {
+                goal: acp_goal.unwrap_or_else(|| user_text.clone()),
+            },
+        )
     } else {
-        ExecutionTier::Tier2aBuiltinBackground
+        (
+            ExecutionTier::Tier2aBuiltinBackground,
+            PromotedTarget::Tier2aBuiltin,
+        )
     };
     let transition_phrase = reason.default_transition_phrase().to_string();
 
@@ -729,8 +764,443 @@ fn trigger_in_place_promotion(
             artifacts,
             pending_tool_call,
             reason,
-            use_acp,
+            target,
         },
         event_tx.clone(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::{
+        background_tasks::{BackendDelegationConfig, DELEGATE_BACKGROUND_TOOL_NAME},
+        execution::{
+            permission_broker::PermissionBroker,
+            ports::{
+                AcpSessionConfig, InMemoryAcpScriptAdapter, RegistryToolProvider,
+                ScriptedLlmAdapter,
+            },
+        },
+        tool_runtime::ToolRegistry,
+    };
+
+    #[test]
+    fn resolve_acp_promotion_detects_delegate_acp_and_extracts_goal_with_fallback() {
+        let mut args_with_goal = BTreeMap::new();
+        args_with_goal.insert("goal".into(), "  打开音乐应用  ".into());
+        let acp_tc = LlmToolCall {
+            id: "call_1".into(),
+            name: DELEGATE_ACP_TOOL_NAME.into(),
+            arguments: args_with_goal,
+        };
+        assert_eq!(
+            resolve_acp_promotion(Some(&acp_tc), "帮我打开音乐app"),
+            (true, Some("打开音乐应用".into()))
+        );
+
+        let mut args_empty_goal = BTreeMap::new();
+        args_empty_goal.insert("goal".into(), "   ".into());
+        let acp_tc_empty = LlmToolCall {
+            id: "call_2".into(),
+            name: DELEGATE_ACP_TOOL_NAME.into(),
+            arguments: args_empty_goal,
+        };
+        assert_eq!(
+            resolve_acp_promotion(Some(&acp_tc_empty), "帮我打开音乐app"),
+            (true, Some("帮我打开音乐app".into()))
+        );
+
+        let acp_tc_missing = LlmToolCall {
+            id: "call_3".into(),
+            name: DELEGATE_ACP_TOOL_NAME.into(),
+            arguments: BTreeMap::new(),
+        };
+        assert_eq!(
+            resolve_acp_promotion(Some(&acp_tc_missing), "把微信切到前台"),
+            (true, Some("把微信切到前台".into()))
+        );
+
+        // Non-string JSON placeholder values flattened by parse_openai_turn_response must fall back.
+        for placeholder in ["null", " null ", "{}", "[]"] {
+            let mut args = BTreeMap::new();
+            args.insert("goal".into(), placeholder.into());
+            let tc = LlmToolCall {
+                id: "call_json_placeholder".into(),
+                name: DELEGATE_ACP_TOOL_NAME.into(),
+                arguments: args,
+            };
+            assert_eq!(
+                resolve_acp_promotion(Some(&tc), "帮我打开Safari浏览器"),
+                (true, Some("帮我打开Safari浏览器".into())),
+                "placeholder goal {placeholder:?} must fall back to user_text"
+            );
+        }
+
+        let mut bg_args = BTreeMap::new();
+        bg_args.insert("goal".into(), "对比方案".into());
+        let bg_tc = LlmToolCall {
+            id: "call_4".into(),
+            name: DELEGATE_BACKGROUND_TOOL_NAME.into(),
+            arguments: bg_args,
+        };
+        assert_eq!(
+            resolve_acp_promotion(Some(&bg_tc), "帮我调研一下"),
+            (false, None)
+        );
+        assert_eq!(resolve_acp_promotion(None, "帮我调研一下"), (false, None));
+    }
+
+    #[tokio::test]
+    async fn trigger_in_place_promotion_dispatches_delegate_acp_to_tier2b_and_non_acp_to_tier2a() {
+        let harness = Arc::new(RwLock::new(ExecutionHarness::shared_default()));
+        let tools: Arc<dyn ToolProvider> = Arc::new(RegistryToolProvider::new(Arc::new(
+            ToolRegistry::with_builtins_and_acp(true),
+        )));
+        let llm_port: Arc<dyn LlmTransportPort> = Arc::new(ScriptedLlmAdapter::default());
+        let observed_prompt = Arc::new(Mutex::new(String::new()));
+        let observed_prompt_bg = Arc::clone(&observed_prompt);
+        let acp_port: Arc<dyn crate::execution::ports::AcpTransportPort> = Arc::new(
+            InMemoryAcpScriptAdapter::new(move |mut rx, tx| {
+                let observed = Arc::clone(&observed_prompt_bg);
+                async move {
+                    while let Some(line) = rx.recv().await {
+                        let msg: Value = serde_json::from_str(&line).expect("valid rpc json");
+                        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        match msg.get("method").and_then(Value::as_str) {
+                            Some("initialize") => {
+                                let _ = tx.send(
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                                        .to_string(),
+                                );
+                            }
+                            Some("session/new") => {
+                                let _ = tx.send(
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"acp_sess_1"}})
+                                        .to_string(),
+                                );
+                            }
+                            Some("session/prompt") => {
+                                if let Ok(mut g) = observed.lock() {
+                                    *g = line;
+                                }
+                                let _ = tx.send(
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"summary":"已为你打开音乐应用。"}})
+                                        .to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }),
+        );
+        let acp_cfg = AcpSessionConfig {
+            command: "mock-acp".into(),
+            args: vec!["--execute-live".into()],
+            ..AcpSessionConfig::default()
+        };
+        let background = Arc::new(BackgroundExecutor::new(
+            BackendDelegationConfig::default(),
+            acp_cfg,
+            Arc::clone(&harness),
+            Arc::clone(&tools),
+            Some(Arc::clone(&llm_port)),
+            Some(acp_port),
+            Arc::new(ArtifactStore::default()),
+            Arc::new(PermissionBroker::default()),
+        ));
+
+        // 1. delegate_acp promotes to Tier2bAcpBackground and emits extracted goal to Tier 2B ACP.
+        let (tx_acp, mut rx_acp) = tokio_mpsc::unbounded_channel();
+        let mut acp_args = BTreeMap::new();
+        acp_args.insert("goal".into(), "打开 macOS 音乐应用".into());
+        trigger_in_place_promotion(
+            JobId("job_acp_1".into()),
+            1,
+            TurnEpoch(1),
+            PromotionReason::ExplicitDelegation,
+            "帮我打开音乐app".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(LlmToolCall {
+                id: "tc_acp".into(),
+                name: DELEGATE_ACP_TOOL_NAME.into(),
+                arguments: acp_args,
+            }),
+            &background,
+            &tx_acp,
+        );
+
+        let first_ev = rx_acp.recv().await.expect("promoted event");
+        match first_ev {
+            ExecEvent::Promoted { target_tier, .. } => {
+                assert_eq!(target_tier, ExecutionTier::Tier2bAcpBackground);
+            }
+            other => panic!("expected Promoted event, got {other:?}"),
+        }
+        let mut saw_acp_goal = false;
+        let mut saw_acp_settled = false;
+        while let Some(ev) = rx_acp.recv().await {
+            match ev {
+                ExecEvent::BackgroundProgress {
+                    tool_name, summary, ..
+                } if tool_name.as_deref() == Some("tier2b_acp") => {
+                    assert!(
+                        summary.contains("打开 macOS 音乐应用"),
+                        "Tier 2B ACP must receive extracted goal, got: {summary}"
+                    );
+                    saw_acp_goal = true;
+                }
+                ExecEvent::BackgroundSettled { tool_name, .. } => {
+                    assert_eq!(tool_name.as_deref(), Some("tier2b_acp"));
+                    saw_acp_settled = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_acp_goal,
+            "expected Tier 2B ACP progress with extracted goal"
+        );
+        assert!(saw_acp_settled, "expected Tier 2B ACP settlement");
+        assert!(
+            observed_prompt
+                .lock()
+                .unwrap()
+                .contains("打开 macOS 音乐应用"),
+            "ACP session/prompt must carry the extracted goal"
+        );
+
+        // 2. Non-ACP background tool stays on Tier2aBuiltinBackground.
+        let (tx_bg, mut rx_bg) = tokio_mpsc::unbounded_channel();
+        let mut bg_args = BTreeMap::new();
+        bg_args.insert("goal".into(), "对比两个架构方案".into());
+        trigger_in_place_promotion(
+            JobId("job_bg_1".into()),
+            2,
+            TurnEpoch(2),
+            PromotionReason::ExplicitDelegation,
+            "帮我对比两个方案".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(LlmToolCall {
+                id: "tc_bg".into(),
+                name: DELEGATE_BACKGROUND_TOOL_NAME.into(),
+                arguments: bg_args,
+            }),
+            &background,
+            &tx_bg,
+        );
+        let bg_ev = rx_bg.recv().await.expect("promoted event");
+        match bg_ev {
+            ExecEvent::Promoted { target_tier, .. } => {
+                assert_eq!(target_tier, ExecutionTier::Tier2aBuiltinBackground);
+            }
+            other => panic!("expected Promoted event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn promoted_tier2b_acp_overrides_max_concurrent_and_settles_on_spawn_error() {
+        let harness = Arc::new(RwLock::new(ExecutionHarness::shared_default()));
+        let tools: Arc<dyn ToolProvider> = Arc::new(RegistryToolProvider::new(Arc::new(
+            ToolRegistry::with_builtins_and_acp(true),
+        )));
+
+        // 1. At-capacity promotion override: saturate max_concurrent=1 with a long-running ACP job,
+        //    then verify a promoted Tier 2B ACP job still spawns and completes instead of failing.
+        let gate_notify = Arc::new(tokio::sync::Notify::new());
+        let gate_notify_bg = Arc::clone(&gate_notify);
+        let acp_port: Arc<dyn crate::execution::ports::AcpTransportPort> =
+            Arc::new(InMemoryAcpScriptAdapter::new(move |mut rx, tx| {
+                let notify = Arc::clone(&gate_notify_bg);
+                async move {
+                    while let Some(line) = rx.recv().await {
+                        let msg: Value = serde_json::from_str(&line).expect("valid rpc json");
+                        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        match msg.get("method").and_then(Value::as_str) {
+                            Some("initialize") => {
+                                let _ = tx.send(
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                                        .to_string(),
+                                );
+                            }
+                            Some("session/new") => {
+                                let _ = tx.send(
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"s"}})
+                                        .to_string(),
+                                );
+                            }
+                            Some("session/prompt") => {
+                                if line.contains("hold_slot_job") {
+                                    notify.notified().await;
+                                }
+                                let _ = tx.send(
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"summary":"已完成"}})
+                                        .to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }));
+
+        let bg_cfg = BackendDelegationConfig {
+            max_concurrent: 1,
+            ..BackendDelegationConfig::default()
+        };
+        let acp_cfg = AcpSessionConfig {
+            command: "mock-acp".into(),
+            args: vec!["--execute-live".into()],
+            ..AcpSessionConfig::default()
+        };
+        let background = Arc::new(BackgroundExecutor::new(
+            bg_cfg.clone(),
+            acp_cfg.clone(),
+            Arc::clone(&harness),
+            Arc::clone(&tools),
+            None,
+            Some(acp_port),
+            Arc::new(ArtifactStore::default()),
+            Arc::new(PermissionBroker::default()),
+        ));
+
+        let (tx_hold, _rx_hold) = tokio_mpsc::unbounded_channel();
+        background
+            .spawn_tier2b_acp(
+                JobId("job_hold".into()),
+                1,
+                "hold_slot_job".into(),
+                "hold_slot_job".into(),
+                Vec::new(),
+                Vec::new(),
+                tx_hold,
+            )
+            .expect("initial slot reservation succeeds");
+        assert_eq!(background.running_count(), 1);
+
+        // Fresh non-promoted spawn must be rejected at max_concurrent=1.
+        let (tx_reject, _rx_reject) = tokio_mpsc::unbounded_channel();
+        assert!(
+            background
+                .spawn_tier2b_acp(
+                    JobId("job_rejected".into()),
+                    2,
+                    "regular".into(),
+                    "regular".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    tx_reject,
+                )
+                .is_err(),
+            "non-promoted spawn must respect max_concurrent cap"
+        );
+
+        // Promoted Tier 2B ACP job must override max_concurrent and settle cleanly.
+        let (tx_prom, mut rx_prom) = tokio_mpsc::unbounded_channel();
+        let mut acp_args = BTreeMap::new();
+        acp_args.insert("goal".into(), "打开音乐".into());
+        trigger_in_place_promotion(
+            JobId("job_promoted_over_cap".into()),
+            3,
+            TurnEpoch(3),
+            PromotionReason::ExplicitDelegation,
+            "帮我打开音乐".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(LlmToolCall {
+                id: "tc_over_cap".into(),
+                name: DELEGATE_ACP_TOOL_NAME.into(),
+                arguments: acp_args,
+            }),
+            &background,
+            &tx_prom,
+        );
+
+        let mut saw_completed = false;
+        while let Some(ev) = rx_prom.recv().await {
+            if let ExecEvent::BackgroundSettled {
+                job_id,
+                status,
+                tool_name,
+                ..
+            } = ev
+            {
+                assert_eq!(job_id, JobId("job_promoted_over_cap".into()));
+                assert_eq!(tool_name.as_deref(), Some("tier2b_acp"));
+                assert_eq!(status, crate::p1a_protocol::AsyncTaskStatus::Completed);
+                saw_completed = true;
+                break;
+            }
+        }
+        assert!(
+            saw_completed,
+            "promoted Tier 2B ACP job must override max_concurrent and settle"
+        );
+        gate_notify.notify_waiters();
+
+        // 2. Spawn error after promotion must emit terminal BackgroundSettled(Failed) instead of
+        //    silently stranding the promoted job in Running.
+        let background_no_acp = Arc::new(BackgroundExecutor::new(
+            bg_cfg,
+            acp_cfg,
+            Arc::clone(&harness),
+            Arc::clone(&tools),
+            None,
+            None,
+            Arc::new(ArtifactStore::default()),
+            Arc::new(PermissionBroker::default()),
+        ));
+        let (tx_err, mut rx_err) = tokio_mpsc::unbounded_channel();
+        background_no_acp.spawn_promoted(
+            PromotedBackgroundJob {
+                job_id: JobId("job_promoted_err".into()),
+                turn_id: 4,
+                user_text: "帮我打开音乐".into(),
+                session_summary: None,
+                recent_entries: Vec::new(),
+                observations: Vec::new(),
+                artifacts: Vec::new(),
+                pending_tool_call: None,
+                reason: PromotionReason::ExplicitDelegation,
+                target: PromotedTarget::Tier2bAcp {
+                    goal: "帮我打开音乐".into(),
+                },
+            },
+            tx_err,
+        );
+        let settled = rx_err
+            .recv()
+            .await
+            .expect("spawn_promoted failure must emit BackgroundSettled");
+        match settled {
+            ExecEvent::BackgroundSettled {
+                job_id,
+                tool_name,
+                status,
+                error,
+                ..
+            } => {
+                assert_eq!(job_id, JobId("job_promoted_err".into()));
+                assert_eq!(tool_name.as_deref(), Some("tier2b_acp"));
+                assert_eq!(status, crate::p1a_protocol::AsyncTaskStatus::Failed);
+                assert!(
+                    error.as_deref().unwrap_or("").contains("ACP"),
+                    "failure settlement should include error detail, got {error:?}"
+                );
+            }
+            other => panic!("expected BackgroundSettled(Failed), got {other:?}"),
+        }
+    }
 }

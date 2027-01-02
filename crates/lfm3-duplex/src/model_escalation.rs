@@ -59,14 +59,38 @@ pub const DEFAULT_ESCALATION_FILLER_GRACE_MS: u64 = 250;
 /// Maximum near-window `LiveTextHistory` entries forwarded to foreground `Model escalation`.
 pub const MAX_ESCALATION_HISTORY_TURNS: usize = 5;
 
+macro_rules! escalation_prompt_with_rule4 {
+    ($rule4:literal) => {
+        concat!(
+            "你正在参与实时中文语音对话，你的回答会直接交给语音合成逐句朗读。",
+            "请严格遵守以下要求：",
+            "1. 使用自然、简洁、口语化的中文表达，先直接给出结论，再用两到四句话把核心原因或步骤讲清楚，总体控制在三到五句以内。",
+            "2. 严禁播音腔和书面报告腔：不要使用「综上所述」「值得注意的是」「总而言之」「首先、其次、最后」「一方面、另一方面」「需要指出的是」等套话，改用自然口语顺着往下说，不要重复复述用户的问题或说空洞客套话。",
+            "3. 严禁输出任何 Markdown 标记、项目符号、列表编号、代码块、表格、网址链接或 LaTeX 数学公式；遇到数学符号或英文缩写请直接用自然中文口语念出来。",
+            $rule4
+        )
+    };
+}
+
 /// Spoken-first Chinese system prompt for foreground `Model escalation` (ADR-0023 + L0 voice polish).
-pub const MODEL_ESCALATION_SYSTEM_PROMPT: &str = "\
-你正在参与实时中文语音对话，你的回答会直接交给语音合成逐句朗读。\
-请严格遵守以下要求：\
-1. 使用自然、简洁、口语化的中文表达，先直接给出结论，再用两到四句话把核心原因或步骤讲清楚，总体控制在三到五句以内。\
-2. 严禁播音腔和书面报告腔：不要使用「综上所述」「值得注意的是」「总而言之」「首先、其次、最后」「一方面、另一方面」「需要指出的是」等套话，改用自然口语顺着往下说，不要重复复述用户的问题或说空洞客套话。\
-3. 严禁输出任何 Markdown 标记、项目符号、列表编号、代码块、表格、网址链接或 LaTeX 数学公式；遇到数学符号或英文缩写请直接用自然中文口语念出来。\
-4. 严禁编造实时或无法确认的信息：如果用户询问当前或未来天气、实时股价、新闻、或要求你直接操作本地软件和智能设备而当前没有对应工具，请诚实直接地说明你暂时无法直接查询或操作，并给出简短替代建议。";
+pub const MODEL_ESCALATION_SYSTEM_PROMPT: &str = escalation_prompt_with_rule4!(
+    "4. 严禁编造实时或无法确认的信息：如果用户询问当前或未来天气、实时股价、新闻、或要求你直接操作本地软件和智能设备而当前没有对应工具，请诚实直接地说明你暂时无法直接查询或操作，并给出简短替代建议。"
+);
+
+/// ACP-enabled variant of [`MODEL_ESCALATION_SYSTEM_PROMPT`] where Rule 4 accurately reflects
+/// active macOS built-in desktop GUI control (Tier 2B ACP) instead of refusing local app control.
+pub const MODEL_ESCALATION_SYSTEM_PROMPT_WITH_ACP: &str = escalation_prompt_with_rule4!(
+    "4. 严禁编造实时或无法确认的信息：如果用户询问当前或未来天气、实时股价、新闻等当前没有对应实时工具的信息，请诚实直接地说明暂时无法查询并给简短建议。本语音助手运行在 macOS 电脑上，内置的桌面控屏功能已经直接开启，不需要手动找开关，也不涉及 Windows 远程桌面；用户直接口头下达桌面操作指令（比如「帮我打开音乐」「帮我点屏幕上的某个按钮」）就会自动触发，涉及敏感操作时会在右侧面板弹窗请求确认。不要自称运行在手机或 Windows 电脑上，也不要告诉用户无法打开或控制本机 Mac 应用；如果某句桌面操作指令误落到纯聊天回答里，简短提示用户直接说具体桌面操作指令即可。"
+);
+
+/// Returns the canonical foreground escalation system prompt for the current ACP capability state.
+pub fn escalation_system_prompt(acp_enabled: bool) -> &'static str {
+    if acp_enabled {
+        MODEL_ESCALATION_SYSTEM_PROMPT_WITH_ACP
+    } else {
+        MODEL_ESCALATION_SYSTEM_PROMPT
+    }
+}
 
 /// Post-barge-in natural continuation guidance appended when the user interrupted the previous turn.
 pub const POST_BARGE_IN_CONTINUATION_DIRECTIVE: &str = "\
@@ -250,9 +274,24 @@ pub fn build_escalation_system_prompt_with_harness(
     just_barged_in: bool,
     harness: &ExecutionHarness,
 ) -> String {
+    build_escalation_system_prompt_with_harness_and_acp(context, just_barged_in, harness, false)
+}
+
+/// Harness- and ACP-capability-aware variant of [`build_escalation_system_prompt`].
+pub fn build_escalation_system_prompt_with_harness_and_acp(
+    context: ConversationContext,
+    just_barged_in: bool,
+    harness: &ExecutionHarness,
+    acp_enabled: bool,
+) -> String {
     let me = harness.model_escalation();
-    let mut prompt = String::with_capacity(me.system_prompt.len() + 192);
-    prompt.push_str(&me.system_prompt);
+    let base_prompt = if acp_enabled && me.system_prompt == MODEL_ESCALATION_SYSTEM_PROMPT {
+        escalation_system_prompt(true)
+    } else {
+        me.system_prompt.as_str()
+    };
+    let mut prompt = String::with_capacity(base_prompt.len() + 192);
+    prompt.push_str(base_prompt);
     prompt.push('\n');
     prompt.push_str(me.context_directives.for_context(context));
     if just_barged_in {
@@ -328,6 +367,7 @@ pub struct EscalationRequest {
     pub max_chars: usize,
     pub context: ConversationContext,
     pub just_barged_in: bool,
+    pub acp_enabled: bool,
 }
 
 /// Incremental events emitted by an [`EscalationStreamProvider`].
@@ -414,8 +454,33 @@ pub fn build_escalation_chat_messages_with_harness(
     just_barged_in: bool,
     harness: &ExecutionHarness,
 ) -> Vec<Value> {
-    let system_prompt =
-        build_escalation_system_prompt_with_harness(context, just_barged_in, harness);
+    build_escalation_chat_messages_with_harness_and_acp(
+        session_summary,
+        history_entries,
+        user_text,
+        context,
+        just_barged_in,
+        harness,
+        false,
+    )
+}
+
+/// Harness- and ACP-capability-aware variant of [`build_escalation_chat_messages_with_context`].
+pub fn build_escalation_chat_messages_with_harness_and_acp(
+    session_summary: Option<&str>,
+    history_entries: &[LiveHistoryEntry],
+    user_text: &str,
+    context: ConversationContext,
+    just_barged_in: bool,
+    harness: &ExecutionHarness,
+    acp_enabled: bool,
+) -> Vec<Value> {
+    let system_prompt = build_escalation_system_prompt_with_harness_and_acp(
+        context,
+        just_barged_in,
+        harness,
+        acp_enabled,
+    );
     build_conversation_chat_messages(
         &system_prompt,
         session_summary,
@@ -576,13 +641,14 @@ async fn stream_magpie_sse(
 
     let url = cfg.chat_completions_url();
     let api_key = cfg.effective_api_key();
-    let messages = build_escalation_chat_messages_with_harness(
+    let messages = build_escalation_chat_messages_with_harness_and_acp(
         request.session_summary.as_deref(),
         &request.recent_entries,
         &request.user_text,
         request.context,
         request.just_barged_in,
         harness,
+        request.acp_enabled,
     );
     let body = json!({
         "model": cfg.model,
@@ -923,6 +989,7 @@ mod tests {
                 max_chars: DEFAULT_ESCALATION_MAX_CHARS,
                 context: ConversationContext::Analytical,
                 just_barged_in: false,
+                acp_enabled: false,
             },
             Arc::clone(&cancel1),
         );
@@ -965,6 +1032,7 @@ mod tests {
                 max_chars: DEFAULT_ESCALATION_MAX_CHARS,
                 context: ConversationContext::Casual,
                 just_barged_in: false,
+                acp_enabled: false,
             },
             Arc::clone(&cancel2),
         );
@@ -1032,6 +1100,7 @@ mod tests {
                 max_chars: DEFAULT_ESCALATION_MAX_CHARS,
                 context: ConversationContext::Casual,
                 just_barged_in: false,
+                acp_enabled: false,
             },
             Arc::clone(&cancel),
         );
@@ -1144,5 +1213,52 @@ mod tests {
             sys.contains(POST_BARGE_IN_CONTINUATION_DIRECTIVE),
             "missing post-barge-in continuation directive"
         );
+    }
+
+    #[test]
+    fn escalation_system_prompt_adapts_capability_rules_for_acp_enabled_vs_disabled() {
+        let off = escalation_system_prompt(false);
+        assert_eq!(off, MODEL_ESCALATION_SYSTEM_PROMPT);
+        assert!(
+            off.contains("要求你直接操作本地软件和智能设备而当前没有对应工具"),
+            "acp_enabled=false must preserve refusal guidance"
+        );
+
+        let on = escalation_system_prompt(true);
+        assert_eq!(on, MODEL_ESCALATION_SYSTEM_PROMPT_WITH_ACP);
+        assert!(on.contains("macOS"));
+        assert!(on.contains("内置的桌面控屏功能已经直接开启"));
+        assert!(on.contains("不需要手动找开关"));
+        assert!(on.contains("Windows 远程桌面"));
+        assert!(on.contains("右侧面板"));
+        assert!(
+            !on.contains("要求你直接操作本地软件和智能设备而当前没有对应工具"),
+            "acp_enabled=true must not keep the pre-ACP local app refusal rule"
+        );
+
+        let harness = ExecutionHarness::shared_default();
+        let msgs_off = build_escalation_chat_messages_with_harness_and_acp(
+            None,
+            &[],
+            "帮我打开音乐",
+            ConversationContext::Casual,
+            false,
+            &harness,
+            false,
+        );
+        let msgs_on = build_escalation_chat_messages_with_harness_and_acp(
+            None,
+            &[],
+            "在哪儿开那个电脑控制呀",
+            ConversationContext::Casual,
+            false,
+            &harness,
+            true,
+        );
+        let sys_off = msgs_off[0]["content"].as_str().unwrap();
+        let sys_on = msgs_on[0]["content"].as_str().unwrap();
+        assert!(sys_off.contains("要求你直接操作本地软件和智能设备而当前没有对应工具"));
+        assert!(sys_on.contains("内置的桌面控屏功能已经直接开启"));
+        assert!(sys_on.contains(ConversationContext::Casual.system_prompt_directive()));
     }
 }

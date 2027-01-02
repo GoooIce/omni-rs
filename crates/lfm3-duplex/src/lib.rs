@@ -128,10 +128,13 @@ pub use macos_vpio::{
 };
 pub use model_escalation::{
     ConversationContext, EscalationRequest, EscalationStreamEvent, MODEL_ESCALATION_SYSTEM_PROMPT,
-    POST_BARGE_IN_CONTINUATION_DIRECTIVE, UserUtteranceSignals, build_escalation_chat_messages,
+    MODEL_ESCALATION_SYSTEM_PROMPT_WITH_ACP, POST_BARGE_IN_CONTINUATION_DIRECTIVE,
+    UserUtteranceSignals, build_escalation_chat_messages,
     build_escalation_chat_messages_with_context, build_escalation_chat_messages_with_harness,
-    build_escalation_system_prompt, build_escalation_system_prompt_with_harness,
-    classify_conversation_context, classify_conversation_context_with_harness,
+    build_escalation_chat_messages_with_harness_and_acp, build_escalation_system_prompt,
+    build_escalation_system_prompt_with_harness,
+    build_escalation_system_prompt_with_harness_and_acp, classify_conversation_context,
+    classify_conversation_context_with_harness, escalation_system_prompt,
 };
 pub use p1a_engine::P1aDuplexEngine;
 pub use p1a_eval::{P1aEpisodeOutput, P1aEvalSummary, summarize_p1a_outputs};

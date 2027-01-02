@@ -642,6 +642,24 @@ impl EventLogger {
                         rec.ws_epoch,
                     );
                 }
+                DuplexEvent::UnifiedRouteResolved {
+                    turn_id,
+                    turn_epoch,
+                    raw_choice,
+                    resolved_route,
+                    selected_tool,
+                    confidence,
+                    router_latency_ms,
+                    fallback_reason,
+                    ..
+                } => {
+                    let tool = selected_tool.as_deref().unwrap_or("-");
+                    let fallback = fallback_reason.as_deref().unwrap_or("none");
+                    eprintln!(
+                        "[lfm3-duplex route] ws#{} turn=#{turn_id} ep={turn_epoch} choice={raw_choice} route={resolved_route} tool={tool} conf={confidence:.3} lat_ms={router_latency_ms:.1} fallback={fallback}",
+                        rec.ws_epoch,
+                    );
+                }
                 _ => {}
             }
             proj.apply(&enriched, media);
