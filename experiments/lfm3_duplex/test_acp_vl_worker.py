@@ -681,5 +681,502 @@ class TestStdioProtocolContract(unittest.TestCase):
                 out_p2.close()
 
 
+class TestSeamCVisualGroundingHarness(unittest.TestCase):
+    """Zero-GPU deterministic contract tests through `VisualGroundingHarness`'s 3 entry points."""
+
+    def _make_peak_pi_grid(
+        self, grid_hw: tuple[int, int], peak_norm: tuple[float, float]
+    ) -> tuple[float, ...]:
+        gh, gw = grid_hw
+        px, py = peak_norm
+        cell_w = 1000.0 / gw
+        cell_h = 1000.0 / gh
+        weights: list[float] = []
+        for r in range(gh):
+            cy = (r + 0.5) * cell_h
+            for c in range(gw):
+                cx = (c + 0.5) * cell_w
+                d2 = ((cx - px) / 45.0) ** 2 + ((cy - py) / 45.0) ** 2
+                weights.append(float(2.718281828 ** (-0.5 * d2)) + 1e-4)
+        total = sum(weights)
+        return tuple(round(w / total, 6) for w in weights)
+
+    def test_healthy_step_zero_extra_pass(self) -> None:
+        frame = Image.new("RGB", (1024, 768), (240, 240, 240))
+        pi = self._make_peak_pi_grid((15, 20), (850.0, 880.0))
+        predictor = worker.MockVlPredictor(
+            [
+                {
+                    "raw": '{"action":"click","point":[847,885]}',
+                    "attention": {
+                        "visual_ratio": 0.42,
+                        "peak_norm": [850.0, 880.0],
+                        "bbox_norm": [800.0, 830.0, 900.0, 930.0],
+                        "grid_hw": [15, 20],
+                        "pi_grid": list(pi),
+                        "hook_overhead_ms": 0.18,
+                    },
+                }
+            ]
+        )
+        screen = worker.ReplayScreenAdapter(frames=[frame])
+        harness = worker.VisualGroundingHarness(
+            predictor, screen, worker.GroundingPolicy(preview_dir=None)
+        )
+        warm = harness.warm_up()
+        self.assertFalse(warm.already_warm)
+        self.assertEqual(warm.attention_layers, (2, 6, 10, 14, 18, 22))
+        self.assertTrue(harness.warm_up().already_warm)
+
+        state = worker.GroundingState()
+        prop = harness.propose_step(worker.StepRequest("s-ok", 1, "点击 Apply"), state)
+        self.assertEqual(prop.status, "proposed")
+        self.assertEqual(len(predictor.calls), 1)
+        self.assertFalse(prop.attention.gate_triggered)
+        self.assertFalse(prop.attention.crop_regrounded)
+        self.assertAlmostEqual(prop.attention.visual_ratio or 0.0, 0.42, places=4)
+        self.assertGreater(prop.attention.target_patch_mass or 0.0, 0.25)
+        self.assertEqual(prop.action["point_norm"], [847.0, 885.0])
+
+    def test_pi_divergence_triggers_bounded_crop_exact_affine_remap_and_prewarmed_shape(self) -> None:
+        # Retina 2x physical 2560x1600 / logical 1280x800 frame
+        frame = Image.new("RGB", (2560, 1600), (240, 240, 240))
+        meta = {
+            "source": "in_memory_retina",
+            "physical_width": 2560,
+            "physical_height": 1600,
+            "logical_width": 1280,
+            "logical_height": 800,
+            "retina_scale": 2.0,
+        }
+        pi_pass1 = self._make_peak_pi_grid((15, 20), (200.0, 300.0))
+        pi_pass2 = self._make_peak_pi_grid((15, 20), (750.0, 250.0))
+        predictor = worker.MockVlPredictor(
+            [
+                # Pass 1 hallucinates [847, 885] while attention Pi_j is concentrated at [200, 300]
+                {
+                    "raw": '{"action":"click","point":[847,885]}',
+                    "attention": {
+                        "visual_ratio": 0.30,
+                        "peak_norm": [200.0, 300.0],
+                        "bbox_norm": [150.0, 250.0, 250.0, 350.0],
+                        "grid_hw": [15, 20],
+                        "pi_grid": list(pi_pass1),
+                    },
+                },
+                # Pass 2 (bounded crop centered around [200, 300] with span 400 -> x:[0,400], y:[100,500]):
+                # predicts crop-local [750, 250] -> full-screen [0 + 0.75*400, 100 + 0.25*400] = [300.0, 200.0]
+                {
+                    "raw": '{"action":"click","point":[750,250]}',
+                    "attention": {
+                        "visual_ratio": 0.48,
+                        "peak_norm": [750.0, 250.0],
+                        "bbox_norm": [700.0, 200.0, 800.0, 300.0],
+                        "grid_hw": [15, 20],
+                        "pi_grid": list(pi_pass2),
+                    },
+                },
+            ]
+        )
+        # Deliberately pass a non-warmed crop_res (512, 384) to verify fallback to pre-warmed shape!
+        policy = worker.GroundingPolicy(
+            default_res=(640, 480),
+            escalation_res=(1024, 768),
+            crop_res=(512, 384),
+            crop_span_norm=400.0,
+            max_crop_retries=1,
+            preview_dir=None,
+        )
+        screen = worker.ReplayScreenAdapter(frames=[frame], metas=[meta])
+        harness = worker.VisualGroundingHarness(predictor, screen, policy)
+        state = worker.GroundingState()
+
+        prop = harness.propose_step(worker.StepRequest("s-crop", 1, "点击左侧按钮"), state)
+        self.assertEqual(prop.status, "proposed")
+        self.assertEqual(len(predictor.calls), 2, "must execute strictly 1 bounded crop retry")
+        self.assertTrue(prop.attention.gate_triggered)
+        self.assertTrue(prop.attention.crop_regrounded)
+        # Pre-warmed MPS shape enforced (never 512x384!)
+        self.assertIn(tuple(predictor.calls[1]["resolution"]), {(640, 480), (1024, 768)})
+        self.assertEqual(prop.attention.crop_resolution, (640, 480))
+        # Exact affine remap back to full-screen [0..1000] and Retina 1x logical coords (1280x800)
+        self.assertEqual(prop.attention.crop_window, (0.0, 100.0, 400.0, 500.0))
+        self.assertEqual(prop.action["point_norm"], [300.0, 200.0])
+        self.assertEqual(prop.logical_px, (384, 160))
+
+        # Regression check (Standards Blocking #1): post-crop target_patch_mass MUST equal
+        # crop-local mass around crop-local (750, 250), NOT crop-local pi_grid integrated
+        # around full-screen (300, 200)!
+        crop_tel = worker.AttentionTelemetry(
+            visual_ratio=0.48,
+            peak_norm=(750.0, 250.0),
+            bbox_norm=(700.0, 200.0, 800.0, 300.0),
+            hook_overhead_ms=0.12,
+            grid_hw=(15, 20),
+            pi_grid=pi_pass2,
+        )
+        expected_crop_local_mass = worker.compute_target_patch_mass(crop_tel, (750.0, 250.0), 95.0)
+        wrong_full_screen_mass = worker.compute_target_patch_mass(crop_tel, (300.0, 200.0), 95.0)
+        self.assertGreater(expected_crop_local_mass or 0.0, 0.4)
+        self.assertLess(wrong_full_screen_mass or 1.0, 0.05)
+        self.assertEqual(prop.attention.target_patch_mass, expected_crop_local_mass)
+
+    def test_crop_acceptance_guard_rejects_degraded_crop_and_keeps_pass1(self) -> None:
+        frame = Image.new("RGB", (1024, 768), (240, 240, 240))
+        # Pass 1 has healthy r_t=0.45, low target_patch_mass=0.020, high divergence -> triggers crop.
+        # Pass 2 crop yields EVEN LOWER target_patch_mass=0.005 -> rejected, keeping Pass 1!
+        predictor = worker.MockVlPredictor(
+            [
+                {
+                    "raw": '{"action":"click","point":[500,500]}',
+                    "attention": {
+                        "visual_ratio": 0.45,
+                        "peak_norm": [150.0, 150.0],
+                        "target_patch_mass": 0.020,
+                    },
+                },
+                {
+                    "raw": '{"action":"click","point":[900,900]}',
+                    "attention": {
+                        "visual_ratio": 0.40,
+                        "peak_norm": [100.0, 100.0],
+                        "target_patch_mass": 0.005,
+                    },
+                },
+            ]
+        )
+        harness = worker.VisualGroundingHarness(
+            predictor,
+            worker.ReplayScreenAdapter(frames=[frame]),
+            worker.GroundingPolicy(preview_dir=None),
+        )
+        prop = harness.propose_step(worker.StepRequest("s-guard", 1, "点击文本框"), worker.GroundingState())
+        self.assertEqual(prop.status, "proposed")
+        self.assertTrue(prop.attention.gate_triggered)
+        self.assertFalse(prop.attention.crop_regrounded)
+        self.assertIn("crop_rejected_lower_mass", prop.attention.trigger_reason or "")
+        self.assertEqual(prop.action["point_norm"], [500.0, 500.0])
+
+    def test_rt_collapse_triggers_crop_and_hard_abort_returns_ungrounded(self) -> None:
+        frame = Image.new("RGB", (1024, 768), (240, 240, 240))
+        # Case A: r_t collapses on Pass 1 (0.06 < 0.12), recovers on Pass 2 crop (0.35)
+        pred_recover = worker.MockVlPredictor(
+            [
+                {
+                    "raw": '{"action":"click","point":[500,500]}',
+                    "attention": {"visual_ratio": 0.06, "peak_norm": [500.0, 500.0]},
+                },
+                {
+                    "raw": '{"action":"click","point":[500,500]}',
+                    "attention": {"visual_ratio": 0.35, "peak_norm": [500.0, 500.0]},
+                },
+            ]
+        )
+        harness_rec = worker.VisualGroundingHarness(
+            pred_recover,
+            worker.ReplayScreenAdapter(frames=[frame]),
+            worker.GroundingPolicy(preview_dir=None),
+        )
+        prop_rec = harness_rec.propose_step(
+            worker.StepRequest("s-rt-ok", 1, "点击确定"), worker.GroundingState()
+        )
+        self.assertEqual(prop_rec.status, "proposed")
+        self.assertTrue(prop_rec.attention.gate_triggered)
+        self.assertTrue(prop_rec.attention.crop_regrounded)
+        self.assertEqual(prop_rec.attention.trigger_reason, "rt_collapse")
+        self.assertEqual(len(pred_recover.calls), 2)
+
+        # Case B: r_t remains below attn_ratio_abort (0.01 < 0.04) even after crop -> ungrounded!
+        pred_abort = worker.MockVlPredictor(
+            [
+                {
+                    "raw": '{"action":"click","point":[500,500]}',
+                    "attention": {"visual_ratio": 0.02, "peak_norm": [500.0, 500.0]},
+                },
+                {
+                    "raw": '{"action":"click","point":[500,500]}',
+                    "attention": {"visual_ratio": 0.01, "peak_norm": [500.0, 500.0]},
+                },
+            ]
+        )
+        harness_abort = worker.VisualGroundingHarness(
+            pred_abort,
+            worker.ReplayScreenAdapter(frames=[frame]),
+            worker.GroundingPolicy(preview_dir=None),
+        )
+        prop_abort = harness_abort.propose_step(
+            worker.StepRequest("s-rt-abort", 1, "点击确定"), worker.GroundingState()
+        )
+        self.assertEqual(prop_abort.status, "ungrounded")
+        self.assertIsNone(prop_abort.action)
+        self.assertEqual(len(pred_abort.calls), 2)
+
+    def test_clock_tick_single_tile_mutation_classified_stagnant_and_frame_cached(self) -> None:
+        from PIL import ImageDraw
+
+        frame_t0 = Image.new("RGB", (1024, 768), (240, 240, 240))
+        frame_t1_clock = frame_t0.copy()
+        # Mutate ONLY 1 top-right clock tile (within top-right 128x128 quadrant of 8x6 tiles)
+        ImageDraw.Draw(frame_t1_clock).rectangle((940, 10, 1018, 80), fill=(10, 10, 10))
+        # Confirm legacy SHA1 digest would have falsely treated this as a changed screen!
+        self.assertNotEqual(worker.image_digest(frame_t0), worker.image_digest(frame_t1_clock))
+
+        capture_calls = 0
+
+        class _CountingLiveScreen:
+            def __init__(self, seq: list[Image.Image]) -> None:
+                self._seq = list(seq)
+
+            def is_replay_mode(self) -> bool:
+                return False
+
+            def resolve_replay_sequence(self, goal: str, explicit_path=None):
+                return []
+
+            def capture_live(self):
+                nonlocal capture_calls
+                idx = min(capture_calls, len(self._seq) - 1)
+                capture_calls += 1
+                img = self._seq[idx]
+                return img, {"logical_width": img.width, "logical_height": img.height}
+
+            def load_frame(self, entry):
+                return entry["image"], entry["meta"]
+
+        predictor = worker.MockVlPredictor(
+            [
+                '{"action":"click","point":[400,500]}',
+                '{"action":"click","point":[405,505]}',
+            ]
+        )
+        harness = worker.VisualGroundingHarness(
+            predictor,
+            _CountingLiveScreen([frame_t0, frame_t1_clock]),
+            worker.GroundingPolicy(preview_dir=None, max_stagnant_steps=2),
+        )
+        state = worker.GroundingState()
+
+        # Step 1: captures frame_t0 (capture_calls == 1)
+        p1 = harness.propose_step(worker.StepRequest("s-clk", 1, "点击保存按钮"), state)
+        self.assertEqual(p1.status, "proposed")
+        self.assertEqual(capture_calls, 1)
+
+        # Verify Step 1: captures frame_t1_clock (capture_calls == 2), caches it in state._last_frame
+        v1 = harness.verify_step(p1, worker.ExecutionReceipt(executed_live=True, dry_run=False), state)
+        self.assertEqual(v1.effect, "stagnant")
+        self.assertEqual(v1.global_changed_tiles, 1)
+        self.assertFalse(v1.should_stop)
+        self.assertEqual(capture_calls, 2)
+
+        # Step 2: MUST reuse cached frame_t1_clock (0 extra capture_live!) AND auto-escalate to 1024x768
+        p2 = harness.propose_step(worker.StepRequest("s-clk", 2, "点击保存按钮"), state)
+        self.assertEqual(capture_calls, 2, "post-action frame cache must skip redundant screencapture")
+        self.assertEqual(p2.resolution, (1024, 768))
+        self.assertTrue(p2.escalated)
+        self.assertIn("复核提示", predictor.calls[1]["goal"])
+
+    def test_local_roi_genuine_ui_change_classified_changed_local(self) -> None:
+        from PIL import ImageDraw
+
+        frame_t0 = Image.new("RGB", (1024, 768), (240, 240, 240))
+        frame_t1 = frame_t0.copy()
+        # Genuine UI toggle right at click coordinate (847, 885) -> px (867, 680)
+        ImageDraw.Draw(frame_t1).rectangle((820, 650, 910, 710), fill=(30, 120, 220))
+
+        predictor = worker.MockVlPredictor(['{"action":"click","point":[847,885]}'])
+        harness = worker.VisualGroundingHarness(
+            predictor,
+            worker.ReplayScreenAdapter(frames=[frame_t0, frame_t1]),
+            worker.GroundingPolicy(preview_dir=None),
+        )
+        state = worker.GroundingState()
+        p1 = harness.propose_step(worker.StepRequest("s-roi", 1, "点击 Apply"), state)
+        v1 = harness.verify_step(p1, worker.ExecutionReceipt(executed_live=True, dry_run=False), state)
+        self.assertEqual(v1.effect, "changed_local")
+        self.assertGreaterEqual(v1.roi_changed_ratio, 0.035)
+        self.assertFalse(v1.should_stop)
+
+    def test_block0_anchor_immutable_and_drift_recovery(self) -> None:
+        frame_t0 = Image.new("RGB", (1024, 768), (245, 245, 245))
+        # Unexpected modal takeover across almost the entire screen EXCEPT around click point (100, 100)
+        from PIL import ImageDraw
+
+        frame_t1_drifted = Image.new("RGB", (1024, 768), (15, 15, 15))
+        ImageDraw.Draw(frame_t1_drifted).rectangle((0, 0, 260, 220), fill=(245, 245, 245))
+
+        predictor = worker.MockVlPredictor(
+            [
+                {
+                    "raw": '{"action":"click","point":[100,100]}',
+                    "attention": {"visual_ratio": 0.4, "peak_norm": [100.0, 100.0]},
+                },
+                '{"action":"click","point":[847,885]}',
+            ]
+        )
+        harness = worker.VisualGroundingHarness(
+            predictor,
+            worker.ReplayScreenAdapter(frames=[frame_t0, frame_t1_drifted]),
+            worker.GroundingPolicy(preview_dir=None, anchor_drift_similarity_min=0.55),
+        )
+        state = worker.GroundingState()
+        goal = "别点 Cancel，改点 Apply"
+        p1 = harness.propose_step(worker.StepRequest("s-drift", 1, goal), state)
+        anchor_step1 = state._anchor
+        self.assertIsNotNone(anchor_step1)
+        self.assertEqual(anchor_step1.goal, goal)
+        self.assertEqual(anchor_step1.initial_pi_peak, (100.0, 100.0))
+
+        v1 = harness.verify_step(p1, worker.ExecutionReceipt(executed_live=True, dry_run=False), state)
+        self.assertEqual(v1.effect, "drifted")
+        self.assertLess(v1.anchor_similarity, 0.55)
+
+        p2 = harness.propose_step(worker.StepRequest("s-drift", 2, goal), state)
+        self.assertEqual(p2.status, "proposed")
+        self.assertIs(state._anchor, anchor_step1, "Block0Anchor must remain immutable across steps")
+        self.assertIn("初始目标", predictor.calls[1]["goal"])
+        self.assertEqual(p2.resolution, (1024, 768))
+
+    def test_fail_open_on_missing_or_broken_attention_telemetry(self) -> None:
+        frame = Image.new("RGB", (1024, 768), (240, 240, 240))
+        # 1. Predictor returning attention=None fails open without crashing or extra pass
+        predictor = worker.MockVlPredictor(['{"action":"click","point":[500,500]}'])
+        harness = worker.VisualGroundingHarness(
+            predictor,
+            worker.ReplayScreenAdapter(frames=[frame]),
+            worker.GroundingPolicy(preview_dir=None),
+        )
+        prop = harness.propose_step(worker.StepRequest("s-fo", 1, "点击中间"), worker.GroundingState())
+        self.assertEqual(prop.status, "proposed")
+        self.assertIsNone(prop.attention.visual_ratio)
+        self.assertFalse(prop.attention.gate_triggered)
+        self.assertEqual(len(predictor.calls), 1)
+
+        # 2. _DecodeGqaAttentionHook fails open gracefully when model layer topology does not match
+        #    (Standards Blocking #3: _FakeIds has numel() > 0 so __enter__ actually enters layers!)
+        import visual_grounding as vg
+
+        class _BrokenModel:
+            config = type("Cfg", (), {"text_config": type("TC", (), {"layer_types": ["full_attention"]})()})()
+            model = None  # broken topology -> AttributeError on self._model.model.language_model.layers
+
+        class _Scalar:
+            def __init__(self, v: int) -> None:
+                self._v = v
+
+            def item(self) -> int:
+                return self._v
+
+        class _FakeVisPos:
+            def __init__(self, vals: list[int]) -> None:
+                self._vals = vals
+
+            def squeeze(self, _d: int):
+                return self
+
+            def numel(self) -> int:
+                return len(self._vals)
+
+            def __getitem__(self, idx: int):
+                return _Scalar(self._vals[idx])
+
+        class _FakeIds:
+            shape = (1, 16)
+
+            def __getitem__(self, _idx: int):
+                return self
+
+            def __eq__(self, _other: object):
+                return self
+
+            def nonzero(self, as_tuple: bool = False):
+                return _FakeVisPos([4, 5, 6, 7])
+
+        hook = vg._DecodeGqaAttentionHook(_BrokenModel(), _FakeIds(), None, None)
+        self.assertEqual(hook._num_vis, 4)
+        self.assertTrue(hook._vis_contiguous)
+        with hook:
+            pass
+        self.assertIsNotNone(hook._failed_error)
+        self.assertFalse(hook._active)
+        self.assertEqual(hook._handles, [])
+        self.assertIsNone(hook.build_telemetry(["click"]))
+
+        # 3. __exit__ clears stashed buffers even when an exception occurs inside the with-block
+        hook._q_steps[hook.target_layers[0]].append("dummy_q")
+        hook._pos_steps.append(("cos", "sin"))
+        hook._pkv = "dummy_pkv"
+        with self.assertRaises(RuntimeError):
+            with hook:
+                raise RuntimeError("boom")
+        self.assertEqual(hook._q_steps[hook.target_layers[0]], [])
+        self.assertEqual(hook._pos_steps, [])
+        self.assertIsNone(hook._pkv)
+
+    def test_screenshot_override_not_shadowed_by_last_frame_and_recovery_hint_not_reparsed(self) -> None:
+        # 1. Explicit screenshot_override takes precedence over cached state._last_frame
+        with tempfile.TemporaryDirectory() as td:
+            override_path = Path(td) / "override.png"
+            Image.new("RGB", (320, 240), (10, 200, 10)).save(override_path)
+            cached_img = Image.new("RGB", (1024, 768), (240, 240, 240))
+            predictor = worker.MockVlPredictor(['{"action":"click","point":[500,500]}'])
+            harness = worker.VisualGroundingHarness(
+                predictor,
+                worker.ReplayScreenAdapter(frames=[cached_img]),
+                worker.GroundingPolicy(preview_dir=None),
+            )
+            state = worker.GroundingState(_last_frame=cached_img, _last_capture_meta={"source": "cached"})
+            prop = harness.propose_step(
+                worker.StepRequest("s-ovr", 2, "点击按钮", screenshot_override=str(override_path)),
+                state,
+            )
+            self.assertEqual(prop.status, "proposed")
+            self.assertEqual(predictor.calls[0]["image_size"], [320, 240])
+            self.assertEqual(prop.capture_meta.get("source"), "prompt_override")
+
+        # 2. extract_correction_focus ignores appended Step 2+ recovery hints
+        anchored = "在设置里别点 Cancel，改点 Apply\n（复核提示：上一步点击未引起变化，请重新定位「别点 Cancel，改点 Apply」。）"
+        self.assertIsNone(worker.extract_correction_focus(anchored))
+        anchored2 = "在系统settings里打开wi-fi，点高级配置进入proxy,别点cancel，改点apply保存\n（复核提示：上一步点击未引起变化，请重新定位「别点cancel，改点apply保存」。）"
+        self.assertEqual(worker.extract_correction_focus(anchored2), "别点cancel，改点apply保存")
+
+    def test_structural_safety_harness_cannot_invoke_live_executor(self) -> None:
+        import inspect
+        import visual_grounding as vg
+
+        # 1. VisualGroundingHarness has strictly 3 public methods and accepts NO live_executor
+        public_methods = sorted(
+            name
+            for name, member in inspect.getmembers(vg.VisualGroundingHarness, predicate=inspect.isfunction)
+            if not name.startswith("_")
+        )
+        self.assertEqual(public_methods, ["propose_step", "verify_step", "warm_up"])
+
+        sig = inspect.signature(vg.VisualGroundingHarness.__init__)
+        self.assertNotIn("live_executor", sig.parameters)
+        self.assertNotIn("actuator", sig.parameters)
+
+        # 2. visual_grounding.py contains zero Quartz input dispatch calls (CGEventPost)
+        src = Path(vg.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("CGEventPost(", src)
+        self.assertNotIn("execute_live_macos_action", src)
+
+    def test_cli_disable_attention_gate_and_flag_aliases(self) -> None:
+        parser = worker.build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--dry-run",
+                "--mock-actions",
+                "done",
+                "--trace-log",
+                "/tmp/t.jsonl",
+                "--disable-attention-gate",
+            ]
+        )
+        self.assertTrue(args.dry_run)
+        self.assertEqual(args.mock_predictor, "done")
+        self.assertEqual(args.trace_out, Path("/tmp/t.jsonl"))
+        self.assertTrue(args.disable_attention_gate)
+
+
 if __name__ == "__main__":
     unittest.main()
