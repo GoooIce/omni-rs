@@ -17,6 +17,7 @@ Hard safety invariant:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import json
@@ -162,13 +163,18 @@ def should_escalate_resolution(
     return False
 
 
+RECOVERY_HINT_PREFIX = "\n（复核提示："
+
+
 def extract_correction_focus(goal: str) -> Optional[str]:
     """Extracts the final self-correction clause ONLY when an explicit positive replacement marker
     (`改点` / `改为` / `换成` / `改成`) has a non-empty positive target following it.
 
+    Strips any Step 2+ appended `（复核提示：...）` block so recovery hints are never re-parsed.
     Sentences where a negative reminder follows a positive target (e.g., '点击保存，别点取消' or
     '打开 Wi-Fi，别点错按钮') return `None` so the positive target is never truncated.
     """
+    goal = goal.split(RECOVERY_HINT_PREFIX, 1)[0]
     rep_pos: Optional[int] = None
     rep_len = 0
     for marker in POSITIVE_REPLACEMENT_MARKERS:
@@ -479,25 +485,8 @@ class LumaGrid:
         gray = img.convert("L").resize((w, h), Image.Resampling.BILINEAR)
         return cls(width=w, height=h, pixels=gray.tobytes())
 
-    @classmethod
-    def solid(cls, value: int = 240, size: tuple[int, int] = (64, 48)) -> "LumaGrid":
-        w, h = size
-        clamped = max(0, min(255, int(value)))
-        return cls(width=w, height=h, pixels=bytes([clamped]) * (w * h))
-
     def to_array(self) -> np.ndarray:
         return np.frombuffer(self.pixels, dtype=np.uint8).reshape((self.height, self.width))
-
-    def with_norm_patch(
-        self, cx_norm: float, cy_norm: float, radius_norm: float, value: int
-    ) -> "LumaGrid":
-        arr = self.to_array().copy()
-        x0 = max(0, int(math.floor((cx_norm - radius_norm) * self.width / 1000.0)))
-        x1 = min(self.width, max(x0 + 1, int(math.ceil((cx_norm + radius_norm) * self.width / 1000.0))))
-        y0 = max(0, int(math.floor((cy_norm - radius_norm) * self.height / 1000.0)))
-        y1 = min(self.height, max(y0 + 1, int(math.ceil((cy_norm + radius_norm) * self.height / 1000.0))))
-        arr[y0:y1, x0:x1] = max(0, min(255, int(value)))
-        return LumaGrid(width=self.width, height=self.height, pixels=arr.tobytes())
 
 
 def compute_luma_diff(
@@ -609,6 +598,7 @@ class VlPrediction:
     raw_text: str
     elapsed_ms: float
     attention: Optional[AttentionTelemetry] = None
+    generate_ms: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -624,7 +614,6 @@ class GroundingPolicy:
     default_res: tuple[int, int] = DEFAULT_RES
     escalation_res: tuple[int, int] = ESCALATION_RES
     crop_res: tuple[int, int] = DEFAULT_RES  # MUST be an already MPS-warmed shape
-    fast_monitor_res: Optional[tuple[int, int]] = None
     attention_gate_enabled: bool = True
     # Calibrated on Apple M5 Max MPS over P1 20-trajectory (81-step) Stage 2B distribution:
     # Real grounded click r_t min is 0.391 (640x480) / 0.466 (1024x768);
@@ -731,6 +720,7 @@ class GroundedProposal:
     attention: AttentionGateSummary
     capture_meta: dict[str, Any]
     raw_output: str = ""
+    generate_ms: float = 0.0
     _pre_frame: Any = field(default=None, repr=False, compare=False)
     _pre_luma: Optional[LumaGrid] = field(default=None, repr=False, compare=False)
     _preview_px: Optional[tuple[int, int]] = field(default=None, repr=False)
@@ -793,8 +783,69 @@ class ScreenCapturePort(Protocol):
 # ── Screen Capture Adapters (Production + Replay/Test) ───────────────────────
 
 
+def _resolve_manifest_sequence(
+    goal: str,
+    *,
+    explicit_path: Optional[str] = None,
+    replay_image: Optional[Path] = None,
+    manifest: Optional[dict[str, Any]] = None,
+    replay_trajectory: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    if explicit_path:
+        return [{"image_path": explicit_path, "meta": {"source": "prompt_override"}}]
+    if replay_image is not None:
+        return [{"image_path": str(replay_image), "meta": {"source": "replay_image"}}]
+    if manifest is None:
+        return []
+
+    if replay_trajectory:
+        for item in manifest.get("p2_audio_linked", []):
+            if item.get("id") == replay_trajectory:
+                return [{"image_path": item["image_path"], "meta": item}]
+        for traj in manifest.get("trajectories", []):
+            if traj.get("trajectory_id") == replay_trajectory:
+                return [{"image_path": s["image_path"], "meta": s} for s in traj.get("steps", [])]
+
+    best_item = None
+    best_score = -1.0
+    goal_lower = goal.lower()
+    goal_chars = {c for c in goal if "\u4e00" <= c <= "\u9fff"}
+    for item in manifest.get("p2_audio_linked", []):
+        score = 0.0
+        for ctrl in item.get("target_en_controls") or []:
+            if ctrl.lower() in goal_lower:
+                score += 5.0
+        item_text = item.get("text", "")
+        item_chars = {c for c in item_text if "\u4e00" <= c <= "\u9fff"}
+        if goal_chars and item_chars:
+            score += 10.0 * (len(goal_chars & item_chars) / max(len(item_chars), 1))
+        if score > best_score:
+            best_score = score
+            best_item = item
+    if best_item is not None and best_score > 1.0:
+        return [{"image_path": best_item["image_path"], "meta": best_item}]
+
+    trajs = manifest.get("trajectories", [])
+    if trajs and trajs[0].get("steps"):
+        s0 = trajs[0]["steps"][0]
+        return [{"image_path": s0["image_path"], "meta": s0}]
+    return []
+
+
+def _load_frame_entry(entry: dict[str, Any]) -> tuple[Image.Image, dict[str, Any]]:
+    if "image" in entry and isinstance(entry["image"], Image.Image):
+        img = entry["image"].convert("RGB")
+        meta = dict(entry.get("meta") or {"source": "in_memory"})
+        return img, meta
+    img_path = Path(entry["image_path"])
+    with Image.open(img_path) as im:
+        img = im.convert("RGB")
+    meta = dict(entry.get("meta") or {"image_path": str(img_path)})
+    return img, meta
+
+
 class MacOsScreenCaptureAdapter:
-    """Production macOS screencapture + Retina CGDisplayBounds adapter (also handles CLI replay flags)."""
+    """Production macOS screencapture + Retina CGDisplayBounds adapter."""
 
     def __init__(
         self,
@@ -807,9 +858,9 @@ class MacOsScreenCaptureAdapter:
         self.replay_manifest_path = replay_manifest
         self.replay_trajectory = replay_trajectory
         self._display_bounds_fn = display_bounds_fn
-        self._manifest: Optional[dict[str, Any]] = None
-        if replay_manifest is not None:
-            self._manifest = json.loads(replay_manifest.read_text(encoding="utf-8"))
+        self._manifest: Optional[dict[str, Any]] = (
+            json.loads(replay_manifest.read_text(encoding="utf-8")) if replay_manifest is not None else None
+        )
 
     def is_replay_mode(self) -> bool:
         return self.replay_image is not None or self._manifest is not None
@@ -817,45 +868,13 @@ class MacOsScreenCaptureAdapter:
     def resolve_replay_sequence(
         self, goal: str, explicit_path: Optional[str] = None
     ) -> list[dict[str, Any]]:
-        if explicit_path:
-            return [{"image_path": explicit_path, "meta": {"source": "prompt_override"}}]
-        if self.replay_image is not None:
-            return [{"image_path": str(self.replay_image), "meta": {"source": "replay_image"}}]
-        if self._manifest is None:
-            return []
-
-        if self.replay_trajectory:
-            for item in self._manifest.get("p2_audio_linked", []):
-                if item.get("id") == self.replay_trajectory:
-                    return [{"image_path": item["image_path"], "meta": item}]
-            for traj in self._manifest.get("trajectories", []):
-                if traj.get("trajectory_id") == self.replay_trajectory:
-                    return [{"image_path": s["image_path"], "meta": s} for s in traj.get("steps", [])]
-
-        best_item = None
-        best_score = -1.0
-        goal_lower = goal.lower()
-        goal_chars = {c for c in goal if "\u4e00" <= c <= "\u9fff"}
-        for item in self._manifest.get("p2_audio_linked", []):
-            score = 0.0
-            for ctrl in item.get("target_en_controls") or []:
-                if ctrl.lower() in goal_lower:
-                    score += 5.0
-            item_text = item.get("text", "")
-            item_chars = {c for c in item_text if "\u4e00" <= c <= "\u9fff"}
-            if goal_chars and item_chars:
-                score += 10.0 * (len(goal_chars & item_chars) / max(len(item_chars), 1))
-            if score > best_score:
-                best_score = score
-                best_item = item
-        if best_item is not None and best_score > 1.0:
-            return [{"image_path": best_item["image_path"], "meta": best_item}]
-
-        trajs = self._manifest.get("trajectories", [])
-        if trajs and trajs[0].get("steps"):
-            s0 = trajs[0]["steps"][0]
-            return [{"image_path": s0["image_path"], "meta": s0}]
-        return []
+        return _resolve_manifest_sequence(
+            goal,
+            explicit_path=explicit_path,
+            replay_image=self.replay_image,
+            manifest=self._manifest,
+            replay_trajectory=self.replay_trajectory,
+        )
 
     def capture_live(self) -> tuple[Image.Image, dict[str, Any]]:
         with tempfile.NamedTemporaryFile(prefix="acp_vl_cap_", suffix=".png", delete=False) as tmp:
@@ -885,15 +904,7 @@ class MacOsScreenCaptureAdapter:
                 pass
 
     def load_frame(self, entry: dict[str, Any]) -> tuple[Image.Image, dict[str, Any]]:
-        if "image" in entry and isinstance(entry["image"], Image.Image):
-            img = entry["image"].convert("RGB")
-            meta = dict(entry.get("meta") or {"source": "in_memory"})
-            return img, meta
-        img_path = Path(entry["image_path"])
-        with Image.open(img_path) as im:
-            img = im.convert("RGB")
-        meta = dict(entry.get("meta") or {"image_path": str(img_path)})
-        return img, meta
+        return _load_frame_entry(entry)
 
 
 # Backwards-compatible alias used by existing ACP worker callers & tests.
@@ -914,10 +925,11 @@ class ReplayScreenAdapter:
     ) -> None:
         self._frames = [f.convert("RGB") for f in frames] if frames is not None else None
         self._metas = list(metas) if metas is not None else None
-        self._delegate = MacOsScreenCaptureAdapter(
-            replay_image=replay_image,
-            replay_manifest=replay_manifest,
-            replay_trajectory=replay_trajectory,
+        self.replay_image = replay_image
+        self.replay_manifest_path = replay_manifest
+        self.replay_trajectory = replay_trajectory
+        self._manifest: Optional[dict[str, Any]] = (
+            json.loads(replay_manifest.read_text(encoding="utf-8")) if replay_manifest is not None else None
         )
 
     def is_replay_mode(self) -> bool:
@@ -946,13 +958,19 @@ class ReplayScreenAdapter:
                 )
                 entries.append({"image": img, "meta": meta})
             return entries
-        return self._delegate.resolve_replay_sequence(goal, explicit_path)
+        return _resolve_manifest_sequence(
+            goal,
+            explicit_path=explicit_path,
+            replay_image=self.replay_image,
+            manifest=self._manifest,
+            replay_trajectory=self.replay_trajectory,
+        )
 
     def capture_live(self) -> tuple[Image.Image, dict[str, Any]]:
         raise ReplaySourceEmptyError("ReplayScreenAdapter never calls macOS live screencapture")
 
     def load_frame(self, entry: dict[str, Any]) -> tuple[Image.Image, dict[str, Any]]:
-        return self._delegate.load_frame(entry)
+        return _load_frame_entry(entry)
 
 
 # ── White-Box Decode-Only GQA Attention Hook (Zero `sdpa` Breakage) ──────────
@@ -1024,11 +1042,12 @@ class _DecodeGqaAttentionHook:
     """Scoped decode-only (`q_len == 1`) GQA QxK probe across LFM3-VL `full_attention` layers.
 
     Leaves `config._attn_implementation == "sdpa"` and `output_attentions=False` completely
-    untouched. During `generate()`, prefill (`q_len > 1`) returns immediately and decode steps
-    perform ZERO GPU math — only stashing tensor references (`q_norm` output, shared `(cos, sin)`,
-    and `past_key_values`). After `generate()` finishes, runs ONE single batched GQA matmul +
-    causal mask + softmax over ONLY the coordinate-emitting decode steps across all 6 layers,
-    followed by ONE single `.cpu()` readback (`< 0.5 ms` total overhead).
+    untouched. Precomputes visual token spans on CPU (zero MPS `.item()` syncs in `__init__`).
+    During `generate()`, prefill (`q_len > 1`) returns immediately and decode steps perform ZERO
+    GPU math — only stashing tensor references (`q_norm` output, shared `(cos, sin)`, and
+    `past_key_values`). After `generate()` finishes, runs ONE single vectorized 3D Metal `bmm`
+    over contiguous cached keys + additive causal bias + float32 softmax over ONLY the
+    coordinate-emitting decode steps across all 6 layers, followed by ONE `.cpu()` readback.
     """
 
     def __init__(
@@ -1053,7 +1072,7 @@ class _DecodeGqaAttentionHook:
         self._failed_error: Optional[str] = None
         self._active = False
 
-        # Precompute visual token slice & patch grid once before `generate()`.
+        # Compute visual token slice & patch grid on CPU (avoids MPS .item() syncs when CPU inputs are passed).
         ids_1d = input_ids[0]
         vis_pos = (ids_1d == image_token_id).nonzero(as_tuple=False).squeeze(-1)
         self._num_vis = int(vis_pos.numel())
@@ -1107,6 +1126,8 @@ class _DecodeGqaAttentionHook:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._cleanup()
+        if exc_type is not None:
+            self.clear_buffers()
 
     def _cleanup(self) -> None:
         for h in self._handles:
@@ -1120,7 +1141,6 @@ class _DecodeGqaAttentionHook:
         q_buf = self._q_steps[layer_idx]
 
         def _q_norm_hook(_mod: Any, _args: Any, output: Any) -> None:
-            # Prefill has output.shape[1] > 1 -> immediate return (zero work).
             if output is not None and output.ndim == 4 and output.shape[1] == 1:
                 q_buf.append(output)
 
@@ -1144,13 +1164,18 @@ class _DecodeGqaAttentionHook:
 
     def _compute_batched_vis_probs(
         self, step_indices: Optional[list[int]] = None, *, mean_over_layers: bool = False
-    ) -> Optional[Any]:
-        """Runs zero-mask fixed-T=1 3D Metal `bmm` + softmax across all 6 full_attention layers
-        for `step_indices` (default: all decode steps). Avoids dynamic `masked_fill` shapes so
-        Metal never incurs MPSGraph shader recompilation stalls."""
+    ) -> Optional[np.ndarray]:
+        """Runs ONE single constant-shape bucketed 3D Metal `bmm` over contiguous cached keys +
+        CPU-built additive causal bias + float32 softmax across all 6 `full_attention` layers,
+        followed by ONE `.cpu().numpy()` readback and NumPy visual-span slicing.
+
+        Bucketing `(T_sel -> T_bucket, kv_len -> S_bucket)` eliminates per-length MPSGraph shader
+        recompilation stalls across varying prompt/coordinate lengths.
+        """
         if not self._active or self._failed_error is not None or self._pkv is None:
             return None
         torch = self._torch
+        F = torch.nn.functional
         counts = [len(self._q_steps[i]) for i in self.target_layers]
         t_dec = min(counts) if counts else 0
         t_dec = min(t_dec, len(self._pos_steps))
@@ -1160,54 +1185,74 @@ class _DecodeGqaAttentionHook:
         sel = [s for s in (step_indices if step_indices is not None else range(t_dec)) if 0 <= s < t_dec]
         if not sel:
             sel = list(range(t_dec))
+        t_sel = len(sel)
 
         k_list = [_extract_k_cached(self._pkv, lidx) for lidx in self.target_layers]
         if any(k is None for k in k_list):
             return None
-        k_all = torch.cat(k_list, dim=0)  # [L, num_kv, kv_len, head_dim]
+        k_all = torch.cat(k_list, dim=0)  # [L, num_kv, kv_len, head_dim] contiguous
         num_layers, num_kv, kv_len, head_dim = k_all.shape
         half = head_dim // 2
 
-        per_step: list[Any] = []
-        for s in sel:
-            # Exact causal prefix for decode step s (keys 0 .. in_len + s inclusive -> zero mask needed!)
-            s_len = min(kv_len, self._in_len + s + 1)
-            q_s = torch.cat([self._q_steps[lidx][s] for lidx in self.target_layers], dim=0).transpose(
-                1, 2
-            )  # [L, num_q, 1, head_dim]
-            num_q = q_s.shape[1]
-            groups = num_q // num_kv
+        if t_sel == 1:
+            s0 = sel[0]
+            q_all = torch.cat([self._q_steps[lidx][s0] for lidx in self.target_layers], dim=0).transpose(1, 2)
+            cos_all = self._pos_steps[s0][0].unsqueeze(1).float()
+            sin_all = self._pos_steps[s0][1].unsqueeze(1).float()
+        else:
+            q_all = torch.cat(
+                [torch.cat([self._q_steps[lidx][s] for s in sel], dim=1) for lidx in self.target_layers],
+                dim=0,
+            ).transpose(1, 2)  # [L, num_q, T_sel, head_dim]
+            cos_all = torch.cat([self._pos_steps[s][0] for s in sel], dim=1).unsqueeze(1).float()
+            sin_all = torch.cat([self._pos_steps[s][1] for s in sel], dim=1).unsqueeze(1).float()
 
-            cos_s = self._pos_steps[s][0].unsqueeze(1).float()  # [1, 1, 1, head_dim]
-            sin_s = self._pos_steps[s][1].unsqueeze(1).float()
-            q_f = q_s.float()
-            q_rot = (q_f * cos_s) + (torch.cat((-q_f[..., half:], q_f[..., :half]), dim=-1) * sin_s)
-            q_rot = q_rot.to(q_s.dtype)
+        num_q = q_all.shape[1]
+        groups = num_q // num_kv
 
-            # Fixed-T=1 3D Metal bmm: [L*num_kv, groups, head_dim] @ [L*num_kv, head_dim, s_len]
-            q_3d = q_rot.reshape(num_layers * num_kv, groups, head_dim)
-            k_3d = k_all[:, :, :s_len, :].reshape(num_layers * num_kv, s_len, head_dim)
-            scores = torch.bmm(q_3d, k_3d.transpose(1, 2)) * self._scaling  # [L*num_kv, groups, s_len]
-            probs = torch.softmax(scores, dim=-1, dtype=torch.float32).view(num_layers, num_q, s_len)
-            if mean_over_layers:
-                probs_m = probs.mean(dim=(0, 1))  # [s_len]
-                vis_s = (
-                    probs_m[self._vis_start : self._vis_end]
-                    if self._vis_contiguous
-                    else probs_m.index_select(0, self._vis_indices)
-                )
-            else:
-                probs_l = probs.mean(dim=1)  # [L, s_len]
-                vis_s = (
-                    probs_l[:, self._vis_start : self._vis_end]
-                    if self._vis_contiguous
-                    else probs_l.index_select(-1, self._vis_indices)
-                )
-            per_step.append(vis_s)
+        # Exact Lfm3Attention RoPE math (float32 rotation, cast back to q.dtype)
+        q_f = q_all.float()
+        q_rot = (q_f * cos_all) + (torch.cat((-q_f[..., half:], q_f[..., :half]), dim=-1) * sin_all)
+        q_rot = q_rot.to(q_all.dtype)
 
+        # Pad to constant MPS buckets (T_bucket in {4, 8, ...}, S_bucket in {512, 1024, 2048, ...})
+        # so Metal executes a pre-compiled constant-shape 3D bmm + add + softmax graph.
+        t_bucket = 4 if t_sel <= 4 else ((t_sel + 3) // 4) * 4
+        s_bucket = 512
+        while s_bucket < kv_len:
+            s_bucket *= 2
+
+        q_pad = F.pad(q_rot, (0, 0, 0, t_bucket - t_sel)) if t_bucket > t_sel else q_rot
+        k_pad = F.pad(k_all, (0, 0, 0, s_bucket - kv_len)) if s_bucket > kv_len else k_all
+
+        q_3d = q_pad.reshape(num_layers * num_kv, groups * t_bucket, head_dim)
+        k_3d = k_pad.reshape(num_layers * num_kv, s_bucket, head_dim)
+        scores = (torch.bmm(q_3d, k_3d.transpose(1, 2)) * self._scaling).view(
+            num_layers, num_q, t_bucket, s_bucket
+        )
+
+        # CPU-built additive causal + padding bias (zero MPS slice_scatter/masked_fill compiles).
+        bias = torch.full((1, 1, t_bucket, s_bucket), float("-inf"), dtype=scores.dtype)
+        for ti, s in enumerate(sel):
+            sl = min(kv_len, self._in_len + s + 1)
+            bias[:, :, ti, :sl] = 0.0
+        for ti in range(t_sel, t_bucket):
+            bias[:, :, ti, 0] = 0.0
+
+        probs = torch.softmax(scores + bias.to(scores.device), dim=-1, dtype=torch.float32)
         if mean_over_layers:
-            return torch.stack(per_step, dim=0)  # [T_sel, N_vis]
-        return torch.stack(per_step, dim=1)  # [L, T_sel, N_vis]
+            # Constant output shape [t_bucket, s_bucket] -> single tiny .cpu() transfer, slice in NumPy!
+            probs_np = probs.mean(dim=(0, 1)).detach().cpu().numpy()[:t_sel]
+            if self._vis_contiguous:
+                return probs_np[:, self._vis_start : self._vis_end]
+            vis_idx = self._vis_indices.detach().cpu().numpy()
+            return probs_np[:, vis_idx]
+
+        probs_np = probs.mean(dim=1).detach().cpu().numpy()[:, :t_sel]
+        if self._vis_contiguous:
+            return probs_np[..., self._vis_start : self._vis_end]
+        vis_idx = self._vis_indices.detach().cpu().numpy()
+        return probs_np[..., vis_idx]
 
     def clear_buffers(self) -> None:
         for buf in self._q_steps.values():
@@ -1217,13 +1262,10 @@ class _DecodeGqaAttentionHook:
 
     def finalize_raw_layer_vis(self) -> Optional[np.ndarray]:
         """Returns `[L, T_dec, N_vis]` float32 numpy array via ONE single `.cpu()` transfer."""
-        vis = self._compute_batched_vis_probs(None, mean_over_layers=False)
-        if vis is None:
-            return None
-        return vis.detach().cpu().numpy()
+        return self._compute_batched_vis_probs(None, mean_over_layers=False)
 
     def build_telemetry(self, token_strs: list[str]) -> Optional[AttentionTelemetry]:
-        """Runs zero-mask 3D bmm over coordinate tokens + ONE `.cpu()` readback."""
+        """Runs ONE constant-shape batched 3D bmm over coordinate tokens + ONE `.cpu()` readback."""
         if not self._active or self._failed_error is not None:
             self.clear_buffers()
             return None
@@ -1237,13 +1279,12 @@ class _DecodeGqaAttentionHook:
         coord_steps = _select_coord_decode_steps(token_strs, t_dec)
         t0 = time.perf_counter()
         with self._torch.no_grad():
-            mean_vis_dev = self._compute_batched_vis_probs(
+            mean_vis_np = self._compute_batched_vis_probs(
                 coord_steps, mean_over_layers=True
-            )  # [T_coord, N_vis] on device
-            if mean_vis_dev is None:
-                self.clear_buffers()
-                return None
-            mean_vis_np = mean_vis_dev.detach().cpu().numpy()  # Single tiny host readback!
+            )  # [T_coord, N_vis] numpy array
+        if mean_vis_np is None:
+            self.clear_buffers()
+            return None
         self._hook_time_sec += time.perf_counter() - t0
         self.clear_buffers()
 
@@ -1427,18 +1468,15 @@ class Lfm3VlPredictor:
         if torch is not None and self.device == "mps" and torch.backends.mps.is_available():
             torch.mps.synchronize()
 
-    def _generate_raw(
+    def prepare_inputs(
         self,
         image: Image.Image,
         goal: str,
         step_history: list[str],
         resolution: tuple[int, int],
-        max_new_tokens: int = 48,
-        capture_attention: bool = True,
-    ) -> VlPrediction:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Builds `(cpu_inputs, dev_inputs)` for LFM3-VL-2B (shared by inference, parity & prefill checks)."""
         torch = self._torch
-        from transformers import StoppingCriteria, StoppingCriteriaList
-
         resized = image.convert("RGB").resize(resolution, Image.Resampling.LANCZOS)
         focus = extract_correction_focus(goal)
         goal_block = (
@@ -1468,12 +1506,11 @@ class Lfm3VlPredictor:
             add_generation_prompt=True,
             enable_thinking=False,
         )
-        json_prefix = '{"action":"'
-        prompt_text = prompt_text + json_prefix
-        inputs = self._proc(images=[resized], text=prompt_text, return_tensors="pt")
+        prompt_text = prompt_text + '{"action":"'
+        cpu_inputs = self._proc(images=[resized], text=prompt_text, return_tensors="pt")
         dtype = torch.bfloat16
         dev_inputs: dict[str, Any] = {}
-        for k, v in inputs.items():
+        for k, v in cpu_inputs.items():
             if isinstance(v, torch.Tensor):
                 if torch.is_floating_point(v):
                     dev_inputs[k] = v.to(device=self.device, dtype=dtype)
@@ -1481,8 +1518,23 @@ class Lfm3VlPredictor:
                     dev_inputs[k] = v.to(device=self.device)
             else:
                 dev_inputs[k] = v
+        return cpu_inputs, dev_inputs
 
-        in_len = dev_inputs["input_ids"].shape[1]
+    def _generate_raw(
+        self,
+        image: Image.Image,
+        goal: str,
+        step_history: list[str],
+        resolution: tuple[int, int],
+        max_new_tokens: int = 48,
+        capture_attention: bool = True,
+    ) -> VlPrediction:
+        torch = self._torch
+        from transformers import StoppingCriteria, StoppingCriteriaList
+
+        json_prefix = '{"action":"'
+        cpu_inputs, dev_inputs = self.prepare_inputs(image, goal, step_history, resolution)
+        in_len = int(cpu_inputs["input_ids"].shape[1])
         tok = self._tok
 
         def _close_complete_click_json(text: str) -> str:
@@ -1513,34 +1565,26 @@ class Lfm3VlPredictor:
         hook: Optional[_DecodeGqaAttentionHook] = None
         if capture_attention:
             img_tok_id = int(getattr(self._model.config, "image_token_id", DEFAULT_IMAGE_TOKEN_ID))
+            # Pass CPU tensors to avoid any MPS .item() sync in __init__!
             hook = _DecodeGqaAttentionHook(
                 self._model,
-                dev_inputs["input_ids"],
-                dev_inputs.get("image_grid_thw"),
+                cpu_inputs["input_ids"],
+                cpu_inputs.get("image_grid_thw"),
                 torch,
                 image_token_id=img_tok_id,
             )
 
         self._sync()
         t0 = time.perf_counter()
-        with torch.no_grad():
-            if hook is not None:
-                with hook:
-                    out_ids = self._model.generate(
-                        **dev_inputs,
-                        max_new_tokens=max_new_tokens,
-                        do_sample=False,
-                        stopping_criteria=StoppingCriteriaList([_CompleteActionStopper()]),
-                    )
-            else:
-                out_ids = self._model.generate(
-                    **dev_inputs,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    stopping_criteria=StoppingCriteriaList([_CompleteActionStopper()]),
-                )
+        with torch.no_grad(), (hook if hook is not None else contextlib.nullcontext()):
+            out_ids = self._model.generate(
+                **dev_inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                stopping_criteria=StoppingCriteriaList([_CompleteActionStopper()]),
+            )
         self._sync()
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        generate_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         gen_ids = out_ids[0, in_len:]
         gen_list = gen_ids.tolist()
         raw = (json_prefix + self._tok.decode(gen_ids, skip_special_tokens=True)).strip()
@@ -1558,8 +1602,6 @@ class Lfm3VlPredictor:
                     token_strs = [self._tok.decode([tid], skip_special_tokens=True) for tid in gen_list]
                     telemetry = hook.build_telemetry(token_strs)
                 else:
-                    # Non-click actions (`type`/`scroll`/`hotkey`/`done`) do not invoke the spatial
-                    # click attention gate; release stashed refs with 0.0 ms compute overhead.
                     hook.clear_buffers()
             except Exception as exc:
                 hook.clear_buffers()
@@ -1568,7 +1610,14 @@ class Lfm3VlPredictor:
                     self._hook_warned = True
                 telemetry = None
 
-        return VlPrediction(raw_text=raw, elapsed_ms=elapsed_ms, attention=telemetry)
+        # Honest total end-to-end latency includes both generate() AND hook.build_telemetry()!
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return VlPrediction(
+            raw_text=raw,
+            elapsed_ms=elapsed_ms,
+            attention=telemetry,
+            generate_ms=generate_ms,
+        )
 
     def predict_with_attention(
         self,
@@ -1588,17 +1637,6 @@ class Lfm3VlPredictor:
             max_new_tokens=48,
             capture_attention=capture_attention,
         )
-
-    def predict(
-        self,
-        image: Image.Image,
-        goal: str,
-        step_history: list[str],
-        resolution: tuple[int, int],
-    ) -> tuple[str, float]:
-        """Backwards-compatible tuple wrapper."""
-        pred = self.predict_with_attention(image, goal, step_history, resolution, capture_attention=True)
-        return pred.raw_text, pred.elapsed_ms
 
 
 def _coerce_attention(obj: Any) -> Optional[AttentionTelemetry]:
@@ -1719,16 +1757,6 @@ class MockVlPredictor:
             return pred
         return VlPrediction(raw_text='{"action":"done"}', elapsed_ms=1.0, attention=None)
 
-    def predict(
-        self,
-        image: Image.Image,
-        goal: str,
-        step_history: list[str],
-        resolution: tuple[int, int],
-    ) -> tuple[str, float]:
-        pred = self.predict_with_attention(image, goal, step_history, resolution, capture_attention=True)
-        return pred.raw_text, pred.elapsed_ms
-
 
 # ── Deep Module: VisualGroundingHarness (Strictly 3 Entry Points) ────────────
 
@@ -1799,6 +1827,7 @@ class VisualGroundingHarness:
             capture_attention=self._policy.attention_gate_enabled,
         )
         infer_ms = pred.elapsed_ms
+        generate_ms = pred.generate_ms if pred.generate_ms is not None else pred.elapsed_ms
         raw_out = pred.raw_text
         parsed = parse_gui_action(raw_out)
 
@@ -1822,6 +1851,9 @@ class VisualGroundingHarness:
                 capture_attention=self._policy.attention_gate_enabled,
             )
             infer_ms = round(infer_ms + pred.elapsed_ms, 2)
+            generate_ms = round(
+                generate_ms + (pred.generate_ms if pred.generate_ms is not None else pred.elapsed_ms), 2
+            )
             raw_out = pred.raw_text
             parsed = parse_gui_action(raw_out)
 
@@ -1841,6 +1873,7 @@ class VisualGroundingHarness:
                 resolution=used_res,
                 escalated=escalated,
                 infer_ms=infer_ms,
+                generate_ms=generate_ms,
                 attention=self._summarize_attention(pred.attention, None, False, False, None, None, None),
                 capture_meta=capture_meta,
                 raw_output=raw_out,
@@ -1877,6 +1910,7 @@ class VisualGroundingHarness:
                 resolution=used_res,
                 escalated=escalated,
                 infer_ms=infer_ms,
+                generate_ms=generate_ms,
                 attention=self._summarize_attention(pred.attention, None, False, False, None, None, None),
                 capture_meta=capture_meta,
                 raw_output=raw_out,
@@ -1903,176 +1937,25 @@ class VisualGroundingHarness:
         ):
             trigger_reason = self._evaluate_attention_gate(pred.attention, tuple(parsed["point_norm"]))
             if trigger_reason is not None and self._policy.max_crop_retries >= 1 and not req.is_cancelled():
-                crop_win = self._choose_crop_window(
-                    trigger_reason, pred.attention, tuple(parsed["point_norm"]), state._anchor
+                crop_outcome = self._run_crop_regrounding(
+                    img=img,
+                    pre_luma=pre_luma,
+                    effective_goal=effective_goal,
+                    state=state,
+                    req=req,
+                    pred=pred,
+                    parsed=parsed,
+                    raw_out=raw_out,
+                    trigger_reason=trigger_reason,
+                    used_res=used_res,
+                    escalated=escalated,
+                    infer_ms=infer_ms,
+                    generate_ms=generate_ms,
+                    capture_meta=capture_meta,
                 )
-                # Strictly choose an already MPS-warmed resolution (zero Metal graph recompile stall).
-                crop_res = self._prewarmed_crop_resolution()
-                cropped_img = img.crop(crop_win.to_pixel_box(img.width, img.height))
-                crop_pred = self._predictor.predict_with_attention(
-                    cropped_img,
-                    effective_goal,
-                    state._step_history,
-                    crop_res,
-                    capture_attention=True,
-                )
-                infer_ms = round(infer_ms + crop_pred.elapsed_ms, 2)
-                crop_parsed = parse_gui_action(crop_pred.raw_text)
-                total_hook_ms = round(
-                    pred.attention.hook_overhead_ms
-                    + (crop_pred.attention.hook_overhead_ms if crop_pred.attention is not None else 0.0),
-                    3,
-                )
-
-                if req.is_cancelled():
-                    return self._cancelled_proposal("任务已取消，未执行界面操作。")
-
-                if crop_parsed["format_valid"] and crop_parsed["action"] == "click" and crop_parsed["point_norm"] is not None:
-                    crop_rt = (
-                        crop_pred.attention.visual_ratio
-                        if crop_pred.attention is not None
-                        else pred.attention.visual_ratio
-                    )
-                    if crop_rt < self._policy.attn_ratio_abort:
-                        attn_summary = self._summarize_attention(
-                            crop_pred.attention or pred.attention,
-                            tuple(crop_parsed["point_norm"]),
-                            True,
-                            False,
-                            crop_win,
-                            crop_res,
-                            f"{trigger_reason}:abort_low_rt",
-                            override_hook_ms=total_hook_ms,
-                        )
-                        return GroundedProposal(
-                            status="ungrounded",
-                            action=None,
-                            logical_px=None,
-                            preview_path=None,
-                            perm_title="",
-                            perm_description="",
-                            step_note_zh="",
-                            summary_zh="视觉注意力定位置信度过低，已中止本次操作，未执行任何点击。",
-                            resolution=used_res,
-                            escalated=escalated,
-                            infer_ms=infer_ms,
-                            attention=attn_summary,
-                            capture_meta=capture_meta,
-                            raw_output=crop_pred.raw_text,
-                            _pre_frame=img,
-                            _pre_luma=pre_luma,
-                        )
-
-                    # Crop acceptance guard: when Pass 1 was NOT an r_t collapse and both passes
-                    # have spatial patch-mass telemetry, adopt the crop ONLY when it improves or
-                    # matches visual grounding mass (prevents bad crops from degrading healthy clicks).
-                    pass1_mass = compute_target_patch_mass(
-                        pred.attention, tuple(parsed["point_norm"]), self._policy.patch_radius_norm
-                    )
-                    crop_mass = (
-                        compute_target_patch_mass(
-                            crop_pred.attention,
-                            tuple(crop_parsed["point_norm"]),
-                            self._policy.patch_radius_norm,
-                        )
-                        if crop_pred.attention is not None
-                        else None
-                    )
-                    if (
-                        trigger_reason != "rt_collapse"
-                        and pass1_mass is not None
-                        and crop_mass is not None
-                        and crop_mass < pass1_mass
-                    ):
-                        attn_summary = self._summarize_attention(
-                            pred.attention,
-                            tuple(parsed["point_norm"]),
-                            True,
-                            False,
-                            crop_win,
-                            crop_res,
-                            f"{trigger_reason}:crop_rejected_lower_mass",
-                            override_hook_ms=total_hook_ms,
-                        )
-                    else:
-                        # Exact affine remap from crop-local [0..1000] back to full-screen [0..1000]
-                        full_x, full_y = crop_win.to_full_screen(
-                            crop_parsed["point_norm"][0], crop_parsed["point_norm"][1]
-                        )
-                        remapped_action = dict(crop_parsed)
-                        remapped_action["point_norm"] = [full_x, full_y]
-                        parsed = remapped_action
-                        raw_out = crop_pred.raw_text
-                        remapped_attn = crop_pred.attention
-                        if remapped_attn is not None:
-                            pk_fx, pk_fy = crop_win.to_full_screen(*remapped_attn.peak_norm)
-                            remapped_attn = AttentionTelemetry(
-                                visual_ratio=remapped_attn.visual_ratio,
-                                peak_norm=(pk_fx, pk_fy),
-                                bbox_norm=(
-                                    *crop_win.to_full_screen(remapped_attn.bbox_norm[0], remapped_attn.bbox_norm[1]),
-                                    *crop_win.to_full_screen(remapped_attn.bbox_norm[2], remapped_attn.bbox_norm[3]),
-                                ),
-                                hook_overhead_ms=total_hook_ms,
-                                grid_hw=remapped_attn.grid_hw,
-                                pi_grid=remapped_attn.pi_grid,
-                                target_patch_mass=crop_mass,
-                                layers_sampled=remapped_attn.layers_sampled,
-                                coord_token_count=remapped_attn.coord_token_count,
-                                total_decode_steps=remapped_attn.total_decode_steps,
-                            )
-                        attn_summary = self._summarize_attention(
-                            remapped_attn or pred.attention,
-                            (full_x, full_y),
-                            True,
-                            True,
-                            crop_win,
-                            crop_res,
-                            trigger_reason,
-                            override_hook_ms=total_hook_ms,
-                        )
-                else:
-                    # Crop pass could not produce a valid click: abort if Pass 1 had severe collapse,
-                    # otherwise fail-safe back to Pass 1's valid click.
-                    if pred.attention.visual_ratio < self._policy.attn_ratio_abort:
-                        attn_summary = self._summarize_attention(
-                            pred.attention,
-                            tuple(parsed["point_norm"]),
-                            True,
-                            False,
-                            crop_win,
-                            crop_res,
-                            f"{trigger_reason}:crop_invalid_abort",
-                            override_hook_ms=total_hook_ms,
-                        )
-                        return GroundedProposal(
-                            status="ungrounded",
-                            action=None,
-                            logical_px=None,
-                            preview_path=None,
-                            perm_title="",
-                            perm_description="",
-                            step_note_zh="",
-                            summary_zh="局部复核后仍无法确认视觉目标，未执行点击。",
-                            resolution=used_res,
-                            escalated=escalated,
-                            infer_ms=infer_ms,
-                            attention=attn_summary,
-                            capture_meta=capture_meta,
-                            raw_output=raw_out,
-                            _pre_frame=img,
-                            _pre_luma=pre_luma,
-                        )
-                    attn_summary = self._summarize_attention(
-                        pred.attention,
-                        tuple(parsed["point_norm"]),
-                        True,
-                        False,
-                        crop_win,
-                        crop_res,
-                        f"{trigger_reason}:crop_fallback_pass1",
-                        override_hook_ms=total_hook_ms,
-                    )
+                if isinstance(crop_outcome, GroundedProposal):
+                    return crop_outcome
+                parsed, raw_out, attn_summary, infer_ms, generate_ms = crop_outcome
 
         # Coordinate projection: logical 1x Retina coords for Quartz, physical px for preview overlay.
         logical_w = int(capture_meta.get("logical_width") or img.width)
@@ -2106,6 +1989,7 @@ class VisualGroundingHarness:
             resolution=used_res,
             escalated=escalated,
             infer_ms=infer_ms,
+            generate_ms=generate_ms,
             attention=attn_summary,
             capture_meta=capture_meta,
             raw_output=raw_out,
@@ -2113,6 +1997,204 @@ class VisualGroundingHarness:
             _pre_luma=pre_luma,
             _preview_px=preview_px,
         )
+
+    def _run_crop_regrounding(
+        self,
+        *,
+        img: Image.Image,
+        pre_luma: LumaGrid,
+        effective_goal: str,
+        state: GroundingState,
+        req: StepRequest,
+        pred: VlPrediction,
+        parsed: dict[str, Any],
+        raw_out: str,
+        trigger_reason: str,
+        used_res: tuple[int, int],
+        escalated: bool,
+        infer_ms: float,
+        generate_ms: float,
+        capture_meta: dict[str, Any],
+    ) -> GroundedProposal | tuple[dict[str, Any], str, AttentionGateSummary, float, float]:
+        assert pred.attention is not None
+        crop_win = self._choose_crop_window(
+            trigger_reason, pred.attention, tuple(parsed["point_norm"]), state._anchor
+        )
+        # Strictly choose an already MPS-warmed resolution (zero Metal graph recompile stall).
+        crop_res = self._prewarmed_crop_resolution()
+        cropped_img = img.crop(crop_win.to_pixel_box(img.width, img.height))
+        crop_pred = self._predictor.predict_with_attention(
+            cropped_img,
+            effective_goal,
+            state._step_history,
+            crop_res,
+            capture_attention=True,
+        )
+        infer_ms = round(infer_ms + crop_pred.elapsed_ms, 2)
+        generate_ms = round(
+            generate_ms + (crop_pred.generate_ms if crop_pred.generate_ms is not None else crop_pred.elapsed_ms),
+            2,
+        )
+        crop_parsed = parse_gui_action(crop_pred.raw_text)
+        total_hook_ms = round(
+            pred.attention.hook_overhead_ms
+            + (crop_pred.attention.hook_overhead_ms if crop_pred.attention is not None else 0.0),
+            3,
+        )
+
+        if req.is_cancelled():
+            return self._cancelled_proposal("任务已取消，未执行界面操作。")
+
+        if crop_parsed["format_valid"] and crop_parsed["action"] == "click" and crop_parsed["point_norm"] is not None:
+            crop_rt = (
+                crop_pred.attention.visual_ratio
+                if crop_pred.attention is not None
+                else pred.attention.visual_ratio
+            )
+            if crop_rt < self._policy.attn_ratio_abort:
+                attn_summary = self._summarize_attention(
+                    crop_pred.attention or pred.attention,
+                    tuple(crop_parsed["point_norm"]),
+                    True,
+                    False,
+                    crop_win,
+                    crop_res,
+                    f"{trigger_reason}:abort_low_rt",
+                    override_hook_ms=total_hook_ms,
+                )
+                return GroundedProposal(
+                    status="ungrounded",
+                    action=None,
+                    logical_px=None,
+                    preview_path=None,
+                    perm_title="",
+                    perm_description="",
+                    step_note_zh="",
+                    summary_zh="视觉注意力定位置信度过低，已中止本次操作，未执行任何点击。",
+                    resolution=used_res,
+                    escalated=escalated,
+                    infer_ms=infer_ms,
+                    generate_ms=generate_ms,
+                    attention=attn_summary,
+                    capture_meta=capture_meta,
+                    raw_output=crop_pred.raw_text,
+                    _pre_frame=img,
+                    _pre_luma=pre_luma,
+                )
+
+            pass1_mass = compute_target_patch_mass(
+                pred.attention, tuple(parsed["point_norm"]), self._policy.patch_radius_norm
+            )
+            crop_mass = (
+                compute_target_patch_mass(
+                    crop_pred.attention,
+                    tuple(crop_parsed["point_norm"]),
+                    self._policy.patch_radius_norm,
+                )
+                if crop_pred.attention is not None
+                else None
+            )
+            if (
+                trigger_reason != "rt_collapse"
+                and pass1_mass is not None
+                and crop_mass is not None
+                and crop_mass < pass1_mass
+            ):
+                attn_summary = self._summarize_attention(
+                    pred.attention,
+                    tuple(parsed["point_norm"]),
+                    True,
+                    False,
+                    crop_win,
+                    crop_res,
+                    f"{trigger_reason}:crop_rejected_lower_mass",
+                    override_hook_ms=total_hook_ms,
+                )
+                return parsed, raw_out, attn_summary, infer_ms, generate_ms
+
+            # Exact affine remap from crop-local [0..1000] back to full-screen [0..1000].
+            full_x, full_y = crop_win.to_full_screen(
+                crop_parsed["point_norm"][0], crop_parsed["point_norm"][1]
+            )
+            remapped_action = dict(crop_parsed)
+            remapped_action["point_norm"] = [full_x, full_y]
+            remapped_attn = crop_pred.attention
+            if remapped_attn is not None:
+                pk_fx, pk_fy = crop_win.to_full_screen(*remapped_attn.peak_norm)
+                # Clear crop-local `pi_grid`/`grid_hw` on the full-screen remapped telemetry so
+                # `_summarize_attention` preserves the exact crop-local `crop_mass` rather than
+                # integrating crop-local patches around full-screen `(full_x, full_y)`.
+                remapped_attn = AttentionTelemetry(
+                    visual_ratio=remapped_attn.visual_ratio,
+                    peak_norm=(pk_fx, pk_fy),
+                    bbox_norm=(
+                        *crop_win.to_full_screen(remapped_attn.bbox_norm[0], remapped_attn.bbox_norm[1]),
+                        *crop_win.to_full_screen(remapped_attn.bbox_norm[2], remapped_attn.bbox_norm[3]),
+                    ),
+                    hook_overhead_ms=total_hook_ms,
+                    grid_hw=(0, 0),
+                    pi_grid=(),
+                    target_patch_mass=crop_mass,
+                    layers_sampled=remapped_attn.layers_sampled,
+                    coord_token_count=remapped_attn.coord_token_count,
+                    total_decode_steps=remapped_attn.total_decode_steps,
+                )
+            attn_summary = self._summarize_attention(
+                remapped_attn or pred.attention,
+                (full_x, full_y),
+                True,
+                True,
+                crop_win,
+                crop_res,
+                trigger_reason,
+                override_hook_ms=total_hook_ms,
+                override_target_patch_mass=crop_mass,
+            )
+            return remapped_action, crop_pred.raw_text, attn_summary, infer_ms, generate_ms
+
+        # Crop pass could not produce a valid click: abort if Pass 1 had severe collapse,
+        # otherwise fail-safe back to Pass 1's valid click.
+        if pred.attention.visual_ratio < self._policy.attn_ratio_abort:
+            attn_summary = self._summarize_attention(
+                pred.attention,
+                tuple(parsed["point_norm"]),
+                True,
+                False,
+                crop_win,
+                crop_res,
+                f"{trigger_reason}:crop_invalid_abort",
+                override_hook_ms=total_hook_ms,
+            )
+            return GroundedProposal(
+                status="ungrounded",
+                action=None,
+                logical_px=None,
+                preview_path=None,
+                perm_title="",
+                perm_description="",
+                step_note_zh="",
+                summary_zh="局部复核后仍无法确认视觉目标，未执行点击。",
+                resolution=used_res,
+                escalated=escalated,
+                infer_ms=infer_ms,
+                generate_ms=generate_ms,
+                attention=attn_summary,
+                capture_meta=capture_meta,
+                raw_output=raw_out,
+                _pre_frame=img,
+                _pre_luma=pre_luma,
+            )
+        attn_summary = self._summarize_attention(
+            pred.attention,
+            tuple(parsed["point_norm"]),
+            True,
+            False,
+            crop_win,
+            crop_res,
+            f"{trigger_reason}:crop_fallback_pass1",
+            override_hook_ms=total_hook_ms,
+        )
+        return parsed, raw_out, attn_summary, infer_ms, generate_ms
 
     # ── Entry Point 3 ────────────────────────────────────────────────────────
 
@@ -2138,17 +2220,21 @@ class VisualGroundingHarness:
         if proposal.step_note_zh:
             state._step_history.append(f"已{proposal.step_note_zh}")
 
-        # Dry-run records the approved step without mutating OS state or waiting on a post-action frame.
+        # Dry-run records the approved step without mutating OS state.
+        # In live desktop dry-run (no replay sequence), stop after 1 recorded step instead of
+        # re-capturing an unchanged desktop `max_steps` times.
         if receipt.dry_run or not receipt.executed_live:
-            replay_exhausted = (
-                state._replay_seq is not None and state._replay_cursor >= len(state._replay_seq)
+            should_stop = (
+                True
+                if state._replay_seq is None
+                else (state._replay_cursor >= len(state._replay_seq))
             )
             return StepVerification(
                 effect="dry_run_simulated",
                 roi_changed_ratio=0.0,
                 global_changed_tiles=0,
                 anchor_similarity=1.0,
-                should_stop=replay_exhausted,
+                should_stop=should_stop,
                 spoken_note_zh=f"已完成界面操作，已演练记录{proposal.step_note_zh}。",
             )
 
@@ -2227,11 +2313,7 @@ class VisualGroundingHarness:
                 # Unexpected drastic whole-screen shift away from clicked ROI -> Block0Anchor drift cue
                 state._stagnant_streak = 0
                 state._force_escalate_next = True
-                anchor_target = (
-                    state._anchor.correction_focus or state._anchor.goal
-                    if state._anchor is not None
-                    else ""
-                )
+                anchor_target = self._anchor_target(state)
                 state._recovery_hint = f"画面已明显切换，请围绕初始目标「{anchor_target[:40]}」重新确认控件位置。"
                 return StepVerification(
                     effect="drifted",
@@ -2255,11 +2337,7 @@ class VisualGroundingHarness:
         # Stagnant (ignores 1-tile menu-bar clock / blinking cursor jitter!)
         state._stagnant_streak += 1
         state._force_escalate_next = True
-        anchor_target = (
-            state._anchor.correction_focus or state._anchor.goal
-            if state._anchor is not None
-            else ""
-        )
+        anchor_target = self._anchor_target(state)
         state._recovery_hint = (
             f"上一步点击未引起目标区域变化，请提高精度重新定位初始目标「{anchor_target[:40]}」。"
         )
@@ -2280,18 +2358,31 @@ class VisualGroundingHarness:
 
     # ── Private Helpers ──────────────────────────────────────────────────────
 
+    @staticmethod
+    def _anchor_target(state: GroundingState) -> str:
+        if state._anchor is None:
+            return ""
+        return state._anchor.correction_focus or state._anchor.goal
+
     def _acquire_pre_frame(
         self, req: StepRequest, state: GroundingState
     ) -> tuple[Image.Image, dict[str, Any]]:
-        # Reuse post-action frame cached by verify_step (eliminates redundant screencapture!)
-        if state._last_frame is not None:
+        # Reuse post-action frame cached by verify_step unless caller supplied an explicit override.
+        if state._last_frame is not None and not req.screenshot_override:
             img = state._last_frame
             meta = dict(state._last_capture_meta or {})
             state._last_frame = None
             state._last_capture_meta = None
             return img, meta
 
-        replay_mode = self._screen.is_replay_mode() or bool(req.screenshot_override)
+        if req.screenshot_override:
+            state._last_frame = None
+            state._last_capture_meta = None
+            return self._screen.load_frame(
+                {"image_path": req.screenshot_override, "meta": {"source": "prompt_override"}}
+            )
+
+        replay_mode = self._screen.is_replay_mode()
         if replay_mode:
             if state._replay_seq is None:
                 seq = self._screen.resolve_replay_sequence(req.goal, req.screenshot_override)
@@ -2312,7 +2403,7 @@ class VisualGroundingHarness:
     def _build_anchored_goal(self, goal: str, state: GroundingState) -> str:
         if not state._recovery_hint:
             return goal
-        return f"{goal}\n（复核提示：{state._recovery_hint}）"
+        return f"{goal}{RECOVERY_HINT_PREFIX}{state._recovery_hint}）"
 
     def _prewarmed_crop_resolution(self) -> tuple[int, int]:
         warmed = {self._policy.default_res, self._policy.escalation_res}
@@ -2344,9 +2435,7 @@ class VisualGroundingHarness:
         point_norm: tuple[float, float],
         anchor: Optional[Block0Anchor],
     ) -> CropWindow:
-        if trigger_reason in ("spatial_mismatch", "peak_divergence"):
-            cx, cy = telemetry.peak_norm
-        elif trigger_reason == "low_target_patch_mass":
+        if trigger_reason in ("spatial_mismatch", "peak_divergence", "low_target_patch_mass"):
             cx, cy = telemetry.peak_norm
         elif anchor is not None and anchor.initial_pi_peak is not None:
             cx, cy = anchor.initial_pi_peak
@@ -2364,6 +2453,7 @@ class VisualGroundingHarness:
         crop_res: Optional[tuple[int, int]],
         trigger_reason: Optional[str],
         override_hook_ms: Optional[float] = None,
+        override_target_patch_mass: Optional[float] = None,
     ) -> AttentionGateSummary:
         if telemetry is None:
             return AttentionGateSummary(
@@ -2371,7 +2461,7 @@ class VisualGroundingHarness:
                 peak_norm=None,
                 bbox_norm=None,
                 divergence_norm=None,
-                target_patch_mass=None,
+                target_patch_mass=override_target_patch_mass,
                 gate_triggered=gate_triggered,
                 crop_regrounded=crop_regrounded,
                 crop_window=(crop_win.x0, crop_win.y0, crop_win.x1, crop_win.y1) if crop_win else None,
@@ -2380,13 +2470,14 @@ class VisualGroundingHarness:
                 hook_overhead_ms=override_hook_ms if override_hook_ms is not None else 0.0,
             )
         div: Optional[float] = None
-        patch_mass: Optional[float] = None
+        patch_mass: Optional[float] = override_target_patch_mass
         if point_norm is not None:
             div = round(
                 math.hypot(point_norm[0] - telemetry.peak_norm[0], point_norm[1] - telemetry.peak_norm[1]),
                 2,
             )
-            patch_mass = compute_target_patch_mass(telemetry, point_norm, self._policy.patch_radius_norm)
+            if patch_mass is None:
+                patch_mass = compute_target_patch_mass(telemetry, point_norm, self._policy.patch_radius_norm)
         return AttentionGateSummary(
             visual_ratio=telemetry.visual_ratio,
             peak_norm=telemetry.peak_norm,

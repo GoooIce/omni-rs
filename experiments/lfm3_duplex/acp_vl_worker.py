@@ -747,11 +747,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         predictor = Lfm3VlPredictor(args.model_dir, args.omni_dir, device=args.device)
 
-    source: ScreenCapturePort = MacOsScreenCaptureAdapter(
-        replay_image=args.replay_image,
-        replay_manifest=args.replay_manifest,
-        replay_trajectory=args.replay_trajectory,
-    )
+    if args.replay_manifest is not None or args.replay_image is not None:
+        source: ScreenCapturePort = ReplayScreenAdapter(
+            replay_image=args.replay_image,
+            replay_manifest=args.replay_manifest,
+            replay_trajectory=args.replay_trajectory,
+        )
+    else:
+        source = MacOsScreenCaptureAdapter()
     server = AcpVlWorkerServer(
         predictor=predictor,
         screenshot_source=source,

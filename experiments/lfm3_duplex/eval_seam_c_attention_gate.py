@@ -137,38 +137,18 @@ def run_rope_gqa_parity_test(predictor: vg.Lfm3VlPredictor, sample_step: dict[st
     tok = predictor._tok
     assert model is not None and proc is not None and tok is not None
 
-    img = Image.open(sample_step["image_path"]).convert("RGB").resize((1024, 768), Image.Resampling.LANCZOS)
-    messages = [
-        {"role": "system", "content": [{"type": "text", "text": vg.GUI_SYSTEM_PROMPT}]},
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": img},
-                {"type": "text", "text": f"当前指令：{sample_step['instruction']}"},
-            ],
-        },
-    ]
-    prompt_text = (
-        proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        + '{"action":"'
+    img = Image.open(sample_step["image_path"]).convert("RGB")
+    cpu_inputs, dev_inputs = predictor.prepare_inputs(
+        img, sample_step["instruction"], [], (1024, 768)
     )
-    inputs = proc(images=[img], text=prompt_text, return_tensors="pt")
-    dev_inputs = {
-        k: (
-            v.to(device=predictor.device, dtype=torch.bfloat16)
-            if isinstance(v, torch.Tensor) and torch.is_floating_point(v)
-            else (v.to(device=predictor.device) if isinstance(v, torch.Tensor) else v)
-        )
-        for k, v in inputs.items()
-    }
-    in_len = dev_inputs["input_ids"].shape[1]
+    in_len = int(cpu_inputs["input_ids"].shape[1])
     img_tok_id = int(getattr(model.config, "image_token_id", vg.DEFAULT_IMAGE_TOKEN_ID))
     text_cfg = model.config.text_config
     orig_attn_impl = text_cfg._attn_implementation
 
-    # 1. Production path: SDPA + decode-only GQA hook
+    # 1. Production path: SDPA + decode-only GQA hook (CPU inputs -> zero MPS .item() syncs)
     hook_sdpa = vg._DecodeGqaAttentionHook(
-        model, dev_inputs["input_ids"], dev_inputs.get("image_grid_thw"), torch, image_token_id=img_tok_id
+        model, cpu_inputs["input_ids"], cpu_inputs.get("image_grid_thw"), torch, image_token_id=img_tok_id
     )
     with torch.no_grad(), hook_sdpa:
         out_ids = model.generate(**dev_inputs, max_new_tokens=16, do_sample=False)
@@ -184,7 +164,7 @@ def run_rope_gqa_parity_test(predictor: vg.Lfm3VlPredictor, sample_step: dict[st
     attn_ordinal = {layer_idx: attn_layer_indices.index(layer_idx) for layer_idx in target_layers}
     eager_layers: list[list[np.ndarray]] = [[] for _ in target_layers]
     hook_eager = vg._DecodeGqaAttentionHook(
-        model, dev_inputs["input_ids"], dev_inputs.get("image_grid_thw"), torch, image_token_id=img_tok_id
+        model, cpu_inputs["input_ids"], cpu_inputs.get("image_grid_thw"), torch, image_token_id=img_tok_id
     )
 
     try:
@@ -246,30 +226,8 @@ def run_prefill_latency_delta(predictor: vg.Lfm3VlPredictor, sample_step: dict[s
     out: dict[str, Any] = {}
 
     for res in ((640, 480), (1024, 768)):
-        img = Image.open(sample_step["image_path"]).convert("RGB").resize(res, Image.Resampling.LANCZOS)
-        messages = [
-            {"role": "system", "content": [{"type": "text", "text": vg.GUI_SYSTEM_PROMPT}]},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": img},
-                    {"type": "text", "text": f"当前指令：{sample_step['instruction']}"},
-                ],
-            },
-        ]
-        prompt_text = (
-            proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-            + '{"action":"'
-        )
-        inputs = proc(images=[img], text=prompt_text, return_tensors="pt")
-        dev_inputs = {
-            k: (
-                v.to(device=predictor.device, dtype=torch.bfloat16)
-                if isinstance(v, torch.Tensor) and torch.is_floating_point(v)
-                else (v.to(device=predictor.device) if isinstance(v, torch.Tensor) else v)
-            )
-            for k, v in inputs.items()
-        }
+        img = Image.open(sample_step["image_path"]).convert("RGB")
+        cpu_inputs, dev_inputs = predictor.prepare_inputs(img, sample_step["instruction"], [], res)
         img_tok_id = int(getattr(model.config, "image_token_id", vg.DEFAULT_IMAGE_TOKEN_ID))
 
         # Warmup 2 iterations
@@ -289,7 +247,7 @@ def run_prefill_latency_delta(predictor: vg.Lfm3VlPredictor, sample_step: dict[s
                 off_ms.append((time.perf_counter() - t0) * 1000.0)
 
                 hook = vg._DecodeGqaAttentionHook(
-                    model, dev_inputs["input_ids"], dev_inputs.get("image_grid_thw"), torch, image_token_id=img_tok_id
+                    model, cpu_inputs["input_ids"], cpu_inputs.get("image_grid_thw"), torch, image_token_id=img_tok_id
                 )
                 predictor._sync()
                 t1 = time.perf_counter()
@@ -331,26 +289,41 @@ def eval_arm_with_harness(
             state = vg.GroundingState()
             state._step_history = list(st.get("history") or [])
 
-            if capture_attention_override is not None and not policy.attention_gate_enabled:
-                # Hook-only telemetry collection mode (zero crop retries)
+            # Route ALL arms (including baseline_* with attention_gate_enabled=False) through
+            # `VisualGroundingHarness.propose_step` (no direct predictor bypass or private calls).
+            # Only `--calibrate-only` uses `capture_attention_override=True` with gate disabled.
+            if capture_attention_override is True and not policy.attention_gate_enabled:
                 pred = predictor.predict_with_attention(
                     img,
                     st["instruction"],
                     state._step_history,
                     resolution,
-                    capture_attention=capture_attention_override,
+                    capture_attention=True,
                 )
                 parsed = vg.parse_gui_action(pred.raw_text)
-                attn_summary = harness._summarize_attention(
-                    pred.attention,
-                    tuple(parsed["point_norm"]) if parsed.get("point_norm") else None,
-                    False,
-                    False,
-                    None,
-                    None,
-                    None,
-                )
+                pt = tuple(parsed["point_norm"]) if parsed.get("point_norm") else None
+                tel = pred.attention
+                attn_dict = {
+                    "visual_ratio": tel.visual_ratio if tel else None,
+                    "peak_norm": list(tel.peak_norm) if tel else None,
+                    "bbox_norm": list(tel.bbox_norm) if tel else None,
+                    "divergence_norm": (
+                        round(math.hypot(pt[0] - tel.peak_norm[0], pt[1] - tel.peak_norm[1]), 2)
+                        if (tel and pt)
+                        else None
+                    ),
+                    "target_patch_mass": (
+                        vg.compute_target_patch_mass(tel, pt, policy.patch_radius_norm) if (tel and pt) else None
+                    ),
+                    "gate_triggered": False,
+                    "crop_regrounded": False,
+                    "crop_window": None,
+                    "crop_resolution": None,
+                    "trigger_reason": None,
+                    "hook_overhead_ms": tel.hook_overhead_ms if tel else 0.0,
+                }
                 infer_ms = pred.elapsed_ms
+                generate_ms = pred.generate_ms if pred.generate_ms is not None else pred.elapsed_ms
                 raw_out = pred.raw_text
             else:
                 req = vg.StepRequest(
@@ -360,16 +333,18 @@ def eval_arm_with_harness(
                 )
                 prop = harness.propose_step(req, state)
                 parsed = prop.action if prop.action is not None else vg.parse_gui_action(prop.raw_output)
-                attn_summary = prop.attention
+                attn_dict = prop.attention.to_trace_dict()
                 infer_ms = prop.infer_ms
+                generate_ms = prop.generate_ms
                 raw_out = prop.raw_output
 
             ev = score_step(st, parsed)
             ev["latency_ms"] = infer_ms
+            ev["generate_ms"] = generate_ms
             ev["raw_output"] = raw_out
             ev["instruction"] = st["instruction"]
             ev["target_key"] = st["target_key"]
-            ev["attention"] = attn_summary.to_trace_dict()
+            ev["attention"] = attn_dict
             step_recs.append(ev)
 
         all_hit = all(s["exact_hit"] for s in step_recs)
@@ -397,6 +372,7 @@ def eval_arm_with_harness(
     corr_steps = [s for s in all_steps if s["is_correction"]]
     center_errs = [s["center_err_px"] for s in click_steps if s["center_err_px"] is not None]
     latencies = [s["latency_ms"] for s in all_steps]
+    gen_latencies = [s["generate_ms"] for s in all_steps]
     hook_ms = [
         s["attention"]["hook_overhead_ms"]
         for s in all_steps
@@ -475,6 +451,8 @@ def eval_arm_with_harness(
         "crop_regrounded_count": len(regrounded),
         "hook_overhead_median_ms": round(float(np.median(hook_ms)), 3) if hook_ms else 0.0,
         "hook_overhead_p95_ms": round(float(np.percentile(hook_ms, 95)), 3) if hook_ms else 0.0,
+        "generate_latency_median_ms": round(float(np.median(gen_latencies)), 2),
+        "generate_latency_p95_ms": round(float(np.percentile(gen_latencies, 95)), 2),
         "step_latency_median_ms": round(float(np.median(latencies)), 2),
         "step_latency_p95_ms": round(float(np.percentile(latencies, 95)), 2),
         "failure_breakdown": dict(fail_counts),
@@ -514,15 +492,17 @@ def write_markdown_report(results: dict[str, Any], out_md: Path) -> None:
         "",
         f"- `config._attn_implementation`: `{p['sdpa_impl_verified']}` (untouched during prefill & decode)",
         f"- Target `full_attention` layers: `{p['target_layers']}`",
-        f"- Max abs diff vs reference `eager` visual attention weights: **`{p['max_abs_diff_vis_weights']}`** (`< 1e-3`: **{p['parity_pass_lt_1e3']}**)",
-        f"- Max abs diff on `r_t`: **`{p['max_abs_diff_r_t']}`**",
+        f"- Same-pass exact RoPE/GQA parity (`hook-on-eager` vs reference `eager` visual weights): max abs diff **`{p['max_abs_diff_vis_weights']}`** (`< 1e-3`: **{p['parity_pass_lt_1e3']}**), mean abs diff `{p['mean_abs_diff_vis_weights']}`, `r_t` max abs diff **`{p['max_abs_diff_r_t']}`**",
+        f"- Cross-kernel bf16 check (`sdpa` hook vs separate `eager` pass): mean abs diff `{p['cross_kernel_sdpa_vs_eager_mean_diff']}`, max abs diff `{p['cross_kernel_sdpa_vs_eager_max_diff']}`",
         f"- Prefill median latency delta (`640×480`): `{prefill['640x480']['prefill_off_median_ms']} ms` → `{prefill['640x480']['prefill_on_median_ms']} ms` (**`{prefill['640x480']['prefill_delta_ms']:+.2f} ms`**)",
         f"- Prefill median latency delta (`1024×768`): `{prefill['1024x768']['prefill_off_median_ms']} ms` → `{prefill['1024x768']['prefill_on_median_ms']} ms` (**`{prefill['1024x768']['prefill_delta_ms']:+.2f} ms`**)",
         "",
         "## 2. 20-Trajectory (81-Step) Apple M5 Max MPS A/B Table",
         "",
-        "| Arm | Strict JSON | 20-Traj E2E | Click BBox | Median / Mean px Err | Correction (Traps) | Trigger Rate | Hook Overhead med / p95 (ms) | Step Latency med / p95 (ms) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "Note: `Step Latency` is honest end-to-end `infer_ms` including both `model.generate()` (`Generate med/p95`) and `hook.build_telemetry()` (`Hook med/p95`).",
+        "",
+        "| Arm | Strict JSON | 20-Traj E2E | Click BBox | Median / Mean px Err | Correction (Traps) | Trigger Rate | Hook med / p95 (ms) | Generate med / p95 (ms) | Total Step med / p95 (ms) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key in ("baseline_1024x768", "seam_c_1024x768", "baseline_640x480", "seam_c_640x480"):
         if key not in arms:
@@ -536,6 +516,7 @@ def write_markdown_report(results: dict[str, Any], out_md: Path) -> None:
             f"{s['correction_hits']}/{s['correction_count']} ({s['correction_distractor_trap_count']}) | "
             f"{s['gate_trigger_rate_pct']:.2f}% ({s['gate_trigger_count']}/81) | "
             f"{s['hook_overhead_median_ms']:.3f} / {s['hook_overhead_p95_ms']:.3f} ms | "
+            f"{s['generate_latency_median_ms']:.2f} / {s['generate_latency_p95_ms']:.2f} ms | "
             f"{s['step_latency_median_ms']:.2f} / {s['step_latency_p95_ms']:.2f} ms |"
         )
     lines.append("")
@@ -630,7 +611,6 @@ def main() -> int:
             manifest,
             resolution=res,
             policy=base_pol,
-            capture_attention_override=False,
         )
         arms[f"seam_c_{res[0]}x{res[1]}"] = eval_arm_with_harness(
             f"seam_c_{res[0]}x{res[1]}",

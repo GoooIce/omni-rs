@@ -804,6 +804,23 @@ class TestSeamCVisualGroundingHarness(unittest.TestCase):
         self.assertEqual(prop.action["point_norm"], [300.0, 200.0])
         self.assertEqual(prop.logical_px, (384, 160))
 
+        # Regression check (Standards Blocking #1): post-crop target_patch_mass MUST equal
+        # crop-local mass around crop-local (750, 250), NOT crop-local pi_grid integrated
+        # around full-screen (300, 200)!
+        crop_tel = worker.AttentionTelemetry(
+            visual_ratio=0.48,
+            peak_norm=(750.0, 250.0),
+            bbox_norm=(700.0, 200.0, 800.0, 300.0),
+            hook_overhead_ms=0.12,
+            grid_hw=(15, 20),
+            pi_grid=pi_pass2,
+        )
+        expected_crop_local_mass = worker.compute_target_patch_mass(crop_tel, (750.0, 250.0), 95.0)
+        wrong_full_screen_mass = worker.compute_target_patch_mass(crop_tel, (300.0, 200.0), 95.0)
+        self.assertGreater(expected_crop_local_mass or 0.0, 0.4)
+        self.assertLess(wrong_full_screen_mass or 1.0, 0.05)
+        self.assertEqual(prop.attention.target_patch_mass, expected_crop_local_mass)
+
     def test_crop_acceptance_guard_rejects_degraded_crop_and_keeps_pass1(self) -> None:
         frame = Image.new("RGB", (1024, 768), (240, 240, 240))
         # Pass 1 has healthy r_t=0.45, low target_patch_mass=0.020, high divergence -> triggers crop.
@@ -1035,32 +1052,92 @@ class TestSeamCVisualGroundingHarness(unittest.TestCase):
         self.assertEqual(len(predictor.calls), 1)
 
         # 2. _DecodeGqaAttentionHook fails open gracefully when model layer topology does not match
+        #    (Standards Blocking #3: _FakeIds has numel() > 0 so __enter__ actually enters layers!)
         import visual_grounding as vg
 
         class _BrokenModel:
             config = type("Cfg", (), {"text_config": type("TC", (), {"layer_types": ["full_attention"]})()})()
-            model = None  # broken topology
+            model = None  # broken topology -> AttributeError on self._model.model.language_model.layers
+
+        class _Scalar:
+            def __init__(self, v: int) -> None:
+                self._v = v
+
+            def item(self) -> int:
+                return self._v
+
+        class _FakeVisPos:
+            def __init__(self, vals: list[int]) -> None:
+                self._vals = vals
+
+            def squeeze(self, _d: int):
+                return self
+
+            def numel(self) -> int:
+                return len(self._vals)
+
+            def __getitem__(self, idx: int):
+                return _Scalar(self._vals[idx])
 
         class _FakeIds:
-            def __getitem__(self, _idx):
+            shape = (1, 16)
+
+            def __getitem__(self, _idx: int):
                 return self
 
-            def __eq__(self, _other):
+            def __eq__(self, _other: object):
                 return self
 
-            def nonzero(self, as_tuple=False):
-                return self
-
-            def squeeze(self, _d):
-                return self
-
-            def numel(self):
-                return 0
+            def nonzero(self, as_tuple: bool = False):
+                return _FakeVisPos([4, 5, 6, 7])
 
         hook = vg._DecodeGqaAttentionHook(_BrokenModel(), _FakeIds(), None, None)
+        self.assertEqual(hook._num_vis, 4)
+        self.assertTrue(hook._vis_contiguous)
         with hook:
             pass
+        self.assertIsNotNone(hook._failed_error)
+        self.assertFalse(hook._active)
+        self.assertEqual(hook._handles, [])
         self.assertIsNone(hook.build_telemetry(["click"]))
+
+        # 3. __exit__ clears stashed buffers even when an exception occurs inside the with-block
+        hook._q_steps[hook.target_layers[0]].append("dummy_q")
+        hook._pos_steps.append(("cos", "sin"))
+        hook._pkv = "dummy_pkv"
+        with self.assertRaises(RuntimeError):
+            with hook:
+                raise RuntimeError("boom")
+        self.assertEqual(hook._q_steps[hook.target_layers[0]], [])
+        self.assertEqual(hook._pos_steps, [])
+        self.assertIsNone(hook._pkv)
+
+    def test_screenshot_override_not_shadowed_by_last_frame_and_recovery_hint_not_reparsed(self) -> None:
+        # 1. Explicit screenshot_override takes precedence over cached state._last_frame
+        with tempfile.TemporaryDirectory() as td:
+            override_path = Path(td) / "override.png"
+            Image.new("RGB", (320, 240), (10, 200, 10)).save(override_path)
+            cached_img = Image.new("RGB", (1024, 768), (240, 240, 240))
+            predictor = worker.MockVlPredictor(['{"action":"click","point":[500,500]}'])
+            harness = worker.VisualGroundingHarness(
+                predictor,
+                worker.ReplayScreenAdapter(frames=[cached_img]),
+                worker.GroundingPolicy(preview_dir=None),
+            )
+            state = worker.GroundingState(_last_frame=cached_img, _last_capture_meta={"source": "cached"})
+            prop = harness.propose_step(
+                worker.StepRequest("s-ovr", 2, "点击按钮", screenshot_override=str(override_path)),
+                state,
+            )
+            self.assertEqual(prop.status, "proposed")
+            self.assertEqual(predictor.calls[0]["image_size"], [320, 240])
+            self.assertEqual(prop.capture_meta.get("source"), "prompt_override")
+
+        # 2. extract_correction_focus ignores appended Step 2+ recovery hints
+        anchored = "在设置里别点 Cancel，改点 Apply\n（复核提示：上一步点击未引起变化，请重新定位「别点 Cancel，改点 Apply」。）"
+        self.assertIsNone(worker.extract_correction_focus(anchored))
+        anchored2 = "在系统settings里打开wi-fi，点高级配置进入proxy,别点cancel，改点apply保存\n（复核提示：上一步点击未引起变化，请重新定位「别点cancel，改点apply保存」。）"
+        self.assertEqual(worker.extract_correction_focus(anchored2), "别点cancel，改点apply保存")
 
     def test_structural_safety_harness_cannot_invoke_live_executor(self) -> None:
         import inspect
