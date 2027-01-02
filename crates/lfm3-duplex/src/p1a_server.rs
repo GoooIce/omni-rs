@@ -146,6 +146,9 @@ pub struct DuplexRuntimeConfig {
     pub voiceprint: Option<PathBuf>,
     /// Optional Burn CPU `flex` `.safetensors` speaker encoder (`--speaker-model <path>`).
     pub speaker_model: Option<PathBuf>,
+    /// Optional opt-in resident Python MPS `Causal Vocos V2` waveform sidecar configuration.
+    /// Defaults to `None` (native `LiquidCodec`).
+    pub vocoder_sidecar: Option<crate::vocos_sidecar::VocosSidecarConfig>,
 }
 
 /// Thin WebSocket transport bind configuration for `lfm3-duplex serve-p1a`.
@@ -203,6 +206,8 @@ pub struct P1aHostServices {
     pub flywheel_audio_max_mb: u64,
     pub harness: Arc<ExecutionHarness>,
     pub policy: RuntimePolicyHook,
+    pub vocoder_backend: &'static str,
+    pub vocoder_degraded_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for P1aHostServices {
@@ -221,6 +226,8 @@ impl Default for P1aHostServices {
             flywheel_audio_max_mb: DEFAULT_FLYWHEEL_AUDIO_MAX_MB,
             harness: ExecutionHarness::shared_default(),
             policy: RuntimePolicyHook::Noop,
+            vocoder_backend: "liquid_codec",
+            vocoder_degraded_flag: None,
         }
     }
 }
@@ -1017,6 +1024,7 @@ fn bootstrap_p1a_runtime(
         voice_mem,
         voiceprint,
         speaker_model,
+        vocoder_sidecar,
     } = config;
     #[cfg(not(feature = "native"))]
     let _ = (asr_sidecar_backend, asr_sidecar_isolation);
@@ -1099,11 +1107,32 @@ fn bootstrap_p1a_runtime(
         &startup_harness,
     );
 
+    let vocoder_client = if let Some(vocoder_cfg) = vocoder_sidecar {
+        let client = Arc::new(crate::vocos_sidecar::SubprocessVocosV2Client::spawn(
+            vocoder_cfg,
+        )?);
+        let st = client.stats();
+        eprintln!(
+            "[lfm3-duplex {banner_tag}] Spawned Vocos V2 sidecar (pid={}, device={}, sr={}Hz, hidden_dim={}, params={:.2}M, warmup={:.1}ms)",
+            st.child_pid, st.device, st.sample_rate, st.hidden_dim, st.params_m, st.warmup_ms,
+        );
+        Some(client)
+    } else {
+        None
+    };
+    let vocoder_backend_label: &'static str = if vocoder_client.is_some() {
+        "vocos_v2_sidecar"
+    } else {
+        "liquid_codec"
+    };
+    let vocoder_degraded_flag = vocoder_client.as_ref().map(|client| client.degraded_flag());
+
     let worker_model_dir = model_dir.clone();
     let worker_gates_path = gates_path.clone();
     let worker_device = device;
     let worker_run_spec = run_spec.clone();
     let worker_harness = Arc::clone(&startup_harness);
+    let worker_vocoder_client = vocoder_client.clone();
 
     thread::Builder::new()
         .name("lfm3-duplex-p1a-gpu".into())
@@ -1117,13 +1146,14 @@ fn bootstrap_p1a_runtime(
                 worker_harness.name(),
                 worker_harness.short_fingerprint(),
             );
-            let mut engine = match P1aDuplexEngine::load_with_harness(
+            let mut engine = match P1aDuplexEngine::load_with_harness_and_vocoder(
                 &worker_model_dir,
                 &worker_gates_path,
                 worker_precision,
                 &worker_device,
                 worker_policy,
                 worker_harness,
+                worker_vocoder_client,
             ) {
                 Ok(engine) => engine,
                 Err(err) => {
@@ -1425,6 +1455,8 @@ fn bootstrap_p1a_runtime(
         flywheel_audio_max_mb: flywheel_audio_max_mb.max(1),
         harness: startup_harness,
         policy: runtime_policy,
+        vocoder_backend: vocoder_backend_label,
+        vocoder_degraded_flag,
     };
     let session: Arc<dyn SessionPort> =
         Arc::new(WorkerSessionPort::from_channel(cmd_tx, runtime_stats));
@@ -2233,10 +2265,14 @@ mod tests {
             "harness_reload_count",
             "harness_last_reload_status",
             "harness_last_reload_error",
+            "vocoder_backend",
+            "vocoder_degraded",
         ]
         .into_iter()
         .collect();
         assert_eq!(health_keys, expected_health_keys);
+        assert_eq!(health["vocoder_backend"], "liquid_codec");
+        assert_eq!(health["vocoder_degraded"], false);
         assert_eq!(
             health["harness_fingerprint"],
             ExecutionHarness::shared_default().fingerprint()
@@ -2325,6 +2361,7 @@ mod tests {
                 voice_mem: None,
                 voiceprint: None,
                 speaker_model: None,
+                vocoder_sidecar: None,
             },
             transport: WebSocketServeConfig {
                 host: "127.0.0.1".into(),

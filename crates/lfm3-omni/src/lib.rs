@@ -39,6 +39,10 @@ pub use rekey::{
     UnrolledStage, UnrolledStep, VIEW_EDIT_FORMAT_NAME, VIEW_EDIT_FORMAT_VERSION, ViewEditSpec,
     export_internalized_checkpoint, verify_safetensors_byte_check,
 };
-pub use speech_synth::{PcmMode, SpeechSynthStream, SynthChunk, SynthStreamConfig};
+pub use speech_synth::{
+    HiddenProbeMode, HostWaveformBatch, LatentSteering, LiquidCodecWaveformAdapter, PcmMode,
+    RenderedWaveform, SpeechSynthStream, StreamEpoch, SynthChunk, SynthStreamConfig, WaveformBatch,
+    WaveformCapabilities, WaveformError, WaveformInputKind, WaveformPort,
+};
 pub use text::{TextCache, TextCacheSnapshot, TextModel};
 pub use vision::{VisionPatchBackup, box_resample_patchifier};

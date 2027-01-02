@@ -12,13 +12,14 @@ use clap::{Parser, Subcommand};
 use lfm3_duplex::{
     AUDIO_OUT_SAMPLE_RATE, AcpConfig, BackendDelegationConfig, CODEBOOKS_PER_FRAME,
     DEFAULT_ACP_TIMEOUT_SECS, DEFAULT_BACKEND_BASE_URL, DEFAULT_BACKEND_MODEL,
-    DEFAULT_BACKEND_TIMEOUT_SECS, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
+    DEFAULT_BACKEND_TIMEOUT_SECS, DEFAULT_VOCOS_SIDECAR_SCRIPT, DEFAULT_VPIO_PLAYBACK_BUFFER_MS,
     DEFAULT_VPIO_UPLINK_CAPACITY_CHUNKS, DuplexContract, DuplexRuntimeConfig, ExecutionHarness,
     ExecutionHarnessError, FrontModelPolicy, FrontModelSpec, HarnessReplayOptions,
     LiveMicConditionerConfig, LiveNativeConfig, LiveNativeTransportConfig, MacOsAecMode,
-    MacOsVpioConfig, MockSidecarOptions, P1aDuplexEngine, P1aRunSpec, P1aServerConfig,
-    R2t2SidecarBackend, R2t2SidecarIsolation, VoiceprintProfile, WebSocketServeConfig, live_native,
-    load_episodes_jsonl, replay_flywheel_path, run_r2t2_sidecar_worker, serve_p1a,
+    MacOsVpioConfig, MockSidecarOptions, MockVocosWorkerOptions, P1aDuplexEngine, P1aRunSpec,
+    P1aServerConfig, R2t2SidecarBackend, R2t2SidecarIsolation, SubprocessVocosV2Client,
+    VocosSidecarConfig, VoiceprintProfile, WebSocketServeConfig, live_native, load_episodes_jsonl,
+    replay_flywheel_path, run_mock_vocos_sidecar_worker, run_r2t2_sidecar_worker, serve_p1a,
     summarize_p1a_outputs, transcribe_24k_batch_with_stock_lfm3,
     validate_front_model_spec_with_policy,
 };
@@ -87,6 +88,23 @@ enum Command {
     /// `Confucius4-R2T2` in an isolated OS process with its own Metal command queue.
     #[command(hide = true)]
     AsrSidecarWorker(AsrSidecarWorkerArgs),
+    /// Internal zero-Python OS-pipe mock worker for Vocos V2 sidecar lifecycle tests.
+    #[command(hide = true)]
+    VocosMockWorker(VocosMockWorkerArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct VocosMockWorkerArgs {
+    #[arg(long, hide = true)]
+    pollute_stdout: bool,
+    #[arg(long, hide = true)]
+    crash_after_renders: Option<usize>,
+    #[arg(long, hide = true)]
+    hang_on_render: Option<usize>,
+    #[arg(long, hide = true)]
+    hang_startup: bool,
+    #[arg(long, hide = true)]
+    bad_epoch_on_render: Option<usize>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -193,6 +211,32 @@ struct EvalP1aArgs {
     /// Shared P1a inference, clause-audio, seed, and front-model policy options.
     #[command(flatten)]
     run_spec: P1aRunSpec,
+    /// Opt-in Vocos V2 sidecar executable (e.g. `.venv/bin/python`). Off by default (`LiquidCodec`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_sidecar_cmd: Option<PathBuf>,
+    /// Worker script passed to `--vocoder-sidecar-cmd` (defaults to `experiments/lfm3_duplex/vocos_v2_sidecar_worker.py`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_sidecar_script: Option<PathBuf>,
+    /// Repeatable extra argument forwarded to the Vocos V2 sidecar worker.
+    #[arg(
+        long = "vocoder-sidecar-arg",
+        value_name = "ARG",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    vocoder_sidecar_args: Vec<String>,
+    /// Optional Vocos V2 `.safetensors` weights file (e.g. `best_post_gan.safetensors`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_weights: Option<PathBuf>,
+    /// Device for the Vocos V2 sidecar (`auto`, `mps`, `cuda`, `cpu`).
+    #[arg(long, default_value = "auto")]
+    vocoder_device: String,
+    /// Precision for the Vocos V2 sidecar (`bf16` or `fp32`).
+    #[arg(long, default_value = "bf16")]
+    vocoder_dtype: String,
+    /// Per-chunk RPC timeout in ms for the Vocos V2 sidecar (default: 500).
+    #[arg(long, default_value_t = 500)]
+    vocoder_chunk_timeout_ms: u64,
 }
 
 /// Shared CLI runtime arguments flattened identically into `serve-p1a` and `live-native`.
@@ -294,6 +338,56 @@ struct SharedDuplexRuntimeArgs {
     /// before advertising `READY` (default: false).
     #[arg(long)]
     acp_prewarm: bool,
+    /// Opt-in Vocos V2 sidecar executable (e.g. `.venv/bin/python`). Off by default (`LiquidCodec`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_sidecar_cmd: Option<PathBuf>,
+    /// Worker script passed to `--vocoder-sidecar-cmd` (defaults to `experiments/lfm3_duplex/vocos_v2_sidecar_worker.py`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_sidecar_script: Option<PathBuf>,
+    /// Repeatable extra argument forwarded to the Vocos V2 sidecar worker.
+    #[arg(
+        long = "vocoder-sidecar-arg",
+        value_name = "ARG",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    vocoder_sidecar_args: Vec<String>,
+    /// Optional Vocos V2 `.safetensors` weights file (e.g. `best_post_gan.safetensors`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_weights: Option<PathBuf>,
+    /// Device for the Vocos V2 sidecar (`auto`, `mps`, `cuda`, `cpu`).
+    #[arg(long, default_value = "auto")]
+    vocoder_device: String,
+    /// Precision for the Vocos V2 sidecar (`bf16` or `fp32`).
+    #[arg(long, default_value = "bf16")]
+    vocoder_dtype: String,
+    /// Per-chunk RPC timeout in ms for the Vocos V2 sidecar (default: 500).
+    #[arg(long, default_value_t = 500)]
+    vocoder_chunk_timeout_ms: u64,
+}
+
+fn build_optional_vocoder_sidecar_config(
+    cmd: Option<PathBuf>,
+    script: Option<PathBuf>,
+    extra_args: Vec<String>,
+    weights: Option<PathBuf>,
+    device: String,
+    dtype: String,
+    chunk_timeout_ms: u64,
+) -> Option<VocosSidecarConfig> {
+    if cmd.is_none() && weights.is_none() && script.is_none() {
+        return None;
+    }
+    Some(VocosSidecarConfig {
+        command: cmd.unwrap_or_else(|| PathBuf::from("python3")),
+        script_path: Some(script.unwrap_or_else(|| PathBuf::from(DEFAULT_VOCOS_SIDECAR_SCRIPT))),
+        weights_path: weights,
+        extra_args,
+        device,
+        dtype,
+        chunk_timeout: std::time::Duration::from_millis(chunk_timeout_ms.max(10)),
+        ..VocosSidecarConfig::default()
+    })
 }
 
 impl SharedDuplexRuntimeArgs {
@@ -302,6 +396,15 @@ impl SharedDuplexRuntimeArgs {
         let device = self.run_spec.resolve_device()?;
         let precision = self.run_spec.precision_value();
         precision.validate_device(&device)?;
+        let vocoder_sidecar = build_optional_vocoder_sidecar_config(
+            self.vocoder_sidecar_cmd,
+            self.vocoder_sidecar_script,
+            self.vocoder_sidecar_args,
+            self.vocoder_weights,
+            self.vocoder_device,
+            self.vocoder_dtype,
+            self.vocoder_chunk_timeout_ms,
+        );
         Ok(DuplexRuntimeConfig {
             model_dir: self.model,
             gates_path: self.gates,
@@ -339,6 +442,7 @@ impl SharedDuplexRuntimeArgs {
             voice_mem: self.voice_mem,
             voiceprint: self.voiceprint,
             speaker_model: self.speaker_model,
+            vocoder_sidecar,
         })
     }
 }
@@ -646,6 +750,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
             run_r2t2_sidecar_worker(mock)?;
         }
+        Command::VocosMockWorker(args) => {
+            run_mock_vocos_sidecar_worker(MockVocosWorkerOptions {
+                pollute_stdout: args.pollute_stdout,
+                crash_after_renders: args.crash_after_renders,
+                hang_on_render: args.hang_on_render,
+                hang_startup: args.hang_startup,
+                bad_epoch_on_render: args.bad_epoch_on_render,
+            })?;
+        }
     }
     Ok(())
 }
@@ -705,6 +818,20 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
     let precision = args.run_spec.precision_value();
     precision.validate_device(&device)?;
 
+    let vocoder_client = if let Some(cfg) = build_optional_vocoder_sidecar_config(
+        args.vocoder_sidecar_cmd,
+        args.vocoder_sidecar_script,
+        args.vocoder_sidecar_args,
+        args.vocoder_weights,
+        args.vocoder_device,
+        args.vocoder_dtype,
+        args.vocoder_chunk_timeout_ms,
+    ) {
+        Some(std::sync::Arc::new(SubprocessVocosV2Client::spawn(cfg)?))
+    } else {
+        None
+    };
+
     let load_t0 = Instant::now();
     eprintln!(
         "[lfm3-duplex/p1a] Loading model={} gates={} ({precision:?}, device={device:?}, policy={policy}, harness={}#{})",
@@ -713,13 +840,14 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
         harness.name(),
         harness.short_fingerprint(),
     );
-    let mut engine = P1aDuplexEngine::load_with_harness(
+    let mut engine = P1aDuplexEngine::load_with_harness_and_vocoder(
         &args.model,
         &args.gates,
         precision,
         &device,
         policy,
         harness,
+        vocoder_client,
     )?;
     engine.apply_run_spec(&args.run_spec)?;
     eprintln!(
@@ -1513,12 +1641,70 @@ mod tests {
             !parsed_default.acp_enabled,
             "omitted acp_enabled must default to false"
         );
+        assert_eq!(parsed_default.vocoder_backend, "liquid_codec");
+        assert!(!parsed_default.vocoder_degraded);
 
         health_json["tool_count"] = serde_json::json!(4);
         health_json["acp_enabled"] = serde_json::json!(true);
+        health_json["vocoder_backend"] = serde_json::json!("vocos_v2_sidecar");
+        health_json["vocoder_degraded"] = serde_json::json!(true);
         let parsed: lfm3_duplex::P1aHealthResponse =
             serde_json::from_value(health_json).expect("deserialize health with acp_enabled");
         assert!(parsed.acp_enabled);
+        assert_eq!(parsed.vocoder_backend, "vocos_v2_sidecar");
+        assert!(parsed.vocoder_degraded);
+
+        // Verify opt-in --vocoder-sidecar-* flags default to off (LiquidCodec) and parse cleanly.
+        let Command::ServeP1a(def_voc) = Cli::try_parse_from(["lfm3-duplex", "serve-p1a"])
+            .expect("parse serve-p1a default vocoder")
+            .command
+        else {
+            panic!("expected ServeP1a");
+        };
+        assert!(
+            def_voc
+                .runtime
+                .into_runtime_config()
+                .unwrap()
+                .vocoder_sidecar
+                .is_none()
+        );
+        let Command::ServeP1a(custom_voc) = Cli::try_parse_from([
+            "lfm3-duplex",
+            "serve-p1a",
+            "--vocoder-sidecar-cmd",
+            "/venv/bin/python",
+            "--vocoder-weights",
+            "/weights/best_post_gan.safetensors",
+            "--vocoder-device",
+            "mps",
+            "--vocoder-dtype",
+            "bf16",
+            "--vocoder-chunk-timeout-ms",
+            "350",
+            "--vocoder-sidecar-arg",
+            "--random-weights-test",
+        ])
+        .expect("parse serve-p1a vocoder flags")
+        .command
+        else {
+            panic!("expected ServeP1a");
+        };
+        let voc_cfg = custom_voc
+            .runtime
+            .into_runtime_config()
+            .unwrap()
+            .vocoder_sidecar
+            .expect("vocoder_sidecar enabled");
+        assert_eq!(voc_cfg.command, PathBuf::from("/venv/bin/python"));
+        assert_eq!(
+            voc_cfg.weights_path,
+            Some(PathBuf::from("/weights/best_post_gan.safetensors"))
+        );
+        assert_eq!(voc_cfg.device, "mps");
+        assert_eq!(voc_cfg.dtype, "bf16");
+        assert_eq!(voc_cfg.chunk_timeout, std::time::Duration::from_millis(350));
+        assert_eq!(voc_cfg.extra_args, vec!["--random-weights-test"]);
     }
 
     #[test]

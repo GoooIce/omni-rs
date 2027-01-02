@@ -44,6 +44,7 @@ mod tool_router;
 mod tool_runtime;
 pub mod transcriber;
 pub mod turn_core;
+pub mod vocos_sidecar;
 pub mod voice_mem_hook;
 
 pub use audio_transport::{
@@ -214,6 +215,11 @@ pub use turn_core::{
     TimrMetricsSnapshot, ToolObservation, TranscriptSource, TransportEgress, TransportIngress,
     TurnCoreConfig, TurnDelta, TurnEffect, TurnEpoch, TurnEvent, TurnPolicyHook, TurnSnapshot,
     TurnStateCore, TurnTransitionEvent, fold_ledger, parse_flywheel_jsonl_to_records,
+};
+pub use vocos_sidecar::{
+    DEFAULT_VOCOS_CHUNK_TIMEOUT, DEFAULT_VOCOS_SIDECAR_SCRIPT, DEFAULT_VOCOS_STARTUP_TIMEOUT,
+    FailOpenWaveformAdapter, MockVocosWorkerOptions, SubprocessVocosV2Client,
+    SubprocessVocosV2Stream, VocosSidecarConfig, VocosSidecarStats, run_mock_vocos_sidecar_worker,
 };
 pub use voice_mem_hook::{
     DEFAULT_MAX_ENTRIES_PER_HEMISPHERE, DEFAULT_VOICEMEM_MAX_TOTAL_CHARS, EntityFactEntry,

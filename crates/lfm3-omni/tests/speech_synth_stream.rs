@@ -2,14 +2,19 @@ use burn::tensor::{Device, Tensor, TensorData};
 #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 use omni_lfm3::speech_synth::{gpu_readback_counter, reset_gpu_readback_counter};
 use omni_lfm3::{
-    Error, PcmMode, Precision, SpeechSynthStream, SynthStreamConfig,
+    Error, HiddenProbeMode, LatentSteering, PcmMode, Precision, RenderedWaveform,
+    SpeechSynthStream, StreamEpoch, SynthStreamConfig, WaveformBatch, WaveformCapabilities,
+    WaveformError, WaveformInputKind, WaveformPort,
     codec::{Codec, CodecConfig},
     config::{RopeConfig, TextConfig},
     depth::{DepthConfig, DepthDecoder},
     sampling::AudioSampling,
 };
 use omni_r2t2::{Result, tensor::Embedding, weights::WeightSource};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 struct SyntheticSynthWeights {
     num_codebooks: usize,
@@ -271,6 +276,23 @@ impl TestRig {
         .unwrap()
     }
 
+    fn stream_with(
+        &self,
+        cfg: SynthStreamConfig,
+        waveform: Box<dyn WaveformPort>,
+    ) -> SpeechSynthStream {
+        SpeechSynthStream::from_parts_with(
+            &self.depth,
+            &self.codec,
+            self.codebook_embedding.clone(),
+            self.schedule.clone(),
+            self.audio_eos_code,
+            cfg,
+            waveform,
+        )
+        .unwrap()
+    }
+
     fn normal_hidden(&self, frame_idx: usize) -> Tensor<3> {
         let mut v = vec![0.0_f32; self.text_hidden];
         v[0] = -4.0; // strongly negative axis-0 -> guarantees non-EOS
@@ -318,6 +340,7 @@ fn speech_synth_stream_cpu_streaming_vs_deferred_and_state_invariants() {
         reveal_order: Some((0..12).collect()),
         pcm_mode: PcmMode::Streaming,
         emit_codes: true,
+        ..SynthStreamConfig::default()
     };
 
     // 1. Streaming (2 frames per flush, final flush(true)) vs Deferred (batch decode at finalize).
@@ -465,6 +488,7 @@ fn speech_synth_stream_metal_matches_cpu_and_sync_budget() {
         reveal_order: None,
         pcm_mode: PcmMode::Streaming,
         emit_codes: true,
+        ..SynthStreamConfig::default()
     };
 
     // 1. Greedy Streaming Metal vs CPU Device::flex() + exact sync count verification.
@@ -596,6 +620,7 @@ fn speech_synth_stream_metal_matches_cpu_and_sync_budget() {
         reveal_order: Some((0..12).collect()),
         pcm_mode: PcmMode::Streaming,
         emit_codes: true,
+        ..SynthStreamConfig::default()
     };
     let mut cpu_samp = cpu_rig.stream(sample_cfg.clone());
     let mut gpu_samp = gpu_rig.stream(sample_cfg);
@@ -642,6 +667,7 @@ fn speech_synth_stream_metal_lfm3_scale_2049_parity_and_single_sync() {
         reveal_order: None,
         pcm_mode: PcmMode::Streaming,
         emit_codes: true,
+        ..SynthStreamConfig::default()
     };
 
     let mut cpu_s = cpu_rig.stream(cfg.clone());
@@ -716,6 +742,7 @@ fn speech_synth_stream_metal_lfm3_scale_2049_parity_and_single_sync() {
         reveal_order: Some(f16_order.clone()),
         pcm_mode: PcmMode::Streaming,
         emit_codes: true,
+        ..SynthStreamConfig::default()
     });
     reset_gpu_readback_counter();
     for i in 0..2 {
@@ -820,6 +847,7 @@ fn speech_synth_stream_metal_lfm3_scale_2049_parity_and_single_sync() {
         reveal_order: Some(order.clone()),
         pcm_mode: PcmMode::Streaming,
         emit_codes: false,
+        ..SynthStreamConfig::default()
     });
     for _ in 0..3 {
         let _ = bench_stream.push_hidden(h0.clone()).unwrap();
@@ -882,5 +910,443 @@ fn speech_synth_stream_metal_lfm3_scale_2049_parity_and_single_sync() {
     eprintln!(
         "LFM3-scale 160ms chunk Metal F16 A/B (median of {iters} warm chunks): legacy={med_legacy:.2}ms (7 syncs) -> SpeechSynthStream={med_fused:.2}ms (1 sync), speedup={:.2}x",
         med_legacy / med_fused
+    );
+}
+
+#[derive(Clone, Debug)]
+struct RecordedRender {
+    epoch: StreamEpoch,
+    finalize: bool,
+    hit_eos: bool,
+    content_frames: usize,
+    hidden_dim: usize,
+    hiddens_f32: Vec<f32>,
+    codes: Vec<Vec<u32>>,
+}
+
+#[derive(Default)]
+struct FakeWaveformLog {
+    renders: Vec<RecordedRender>,
+    resets: Vec<StreamEpoch>,
+    aborts: Vec<StreamEpoch>,
+}
+
+struct RecordingFakeWaveform {
+    input_kind: WaveformInputKind,
+    sample_rate: u32,
+    log: Arc<Mutex<FakeWaveformLog>>,
+    emit_nan: bool,
+}
+
+impl RecordingFakeWaveform {
+    fn new(input_kind: WaveformInputKind, log: Arc<Mutex<FakeWaveformLog>>) -> Self {
+        Self {
+            input_kind,
+            sample_rate: 24_000,
+            log,
+            emit_nan: false,
+        }
+    }
+}
+
+impl WaveformPort for RecordingFakeWaveform {
+    fn capabilities(&self) -> WaveformCapabilities {
+        WaveformCapabilities {
+            input_kind: self.input_kind,
+            sample_rate: self.sample_rate,
+        }
+    }
+
+    fn render_batch(
+        &mut self,
+        batch: &mut WaveformBatch<'_>,
+    ) -> std::result::Result<RenderedWaveform, WaveformError> {
+        let host = batch.materialize_host()?.clone();
+        self.log.lock().unwrap().renders.push(RecordedRender {
+            epoch: host.epoch,
+            finalize: host.finalize,
+            hit_eos: host.hit_eos,
+            content_frames: host.content_frames,
+            hidden_dim: host.hidden_dim,
+            hiddens_f32: host.hiddens_f32.clone(),
+            codes: host.codes.clone(),
+        });
+        let pcm_len = host.content_frames * 8 + usize::from(host.finalize || host.hit_eos) * 4;
+        let mut pcm_24k = vec![0.125_f32; pcm_len];
+        if self.emit_nan && !pcm_24k.is_empty() {
+            pcm_24k[0] = f32::NAN;
+        }
+        Ok(RenderedWaveform {
+            pcm_24k,
+            sample_rate: self.sample_rate,
+            content_frames: host.content_frames,
+            hit_eos: host.hit_eos,
+            codes: host.codes,
+            hiddens_f32: Vec::new(),
+        })
+    }
+
+    fn reset(&mut self, next_epoch: StreamEpoch) -> std::result::Result<(), WaveformError> {
+        self.log.lock().unwrap().resets.push(next_epoch);
+        Ok(())
+    }
+
+    fn abort(&mut self, through_epoch: StreamEpoch) {
+        self.log.lock().unwrap().aborts.push(through_epoch);
+    }
+}
+
+#[test]
+fn waveform_port_steering_probe_eos_exclusion_deferred_and_raii_drop_cpu() {
+    let rig = TestRig::new(Device::flex(), Precision::F32, 65, vec![4, 4, 4], 64, 16);
+    let d = rig.text_hidden;
+
+    // 1. Exit-side LatentSteering (apply_to_depth = false): DepthDecoder codes stay identical to
+    //    unsteered baseline, while external WaveformPort & HiddenProbeMode::Steered see h_t + delta!
+    let base_cfg = SynthStreamConfig {
+        sampling: AudioSampling {
+            temperature: Some(0.0),
+            top_k: None,
+            repetition_penalty: 1.2,
+        },
+        repetition_window: 64,
+        seed: 7,
+        reveal_order: Some((0..12).collect()),
+        pcm_mode: PcmMode::Streaming,
+        emit_codes: true,
+        steering: None,
+        hidden_probe: HiddenProbeMode::Raw,
+    };
+
+    let raw_log = Arc::new(Mutex::new(FakeWaveformLog::default()));
+    let mut raw_stream = rig.stream_with(
+        base_cfg.clone(),
+        Box::new(RecordingFakeWaveform::new(
+            WaveformInputKind::Hidden,
+            Arc::clone(&raw_log),
+        )),
+    );
+    let _ = raw_stream.push_hidden(rig.normal_hidden(0)).unwrap();
+    let _ = raw_stream.push_hidden(rig.normal_hidden(1)).unwrap();
+    let raw_c0 = raw_stream.flush(false).unwrap();
+    assert_eq!(raw_c0.content_frames, 2);
+    assert_eq!(raw_c0.hiddens_f32.len(), 2 * d);
+
+    let delta_vec = vec![1.25_f32; d];
+    let delta_t = Tensor::<2>::from_data(TensorData::new(delta_vec, [1, d]), &rig.device);
+    let steered_log = Arc::new(Mutex::new(FakeWaveformLog::default()));
+    let mut steered_stream = rig.stream_with(
+        SynthStreamConfig {
+            steering: Some(Arc::new(LatentSteering::ResidualAdd {
+                delta: delta_t,
+                apply_to_depth: false,
+            })),
+            hidden_probe: HiddenProbeMode::Steered,
+            ..base_cfg.clone()
+        },
+        Box::new(RecordingFakeWaveform::new(
+            WaveformInputKind::Hidden,
+            Arc::clone(&steered_log),
+        )),
+    );
+    let _ = steered_stream.push_hidden(rig.normal_hidden(0)).unwrap();
+    let _ = steered_stream.push_hidden(rig.normal_hidden(1)).unwrap();
+    let steered_c0 = steered_stream.flush(false).unwrap();
+    assert_eq!(
+        steered_c0.codes, raw_c0.codes,
+        "apply_to_depth=false must leave DepthDecoder codes invariant"
+    );
+    assert_eq!(steered_c0.hiddens_f32.len(), 2 * d);
+    for (r, s) in raw_c0.hiddens_f32.iter().zip(steered_c0.hiddens_f32.iter()) {
+        assert!((s - (r + 1.25)).abs() < 1e-5);
+    }
+    assert_eq!(
+        steered_log.lock().unwrap().renders[0].hiddens_f32,
+        steered_c0.hiddens_f32
+    );
+
+    // 2. EOS truncation invariant: push 1 valid + 1 EOS + 1 post-EOS frame -> neither WaveformPort
+    //    nor SynthChunk::hiddens_f32 ever sees the EOS frame or post-EOS padding!
+    let _ = steered_stream.push_hidden(rig.normal_hidden(2)).unwrap();
+    let _ = steered_stream.push_hidden(rig.eos_hidden()).unwrap();
+    let _ = steered_stream.push_hidden(rig.normal_hidden(3)).unwrap();
+    let eos_chunk = steered_stream.flush(false).unwrap();
+    assert!(eos_chunk.hit_eos);
+    assert_eq!(eos_chunk.content_frames, 1);
+    assert_eq!(eos_chunk.hiddens_f32.len(), d);
+    assert_eq!(eos_chunk.codes.len(), 2); // 1 content + 1 canonical EOS row
+    assert_eq!(eos_chunk.codes[1], vec![rig.audio_eos_code; 12]);
+    let last_render = steered_log.lock().unwrap().renders.last().unwrap().clone();
+    assert_eq!(last_render.epoch, StreamEpoch(0));
+    assert_eq!(last_render.hidden_dim, d);
+    assert_eq!(last_render.content_frames, 1);
+    assert_eq!(last_render.hiddens_f32.len(), d);
+    assert_eq!(last_render.codes.len(), 1);
+    assert!(last_render.hit_eos);
+    // Finalized stream dropped -> MUST NOT call abort!
+    drop(steered_stream);
+    assert!(
+        steered_log.lock().unwrap().aborts.is_empty(),
+        "finalized stream drop must not invoke abort"
+    );
+
+    // 3. RAII Drop abort safety: unfinalized `raw_stream` dropped -> MUST invoke abort(epoch=0)!
+    drop(raw_stream);
+    assert_eq!(
+        raw_log.lock().unwrap().aborts,
+        vec![StreamEpoch(0)],
+        "unfinalized stream drop must invoke abort(epoch)"
+    );
+
+    // 4. DiagonalAffine with apply_to_depth=true flips normal_hidden (axis0=-4) into EOS (axis0=+8)!
+    let mut scale_v = vec![1.0_f32; d];
+    scale_v[0] = -2.0;
+    let bias_v = vec![0.0_f32; d];
+    let affine_log = Arc::new(Mutex::new(FakeWaveformLog::default()));
+    let mut affine_stream = rig.stream_with(
+        SynthStreamConfig {
+            steering: Some(Arc::new(LatentSteering::DiagonalAffine {
+                scale: Tensor::<2>::from_data(TensorData::new(scale_v, [1, d]), &rig.device),
+                bias: Tensor::<2>::from_data(TensorData::new(bias_v, [1, d]), &rig.device),
+                apply_to_depth: true,
+            })),
+            hidden_probe: HiddenProbeMode::Raw,
+            ..base_cfg.clone()
+        },
+        Box::new(RecordingFakeWaveform::new(
+            WaveformInputKind::Hidden,
+            Arc::clone(&affine_log),
+        )),
+    );
+    let _ = affine_stream.push_hidden(rig.normal_hidden(0)).unwrap();
+    let aff_chunk = affine_stream.flush(false).unwrap();
+    assert!(
+        aff_chunk.hit_eos,
+        "apply_to_depth=true DiagonalAffine flipping axis-0 must trigger EOS in DepthDecoder"
+    );
+    assert_eq!(aff_chunk.content_frames, 0);
+    assert!(aff_chunk.hiddens_f32.is_empty());
+
+    // 5. Centralized PcmMode::Deferred on external WaveformPort: flush(false) NEVER calls render_batch;
+    //    flush(true) delivers ALL accumulated pre-EOS frames in ONE finalized render_batch call!
+    let def_log = Arc::new(Mutex::new(FakeWaveformLog::default()));
+    let mut def_stream = rig.stream_with(
+        SynthStreamConfig {
+            pcm_mode: PcmMode::Deferred,
+            hidden_probe: HiddenProbeMode::Off,
+            ..base_cfg.clone()
+        },
+        Box::new(RecordingFakeWaveform::new(
+            WaveformInputKind::Hidden,
+            Arc::clone(&def_log),
+        )),
+    );
+    let _ = def_stream.push_hidden(rig.normal_hidden(0)).unwrap();
+    let _ = def_stream.push_hidden(rig.normal_hidden(1)).unwrap();
+    let d0 = def_stream.flush(false).unwrap();
+    assert!(!d0.hit_eos && d0.content_frames == 2 && d0.pcm_24k.is_empty());
+    assert!(
+        def_log.lock().unwrap().renders.is_empty(),
+        "Deferred flush(false) must NOT invoke external WaveformPort::render_batch"
+    );
+
+    let _ = def_stream.push_hidden(rig.normal_hidden(2)).unwrap();
+    let _ = def_stream.push_hidden(rig.eos_hidden()).unwrap();
+    let d1 = def_stream.flush(false).unwrap();
+    assert!(d1.hit_eos && d1.content_frames == 1 && d1.pcm_24k.is_empty());
+    assert!(def_log.lock().unwrap().renders.is_empty());
+
+    let d_done = def_stream.flush(true).unwrap();
+    assert!(d_done.hit_eos && !d_done.pcm_24k.is_empty());
+    let renders = def_log.lock().unwrap().renders.clone();
+    assert_eq!(renders.len(), 1);
+    assert!(renders[0].finalize);
+    assert_eq!(renders[0].content_frames, 3);
+    assert_eq!(renders[0].hiddens_f32.len(), 3 * d);
+}
+
+#[test]
+fn waveform_port_non_finite_pcm_rejected_and_steering_validation_cpu() {
+    let rig = TestRig::new(Device::flex(), Precision::F32, 65, vec![4, 4, 4], 64, 16);
+    let d = rig.text_hidden;
+
+    // 1. Eager validation rejects wrong shape and non-finite LatentSteering tensors.
+    let bad_shape = Tensor::<2>::from_data(
+        TensorData::new(vec![0.0_f32; d + 1], [1, d + 1]),
+        &rig.device,
+    );
+    let err = SpeechSynthStream::from_parts(
+        &rig.depth,
+        &rig.codec,
+        rig.codebook_embedding.clone(),
+        rig.schedule.clone(),
+        rig.audio_eos_code,
+        SynthStreamConfig {
+            steering: Some(Arc::new(LatentSteering::ResidualAdd {
+                delta: bad_shape,
+                apply_to_depth: false,
+            })),
+            ..SynthStreamConfig::default()
+        },
+    );
+    assert!(matches!(err, Err(Error::Config(_))));
+
+    let mut nan_vals = vec![0.0_f32; d];
+    nan_vals[3] = f32::NAN;
+    let nan_t = Tensor::<2>::from_data(TensorData::new(nan_vals, [1, d]), &rig.device);
+    let err_nan = SpeechSynthStream::from_parts(
+        &rig.depth,
+        &rig.codec,
+        rig.codebook_embedding.clone(),
+        rig.schedule.clone(),
+        rig.audio_eos_code,
+        SynthStreamConfig {
+            steering: Some(Arc::new(LatentSteering::ResidualAdd {
+                delta: nan_t,
+                apply_to_depth: false,
+            })),
+            ..SynthStreamConfig::default()
+        },
+    );
+    assert!(matches!(err_nan, Err(Error::Config(_))));
+
+    // 2. Central finite-PCM validation rejects NaN PCM from any WaveformPort adapter.
+    let log = Arc::new(Mutex::new(FakeWaveformLog::default()));
+    let mut bad_adapter = RecordingFakeWaveform::new(WaveformInputKind::Hidden, Arc::clone(&log));
+    bad_adapter.emit_nan = true;
+    let mut s = rig.stream_with(SynthStreamConfig::default(), Box::new(bad_adapter));
+    let _ = s.push_hidden(rig.normal_hidden(0)).unwrap();
+    let res = s.flush(false);
+    assert!(matches!(res, Err(Error::Audio(_))));
+    assert_eq!(log.lock().unwrap().aborts, vec![StreamEpoch(0)]);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn waveform_port_metal_sync_budget_steering_probe_and_retry_invariant() {
+    let rig = TestRig::new(
+        omni_r2t2::metal_device(),
+        Precision::F32,
+        65,
+        vec![4, 4, 4],
+        64,
+        16,
+    );
+    let d = rig.text_hidden;
+    let delta = Tensor::<2>::from_data(TensorData::new(vec![0.5_f32; d], [1, d]), &rig.device);
+
+    // 1. External WaveformPort + LatentSteering + HiddenProbeMode::Steered on Metal:
+    //    0 syncs on push_hidden, strictly 1 sync on flush(false)!
+    let log = Arc::new(Mutex::new(FakeWaveformLog::default()));
+    let mut ext_stream = rig.stream_with(
+        SynthStreamConfig {
+            sampling: AudioSampling {
+                temperature: Some(0.0),
+                top_k: None,
+                repetition_penalty: 1.2,
+            },
+            emit_codes: true,
+            steering: Some(Arc::new(LatentSteering::ResidualAdd {
+                delta: delta.clone(),
+                apply_to_depth: false,
+            })),
+            hidden_probe: HiddenProbeMode::Steered,
+            ..SynthStreamConfig::default()
+        },
+        Box::new(RecordingFakeWaveform::new(
+            WaveformInputKind::Hidden,
+            Arc::clone(&log),
+        )),
+    );
+
+    reset_gpu_readback_counter();
+    let _ = ext_stream.push_hidden(rig.normal_hidden(0)).unwrap();
+    let _ = ext_stream.push_hidden(rig.eos_hidden()).unwrap();
+    assert_eq!(
+        gpu_readback_counter(),
+        0,
+        "push_hidden with steering+probe must do 0 GPU->CPU syncs"
+    );
+
+    let chunk = ext_stream.flush(false).unwrap();
+    assert_eq!(
+        gpu_readback_counter(),
+        1,
+        "external WaveformPort flush with steering+probe must do strictly 1 GPU->CPU sync"
+    );
+    assert!(chunk.hit_eos);
+    assert_eq!(chunk.content_frames, 1);
+    assert_eq!(chunk.hiddens_f32.len(), d);
+    let rec = &log.lock().unwrap().renders[0];
+    assert_eq!(rec.content_frames, 1);
+    assert_eq!(rec.hiddens_f32.len(), d);
+    assert_eq!(rec.hiddens_f32, chunk.hiddens_f32);
+
+    // 2. Native LiquidCodec + HiddenProbeMode::Raw on Metal: still strictly 1 GPU->CPU sync!
+    let mut native_probe = rig.stream(SynthStreamConfig {
+        sampling: AudioSampling {
+            temperature: Some(0.0),
+            top_k: None,
+            repetition_penalty: 1.2,
+        },
+        hidden_probe: HiddenProbeMode::Raw,
+        ..SynthStreamConfig::default()
+    });
+    reset_gpu_readback_counter();
+    let _ = native_probe.push_hidden(rig.normal_hidden(0)).unwrap();
+    let _ = native_probe.push_hidden(rig.normal_hidden(1)).unwrap();
+    assert_eq!(gpu_readback_counter(), 0);
+    let nc = native_probe.flush(true).unwrap();
+    assert_eq!(
+        gpu_readback_counter(),
+        1,
+        "native LiquidCodec flush with HiddenProbeMode::Raw must stay 1 GPU->CPU sync"
+    );
+    assert_eq!(nc.content_frames, 2);
+    assert_eq!(nc.hiddens_f32.len(), 2 * d);
+    assert!(!nc.pcm_24k.is_empty());
+
+    // 3. Cached materialize_host: calling materialize_host twice inside an adapter does 0 extra syncs.
+    struct DoubleMaterializeAdapter;
+    impl WaveformPort for DoubleMaterializeAdapter {
+        fn capabilities(&self) -> WaveformCapabilities {
+            WaveformCapabilities {
+                input_kind: WaveformInputKind::CodesAndHidden,
+                sample_rate: 24_000,
+            }
+        }
+        fn render_batch(
+            &mut self,
+            batch: &mut WaveformBatch<'_>,
+        ) -> std::result::Result<RenderedWaveform, WaveformError> {
+            let h1 = batch.materialize_host()?.clone();
+            let h2 = batch.materialize_host()?.clone();
+            assert_eq!(h1.content_frames, h2.content_frames);
+            assert_eq!(h1.hiddens_f32, h2.hiddens_f32);
+            Ok(RenderedWaveform {
+                pcm_24k: vec![0.0_f32; 8],
+                sample_rate: 24_000,
+                content_frames: h1.content_frames,
+                hit_eos: h1.hit_eos,
+                codes: h1.codes,
+                hiddens_f32: Vec::new(),
+            })
+        }
+        fn reset(&mut self, _next_epoch: StreamEpoch) -> std::result::Result<(), WaveformError> {
+            Ok(())
+        }
+    }
+    let mut dm_stream = rig.stream_with(
+        SynthStreamConfig::default(),
+        Box::new(DoubleMaterializeAdapter),
+    );
+    reset_gpu_readback_counter();
+    let _ = dm_stream.push_hidden(rig.normal_hidden(0)).unwrap();
+    assert_eq!(gpu_readback_counter(), 0);
+    let _ = dm_stream.flush(true).unwrap();
+    assert_eq!(
+        gpu_readback_counter(),
+        1,
+        "cached materialize_host must never re-sync GPU"
     );
 }

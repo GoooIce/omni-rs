@@ -13,7 +13,7 @@ use crate::{
     image::{self, ImageConfig},
     media::{self, MediaTokens},
     prepared::{MediaIds, PreparedMedia, bind_embeddings, bind_speech_frames},
-    speech_synth::{PcmMode, SpeechSynthCore, SpeechSynthStream, SynthStreamConfig},
+    speech_synth::{PcmMode, SpeechSynthCore, SpeechSynthStream, SynthStreamConfig, WaveformPort},
     text::{TextCache, TextModel},
     video::{self, RgbFrame, VideoConfig},
     vision::{VisionEncoder, VisionEncoderConfig},
@@ -390,11 +390,9 @@ impl OmniModel {
             base_backup: None,
         })
     }
-    /// Construct a `'static` 3-entry-point speech synthesis stream sharing this model's
-    /// `DepthDecoder`, `codebook_embedding`, and `LiquidCodec` weights.
-    pub fn speech_synth_stream(&self, cfg: SynthStreamConfig) -> Result<SpeechSynthStream> {
-        let core = match self.synth_core.get() {
-            Some(existing) => Arc::clone(existing),
+    fn speech_synth_core(&self) -> Result<Arc<SpeechSynthCore>> {
+        match self.synth_core.get() {
+            Some(existing) => Ok(Arc::clone(existing)),
             None => {
                 let built = Arc::new(SpeechSynthCore::new(
                     &self.depth,
@@ -405,10 +403,31 @@ impl OmniModel {
                     self.device.clone(),
                 )?);
                 let _ = self.synth_core.set(Arc::clone(&built));
-                built
+                Ok(built)
             }
-        };
+        }
+    }
+    /// Construct a `'static` 3-entry-point speech synthesis stream sharing this model's
+    /// `DepthDecoder`, `codebook_embedding`, and default `LiquidCodec` weights.
+    pub fn speech_synth_stream(&self, cfg: SynthStreamConfig) -> Result<SpeechSynthStream> {
+        let core = self.speech_synth_core()?;
         SpeechSynthStream::from_core(core, cfg)
+    }
+    /// Construct a `'static` 3-entry-point speech synthesis stream sharing this model's
+    /// `DepthDecoder` and `codebook_embedding`, backed by a custom [`WaveformPort`] adapter.
+    pub fn speech_synth_stream_with(
+        &self,
+        cfg: SynthStreamConfig,
+        waveform: Box<dyn WaveformPort>,
+    ) -> Result<SpeechSynthStream> {
+        let core = self.speech_synth_core()?;
+        SpeechSynthStream::from_core_with(core, cfg, waveform)
+    }
+    /// Construct an owned in-process `LiquidCodec` [`WaveformPort`] adapter sharing this model's
+    /// codec weights and active device.
+    pub fn liquid_codec_waveform(&self) -> Result<Box<dyn WaveformPort>> {
+        let core = self.speech_synth_core()?;
+        Ok(Box::new(core.liquid_codec_waveform()))
     }
     pub fn new_text_cache(&self) -> TextCache {
         self.text.new_cache()
@@ -957,6 +976,7 @@ impl OmniModel {
                 PcmMode::Streaming
             },
             emit_codes: true,
+            ..SynthStreamConfig::default()
         })?;
         let mut slots_left = self.settings.interleaved_n_text;
         let mut speaking = false;
