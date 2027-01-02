@@ -288,6 +288,22 @@ impl AcpSessionConfig {
     pub fn is_enabled(&self) -> bool {
         !self.command.trim().is_empty()
     }
+
+    /// Derives the runtime ACP execution mode (`"live"`, `"dry_run"`, or `"off"`), matching
+    /// `experiments/lfm3_duplex/acp_vl_worker.py` where `--dry-run` is the safe default and live
+    /// OS input requires explicit `--execute-live` without `--dry-run`.
+    pub fn acp_mode(&self) -> &'static str {
+        if !self.is_enabled() {
+            return "off";
+        }
+        let has_execute_live = self.args.iter().any(|arg| arg.trim() == "--execute-live");
+        let has_dry_run = self.args.iter().any(|arg| arg.trim() == "--dry-run");
+        if has_execute_live && !has_dry_run {
+            "live"
+        } else {
+            "dry_run"
+        }
+    }
 }
 
 /// Line-delimited bidirectional JSON-RPC 2.0 connection over stdio (or in-memory channel).

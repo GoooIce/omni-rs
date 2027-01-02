@@ -64,6 +64,7 @@ pub(crate) struct PromotedBackgroundJob {
     pub pending_tool_call: Option<LlmToolCall>,
     pub reason: PromotionReason,
     pub use_acp: bool,
+    pub acp_goal: Option<String>,
 }
 
 /// Private background execution coordinator owned exclusively by [`crate::execution::ExecutionRuntime`].
@@ -110,6 +111,14 @@ impl BackgroundExecutor {
 
     pub(crate) fn acp_enabled(&self) -> bool {
         self.acp_port.is_some() && self.acp_config.is_enabled()
+    }
+
+    pub(crate) fn acp_mode(&self) -> &'static str {
+        if !self.acp_enabled() {
+            "off"
+        } else {
+            self.acp_config.acp_mode()
+        }
     }
 
     /// Spawns (or reuses) the configured Tier 2B ACP worker and runs one idempotent `initialize`
@@ -310,10 +319,14 @@ impl BackgroundExecutor {
         event_tx: tokio_mpsc::UnboundedSender<ExecEvent>,
     ) {
         if promoted.use_acp && self.acp_enabled() {
+            let goal = promoted
+                .acp_goal
+                .filter(|g| !g.trim().is_empty())
+                .unwrap_or_else(|| promoted.user_text.clone());
             let _ = self.spawn_tier2b_acp(
                 promoted.job_id,
                 promoted.turn_id,
-                promoted.user_text.clone(),
+                goal,
                 promoted.user_text,
                 promoted.observations,
                 promoted.artifacts,

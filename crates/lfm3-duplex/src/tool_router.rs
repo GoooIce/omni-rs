@@ -28,7 +28,11 @@ use crate::{
     },
     error::{DuplexError, Result},
     eval_io::round3,
-    execution_harness::ExecutionHarness,
+    execution_harness::{
+        DEFAULT_ESCALATE_FOREGROUND_CRITERION, DEFAULT_ESCALATE_FOREGROUND_CRITERION_WITH_ACP,
+        DEFAULT_UNIFIED_INSTRUCTIONS_WITH_ESCALATION,
+        DEFAULT_UNIFIED_INSTRUCTIONS_WITH_ESCALATION_AND_ACP, ExecutionHarness,
+    },
     live_mic::LiveHistoryEntry,
     outbound_http::{JsonPostRequest, OutboundHttpClient},
     tool_runtime::{GetCurrentTimeTool, ToolSpec},
@@ -314,9 +318,9 @@ pub fn compact_post_arbitrate_tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
     compact_post_arbitrate_tool_defs_with_harness(specs, &ExecutionHarness::shared_default())
 }
 
-/// Default concise Chinese routing criterion for opt-in `delegate_acp` (overrideable via
-/// `ExecutionHarness::tool_router().custom_tool_criteria["delegate_acp"]`).
-pub const DEFAULT_DELEGATE_ACP_CRITERION: &str = "需要查看当前屏幕画面或执行桌面/网页界面操作的视觉GUI任务（如点击按钮、输入文字、滚动页面、开关设置等）";
+/// Default concise English routing criterion for opt-in `delegate_acp` (matching sibling criteria,
+/// overrideable via `ExecutionHarness::tool_router().custom_tool_criteria["delegate_acp"]`).
+pub const DEFAULT_DELEGATE_ACP_CRITERION: &str = "Perform an imperative macOS desktop or browser GUI action right now: open, launch, switch to, or close apps (e.g. Music, Safari, Finder, Settings), inspect the screen, click buttons, type text, scroll, or toggle settings (not questions asking how or where to enable/use features).";
 
 /// Harness-backed variant of [`compact_post_arbitrate_tool_defs`].
 pub fn compact_post_arbitrate_tool_defs_with_harness(
@@ -494,6 +498,11 @@ pub fn build_system_one_request_body_with_harness(
         state.insert("history".to_string(), Value::Array(hist));
     }
 
+    let has_acp = req
+        .catalog
+        .iter()
+        .any(|entry| entry.name == DELEGATE_ACP_TOOL_NAME);
+
     let mut criteria = Map::new();
     if req.unified_mode {
         criteria.insert(
@@ -501,9 +510,16 @@ pub fn build_system_one_request_body_with_harness(
             Value::String(tr.front_direct_criterion.clone()),
         );
         if req.allow_escalation {
+            let esc_criterion = if has_acp
+                && tr.escalate_foreground_criterion == DEFAULT_ESCALATE_FOREGROUND_CRITERION
+            {
+                DEFAULT_ESCALATE_FOREGROUND_CRITERION_WITH_ACP.to_string()
+            } else {
+                tr.escalate_foreground_criterion.clone()
+            };
             criteria.insert(
                 ESCALATE_FOREGROUND_CHOICE.to_string(),
-                Value::String(tr.escalate_foreground_criterion.clone()),
+                Value::String(esc_criterion),
             );
         }
         for entry in &req.catalog {
@@ -524,7 +540,14 @@ pub fn build_system_one_request_body_with_harness(
         }
 
         let instructions = if req.allow_escalation {
-            tr.unified_instructions_with_escalation.as_str()
+            if has_acp
+                && tr.unified_instructions_with_escalation
+                    == DEFAULT_UNIFIED_INSTRUCTIONS_WITH_ESCALATION
+            {
+                DEFAULT_UNIFIED_INSTRUCTIONS_WITH_ESCALATION_AND_ACP
+            } else {
+                tr.unified_instructions_with_escalation.as_str()
+            }
         } else {
             tr.unified_instructions_without_escalation.as_str()
         };
@@ -1307,5 +1330,143 @@ mod tests {
             None
         );
         assert_eq!(classify_tool_router_interface_mismatch(&mk(None)), None);
+    }
+
+    #[test]
+    fn unified_request_body_strips_app_control_from_escalation_only_when_delegate_acp_present() {
+        // Without delegate_acp: pre-ACP refusal routing stays intact.
+        let req_without_acp = ToolRouteRequest {
+            user_text: "帮我打开音乐app".into(),
+            recent_history: Vec::new(),
+            candidate_tool: None,
+            catalog: sample_catalog(),
+            unified_mode: true,
+            allow_escalation: true,
+            allow_background_delegation: true,
+        };
+        let body_without_acp =
+            build_system_one_request_body(DEFAULT_DECISION_MODEL, &req_without_acp);
+        let q_off = &body_without_acp["questions"]["tool_choice"];
+        let esc_off = q_off["criteria"][ESCALATE_FOREGROUND_CHOICE]
+            .as_str()
+            .unwrap();
+        let instr_off = q_off["instructions"].as_str().unwrap();
+        assert!(esc_off.contains("open app"));
+        assert!(esc_off.contains("device control"));
+        assert!(instr_off.contains("app control"));
+        assert!(q_off["criteria"].get(DELEGATE_ACP_TOOL_NAME).is_none());
+
+        // With delegate_acp: escalate_foreground drops app/device control while keeping weather,
+        // instructions explicitly reference delegate_acp, and delegate_acp criterion is clear English.
+        let mut catalog_with_acp = sample_catalog();
+        let acp_tool = crate::background_tasks::DelegateAcpTool::new();
+        let acp_spec = crate::tool_runtime::ToolExecutor::spec(&acp_tool);
+        catalog_with_acp.push(ToolCatalogEntry {
+            name: DELEGATE_ACP_TOOL_NAME.into(),
+            description: acp_spec.description.clone(),
+            requires_arguments: true,
+        });
+        let req_with_acp = ToolRouteRequest {
+            catalog: catalog_with_acp,
+            ..req_without_acp
+        };
+        let body_with_acp = build_system_one_request_body(DEFAULT_DECISION_MODEL, &req_with_acp);
+        let q_on = &body_with_acp["questions"]["tool_choice"];
+        let esc_on = q_on["criteria"][ESCALATE_FOREGROUND_CHOICE]
+            .as_str()
+            .unwrap();
+        let instr_on = q_on["instructions"].as_str().unwrap();
+        let acp_crit = q_on["criteria"][DELEGATE_ACP_TOOL_NAME].as_str().unwrap();
+
+        assert!(!esc_on.contains("open app"));
+        assert!(!esc_on.contains("device control"));
+        assert!(!esc_on.contains("app control"));
+        assert!(esc_on.contains("weather"));
+        assert!(instr_on.contains(DELEGATE_ACP_TOOL_NAME));
+        assert!(!instr_on.contains("app control"));
+        assert!(acp_crit.contains("open"));
+        assert!(acp_crit.contains("Safari"));
+        assert!(acp_crit.contains("screen"));
+        assert!(acp_crit.contains("click"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live local Magpie System One server on http://127.0.0.1:3425/v1/systemone"]
+    async fn live_system_one_nine_utterance_acp_routing_probe() {
+        let registry = crate::tool_runtime::ToolRegistry::with_builtins_and_acp(true);
+        let catalog: Vec<ToolCatalogEntry> = registry
+            .specs_for_front_model()
+            .into_iter()
+            .map(|spec| ToolCatalogEntry {
+                requires_arguments: tool_spec_requires_arguments(&spec),
+                name: spec.name,
+                description: spec.description,
+            })
+            .collect();
+
+        let router = SystemOneToolRouter::new(ToolRouterConfig::default());
+        let cases: [(&str, &str); 9] = [
+            ("帮我打开音乐app", DELEGATE_ACP_TOOL_NAME),
+            ("帮我打开音乐", DELEGATE_ACP_TOOL_NAME),
+            ("帮我打开Safari浏览器", DELEGATE_ACP_TOOL_NAME),
+            (
+                "看一下当前屏幕画面，帮我点右上角的设置",
+                DELEGATE_ACP_TOOL_NAME,
+            ),
+            ("把微信切到前台", DELEGATE_ACP_TOOL_NAME),
+            ("你好", FRONT_DIRECT_CHOICE),
+            ("今天北京天气怎么样", ESCALATE_FOREGROUND_CHOICE),
+            ("解释一下快速排序的时间复杂度", ESCALATE_FOREGROUND_CHOICE),
+            ("在哪儿开那个电脑控制呀", ESCALATE_FOREGROUND_CHOICE),
+        ];
+
+        let mut failures = Vec::new();
+        for (idx, (utterance, expected)) in cases.iter().enumerate() {
+            let req = ToolRouteRequest {
+                user_text: (*utterance).to_string(),
+                recent_history: Vec::new(),
+                candidate_tool: None,
+                catalog: catalog.clone(),
+                unified_mode: true,
+                allow_escalation: true,
+                allow_background_delegation: true,
+            };
+            let dec = router.route(req).await;
+            let actual = match dec.unified_target() {
+                UnifiedRouteTarget::FrontDirect => FRONT_DIRECT_CHOICE.to_string(),
+                UnifiedRouteTarget::EscalateForeground => ESCALATE_FOREGROUND_CHOICE.to_string(),
+                UnifiedRouteTarget::Tool(name) => name,
+            };
+            let probs_json = serde_json::to_string(&dec.probabilities).unwrap_or_default();
+            println!(
+                "PROBE|{}|{}|expected={}|actual={}|raw={}|conf={:.4}|lat_ms={:.1}|fallback={:?}|probs={}",
+                idx + 1,
+                utterance,
+                expected,
+                actual,
+                dec.raw_choice,
+                dec.confidence,
+                dec.latency_ms,
+                dec.fallback_reason,
+                probs_json
+            );
+            if actual != *expected {
+                failures.push(format!(
+                    "#{}: {:?} expected={} got={} (raw={}, conf={:.4}, probs={})",
+                    idx + 1,
+                    utterance,
+                    expected,
+                    actual,
+                    dec.raw_choice,
+                    dec.confidence,
+                    probs_json
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "live System One 9-utterance routing probe failed:\n{}",
+            failures.join("\n")
+        );
     }
 }

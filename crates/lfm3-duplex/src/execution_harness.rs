@@ -138,8 +138,10 @@ pub(crate) const DEFAULT_ANALYTICAL_EN_CUES: [&str; 20] = [
 /// Default `Tool router` criteria and instructions.
 pub(crate) const DEFAULT_FRONT_DIRECT_CRITERION: &str = "Greetings, small talk, simple memory recall (my name), mic check, or short acknowledgements (ok/continue).";
 pub(crate) const DEFAULT_ESCALATE_FOREGROUND_CRITERION: &str = "Knowledge QA, tech/code/math reasoning, multi-constraint explanations, jokes/stories, emotional comfort, or unbacked live info/device control (e.g. weather, open app).";
+pub(crate) const DEFAULT_ESCALATE_FOREGROUND_CRITERION_WITH_ACP: &str = "Knowledge QA, tech/code/math reasoning, explanations, jokes/stories, comfort, questions asking how or where to enable/use assistant or computer features, or unbacked live info (e.g. weather, news).";
 pub(crate) const DEFAULT_NONE_CRITERION: &str = "Direct answer without tools (chat, greeting, math, jokes, general QA, assistant info/context length).";
 pub(crate) const DEFAULT_UNIFIED_INSTRUCTIONS_WITH_ESCALATION: &str = "Pick one route: front_direct for simple greeting/recall/ack, escalate_foreground for QA/reasoning/jokes/comfort/unbacked live info or app control, a matching tool, or delegate_background for heavy async research.";
+pub(crate) const DEFAULT_UNIFIED_INSTRUCTIONS_WITH_ESCALATION_AND_ACP: &str = "Pick one route: front_direct for simple greeting/recall/ack, escalate_foreground for QA/reasoning/jokes/comfort/how-or-where questions/unbacked live info, delegate_acp only for imperative commands to operate macOS apps or screen GUI now, another matching tool, or delegate_background for heavy async research.";
 pub(crate) const DEFAULT_UNIFIED_INSTRUCTIONS_WITHOUT_ESCALATION: &str = "Pick one route: front_direct for normal chat/QA/jokes/math, a matching tool, or delegate_background for heavy async research.";
 pub(crate) const DEFAULT_LEGACY_INSTRUCTIONS: &str = "Pick the best tool for the user's request, or none for normal chat/QA/jokes/math/capability questions.";
 pub(crate) const DEFAULT_GET_CURRENT_TIME_CRITERION: &str =

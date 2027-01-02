@@ -788,8 +788,9 @@ impl DelegateAcpTool {
             spec: ToolSpec {
                 name: Self::NAME.to_string(),
                 description: concat!(
-                    "需要查看当前屏幕画面或执行桌面/网页界面操作的视觉GUI任务",
-                    "（如点击按钮、输入文字、滚动页面、开关设置等）。"
+                    "Control macOS desktop or browser GUI: open, launch, switch to, or close apps ",
+                    "(e.g. Music, Safari, Finder, Settings), inspect the current computer screen, ",
+                    "click buttons, type text, scroll, or toggle settings."
                 )
                 .to_string(),
                 parameters_schema: json!({
@@ -797,7 +798,7 @@ impl DelegateAcpTool {
                     "properties": {
                         "goal": {
                             "type": "string",
-                            "description": "需要查看屏幕或执行桌面/网页界面操作的具体任务目标"
+                            "description": "Concrete macOS desktop/browser app or screen GUI action to perform"
                         }
                     },
                     "required": ["goal"]

@@ -1614,18 +1614,30 @@ mod tests {
             !parsed_default.acp_enabled,
             "omitted acp_enabled must default to false"
         );
+        assert_eq!(
+            parsed_default.acp_mode, "off",
+            "omitted acp_mode must default to off"
+        );
         assert_eq!(parsed_default.vocoder_backend, "liquid_codec");
         assert!(!parsed_default.vocoder_degraded);
 
         health_json["tool_count"] = serde_json::json!(4);
         health_json["acp_enabled"] = serde_json::json!(true);
+        health_json["acp_mode"] = serde_json::json!("live");
         health_json["vocoder_backend"] = serde_json::json!("vocos_v2_sidecar");
         health_json["vocoder_degraded"] = serde_json::json!(true);
-        let parsed: lfm3_duplex::P1aHealthResponse =
-            serde_json::from_value(health_json).expect("deserialize health with acp_enabled");
+        let parsed: lfm3_duplex::P1aHealthResponse = serde_json::from_value(health_json.clone())
+            .expect("deserialize health with acp_enabled");
         assert!(parsed.acp_enabled);
+        assert_eq!(parsed.acp_mode, "live");
         assert_eq!(parsed.vocoder_backend, "vocos_v2_sidecar");
         assert!(parsed.vocoder_degraded);
+
+        health_json["acp_mode"] = serde_json::json!("dry_run");
+        let parsed_dry: lfm3_duplex::P1aHealthResponse =
+            serde_json::from_value(health_json).expect("deserialize health with acp_mode=dry_run");
+        assert!(parsed_dry.acp_enabled);
+        assert_eq!(parsed_dry.acp_mode, "dry_run");
 
         // Verify opt-in --vocoder-sidecar-* flags default to off (LiquidCodec) and parse cleanly.
         let Command::ServeP1a(def_voc) = Cli::try_parse_from(["lfm3-duplex", "serve-p1a"])

@@ -199,6 +199,7 @@ impl HostHealthSnapshot {
             escalation_enabled: self.exec.escalation_enabled,
             escalation_model: self.exec.escalation_model.clone(),
             acp_enabled: self.exec.acp_enabled,
+            acp_mode: self.exec.acp_mode.clone(),
             harness_fingerprint: h.harness.fingerprint().to_string(),
             harness_name: h.harness.name().to_string(),
             harness_schema_version: h.harness.schema_version(),

@@ -361,6 +361,39 @@
       background: var(--danger-tint);
     }
 
+    .acp-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--elev);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .acp-chip[data-mode="live"] {
+      color: var(--brand-text);
+      border-color: var(--brand);
+      background: var(--brand-tint);
+    }
+
+    .acp-chip[data-mode="dry_run"] {
+      color: var(--amber-text);
+      border-color: var(--amber-graphic);
+      background: var(--amber-tint);
+    }
+
+    .acp-chip[data-mode="off"] {
+      color: var(--muted);
+      border-color: var(--border);
+      background: var(--elev);
+    }
+
     .dot {
       inline-size: 7px;
       block-size: 7px;
@@ -753,6 +786,22 @@
       font-size: 13px;
       font-weight: 600;
       color: var(--text);
+    }
+
+    .empty-acp-note {
+      margin: 12px 0 0 0;
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--elev);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+
+    .empty-acp-note strong {
+      color: var(--text);
+      font-weight: 600;
     }
 
     .transcript-list {
@@ -1751,6 +1800,7 @@
           <span class="dot" id="state-dot" aria-hidden="true"></span>
           <span id="state-text">待机</span>
         </span>
+        <span class="acp-chip" id="acp-badge" data-mode="off" title="桌面控屏（ACP）运行状态">桌面控屏 · 关闭</span>
       </div>
 
       <div class="top-center" role="group" aria-label="主通话控制">
@@ -1840,6 +1890,9 @@
                 点击右上角「诊断」入口即可查看延迟、门控概率与发声温度。
               </li>
             </ul>
+            <p class="empty-acp-note" id="empty-acp-note" hidden>
+              <strong>桌面控屏已开启</strong>：无需手动开关，直接口头说「帮我打开音乐」「帮我点右上角设置」即可语音触发；涉及点击、输入等写操作会在右侧面板显式确认。
+            </p>
           </div>
           <div id="transcript" class="transcript-list" aria-live="polite" aria-label="实时对话记录"></div>
         </div>
@@ -1911,6 +1964,7 @@
           <span class="env-chip" id="env-model">model: --</span>
           <span class="env-chip" id="env-hw">backend: --</span>
           <span class="env-chip" id="env-tools">工具: --</span>
+          <span class="env-chip" id="env-acp">桌面控屏: --</span>
           <span class="env-chip" id="env-host">入口: --</span>
         </div>
       </section>
@@ -2016,7 +2070,7 @@
             <li><span>routing_and_tier0</span><span>未暴露</span></li>
             <li><span>tier1_foreground</span><span>未暴露</span></li>
             <li><span>tier2a_builtin</span><span>未暴露</span></li>
-            <li><span>tier2b_acp_and_gate</span><span>未暴露</span></li>
+            <li><span>tier2b_acp_and_gate</span><span id="diag-acp-status">off</span></li>
           </ul>
         </details>
       </section>
@@ -2107,7 +2161,11 @@
     const elEnvModel = document.getElementById('env-model');
     const elEnvHw = document.getElementById('env-hw');
     const elEnvTools = document.getElementById('env-tools');
+    const elEnvAcp = document.getElementById('env-acp');
     const elEnvHost = document.getElementById('env-host');
+    const elAcpBadge = document.getElementById('acp-badge');
+    const elDiagAcpStatus = document.getElementById('diag-acp-status');
+    const elEmptyAcpNote = document.getElementById('empty-acp-note');
 
     const elStatLat = document.getElementById('stat-lat');
     const elStatGate = document.getElementById('stat-gate');
@@ -4043,6 +4101,31 @@
           elEnvTools.textContent = `工具 ${info.tool_count ?? 0}${mcpText}`;
         } else {
           elEnvTools.textContent = '工具已关闭';
+        }
+
+        const acpEnabled = Boolean(info.acp_enabled);
+        const rawAcpMode = typeof info.acp_mode === 'string' ? info.acp_mode : (acpEnabled ? 'dry_run' : 'off');
+        const acpMode = acpEnabled
+          ? (rawAcpMode === 'live' ? 'live' : 'dry_run')
+          : 'off';
+        const acpLabelMap = {
+          live: '桌面控屏 · 实操',
+          dry_run: '桌面控屏 · 演练',
+          off: '桌面控屏 · 关闭',
+        };
+        const acpLabel = acpLabelMap[acpMode] || '桌面控屏 · 关闭';
+        if (elAcpBadge) {
+          elAcpBadge.dataset.mode = acpMode;
+          elAcpBadge.textContent = acpLabel;
+        }
+        if (elEnvAcp) {
+          elEnvAcp.textContent = acpLabel;
+        }
+        if (elDiagAcpStatus) {
+          elDiagAcpStatus.textContent = acpMode;
+        }
+        if (elEmptyAcpNote) {
+          elEmptyAcpNote.hidden = !acpEnabled;
         }
         updateDiagButtonSummary();
       } catch (err) {
