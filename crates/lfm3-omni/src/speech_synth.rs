@@ -1587,12 +1587,15 @@ impl SpeechSynthStream {
             (res, probe)
         };
 
-        // Commit/clear pending buffers and reset GPU stream_flags ONLY AFTER render_batch returns!
-        self.clear_pending_and_commit_flags()?;
-
+        // Match render_res FIRST so GPU stream_flags is reset ONLY on Ok and terminal errors are
+        // never masked by a secondary commit error.
         let rendered = match render_res {
-            Ok(r) => r,
+            Ok(r) => {
+                self.clear_pending_and_commit_flags()?;
+                r
+            }
             Err(err) => {
+                self.clear_pending_buffers_only();
                 self.finished = true;
                 self.utterance_finalized = true;
                 if !matches!(err, WaveformError::Depth(_)) {
@@ -1974,6 +1977,22 @@ impl SpeechSynthStream {
             DepthAdapterState::Cpu(cpu) => cpu.deferred_codes.is_empty(),
             #[cfg(any(feature = "wgpu", feature = "metal"))]
             DepthAdapterState::Gpu(gpu) => gpu.deferred_gpu_codes.is_empty(),
+        }
+    }
+
+    fn clear_pending_buffers_only(&mut self) {
+        match &mut self.depth_state {
+            DepthAdapterState::Cpu(cpu) => {
+                cpu.pending_codes.clear();
+                cpu.pending_steered_hiddens.clear();
+                cpu.pending_raw_hiddens.clear();
+            }
+            #[cfg(any(feature = "wgpu", feature = "metal"))]
+            DepthAdapterState::Gpu(gpu) => {
+                gpu.pending_gpu_codes.clear();
+                gpu.pending_steered_hiddens.clear();
+                gpu.pending_raw_hiddens.clear();
+            }
         }
     }
 

@@ -337,20 +337,6 @@ impl P1aDuplexEngine {
         &self.guard
     }
 
-    pub fn vocoder_backend_name(&self) -> &'static str {
-        match &self.waveform_backend {
-            DuplexWaveformBackend::LiquidCodec => "liquid_codec",
-            DuplexWaveformBackend::VocosV2Sidecar(_) => "vocos_v2_sidecar",
-        }
-    }
-
-    pub fn vocoder_degraded(&self) -> bool {
-        match &self.waveform_backend {
-            DuplexWaveformBackend::LiquidCodec => false,
-            DuplexWaveformBackend::VocosV2Sidecar(client) => client.is_degraded(),
-        }
-    }
-
     /// Single locality helper routing warmup, `ClauseAudio`, `ExternalStream`, side-chain
     /// backchannels/fillers, and `Interleaved` speech synthesis through the configured
     /// [`WaveformPort`] (with automatic `FailOpenWaveformAdapter` fallback when the Vocos V2

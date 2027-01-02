@@ -170,6 +170,65 @@ struct ReplayHarnessArgs {
     no_background_delegation: bool,
 }
 
+/// Shared opt-in CLI arguments for the resident Python MPS `Causal Vocos V2` waveform sidecar,
+/// flattened identically into `eval-p1a`, `serve-p1a`, and `live-native`.
+#[derive(clap::Args, Debug, Clone)]
+struct VocoderSidecarCliArgs {
+    /// Opt-in Vocos V2 sidecar executable (e.g. `.venv/bin/python`). Off by default (`LiquidCodec`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_sidecar_cmd: Option<PathBuf>,
+    /// Worker script passed to `--vocoder-sidecar-cmd` (defaults to `experiments/lfm3_duplex/vocos_v2_sidecar_worker.py`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_sidecar_script: Option<PathBuf>,
+    /// Repeatable extra argument forwarded to the Vocos V2 sidecar worker.
+    #[arg(
+        long = "vocoder-sidecar-arg",
+        value_name = "ARG",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    vocoder_sidecar_args: Vec<String>,
+    /// Optional Vocos V2 `.safetensors` weights file (e.g. `best_post_gan.safetensors`).
+    #[arg(long, value_name = "PATH")]
+    vocoder_weights: Option<PathBuf>,
+    /// Device for the Vocos V2 sidecar (`auto`, `mps`, `cuda`, `cpu`).
+    #[arg(long, default_value = "auto")]
+    vocoder_device: String,
+    /// Precision for the Vocos V2 sidecar (`bf16` or `fp32`).
+    #[arg(long, default_value = "bf16")]
+    vocoder_dtype: String,
+    /// Per-chunk RPC timeout in ms for the Vocos V2 sidecar (default: 500).
+    #[arg(long, default_value_t = 500)]
+    vocoder_chunk_timeout_ms: u64,
+}
+
+impl VocoderSidecarCliArgs {
+    fn into_config(self) -> Option<VocosSidecarConfig> {
+        if self.vocoder_sidecar_cmd.is_none()
+            && self.vocoder_weights.is_none()
+            && self.vocoder_sidecar_script.is_none()
+            && self.vocoder_sidecar_args.is_empty()
+        {
+            return None;
+        }
+        Some(VocosSidecarConfig {
+            command: self
+                .vocoder_sidecar_cmd
+                .unwrap_or_else(|| PathBuf::from("python3")),
+            script_path: Some(
+                self.vocoder_sidecar_script
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_VOCOS_SIDECAR_SCRIPT)),
+            ),
+            weights_path: self.vocoder_weights,
+            extra_args: self.vocoder_sidecar_args,
+            device: self.vocoder_device,
+            dtype: self.vocoder_dtype,
+            chunk_timeout: std::time::Duration::from_millis(self.vocoder_chunk_timeout_ms.max(10)),
+            ..VocosSidecarConfig::default()
+        })
+    }
+}
+
 #[derive(clap::Args, Debug)]
 struct EvalP1aArgs {
     /// Static-merged `V14c` LFM3-Omni-2B checkpoint directory.
@@ -211,32 +270,9 @@ struct EvalP1aArgs {
     /// Shared P1a inference, clause-audio, seed, and front-model policy options.
     #[command(flatten)]
     run_spec: P1aRunSpec,
-    /// Opt-in Vocos V2 sidecar executable (e.g. `.venv/bin/python`). Off by default (`LiquidCodec`).
-    #[arg(long, value_name = "PATH")]
-    vocoder_sidecar_cmd: Option<PathBuf>,
-    /// Worker script passed to `--vocoder-sidecar-cmd` (defaults to `experiments/lfm3_duplex/vocos_v2_sidecar_worker.py`).
-    #[arg(long, value_name = "PATH")]
-    vocoder_sidecar_script: Option<PathBuf>,
-    /// Repeatable extra argument forwarded to the Vocos V2 sidecar worker.
-    #[arg(
-        long = "vocoder-sidecar-arg",
-        value_name = "ARG",
-        action = clap::ArgAction::Append,
-        allow_hyphen_values = true
-    )]
-    vocoder_sidecar_args: Vec<String>,
-    /// Optional Vocos V2 `.safetensors` weights file (e.g. `best_post_gan.safetensors`).
-    #[arg(long, value_name = "PATH")]
-    vocoder_weights: Option<PathBuf>,
-    /// Device for the Vocos V2 sidecar (`auto`, `mps`, `cuda`, `cpu`).
-    #[arg(long, default_value = "auto")]
-    vocoder_device: String,
-    /// Precision for the Vocos V2 sidecar (`bf16` or `fp32`).
-    #[arg(long, default_value = "bf16")]
-    vocoder_dtype: String,
-    /// Per-chunk RPC timeout in ms for the Vocos V2 sidecar (default: 500).
-    #[arg(long, default_value_t = 500)]
-    vocoder_chunk_timeout_ms: u64,
+    /// Shared opt-in Vocos V2 waveform sidecar options (off by default: `LiquidCodec`).
+    #[command(flatten)]
+    vocoder: VocoderSidecarCliArgs,
 }
 
 /// Shared CLI runtime arguments flattened identically into `serve-p1a` and `live-native`.
@@ -338,56 +374,9 @@ struct SharedDuplexRuntimeArgs {
     /// before advertising `READY` (default: false).
     #[arg(long)]
     acp_prewarm: bool,
-    /// Opt-in Vocos V2 sidecar executable (e.g. `.venv/bin/python`). Off by default (`LiquidCodec`).
-    #[arg(long, value_name = "PATH")]
-    vocoder_sidecar_cmd: Option<PathBuf>,
-    /// Worker script passed to `--vocoder-sidecar-cmd` (defaults to `experiments/lfm3_duplex/vocos_v2_sidecar_worker.py`).
-    #[arg(long, value_name = "PATH")]
-    vocoder_sidecar_script: Option<PathBuf>,
-    /// Repeatable extra argument forwarded to the Vocos V2 sidecar worker.
-    #[arg(
-        long = "vocoder-sidecar-arg",
-        value_name = "ARG",
-        action = clap::ArgAction::Append,
-        allow_hyphen_values = true
-    )]
-    vocoder_sidecar_args: Vec<String>,
-    /// Optional Vocos V2 `.safetensors` weights file (e.g. `best_post_gan.safetensors`).
-    #[arg(long, value_name = "PATH")]
-    vocoder_weights: Option<PathBuf>,
-    /// Device for the Vocos V2 sidecar (`auto`, `mps`, `cuda`, `cpu`).
-    #[arg(long, default_value = "auto")]
-    vocoder_device: String,
-    /// Precision for the Vocos V2 sidecar (`bf16` or `fp32`).
-    #[arg(long, default_value = "bf16")]
-    vocoder_dtype: String,
-    /// Per-chunk RPC timeout in ms for the Vocos V2 sidecar (default: 500).
-    #[arg(long, default_value_t = 500)]
-    vocoder_chunk_timeout_ms: u64,
-}
-
-fn build_optional_vocoder_sidecar_config(
-    cmd: Option<PathBuf>,
-    script: Option<PathBuf>,
-    extra_args: Vec<String>,
-    weights: Option<PathBuf>,
-    device: String,
-    dtype: String,
-    chunk_timeout_ms: u64,
-) -> Option<VocosSidecarConfig> {
-    if cmd.is_none() && weights.is_none() && script.is_none() {
-        return None;
-    }
-    Some(VocosSidecarConfig {
-        command: cmd.unwrap_or_else(|| PathBuf::from("python3")),
-        script_path: Some(script.unwrap_or_else(|| PathBuf::from(DEFAULT_VOCOS_SIDECAR_SCRIPT))),
-        weights_path: weights,
-        extra_args,
-        device,
-        dtype,
-        chunk_timeout: std::time::Duration::from_millis(chunk_timeout_ms.max(10)),
-        ..VocosSidecarConfig::default()
-    })
+    /// Shared opt-in Vocos V2 waveform sidecar options (off by default: `LiquidCodec`).
+    #[command(flatten)]
+    vocoder: VocoderSidecarCliArgs,
 }
 
 impl SharedDuplexRuntimeArgs {
@@ -396,15 +385,7 @@ impl SharedDuplexRuntimeArgs {
         let device = self.run_spec.resolve_device()?;
         let precision = self.run_spec.precision_value();
         precision.validate_device(&device)?;
-        let vocoder_sidecar = build_optional_vocoder_sidecar_config(
-            self.vocoder_sidecar_cmd,
-            self.vocoder_sidecar_script,
-            self.vocoder_sidecar_args,
-            self.vocoder_weights,
-            self.vocoder_device,
-            self.vocoder_dtype,
-            self.vocoder_chunk_timeout_ms,
-        );
+        let vocoder_sidecar = self.vocoder.into_config();
         Ok(DuplexRuntimeConfig {
             model_dir: self.model,
             gates_path: self.gates,
@@ -818,15 +799,7 @@ fn run_eval_p1a(args: EvalP1aArgs) -> Result<(), Box<dyn std::error::Error>> {
     let precision = args.run_spec.precision_value();
     precision.validate_device(&device)?;
 
-    let vocoder_client = if let Some(cfg) = build_optional_vocoder_sidecar_config(
-        args.vocoder_sidecar_cmd,
-        args.vocoder_sidecar_script,
-        args.vocoder_sidecar_args,
-        args.vocoder_weights,
-        args.vocoder_device,
-        args.vocoder_dtype,
-        args.vocoder_chunk_timeout_ms,
-    ) {
+    let vocoder_client = if let Some(cfg) = args.vocoder.into_config() {
         Some(std::sync::Arc::new(SubprocessVocosV2Client::spawn(cfg)?))
     } else {
         None

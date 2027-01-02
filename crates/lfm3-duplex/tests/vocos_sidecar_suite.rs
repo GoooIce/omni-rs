@@ -11,7 +11,9 @@
 
 use std::{
     collections::HashMap,
+    f32::consts::PI,
     path::PathBuf,
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -21,8 +23,19 @@ use std::{
 
 use burn::tensor::{Device, Tensor, TensorData};
 use lfm3_duplex::{
-    FailOpenWaveformAdapter, SoftDuckState, SubprocessVocosV2Client, VocosSidecarConfig,
+    AUDIO_IN_SAMPLE_RATE, AUDIO_IN_SAMPLES_PER_CHUNK, AcousticFrontEnd, CaptureProfile,
+    ClauseAudioConfig, DeterministicFixtureEmbedder, EncodedAudioChunk, FailOpenWaveformAdapter,
+    FrontCheckpointOp, LiveP1aSession, P1aFrontModel, P1aGateConfigV2, Result as DuplexResult,
+    SoftDuckState, SpeakAdvanceRequest, SpeakEndDisposition, SpeakEndOutcome, SpeakMode,
+    SpeakTurnRequest, SpeakerGateSettings, SpeakerGateTimeoutPolicy, SubprocessVocosV2Client,
+    VOICEPRINT_SCHEMA_VERSION, VocosSidecarConfig, VoiceprintProfile, WorkerSessionPort,
+    p1a_stepper::{
+        BackchannelClipRef, DirectProbGateScorer, KvCompactionStats, ScriptedChunkSignal,
+        SpeakStepResult,
+    },
 };
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+use omni_lfm3::speech_synth::{gpu_readback_counter, reset_gpu_readback_counter};
 use omni_lfm3::{
     Error, LiquidCodecWaveformAdapter, PcmMode, Precision, RenderedWaveform, SpeechSynthStream,
     StreamEpoch, SynthStreamConfig, WaveformBatch, WaveformCapabilities, WaveformError,
@@ -175,7 +188,10 @@ struct TinySynthRig {
 
 impl TinySynthRig {
     fn new_cpu() -> Self {
-        let device = Device::flex();
+        Self::new_on(Device::flex())
+    }
+
+    fn new_on(device: Device) -> Self {
         let precision = Precision::F32;
         let num_codebooks = 12usize;
         let codebook_size = 65usize;
@@ -678,8 +694,165 @@ fn subprocess_vocos_mock_mid_turn_crash_and_timeout_fail_open_with_zero_zombies(
 }
 
 // ---------------------------------------------------------------------------
-// 3. SoftDuckState Preservation (Ducked / Resuming never resets active Vocos stream)
+// 3. Production SoftDuckState Preservation (`AcousticFrontEnd` + `LiveP1aSession` + `Vocos`)
 // ---------------------------------------------------------------------------
+
+fn synth_fixture_voice(sample_rate: u32, len: usize, f0_hz: f32, amp: f32, seed: u64) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    (0..len)
+        .map(|i| {
+            let t = i as f32 / sr;
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = (((state >> 33) as f32) / ((u32::MAX >> 1) as f32)) - 1.0;
+            let env = 0.72 + 0.28 * (2.0 * PI * 3.7 * t + (seed as f32) * 0.3).sin();
+            let tone = 0.55 * (2.0 * PI * f0_hz * t).sin()
+                + 0.27 * (2.0 * PI * (f0_hz * 2.03) * t + 0.4).sin()
+                + 0.14 * (2.0 * PI * (f0_hz * 3.11) * t + 1.1).sin()
+                + 0.08 * u;
+            (amp * env * tone).clamp(-0.98, 0.98)
+        })
+        .collect()
+}
+
+struct VocosSoftDuckTelemetry {
+    observed_soft_ducks: Vec<SoftDuckState>,
+    observed_markers: Vec<f32>,
+    barge_in_drops: usize,
+}
+
+/// Real `P1aFrontModel` adapter owning a live `SpeechSynthStream` backed by
+/// `SubprocessVocosV2Client::open_stream()`, wired directly into `LiveP1aSession` +
+/// `P1aCoreStepper` + `AcousticFrontEnd` (Defense Line 2 `Speaker gate`).
+struct VocosBackedFrontModel {
+    rig: TinySynthRig,
+    client: Arc<SubprocessVocosV2Client>,
+    signals: Vec<ScriptedChunkSignal>,
+    signal_idx: usize,
+    active_synth: Option<SpeechSynthStream>,
+    frame_cursor: usize,
+    telemetry: Arc<Mutex<VocosSoftDuckTelemetry>>,
+}
+
+impl VocosBackedFrontModel {
+    fn new(
+        rig: TinySynthRig,
+        client: Arc<SubprocessVocosV2Client>,
+        signals: Vec<ScriptedChunkSignal>,
+        telemetry: Arc<Mutex<VocosSoftDuckTelemetry>>,
+    ) -> Self {
+        Self {
+            rig,
+            client,
+            signals,
+            signal_idx: 0,
+            active_synth: None,
+            frame_cursor: 0,
+            telemetry,
+        }
+    }
+}
+
+impl P1aFrontModel for VocosBackedFrontModel {
+    type AudioEmbed = Vec<f32>;
+
+    fn sync_device(&self) -> DuplexResult<()> {
+        Ok(())
+    }
+
+    fn encode_audio_chunk(
+        &mut self,
+        _pcm_16k: &[f32],
+        _is_last: bool,
+        include_barge_mean: bool,
+    ) -> DuplexResult<EncodedAudioChunk<Self::AudioEmbed>> {
+        let sig = self
+            .signals
+            .get(self.signal_idx)
+            .copied()
+            .unwrap_or_default();
+        self.signal_idx += 1;
+        Ok(EncodedAudioChunk {
+            embed: vec![sig.p_bc, sig.p_spk],
+            mean_f32: include_barge_mean.then_some(vec![sig.p_barge]),
+        })
+    }
+
+    fn step_listening_audio(&mut self, embed: &Self::AudioEmbed) -> DuplexResult<Vec<f32>> {
+        Ok(embed.clone())
+    }
+
+    fn apply_checkpoint(
+        &mut self,
+        op: FrontCheckpointOp<'_>,
+    ) -> DuplexResult<Option<KvCompactionStats>> {
+        if matches!(op, FrontCheckpointOp::ResetSession { .. }) {
+            self.active_synth = None;
+            self.frame_cursor = 0;
+        }
+        Ok(None)
+    }
+
+    fn begin_speak(
+        &mut self,
+        _request: SpeakTurnRequest<'_>,
+    ) -> DuplexResult<Option<KvCompactionStats>> {
+        self.active_synth = Some(self.rig.stream_with(Box::new(self.client.open_stream())));
+        self.frame_cursor = 0;
+        Ok(None)
+    }
+
+    fn advance_speak_chunk(
+        &mut self,
+        request: SpeakAdvanceRequest,
+    ) -> DuplexResult<SpeakStepResult> {
+        let synth = self
+            .active_synth
+            .as_mut()
+            .expect("active_synth must remain alive across Normal/Ducked/Resuming");
+        let _ = synth
+            .push_hidden(self.rig.normal_hidden(self.frame_cursor))
+            .expect("push_hidden");
+        self.frame_cursor += 1;
+        let chunk = synth.flush(false).expect("flush vocos chunk");
+        let mut tel = self.telemetry.lock().unwrap();
+        tel.observed_soft_ducks.push(request.soft_duck);
+        tel.observed_markers.push(chunk.pcm_24k[0]);
+        Ok(SpeakStepResult {
+            text: format!("分句{}，", self.frame_cursor),
+            audio_frames: chunk.codes,
+            pcm_24k: Some(chunk.pcm_24k),
+            turn_done: false,
+            clause_index: self.frame_cursor,
+            ..SpeakStepResult::default()
+        })
+    }
+
+    fn finish_speak(
+        &mut self,
+        disposition: SpeakEndDisposition<'_>,
+    ) -> DuplexResult<SpeakEndOutcome> {
+        if matches!(disposition, SpeakEndDisposition::CommitBargeIn { .. }) {
+            // Identical to `DuplexClauseSpeaker::flush_barge_in`: drop `active_synth = None`!
+            // RAII `SpeechSynthStream::drop` aborts the Vocos epoch without killing the child.
+            self.active_synth = None;
+            self.telemetry.lock().unwrap().barge_in_drops += 1;
+        } else if let Some(mut synth) = self.active_synth.take() {
+            let _ = synth.flush(true);
+        }
+        Ok(SpeakEndOutcome::default())
+    }
+
+    fn next_backchannel_clip(
+        &self,
+        _cursor: usize,
+        _speak_mode: SpeakMode,
+    ) -> Option<BackchannelClipRef<'_>> {
+        None
+    }
+}
 
 #[test]
 fn soft_duck_state_preserves_active_vocos_stream_and_epoch_continuity() {
@@ -696,52 +869,367 @@ fn soft_duck_state_preserves_active_vocos_stream_and_epoch_continuity() {
         )
         .expect("spawn mock vocos worker"),
     );
+    let pid = client.child_pid();
 
-    let mut stream = rig.stream_with(Box::new(client.open_stream()));
-    let mut duck_state = SoftDuckState::Normal;
-    assert_eq!(duck_state, SoftDuckState::Normal);
+    let owner_chunk = synth_fixture_voice(
+        AUDIO_IN_SAMPLE_RATE,
+        AUDIO_IN_SAMPLES_PER_CHUNK,
+        160.0,
+        0.35,
+        70,
+    );
+    let bystander_chunk = synth_fixture_voice(
+        AUDIO_IN_SAMPLE_RATE,
+        AUDIO_IN_SAMPLES_PER_CHUNK,
+        520.0,
+        0.35,
+        999,
+    );
+    let silence = vec![0.0_f32; AUDIO_IN_SAMPLES_PER_CHUNK];
 
-    // Normal speaking chunk 1 -> epoch=1, chunk=1 (marker 0.011)
-    let _ = stream.push_hidden(rig.normal_hidden(0)).unwrap();
-    let c1 = stream.flush(false).unwrap();
-    assert!((c1.pcm_24k[0] - 0.011).abs() < 1e-5);
-
-    // Transition to SoftDuckState::Ducked -> active stream is NOT dropped or reset!
-    duck_state = SoftDuckState::Ducked;
-    assert_eq!(duck_state, SoftDuckState::Ducked);
-
-    // Resume via SoftDuckState::Resuming -> next chunk continues exact same epoch=1, chunk=2 (0.012)!
-    duck_state = SoftDuckState::Resuming;
-    assert_eq!(duck_state, SoftDuckState::Resuming);
-    let _ = stream.push_hidden(rig.normal_hidden(1)).unwrap();
-    let c2 = stream.flush(true).unwrap();
+    let owner_centroid = DeterministicFixtureEmbedder::compute_embedding(16, &owner_chunk);
+    let bystander_centroid = DeterministicFixtureEmbedder::compute_embedding(16, &bystander_chunk);
+    let cos_bystander: f32 = owner_centroid
+        .iter()
+        .zip(bystander_centroid.iter())
+        .map(|(a, b)| a * b)
+        .sum();
     assert!(
-        (c2.pcm_24k[0] - 0.012).abs() < 1e-5,
-        "SoftDuck must preserve epoch & causal chunk counter without reset; got {}",
-        c2.pcm_24k[0]
+        cos_bystander < 0.75,
+        "fixture owner/bystander voices must separate cleanly (cos={cos_bystander})"
+    );
+    let owner_vp = VoiceprintProfile {
+        schema_version: VOICEPRINT_SCHEMA_VERSION,
+        model_sha256: "deterministic-fixture-embedder-v1".into(),
+        embedding_dim: 16,
+        centroid_l2: owner_centroid,
+        cosine_threshold: 0.80,
+        label: Some("owner-fixture".into()),
+        enrolled_utterances: 1,
+    };
+    let acoustic = AcousticFrontEnd::with_fixture_speaker_gate(
+        CaptureProfile::OfflineBypass,
+        DeterministicFixtureEmbedder::new(16),
+        owner_vp,
+        SpeakerGateSettings {
+            soft_duck_db: -18.0,
+            soft_duck_ramp_ms: 18,
+            resume_ramp_ms: 35,
+            min_verify_chunks: 2,
+            max_verify_chunks: 4,
+            timeout_chunks: 5,
+            timeout_policy: SpeakerGateTimeoutPolicy::ResumePlayback,
+        },
+    )
+    .expect("build speaker-gate AcousticFrontEnd");
+
+    // Production chunk schedule:
+    // 0..1: silence calibration
+    // 2..3: owner speech (satisfy speak_min_speech_chunks=2)
+    // 4: SPEAK_ONSET -> SoftDuckState::Normal (epoch=1, chunk=1)
+    // 5..8: bystander audio with p_barge=0.95 -> SoftDuckPending (Ducked) -> ResumePlayback (Resuming)
+    //       while keeping exact same Vocos stream epoch=1 intact (chunks 2, 3, 4, 5)!
+    // 9..12: owner audio with p_barge=0.95 -> SoftDuckPending -> CommitBargeIn (drops active_synth)!
+    let mut signals = vec![ScriptedChunkSignal::default(); 4];
+    signals.push(ScriptedChunkSignal {
+        p_bc: 0.01,
+        p_spk: 0.95,
+        p_barge: 0.0,
+    });
+    for _ in 5..13 {
+        signals.push(ScriptedChunkSignal {
+            p_bc: 0.01,
+            p_spk: 0.02,
+            p_barge: 0.95,
+        });
+    }
+
+    let telemetry = Arc::new(Mutex::new(VocosSoftDuckTelemetry {
+        observed_soft_ducks: Vec::new(),
+        observed_markers: Vec::new(),
+        barge_in_drops: 0,
+    }));
+    let front =
+        VocosBackedFrontModel::new(rig, Arc::clone(&client), signals, Arc::clone(&telemetry));
+    let gate_cfg = P1aGateConfigV2 {
+        speak_confirm_chunks: 1,
+        speak_min_speech_chunks: 2,
+        barge_min_speaking_chunks: 1,
+        barge_confirm_chunks: 1,
+        barge_min_snr_db: 4.0,
+        tau_barge: 0.60,
+        ..P1aGateConfigV2::default()
+    };
+    let mut session = LiveP1aSession::with_parts_and_acoustic(
+        front,
+        DirectProbGateScorer::new(gate_cfg),
+        acoustic,
+        SpeakMode::ClauseAudio,
+        ClauseAudioConfig::default(),
+        42,
+        0.4,
+    )
+    .expect("create LiveP1aSession");
+
+    let chunk_inputs: Vec<&[f32]> = vec![
+        &silence,
+        &silence,
+        &owner_chunk,
+        &owner_chunk,
+        &silence,
+        &bystander_chunk,
+        &bystander_chunk,
+        &bystander_chunk,
+        &bystander_chunk,
+        &owner_chunk,
+        &owner_chunk,
+        &owner_chunk,
+        &owner_chunk,
+    ];
+
+    for (idx, pcm) in chunk_inputs.iter().enumerate() {
+        if idx >= 7 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = session
+            .step_chunk(pcm)
+            .expect("step production LiveP1aSession");
+    }
+
+    let tel = telemetry.lock().unwrap();
+    assert!(
+        tel.observed_soft_ducks.contains(&SoftDuckState::Normal),
+        "must observe Normal speaking chunk: {:?}",
+        tel.observed_soft_ducks
+    );
+    assert!(
+        tel.observed_soft_ducks.contains(&SoftDuckState::Ducked),
+        "must observe production SoftDuckState::Ducked: {:?}",
+        tel.observed_soft_ducks
+    );
+    assert!(
+        tel.observed_soft_ducks.contains(&SoftDuckState::Resuming),
+        "must observe production SoftDuckState::Resuming after bystander rejection: {:?}",
+        tel.observed_soft_ducks
+    );
+    assert_eq!(
+        tel.barge_in_drops, 1,
+        "confirmed owner barge-in must drop active Vocos stream once"
+    );
+    // Every chunk across Normal -> Ducked -> Resuming MUST stay on epoch=1 with strictly
+    // monotonic causal chunk counters (0.011, 0.012, 0.013, ...) proving ZERO stream resets!
+    assert!(tel.observed_markers.len() >= 4);
+    for (i, &marker) in tel.observed_markers.iter().enumerate() {
+        let expected = 0.01 * 1.0 + 0.001 * ((i + 1) as f32);
+        assert!(
+            (marker - expected).abs() < 1e-5,
+            "chunk {i} broke Vocos epoch continuity during SoftDuck: expected {expected}, got {marker} (states={:?})",
+            tel.observed_soft_ducks
+        );
+    }
+    drop(tel);
+
+    // Resident child PID survived Soft-Duck AND confirmed owner barge-in Drop!
+    assert!(client.is_healthy());
+    assert_eq!(client.child_pid(), pid);
+    #[cfg(unix)]
+    assert!(pid_exists(pid), "resident child PID must survive barge-in");
+
+    drop(session);
+    drop(client);
+    #[cfg(unix)]
+    assert!(!pid_exists(pid), "child PID {pid} must be reaped cleanly");
+}
+
+// ---------------------------------------------------------------------------
+// 4. WorkerSessionPort Deterministic Drop Join + Sidecar Reaping
+// ---------------------------------------------------------------------------
+
+#[test]
+fn worker_session_port_drop_joins_worker_thread_and_reaps_vocos_sidecar_child() {
+    let rig = TinySynthRig::new_cpu();
+    let client = Arc::new(
+        SubprocessVocosV2Client::spawn_with_command(
+            lfm3_duplex_bin(),
+            &["vocos-mock-worker"],
+            VocosSidecarConfig {
+                startup_timeout: Duration::from_secs(5),
+                chunk_timeout: Duration::from_millis(500),
+                ..VocosSidecarConfig::default()
+            },
+        )
+        .expect("spawn mock vocos worker"),
+    );
+    let pid = client.child_pid();
+    #[cfg(unix)]
+    assert!(pid_exists(pid), "child pid {pid} must be alive");
+
+    let telemetry = Arc::new(Mutex::new(VocosSoftDuckTelemetry {
+        observed_soft_ducks: Vec::new(),
+        observed_markers: Vec::new(),
+        barge_in_drops: 0,
+    }));
+    // Move the SOLE `Arc<SubprocessVocosV2Client>` into the worker thread's `LiveP1aSession`!
+    let front = VocosBackedFrontModel::new(rig, client, Vec::new(), telemetry);
+    let session = LiveP1aSession::with_parts(
+        front,
+        DirectProbGateScorer::new(P1aGateConfigV2::default()),
+        SpeakMode::ClauseAudio,
+        ClauseAudioConfig::default(),
+        42,
+        0.4,
+    )
+    .expect("create LiveP1aSession");
+    let port = WorkerSessionPort::spawn(session).expect("spawn WorkerSessionPort");
+
+    #[cfg(unix)]
+    assert!(
+        pid_exists(pid),
+        "child pid {pid} must remain alive while WorkerSessionPort is live"
+    );
+
+    // Dropping `WorkerSessionPort` MUST synchronously close `cmd_tx`, join the worker thread,
+    // and run `SubprocessVocosV2Client::drop()` (graceful Shutdown + reap) BEFORE returning!
+    drop(port);
+
+    #[cfg(unix)]
+    assert!(
+        !pid_exists(pid),
+        "WorkerSessionPort::drop must synchronously join worker and reap child {pid} (0 zombies)"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 4. Live Rust <-> Python Apple M5 Max MPS Integration Smoke Test
+// 5. Real Metal GPU FailOpenWaveformAdapter Same-Batch Retry + 1-Sync Post-Degrade
 // ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn fail_open_metal_gpu_batch_retry_into_liquid_codec_and_single_sync_post_degrade() {
+    let rig = TinySynthRig::new_on(omni_r2t2::metal_device());
+    let crash_client = Arc::new(
+        SubprocessVocosV2Client::spawn_with_command(
+            lfm3_duplex_bin(),
+            &["vocos-mock-worker", "--crash-after-renders", "2"],
+            VocosSidecarConfig {
+                startup_timeout: Duration::from_secs(5),
+                chunk_timeout: Duration::from_millis(500),
+                ..VocosSidecarConfig::default()
+            },
+        )
+        .expect("spawn crash mock worker for Metal FailOpen test"),
+    );
+    let pid = crash_client.child_pid();
+    let failopen = FailOpenWaveformAdapter::with_client(
+        crash_client.open_stream(),
+        rig.liquid_codec(),
+        Arc::clone(&crash_client),
+    );
+    let mut stream = rig.stream_with(Box::new(failopen));
+
+    // Chunk 1 on Metal GPU: 0 push syncs, strictly 1 flush sync (materialize_host -> IPC).
+    reset_gpu_readback_counter();
+    let _ = stream.push_hidden(rig.normal_hidden(0)).unwrap();
+    let _ = stream.push_hidden(rig.normal_hidden(1)).unwrap();
+    assert_eq!(gpu_readback_counter(), 0);
+    let c1 = stream.flush(false).unwrap();
+    assert_eq!(
+        gpu_readback_counter(),
+        1,
+        "healthy Metal FailOpen flush must do strictly 1 GPU->CPU sync"
+    );
+    assert_eq!(c1.content_frames, 2);
+    assert!((c1.pcm_24k[0] - 0.011).abs() < 1e-5);
+    assert!(crash_client.is_healthy());
+
+    // Chunk 2 on Metal GPU: sidecar crashes mid-batch -> FailOpen degrades, reaps dead child,
+    // and retries the EXACT SAME BatchPayload::Gpu into LiquidCodecWaveformAdapter::render_gpu_fused!
+    reset_gpu_readback_counter();
+    let _ = stream.push_hidden(rig.normal_hidden(2)).unwrap();
+    let _ = stream.push_hidden(rig.normal_hidden(3)).unwrap();
+    assert_eq!(gpu_readback_counter(), 0);
+    let c2 = stream.flush(false).unwrap();
+    assert_eq!(c2.content_frames, 2);
+    assert!(!c2.pcm_24k.is_empty());
+    assert!(c2.pcm_24k.iter().all(|v| v.is_finite()));
+    assert!(c2.pcm_24k.iter().any(|&s| (s - 0.011).abs() > 1e-4));
+    assert!(crash_client.is_degraded());
+    #[cfg(unix)]
+    assert!(
+        !pid_exists(pid),
+        "crashed child {pid} must be reaped immediately"
+    );
+
+    // Chunk 3 on Metal GPU (post-degradation): bypasses sidecar completely, uses fused GPU
+    // LiquidCodec directly with strictly 0 push syncs and 1 flush sync!
+    reset_gpu_readback_counter();
+    let _ = stream.push_hidden(rig.normal_hidden(4)).unwrap();
+    let _ = stream.push_hidden(rig.normal_hidden(5)).unwrap();
+    assert_eq!(gpu_readback_counter(), 0);
+    let c3 = stream.flush(true).unwrap();
+    assert_eq!(
+        gpu_readback_counter(),
+        1,
+        "post-degradation Metal LiquidCodec flush must stay strictly 1 GPU->CPU sync"
+    );
+    assert_eq!(c3.content_frames, 2);
+    assert!(!c3.pcm_24k.is_empty());
+    assert!(c3.pcm_24k.iter().all(|v| v.is_finite()));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live Rust <-> Python Apple M5 Max MPS Integration Smoke Test
+// ---------------------------------------------------------------------------
+
+fn resolve_looplfm3_venv_python(repo_root: &std::path::Path) -> Option<PathBuf> {
+    if let Some(env_py) = std::env::var_os("OMNI_LOOPLFM3_PYTHON") {
+        let p = PathBuf::from(env_py);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let rel = PathBuf::from("artifacts/looplfm3/.venv/bin/python");
+    let direct = repo_root.join(&rel);
+    if direct.exists() {
+        return Some(direct);
+    }
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(repo_root)
+        .output()
+        && out.status.success()
+    {
+        let common_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let common_path = {
+            let p = PathBuf::from(&common_str);
+            if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            }
+        };
+        if let Some(primary_root) = common_path.parent() {
+            let candidate = primary_root.join(&rel);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
 
 #[test]
 fn live_rust_python_mps_vocos_v2_sidecar_streaming_reset_and_shutdown() {
-    let py_bin = PathBuf::from("/Users/goooice/code/omni-rs/artifacts/looplfm3/.venv/bin/python");
-    if !py_bin.exists() {
-        eprintln!(
-            "skipping live Rust<->Python MPS smoke test: {} not present",
-            py_bin.display()
-        );
-        return;
-    }
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
         .to_path_buf();
+    let Some(py_bin) = resolve_looplfm3_venv_python(&repo_root) else {
+        eprintln!("skipping live Rust<->Python MPS smoke test: looplfm3 venv python not present");
+        return;
+    };
     let worker_script = repo_root.join("experiments/lfm3_duplex/vocos_v2_sidecar_worker.py");
     assert!(
         worker_script.exists(),

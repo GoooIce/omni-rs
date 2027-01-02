@@ -23,7 +23,10 @@ binary wire stream.
 from __future__ import annotations
 
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import math
 import os
@@ -51,7 +54,7 @@ KIND_ERROR = 103
 def isolate_protocol_stdout() -> BinaryIO:
     """Duplicate OS `fd 1` (`FD_CLOEXEC`) for wire framing and redirect `fd 1 -> fd 2` (`stderr`)."""
     sys.stdout.flush()
-    if hasattr(fcntl, "F_DUPFD_CLOEXEC"):
+    if fcntl is not None and hasattr(fcntl, "F_DUPFD_CLOEXEC"):
         proto_fd = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 3)
     else:
         proto_fd = os.dup(1)
@@ -93,15 +96,32 @@ def read_raw_frame(stream: BinaryIO) -> Optional[Tuple[int, bytes]]:
     return kind, payload
 
 
+def write_all(stream: BinaryIO, data: bytes | bytearray | memoryview) -> None:
+    """Write all bytes in `data` to a raw or buffered binary stream, handling short writes and EINTR."""
+    mv = memoryview(data)
+    total = len(mv)
+    offset = 0
+    while offset < total:
+        try:
+            written = stream.write(mv[offset:])
+        except InterruptedError:
+            continue
+        if written is None or written <= 0:
+            raise BrokenPipeError(
+                f"wire write_all failed: stream.write returned {written!r} at {offset}/{total} bytes"
+            )
+        offset += written
+
+
 def write_raw_frame(stream: BinaryIO, kind: int, payload: bytes) -> None:
     if len(payload) > MAX_FRAME_PAYLOAD_BYTES:
         raise ValueError(
             f"outgoing frame payload length {len(payload)} exceeds limit {MAX_FRAME_PAYLOAD_BYTES}"
         )
     header = struct.pack("<BI", kind, len(payload))
-    stream.write(header)
+    write_all(stream, header)
     if payload:
-        stream.write(payload)
+        write_all(stream, payload)
     stream.flush()
 
 

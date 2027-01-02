@@ -530,19 +530,27 @@ fn run_session_worker_loop<M, G>(
 /// 2-entry-point [`SessionPort`] adapter forwarding capability-fenced [`SessionAction`]s
 /// synchronously in FIFO order to a dedicated serialized blocking worker thread owning
 /// `LiveP1aSession<M, G>`.
+///
+/// Owns the worker thread's [`thread::JoinHandle`] and closes the command channel + joins the
+/// worker deterministically on `Drop` so `P1aDuplexEngine` and any resident sidecar client
+/// (e.g. `SubprocessVocosV2Client`) complete graceful `Shutdown` and child reaping before
+/// `serve_p1a` / `live_native` exit on `SIGINT`/`SIGTERM` or bootstrap error unwind.
 pub struct WorkerSessionPort {
-    worker_tx: tokio_mpsc::UnboundedSender<WorkerEnvelope>,
+    worker_tx: Mutex<Option<tokio_mpsc::UnboundedSender<WorkerEnvelope>>>,
     runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
+    worker_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl WorkerSessionPort {
-    fn from_channel(
+    fn from_channel_and_handle(
         worker_tx: tokio_mpsc::UnboundedSender<WorkerEnvelope>,
         runtime_stats: Arc<Mutex<LiveSessionRuntimeStats>>,
+        worker_thread: thread::JoinHandle<()>,
     ) -> Self {
         Self {
-            worker_tx,
+            worker_tx: Mutex::new(Some(worker_tx)),
             runtime_stats,
+            worker_thread: Mutex::new(Some(worker_thread)),
         }
     }
 
@@ -556,13 +564,17 @@ impl WorkerSessionPort {
         let runtime_stats = Arc::new(Mutex::new(session.runtime_stats()));
         let worker_stats = Arc::clone(&runtime_stats);
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<WorkerEnvelope>();
-        thread::Builder::new()
+        let worker_handle = thread::Builder::new()
             .name("lfm3-duplex-p1a-worker".into())
             .spawn(move || {
                 run_session_worker_loop(session, cmd_rx, worker_stats);
             })
             .map_err(|e| DuplexError::Protocol(format!("spawn P1a session worker thread: {e}")))?;
-        Ok(Self::from_channel(cmd_tx, runtime_stats))
+        Ok(Self::from_channel_and_handle(
+            cmd_tx,
+            runtime_stats,
+            worker_handle,
+        ))
     }
 
     /// Convenience constructor building a weight-free [`LiveP1aSession`] over
@@ -591,14 +603,37 @@ impl WorkerSessionPort {
     }
 }
 
+impl Drop for WorkerSessionPort {
+    fn drop(&mut self) {
+        // Close `worker_tx` FIRST so `run_session_worker_loop` observes `None`, exits cleanly,
+        // and drops `LiveP1aSession` -> `P1aDuplexEngine` -> `SubprocessVocosV2Client`.
+        if let Ok(mut tx_guard) = self.worker_tx.lock() {
+            let _ = tx_guard.take();
+        }
+        if let Ok(mut handle_guard) = self.worker_thread.lock()
+            && let Some(handle) = handle_guard.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl SessionPort for WorkerSessionPort {
     fn execute(&self, action: SessionAction) -> SessionFuture<Result<SessionOutcome>> {
         // Synchronously enqueue onto the worker FIFO BEFORE returning the future so spawning
         // back-to-back actions never reorders them.
         let (reply, rx) = oneshot::channel();
-        if let Err(tokio_mpsc::error::SendError(env)) =
-            self.worker_tx.send(WorkerEnvelope { action, reply })
-        {
+        let tx_opt = self
+            .worker_tx
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let Some(tx) = tx_opt else {
+            surrender_action_caps(action);
+            return Box::pin(async { Err(DuplexError::Protocol("worker_channel_closed".into())) });
+        };
+        if let Err(tokio_mpsc::error::SendError(env)) = tx.send(WorkerEnvelope { action, reply }) {
             surrender_action_caps(env.action);
             return Box::pin(async { Err(DuplexError::Protocol("worker_channel_closed".into())) });
         }
@@ -1132,9 +1167,12 @@ fn bootstrap_p1a_runtime(
     let worker_device = device;
     let worker_run_spec = run_spec.clone();
     let worker_harness = Arc::clone(&startup_harness);
-    let worker_vocoder_client = vocoder_client.clone();
+    // Move (do NOT clone) `vocoder_client` into the GPU worker thread so `P1aDuplexEngine`
+    // owns the sole `Arc<SubprocessVocosV2Client>` and joining the worker thread on shutdown
+    // or bootstrap unwind deterministically runs `SubprocessVocosV2Client::drop()`.
+    let worker_vocoder_client = vocoder_client;
 
-    thread::Builder::new()
+    let worker_handle = thread::Builder::new()
         .name("lfm3-duplex-p1a-gpu".into())
         .spawn(move || {
             let worker_precision = worker_run_spec.precision_value();
@@ -1271,6 +1309,15 @@ fn bootstrap_p1a_runtime(
             run_session_worker_loop(session, cmd_rx, worker_stats);
         })
         .map_err(|e| DuplexError::Protocol(format!("spawn P1a GPU worker thread: {e}")))?;
+
+    // Bind `(cmd_tx, worker_handle)` immediately into `WorkerSessionPort` BEFORE `ready_rx.recv()`
+    // or any subsequent fallible startup step so ANY `?` error unwind closes `cmd_tx` and joins
+    // `lfm3-duplex-p1a-gpu`, deterministically reaping the Vocos V2 sidecar child.
+    let session: Arc<dyn SessionPort> = Arc::new(WorkerSessionPort::from_channel_and_handle(
+        cmd_tx,
+        runtime_stats,
+        worker_handle,
+    ));
 
     let ready = ready_rx.recv().map_err(|_| {
         DuplexError::Protocol("P1a GPU worker exited before becoming ready".into())
@@ -1458,8 +1505,6 @@ fn bootstrap_p1a_runtime(
         vocoder_backend: vocoder_backend_label,
         vocoder_degraded_flag,
     };
-    let session: Arc<dyn SessionPort> =
-        Arc::new(WorkerSessionPort::from_channel(cmd_tx, runtime_stats));
 
     Ok(BootstrappedP1aRuntime {
         rt,

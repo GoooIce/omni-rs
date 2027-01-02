@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -71,6 +72,35 @@ def _send_shutdown(proc: subprocess.Popen) -> int:
     return proc.wait(timeout=10)
 
 
+def _resolve_colab_vocos_model_path() -> Path | None:
+    env_override = os.environ.get("VOCOS_V2_COLAB_MODEL")
+    if env_override:
+        p = Path(env_override)
+        return p if p.exists() else None
+    rel = Path("artifacts/colab_runs/vocos_v2_60m/vocos_v2_60m_model.py")
+    repo_root = THIS_DIR.parents[1]
+    direct = repo_root / rel
+    if direct.exists():
+        return direct
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(repo_root),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        common_path = Path(common)
+        if not common_path.is_absolute():
+            common_path = (repo_root / common_path).resolve()
+        primary_root = common_path.parent
+        candidate = primary_root / rel
+        if candidate.exists():
+            return candidate
+    except Exception:
+        pass
+    return None
+
+
 class TestVocosV2Sidecar(unittest.TestCase):
     def test_wire_framing_roundtrip_and_16mib_cap(self) -> None:
         buf = io.BytesIO()
@@ -93,16 +123,94 @@ class TestVocosV2Sidecar(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.read_raw_frame(bad)
 
+    def test_write_all_handles_short_writes_eintr_and_broken_pipe(self) -> None:
+        class ShortWriteRawIO(io.RawIOBase):
+            def __init__(self, max_chunk: int = 16_384, inject_eintr_once: bool = True) -> None:
+                self.max_chunk = max_chunk
+                self.inject_eintr_once = inject_eintr_once
+                self.chunks: list[bytes] = []
+                self.calls = 0
+
+            def writable(self) -> bool:
+                return True
+
+            def write(self, b: bytes | bytearray | memoryview) -> int:
+                self.calls += 1
+                if self.inject_eintr_once and self.calls == 2:
+                    self.inject_eintr_once = False
+                    raise InterruptedError("simulated EINTR")
+                mv = memoryview(b).cast("B")
+                n = min(len(mv), self.max_chunk)
+                self.chunks.append(bytes(mv[:n]))
+                return n
+
+        # 75,000 f32 samples = 300,012 payload bytes (> 18 chunks at 16 KiB/write)
+        pcm = np.linspace(-0.8, 0.8, 75_000, dtype="<f4")
+        sink = ShortWriteRawIO(max_chunk=16_384, inject_eintr_once=True)
+        worker.write_pcm_frame(sink, 9, pcm.tobytes(), int(pcm.size))
+        self.assertGreater(sink.calls, 18)
+
+        wire_bytes = b"".join(sink.chunks)
+        frame = worker.read_raw_frame(io.BytesIO(wire_bytes))
+        assert frame is not None
+        kind, payload = frame
+        self.assertEqual(kind, worker.KIND_PCM)
+        ep, n = struct.unpack(worker.PCM_HEADER_FMT, payload[: worker.PCM_HEADER_BYTES])
+        self.assertEqual((ep, n), (9, 75_000))
+        decoded = np.frombuffer(payload[worker.PCM_HEADER_BYTES :], dtype="<f4")
+        np.testing.assert_array_equal(decoded, pcm)
+
+        # Zero/None write must raise BrokenPipeError rather than spinning forever.
+        class ZeroWriteRawIO(io.RawIOBase):
+            def writable(self) -> bool:
+                return True
+
+            def write(self, _b: bytes | bytearray | memoryview) -> int:
+                return 0
+
+        with self.assertRaises(BrokenPipeError):
+            worker.write_all(ZeroWriteRawIO(), b"abcdef")
+
+    def test_large_pcm_frame_over_real_os_pipe_exceeding_pipe_buffer(self) -> None:
+        # 70,000 f32 samples = 280,012 bytes (> 4x macOS 64 KiB pipe buffer) on unbuffered FileIO.
+        pcm = np.sin(np.linspace(0.0, 40.0, 70_000, dtype=np.float32)).astype("<f4")
+        r_fd, w_fd = os.pipe()
+        reader_out: list[tuple[int, bytes] | None] = []
+        reader_err: list[BaseException] = []
+
+        def _reader() -> None:
+            try:
+                with os.fdopen(r_fd, "rb") as rf:
+                    reader_out.append(worker.read_raw_frame(rf))
+            except BaseException as exc:  # noqa: BLE001
+                reader_err.append(exc)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            with os.fdopen(w_fd, "wb", buffering=0) as wf:
+                worker.write_pcm_frame(wf, 123, pcm.tobytes(), int(pcm.size))
+        finally:
+            t.join(timeout=10)
+
+        self.assertFalse(reader_err, f"pipe reader failed: {reader_err}")
+        self.assertEqual(len(reader_out), 1)
+        assert reader_out[0] is not None
+        kind, payload = reader_out[0]
+        self.assertEqual(kind, worker.KIND_PCM)
+        ep, n = struct.unpack(worker.PCM_HEADER_FMT, payload[: worker.PCM_HEADER_BYTES])
+        self.assertEqual((ep, n), (123, 70_000))
+        decoded = np.frombuffer(payload[worker.PCM_HEADER_BYTES :], dtype="<f4")
+        np.testing.assert_array_equal(decoded, pcm)
+
     def test_state_dict_key_and_param_parity_against_colab_training_module(self) -> None:
         inf_model = CausalVocosIstftHeadV2(CausalVocosV2Config())
         inf_params = inf_model.num_inference_parameters()
         self.assertEqual(inf_params, 60_309_763, f"expected 60,309,763 params, got {inf_params}")
 
-        colab_model_path = Path(
-            "/Users/goooice/code/omni-rs/artifacts/colab_runs/vocos_v2_60m/vocos_v2_60m_model.py"
-        )
-        if not colab_model_path.exists():
-            self.skipTest(f"Colab reference module not present: {colab_model_path}")
+        colab_model_path = _resolve_colab_vocos_model_path()
+        if colab_model_path is None:
+            self.skipTest("Colab reference module not present in repo or primary checkout")
 
         spec = importlib.util.spec_from_file_location("colab_vocos_v2_60m_model", colab_model_path)
         assert spec is not None and spec.loader is not None
