@@ -150,6 +150,8 @@ pub struct HostHealthSnapshot {
     pub pending_announcements: usize,
     pub log_file: Option<String>,
     pub mcp_server_count: usize,
+    pub vocoder_backend: &'static str,
+    pub vocoder_degraded: bool,
 }
 
 impl HostHealthSnapshot {
@@ -204,6 +206,8 @@ impl HostHealthSnapshot {
             harness_reload_count: h.reload_count,
             harness_last_reload_status: h.last_reload_status.clone(),
             harness_last_reload_error: h.last_reload_error.clone(),
+            vocoder_backend: self.vocoder_backend.into(),
+            vocoder_degraded: self.vocoder_degraded,
         }
     }
 }
@@ -629,6 +633,12 @@ impl DuplexSessionHostActor {
             pending_announcements,
             log_file: self.event_logger.path_string(),
             mcp_server_count: self.host_services.mcp_server_count,
+            vocoder_backend: self.host_services.vocoder_backend,
+            vocoder_degraded: self
+                .host_services
+                .vocoder_degraded_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)),
         }
     }
 

@@ -20,7 +20,7 @@ use std::{
 
 use burn::tensor::{Device, Tensor, TensorData};
 use omni_lfm3::{
-    PcmMode, Precision, SpeechSynthStream, SynthStreamConfig,
+    PcmMode, Precision, SpeechSynthStream, SynthStreamConfig, WaveformPort,
     audio::AudioFeatureStream,
     audio_encoder::AudioEncoderStream,
     chat::{ChatTemplate, RenderOptions},
@@ -70,7 +70,13 @@ use crate::{
     runtime::{FrontModelGuard, FrontModelPolicy, validate_front_model_with_policy},
     spoken_surface::trim_filler_tail_pcm_with_harness,
     tool_runtime::{ParsedToolCall, ToolSpec, parse_lfm3_tool_call},
+    vocos_sidecar::{FailOpenWaveformAdapter, SubprocessVocosV2Client},
 };
+
+pub(crate) enum DuplexWaveformBackend {
+    LiquidCodec,
+    VocosV2Sidecar(Arc<SubprocessVocosV2Client>),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InterleavedMode {
@@ -161,6 +167,7 @@ pub struct P1aDuplexEngine {
     mixed_start_emb: Tensor<3>,
     bc_clips: Arc<Vec<(String, Vec<Vec<u32>>)>>,
     pub(crate) bc_clips_pcm: Arc<Vec<(String, Vec<Vec<f32>>)>>,
+    waveform_backend: DuplexWaveformBackend,
 }
 
 impl P1aDuplexEngine {
@@ -191,6 +198,22 @@ impl P1aDuplexEngine {
         device: &Device,
         policy: FrontModelPolicy,
         harness: Arc<ExecutionHarness>,
+    ) -> Result<Self> {
+        Self::load_with_harness_and_vocoder(
+            model_dir, gates_path, precision, device, policy, harness, None,
+        )
+    }
+
+    /// Loads `P1aDuplexEngine` bound to an explicit [`ExecutionHarness`] and optional resident
+    /// [`SubprocessVocosV2Client`] waveform sidecar (defaults to native `LiquidCodec` when `None`).
+    pub fn load_with_harness_and_vocoder(
+        model_dir: &Path,
+        gates_path: &Path,
+        precision: Precision,
+        device: &Device,
+        policy: FrontModelPolicy,
+        harness: Arc<ExecutionHarness>,
+        vocoder_sidecar: Option<Arc<SubprocessVocosV2Client>>,
     ) -> Result<Self> {
         let config_bytes = std::fs::read(model_dir.join("config.json"))
             .map_err(|e| DuplexError::Protocol(format!("read config.json: {e}")))?;
@@ -259,6 +282,10 @@ impl P1aDuplexEngine {
             mixed_start_emb,
             bc_clips: Arc::new(Vec::new()),
             bc_clips_pcm: Arc::new(Vec::new()),
+            waveform_backend: match vocoder_sidecar {
+                Some(client) => DuplexWaveformBackend::VocosV2Sidecar(client),
+                None => DuplexWaveformBackend::LiquidCodec,
+            },
         };
         let no_tools_prefix_text = render_system_prefix_with_chat_template(
             &engine.chat_template,
@@ -308,6 +335,24 @@ impl P1aDuplexEngine {
 
     pub fn guard(&self) -> &FrontModelGuard {
         &self.guard
+    }
+
+    /// Single locality helper routing warmup, `ClauseAudio`, `ExternalStream`, side-chain
+    /// backchannels/fillers, and `Interleaved` speech synthesis through the configured
+    /// [`WaveformPort`] (with automatic `FailOpenWaveformAdapter` fallback when the Vocos V2
+    /// sidecar is enabled).
+    pub(crate) fn open_speech_synth(&self, cfg: SynthStreamConfig) -> Result<SpeechSynthStream> {
+        let waveform: Box<dyn WaveformPort> = match &self.waveform_backend {
+            DuplexWaveformBackend::LiquidCodec => self.model.liquid_codec_waveform()?,
+            DuplexWaveformBackend::VocosV2Sidecar(client) => {
+                Box::new(FailOpenWaveformAdapter::with_client(
+                    client.open_stream(),
+                    self.model.liquid_codec_waveform()?,
+                    Arc::clone(client),
+                ))
+            }
+        };
+        Ok(self.model.speech_synth_stream_with(cfg, waveform)?)
     }
 
     pub fn harness(&self) -> &Arc<ExecutionHarness> {
@@ -487,6 +532,7 @@ impl P1aDuplexEngine {
             reveal_order: None,
             pcm_mode: PcmMode::Deferred,
             emit_codes: true,
+            ..SynthStreamConfig::default()
         };
         let (mut tts_cache, mut h_last, mut synth, _) =
             self.open_clause_tts_with(phrase, tids, harness, tts_system_snapshot, synth_cfg)?;
@@ -1165,7 +1211,7 @@ impl P1aDuplexEngine {
             &VecDeque::new(),
         )?;
 
-        let mut warm_synth = self.model.speech_synth_stream(SynthStreamConfig {
+        let mut warm_synth = self.open_speech_synth(SynthStreamConfig {
             sampling: AudioSampling {
                 temperature: Some(self.gates.config.audio_temperature),
                 top_k: None,
@@ -1176,6 +1222,7 @@ impl P1aDuplexEngine {
             reveal_order: Some((0..self.tids.num_codebooks).collect()),
             pcm_mode: PcmMode::Streaming,
             emit_codes: false,
+            ..SynthStreamConfig::default()
         })?;
         for _ in 0..AUDIO_OUT_FRAMES_PER_CHUNK {
             let next_emb = warm_synth.push_hidden(h.clone())?;
@@ -1651,7 +1698,7 @@ impl P1aDuplexEngine {
         let h_last = self
             .prefill_token_ids(&prefill_ids, &mut tts_cache)?
             .ok_or_else(|| DuplexError::Protocol("empty audio TTS prompt ids".into()))?;
-        let synth = self.model.speech_synth_stream(synth_cfg)?;
+        let synth = self.open_speech_synth(synth_cfg)?;
         let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
         Ok((tts_cache, h_last, synth, open_ms))
     }
@@ -1678,6 +1725,7 @@ impl P1aDuplexEngine {
             reveal_order: None,
             pcm_mode: PcmMode::Streaming,
             emit_codes: false,
+            ..SynthStreamConfig::default()
         };
         let step_cfg = DuplexClauseStepConfig {
             clause_cfg: self.clause_audio_cfg,
@@ -1750,6 +1798,7 @@ impl P1aDuplexEngine {
             reveal_order: None,
             pcm_mode: PcmMode::Streaming,
             emit_codes: false,
+            ..SynthStreamConfig::default()
         };
         let step_cfg = DuplexClauseStepConfig {
             clause_cfg,
@@ -1903,8 +1952,7 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
             let enc_stream = eng.model.audio.new_stream();
             let interleaved_temp = eng.gates.config.audio_temperature;
             let interleaved_synth = eng
-                .model
-                .speech_synth_stream(SynthStreamConfig {
+                .open_speech_synth(SynthStreamConfig {
                     sampling: AudioSampling {
                         temperature: Some(interleaved_temp),
                         top_k: None,
@@ -1919,6 +1967,7 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
                         PcmMode::Deferred
                     },
                     emit_codes: !streaming_interleaved_pcm,
+                    ..SynthStreamConfig::default()
                 })
                 .expect("valid default SpeechSynthStream config");
             let last_proj =
@@ -1996,6 +2045,7 @@ impl<E: P1aEngineAccess> OmniP1aFrontModel<E> {
                 PcmMode::Deferred
             },
             emit_codes: !self.streaming_interleaved_pcm,
+            ..SynthStreamConfig::default()
         }))?;
         Ok(())
     }
@@ -2471,6 +2521,7 @@ impl<E: P1aEngineAccess> P1aFrontModel for OmniP1aFrontModel<E> {
                         PcmMode::Deferred
                     },
                     emit_codes: !self.streaming_interleaved_pcm,
+                    ..SynthStreamConfig::default()
                 }))?;
                 self.turn_text_ids.clear();
                 self.turn_text_emitted_bytes = 0;

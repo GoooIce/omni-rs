@@ -306,6 +306,10 @@ impl P1aServerMessage {
     }
 }
 
+fn default_vocoder_backend() -> String {
+    "liquid_codec".into()
+}
+
 /// Strongly-typed `GET /api/health` response payload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct P1aHealthResponse {
@@ -370,6 +374,10 @@ pub struct P1aHealthResponse {
     pub harness_last_reload_status: String,
     #[serde(default)]
     pub harness_last_reload_error: Option<String>,
+    #[serde(default = "default_vocoder_backend")]
+    pub vocoder_backend: String,
+    #[serde(default)]
+    pub vocoder_degraded: bool,
 }
 
 #[cfg(test)]

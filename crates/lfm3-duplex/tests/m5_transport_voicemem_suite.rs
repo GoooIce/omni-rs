@@ -890,6 +890,7 @@ fn live_native_rejects_invalid_run_spec_before_opening_audio_or_model() {
             voice_mem: None,
             voiceprint: None,
             speaker_model: None,
+            vocoder_sidecar: None,
         },
         transport: LiveNativeTransportConfig::default(),
     };
