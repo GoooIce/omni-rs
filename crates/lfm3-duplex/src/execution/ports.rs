@@ -284,24 +284,42 @@ impl Default for AcpSessionConfig {
     }
 }
 
+/// Closed 3-state runtime execution mode for Tier 2B ACP desktop control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpMode {
+    Off,
+    DryRun,
+    Live,
+}
+
+impl AcpMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DryRun => "dry_run",
+            Self::Live => "live",
+        }
+    }
+}
+
 impl AcpSessionConfig {
     pub fn is_enabled(&self) -> bool {
         !self.command.trim().is_empty()
     }
 
-    /// Derives the runtime ACP execution mode (`"live"`, `"dry_run"`, or `"off"`), matching
+    /// Derives the runtime ACP execution mode (`Live`, `DryRun`, or `Off`), matching
     /// `experiments/lfm3_duplex/acp_vl_worker.py` where `--dry-run` is the safe default and live
     /// OS input requires explicit `--execute-live` without `--dry-run`.
-    pub fn acp_mode(&self) -> &'static str {
+    pub fn acp_mode(&self) -> AcpMode {
         if !self.is_enabled() {
-            return "off";
+            return AcpMode::Off;
         }
         let has_execute_live = self.args.iter().any(|arg| arg.trim() == "--execute-live");
         let has_dry_run = self.args.iter().any(|arg| arg.trim() == "--dry-run");
         if has_execute_live && !has_dry_run {
-            "live"
+            AcpMode::Live
         } else {
-            "dry_run"
+            AcpMode::DryRun
         }
     }
 }

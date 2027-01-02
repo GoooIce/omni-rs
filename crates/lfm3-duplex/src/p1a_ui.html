@@ -1721,6 +1721,14 @@
         padding: 4px 12px;
         gap: 8px;
       }
+      .top-left {
+        flex-wrap: wrap;
+        gap: 4px 6px;
+      }
+      .acp-chip {
+        padding: 2px 7px;
+        font-size: 11px;
+      }
       .brand-title {
         font-size: 15.5px;
       }
@@ -2064,7 +2072,7 @@
         <details class="timr-details">
           <summary>TIMR 4 桶诊断（只读预留）</summary>
           <p class="diag-note" style="margin-top: 6px;">
-            待后端 <code>/api/health</code> 暴露（当前写入 JSONL 飞轮日志，未从接口下发，此处不模拟数值）。
+            <code>tier2b_acp_and_gate</code> 已由 <code>/api/health</code> 实时暴露运行模式；其余三桶仅写入 JSONL 飞轮日志，此处不模拟数值。
           </p>
           <ul class="timr-list">
             <li><span>routing_and_tier0</span><span>未暴露</span></li>

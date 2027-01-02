@@ -51,6 +51,12 @@ struct RunningBackgroundHandle {
     cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// Target tier and payload for a Tier 1 → Tier 2A/2B in-place promoted background continuation.
+pub(crate) enum PromotedTarget {
+    Tier2aBuiltin,
+    Tier2bAcp { goal: String },
+}
+
 /// Request handed from `ForegroundRunner` to `BackgroundExecutor` during lossless Tier 1 → Tier 2A/2B
 /// in-place promotion, preserving the identical [`JobId`], `observations`, and `artifacts`.
 pub(crate) struct PromotedBackgroundJob {
@@ -63,8 +69,7 @@ pub(crate) struct PromotedBackgroundJob {
     pub artifacts: Vec<ArtifactRef>,
     pub pending_tool_call: Option<LlmToolCall>,
     pub reason: PromotionReason,
-    pub use_acp: bool,
-    pub acp_goal: Option<String>,
+    pub target: PromotedTarget,
 }
 
 /// Private background execution coordinator owned exclusively by [`crate::execution::ExecutionRuntime`].
@@ -113,9 +118,9 @@ impl BackgroundExecutor {
         self.acp_port.is_some() && self.acp_config.is_enabled()
     }
 
-    pub(crate) fn acp_mode(&self) -> &'static str {
+    pub(crate) fn acp_mode(&self) -> super::ports::AcpMode {
         if !self.acp_enabled() {
-            "off"
+            super::ports::AcpMode::Off
         } else {
             self.acp_config.acp_mode()
         }
@@ -318,12 +323,10 @@ impl BackgroundExecutor {
         promoted: PromotedBackgroundJob,
         event_tx: tokio_mpsc::UnboundedSender<ExecEvent>,
     ) {
-        if promoted.use_acp && self.acp_enabled() {
-            let goal = promoted
-                .acp_goal
-                .filter(|g| !g.trim().is_empty())
-                .unwrap_or_else(|| promoted.user_text.clone());
-            let _ = self.spawn_tier2b_acp(
+        if let PromotedTarget::Tier2bAcp { goal } = promoted.target {
+            let job_id_err = promoted.job_id.clone();
+            let err_tx = event_tx.clone();
+            if let Err(err) = self.spawn_tier2b_acp_inner(
                 promoted.job_id,
                 promoted.turn_id,
                 goal,
@@ -331,7 +334,17 @@ impl BackgroundExecutor {
                 promoted.observations,
                 promoted.artifacts,
                 event_tx,
-            );
+                true,
+            ) {
+                emit_settled(
+                    &err_tx,
+                    job_id_err,
+                    Some("tier2b_acp".to_string()),
+                    self.acp_config.timeout,
+                    0,
+                    Ok(Err(crate::error::DuplexError::Protocol(err))),
+                );
+            }
             return;
         }
 
@@ -419,10 +432,34 @@ impl BackgroundExecutor {
         initial_artifacts: Vec<ArtifactRef>,
         event_tx: tokio_mpsc::UnboundedSender<ExecEvent>,
     ) -> std::result::Result<String, String> {
+        self.spawn_tier2b_acp_inner(
+            job_id,
+            turn_id,
+            goal,
+            user_text,
+            initial_observations,
+            initial_artifacts,
+            event_tx,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_tier2b_acp_inner(
+        &self,
+        job_id: JobId,
+        turn_id: u64,
+        goal: String,
+        user_text: String,
+        initial_observations: Vec<ToolObservation>,
+        initial_artifacts: Vec<ArtifactRef>,
+        event_tx: tokio_mpsc::UnboundedSender<ExecEvent>,
+        allow_override_for_promotion: bool,
+    ) -> std::result::Result<String, String> {
         let Some(acp_port) = self.acp_port.clone() else {
             return Err("ACP 外部执行后端未配置。".to_string());
         };
-        self.reserve_slot(&job_id, "acp_runner", false)?;
+        self.reserve_slot(&job_id, "acp_runner", allow_override_for_promotion)?;
         let started_at = Instant::now();
         let acp_cfg = self.acp_config.clone();
         let timeout = acp_cfg.timeout;

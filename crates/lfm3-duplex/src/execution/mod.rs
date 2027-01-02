@@ -699,7 +699,7 @@ impl ExecutionRuntime {
             tier1_max_tool_rounds: self.config.tier1_max_tool_rounds,
             background_delegation_enabled,
             acp_enabled: self.background.acp_enabled(),
-            acp_mode: self.background.acp_mode().to_string(),
+            acp_mode: self.background.acp_mode().as_str().to_string(),
             summary_enabled: self.summary_coordinator.is_enabled(),
             max_concurrent_background: bg_cfg
                 .max_concurrent
@@ -841,14 +841,15 @@ for raw in sys.stdin:
         // 1. Disabled command => "off"
         let off_cfg = AcpConfig::default();
         assert!(!off_cfg.is_enabled());
-        assert_eq!(off_cfg.acp_mode(), "off");
+        assert_eq!(off_cfg.acp_mode(), ports::AcpMode::Off);
+        assert_eq!(off_cfg.acp_mode().as_str(), "off");
 
         let off_with_flag = AcpConfig {
             command: "   ".into(),
             args: vec!["--execute-live".into()],
             ..AcpConfig::default()
         };
-        assert_eq!(off_with_flag.acp_mode(), "off");
+        assert_eq!(off_with_flag.acp_mode(), ports::AcpMode::Off);
 
         // 2. Enabled with no mode flags => "dry_run" (acp_vl_worker.py default)
         let default_enabled = AcpConfig {
@@ -856,7 +857,8 @@ for raw in sys.stdin:
             args: vec!["experiments/lfm3_duplex/acp_vl_worker.py".into()],
             ..AcpConfig::default()
         };
-        assert_eq!(default_enabled.acp_mode(), "dry_run");
+        assert_eq!(default_enabled.acp_mode(), ports::AcpMode::DryRun);
+        assert_eq!(default_enabled.acp_mode().as_str(), "dry_run");
 
         // 3. Enabled with explicit --dry-run => "dry_run"
         let explicit_dry = AcpConfig {
@@ -867,7 +869,7 @@ for raw in sys.stdin:
             ],
             ..AcpConfig::default()
         };
-        assert_eq!(explicit_dry.acp_mode(), "dry_run");
+        assert_eq!(explicit_dry.acp_mode(), ports::AcpMode::DryRun);
 
         // 4. Enabled with explicit --execute-live => "live"
         let explicit_live = AcpConfig {
@@ -878,7 +880,8 @@ for raw in sys.stdin:
             ],
             ..AcpConfig::default()
         };
-        assert_eq!(explicit_live.acp_mode(), "live");
+        assert_eq!(explicit_live.acp_mode(), ports::AcpMode::Live);
+        assert_eq!(explicit_live.acp_mode().as_str(), "live");
 
         // 5. Conflicting --dry-run + --execute-live => fail-safe "dry_run"
         let conflicting = AcpConfig {
@@ -886,7 +889,7 @@ for raw in sys.stdin:
             args: vec!["--dry-run".into(), "--execute-live".into()],
             ..AcpConfig::default()
         };
-        assert_eq!(conflicting.acp_mode(), "dry_run");
+        assert_eq!(conflicting.acp_mode(), ports::AcpMode::DryRun);
 
         // 6. ExecutionRuntimeSnapshot propagates acp_enabled + acp_mode end-to-end.
         let rt_live = ExecutionRuntime::builder()
